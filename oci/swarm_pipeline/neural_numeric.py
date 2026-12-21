@@ -55,6 +55,7 @@ import time
 from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
+from scipy import sparse as sp_sparse
 
 from .neural_text import (
     DEFAULT_CLINICAL_ENCODER_PATH,
@@ -694,7 +695,7 @@ class EncodedMentionSet:
     """Row-independent encoded [MASK]-anchored numeric mentions for a patient split."""
 
     unique_anchors: tuple[tuple[str, int, str], ...]  # canonical sorted (template, slot_idx, unit_family)
-    unique_embs: np.ndarray                           # (U, D) float64 L2-normalized
+    unique_embs: Any                                  # (U, D) float64 dense ndarray OR scipy CSR matrix
     patient_ids: np.ndarray                           # (M,) int64 in [0, n_patients)
     anchor_ids: np.ndarray                            # (M,) int64 in [0, U)
     values: np.ndarray                                # (M,) float64 canonical SI values
@@ -703,15 +704,22 @@ class EncodedMentionSet:
     n_patients: int
     embed_dim: int
     n_unique_templates: int
+    vocab_terms: tuple[str, ...] = ()
 
     def subset_patients(self, idx: np.ndarray) -> EncodedMentionSet:
         """Restrict to patient indices ``idx`` (re-indexing patients to 0..len(idx)-1)."""
         idx_arr = np.asarray(idx, dtype=np.int64)
         n_sub = int(idx_arr.size)
+        is_sp = sp_sparse.issparse(self.unique_embs)
+        empty_embs = (
+            sp_sparse.csr_matrix((0, self.embed_dim), dtype=np.float64)
+            if is_sp
+            else np.zeros((0, self.embed_dim), dtype=np.float64)
+        )
         if n_sub == 0 or self.anchor_ids.size == 0:
             return EncodedMentionSet(
                 unique_anchors=(),
-                unique_embs=np.zeros((0, self.embed_dim), dtype=np.float64),
+                unique_embs=empty_embs,
                 patient_ids=np.zeros(0, dtype=np.int64),
                 anchor_ids=np.zeros(0, dtype=np.int64),
                 values=np.zeros(0, dtype=np.float64),
@@ -720,6 +728,7 @@ class EncodedMentionSet:
                 n_patients=n_sub,
                 embed_dim=self.embed_dim,
                 n_unique_templates=0,
+                vocab_terms=self.vocab_terms,
             )
         old_to_new = np.full(self.n_patients, -1, dtype=np.int64)
         old_to_new[idx_arr] = np.arange(n_sub, dtype=np.int64)
@@ -728,7 +737,7 @@ class EncodedMentionSet:
         if not np.any(keep):
             return EncodedMentionSet(
                 unique_anchors=(),
-                unique_embs=np.zeros((0, self.embed_dim), dtype=np.float64),
+                unique_embs=empty_embs,
                 patient_ids=np.zeros(0, dtype=np.int64),
                 anchor_ids=np.zeros(0, dtype=np.int64),
                 values=np.zeros(0, dtype=np.float64),
@@ -737,6 +746,7 @@ class EncodedMentionSet:
                 n_patients=n_sub,
                 embed_dim=self.embed_dim,
                 n_unique_templates=0,
+                vocab_terms=self.vocab_terms,
             )
         sub_p = mapped_p[keep]
         sub_a_old = self.anchor_ids[keep]
@@ -745,7 +755,11 @@ class EncodedMentionSet:
         sub_pos = self.note_pos[keep]
         used_a, inv_a = np.unique(sub_a_old, return_inverse=True)
         sub_anchors = tuple(self.unique_anchors[int(i)] for i in used_a)
-        sub_embs = np.ascontiguousarray(self.unique_embs[used_a], dtype=np.float64)
+        sub_embs = (
+            self.unique_embs[used_a].tocsr().astype(np.float64)
+            if is_sp
+            else np.ascontiguousarray(self.unique_embs[used_a], dtype=np.float64)
+        )
         n_uniq_tpl = len({tpl for tpl, _, _ in sub_anchors})
         return EncodedMentionSet(
             unique_anchors=sub_anchors,
@@ -758,6 +772,7 @@ class EncodedMentionSet:
             n_patients=n_sub,
             embed_dim=self.embed_dim,
             n_unique_templates=n_uniq_tpl,
+            vocab_terms=self.vocab_terms,
         )
 
 
@@ -797,6 +812,7 @@ class NeuralNumericMentionEncoder:
         mask_token: str = "[MASK]",
         cpu_auto_template_budget: int = 256,
         use_global_cache: bool = True,
+        slot_mode: Literal["auto", "hidden", "splade_local"] = "auto",
         encode_fn: Callable[[Sequence[str]], Sequence[np.ndarray]] | None = None,
         encode_fn_id: str | None = None,
     ) -> None:
@@ -808,7 +824,10 @@ class NeuralNumericMentionEncoder:
         self.device = str(device)
         if precision not in ("auto", "fp16", "bf16", "fp32"):
             raise ValueError(f"Unsupported precision={precision!r}")
+        if slot_mode not in ("auto", "hidden", "splade_local"):
+            raise ValueError(f"Unsupported slot_mode={slot_mode!r}")
         self.precision = str(precision)
+        self.slot_mode = str(slot_mode)
         self.batch_size = max(1, min(int(batch_size), _MAX_SAFE_CUDA_BATCH))
         self.max_length = max(16, min(int(max_length), 256))
         self.strip_markdown = bool(strip_markdown)
@@ -819,9 +838,38 @@ class NeuralNumericMentionEncoder:
         self._encode_fn_id = encode_fn_id or (
             f"custom:{id(encode_fn)}" if encode_fn is not None else None
         )
-        self._local_cache: dict[str, np.ndarray] = {}
+        self._local_cache: dict[str, Any] = {}
         self._last_peak_vram_gib: float = 0.0
         self._last_encode_stats: dict[str, float] = {}
+        self._cached_vocab_terms: tuple[str, ...] | None = None
+
+    def _resolved_slot_mode(self) -> str:
+        if self._encode_fn is not None:
+            return "hidden"
+        if self.slot_mode != "auto":
+            return self.slot_mode
+        from oci.longitudinal.clinical_splade import is_clinical_splade_checkpoint
+
+        if is_clinical_splade_checkpoint(self.model_name_or_path):
+            return "splade_local"
+        return "hidden"
+
+    def _load_splade_vocab_terms(self) -> tuple[str, ...]:
+        if self._cached_vocab_terms is not None:
+            return self._cached_vocab_terms
+        if self._resolved_slot_mode() != "splade_local":
+            self._cached_vocab_terms = ()
+            return ()
+        import json
+
+        vp = Path(self.model_name_or_path) / "pruned_vocab.json"
+        if vp.exists():
+            meta = json.loads(vp.read_text(encoding="utf-8"))
+            words = [str(t) for t in meta.get("vocab_terms", ())]
+            self._cached_vocab_terms = tuple(f"aff:{w}" for w in words) + tuple(f"neg:{w}" for w in words)
+        else:
+            self._cached_vocab_terms = ()
+        return self._cached_vocab_terms
 
     @property
     def last_peak_vram_gib(self) -> float:
@@ -849,10 +897,12 @@ class NeuralNumericMentionEncoder:
         w_sha = compute_encoder_weights_sha256(self.model_name_or_path) or "missing_weights"
         t_sha = compute_tokenizer_sha256(self.model_name_or_path) or "missing_tok"
         dt_tag = self._resolved_dtype_tag()
-        return (
+        base_fp = (
             f"w={w_sha}|tok={t_sha}|dt={dt_tag}|pre={PREPROCESSING_VERSION}"
             f"|len={self.max_length}|md={int(self.strip_markdown)}|mask={self.mask_token}"
         )
+        smode = self._resolved_slot_mode()
+        return base_fp if smode == "hidden" else f"{base_fp}|slot={smode}_nomask_v2"
 
     def _cache_key(self, template: str) -> str:
         payload = f"{self.encoder_fingerprint}\x00{template}".encode("utf-8", errors="replace")
@@ -1082,15 +1132,188 @@ class NeuralNumericMentionEncoder:
         }
         return results, stats, dev_str
 
+    def _encode_missing_splade_local(
+        self, missing_templates: list[str]
+    ) -> tuple[list[sp_sparse.csr_matrix], dict[str, float], str]:
+        """Encode unique masked templates via NO-[MASK] dual-channel Clinical SPLADE slots.
+
+        Strips literal ``[MASK]`` tokens from the token stream fed to ``BiomedClinicalSpladeModel``
+        (preventing the MLM training branch from inflating ``nnz``) while preserving exact
+        boundary indices for multi-slot local windows and keeping dual-channel polarity gating
+        (``aff:<word>`` vs ``neg:<word>``) so negated/resolved distractors stay orthogonal.
+        """
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        import torch
+        from oci.longitudinal.clinical_splade import load_clinical_splade_checkpoint
+
+        torch.set_num_threads(1)
+        dev, amp_dtype, use_cuda = self._resolve_device_and_dtype(torch)
+        dev_str = str(dev)
+
+        t_load0 = time.perf_counter()
+        if use_cuda:
+            torch.cuda.init()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(dev)
+
+        model, tok, vocab_meta, splade_cfg = load_clinical_splade_checkpoint(
+            self.model_name_or_path,
+            device=dev,
+            dtype=amp_dtype if (use_cuda and amp_dtype != torch.float32) else None,
+            local_files_only=True,
+        )
+        words = [str(t) for t in vocab_meta.get("vocab_terms", ())]
+        self._cached_vocab_terms = tuple(f"aff:{w}" for w in words) + tuple(f"neg:{w}" for w in words)
+        t_load = time.perf_counter() - t_load0
+
+        cls_id = int(tok.cls_token_id)
+        sep_id = int(tok.sep_token_id)
+        pad_id = int(tok.pad_token_id)
+        max_pos = int(getattr(model.bert.config, "max_position_embeddings", 512) or 512)
+        eff_len = min(self.max_length, max_pos)
+        inner_cap = max(8, eff_len - 2)
+        full_dim = int(splade_cfg["total_sparse_dim"])
+
+        # Tokenize segments around mask_token WITHOUT emitting [MASK] tokens, tracking slot boundaries
+        seq_ids_all: list[list[int]] = []
+        slot_bounds_all: list[list[int]] = []
+        for tpl in missing_templates:
+            parts = tpl.split(self.mask_token)
+            if len(parts) < 2:
+                seq_ids_all.append([cls_id, sep_id])
+                slot_bounds_all.append([])
+                continue
+            toks_acc: list[int] = [cls_id]
+            s_pos: list[int] = []
+            for p_i, seg in enumerate(parts):
+                seg_clean = seg.strip()
+                if seg_clean:
+                    seg_ids = tok.encode(seg_clean, add_special_tokens=False, truncation=False)
+                    rem = inner_cap - (len(toks_acc) - 1)
+                    if rem > 0:
+                        toks_acc.extend(seg_ids[:rem])
+                if p_i < len(parts) - 1:
+                    s_pos.append(len(toks_acc))
+            toks_acc.append(sep_id)
+            seq_ids_all.append(toks_acc)
+            slot_bounds_all.append(s_pos)
+
+        t_enc0 = time.perf_counter()
+        results: list[sp_sparse.csr_matrix] = [
+            sp_sparse.csr_matrix((0, full_dim), dtype=np.float32) for _ in range(len(missing_templates))
+        ]
+        try:
+            with torch.inference_mode():
+                for start in range(0, len(missing_templates), self.batch_size):
+                    hi_b = min(len(missing_templates), start + self.batch_size)
+                    b_n = hi_b - start
+                    inp_t = torch.full((b_n, eff_len), pad_id, dtype=torch.long, device=dev)
+                    mask_t = torch.zeros((b_n, eff_len), dtype=torch.long, device=dev)
+                    for r in range(b_n):
+                        seq = seq_ids_all[start + r]
+                        l_s = min(len(seq), eff_len)
+                        inp_t[r, :l_s] = torch.tensor(seq[:l_s], dtype=torch.long, device=dev)
+                        mask_t[r, :l_s] = 1
+
+                    if use_cuda and amp_dtype != torch.float32:
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                            out_s = model.encode_splade_tokens(inp_t, mask_t)
+                    else:
+                        out_s = model.encode_splade_tokens(inp_t, mask_t)
+
+                    act_tok = out_s["act_tok"].float()          # (B, L, V_p)
+                    g_aff = out_s["g_aff"].float()              # (B, L, 1)
+                    g_neg = 1.0 - g_aff
+                    z_full_clause = out_s["z_full"].float()     # (B, 2*V_p)
+
+                    for r in range(b_n):
+                        mpos = slot_bounds_all[start + r]
+                        if not mpos:
+                            continue
+                        seq_len = int(mask_t[r].sum().item())
+                        slot_rows: list[tuple[np.ndarray, np.ndarray]] = []
+                        if len(mpos) == 1:
+                            v = z_full_clause[r]
+                            v = torch.where(v >= 0.05, v, torch.zeros_like(v))
+                            nrm = torch.linalg.vector_norm(v).clamp_min(1e-12)
+                            v_np = (v / nrm).cpu().numpy()
+                            nz = np.where(v_np > 1e-4)[0]
+                            slot_rows.append((nz.astype(np.int32), v_np[nz].astype(np.float32)))
+                        else:
+                            for s_i, mp in enumerate(mpos):
+                                prev_m = mpos[s_i - 1] if s_i > 0 else 1
+                                next_m = mpos[s_i + 1] if s_i + 1 < len(mpos) else max(seq_len - 1, 1)
+                                lo = max(1, prev_m, mp - 6)
+                                hi = min(max(seq_len - 1, 2), next_m, mp + 4)
+                                if hi > lo:
+                                    sub_act = act_tok[r, lo:hi]
+                                    sub_ga = g_aff[r, lo:hi]
+                                    sub_gn = g_neg[r, lo:hi]
+                                    za = (sub_ga * sub_act).max(dim=0).values
+                                    zn = (sub_gn * sub_act).max(dim=0).values
+                                    v = torch.cat([za, zn], dim=-1)
+                                    if float(torch.linalg.vector_norm(v).item()) < 0.05:
+                                        v = z_full_clause[r]
+                                else:
+                                    v = z_full_clause[r]
+                                v = torch.where(v >= 0.05, v, torch.zeros_like(v))
+                                nrm = torch.linalg.vector_norm(v).clamp_min(1e-12)
+                                v_np = (v / nrm).cpu().numpy()
+                                nz = np.where(v_np > 1e-4)[0]
+                                slot_rows.append((nz.astype(np.int32), v_np[nz].astype(np.float32)))
+
+                        indptr = np.zeros(len(slot_rows) + 1, dtype=np.int32)
+                        tot = 0
+                        for k_i, (ix, _) in enumerate(slot_rows):
+                            tot += int(ix.size)
+                            indptr[k_i + 1] = tot
+                        if tot > 0:
+                            indices = np.concatenate([ix for ix, _ in slot_rows]).astype(np.int32)
+                            data = np.concatenate([vl for _, vl in slot_rows]).astype(np.float32)
+                            results[start + r] = sp_sparse.csr_matrix(
+                                (data, indices, indptr), shape=(len(slot_rows), full_dim), dtype=np.float32
+                            )
+                        else:
+                            results[start + r] = sp_sparse.csr_matrix(
+                                (len(slot_rows), full_dim), dtype=np.float32
+                            )
+                    del inp_t, mask_t, out_s, act_tok, g_aff, g_neg, z_full_clause
+
+            if use_cuda:
+                torch.cuda.synchronize(dev)
+            t_enc = time.perf_counter() - t_enc0
+            peak_alloc = (
+                float(torch.cuda.max_memory_allocated(dev)) / (1024.0**3) if use_cuda else 0.0
+            )
+            peak_res = (
+                float(torch.cuda.max_memory_reserved(dev)) / (1024.0**3) if use_cuda else 0.0
+            )
+        finally:
+            del model, tok
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        self._last_peak_vram_gib = peak_res
+        stats = {
+            "n_templates_encoded": float(len(missing_templates)),
+            "t_load_s": float(t_load),
+            "t_encode_s": float(t_enc),
+            "peak_alloc_gib": float(peak_alloc),
+            "peak_reserved_gib": float(peak_res),
+            "used_cuda": 1.0 if use_cuda else 0.0,
+        }
+        return results, stats, dev_str
+
     def encode_templates(
         self, templates: Sequence[str]
-    ) -> tuple[dict[str, np.ndarray], dict[str, float], str]:
+    ) -> tuple[dict[str, Any], dict[str, float], str]:
         """Encode unique masked templates deterministically with immutable content-hash caching."""
         uniq = sorted(set(templates))
         if not uniq:
             return {}, {"n_templates_encoded": 0.0, "n_cache_hits": 0.0}, "none"
 
-        out_map: dict[str, np.ndarray] = {}
+        out_map: dict[str, Any] = {}
         missing_tpls: list[str] = []
         missing_keys: list[str] = []
         n_hits = 0
@@ -1114,12 +1337,15 @@ class NeuralNumericMentionEncoder:
         dev_str = "custom_callable" if self._encode_fn is not None else self.device
         if missing_tpls:
             if self._encode_fn is not None:
+                encoded: Sequence[Any]
                 encoded, st = self._encode_missing_custom(missing_tpls)
                 dev_str = "custom_callable"
+            elif self._resolved_slot_mode() == "splade_local":
+                encoded, st, dev_str = self._encode_missing_splade_local(missing_tpls)
             else:
                 encoded, st, dev_str = self._encode_missing_transformer(missing_tpls)
             stats.update(st)
-            to_store: list[tuple[str, np.ndarray]] = []
+            to_store: list[tuple[str, Any]] = []
             for tpl, ck, arr in zip(missing_tpls, missing_keys, encoded):
                 out_map[tpl] = arr
                 to_store.append((ck, arr))
@@ -1138,18 +1364,25 @@ class NeuralNumericMentionEncoder:
     def _build_encoded_set(
         self,
         per_pat_mentions: list[list[RawPatientMention]],
-        tpl_to_slots: dict[str, np.ndarray],
+        tpl_to_slots: dict[str, Any],
     ) -> EncodedMentionSet:
         n_pats = len(per_pat_mentions)
         embed_dim = 0
+        is_sparse_slots = False
         for arr in tpl_to_slots.values():
-            if arr.ndim == 2 and arr.shape[1] > 0:
+            if len(arr.shape) == 2 and arr.shape[1] > 0:
                 embed_dim = int(arr.shape[1])
+                is_sparse_slots = sp_sparse.issparse(arr)
                 break
+        vocab_terms = self._load_splade_vocab_terms() if is_sparse_slots else ()
         if embed_dim == 0:
             return EncodedMentionSet(
                 unique_anchors=(),
-                unique_embs=np.zeros((0, 0), dtype=np.float64),
+                unique_embs=(
+                    sp_sparse.csr_matrix((0, 0), dtype=np.float64)
+                    if is_sparse_slots
+                    else np.zeros((0, 0), dtype=np.float64)
+                ),
                 patient_ids=np.zeros(0, dtype=np.int64),
                 anchor_ids=np.zeros(0, dtype=np.int64),
                 values=np.zeros(0, dtype=np.float64),
@@ -1158,6 +1391,7 @@ class NeuralNumericMentionEncoder:
                 n_patients=n_pats,
                 embed_dim=0,
                 n_unique_templates=0,
+                vocab_terms=vocab_terms,
             )
 
         valid_triples: set[tuple[str, int, str]] = set()
@@ -1175,7 +1409,11 @@ class NeuralNumericMentionEncoder:
         if not kept_rows:
             return EncodedMentionSet(
                 unique_anchors=(),
-                unique_embs=np.zeros((0, embed_dim), dtype=np.float64),
+                unique_embs=(
+                    sp_sparse.csr_matrix((0, embed_dim), dtype=np.float64)
+                    if is_sparse_slots
+                    else np.zeros((0, embed_dim), dtype=np.float64)
+                ),
                 patient_ids=np.zeros(0, dtype=np.int64),
                 anchor_ids=np.zeros(0, dtype=np.int64),
                 values=np.zeros(0, dtype=np.float64),
@@ -1184,15 +1422,26 @@ class NeuralNumericMentionEncoder:
                 n_patients=n_pats,
                 embed_dim=embed_dim,
                 n_unique_templates=0,
+                vocab_terms=vocab_terms,
             )
 
         uniq_anchors = tuple(sorted(valid_triples))
         anchor_to_id = {tri: idx for idx, tri in enumerate(uniq_anchors)}
-        unique_embs = np.zeros((len(uniq_anchors), embed_dim), dtype=np.float64)
-        for idx, (tpl, s_i, _) in enumerate(uniq_anchors):
-            v = tpl_to_slots[tpl][s_i].astype(np.float64)
-            nrm = float(np.linalg.norm(v))
-            unique_embs[idx] = v / max(nrm, 1e-12)
+        if is_sparse_slots:
+            sp_rows: list[sp_sparse.csr_matrix] = []
+            for tpl, s_i, _ in uniq_anchors:
+                r_mat = tpl_to_slots[tpl].getrow(s_i).astype(np.float64)
+                nrm = float(np.sqrt(r_mat.multiply(r_mat).sum()))
+                if nrm > 1e-12:
+                    r_mat = r_mat * (1.0 / nrm)
+                sp_rows.append(r_mat)
+            unique_embs: Any = sp_sparse.vstack(sp_rows, format="csr", dtype=np.float64)
+        else:
+            unique_embs = np.zeros((len(uniq_anchors), embed_dim), dtype=np.float64)
+            for idx, (tpl, s_i, _) in enumerate(uniq_anchors):
+                v = tpl_to_slots[tpl][s_i].astype(np.float64)
+                nrm = float(np.linalg.norm(v))
+                unique_embs[idx] = v / max(nrm, 1e-12)
 
         m_tot = len(kept_rows)
         patient_ids = np.zeros(m_tot, dtype=np.int64)
@@ -1219,6 +1468,7 @@ class NeuralNumericMentionEncoder:
             n_patients=n_pats,
             embed_dim=embed_dim,
             n_unique_templates=n_uniq_tpl,
+            vocab_terms=vocab_terms,
         )
 
     def prepare_study_cache(self, study: Any) -> NumericStudyCache:
@@ -1420,8 +1670,21 @@ class _TypedCentroidSet:
     slog_iqrs: np.ndarray       # (K,) float64
 
 
+def _row_to_dense(mat: Any, row_idx: int) -> np.ndarray:
+    if sp_sparse.issparse(mat):
+        return np.asarray(mat.getrow(int(row_idx)).toarray(), dtype=np.float64).ravel()
+    return np.asarray(mat[int(row_idx)], dtype=np.float64).copy()
+
+
+def _weighted_row_sum(mat: Any, weights: np.ndarray) -> np.ndarray:
+    w = np.asarray(weights, dtype=np.float64)
+    if sp_sparse.issparse(mat):
+        return np.asarray(mat.T @ w, dtype=np.float64).ravel()
+    return np.asarray(w @ mat, dtype=np.float64).ravel()
+
+
 def _fit_typed_spherical_kmeans_np(
-    pool_embs: np.ndarray,
+    pool_embs: Any,
     pool_fams: Sequence[str],
     anchor_slog_meds: np.ndarray,
     anchor_slog_iqrs: np.ndarray,
@@ -1434,11 +1697,7 @@ def _fit_typed_spherical_kmeans_np(
 ) -> _TypedCentroidSet:
     """Deterministic, row-order-invariant spherical k-means with unit & scale vetoes at ALL stages.
 
-    Enforces incompatible ``unit_family`` AND signed-log scale vetoes during:
-    1. Farthest-point seeding (so distinct units / scales always spawn separate seeds even
-       at 0.96 cosine similarity),
-    2. Lloyd assignment iterations (so anchors can never drift into an incompatible cluster),
-    3. Post-Lloyd centroid merging (so only close, unit- and scale-compatible synonyms merge).
+    Supports both dense float64 arrays and ``scipy.sparse.csr_matrix`` (Clinical SPLADE slots).
     """
     n_pool, dim = pool_embs.shape
     k_max = min(int(k), n_pool)
@@ -1452,20 +1711,20 @@ def _fit_typed_spherical_kmeans_np(
 
     w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-6)
     w_sqrt = np.sqrt(w)
-    mean_v = np.sum(pool_embs * w[:, None], axis=0)
+    mean_v = _weighted_row_sum(pool_embs, w)
     mean_v /= max(float(np.linalg.norm(mean_v)), 1e-12)
 
     # First seed: extreme anchor farthest from weighted mean
-    s0 = np.maximum(1.0 - (pool_embs @ mean_v), 0.0) * w_sqrt
+    s0 = np.maximum(1.0 - np.asarray(pool_embs @ mean_v, dtype=np.float64).ravel(), 0.0) * w_sqrt
     first_idx = int(np.argmax(np.round(s0, 12)))
 
-    seed_embs: list[np.ndarray] = [pool_embs[first_idx].copy()]
+    seed_embs: list[np.ndarray] = [_row_to_dense(pool_embs, first_idx)]
     seed_fams: list[str] = [str(pool_fams[first_idx])]
     seed_meds: list[float] = [float(anchor_slog_meds[first_idx])]
     seed_iqrs: list[float] = [float(anchor_slog_iqrs[first_idx])]
 
     def _compat_sim_to_seed(si: int) -> np.ndarray:
-        raw_s = pool_embs @ seed_embs[si]
+        raw_s = np.asarray(pool_embs @ seed_embs[si], dtype=np.float64).ravel()
         c_fam, c_med, c_iqr = seed_fams[si], seed_meds[si], seed_iqrs[si]
         out = np.full(n_pool, -2.0, dtype=np.float64)
         for i in range(n_pool):
@@ -1486,7 +1745,7 @@ def _fit_typed_spherical_kmeans_np(
         if float(np.max(score)) <= 0.0:
             break
         nxt = int(np.argmax(np.round(score, 12)))
-        seed_embs.append(pool_embs[nxt].copy())
+        seed_embs.append(_row_to_dense(pool_embs, nxt))
         seed_fams.append(str(pool_fams[nxt]))
         seed_meds.append(float(anchor_slog_meds[nxt]))
         seed_iqrs.append(float(anchor_slog_iqrs[nxt]))
@@ -1499,7 +1758,7 @@ def _fit_typed_spherical_kmeans_np(
     k_eff = centroids.shape[0]
 
     def _compute_compat_sims() -> np.ndarray:
-        raw_sims = pool_embs @ centroids.T  # (n_pool, k_eff)
+        raw_sims = np.asarray(pool_embs @ centroids.T, dtype=np.float64)  # (n_pool, k_eff)
         compat = np.full((n_pool, k_eff), -2.0, dtype=np.float64)
         for i in range(n_pool):
             fi, mi, qi = pool_fams[i], float(anchor_slog_meds[i]), float(anchor_slog_iqrs[i])
@@ -1525,7 +1784,7 @@ def _fit_typed_spherical_kmeans_np(
             m = labels == ci
             if np.any(m):
                 wm = w[m]
-                new_c[ci] = np.sum(pool_embs[m] * wm[:, None], axis=0)
+                new_c[ci] = _weighted_row_sum(pool_embs[m], wm)
                 wsum = float(np.sum(wm))
                 new_meds[ci] = float(np.sum(wm * anchor_slog_meds[m]) / wsum)
                 new_iqrs[ci] = float(np.max(anchor_slog_iqrs[m]))
@@ -1543,7 +1802,7 @@ def _fit_typed_spherical_kmeans_np(
             worst_order = np.argsort(np.round(best_s, 12), kind="mergesort")
             for pos_e, ci in enumerate(empty_idx):
                 pick = int(worst_order[pos_e % n_pool])
-                new_c[ci] = pool_embs[pick]
+                new_c[ci] = _row_to_dense(pool_embs, pick)
                 new_fams[ci] = str(pool_fams[pick])
                 new_meds[ci] = float(anchor_slog_meds[pick])
                 new_iqrs[ci] = float(anchor_slog_iqrs[pick])
@@ -1635,7 +1894,7 @@ def _route_and_collect_mentions(
 
     # Raw similarities on unique anchors once, masked by unit_family compatibility!
     n_u = mset.unique_embs.shape[0]
-    sims_u = mset.unique_embs @ tcent.embs.T  # (U, K)
+    sims_u = np.asarray(mset.unique_embs @ tcent.embs.T, dtype=np.float64)  # (U, K)
     unit_ok = np.zeros((n_u, k), dtype=bool)
     for aid in range(n_u):
         uf = mset.unique_anchors[aid][2]
@@ -1960,13 +2219,22 @@ def fit_transform_fold_num_km(
     obs_counts_tr = np.sum(np.isfinite(agg_tr.last_raw), axis=0)
     multi_counts_tr = np.sum(agg_tr.distinct_days >= 2, axis=0)
 
-    sims_pool = pool_embs @ tcent.embs.T
+    sims_pool = np.asarray(pool_embs @ tcent.embs.T, dtype=np.float64)
     raw_labels: list[str] = []
+    vterms = tr_set.vocab_terms
+    has_splade_terms = bool(vterms) and len(vterms) == int(tcent.embs.shape[1])
     for ci in range(tcent.embs.shape[0]):
         sc = sims_pool[:, ci] * pool_w
         best_p = int(np.argmax(np.round(sc, 12)))
         tpl, s_i, ufam = pool_anchors[best_p]
-        raw_labels.append(f"{tpl[:60]}[#{s_i}:{ufam}]")
+        if has_splade_terms:
+            cvec = tcent.embs[ci]
+            top_ids = np.argsort(-cvec)[:3]
+            top_words = [vterms[int(tid)] for tid in top_ids if cvec[int(tid)] > 0.05]
+            tag = "/".join(top_words) + " | " if top_words else ""
+            raw_labels.append(f"{tag}{tpl[:50]}[#{s_i}:{ufam}]")
+        else:
+            raw_labels.append(f"{tpl[:60]}[#{s_i}:{ufam}]")
 
     cand_clusters: list[int] = []
     for ci in range(tcent.embs.shape[0]):

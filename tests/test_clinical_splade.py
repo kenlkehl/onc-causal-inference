@@ -1,0 +1,356 @@
+"""Unit & intrinsic verification tests for dual-channel Clinical SPLADE + numeric compatibility."""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import sparse as sp_sparse
+
+from oci.longitudinal.clinical_splade import (
+    _is_eligible_vocab_token,
+    is_clinical_splade_checkpoint,
+)
+from oci.swarm_pipeline.featurizer_v2 import MultimodalLongitudinalFeaturizerV2
+from oci.swarm_pipeline.neural_numeric import (
+    EncodedMentionSet,
+    NeuralNumericMentionEncoder,
+    fit_transform_fold_num_km,
+)
+from oci.swarm_pipeline.neural_splade import (
+    DEFAULT_CLINICAL_SPLADE_PATH,
+    FrozenClinicalSpladeEmbedder,
+)
+from oci.swarm_pipeline.schema import FactualStudy, PatientHistory, PatientNote
+
+
+def _synthetic_splade_encode_fn(vocab: tuple[str, ...]):
+    """Deterministic bag-of-concept dual-channel fake encoder for leak/invariance unit tests."""
+    v = len(vocab)
+    w2i = {w: i for i, w in enumerate(vocab)}
+
+    def _enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 2 * v), dtype=np.float32)
+        for r, txt in enumerate(texts):
+            low = txt.lower()
+            clauses = [c.strip() for c in low.replace(";", ".").split(".") if c.strip()]
+            for cl in clauses:
+                is_neg = any(neg in cl for neg in ("denies", "no ", "negative", "without"))
+                toks = [t.strip(",.:()") for t in cl.split()]
+                for tok in toks:
+                    idx = w2i.get(tok)
+                    if idx is not None:
+                        ch = v + idx if is_neg else idx
+                        out[r, ch] = max(out[r, ch], 1.5)
+        return out
+
+    return _enc
+
+
+def _make_note_study(seed: int = 0) -> FactualStudy:
+    rng = np.random.default_rng(seed)
+    terms = ["falls", "dyspnea", "fatigue", "neuropathy", "anemia", "metastatic", "alone", "pain"]
+    h_ctx: list[PatientHistory] = []
+    for i in range(40):
+        t1 = terms[i % len(terms)]
+        t2 = terms[(i * 3 + 1) % len(terms)]
+        t3 = terms[(i * 5 + 2) % len(terms)]
+        n1 = PatientNote(day=-90.0, note_type="clinical_note", text=f"Patient reports {t1}. Denies {t2}.")
+        n2 = PatientNote(day=-15.0, note_type="clinical_note", text=f"Follow up: {t3} present; no {t2}.")
+        h_ctx.append(PatientHistory(notes=(n1, n2)))
+    h_q: list[PatientHistory] = []
+    for i in range(12):
+        t1 = terms[(i + 2) % len(terms)]
+        n1 = PatientNote(day=-30.0, note_type="clinical_note", text=f"Clinic note: {t1} noted.")
+        h_q.append(PatientHistory(notes=(n1,)))
+    A = (rng.random(40) < 0.5).astype(np.int64)
+    Y = rng.normal(size=40).astype(np.float64)
+    return FactualStudy(
+        study_id="test_splade_study",
+        outcome_type="continuous",
+        modality="notes_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=len(h_q),
+        histories_ctx=tuple(h_ctx),
+        histories_q=tuple(h_q),
+    )
+
+
+def test_vocab_token_filter_rules() -> None:
+    special = {0, 1, 2, 3, 4}
+    assert _is_eligible_vocab_token("falls", 100, special)
+    assert _is_eligible_vocab_token("her2", 101, special)
+    assert _is_eligible_vocab_token("ct", 102, special)
+    assert not _is_eligible_vocab_token("##ing", 103, special)
+    assert not _is_eligible_vocab_token("the", 104, special)
+    assert not _is_eligible_vocab_token("1234", 105, special)
+    assert not _is_eligible_vocab_token("a", 106, special)
+    assert not _is_eligible_vocab_token("[CLS]", 2, special)
+
+
+def test_splade_embedder_zero_leakage_order_and_burst_invariance() -> None:
+    vocab = ("falls", "dyspnea", "fatigue", "neuropathy", "anemia", "metastatic", "alone", "pain")
+    enc = FrozenClinicalSpladeEmbedder(
+        encode_fn=_synthetic_splade_encode_fn(vocab),
+        encode_fn_terms=vocab,
+        encode_fn_id="unit_fake_v1",
+        use_global_cache=False,
+        min_sparse_df=0.05,
+        max_sparse_features=64,
+    )
+    study = _make_note_study(seed=11)
+
+    # 1. Zero query-batch leakage
+    tr = np.arange(0, 30, dtype=np.int64)
+    va = np.arange(30, 40, dtype=np.int64)
+    cache1 = enc.prepare_cache(study)
+    bf_tr1, bf_va1, bf_q1 = enc.clone().fit_transform_fold_with_query(study, tr, va, cache=cache1)
+
+    study_alt_q = FactualStudy(
+        study_id=study.study_id,
+        outcome_type=study.outcome_type,
+        modality=study.modality,
+        A_ctx=study.A_ctx,
+        Y_ctx=study.Y_ctx,
+        n_q=2,
+        histories_ctx=study.histories_ctx,
+        histories_q=(
+            PatientHistory(notes=(PatientNote(day=-5.0, note_type="clinical_note", text="Completely different pain."),)),
+            PatientHistory(notes=(PatientNote(day=-2.0, note_type="clinical_note", text="Denies anemia."),)),
+        ),
+    )
+    cache2 = enc.prepare_cache(study_alt_q)
+    bf_tr2, bf_va2, _ = enc.clone().fit_transform_fold_with_query(study_alt_q, tr, va, cache=cache2)
+
+    for bname in enc.block_order:
+        assert np.max(np.abs(bf_tr1.blocks[bname] - bf_tr2.blocks[bname])) == 0.0
+        assert np.max(np.abs(bf_va1.blocks[bname] - bf_va2.blocks[bname])) == 0.0
+
+    # 2. Zero validation-fold leakage
+    alt_ctx = list(study.histories_ctx)
+    for vi in va:
+        alt_ctx[int(vi)] = PatientHistory(
+            notes=(PatientNote(day=-10.0, note_type="clinical_note", text="Denies metastatic disease."),)
+        )
+    study_alt_va = FactualStudy(
+        study_id=study.study_id,
+        outcome_type=study.outcome_type,
+        modality=study.modality,
+        A_ctx=study.A_ctx,
+        Y_ctx=study.Y_ctx,
+        n_q=study.n_q,
+        histories_ctx=tuple(alt_ctx),
+        histories_q=study.histories_q,
+    )
+    cache3 = enc.prepare_cache(study_alt_va)
+    bf_tr3, _, bf_q3 = enc.clone().fit_transform_fold_with_query(study_alt_va, tr, va, cache=cache3)
+    for bname in enc.block_order:
+        assert np.max(np.abs(bf_tr1.blocks[bname] - bf_tr3.blocks[bname])) == 0.0
+        assert np.max(np.abs(bf_q1.blocks[bname] - bf_q3.blocks[bname])) == 0.0
+
+    # 3. Exact duplicate-burst invariance across ALL blocks (max, rec, delta, traj, sparse)
+    burst_q = []
+    for h in study.histories_q:
+        # Duplicate every note 4x on the same day!
+        burst_q.append(PatientHistory(notes=h.notes * 4))
+    b_clean = enc.embed_histories(study.histories_q)
+    b_burst = enc.embed_histories(burst_q)
+    assert np.max(np.abs((b_clean.max_csr - b_burst.max_csr).toarray())) == 0.0
+    assert np.max(np.abs((b_clean.rec_csr - b_burst.rec_csr).toarray())) == 0.0
+    assert np.max(np.abs((b_clean.delta_csr - b_burst.delta_csr).toarray())) == 0.0
+    assert np.max(np.abs(b_clean.traj_scalars - b_burst.traj_scalars)) == 0.0
+
+    # 4. Seamless 3-block integration with MultimodalLongitudinalFeaturizerV2
+    feat = MultimodalLongitudinalFeaturizerV2(note_embedder=enc)
+    f_cache = feat.prepare_cache(study)
+    ftr, fva, fq = feat.clone().fit_transform_fold_with_query(study, tr, va, cache=f_cache)
+    assert "text_splade_sparse" in ftr.block_order
+    assert "text_splade_sparse" in ftr.metadata["highdim_blocks"]
+    assert "text_splade_sparse" not in ftr.metadata["compact_blocks"]
+    assert ftr.blocks["text_splade_sparse"].shape[1] > 0
+    assert all(
+        nm.startswith("splade_aff__") or nm.startswith("splade_neg__")
+        for nm in ftr.feature_names["text_splade_sparse"]
+    )
+    assert fq.blocks["text_splade_sparse"].shape == (study.n_q, ftr.blocks["text_splade_sparse"].shape[1])
+
+
+def test_sparse_csr_numkm_compatibility_and_interpretable_labels() -> None:
+    """Verify CSR sparse slot embeddings work cleanly through 3-stage typed NumKM."""
+    vocab = ("hemoglobin", "hgb", "anemia", "platelet", "plt", "creatinine", "renal")
+    # Build 20 patients with 2 distinct numeric labs (Hgb in g/dL ~ 11, Plt in /uL ~ 200,000)
+    rng = np.random.default_rng(7)
+    # 3 unique anchors: (Hgb, slot 0, mass_conc), (Hemoglobin, slot 0, mass_conc), (Plt, slot 0, count_per_vol)
+    anchors = (
+        ("Hemoglobin [MASK]", 0, "mass_conc"),
+        ("Hgb [MASK]", 0, "mass_conc"),
+        ("Plt [MASK]", 0, "count_per_vol"),
+    )
+    embs_dense = np.array(
+        [
+            [0.8, 0.5, 0.3, 0.0, 0.0, 0.0, 0.0],
+            [0.7, 0.65, 0.3, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.8, 0.6, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    embs_dense /= np.linalg.norm(embs_dense, axis=1, keepdims=True)
+    embs_csr = sp_sparse.csr_matrix(embs_dense)
+
+    pids, aids, vals, days, pos = [], [], [], [], []
+    for p in range(20):
+        # Alternate Hgb / Hemoglobin phrasing across patients (should merge into 1 cluster!)
+        pids.append(p)
+        aids.append(0 if p % 2 == 0 else 1)
+        vals.append(float(10.0 + rng.normal(0, 1.5)))
+        days.append(-10.0)
+        pos.append(1.0)
+        # Platelets (incompatible unit + scale -> must remain separate!)
+        pids.append(p)
+        aids.append(2)
+        vals.append(float(200_000.0 + rng.normal(0, 30_000.0)))
+        days.append(-10.0)
+        pos.append(1.0)
+
+    mset = EncodedMentionSet(
+        unique_anchors=anchors,
+        unique_embs=embs_csr,
+        patient_ids=np.asarray(pids, dtype=np.int64),
+        anchor_ids=np.asarray(aids, dtype=np.int64),
+        values=np.asarray(vals, dtype=np.float64),
+        note_days=np.asarray(days, dtype=np.float64),
+        note_pos=np.asarray(pos, dtype=np.float64),
+        n_patients=20,
+        embed_dim=len(vocab),
+        n_unique_templates=3,
+        vocab_terms=vocab,
+    )
+    tr = np.arange(0, 15, dtype=np.int64)
+    va = np.arange(15, 20, dtype=np.int64)
+    res = fit_transform_fold_num_km(mset, mset.subset_patients(va), tr, va, sim_threshold=0.65)
+    assert res.n_clusters_kept == 2
+    assert set(res.cluster_unit_families) == {"mass_conc", "count_per_vol"}
+    joined_labels = " || ".join(res.cluster_labels)
+    assert "hemoglobin" in joined_labels and "platelet" in joined_labels
+
+
+def test_static_ast_hygiene_splade_modules() -> None:
+    root = Path("/data1/ken/pcori_dev/onc-causal-inference-swarm-lab")
+    for rel in ("oci/longitudinal/clinical_splade.py", "oci/swarm_pipeline/neural_splade.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mod = getattr(node, "module", "") or ""
+                names = [a.name for a in node.names]
+                assert not mod.startswith("benchmarks"), f"Forbidden benchmarks import in {rel}"
+                assert not any(n.startswith("benchmarks") for n in names), f"Forbidden import in {rel}"
+            if isinstance(node, ast.Attribute) and node.attr == "empty":
+                if isinstance(node.value, ast.Name) and node.value.id in ("np", "numpy"):
+                    raise AssertionError(f"Forbidden np.empty call in {rel}")
+
+
+@pytest.mark.skipif(
+    not is_clinical_splade_checkpoint(DEFAULT_CLINICAL_SPLADE_PATH),
+    reason="Trained Clinical SPLADE checkpoint not yet present",
+)
+def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> None:
+    """Full intrinsic verification once the trained Clinical SPLADE checkpoint exists."""
+    enc = FrozenClinicalSpladeEmbedder(
+        model_name_or_path=DEFAULT_CLINICAL_SPLADE_PATH,
+        device="auto",
+        use_global_cache=False,
+    )
+    term_names, _ = enc._load_vocab_metadata()
+    v = len(term_names) // 2
+    assert v >= 1000
+
+    def _to_dense(texts: list[str]) -> np.ndarray:
+        pairs, d, _ = enc.encode_texts_sparse(texts)
+        M = np.zeros((len(texts), d), dtype=np.float64)
+        for r, (ix, vl) in enumerate(pairs):
+            M[r, ix] = vl
+        return M
+
+    # 1. Negation polarity minimal pairs
+    pol_texts = [
+        "Patient reports recurrent falls at home over the past month.",
+        "Patient denies any falls or gait instability.",
+        "Recurrent falls noted; patient denies dyspnea.",
+    ]
+    Z_pol = _to_dense(pol_texts)
+    nrms = np.linalg.norm(Z_pol, axis=1, keepdims=True)
+    Zn = Z_pol / np.maximum(nrms, 1e-12)
+    cos_aff_neg = float(np.dot(Zn[0], Zn[1]))
+    assert cos_aff_neg < 0.35, f"Affirmed vs negated falls cosine too high: {cos_aff_neg:.3f}"
+    aff_mass_neg = float(Z_pol[1, :v].sum())
+    neg_mass_neg = float(Z_pol[1, v:].sum())
+    assert neg_mass_neg > aff_mass_neg, "Negated sentence should place majority mass on NEG channel"
+
+    # 2. Synonym expansion & sparsity
+    syn_texts = [
+        "Patient lives alone with no caregiver at home.",
+        "Limited social support and lives independently without family assistance.",
+        "Hemoglobin 9.8 g/dL, platelets 145 K/uL, creatinine 1.1 mg/dL.",
+    ]
+    Z_syn = _to_dense(syn_texts)
+    l0s = (Z_syn > 1e-3).sum(axis=1)
+    assert 10 <= float(np.mean(l0s)) <= 250, f"Unexpected mean L0={np.mean(l0s):.1f}"
+    Zsn = Z_syn / np.maximum(np.linalg.norm(Z_syn, axis=1, keepdims=True), 1e-12)
+    assert float(np.dot(Zsn[0], Zsn[1])) > float(np.dot(Zsn[0], Zsn[2])) + 0.15
+
+    # 3. Buried-sentence retention inside a long routine oncology note
+    filler = "Routine oncology visit for interval surveillance imaging and medication reconciliation. " * 60
+    short_s = "Patient had two falls last month and uses a walker."
+    long_s = filler + " " + short_s + " " + filler
+    Z_bur = _to_dense([short_s, long_s])
+    top_short = np.argsort(-Z_bur[0])[:10]
+    retention = float(np.mean(Z_bur[1, top_short] >= 0.70 * Z_bur[0, top_short]))
+    assert retention >= 0.70, f"Buried sentence peak retention too low: {retention:.2f}"
+
+    # 4. NeuralNumericMentionEncoder works in BOTH splade_local AND hidden modes!
+    h_num = tuple(
+        PatientHistory(
+            notes=(
+                PatientNote(
+                    day=-10.0,
+                    note_type="clinical_note",
+                    text=(
+                        f"CBC: WBC {4.5 + 0.2*i:.1f} K/uL, "
+                        f"{'Hemoglobin' if i % 2 == 0 else 'Hgb'} {10.5 + 0.1*i:.1f} g/dL, "
+                        f"Plt {180 + 5*i} K/uL."
+                    ),
+                ),
+            )
+        )
+        for i in range(16)
+    )
+    st = FactualStudy(
+        study_id="test_splade_num",
+        outcome_type="continuous",
+        modality="notes_only",
+        A_ctx=np.array([i % 2 for i in range(16)], dtype=np.int64),
+        Y_ctx=np.zeros(16, dtype=np.float64),
+        n_q=4,
+        histories_ctx=h_num,
+        histories_q=h_num[:4],
+    )
+    for smode in ("splade_local", "hidden"):
+        n_enc = NeuralNumericMentionEncoder(
+            model_name_or_path=DEFAULT_CLINICAL_SPLADE_PATH,
+            device="auto",
+            slot_mode=smode,
+            use_global_cache=False,
+        )
+        ncache = n_enc.prepare_study_cache(st)
+        assert ncache.active, f"Numeric cache failed in slot_mode={smode}: {ncache.fallback_reason}"
+        res = fit_transform_fold_num_km(
+            ncache.ctx,
+            ncache.query,
+            np.arange(0, 12, dtype=np.int64),
+            np.arange(12, 16, dtype=np.int64),
+            sim_threshold=0.30 if smode == "splade_local" else 0.70,
+        )
+        assert res.n_clusters_kept >= 2, f"Expected >=2 numeric clusters in {smode}, got {res.n_clusters_kept}"

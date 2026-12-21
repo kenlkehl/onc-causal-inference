@@ -89,6 +89,7 @@ _V3_BLOCK_ORDER: tuple[str, ...] = (
     "text_embed_sem",
     "text_embed_drift",
     "text_svd",
+    "text_splade_sparse",
     "text_temporal",
     "text_lexical",
     "cadence",

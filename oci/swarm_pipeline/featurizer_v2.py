@@ -3642,11 +3642,13 @@ class MultimodalLongitudinalFeaturizerV2:
         self._tn_key_base_col: list[int] = []
         self._tn_feat_names: list[str] = []
 
-        # Blocks 4-5: optional frozen neural clinical embeddings
+        # Blocks 4-5 (+ optional high-dim sparse neural block): frozen neural clinical embeddings
         self._embed_fitted_provider: Any = None
         self._embed_fitted_lightweight: _LightweightNoteEmbedAdapter | None = None
         self._embed_sem_feat_names: list[str] = []
         self._embed_drift_feat_names: list[str] = []
+        self._embed_sparse_block_name: str | None = None
+        self._embed_sparse_feat_names: list[str] = []
 
         # Blocks 6-8: text_svd, text_temporal, text_lexical
         self._text_active: bool = False
@@ -3978,7 +3980,13 @@ class MultimodalLongitudinalFeaturizerV2:
         if self.note_embedder is None or (histories is None and neural_batch is None):
             self._embed_sem_feat_names = []
             self._embed_drift_feat_names = []
-            return np.zeros((n, 0), dtype=np.float64), np.zeros((n, 0), dtype=np.float64)
+            self._embed_sparse_block_name = None
+            self._embed_sparse_feat_names = []
+            return (
+                np.zeros((n, 0), dtype=np.float64),
+                np.zeros((n, 0), dtype=np.float64),
+                None,
+            )
 
         if _is_full_embedder_provider(self.note_embedder):
             prov = self.note_embedder.clone()
@@ -3988,9 +3996,19 @@ class MultimodalLongitudinalFeaturizerV2:
             self._embed_fitted_provider = prov
             self._embed_sem_feat_names = list(bf_e.feature_names[b_sem])
             self._embed_drift_feat_names = list(bf_e.feature_names[b_drift])
+            Z_sp: np.ndarray | None = None
+            if len(prov.block_order) >= 3:
+                b_sp = prov.block_order[2]
+                self._embed_sparse_block_name = str(b_sp)
+                self._embed_sparse_feat_names = list(bf_e.feature_names[b_sp])
+                Z_sp = np.ascontiguousarray(bf_e.blocks[b_sp], dtype=np.float64)
+            else:
+                self._embed_sparse_block_name = None
+                self._embed_sparse_feat_names = []
             return (
                 np.ascontiguousarray(bf_e.blocks[b_sem], dtype=np.float64),
                 np.ascontiguousarray(bf_e.blocks[b_drift], dtype=np.float64),
+                Z_sp,
             )
 
         adapter = _LightweightNoteEmbedAdapter(
@@ -4010,7 +4028,9 @@ class MultimodalLongitudinalFeaturizerV2:
         self._embed_fitted_lightweight = adapter
         self._embed_sem_feat_names = list(adapter.sem_feat_names)
         self._embed_drift_feat_names = list(adapter.drift_feat_names)
-        return Z_sem, Z_drift
+        self._embed_sparse_block_name = None
+        self._embed_sparse_feat_names = []
+        return Z_sem, Z_drift, None
 
     def _transform_neural_blocks(
         self,
@@ -4018,7 +4038,7 @@ class MultimodalLongitudinalFeaturizerV2:
         n: int,
         *,
         neural_batch: Any = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         if self._embed_fitted_provider is not None:
             inp = neural_batch if neural_batch is not None else histories
             bf_e = self._embed_fitted_provider.transform(inp, n_rows_fallback=n)
@@ -4026,9 +4046,13 @@ class MultimodalLongitudinalFeaturizerV2:
                 self._embed_fitted_provider.block_order[0],
                 self._embed_fitted_provider.block_order[1],
             )
+            Z_sp: np.ndarray | None = None
+            if self._embed_sparse_block_name is not None and self._embed_sparse_block_name in bf_e.blocks:
+                Z_sp = np.ascontiguousarray(bf_e.blocks[self._embed_sparse_block_name], dtype=np.float64)
             return (
                 np.ascontiguousarray(bf_e.blocks[b_sem], dtype=np.float64),
                 np.ascontiguousarray(bf_e.blocks[b_drift], dtype=np.float64),
+                Z_sp,
             )
         if self._embed_fitted_lightweight is not None:
             batch = (
@@ -4036,8 +4060,9 @@ class MultimodalLongitudinalFeaturizerV2:
                 if isinstance(neural_batch, _LightweightEmbedBatch)
                 else self._embed_fitted_lightweight.embed_histories(histories, n_fallback=n)
             )
-            return self._embed_fitted_lightweight.transform_batch(batch)
-        return np.zeros((n, 0), dtype=np.float64), np.zeros((n, 0), dtype=np.float64)
+            Z_sem, Z_drift = self._embed_fitted_lightweight.transform_batch(batch)
+            return Z_sem, Z_drift, None
+        return np.zeros((n, 0), dtype=np.float64), np.zeros((n, 0), dtype=np.float64), None
 
     def _fit_and_transform_internal(
         self,
@@ -4317,8 +4342,8 @@ class MultimodalLongitudinalFeaturizerV2:
             Z_tn = np.zeros((n, 0), dtype=np.float64)
             self._tn_feat_names = []
 
-        # --- Blocks 4 & 5: text_embed_sem, text_embed_drift (optional frozen neural) ---
-        Z_emb_sem, Z_emb_drift = self._fit_neural_blocks(
+        # --- Blocks 4 & 5 (+ optional high-dim sparse): text_embed_sem, text_embed_drift ---
+        Z_emb_sem, Z_emb_drift, Z_emb_sparse = self._fit_neural_blocks(
             histories if self._has_histories else None,
             n,
             neural_batch=_neural_batch,
@@ -4633,7 +4658,8 @@ class MultimodalLongitudinalFeaturizerV2:
 
         self._fitted = True
         return self._pack_blocks(
-            Z_manual, Z_ts, Z_tn, Z_emb_sem, Z_emb_drift, Z_svd, Z_temp, Z_lex, Z_cad
+            Z_manual, Z_ts, Z_tn, Z_emb_sem, Z_emb_drift, Z_svd, Z_temp, Z_lex, Z_cad,
+            Z_emb_sparse=Z_emb_sparse,
         )
 
     def _pack_blocks(
@@ -4647,6 +4673,8 @@ class MultimodalLongitudinalFeaturizerV2:
         Z_temp: np.ndarray,
         Z_lex: np.ndarray,
         Z_cad: np.ndarray,
+        *,
+        Z_emb_sparse: np.ndarray | None = None,
     ) -> BlockFeaturesV2:
         blocks = {
             "manual": np.ascontiguousarray(Z_manual, dtype=np.float64),
@@ -4670,19 +4698,38 @@ class MultimodalLongitudinalFeaturizerV2:
             "text_lexical": list(self._lex_feat_names),
             "cadence": list(self._cad_feat_names),
         }
+        block_order = CANONICAL_BLOCK_ORDER_V2
+        highdim_blocks = HIGHDIM_BLOCKS_V2
+        if self._embed_sparse_block_name is not None and Z_emb_sparse is not None:
+            sp_nm = self._embed_sparse_block_name
+            blocks[sp_nm] = np.ascontiguousarray(Z_emb_sparse, dtype=np.float64)
+            fnames[sp_nm] = list(self._embed_sparse_feat_names)
+            block_order = (
+                "manual",
+                "longitudinal_ts",
+                "text_numeric",
+                "text_embed_sem",
+                "text_embed_drift",
+                "text_svd",
+                sp_nm,
+                "text_temporal",
+                "text_lexical",
+                "cadence",
+            )
+            highdim_blocks = (sp_nm,) + HIGHDIM_BLOCKS_V2
         meta = dict(self._manual_metadata)
         meta["ts_channels"] = tuple(self._ts_channels)
         meta["text_numeric_keys"] = tuple(k for k, _ in self._text_num_keys)
         meta["note_types"] = tuple(self._note_types)
         meta["recency_taus"] = self.recency_taus
         meta["compact_blocks"] = COMPACT_BLOCKS_V2
-        meta["highdim_blocks"] = HIGHDIM_BLOCKS_V2
+        meta["highdim_blocks"] = highdim_blocks
         meta["cadence_blocks"] = CADENCE_BLOCKS_V2
         meta["has_note_embedder"] = self.note_embedder is not None
         return BlockFeaturesV2(
             blocks=blocks,
             feature_names=fnames,
-            block_order=CANONICAL_BLOCK_ORDER_V2,
+            block_order=block_order,
             metadata=meta,
         )
 
@@ -4803,8 +4850,8 @@ class MultimodalLongitudinalFeaturizerV2:
         else:
             Z_tn = np.zeros((n, 0), dtype=np.float64)
 
-        # Blocks 4 & 5: neural clinical embeddings
-        Z_emb_sem, Z_emb_drift = self._transform_neural_blocks(
+        # Blocks 4 & 5 (+ optional high-dim sparse): neural clinical embeddings
+        Z_emb_sem, Z_emb_drift, Z_emb_sparse = self._transform_neural_blocks(
             histories, n, neural_batch=_neural_batch
         )
 
@@ -4920,7 +4967,8 @@ class MultimodalLongitudinalFeaturizerV2:
             Z_cad = np.zeros((n, 0), dtype=np.float64)
 
         return self._pack_blocks(
-            Z_manual, Z_ts, Z_tn, Z_emb_sem, Z_emb_drift, Z_svd, Z_temp, Z_lex, Z_cad
+            Z_manual, Z_ts, Z_tn, Z_emb_sem, Z_emb_drift, Z_svd, Z_temp, Z_lex, Z_cad,
+            Z_emb_sparse=Z_emb_sparse,
         )
 
     def transform(
