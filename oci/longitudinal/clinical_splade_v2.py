@@ -174,7 +174,7 @@ class ClinicalSpladeV2Config:
 
 # Purely general English syntactic triggers (NegEx / ConText style; zero disease/symptom words).
 _HARD_CLAUSE_SPLIT_RE = re.compile(r"(?:\n+|;\s*|\|\s*|(?<!\d)\.(?:\s+|$))")
-_WORD_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'/][A-Za-z0-9]+)*|[?,:;]")
+_WORD_SPAN_RE = re.compile(r"\([+-]\)|[A-Za-z0-9]+(?:[-'/][A-Za-z0-9]+)*|[?,:;]")
 
 _NEUTRAL_SUBJECT_WORDS: frozenset[str] = frozenset(
     {
@@ -233,7 +233,22 @@ _CONTRAST_MEDIA_WORDS: frozenset[str] = frozenset({"iv", "intravenous", "oral", 
 
 # Multi-word cue patterns matched over normalized lower-case token sequence
 _MULTI_WORD_CUES: tuple[tuple[tuple[str, ...], str], ...] = (
-    # Uncertainty multi-word cues first (e.g. "cannot rule out" is UNCERTAIN, not negated!)
+    # Stability / absence-of-change phrases -> abstain (NOT negation of the underlying finding!)
+    (("no", "interval", "change", "in"), "pre_abstain"),
+    (("no", "interval", "change", "of"), "pre_abstain"),
+    (("no", "change", "in"), "pre_abstain"),
+    (("no", "change", "of"), "pre_abstain"),
+    (("no", "worsening", "of"), "pre_abstain"),
+    (("no", "worsening", "in"), "pre_abstain"),
+    (("no", "progression", "of"), "pre_abstain"),
+    (("no", "increase", "in"), "pre_abstain"),
+    (("no", "significant", "change", "in"), "pre_abstain"),
+    # Post-target uncertainty ("Y cannot be ruled out" / "Y cannot be excluded")
+    (("cannot", "be", "ruled", "out"), "post_unc"),
+    (("can", "not", "be", "ruled", "out"), "post_unc"),
+    (("cannot", "be", "excluded"), "post_unc"),
+    (("can", "not", "be", "excluded"), "post_unc"),
+    # Uncertainty multi-word cues (e.g. "cannot rule out" is UNCERTAIN, not negated!)
     (("cannot", "rule", "out"), "pre_unc"),
     (("can", "not", "rule", "out"), "pre_unc"),
     (("unable", "to", "rule", "out"), "pre_unc"),
@@ -260,6 +275,9 @@ _MULTI_WORD_CUES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("may", "be"), "pre_unc"),
     (("might", "be"), "pre_unc"),
     (("could", "be"), "pre_unc"),
+    (("may", "have"), "pre_unc"),
+    (("might", "have"), "pre_unc"),
+    (("could", "have"), "pre_unc"),
     (("may", "suggest"), "pre_unc"),
     # Negation multi-word cues
     (("no", "evidence", "of"), "pre_neg"),
@@ -343,9 +361,45 @@ def _label_clause_word_spans(clause_text: str, base_offset: int) -> list[tuple[i
             i += 1
             continue
 
+        # Signed ROS markers: "X (+)" -> AFFIRMED, "Y (-)" -> NEGATED
+        if w in ("(+)", "(-)"):
+            is_cue[i] = True
+            labels[i] = -100
+            tgt_lab = POLARITY_AFFIRMED if w == "(+)" else POLARITY_NEGATED
+            for j in range(seg_start, i):
+                if not is_cue[j] and not is_delim[j] and words[j] not in _NEUTRAL_SUBJECT_WORDS:
+                    labels[j] = tgt_lab
+            state = POLARITY_AFFIRMED
+            seg_start = i + 1
+            i += 1
+            continue
+
         if w == ":":
             is_delim[i] = True
             labels[i] = -100
+            # Check post-colon yes/no answers ("X: yes", "Y: no") BEFORE header checks
+            if i + 1 < n_w and words[i + 1] in ("yes", "no", "present", "absent", "positive", "negative"):
+                ans_w = words[i + 1]
+                is_val_end = (i + 2 == n_w) or (words[i + 2] in (",", "and", "but"))
+                has_prev_c = any(
+                    (not is_cue[j] and not is_delim[j] and words[j] not in _NEUTRAL_SUBJECT_WORDS)
+                    for j in range(seg_start, i)
+                )
+                if is_val_end and has_prev_c:
+                    is_cue[i + 1] = True
+                    labels[i + 1] = -100
+                    tgt_lab = (
+                        POLARITY_AFFIRMED
+                        if ans_w in ("yes", "present", "positive")
+                        else POLARITY_NEGATED
+                    )
+                    for j in range(seg_start, i):
+                        if not is_cue[j] and not is_delim[j] and words[j] not in _NEUTRAL_SUBJECT_WORDS:
+                            labels[j] = tgt_lab
+                    state = POLARITY_AFFIRMED
+                    seg_start = i + 2
+                    i += 2
+                    continue
             # Check header word immediately before ":" ("Absent: Y", "Present: X", "Pending: Z")
             if i > 0:
                 prev_w = words[i - 1]
@@ -371,15 +425,25 @@ def _label_clause_word_spans(clause_text: str, base_offset: int) -> list[tuple[i
             is_delim[i] = True
             labels[i] = -100
             # Comma does NOT cancel "denies a, b, and c", UNLESS followed by an explicit new
-            # contrastive/affirmative/uncertainty/negation clause starter.
+            # contrastive/affirmative/uncertainty/negation clause starter or elliptical "not".
             if i + 1 < n_w and (
                 words[i + 1] in _CONTRAST_TERMINATORS
                 or words[i + 1] in _AFF_REASSERT_WORDS
                 or words[i + 1] in _PRE_UNC_SINGLE
                 or words[i + 1] in _PRE_NEG_SINGLE
+                or words[i + 1] == "not"
             ):
                 state = POLARITY_AFFIRMED
                 seg_start = i + 1
+            i += 1
+            continue
+
+        # Elliptical negation ("but not Y", ", not Y"): standalone "not" right after boundary
+        if w == "not" and (i == seg_start) and i > 0 and words[i - 1] in (",", "but", "however", "yet", "while"):
+            is_cue[i] = True
+            labels[i] = -100
+            state = POLARITY_NEGATED
+            seg_start = i + 1
             i += 1
             continue
 
@@ -403,7 +467,16 @@ def _label_clause_word_spans(clause_text: str, base_offset: int) -> list[tuple[i
             for k in range(i, i + matched_len):
                 is_cue[k] = True
                 labels[k] = -100
-            if matched_kind == "pre_unc":
+            if matched_kind == "pre_abstain":
+                state = -100
+                seg_start = i + matched_len
+            elif matched_kind == "post_unc":
+                for j in range(seg_start, i):
+                    if not is_cue[j] and not is_delim[j] and words[j] not in _NEUTRAL_SUBJECT_WORDS:
+                        labels[j] = POLARITY_UNCERTAIN if labels[j] == POLARITY_AFFIRMED else -100
+                state = POLARITY_AFFIRMED
+                seg_start = i + matched_len
+            elif matched_kind == "pre_unc":
                 # If already negated (e.g. "no suspicious ..."), abstain on ambiguous double scope
                 state = -100 if state == POLARITY_NEGATED else POLARITY_UNCERTAIN
                 seg_start = i + matched_len
@@ -915,18 +988,60 @@ def _find_contained_sentence_indices(
     return in_sent, in_win
 
 
+def _verify_curated_manifest_for_cfg(cdir: Path, m: dict[str, Any], cfg: ClinicalSpladeV2Config) -> bool:
+    """Strictly verify cached curated corpus matches source, config, quotas, and shard SHA-256 digests."""
+    try:
+        fmt_v = int(m.get("format_version", 0))
+    except (TypeError, ValueError):
+        return False
+    if fmt_v != CURATED_V2_FORMAT_VERSION:
+        return False
+    if m.get("overlap_audit", {}).get("all_zero_verified") is not True:
+        return False
+    if str(m.get("source_parquet", "")) != str(cfg.parquet):
+        return False
+    if int(m.get("seed", -1)) != int(cfg.seed):
+        return False
+    if int(m.get("sentence_max_length", -1)) != int(cfg.sentence_max_length):
+        return False
+    if int(m.get("window_max_length", -1)) != int(cfg.window_max_length):
+        return False
+    counts = m.get("counts", {})
+    expected_q = {
+        "train": (int(cfg.train_sentences), int(cfg.train_windows)),
+        "val": (int(cfg.val_sentences), int(cfg.val_windows)),
+        "test": (int(cfg.test_sentences), int(cfg.test_windows)),
+    }
+    for part, (ns_exp, nw_exp) in expected_q.items():
+        pc = counts.get(part, {})
+        if int(pc.get("n_sentences", -1)) != ns_exp or int(pc.get("n_windows", -1)) != nw_exp:
+            return False
+    shard_hashes = m.get("shard_sha256", {})
+    if not isinstance(shard_hashes, dict) or not shard_hashes:
+        return False
+    for fname, exp_sha in shard_hashes.items():
+        sp = cdir / str(fname)
+        if not sp.is_file():
+            return False
+        h = hashlib.sha256()
+        with sp.open("rb") as fh:
+            for blk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(blk)
+        if h.hexdigest() != str(exp_sha):
+            return False
+    return True
+
+
 def curate_grouped_corpus(cfg: ClinicalSpladeV2Config, *, overwrite: bool = False) -> Path:
     """Curate strictly patient-disjoint train/val/test sentences & single-note windows with verified 0 overlap."""
     cdir = Path(cfg.curated_dir)
     manifest_p = cdir / "manifest.json"
     if (not overwrite) and manifest_p.exists():
         m = json.loads(manifest_p.read_text(encoding="utf-8"))
-        if (
-            int(m.get("format_version", 0)) == CURATED_V2_FORMAT_VERSION
-            and m.get("overlap_audit", {}).get("all_zero_verified") is True
-        ):
+        if _verify_curated_manifest_for_cfg(cdir, m, cfg):
             LOGGER.info("Reusing verified zero-overlap grouped corpus at %s (sig=%s)", cdir, m.get("signature"))
             return cdir
+        LOGGER.warning("Existing manifest at %s does not match requested config/shards; regenerating.", cdir)
 
     cdir.mkdir(parents=True, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model, local_files_only=True, use_fast=True)
@@ -1658,7 +1773,8 @@ def _make_v2_sentence_collator(
     mask_id = int(tokenizer.mask_token_id)
 
     def collate(batch: list[tuple[str, int, str, np.ndarray]]) -> dict[str, Any]:
-        rng = random.Random(hash((batch[0][0][:32], len(batch), is_train)))
+        seed_payload = f"{cfg.seed}|{int(is_train)}|{len(batch)}|{batch[0][0][:64]}".encode("utf-8", errors="replace")
+        rng = random.Random(int.from_bytes(hashlib.sha256(seed_payload).digest()[:8], "big"))
         texts = [b[0] for b in batch]
         purities = torch.tensor([b[1] for b in batch], dtype=torch.long)
         teacher_embs = torch.from_numpy(np.stack([b[3] for b in batch], axis=0))
@@ -1795,16 +1911,28 @@ def _make_v2_sentence_collator(
                 mix_spans.append(comp_sp)
                 mix_comp_entries.append([(p_i, -1) for p_i, _, _ in picks])
 
+            mix_max_len = min(96, cfg.sentence_max_length + 32)
             m_ids, m_attn, _, m_tok_labs = _encode_with_token_labels(
-                mix_texts, tokenizer, min(96, cfg.sentence_max_length + 32), explicit_spans=mix_spans
+                mix_texts, tokenizer, mix_max_len, explicit_spans=mix_spans
             )
+            # Align compositional targets strictly to spans visible within mix_max_len (no truncated target leakage)
+            enc_offs = tokenizer(
+                mix_texts,
+                padding=False,
+                truncation=True,
+                max_length=mix_max_len,
+                return_offsets_mapping=True,
+            )["offset_mapping"]
             # Pack component indices & optional channel-shift codes padded with -1 (max 3 components per composed example)
             comp_idx_t = torch.full((len(mix_texts), 3), -1, dtype=torch.long)
             comp_shift_t = torch.full((len(mix_texts), 3), -1, dtype=torch.long)
-            for row_i, entries in enumerate(mix_comp_entries):
-                for c_i, (v_i, s_pol) in enumerate(entries[:3]):
-                    comp_idx_t[row_i, c_i] = int(v_i)
-                    comp_shift_t[row_i, c_i] = int(s_pol)
+            for row_i, (entries, spans_r, offs_r) in enumerate(zip(mix_comp_entries, mix_spans, enc_offs)):
+                vis_end = max((int(e) for _, e in offs_r), default=0)
+                for c_i, ((v_i, s_pol), (ss, se, _)) in enumerate(zip(entries[:3], spans_r[:3])):
+                    # Keep component only if its span is predominantly visible inside the encoded window
+                    if vis_end >= se or (vis_end > ss and (vis_end - ss) >= 0.75 * max(se - ss, 1)):
+                        comp_idx_t[row_i, c_i] = int(v_i)
+                        comp_shift_t[row_i, c_i] = int(s_pol)
             out["mix_input_ids"] = m_ids
             out["mix_attention_mask"] = m_attn
             out["mix_tok_labels"] = m_tok_labs
@@ -2154,6 +2282,11 @@ def train_clinical_splade_v2(cfg: ClinicalSpladeV2Config) -> Path:
     vocab_path = wdir / "pruned_vocab.json"
     vocab_payload = json.loads(vocab_path.read_text(encoding="utf-8"))
     assert vocab_payload.get("train_only_fitted") is True, "pruned_vocab.json must be train-only fitted!"
+    teacher_meta_path = wdir / "teacher_v2_meta.json"
+    if not teacher_meta_path.exists():
+        raise FileNotFoundError(f"Missing verified teacher metadata at {teacher_meta_path}")
+    teacher_meta = json.loads(teacher_meta_path.read_text(encoding="utf-8"))
+    assert teacher_meta.get("train_only_centered") is True, "teacher_v2_meta.json must be train-only centered!"
 
     tr_npy = wdir / "teacher_train_fp16.npy"
     va_npy = wdir / "teacher_val_fp16.npy"
@@ -2164,6 +2297,23 @@ def train_clinical_splade_v2(cfg: ClinicalSpladeV2Config) -> Path:
     va_texts, va_pur, va_flips, _ = load_partition_sentences(cfg.curated_dir, "val")
     te_texts, te_pur, te_flips, _ = load_partition_sentences(cfg.curated_dir, "test")
     assert manifest.get("overlap_audit", {}).get("all_zero_verified") is True, "Curated v2 must pass zero-overlap audit!"
+    c_sig = str(manifest.get("signature", ""))
+    if str(vocab_payload.get("corpus_signature", "")) != c_sig:
+        raise ValueError(
+            f"pruned_vocab.json corpus_signature={vocab_payload.get('corpus_signature')!r} != manifest {c_sig!r}"
+        )
+    if str(vocab_payload.get("base_model", "")) != str(cfg.base_model):
+        raise ValueError(
+            f"pruned_vocab.json base_model={vocab_payload.get('base_model')!r} != cfg.base_model {cfg.base_model!r}"
+        )
+    if str(teacher_meta.get("corpus_signature", "")) != c_sig:
+        raise ValueError(
+            f"teacher_v2_meta.json corpus_signature={teacher_meta.get('corpus_signature')!r} != manifest {c_sig!r}"
+        )
+    if str(teacher_meta.get("teacher_model", "")) != str(cfg.teacher_model):
+        raise ValueError(
+            f"teacher_v2_meta.json teacher_model={teacher_meta.get('teacher_model')!r} != cfg {cfg.teacher_model!r}"
+        )
 
     tr_wins = load_partition_windows(cfg.curated_dir, "train")
     va_wins = load_partition_windows(cfg.curated_dir, "val")
@@ -2172,6 +2322,11 @@ def train_clinical_splade_v2(cfg: ClinicalSpladeV2Config) -> Path:
     tr_tea = np.load(tr_npy)
     va_tea = np.load(va_npy)
     te_tea = np.load(te_npy)
+    if tr_tea.shape[0] != len(tr_texts) or va_tea.shape[0] != len(va_texts) or te_tea.shape[0] != len(te_texts):
+        raise ValueError(
+            f"Teacher array row count mismatch: train={tr_tea.shape[0]}/{len(tr_texts)}, "
+            f"val={va_tea.shape[0]}/{len(va_texts)}, test={te_tea.shape[0]}/{len(te_texts)}"
+        )
 
     tr_sent_ds = _V2SentenceDataset(tr_texts, tr_pur, tr_flips, tr_tea)
     va_sent_ds = _V2SentenceDataset(va_texts, va_pur, va_flips, va_tea)

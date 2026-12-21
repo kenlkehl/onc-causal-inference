@@ -129,11 +129,17 @@ _SUPERSCRIPT_MAP = str.maketrans(
     "0123456789+-",
 )
 _SUP_EXP_RE = r"(?:(?:\^|\*\*|\*)\s*([+-]?\d+)|([\u207a\u207b]?[\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079]+))"
+_COMPOUND_DENOM_RE = (
+    r"(?:hr|hrs|hour|hours|h|min|mins|sec|secs|s|day|days|d|wk|wks|week|weeks|"
+    r"mo|mos|month|months|yr|yrs|year|years|kg|g|gm|mg|ug|mcg|\u00b5g|\u03bcg|ng|pg|"
+    r"l|dl|ml|ul|mcl|\u00b5l|\u03bcl|mm|cm|m|m2|m\^2|mm2|mm3|cm2|cm3|dose|cycle)"
+)
 _SCI_COUNT_VOL_RE = re.compile(
     rf"^\s*(?:[xX\u00d7*]\s*)?10\s*{_SUP_EXP_RE}\s*(?:cells\s*)?(?:/\s*|per\s+)"
-    r"(uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3|L|l)\b(?!(?:\s*/|\s+per\b))"
+    rf"(uL|ul|mcL|mcl|\u00b5L|\u03bcL|\u00b5l|\u03bcl|mm3|mm\^3|mm\u00b3|L|l)\b(?!(?:/[A-Za-z]|\s+/\s*{_COMPOUND_DENOM_RE}\b|\s+per\b))"
 )
-_NO_TRAIL_DIV = r"(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3))"
+_NO_TRAIL_DIV = rf"(?!(?:/[A-Za-z]|\s+/\s*{_COMPOUND_DENOM_RE}\b|\s+per\b|\^|\u00b2|\u00b3))"
+_NO_TRAIL_LEN = rf"(?!(?:/[A-Za-z]|\s+/\s*{_COMPOUND_DENOM_RE}\b|\s+per\b|\^|\u00b2|\u00b3|[23]\b))"
 _VOL_UL_PAT = r"(?:uL|mcL|\u00b5L|\u03bcL|mm3|mm\^3|mm\u00b3)"
 _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     # Count density -> canonical "/uL"
@@ -167,9 +173,9 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     # Percent -> canonical "%"
     (re.compile(rf"^\s*(?:%|percent\b|pct\b){_NO_TRAIL_DIV}", re.I), "percent", 1.0, "%"),
     # Length -> canonical "cm" (whole-unit guard blocks cm2, mm^2, mm/hr, etc.)
-    (re.compile(r"^\s*mm\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))", re.I), "length", 0.1, "cm"),
-    (re.compile(r"^\s*cm\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))", re.I), "length", 1.0, "cm"),
-    (re.compile(r"^\s*m\b(?!(?:\s*/|\s+per\b|\^|\u00b2|\u00b3|[23]\b))"), "length", 100.0, "cm"),
+    (re.compile(rf"^\s*mm\b{_NO_TRAIL_LEN}", re.I), "length", 0.1, "cm"),
+    (re.compile(rf"^\s*cm\b{_NO_TRAIL_LEN}", re.I), "length", 1.0, "cm"),
+    (re.compile(rf"^\s*m\b{_NO_TRAIL_LEN}"), "length", 100.0, "cm"),
     # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard blocks mg/kg/day)
     (re.compile(rf"^\s*kg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
     (re.compile(rf"^\s*lbs?\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
@@ -379,6 +385,129 @@ class _ParsedSpanMention:
     canonical_value: float
     unit_family: str
     canonical_unit: str
+    comparator: str = "="
+
+
+_UNIT_LIKE_SLASH_DENOMS: frozenset[str] = frozenset(
+    {
+        "l", "dl", "ml", "ul", "µl", "μl", "mm3", "mm2", "m2", "kg", "g", "mg", "ug", "ng", "pg",
+        "hr", "h", "min", "sec", "s", "day", "d", "wk", "yr", "mo",
+    }
+)
+
+_PARALLEL_SLASH_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])"
+    r"([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*)?(?:/[A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*)?){1,3})"
+    r"\s*(?:[:=]\s*|\s+)"
+    r"((?:\d+(?:,\d{3})*(?:\.\d+)?)(?:/(?:\d+(?:,\d{3})*(?:\.\d+)?)){1,3})"
+    r"(?![A-Za-z0-9_/])"
+)
+
+
+def _expand_parallel_slash_pairs(text: str) -> str:
+    """Expand unambiguous parallel slash lists ('L1/L2 v1/v2 [unit]' -> 'L1 v1 [unit], L2 v2 [unit]').
+
+    Strictly syntactic (ZERO hardcoded clinical/lab names): requires distinct alphabetic labels,
+    non-unit slash terms, and exact k-to-k count match between labels and values (k in 2..4).
+    """
+    if not text or "/" not in text:
+        return text
+    out_parts: list[str] = []
+    cursor = 0
+    changed = False
+    for m in _PARALLEL_SLASH_PAIR_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        raw_labels = [s.strip() for s in m.group(1).split("/")]
+        raw_vals = [s.strip() for s in m.group(2).split("/")]
+        k = len(raw_labels)
+        if k < 2 or k != len(raw_vals):
+            continue
+        low_labels = [s.lower() for s in raw_labels]
+        if len(set(low_labels)) != k:
+            continue
+        # Reject physical compound units mistaken for labels (e.g., "mg/dL 5/10" or "cells/uL")
+        if any(lb in _UNIT_LIKE_SLASH_DENOMS for lb in low_labels[1:]):
+            continue
+        # Check optional shared trailing physical unit right after the last value
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        has_unit = unit_fam not in ("unknown", "overflow")
+        raw_unit_str = text[m.end() : unit_end].strip() if has_unit else ""
+        span_end = unit_end if has_unit else m.end()
+
+        expanded_items = [
+            f"{lb} {vl} {raw_unit_str}".strip() if raw_unit_str else f"{lb} {vl}"
+            for lb, vl in zip(raw_labels, raw_vals)
+        ]
+        out_parts.append(text[cursor : m.start()])
+        out_parts.append(", ".join(expanded_items))
+        cursor = span_end
+        changed = True
+    if not changed:
+        return text
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
+
+
+_SHARED_HEAD_UNIT_LIST_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])"
+    r"([A-Za-z][A-Za-z0-9_-]*\s+([A-Za-z]{3,}))"
+    r"\s*(?:[:=]\s*|\s+)"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"(\s*(?:,|and)\s+)"
+    r"([A-Za-z][A-Za-z0-9_-]*\s+\2)"
+    r"\s*(?:[:=]\s*|\s+)"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"(?![A-Za-z0-9_/])",
+    re.IGNORECASE,
+)
+
+
+def _propagate_shared_head_trailing_unit(text: str) -> str:
+    """Propagate a trailing physical unit across parallel phrases sharing the same head noun.
+
+    Example: ``'left lesion 20, right lesion 25 mm'`` -> ``'left lesion 20 mm, right lesion 25 mm'``.
+    Strictly syntactic (ZERO clinical lexicon): requires identical trailing alphabetic head noun
+    (len >= 3) on both labels and no unit already present on the first value; never touches
+    heterogeneous pairs like ``'ECOG 1, Hgb 12.1 g/dL'`` or ``'Grade 2, lesion 15 mm'``.
+    """
+    if not text:
+        return text
+    out_parts: list[str] = []
+    cursor = 0
+    changed = False
+    for m in _SHARED_HEAD_UNIT_LIST_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        if unit_fam in ("unknown", "overflow"):
+            continue
+        raw_unit = text[m.end() : unit_end].strip()
+        if not raw_unit:
+            continue
+        lbl1, val1, sep, lbl2, val2 = m.group(1), m.group(3), m.group(4), m.group(5), m.group(6)
+        out_parts.append(text[cursor : m.start()])
+        out_parts.append(f"{lbl1} {val1} {raw_unit}{sep}{lbl2} {val2} {raw_unit}")
+        cursor = unit_end
+        changed = True
+    if not changed:
+        return text
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
+
+
+def _detect_preceding_comparator(raw: str, pos: int) -> tuple[str, int]:
+    """Return normalized comparator ('=', '<', '<=', '>', '>=') and start index immediately before pos."""
+    j = pos
+    while j > 0 and raw[j - 1] == " ":
+        j -= 1
+    if j >= 2 and raw[j - 2 : j] in ("<=", ">="):
+        return raw[j - 2 : j], j - 2
+    if j >= 1 and raw[j - 1] in ("<", ">", "\u2264", "\u2265"):
+        ch = raw[j - 1]
+        norm = "<=" if ch == "\u2264" else (">=" if ch == "\u2265" else ch)
+        return norm, j - 1
+    return "=", pos
 
 
 def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
@@ -433,6 +562,9 @@ def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
                 val = -val
                 span_start = ms - 1
 
+        # Detect explicit typed censoring comparator (<, <=, >, >=) immediately before the number
+        cmp_op, _cmp_start = _detect_preceding_comparator(raw, span_start)
+
         c_val = val * unit_mult
         if not math.isfinite(c_val):
             continue
@@ -446,6 +578,7 @@ def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
                 canonical_value=c_val,
                 unit_family=unit_fam,
                 canonical_unit=canon_unit,
+                comparator=cmp_op,
             )
         )
     return kept
@@ -457,14 +590,26 @@ def extract_masked_clause_mentions_with_units(
     mask_token: str = "[MASK]",
 ) -> tuple[str, tuple[float, ...], tuple[str, ...]]:
     """Extract canonicalized numeric measurements + unit families, replacing ``<num><unit>`` with ``[MASK]``."""
-    raw = str(clause or "").replace("\u2212", "-")
+    masked, vals, fams, _ = _extract_masked_clause_mentions_full(clause, mask_token=mask_token)
+    return masked, vals, fams
+
+
+def _extract_masked_clause_mentions_full(
+    clause: str,
+    *,
+    mask_token: str = "[MASK]",
+) -> tuple[str, tuple[float, ...], tuple[str, ...], tuple[str, ...]]:
+    """Extract canonicalized numeric measurements, unit families, and typed comparators."""
+    raw = _propagate_shared_head_trailing_unit(
+        _expand_parallel_slash_pairs(str(clause or "").replace("\u2212", "-"))
+    )
     if not raw:
-        return "", (), ()
+        return "", (), (), ()
     if mask_token and mask_token in raw:
         raw = raw.replace(mask_token, " ")
     kept = _find_clause_span_mentions(raw)
     if not kept:
-        return raw, (), ()
+        return raw, (), (), ()
 
     parts: list[str] = []
     cursor = 0
@@ -478,6 +623,7 @@ def extract_masked_clause_mentions_with_units(
         masked,
         tuple(sp.canonical_value for sp in kept),
         tuple(sp.unit_family for sp in kept),
+        tuple(sp.comparator for sp in kept),
     )
 
 
@@ -501,7 +647,9 @@ def canonicalize_note_units_text(text: str) -> str:
     """
     if not text:
         return ""
-    raw = str(text).replace("\u2212", "-")
+    raw = _propagate_shared_head_trailing_unit(
+        _expand_parallel_slash_pairs(str(text).replace("\u2212", "-"))
+    )
     if HTR_NUMBER_PATTERN.search(raw) is None:
         return raw
     kept = _find_clause_span_mentions(raw)
@@ -608,6 +756,7 @@ class RawPatientMention:
     note_day: float
     note_pos: float
     unit_family: str = "unknown"
+    comparator: str = "="
 
 
 def parse_patient_numeric_mentions(
@@ -667,12 +816,12 @@ def parse_patient_numeric_mentions(
             clause = _strip_clause_preserving_leading_minus(piece)
             if len(clause) < 3 or not any(ch.isalpha() for ch in clause) or not any(ch.isdigit() for ch in clause):
                 continue
-            masked, vals, fams = extract_masked_clause_mentions_with_units(
+            masked, vals, fams, cmps = _extract_masked_clause_mentions_full(
                 clause, mask_token=mask_token
             )
             if not vals:
                 continue
-            for s_i, (val, ufam) in enumerate(zip(vals, fams)):
+            for s_i, (val, ufam, cmp_op) in enumerate(zip(vals, fams, cmps)):
                 win_tpl, win_slot = _trim_local_window(
                     masked, s_i, mask_token=mask_token, max_words=max_window_words
                 )
@@ -684,6 +833,7 @@ def parse_patient_numeric_mentions(
                         note_day=day,
                         note_pos=note_pos,
                         unit_family=ufam,
+                        comparator=cmp_op,
                     )
                 )
                 if len(out) >= max_mentions_per_patient:
@@ -1217,7 +1367,11 @@ class NeuralNumericMentionEncoder:
             st_sub = len(sub_seqs_all)
             split_ok = False
             if n_slots_tpl >= 2:
-                raw_segs = [s.strip() for s in re.split(r"[,;|]+", tpl)]
+                # 1. Split on punctuation, slash, or coordinating conjunction ("and", "vs", "while")
+                raw_segs = [
+                    s.strip()
+                    for s in re.split(r"(?:[,;|/]+|\s+(?:and|vs\.?|versus|while)\s+)", tpl, flags=re.IGNORECASE)
+                ]
                 mask_segs = [s for s in raw_segs if self.mask_token in s]
                 if (
                     len(mask_segs) >= 2
@@ -1229,6 +1383,20 @@ class NeuralNumericMentionEncoder:
                         sq, sb = _encode_seq_with_slots(ms)
                         sub_seqs_all.append(sq)
                         sub_bounds_all.append(sb)
+                else:
+                    # 2. Space-separated left-labeled adjacent measurements ("ALT [MASK] AST [MASK]")
+                    parts_adj = tpl.split(self.mask_token)
+                    if (
+                        len(parts_adj) == n_slots_tpl + 1
+                        and all(re.search(r"[A-Za-z]", parts_adj[i]) for i in range(n_slots_tpl))
+                        and not re.search(r"[A-Za-z]", parts_adj[-1])
+                    ):
+                        split_ok = True
+                        for i_p in range(n_slots_tpl):
+                            seg_adj = f"{parts_adj[i_p].strip()} {self.mask_token}"
+                            sq, sb = _encode_seq_with_slots(seg_adj)
+                            sub_seqs_all.append(sq)
+                            sub_bounds_all.append(sb)
             if not split_ok:
                 sq, sb = _encode_seq_with_slots(tpl)
                 sub_seqs_all.append(sq)
@@ -1288,11 +1456,16 @@ class NeuralNumericMentionEncoder:
                                         lo = pos_j + 1
                                         break
                                 hi_lim = min(max(seq_len - 1, 2), next_m, mp + 4)
-                                hi = mp
-                                for pos_j in range(mp, hi_lim):
-                                    if pos_j < len(seq_list) and seq_list[pos_j] in sep_tok_ids:
-                                        break
-                                    hi = pos_j + 1
+                                # If a preceding label exists to the left of mp and another slot follows,
+                                # do NOT bleed rightward into the next slot's label!
+                                if lo < mp and s_i + 1 < len(mpos):
+                                    hi = mp
+                                else:
+                                    hi = mp
+                                    for pos_j in range(mp, hi_lim):
+                                        if pos_j < len(seq_list) and seq_list[pos_j] in sep_tok_ids:
+                                            break
+                                        hi = pos_j + 1
                                 if mp > lo:
                                     w_lo, w_hi = lo, min(hi, mp + 2)
                                     if mp < len(seq_list) and seq_list[mp] in sep_tok_ids:
@@ -1470,9 +1643,14 @@ class NeuralNumericMentionEncoder:
                 slots = tpl_to_slots.get(m.template)
                 if slots is None or m.slot_idx >= slots.shape[0]:
                     continue
-                valid_triples.add((m.template, m.slot_idx, m.unit_family))
+                ufam_key = (
+                    f"{m.unit_family}:cens_{'lt' if '<' in m.comparator else 'gt'}"
+                    if m.comparator != "="
+                    else m.unit_family
+                )
+                valid_triples.add((m.template, m.slot_idx, ufam_key))
                 kept_rows.append(
-                    (p_i, m.template, m.slot_idx, m.unit_family, m.value, m.note_day, m.note_pos)
+                    (p_i, m.template, m.slot_idx, ufam_key, m.value, m.note_day, m.note_pos)
                 )
 
         if not kept_rows:
@@ -1710,7 +1888,9 @@ def _slog1p(v: float) -> float:
 
 
 def _units_compatible(fam_a: str, fam_b: str) -> bool:
-    """Two known unit families must match; 'unknown' is checked by the signed-log scale guard."""
+    """Two known unit families must match; censored comparators never merge with exact or opposite direction."""
+    if ":cens_" in fam_a or ":cens_" in fam_b:
+        return fam_a == fam_b
     if fam_a == "unknown" or fam_b == "unknown":
         return True
     return fam_a == fam_b

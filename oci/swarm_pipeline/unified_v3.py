@@ -3396,40 +3396,50 @@ def _check_conditional_rmst_support_and_bounds(
             eva_sub: np.ndarray,
             source: str,
             *,
-            p_arm_cens: float,
+            p_arm_cens_ef: float,
             n_strata_tested: int,
-            min_n_leaf: int = 8,
+            min_n_ef: int = 8,
         ) -> None:
             nonlocal conditional_failed
             n_l = int(len(ta_sub))
-            if n_l < min_n_leaf:
+            if n_l < min_n_ef:
                 return
-            n_cens_l = int(np.sum((eva_sub == 0) & (ta_sub < 1.0 - 1e-12)))
-            # Require severe early-censoring dominance (>=85% and >=8 censored patients)
-            # AND statistically indisputable excess censoring over the arm marginal rate
-            # (Bonferroni-corrected exact binomial tail < 0.002 across tested strata),
-            # preventing small-cell random false abstentions on smooth survival studies.
-            if n_cens_l < max(min_n_leaf, int(math.ceil(0.85 * n_l))):
+            is_cens_l = (eva_sub == 0) & (ta_sub < 1.0 - 1e-12)
+            n_cens_l = int(np.sum(is_cens_l))
+            n_risk_l = int(np.sum(ta_sub >= 1.0 - 1e-12))
+            # Evaluate censoring support in the EVOLVING EVENT-FREE RISK SET (subjects who did
+            # not fail prior to H), distinguishing exhaustion by observed events (n_ef_l == 0 or
+            # tail_width == 0) from complete loss of remaining follow-up after early events!
+            n_ef_l = n_cens_l + n_risk_l
+            if n_ef_l < min_n_ef or n_cens_l == 0:
                 return
-            p_null = min(max(float(p_arm_cens), 1e-4), 0.85)
-            p_bonf = float(max(1, n_strata_tested)) * float(sp_stats.binom.sf(n_cens_l - 1, n_l, p_null))
+            km_lo_l, km_hi_l, g_l, _ = _compute_sharp_rmst_bounds(ta_sub, eva_sub, horizon=H)
+            tail_width_l = max(0.0, float(km_hi_l - km_lo_l))
+            if tail_width_l <= 1e-3 * H:
+                return
+            if n_cens_l < max(min_n_ef, int(math.ceil(0.85 * n_ef_l))):
+                return
+            p_null = min(max(float(p_arm_cens_ef), 1e-4), 0.85)
+            p_bonf = float(max(1, n_strata_tested)) * float(sp_stats.binom.sf(n_cens_l - 1, n_ef_l, p_null))
             if p_bonf >= 0.002:
                 return
-            _, _, g_l, _ = _compute_sharp_rmst_bounds(ta_sub, eva_sub, horizon=H)
-            n_risk_l = int(np.sum(ta_sub >= 1.0 - 1e-12))
             worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_l))
-            # Trigger on either G_KM(1-) < g_min_threshold OR complete loss of risk set at H
             risk_exhausted = bool(n_risk_l == 0)
             if g_l < g_min_threshold or risk_exhausted:
                 conditional_failed = True
+                t_max_l = float(np.max(ta_sub)) * H if n_l > 0 else 0.0
                 failed_leaf_info.append(
                     {
                         "arm": arm_v,
                         "source": source,
                         "n_leaf_oof": n_l,
+                        "n_event_free_oof": n_ef_l,
                         "n_cens_oof": n_cens_l,
                         "n_at_risk_h_oof": n_risk_l,
                         "g_km_h_minus_oof": float(g_l),
+                        "t_max_supported": t_max_l,
+                        "unidentified_rmst_width": tail_width_l,
+                        "pop_weight": float(n_l) / float(max(n, 1)),
                         "p_bonf": float(p_bonf),
                     }
                 )
@@ -3440,13 +3450,13 @@ def _check_conditional_rmst_support_and_bounds(
             n_a = len(idx_arm)
             y_cens_a = is_cens_before_h[idx_arm]
             n_cens_arm = int(np.sum(y_cens_a))
-            if n_cens_arm < 8 or n_a < 24 or np.unique(y_cens_a).size < 2:
+            n_risk_arm = int(np.sum(t_clip[idx_arm] >= 1.0 - 1e-12))
+            n_ef_arm = n_cens_arm + n_risk_arm
+            if n_cens_arm < 8 or n_a < 24 or n_ef_arm < 16 or n_risk_arm == 0:
                 continue
-            p_arm_c = float(n_cens_arm) / float(n_a)
+            p_arm_ef = float(n_cens_arm) / float(n_ef_arm)
 
-            # 2a. Direct exact low-cardinality stratum checks (1D and joint discrete cells when compact):
-            # catches small fully-censored subgroups (k=18, 20) and parity interactions (X1^X2^X3)
-            # deterministically with exact binomial multiplicity control.
+            # 2a. Direct exact low-cardinality stratum checks (1D and joint discrete cells when compact)
             lc_scan = low_card_cols[:32]
             n_1d_cells = sum(int(np.unique(np.round(Z_use[idx_arm, j], 6)).size) for j in lc_scan)
             for j in lc_scan:
@@ -3458,9 +3468,9 @@ def _check_conditional_rmst_support_and_bounds(
                         t_clip[idx_arm[sm]],
                         ev[idx_arm[sm]],
                         f"1d_col{j}",
-                        p_arm_cens=p_arm_c,
+                        p_arm_cens_ef=p_arm_ef,
                         n_strata_tested=max(1, n_1d_cells),
-                        min_n_leaf=8,
+                        min_n_ef=8,
                     )
 
             if 2 <= len(low_card_cols) <= 8:
@@ -3469,38 +3479,43 @@ def _check_conditional_rmst_support_and_bounds(
                 for loc_i in range(n_a):
                     key = tuple(float(v) for v in Z_lc[loc_i])
                     cell_map.setdefault(key, []).append(loc_i)
-                if len(cell_map) <= 32:
-                    min_cell = max(12, int(round(0.03 * n_a)))
-                    elig_cells = [loc_list for loc_list in cell_map.values() if len(loc_list) >= min_cell]
-                    for loc_list in elig_cells:
-                        loc_arr = np.asarray(loc_list, dtype=np.int64)
-                        _eval_stratum_support(
-                            arm_v,
-                            t_clip[idx_arm[loc_arr]],
-                            ev[idx_arm[loc_arr]],
-                            "joint_lowcard_cell",
-                            p_arm_cens=p_arm_c,
-                            n_strata_tested=max(1, len(cell_map)),
-                            min_n_leaf=min_cell,
-                        )
+                if len(cell_map) <= 64:
+                    min_cell_ef = max(8, int(round(0.03 * n_ef_arm)))
+                    for loc_list in cell_map.values():
+                        if len(loc_list) >= min_cell_ef:
+                            loc_arr = np.asarray(loc_list, dtype=np.int64)
+                            _eval_stratum_support(
+                                arm_v,
+                                t_clip[idx_arm[loc_arr]],
+                                ev[idx_arm[loc_arr]],
+                                "joint_lowcard_cell",
+                                p_arm_cens_ef=p_arm_ef,
+                                n_strata_tested=max(1, len(cell_map)),
+                                min_n_ef=min_cell_ef,
+                            )
 
-            # 2b. 2-fold cross-fitted depth-2 tree check for continuous covariates
+            # 2b. 2-fold cross-fitted depth-2 tree check for continuous covariates, fitted on the
+            #     EVENT-FREE RISK SET so early events never dilute follow-up-loss splits!
             rng_cf = np.random.default_rng(seed + 701 + arm_v)
             perm_a = rng_cf.permutation(n_a)
             half_a = n_a // 2
             folds_a = (perm_a[:half_a], perm_a[half_a:])
+            ef_mask_a = (ev[idx_arm] == 0) | (t_clip[idx_arm] >= 1.0 - 1e-12)
             for f_tr_loc, f_va_loc in ((folds_a[0], folds_a[1]), (folds_a[1], folds_a[0])):
-                n_ftr = len(f_tr_loc)
-                y_ftr = y_cens_a[f_tr_loc]
+                ef_tr_loc = f_tr_loc[ef_mask_a[f_tr_loc]]
+                n_ef_tr = len(ef_tr_loc)
+                if n_ef_tr < 16:
+                    continue
+                y_ftr = y_cens_a[ef_tr_loc]
                 if np.unique(y_ftr).size < 2:
                     continue
-                msl_a = max(6, int(round(0.03 * n_ftr)))
-                if 2 * msl_a > n_ftr:
+                msl_a = max(6, int(round(0.03 * n_ef_tr)))
+                if 2 * msl_a > n_ef_tr:
                     continue
                 clf = DecisionTreeClassifier(
                     max_depth=2, min_samples_leaf=msl_a, random_state=seed + 709 + arm_v
                 )
-                clf.fit(Z_use[idx_arm[f_tr_loc]], y_ftr)
+                clf.fit(Z_use[idx_arm[ef_tr_loc]], y_ftr)
                 va_idx = idx_arm[f_va_loc]
                 leaf_ids = clf.apply(Z_use[va_idx])
                 uniq_lids = np.unique(leaf_ids)
@@ -3511,10 +3526,10 @@ def _check_conditional_rmst_support_and_bounds(
                         arm_v,
                         ta_va[lm],
                         eva_va[lm],
-                        "tree_d2",
-                        p_arm_cens=p_arm_c,
+                        "tree_d2_ef",
+                        p_arm_cens_ef=p_arm_ef,
                         n_strata_tested=max(4, 2 * len(uniq_lids)),
-                        min_n_leaf=6,
+                        min_n_ef=6,
                     )
 
     support_failed = bool(marginal_failed or conditional_failed)
@@ -3536,8 +3551,8 @@ def _check_conditional_rmst_support_and_bounds(
     if not support_failed:
         return out
 
-    # 1. TRUE population assumption-free Manski (1990) RMST bounds (NO exchangeability assumption
-    #    on any learned shallow partition — provably valid under arbitrary confounding including parity!)
+    # 1. TRUE population assumption-free Manski (1990) RMST bounds (ALWAYS mathematically valid
+    #    under ZERO exchangeability or censoring-model assumptions).
     known_ev_or_h = (ev == 1) | (t_clip >= 1.0 - 1e-12)
     y_obs_lo = t_clip * H
     y_obs_hi = np.where(known_ev_or_h, t_clip * H, H)
@@ -3547,71 +3562,42 @@ def _check_conditional_rmst_support_and_bounds(
     m1_hi = float(np.mean(np.where(a_int == 1, y_obs_hi, H)))
     true_manski_ate = [float(m1_lo - m0_hi), float(m1_hi - m0_lo)]
 
-    # 2. Covariate-standardized conditional bounds — certified ONLY when within-stratum confounding
-    #    is resolved (checked against higher-capacity cross-fitted ExtraTrees; suppressed when unresolved!)
-    strata = np.zeros(n, dtype=np.int64)
-    unresolved_confounding = False
-    if Z_use is not None and n >= 24:
-        msl_all = max(10, int(round(0.05 * n)))
-        if 2 * msl_all <= n:
-            cols_y = [a_int.astype(np.float64), reached_end, t_clip]
-            Y_part = np.column_stack(
-                [
-                    (c - float(np.mean(c))) / max(float(np.std(c)), 1e-8)
-                    if float(np.std(c)) > 1e-8
-                    else np.zeros(n, dtype=np.float64)
-                    for c in cols_y
-                ]
-            )
-            tree_p = DecisionTreeRegressor(
-                max_depth=3, min_samples_leaf=msl_all, random_state=seed + 733
-            )
-            tree_p.fit(Z_use, Y_part)
-            strata = tree_p.apply(Z_use)
+    # 2. Exact-cell standardized RMST sensitivity bounds ONLY when Z_use resolves into exact
+    #    discrete design cells (zero within-cell covariate variation; <= 64 unique covariate tuples)
+    #    or when there are zero varying covariates. NEVER elevate an approximate shallow tree
+    #    partition to a certified identification bound (Astra 2026-12-21 §1.2).
+    exact_strata: np.ndarray | None = None
+    if Z_use is None:
+        exact_strata = np.zeros(n, dtype=np.int64)
+    elif Z_use.shape[1] <= 12 and all(np.unique(np.round(Z_use[:, j], 6)).size <= 4 for j in range(Z_use.shape[1])):
+        Z_r = np.round(Z_use, 6)
+        cell_to_id: dict[tuple[float, ...], int] = {}
+        ids_arr = np.zeros(n, dtype=np.int64)
+        too_many = False
+        for i_r in range(n):
+            key = tuple(float(v) for v in Z_r[i_r])
+            cid = cell_to_id.get(key)
+            if cid is None:
+                if len(cell_to_id) >= 64:
+                    too_many = True
+                    break
+                cid = len(cell_to_id)
+                cell_to_id[key] = cid
+            ids_arr[i_r] = cid
+        if not too_many:
+            exact_strata = ids_arr
 
-            # Check whether Z_use carries substantial confounding signal beyond the shallow partition
-            # (e.g. 4-way parity where shallow tree R^2 ~ 0 while ExtraTrees R^2 >> 0)
-            a_f = a_int.astype(np.float64)
-            var_a = float(np.var(a_f))
-            var_t = float(np.var(t_clip))
-            if var_a > 1e-8 and var_t > 1e-8:
-                part_a = np.zeros(n, dtype=np.float64)
-                part_t = np.zeros(n, dtype=np.float64)
-                for sid in np.unique(strata):
-                    sm = strata == sid
-                    part_a[sm] = float(np.mean(a_f[sm]))
-                    part_t[sm] = float(np.mean(t_clip[sm]))
-                r2_part_a = 1.0 - float(np.mean((a_f - part_a) ** 2)) / var_a
-                r2_part_t = 1.0 - float(np.mean((t_clip - part_t) ** 2)) / var_t
-
-                rng_u = np.random.default_rng(seed + 743)
-                perm_u = rng_u.permutation(n)
-                h_u = n // 2
-                oof_a = np.zeros(n, dtype=np.float64)
-                oof_t = np.zeros(n, dtype=np.float64)
-                for tr_u, va_u in ((perm_u[:h_u], perm_u[h_u:]), (perm_u[h_u:], perm_u[:h_u])):
-                    et_a = ExtraTreesRegressor(
-                        n_estimators=40, max_depth=8, min_samples_leaf=4, random_state=seed + 751, n_jobs=1
-                    ).fit(Z_use[tr_u], a_f[tr_u])
-                    et_t = ExtraTreesRegressor(
-                        n_estimators=40, max_depth=8, min_samples_leaf=4, random_state=seed + 757, n_jobs=1
-                    ).fit(Z_use[tr_u], t_clip[tr_u])
-                    oof_a[va_u] = et_a.predict(Z_use[va_u])
-                    oof_t[va_u] = et_t.predict(Z_use[va_u])
-                r2_et_a = 1.0 - float(np.mean((a_f - oof_a) ** 2)) / var_a
-                r2_et_t = 1.0 - float(np.mean((t_clip - oof_t) ** 2)) / var_t
-                if (r2_et_a - r2_part_a) > 0.05 and (r2_et_t - r2_part_t) > 0.05:
-                    unresolved_confounding = True
-
-    if unresolved_confounding:
+    if exact_strata is None:
         out["identification_bounds"] = {
             "method": "assumption_free_manski_rmst",
             "n_strata": 1,
-            "standardized_bounds_withheld_reason": "unresolved_within_stratum_confounding",
+            "certified_assumption_free": True,
+            "standardized_bounds_withheld_reason": "no_exact_discrete_design_cells",
             "rmst0_bound": [m0_lo, m0_hi],
             "rmst1_bound": [m1_lo, m1_hi],
             "ate_bound_low": None,
             "ate_bound_high": None,
+            "exact_cell_standardized_sensitivity_bound": None,
             "manski_rmst0_bound": [m0_lo, m0_hi],
             "manski_rmst1_bound": [m1_lo, m1_hi],
             "manski_ate_bound": true_manski_ate,
@@ -3620,8 +3606,8 @@ def _check_conditional_rmst_support_and_bounds(
 
     r0_km_lo = r0_km_hi = r1_km_lo = r1_km_hi = 0.0
     n_strata = 0
-    for sid in np.unique(strata):
-        sm = strata == sid
+    for sid in np.unique(exact_strata):
+        sm = exact_strata == sid
         w_s = float(np.sum(sm)) / float(n)
         n_strata += 1
         s_bounds_km: dict[int, tuple[float, float]] = {}
@@ -3643,14 +3629,23 @@ def _check_conditional_rmst_support_and_bounds(
         r1_km_lo += w_s * s_bounds_km[1][0]
         r1_km_hi += w_s * s_bounds_km[1][1]
 
+    std_ate_lo = float(r1_km_lo - r0_km_hi)
+    std_ate_hi = float(r1_km_hi - r0_km_lo)
     out["identification_bounds"] = {
-        "method": "covariate_standardized_conditional_rmst" if n_strata > 1 else "marginal_rmst",
+        "method": "exact_cell_standardized_rmst_sensitivity" if n_strata > 1 else "marginal_rmst_sensitivity",
         "n_strata": n_strata,
+        "certified_assumption_free": False,
+        "standardized_bounds_assumptions": (
+            "exact_cell_exchangeability_and_independent_censoring_within_cell"
+            if n_strata > 1
+            else "marginal_exchangeability_and_independent_censoring"
+        ),
         "standardized_bounds_withheld_reason": None,
         "rmst0_bound": [float(r0_km_lo), float(r0_km_hi)],
         "rmst1_bound": [float(r1_km_lo), float(r1_km_hi)],
-        "ate_bound_low": float(r1_km_lo - r0_km_hi),
-        "ate_bound_high": float(r1_km_hi - r0_km_lo),
+        "ate_bound_low": std_ate_lo,
+        "ate_bound_high": std_ate_hi,
+        "exact_cell_standardized_sensitivity_bound": [std_ate_lo, std_ate_hi],
         "manski_rmst0_bound": [m0_lo, m0_hi],
         "manski_rmst1_bound": [m1_lo, m1_hi],
         "manski_ate_bound": true_manski_ate,
@@ -7968,9 +7963,11 @@ class _OutsideInCausalPipelineBase:
         _assert_complete_fold_dict(cate_experts_oof, sorted(cate_experts_oof), n, stage="outer_cate_experts")
 
         eta_clip_eff = float(np.mean(fold_eta_clips))
-        # Stage 1.5 (V3.4+): Treatment positivity / complete separation support gate!
-        # Withholds full-population ATE/CATE point estimates under demonstrable separation
-        # instead of merely emitting a propensity clipping warning.
+        pos_diag_extra: dict[str, Any] = {}
+        # Stage 1.5 (V3.4+): Treatment positivity / complete & partial separation support gate!
+        # Withholds full-population ATE/CATE point estimates under demonstrable zero-overlap
+        # strata (removing the discontinuous 15% cliff via exact zero-counterfactual tail tests)
+        # and ALWAYS exports unsupported context/query mass diagnostics.
         if self._v34_hardened:
             at_lo = e_oof <= eta_clip_eff + 1e-9
             at_hi = e_oof >= 1.0 - eta_clip_eff - 1e-9
@@ -7978,6 +7975,10 @@ class _OutsideInCausalPipelineBase:
             ov_margin = max(2.0 * eta_clip_eff, 0.025)
             in_ov = (e_oof > ov_margin) & (e_oof < 1.0 - ov_margin)
             overlap_mass = float(np.mean(in_ov))
+            e_q_pos_diag = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
+            q_unsup_mask = (e_q_pos_diag <= eta_clip_eff + 1e-9) | (e_q_pos_diag >= 1.0 - eta_clip_eff - 1e-9)
+            n_q_unsup = int(np.sum(q_unsup_mask))
+            q_unsup_share = float(np.mean(q_unsup_mask)) if n_q > 0 else 0.0
             # Exact tie-aware Mann-Whitney U AUROC (no sklearn NameError)
             n1_u = int(np.sum(a_int == 1))
             n0_u = int(np.sum(a_int == 0))
@@ -8001,8 +8002,31 @@ class _OutsideInCausalPipelineBase:
             n_hi_clip = int(np.sum(at_hi))
             n1_in_lo = int(np.sum(a_int[at_lo] == 1)) if n_lo_clip > 0 else 0
             n0_in_hi = int(np.sum(a_int[at_hi] == 0)) if n_hi_clip > 0 else 0
-            unrepresented_lo = bool(n_lo_clip >= 15 and (n_lo_clip / float(n)) >= 0.15 and n1_in_lo == 0)
-            unrepresented_hi = bool(n_hi_clip >= 15 and (n_hi_clip / float(n)) >= 0.15 and n0_in_hi == 0)
+            p1_marg = float(n1_u) / float(max(n, 1))
+            p0_marg = 1.0 - p1_marg
+            p_zero_lo = (min(max(p0_marg, 0.05), 0.90) ** n_lo_clip) if n_lo_clip > 0 else 1.0
+            p_zero_hi = (min(max(p1_marg, 0.05), 0.90) ** n_hi_clip) if n_hi_clip > 0 else 1.0
+            unrepresented_lo = bool(
+                n_lo_clip >= 15
+                and (n_lo_clip / float(n)) >= 0.03
+                and n1_in_lo == 0
+                and p_zero_lo < 1e-4
+            )
+            unrepresented_hi = bool(
+                n_hi_clip >= 15
+                and (n_hi_clip / float(n)) >= 0.03
+                and n0_in_hi == 0
+                and p_zero_hi < 1e-4
+            )
+            pos_diag_extra = {
+                "overlap_population_mass": overlap_mass,
+                "unsupported_mass_ctx": clip_rate_pos,
+                "n_clipped_low_ctx": n_lo_clip,
+                "n_clipped_high_ctx": n_hi_clip,
+                "n_unsupported_queries": n_q_unsup,
+                "unsupported_query_share": q_unsup_share,
+                "propensity_oof_auroc": pos_auroc,
+            }
             positivity_failed = bool(
                 overlap_mass < 0.50
                 or clip_rate_pos >= 0.50
@@ -8013,10 +8037,13 @@ class _OutsideInCausalPipelineBase:
             if positivity_failed:
                 id_b_pos: dict[str, Any] = {
                     "overlap_population_mass": overlap_mass,
+                    "unsupported_mass_ctx": clip_rate_pos,
                     "propensity_clip_rate": clip_rate_pos,
                     "propensity_oof_auroc": pos_auroc,
                     "n_clipped_low": n_lo_clip,
                     "n_clipped_high": n_hi_clip,
+                    "n_unsupported_queries": n_q_unsup,
+                    "unsupported_query_share": q_unsup_share,
                 }
                 if is_bnd:
                     h_b = rmst_H if is_rmst else 1.0
@@ -8033,8 +8060,8 @@ class _OutsideInCausalPipelineBase:
                     p1_lo = float(np.mean(np.where(a_int == 1, ylo, 0.0)))
                     p1_hi = float(np.mean(np.where(a_int == 1, yhi, h_b)))
                     id_b_pos["method"] = "assumption_free_manski_positivity"
+                    id_b_pos["certified_assumption_free"] = True
                     id_b_pos["manski_ate_bound"] = [float(p1_lo - p0_hi), float(p1_hi - p0_lo)]
-                e_q_pos = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -8043,14 +8070,12 @@ class _OutsideInCausalPipelineBase:
                     ate_se=float("nan"),
                     ate_ci_low=float("nan"),
                     ate_ci_high=float("nan"),
-                    propensity_q=e_q_pos,
+                    propensity_q=e_q_pos_diag,
                     extra={
                         "abstained": True,
                         "point_estimate_withheld": True,
                         "abstention_reason": "treatment_positivity_violation",
-                        "overlap_population_mass": overlap_mass,
                         "propensity_clip_rate": clip_rate_pos,
-                        "propensity_oof_auroc": pos_auroc,
                         "identification_bounds": id_b_pos,
                         "manski_ate_bound": id_b_pos.get("manski_ate_bound"),
                         "ate_bound_low": None,
@@ -8058,6 +8083,7 @@ class _OutsideInCausalPipelineBase:
                         "exclude_cadence": excl_cad,
                         "n0_ctx": n0,
                         "n1_ctx": n1,
+                        **pos_diag_extra,
                         "eta_clip": eta_clip_eff,
                         "selected_alpha": 0.0,
                         "cate_weights": {"null_anchor": 1.0},
@@ -8269,6 +8295,7 @@ class _OutsideInCausalPipelineBase:
                 "oof_selection": select_diag,
                 "rmst_g_floor_rate": float(np.mean(rmst_floor_rates)) if rmst_floor_rates else 0.0,
                 "fallbacks": all_fallbacks,
+                **pos_diag_extra,
                 **v31_extra,
                 **v33_extra,
                 **self._v32_extra_fields(

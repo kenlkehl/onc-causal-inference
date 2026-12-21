@@ -750,8 +750,14 @@ class BiomedClinicalSpladeModel(nn.Module):
         attention_mask: torch.Tensor,
         *,
         exclude_mask_token: bool = False,
+        pool_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Compute token-level sparse activations, polarity gates, and dual-channel max pools."""
+        """Compute token-level sparse activations, polarity gates, and channel max pools.
+
+        When ``pool_mask`` ``(B, L)`` is supplied, BERT self-attention still attends across the
+        full ``attention_mask`` while max-pooling aggregates only interior tokens where
+        ``content_mask & (pool_mask > 0)`` (eliminating chunk-boundary truncation artifacts).
+        """
         hidden = self.bert(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         trans = self.mlm_transform(hidden)
         w_sub = self.bert.embeddings.word_embeddings.weight.index_select(0, self.pruned_token_ids)
@@ -761,9 +767,17 @@ class BiomedClinicalSpladeModel(nn.Module):
         cmask = self._content_mask(
             input_ids, attention_mask, exclude_mask_token=exclude_mask_token
         )
+        if pool_mask is not None:
+            pm = cmask & (pool_mask.to(device=cmask.device) > 0)
+            empty_pm = pm.sum(dim=1) == 0
+            if bool(empty_pm.any().item()):
+                pm = torch.where(empty_pm.unsqueeze(1), cmask, pm)
+            pool_f = pm.unsqueeze(-1).float()
+        else:
+            pool_f = cmask.unsqueeze(-1).float()
         cmask_f = cmask.unsqueeze(-1).float()  # (B, L, 1)
 
-        act_tok = torch.log1p(F.relu(logits)) * cmask_f  # (B, L, V_p)
+        act_tok = torch.log1p(F.relu(logits)) * pool_f  # (B, L, V_p)
         pol_probs = F.softmax(pol_logits_tok, dim=-1)
         g_aff = pol_probs[..., 0:1]          # (B, L, 1)
         if self.n_channels == 3:

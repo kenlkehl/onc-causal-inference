@@ -10,6 +10,7 @@ OUT_DIR="${REPO_ROOT}/artifacts/clinical_splade_v2_biomedbert"
 
 export PYTHONPATH="${REPO_ROOT}"
 export PYTHONSAFEPATH=1
+export PYTHONHASHSEED=0
 export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=4
 export CUDA_VISIBLE_DEVICES=0,1

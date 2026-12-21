@@ -264,24 +264,121 @@ def test_v35_audit_probe3_and_4_rmst_small_parity_support_and_confounded_bounds(
     )
     assert r3["support_failed"] is True
 
-    # 4-bit parity confounded RMST: withhold standardized bounds & ensure true Manski covers 0.0!
-    X4 = np.repeat(((np.arange(16)[:, None] >> np.arange(4)) & 1), 50, axis=0).astype(float)
+    # 4-bit parity confounded RMST (both 80/20 and Astra 2026-12-21 §1.2 55/45):
+    # Exact discrete 16-cell stratification yields exact [-0.005, +0.005] sensitivity bounds
+    # (labeled certified_assumption_free=False), while assumption-free Manski covers 0.0.
+    X4 = ((np.arange(1600)[:, None] // 100 >> np.arange(4)) & 1).astype(float)
     hi4 = X4.sum(axis=1) % 2 == 1
-    a4 = (np.arange(len(X4)) % 50 < np.where(hi4, 40, 10)).astype(np.int8)
-    r4 = _check_conditional_rmst_support_and_bounds(
-        t_norm_ctx=np.where(hi4, 0.9, 0.1),
-        ev_ctx=(~hi4).astype(np.int8),
-        a_int=a4,
-        Z_ctx=X4,
+    for share in (80, 55):
+        a4 = (np.arange(len(X4)) % 100 < np.where(hi4, share, 100 - share)).astype(np.int8)
+        r4 = _check_conditional_rmst_support_and_bounds(
+            t_norm_ctx=np.where(hi4, 0.99, 0.10),
+            ev_ctx=(~hi4).astype(np.int8),
+            a_int=a4,
+            Z_ctx=X4,
+            horizon=1.0,
+            g_min_threshold=0.03,
+            seed=0,
+        )
+        assert r4["support_failed"] is True
+        ib4 = r4["identification_bounds"]
+        assert ib4["certified_assumption_free"] is False
+        assert ib4["ate_bound_low"] == pytest.approx(-0.005, abs=1e-6)
+        assert ib4["ate_bound_high"] == pytest.approx(0.005, abs=1e-6)
+        assert ib4["manski_ate_bound"][0] <= 0.0 <= ib4["manski_ate_bound"][1]
+
+    # Continuous confounded RMST (no exact discrete cells): MUST NOT emit coarse-tree standardized bounds!
+    rng_c = np.random.default_rng(7)
+    Xc = rng_c.normal(size=(800, 4))
+    hc = (Xc[:, 0] * Xc[:, 1] > 0)
+    ac = (rng_c.random(800) < np.where(hc, 0.65, 0.35)).astype(np.int8)
+    rc = _check_conditional_rmst_support_and_bounds(
+        t_norm_ctx=np.where(hc, 0.99, 0.10),
+        ev_ctx=(~hc).astype(np.int8),
+        a_int=ac,
+        Z_ctx=Xc,
         horizon=1.0,
         g_min_threshold=0.03,
         seed=0,
     )
-    assert r4["support_failed"] is True
-    ib4 = r4["identification_bounds"]
-    assert ib4["ate_bound_low"] is None and ib4["ate_bound_high"] is None
-    assert ib4["standardized_bounds_withheld_reason"] == "unresolved_within_stratum_confounding"
-    assert ib4["manski_ate_bound"][0] <= 0.0 <= ib4["manski_ate_bound"][1]
+    assert rc["support_failed"] is True
+    ibc = rc["identification_bounds"]
+    assert ibc["ate_bound_low"] is None and ibc["ate_bound_high"] is None
+    assert ibc["manski_ate_bound"][0] <= 0.0 <= ibc["manski_ate_bound"][1]
+
+
+def test_v35_audit_2026_12_21_early_events_partial_positivity_and_schema() -> None:
+    """Astra 2026-12-21 §1.1, §1.3 & §6.2: evolving event-free risk set, small unsupported subgroup, strict schema."""
+    from oci.swarm_pipeline.schema import CausalPrediction
+
+    # §1.1 Early failures concealing total censoring of remaining risk set (k=0, 15, 20, 40, 60 -> ALL abstain!)
+    a = np.tile([0, 1], 200).astype(np.int8)
+    j = np.arange(400) // 2
+    s = j < 100
+    for k in (0, 20, 40, 60):
+        early = j < k
+        cens = (a == 1) & s & ~early
+        t = np.select([early, cens, s], [0.10, 0.20, 0.35], 1.0)
+        ev = (s & ~cens).astype(np.int8)
+        st = FactualStudy(
+            f"risk{k}", "rmst", "tabular_only", a, t, 16,
+            s[:, None].astype(float), s[:16, None].astype(float),
+            event_time_ctx=t, event_indicator_ctx=ev, rmst_horizon=1.0,
+        )
+        p = UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+        ).fit_predict(st, seed=0)
+        p.validate(16, "rmst", horizon=1.0)
+        assert p.extra["abstained"] is True, f"risk{k} failed to abstain!"
+        assert p.extra["abstention_reason"] == "insufficient_conditional_followup_support"
+
+    # Control: 100% observed events (ZERO censoring) must NOT abstain!
+    t_ev = np.where(s, 0.15, 1.0)
+    ev_ev = s.astype(np.int8)
+    st_ev = FactualStudy(
+        "all_ev", "rmst", "tabular_only", a, t_ev, 16,
+        s[:, None].astype(float), s[:16, None].astype(float),
+        event_time_ctx=t_ev, event_indicator_ctx=ev_ev, rmst_horizon=1.0,
+    )
+    p_ev = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    ).fit_predict(st_ev, seed=0)
+    p_ev.validate(16, "rmst", horizon=1.0)
+    assert p_ev.extra["abstained"] is False
+
+    # §1.3 Fully treated 10% and 14% subgroups MUST abstain (no 15% cliff) & report unsupported mass!
+    for k in (40, 56, 60):
+        grp = (np.arange(400) < k).astype(float)
+        a_p = np.where(grp > 0.5, 1, np.arange(400) % 2).astype(np.int8)
+        st_p = FactualStudy(
+            f"partial{k}", "continuous", "tabular_only", a_p, grp, 16, grp[:, None], grp[:16, None]
+        )
+        p_p = UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+        ).fit_predict(st_p, seed=0)
+        p_p.validate(16, "continuous")
+        assert p_p.extra["abstained"] is True, f"partial{k} escaped positivity gate"
+        assert p_p.extra["abstention_reason"] == "treatment_positivity_violation"
+        assert p_p.extra["unsupported_mass_ctx"] == pytest.approx(k / 400.0, abs=0.02)
+
+    # §6.2 Schema validation rejects np.inf on withheld fields and reversed/out-of-range Manski bounds
+    p_inf = CausalPrediction(
+        mu0=np.array([np.inf]), mu1=np.array([np.inf]), cate=np.array([np.inf]),
+        ate=float("inf"), ate_se=float("inf"), ate_ci_low=float("inf"), ate_ci_high=float("inf"),
+        propensity_q=np.array([0.5]),
+        extra={"abstained": True, "point_estimate_withheld": True},
+    )
+    with pytest.raises(ValueError, match="NaN"):
+        p_inf.validate(1, "binary")
+
+    p_rev = CausalPrediction(
+        mu0=np.array([np.nan]), mu1=np.array([np.nan]), cate=np.array([np.nan]),
+        ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.array([0.5]),
+        extra={"abstained": True, "point_estimate_withheld": True, "identification_bounds": {"manski_ate_bound": [1.0, -1.0]}},
+    )
+    with pytest.raises(ValueError, match="reversed"):
+        p_rev.validate(1, "binary")
 
 
 def test_v35_audit_survival_tie_cv_compact_breslow_and_digest_contract() -> None:
@@ -341,7 +438,7 @@ def test_v35_audit_survival_tie_cv_compact_breslow_and_digest_contract() -> None
         propensity_q=np.array([0.5, 0.5]),
         extra={"abstained": True, "point_estimate_withheld": True, "abstention_reason": "r1"},
     )
-    with pytest.raises(ValueError, match="non-finite"):
+    with pytest.raises(ValueError, match="NaN"):
         p_bad.validate(2, "continuous")
 
     # Small-n inner-fold simplex guard (n=40, 3 folds -> inner sub_mask < 16)

@@ -1,0 +1,228 @@
+{
+  "probe_a": {
+    "bounds": {
+      "bounds80": {
+        "method": "exact_cell_standardized_rmst_sensitivity",
+        "std_bound": [
+          -0.0050000000000000044,
+          0.0050000000000000044
+        ],
+        "manski_bound": [
+          -0.23399999999999999,
+          0.771
+        ]
+      },
+      "bounds55": {
+        "method": "exact_cell_standardized_rmst_sensitivity",
+        "std_bound": [
+          -0.0050000000000000044,
+          0.0050000000000000044
+        ],
+        "manski_bound": [
+          -0.45774999999999993,
+          0.54725
+        ]
+      },
+      "bounds_cont": {
+        "method": "assumption_free_manski_rmst",
+        "ate_bound_low": null,
+        "manski_bound": [
+          -0.35937499999999994,
+          0.6659374999999998
+        ]
+      }
+    },
+    "risk": {
+      "risk0": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      },
+      "risk15": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      },
+      "risk20": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      },
+      "risk40": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      },
+      "risk60": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      },
+      "risk80": {
+        "abstained": true,
+        "reason": "insufficient_conditional_followup_support"
+      }
+    },
+    "partial": {
+      "partial20": {
+        "abstained": true,
+        "reason": "treatment_positivity_violation",
+        "unsupported_mass_ctx": 0.05
+      },
+      "partial40": {
+        "abstained": true,
+        "reason": "treatment_positivity_violation",
+        "unsupported_mass_ctx": 0.1
+      },
+      "partial56": {
+        "abstained": true,
+        "reason": "treatment_positivity_violation",
+        "unsupported_mass_ctx": 0.14
+      },
+      "partial60": {
+        "abstained": true,
+        "reason": "treatment_positivity_violation",
+        "unsupported_mass_ctx": 0.15
+      },
+      "partial64": {
+        "abstained": true,
+        "reason": "treatment_positivity_violation",
+        "unsupported_mass_ctx": 0.16
+      }
+    },
+    "controls": {
+      "risk_all_events": {
+        "abstained": false,
+        "ate": -0.0001
+      },
+      "law02_linear_conf_null": {
+        "abstained": false,
+        "ate": -0.1806
+      },
+      "law04_rare_event_binary": {
+        "abstained": false,
+        "ate": 0.0
+      },
+      "law06_nonph_diff_censor_rmst": {
+        "abstained": false,
+        "ate": 13.0429
+      }
+    }
+  },
+  "probe_d": {
+    "hash_seed_1": "973411c8cc8ff665f265f9ca712d3bf67363664cb0a1bb3e2f1dc019afdbb710",
+    "hash_seed_2": "973411c8cc8ff665f265f9ca712d3bf67363664cb0a1bb3e2f1dc019afdbb710",
+    "identical": true
+  },
+  "probe_e": {
+    "Patient endorses falls but not cough.": {
+      "falls": 0,
+      "cough": 1,
+      "purity": 3
+    },
+    "The patient has falls, not cough.": {
+      "falls": 0,
+      "cough": 1,
+      "purity": 3
+    },
+    "ROS: falls (+), cough (-).": {
+      "falls": 0,
+      "cough": 1,
+      "purity": 3
+    },
+    "falls: yes. cough: no.": {
+      "falls": 0,
+      "cough": 1,
+      "purity": 3
+    },
+    "Patient reports falls but cough cannot be ruled out.": {
+      "falls": 0,
+      "cough": 2,
+      "purity": 3
+    },
+    "The patient reports falls and may have cough.": {
+      "falls": 0,
+      "cough": 2,
+      "purity": 3
+    },
+    "No change in cough.": {
+      "falls": null,
+      "cough": -100,
+      "purity": 3
+    }
+  },
+  "probe_f": {
+    "prose": {
+      "16": {
+        "42": 27,
+        "43": 27,
+        "44": 27,
+        "45": 27,
+        "46": 27,
+        "47": 27,
+        "48": 27,
+        "49": 27,
+        "50": 27
+      },
+      "12": {
+        "42": 27,
+        "43": 27,
+        "44": 27,
+        "45": 27,
+        "46": 27,
+        "47": 27,
+        "48": 27,
+        "49": 27,
+        "50": 27
+      }
+    },
+    "extreme_unpunctuated": {
+      "40": 27,
+      "41": 27,
+      "42": 27,
+      "43": 27,
+      "44": 27,
+      "45": 27,
+      "46": 27,
+      "47": 27,
+      "48": 27,
+      "49": 27,
+      "50": 27,
+      "55": 27,
+      "58": 27,
+      "60": 27,
+      "62": 27,
+      "65": 27
+    },
+    "buried": {
+      "ret_070": 1.0,
+      "ret_055": 1.0,
+      "filler_fp": 0.2,
+      "falls_ratio": 1.0,
+      "falls_filler": 0.0
+    }
+  },
+  "probe_h": {
+    "AST__ALT": {
+      "0.7": {
+        "n_clusters": 2,
+        "all_18_exact": true
+      },
+      "0.35": {
+        "n_clusters": 2,
+        "all_18_exact": true
+      }
+    },
+    "left lesion__right lesion": {
+      "0.7": {
+        "n_clusters": 2,
+        "all_18_exact": true
+      },
+      "0.35": {
+        "n_clusters": 2,
+        "all_18_exact": true
+      }
+    },
+    "typed_comparators_verified": true
+  },
+  "probe_i": {
+    "stale_manifest_rejected": true,
+    "real_manifest_verified": true,
+    "invalid_predictions_rejected": 3
+  }
+}

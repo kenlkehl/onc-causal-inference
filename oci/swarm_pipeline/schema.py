@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import math
 import struct
 from typing import Any, Literal, Mapping, Protocol
 
@@ -353,14 +354,16 @@ class CausalPrediction:
                 raise ValueError(f"{name} contains non-finite values")
         if withheld:
             for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
-                if np.isfinite(getattr(self, sname)):
+                val = getattr(self, sname)
+                if not math.isnan(val):
                     raise ValueError(
-                        f"Withheld abstention prediction must have non-finite {sname} (NaN)"
+                        f"Withheld abstention prediction must have NaN {sname}, got {val}"
                     )
             for name in ("mu0", "mu1", "cate"):
-                if np.any(np.isfinite(getattr(self, name))):
+                arr = getattr(self, name)
+                if not np.all(np.isnan(arr)):
                     raise ValueError(
-                        f"Withheld abstention prediction must have non-finite {name} (NaN)"
+                        f"Withheld abstention prediction must have all-NaN {name}"
                     )
         else:
             for sname in ("ate", "ate_se", "ate_ci_low", "ate_ci_high"):
@@ -387,6 +390,53 @@ class CausalPrediction:
                         raise ValueError(
                             f"RMST {name} out of [0, {horizon}] range: [{arr.min():.6f}, {arr.max():.6f}]"
                         )
+        # Validate identification_bounds ordering, finiteness, outcome range, and top-level consistency
+        if isinstance(self.extra, Mapping):
+            ib = self.extra.get("identification_bounds")
+            if isinstance(ib, Mapping):
+                def _check_pair(pair_val: Any, label: str, *, is_ate: bool) -> tuple[float, float]:
+                    if not isinstance(pair_val, (list, tuple)) or len(pair_val) != 2:
+                        raise ValueError(f"{label} must be a 2-element [lo, hi] bound, got {pair_val!r}")
+                    lo_v, hi_v = float(pair_val[0]), float(pair_val[1])
+                    if not (math.isfinite(lo_v) and math.isfinite(hi_v)):
+                        raise ValueError(f"{label} contains non-finite bound: [{lo_v}, {hi_v}]")
+                    if lo_v > hi_v + 1e-12:
+                        raise ValueError(f"{label} reversed: lo={lo_v} > hi={hi_v}")
+                    if outcome_type == "binary":
+                        r_lo = -1.0 - 1e-6 if is_ate else -1e-6
+                        r_hi = 1.0 + 1e-6
+                        if lo_v < r_lo or hi_v > r_hi:
+                            raise ValueError(f"Binary {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
+                    elif outcome_type == "rmst" and horizon is not None:
+                        h_f = float(horizon)
+                        r_lo = (-h_f if is_ate else 0.0) - 1e-6 * h_f
+                        r_hi = h_f * (1.0 + 1e-6)
+                        if lo_v < r_lo or hi_v > r_hi:
+                            raise ValueError(f"RMST {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
+                    return lo_v, hi_v
+
+                for k_ate in ("manski_ate_bound", "exact_cell_standardized_sensitivity_bound"):
+                    if ib.get(k_ate) is not None:
+                        _check_pair(ib[k_ate], f"identification_bounds.{k_ate}", is_ate=True)
+                for k_arm in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
+                    if ib.get(k_arm) is not None:
+                        _check_pair(ib[k_arm], f"identification_bounds.{k_arm}", is_ate=False)
+                ib_lo = ib.get("ate_bound_low")
+                ib_hi = ib.get("ate_bound_high")
+                if (ib_lo is None) != (ib_hi is None):
+                    raise ValueError("identification_bounds ate_bound_low/high must both be None or both set")
+                if ib_lo is not None and ib_hi is not None:
+                    _check_pair((ib_lo, ib_hi), "identification_bounds.ate_bound", is_ate=True)
+                # Top-level duplicated fields must match identification_bounds when both are set
+                if self.extra.get("manski_ate_bound") is not None and ib.get("manski_ate_bound") is not None:
+                    t_lo, t_hi = _check_pair(self.extra["manski_ate_bound"], "extra.manski_ate_bound", is_ate=True)
+                    i_lo, i_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
+                    if abs(t_lo - i_lo) > 1e-9 or abs(t_hi - i_hi) > 1e-9:
+                        raise ValueError("extra.manski_ate_bound inconsistent with identification_bounds.manski_ate_bound")
+                for k_dup in ("ate_bound_low", "ate_bound_high"):
+                    if self.extra.get(k_dup) is not None and ib.get(k_dup) is not None:
+                        if abs(float(self.extra[k_dup]) - float(ib[k_dup])) > 1e-9:
+                            raise ValueError(f"extra.{k_dup} inconsistent with identification_bounds.{k_dup}")
         if self.propensity_q is not None:
             if self.propensity_q.shape != (n_q,) or not np.all(np.isfinite(self.propensity_q)):
                 raise ValueError("propensity_q invalid shape or non-finite")

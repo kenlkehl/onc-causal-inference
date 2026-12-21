@@ -578,7 +578,7 @@ class FrozenClinicalSpladeEmbedder:
         return (
             f"splade_model={self.model_name_or_path}|vsha={vsha[:16]}|w={w_sha[:16]}|t={t_sha[:16]}"
             f"|prec={self.precision}|len={self.max_length}|ov={self.chunk_overlap}"
-            f"|mc={self.max_chunks_per_note}|md={int(self.strip_markdown)}|eps={self.min_active_val}"
+            f"|mc={self.max_chunks_per_note}|md={int(self.strip_markdown)}|eps={self.min_active_val}|ch=sc3"
         )
 
     def clone(self) -> FrozenClinicalSpladeEmbedder:
@@ -714,55 +714,171 @@ class FrozenClinicalSpladeEmbedder:
             pad_id = int(tok.pad_token_id)
 
             t_enc0 = time.perf_counter()
-            chunk_ids_list: list[list[int]] = []
-            chunk_owner: list[int] = []
+            eff_ov = min(self.chunk_overlap, inner_len // 2)
+            core_margin = max(1, eff_ov // 2) if eff_ov > 0 else 0
 
-            for n_i, txt in enumerate(missing_texts):
-                tok_ids = tok.encode(txt, add_special_tokens=False, truncation=False)
-                if not tok_ids:
-                    chunk_ids_list.append([cls_id, sep_id])
-                    chunk_owner.append(n_i)
-                    continue
-                starts = list(range(0, len(tok_ids), stride))
-                if len(starts) > 1 and starts[-1] + inner_len >= len(tok_ids):
-                    while len(starts) > 1 and starts[-2] + inner_len >= len(tok_ids):
-                        starts.pop()
-                if len(starts) > self.max_chunks_per_note:
-                    pick = np.linspace(0, len(starts) - 1, num=self.max_chunks_per_note, dtype=np.int64)
-                    starts = [starts[int(j)] for j in pick]
-                for st in starts:
-                    sub = tok_ids[st : st + inner_len]
-                    chunk_ids_list.append([cls_id, *sub, sep_id])
-                    chunk_owner.append(n_i)
+            # Sentence-level chunking + core-margin pooling (Astra 2026-12-21 §3.2 & §3.4):
+            # 1) Encode complete sentences individually when <= inner_len (matches sentence-level
+            #    SPLADE training, preserving 100% buried-sentence retention and preventing blind
+            #    mid-word / mid-clause cuts like "den|##ies" or "denies | X").
+            # 2) When a single unpunctuated run exceeds inner_len, slide overlapping sub-chunks
+            #    with core-margin pooling so BERT attends across full context on both edges while
+            #    pooling only interior tokens (every token pooled once with >= core_margin context).
+            # 3) Deduplicate identical chunk sequences within each note (exact under max-pool) and
+            #    only pack adjacent short sentences if unique sentences exceed max_chunks_per_note.
+            import re as _re_sc
+            _sent_split_re = _re_sc.compile(r"(?:\n+|(?<=[.!?])\s+)")
+            _abbrev_end_re = _re_sc.compile(r"(?i)(?:\b(?:vs|dr|mr|mrs|ms|st|no|e\.g|i\.e|approx)\.|:\s*)$")
 
-            n_chunks = len(chunk_ids_list)
-            order = sorted(range(n_chunks), key=lambda i: (len(chunk_ids_list[i]), i))
-            per_note_chunks: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(len(missing_texts))]
+            note_sents: list[list[str]] = []
+            flat_sents: list[str] = []
+            for txt in missing_texts:
+                raw_segs = [s.strip() for s in _sent_split_re.split(txt) if s.strip()]
+                merged_segs: list[str] = []
+                for seg in raw_segs:
+                    if merged_segs and _abbrev_end_re.search(merged_segs[-1]):
+                        merged_segs[-1] = f"{merged_segs[-1]} {seg}"
+                    else:
+                        merged_segs.append(seg)
+                # Deduplicate identical sentences within the same note (exact under elementwise max)
+                uniq_segs = list(dict.fromkeys(merged_segs))
+                note_sents.append(uniq_segs)
+                flat_sents.extend(uniq_segs)
+
+            flat_tok_ids: list[list[int]] = []
+            for s_off in range(0, len(flat_sents), 4096):
+                enc_s = tok(
+                    flat_sents[s_off : s_off + 4096],
+                    add_special_tokens=False,
+                    truncation=False,
+                    return_attention_mask=False,
+                    return_token_type_ids=False,
+                )
+                flat_tok_ids.extend(enc_s["input_ids"])
+
+            def _build_chunks_for_sents(sent_id_lists: list[list[int]], pack_short: bool) -> tuple[list[list[int]], list[list[int]]]:
+                c_ids_out: list[list[int]] = []
+                c_pm_out: list[list[int]] = []
+                cur_ids: list[int] = []
+
+                def _flush_cur() -> None:
+                    if cur_ids:
+                        c_ids_out.append([cls_id, *cur_ids, sep_id])
+                        c_pm_out.append([0, *([1] * len(cur_ids)), 0])
+                        cur_ids.clear()
+
+                for s_ids in sent_id_lists:
+                    if not s_ids:
+                        continue
+                    if len(s_ids) <= inner_len:
+                        if pack_short:
+                            if cur_ids and len(cur_ids) + len(s_ids) > inner_len:
+                                _flush_cur()
+                            cur_ids.extend(s_ids)
+                        else:
+                            c_ids_out.append([cls_id, *s_ids, sep_id])
+                            c_pm_out.append([0, *([1] * len(s_ids)), 0])
+                    else:
+                        if pack_short:
+                            _flush_cur()
+                        starts = list(range(0, len(s_ids), stride))
+                        if len(starts) > 1 and starts[-1] + inner_len >= len(s_ids):
+                            while len(starts) > 1 and starts[-2] + inner_len >= len(s_ids):
+                                starts.pop()
+                        for st in starts:
+                            sub = s_ids[st : st + inner_len]
+                            pm_sub = [1] * len(sub)
+                            if core_margin > 0 and len(sub) > 2:
+                                if st > 0:
+                                    l_cut = min(core_margin, len(sub) - 1)
+                                    for j_c in range(l_cut):
+                                        pm_sub[j_c] = 0
+                                if st + inner_len < len(s_ids):
+                                    r_cut = min(core_margin, len(sub) - 1)
+                                    for j_c in range(len(sub) - r_cut, len(sub)):
+                                        pm_sub[j_c] = 0
+                                if not any(pm_sub):
+                                    pm_sub = [1] * len(sub)
+                            c_ids_out.append([cls_id, *sub, sep_id])
+                            c_pm_out.append([0, *pm_sub, 0])
+                if pack_short:
+                    _flush_cur()
+                return c_ids_out, c_pm_out
+
+            # Deduplicate identical (chunk_ids, chunk_pm) across the batch to avoid redundant BERT work
+            uniq_chunk_map: dict[tuple[tuple[int, ...], tuple[int, ...]], int] = {}
+            uniq_chunk_ids: list[list[int]] = []
+            uniq_chunk_pm: list[list[int]] = []
+            note_chunk_refs: list[list[int]] = [[] for _ in range(len(missing_texts))]
+
+            s_cursor = 0
+            for n_i, segs in enumerate(note_sents):
+                n_segs = len(segs)
+                sent_id_lists = flat_tok_ids[s_cursor : s_cursor + n_segs]
+                s_cursor += n_segs
+
+                note_chunks_ids, note_chunks_pm = _build_chunks_for_sents(sent_id_lists, pack_short=False)
+                if len(note_chunks_ids) > self.max_chunks_per_note:
+                    # Only pack adjacent sentences when unique sentences exceed max_chunks_per_note
+                    note_chunks_ids, note_chunks_pm = _build_chunks_for_sents(sent_id_lists, pack_short=True)
+
+                if not note_chunks_ids:
+                    note_chunks_ids.append([cls_id, sep_id])
+                    note_chunks_pm.append([0, 0])
+                elif len(note_chunks_ids) > self.max_chunks_per_note:
+                    pick = np.linspace(0, len(note_chunks_ids) - 1, num=self.max_chunks_per_note, dtype=np.int64)
+                    note_chunks_ids = [note_chunks_ids[int(j)] for j in pick]
+                    note_chunks_pm = [note_chunks_pm[int(j)] for j in pick]
+
+                refs_n: list[int] = []
+                for c_ids, c_pm in zip(note_chunks_ids, note_chunks_pm):
+                    ck_key = (tuple(c_ids), tuple(c_pm))
+                    uid = uniq_chunk_map.get(ck_key)
+                    if uid is None:
+                        uid = len(uniq_chunk_ids)
+                        uniq_chunk_map[ck_key] = uid
+                        uniq_chunk_ids.append(c_ids)
+                        uniq_chunk_pm.append(c_pm)
+                    refs_n.append(uid)
+                note_chunk_refs[n_i] = refs_n
+
+            n_chunks = len(uniq_chunk_ids)
+            order = sorted(range(n_chunks), key=lambda i: (len(uniq_chunk_ids[i]), i))
+            uniq_chunk_pairs: list[tuple[np.ndarray, np.ndarray]] = [
+                (np.zeros(0, dtype=np.uint16), np.zeros(0, dtype=np.float32))
+            ] * n_chunks
 
             with torch.inference_mode():
                 for off in range(0, n_chunks, self.batch_size):
                     b_idx = order[off : off + self.batch_size]
-                    max_l = max(len(chunk_ids_list[i]) for i in b_idx)
-                    inp = torch.full((len(b_idx), max_l), pad_id, dtype=torch.long, device=dev)
-                    am = torch.zeros((len(b_idx), max_l), dtype=torch.long, device=dev)
+                    max_l = max(len(uniq_chunk_ids[i]) for i in b_idx)
+                    inp_np = np.full((len(b_idx), max_l), pad_id, dtype=np.int64)
+                    am_np = np.zeros((len(b_idx), max_l), dtype=np.int64)
+                    pm_np = np.zeros((len(b_idx), max_l), dtype=np.int64)
                     for r, ci in enumerate(b_idx):
-                        seq = chunk_ids_list[ci]
+                        seq = uniq_chunk_ids[ci]
+                        pseq = uniq_chunk_pm[ci]
                         l_s = len(seq)
-                        inp[r, :l_s] = torch.tensor(seq, dtype=torch.long, device=dev)
-                        am[r, :l_s] = 1
+                        inp_np[r, :l_s] = seq
+                        am_np[r, :l_s] = 1
+                        pm_np[r, :l_s] = pseq
+                    inp = torch.from_numpy(inp_np).to(dev, non_blocking=use_cuda)
+                    am = torch.from_numpy(am_np).to(dev, non_blocking=use_cuda)
+                    pm = torch.from_numpy(pm_np).to(dev, non_blocking=use_cuda)
                     if use_cuda and amp_dtype != torch.float32:
                         with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                            z_full = model.encode_splade_tokens(inp, am)["z_full"].float()
+                            z_full = model.encode_splade_tokens(inp, am, pool_mask=pm)["z_full"].float()
                     else:
-                        z_full = model.encode_splade_tokens(inp, am)["z_full"].float()
+                        z_full = model.encode_splade_tokens(inp, am, pool_mask=pm)["z_full"].float()
                     z_np = z_full.cpu().numpy()
                     for r, ci in enumerate(b_idx):
                         row = z_np[r]
                         nz = np.where(row > self.min_active_val)[0]
-                        per_note_chunks[chunk_owner[ci]].append(
-                            (nz.astype(np.uint16), row[nz].astype(np.float32))
+                        uniq_chunk_pairs[ci] = (
+                            nz.astype(np.uint16),
+                            row[nz].astype(np.float32),
                         )
-                    del inp, am, z_full, z_np
+                    del inp, am, pm, z_full, z_np
             if use_cuda:
                 torch.cuda.synchronize(dev)
             peak_res = float(torch.cuda.max_memory_reserved(dev)) / (1024.0**3) if use_cuda else 0.0
@@ -774,7 +890,10 @@ class FrozenClinicalSpladeEmbedder:
             torch.set_num_threads(prev_torch_threads)
 
         t_enc = time.perf_counter() - t_enc0
-        note_pairs = [_sparse_elemwise_max_pairs(cs) for cs in per_note_chunks]
+        note_pairs = [
+            _sparse_elemwise_max_pairs([uniq_chunk_pairs[uid] for uid in refs])
+            for refs in note_chunk_refs
+        ]
         stats = {
             "n_notes_encoded": float(len(missing_texts)),
             "n_chunks_encoded": float(n_chunks),

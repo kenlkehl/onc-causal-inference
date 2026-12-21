@@ -353,20 +353,44 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
     assert float(np.dot(Zsn[0], Zsn[1])) > float(np.dot(Zsn[0], Zsn[2])) + 0.15
 
     # 3. Buried-sentence retention inside a long routine oncology note + matched filler-only negative control
+    # Keep BOTH 0.70x and 0.55x thresholds checked explicitly (Astra 2026-12-21 §3.4)!
     filler = "Routine oncology visit for interval surveillance imaging and medication reconciliation. " * 60
     short_s = "Patient had two falls last month and uses a walker."
     long_s = filler + " " + short_s + " " + filler
     filler_only = filler + " " + filler
     Z_bur = _to_dense([short_s, long_s, filler_only])
     top_short = np.argsort(-Z_bur[0])[:10]
-    retention = float(np.mean(Z_bur[1, top_short] >= 0.55 * Z_bur[0, top_short]))
-    assert retention >= 0.90, f"Buried sentence top-10 retention (>=0.55x) too low: {retention:.2f}"
+    retention_70 = float(np.mean(Z_bur[1, top_short] >= 0.70 * Z_bur[0, top_short]))
+    retention_55 = float(np.mean(Z_bur[1, top_short] >= 0.55 * Z_bur[0, top_short]))
+    assert retention_70 >= 0.90, f"Buried sentence top-10 retention (>=0.70x) too low: {retention_70:.2f}"
+    assert retention_55 >= 0.90, f"Buried sentence top-10 retention (>=0.55x) too low: {retention_55:.2f}"
     ix_falls_b = term_names.index("splade_aff__falls")
-    assert Z_bur[1, ix_falls_b] >= 0.70 * Z_bur[0, ix_falls_b], "Buried falls peak retention < 0.70x"
+    assert Z_bur[1, ix_falls_b] >= 0.90 * Z_bur[0, ix_falls_b], "Buried falls peak retention < 0.90x"
     assert Z_bur[2, ix_falls_b] <= 0.05, "Filler-only control falsely activated splade_aff__falls"
     # Filler-only negative control must NOT fire broadly on the inserted falls/walker top terms!
     filler_fp = float(np.mean(Z_bur[2, top_short] >= 0.50 * Z_bur[0, top_short]))
     assert filler_fp <= 0.20, f"Filler-only negative control false positive rate too high: {filler_fp:.2f}"
+
+    # 3b. Astra 2026-12-21 §3.2: chunk-boundary denial scope invariance (prose & unpunctuated splits)
+    if n_ch == 3:
+        pre_base = (
+            "Patient seen in clinic for routine follow up. Medications reviewed with the patient and family. "
+            "Vital signs were reviewed. Physical examination was performed. The patient has been doing well "
+            "since the last visit. Interval imaging and laboratory results reviewed today."
+        )
+        post_base = " Medications reviewed with the patient. Follow up is scheduled for the next clinic visit."
+        b_syms = ("falls", "cough", "fever", "nausea", "edema", "rash")
+        b_texts = (
+            [pre_base.replace("Patient seen in clinic for routine follow up.", "Patient here for routine follow up.") + f" Patient denies {s}." + post_base for s in b_syms]
+            + [("routine " * 43) + f"Patient denies {s}." + (" routine" * 30) for s in b_syms]
+            + [("routine " * 60) + f"Patient denies {s}." + (" routine" * 30) for s in b_syms]
+        )
+        Z_bnd = _to_dense(b_texts)
+        for bi, txt_b in enumerate(b_texts):
+            s_w = b_syms[bi % len(b_syms)]
+            ix_sw = term_names.index(f"splade_aff__{s_w}")
+            assert Z_bnd[bi, ix_sw + v] > Z_bnd[bi, ix_sw], f"Chunk boundary flipped denial on {s_w}: {txt_b[:60]}"
+            assert Z_bnd[bi, ix_sw + v] > Z_bnd[bi, ix_sw + 2 * v]
 
     # 4. NeuralNumericMentionEncoder works in BOTH splade_local AND hidden modes!
     h_num = tuple(
@@ -414,17 +438,28 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
         )
         assert res.n_clusters_kept >= 2, f"Expected >=2 numeric clusters in {smode}, got {res.n_clusters_kept}"
 
-    # 5. Astra §5.2 Probe 8: AST / ALT independent same-unit labs across all 6 templates (0.70 & 0.30)
+    # 5. Astra §5.2 Probe 8 & 2026-12-21 §4: AST/ALT across paired slash, space-adjacent, 'and', '/' & comma layouts
     def _hist_pair(u_v: int, v_v: int, k: int) -> PatientHistory:
         a_s = f"AST {u_v} U/L"
         b_s = f"ALT {v_v} U/L"
-        t = [a_s + ", " + b_s, b_s + ", " + a_s, a_s + "; " + b_s, b_s + "; " + a_s, a_s, b_s][k]
+        t = [
+            a_s + ", " + b_s,
+            b_s + ", " + a_s,
+            a_s + "; " + b_s,
+            b_s + "; " + a_s,
+            a_s,
+            b_s,
+            b_s + " " + a_s,
+            a_s + " and " + b_s,
+            a_s + " / " + b_s,
+            f"AST/ALT {u_v}/{v_v} U/L",
+        ][k]
         return PatientHistory(notes=(PatientNote(-2.0, "clinic", t),))
 
     g_vals = np.arange(8) * 5 + 20
     x_ast, y_alt = np.repeat(g_vals, 8), np.tile(g_vals, 8)
     h_pair_ctx = tuple(_hist_pair(int(a), int(b), 0) for a, b in zip(x_ast, y_alt))
-    h_pair_q = tuple(_hist_pair(int(a), int(b), k) for k in range(6) for a, b in zip(x_ast, y_alt))
+    h_pair_q = tuple(_hist_pair(int(a), int(b), k) for k in range(10) for a, b in zip(x_ast, y_alt))
     st_pair = FactualStudy(
         study_id="test_ast_alt_pair",
         outcome_type="continuous",
@@ -443,18 +478,22 @@ def test_trained_checkpoint_intrinsic_polarity_synonyms_buried_and_numeric() -> 
         use_global_cache=False,
     )
     pcache = p_enc.prepare_study_cache(st_pair)
-    for thr in (0.70, 0.30):
+    for thr in (0.70, 0.35):
         pres = fit_transform_fold_num_km(
             pcache.ctx, pcache.query, np.arange(56, dtype=np.int64), np.arange(56, 64, dtype=np.int64), sim_threshold=thr
         )
         assert pres.n_clusters_kept == 2, f"AST/ALT merged at thr={thr}: {pres.cluster_labels}"
-        for k_idx, Z_k in enumerate(np.array_split(pres.Z_q, 6)):
-            r_ast = max(abs(float(np.corrcoef(Z_k[:, c], x_ast)[0, 1])) if np.ptp(Z_k[:, c]) > 1e-9 else 0.0 for c in range(Z_k.shape[1]))
-            r_alt = max(abs(float(np.corrcoef(Z_k[:, c], y_alt)[0, 1])) if np.ptp(Z_k[:, c]) > 1e-9 else 0.0 for c in range(Z_k.shape[1]))
+        # Identify training column identity from layout 0 (AST x, ALT y) so swaps on AST/ALT x/y are caught!
+        Z_blocks = np.array_split(pres.Z_q, 10)
+        c_ast = int(np.argmax([abs(float(np.corrcoef(Z_blocks[0][:, c], x_ast)[0, 1])) for c in range(2)]))
+        c_alt = 1 - c_ast
+        for k_idx, Z_k in enumerate(Z_blocks):
+            r_ast = float(np.corrcoef(Z_k[:, c_ast], x_ast)[0, 1]) if np.ptp(Z_k[:, c_ast]) > 1e-9 else 0.0
+            r_alt = float(np.corrcoef(Z_k[:, c_alt], y_alt)[0, 1]) if np.ptp(Z_k[:, c_alt]) > 1e-9 else 0.0
             if k_idx != 5:
-                assert r_ast > 0.99, f"AST lost on template {k_idx} at thr={thr}: r={r_ast}"
+                assert r_ast > 0.99, f"AST lost or swapped on layout {k_idx} at thr={thr}: r_ast={r_ast}"
             if k_idx != 4:
-                assert r_alt > 0.99, f"ALT lost on template {k_idx} at thr={thr}: r={r_alt}"
+                assert r_alt > 0.99, f"ALT lost or swapped on layout {k_idx} at thr={thr}: r_alt={r_alt}"
 
 
 def test_splade_implicit_sparse_svd_and_public_api_provenance() -> None:
@@ -618,3 +657,59 @@ def test_clinical_splade_v2_clause_labeler_overlap_scrubber_and_3channel_compat(
     assert any(n.startswith("splade_neg__") for n in sp_names)
     assert any(n.startswith("splade_unc__") for n in sp_names)
     assert bf_q.blocks["text_splade_sparse"].shape == (6, len(sp_names))
+
+
+def test_clinical_splade_v2_audit_2026_12_21_weak_labeler_and_reuse_guard(tmp_path: Path) -> None:
+    """Astra 2026-12-21 §3.1 & §6.1: expanded weak-labeler grammar + strict curation reuse guard."""
+    import json
+    from oci.longitudinal.clinical_splade_v2 import (
+        CURATED_V2_FORMAT_VERSION,
+        ClinicalSpladeV2Config,
+        _verify_curated_manifest_for_cfg,
+        label_char_spans_assertions,
+    )
+
+    def _word_map(txt: str) -> dict[str, int]:
+        spans, _ = label_char_spans_assertions(txt)
+        return {txt[s:e].lower(): lab for s, e, lab in spans}
+
+    # §3.1 New elliptical denial, signed ROS, colon yes/no, uncertainty, and stable-disease abstention
+    for txt, exp_f, exp_c in (
+        ("Patient endorses falls but not cough.", 0, 1),
+        ("The patient has falls, not cough.", 0, 1),
+        ("ROS: falls (+), cough (-).", 0, 1),
+        ("falls: yes. cough: no.", 0, 1),
+        ("Patient reports falls but cough cannot be ruled out.", 0, 2),
+        ("The patient reports falls and may have cough.", 0, 2),
+    ):
+        wm = _word_map(txt)
+        assert wm["falls"] == exp_f and wm["cough"] == exp_c, f"{txt!r} -> {wm}"
+    wm_nc = _word_map("No change in cough.")
+    assert wm_nc["cough"] == -100, f"'No change in cough.' must abstain, got {wm_nc}"
+
+    # §6.1 Curation reuse guard rejects mismatched seed/quotas/source and missing/corrupted shards
+    fake_manifest = {
+        "format_version": CURATED_V2_FORMAT_VERSION,
+        "all_zero_verified": True,
+        "source_parquet": "/some/real.parquet",
+        "seed": 42,
+        "sentence_max_length": 64,
+        "window_max_length": 256,
+        "quotas": {
+            "train_sentences": 1200000,
+            "val_sentences": 4096,
+            "test_sentences": 4096,
+            "train_windows": 160000,
+            "val_windows": 512,
+            "test_windows": 512,
+        },
+        "shard_sha256": {"train_sentences_000.parquet": "0" * 64},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(fake_manifest), encoding="utf-8")
+    cfg_bad = ClinicalSpladeV2Config(
+        curated_dir=str(tmp_path), parquet="invalid", seed=91, train_sentences=70000, window_max_length=100
+    )
+    assert _verify_curated_manifest_for_cfg(tmp_path, fake_manifest, cfg_bad) is False
+    # Even with matching config, missing shard MUST fail verification
+    cfg_match = ClinicalSpladeV2Config(curated_dir=str(tmp_path), parquet="/some/real.parquet")
+    assert _verify_curated_manifest_for_cfg(tmp_path, fake_manifest, cfg_match) is False

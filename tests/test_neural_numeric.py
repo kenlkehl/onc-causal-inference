@@ -630,3 +630,46 @@ def test_v35_audit_probe8_same_clause_distinct_slots_anti_merge() -> None:
     assert res.n_clusters_kept == 2, f"Same-clause distinct slots merged: {res.cluster_labels}"
     corrs = [[abs(float(np.corrcoef(res.Z_q[:, c], t)[0, 1])) for t in (x, y)] for c in range(res.Z_q.shape[1])]
     assert max(c[0] for c in corrs) > 0.99 and max(c[1] for c in corrs) > 0.99
+
+
+def test_audit_2026_12_21_parallel_slash_expansion_slash_sep_and_typed_comparators() -> None:
+    """Astra 2026-12-21 §4 & §6: paired slash expansion, slash separators, and typed censoring comparators."""
+    from oci.swarm_pipeline.neural_numeric import _expand_parallel_slash_pairs, _units_compatible
+
+    # 1. Parallel slash list expansion (exact k-to-k match, distinct non-unit labels, shared trailing unit)
+    assert _expand_parallel_slash_pairs("AST/ALT 35/42 U/L") == "AST 35 U/L, ALT 42 U/L"
+    assert _expand_parallel_slash_pairs("left lesion/right lesion 20/35 mm") == "left lesion 20 mm, right lesion 35 mm"
+    # Mismatched counts or compound units MUST NOT expand
+    assert _expand_parallel_slash_pairs("AST/ALT/ALP 35/42 U/L") == "AST/ALT/ALP 35/42 U/L"
+    assert _expand_parallel_slash_pairs("Dose 5 mg/dL") == "Dose 5 mg/dL"
+
+    # 1b. Shared-head trailing unit propagation (only when both labels share the same head noun)
+    _, vals_sh, units_sh = extract_masked_clause_mentions_with_units("left lesion 20, right lesion 25 mm")
+    assert units_sh == ("length", "length") and vals_sh == pytest.approx((2.0, 2.5))
+    # Heterogeneous labels MUST NOT propagate units across unrelated measurements!
+    _, vals_het1, units_het1 = extract_masked_clause_mentions_with_units("Grade 2, lesion 15 mm")
+    assert units_het1 == ("unknown", "length") and vals_het1 == pytest.approx((2.0, 1.5))
+    _, vals_het2, units_het2 = extract_masked_clause_mentions_with_units("ECOG 1, Hgb 12.1 g/dL")
+    assert units_het2 == ("unknown", "mass_conc") and vals_het2 == pytest.approx((1.0, 12.1))
+
+    # 2. Space-padded slash separators preserve units on BOTH measurements while compound units remain blocked
+    tpl_l, vals_l, units_l = extract_masked_clause_mentions_with_units("left lesion 20 mm / right lesion 25 mm")
+    assert units_l == ("length", "length") and vals_l == pytest.approx((2.0, 2.5))
+    assert "mm" not in tpl_l
+    tpl_a, vals_a, units_a = extract_masked_clause_mentions_with_units("AST 20 U/L / ALT 25 U/L")
+    assert units_a == ("activity_per_vol", "activity_per_vol") and vals_a == pytest.approx((20.0, 25.0))
+    # Compound units with or without spaces around slash stay blocked as 'unknown'
+    for comp_s in ("500 ng/mL/hr", "500 ng / mL / hr", "Dose 2 mg/kg/day", "ESR 15 mm/hr"):
+        _, _, u_comp = extract_masked_clause_mentions_with_units(comp_s)
+        assert u_comp == ("unknown",), f"Compound unit misparsed: {comp_s!r} -> {u_comp}"
+
+    # 3. Typed censoring comparators ('<', '<=', '>', '>=', '=') preserved & never merge across directions
+    m_lt = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "lab", "Hgb <0.5 g/dL"),)))
+    m_gt = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "lab", "Hgb >0.5 g/dL"),)))
+    m_eq = parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-1.0, "lab", "Hgb 0.5 g/dL"),)))
+    assert len(m_lt) == 1 and m_lt[0].comparator == "<" and m_lt[0].unit_family == "mass_conc"
+    assert len(m_gt) == 1 and m_gt[0].comparator == ">" and m_gt[0].unit_family == "mass_conc"
+    assert len(m_eq) == 1 and m_eq[0].comparator == "=" and m_eq[0].unit_family == "mass_conc"
+    assert not _units_compatible("mass_conc:cens_lt", "mass_conc:cens_gt")
+    assert not _units_compatible("mass_conc:cens_lt", "mass_conc")
+    assert _units_compatible("mass_conc:cens_lt", "mass_conc:cens_lt")
