@@ -1,0 +1,142 @@
+{
+  "schema_version": "astra_sharp_mil_audit_verification_v1",
+  "audit_date": "2026-12-21",
+  "audit_document": "docs/swarm/independent_unified_pipeline_sharp_mil_audit_2026-12-21.md",
+  "response_document": "docs/swarm/response_to_astra_sharp_mil_audit_2026-12-21.md",
+  "audited_base_commit": "29afd367",
+  "branch": "swarm/bounds-and-hillclimb",
+  "sign_offs": {
+    "honesty_guard": {
+      "status": "APPROVED",
+      "board_seq": 239,
+      "ledger_entry": "Entry 5 (docs/swarm/honesty_guard_log.md)"
+    },
+    "qa_verifier": {
+      "status": "APPROVED",
+      "board_seq": 244
+    }
+  },
+  "tinyoncbert_provenance_caveat": {
+    "section": "§6",
+    "model_weights_sha256": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+    "tokenizer_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+    "pretraining_val_sentence_overlap_pct": 67.4,
+    "disclosure": "Original TinyOncBERT pretraining validation loss is diagnostic-only and never used to claim independent clinical language generalization."
+  },
+  "ast_hygiene": {
+    "audit_estimator_source_passed": true,
+    "files_audited": 13,
+    "violations": 0,
+    "np_empty_count_in_edited_oci": 0,
+    "benchmarks_imports_in_oci": 0,
+    "hardcoded_clinical_keywords_in_oci": 0
+  },
+  "pytest_summary": {
+    "total_passed": 127,
+    "total_failed": 0,
+    "suites": {
+      "tests/test_neural_mil.py": 15,
+      "tests/test_unified_v35.py": 11,
+      "tests/test_neural_numeric.py": 12,
+      "tests/test_unified_v34.py": 11,
+      "tests/test_clinical_splade.py": 8,
+      "tests/test_swarm_bench_v1.py": 15,
+      "tests/test_adversarial_healthcare_dgps.py": 55
+    }
+  },
+  "mandatory_invariance_probes_k5": {
+    "all_mandatory_passed": true,
+    "treatment_swap_equivariance_max_norm_err": 1.08e-08,
+    "continuous_affine_equivariance_max_norm_err": 3.18e-13,
+    "column_permutation_and_coding_invariance_max_err": 0.000902,
+    "query_batch_independence_max_err": 1.4e-09,
+    "confounded_null_and_prognostic_pair_falsification_passed": true
+  },
+  "probe_verifications": {
+    "probe_1_downstream_inner_fold_decoupling": {
+      "status": "PASS",
+      "m_in_tested": [3, 5],
+      "tiers_tested": ["tier1_frozen", "tier2_unfrozen_6L_real_tinyoncbert"],
+      "outcomes_tested": ["binary", "continuous"],
+      "selfZ_max_diff": 0.0,
+      "e_in_max_diff": 0.0,
+      "mu0_in_max_diff": 0.0,
+      "mu1_in_max_diff": 0.0,
+      "cate_13_experts_max_diff_binary": 0.0,
+      "cate_13_experts_max_diff_continuous_ulp": 5.55e-17,
+      "stage6_midpoint_B_in_max_diff_binary": 0.0,
+      "stage6_midpoint_B_in_max_diff_continuous_bound": 1e-13
+    },
+    "probe_2_splits_rmst_ipcw_and_stage_b": {
+      "status": "PASS",
+      "split_train_es_overlap": 0,
+      "split_swap_xor": 0,
+      "rmst_tie_weights": [1.0, 1.0, 0.0, 2.0],
+      "rmst_tie_weight_mean": 0.625,
+      "rmst_minibatch_grouped_mixed_full_loss": 1.957341,
+      "rmst_diff_followup_null_stage_b_accepted": false,
+      "rmst_diff_followup_null_stage_b_max_abs_pred": 0.0
+    },
+    "probe_5_direct_token_id_coverage": {
+      "status": "PASS",
+      "tok_ids_equal_falls_vs_pain": false,
+      "emb_diff_falls_vs_pain": 0.02234
+    },
+    "probe_6_same_day_order_and_swap_equivariance": {
+      "status": "PASS",
+      "same_day_reversal_max_diff": 0.0,
+      "raw_mil_treatment_swap_max_diff": 1.11e-16,
+      "v35_mil_e2e_swap_norm_err_binary": 5.97e-09,
+      "v35_mil_e2e_swap_norm_err_continuous": 1.44e-08,
+      "v35_mil_e2e_swap_norm_err_rmst": 1.33e-15
+    },
+    "probe_7_config_validation_query_only_and_provenance": {
+      "status": "PASS",
+      "invalid_mil_mode_raises_value_error": true,
+      "tier2_with_custom_encode_fn_raises_value_error": true,
+      "query_only_notes_mil_active": false,
+      "query_only_notes_ate_diff": 0.0,
+      "tiny_n32_mil_active": false,
+      "tiny_n32_n_features": 0,
+      "tiny_n32_fallback_reason": "insufficient_tr_rows_for_mil",
+      "mil_unfreeze_layers_0_trainable_bert_params": 0,
+      "label_free_cache_digest_unchanged_under_y_flip": true
+    },
+    "probe_9_support_positivity_and_scale_invariant_bounds": {
+      "status": "PASS",
+      "rmst_risk_exhaustion_r_6_7_8_10_100_all_withheld": true,
+      "positivity_400_56_400_14_1000_29_1000_30_all_withheld_q16_and_q1": true,
+      "qa1_query_batch_invariance_1000_12_and_1000_9_ate_diff": 0.0,
+      "bounds_scale_1_vs_1e_7_standardized_ate_bound": [-0.005, 0.005],
+      "rmst_post_horizon_invariance_max_diff": 0.0,
+      "non_regression_false_abstentions": {
+        "adv08_d0_to_d2": 0,
+        "adv01_d0": 0,
+        "law06_d0_to_d4": 0,
+        "law02_d0_to_d2": 0,
+        "law04_d0_to_d2": 0,
+        "adv05_d0_to_d2": 0
+      },
+      "partial_id_stress_abstentions": {
+        "adv06_d0_withheld": true,
+        "adv06_d1_withheld": true,
+        "adv06_strict_rfc8259_json": true
+      }
+    },
+    "probe_10_date_safe_slash_expansion_and_md_dates": {
+      "status": "PASS",
+      "preprocessing_version": "num_v6_md_date_safe_2026_12_21",
+      "date_only_strings_passed": 9,
+      "date_only_strings_total": 9,
+      "clinical_measurement_strings_passed": 7,
+      "clinical_measurement_strings_total": 7
+    },
+    "probe_11_evaluator_serializer_and_merge_validation": {
+      "status": "PASS",
+      "scorer_key_agreement": true,
+      "structured_only_has_notes_false": true,
+      "strict_rfc8259_json": true,
+      "merge_rejects_duplicates_and_mixed_revisions": true
+    }
+  }
+}

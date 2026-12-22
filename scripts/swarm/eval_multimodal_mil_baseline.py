@@ -1,0 +1,868 @@
+"""Auditable Multimodal, External OCI & Round 1 Dev Sharp MIL Evaluator.
+
+Addresses every evaluation integrity requirement:
+  - Strict two-stage separation (Stage 1 factual freeze -> Stage 2 oracle scoring).
+  - Exact verified key extraction from ``score_prediction`` (fails loudly on missing
+    applicable keys; distinguishes undefined constant-vector correlations ``None`` from
+    ``0.0`` and abstentions).
+  - Accurate ``has_notes`` check (scans actual pre-index note presence, never assumes
+    ``histories_ctx is not None`` implies notes).
+  - Matched ``mil_inner_folds`` (default ``3``, identical to V3.5's native inner partition)
+    and matched frozen Tier 2 control (``mil_mode='tier2_unfrozen', mil_unfreeze_layers=0``)
+    alongside base V3.5, Tier 1 Frozen MIL, and Tier 2 Unfrozen (6 layers) MIL.
+  - Live provenance capture (real git HEAD, dirty diff SHA-256, solver seed, estimator
+    config, model/tokenizer SHA-256, effective MIL mode/layers/folds/splits).
+  - Strict ``--merge`` validation rejecting duplicate keys, mismatched input digests,
+    or mixed code revisions, and emitting strict RFC-8259 JSON (``allow_nan=False``).
+  - Strict stratification separating ``identifiable`` laws from ``partial_id_stress``
+    (e.g., ``adv06`` scored on abstention + Manski bound coverage/width, never mixed into
+    point-PEHE leaderboards).
+  - NEVER touches ``sealed_eval`` or ``fm_heldout``.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from benchmarks.swarm_bench_v1.metrics import score_prediction
+from benchmarks.swarm_bench_v1.numeric_notes_transfer_eval import get_numeric_transfer_laws
+from benchmarks.swarm_bench_v1.repeated_draw_eval import get_repeated_draw_laws
+from benchmarks.swarm_bench_v1.schema import CausalPrediction, FactualStudy, OracleTruth
+from benchmarks.swarm_bench_v1.tier1_dev import build_tier1_study, get_tier1_specs
+from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+from scripts.swarm.eval_external_oci_cohorts import (
+    get_external_cohort_specs,
+    load_factual_study,
+    load_oracle_truth,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively convert NaN/Inf floats and numpy scalars to strict RFC-8259 JSON."""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return _sanitize_json(obj.tolist())
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    if isinstance(obj, (np.floating, float)):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    return obj
+
+
+def capture_code_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Capture live Git HEAD and dirty diff SHA-256 at runtime (never hardcoded)."""
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.stdout
+
+    head = _git("rev-parse", "HEAD").strip() or "unknown"
+    status_lines = [
+        ln for ln in _git("status", "--porcelain", "--", "oci", "scripts", "benchmarks", "tests").splitlines()
+        if ln.strip()
+    ]
+    diff_text = _git("diff", "HEAD", "--", "oci", "scripts", "benchmarks", "tests")
+    diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text else "clean"
+    return {
+        "git_head": head,
+        "git_dirty": bool(status_lines),
+        "git_diff_sha256": diff_sha,
+        "git_modified_count": len(status_lines),
+    }
+
+
+def _study_has_ctx_notes(study: FactualStudy) -> bool:
+    if study.histories_ctx is None:
+        return False
+    return any(
+        any(math.isfinite(float(nt.day)) and float(nt.day) <= 0.0 and str(nt.text or "").strip() for nt in h.notes)
+        for h in study.histories_ctx
+    )
+
+
+def _safe_pearson(a: np.ndarray | None, b: np.ndarray | None) -> float | None:
+    """Return Pearson r, or None when undefined (constant vector / non-finite / <2 rows)."""
+    if a is None or b is None:
+        return None
+    x = np.asarray(a, dtype=np.float64).reshape(-1)
+    y = np.asarray(b, dtype=np.float64).reshape(-1)
+    if x.shape != y.shape or x.size < 2:
+        return None
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y))):
+        return None
+    sx = float(np.std(x))
+    sy = float(np.std(y))
+    if sx < 1e-12 or sy < 1e-12:
+        return None
+    r = float(np.corrcoef(x, y)[0, 1])
+    return r if math.isfinite(r) else None
+
+
+def _safe_r2(pred: np.ndarray | None, truth: np.ndarray | None) -> float | None:
+    if pred is None or truth is None:
+        return None
+    p = np.asarray(pred, dtype=np.float64).reshape(-1)
+    t = np.asarray(truth, dtype=np.float64).reshape(-1)
+    if p.shape != t.shape or p.size < 2:
+        return None
+    if not (np.all(np.isfinite(p)) and np.all(np.isfinite(t))):
+        return None
+    vt = float(np.var(t))
+    if vt < 1e-12:
+        return None
+    val = float(1.0 - float(np.mean((p - t) ** 2)) / vt)
+    return val if math.isfinite(val) else None
+
+
+def _peak_vram_gib() -> float | None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return round(float(torch.cuda.max_memory_allocated()) / (1024.0 ** 3), 3)
+    except Exception:
+        pass
+    return None
+
+
+def _reset_peak_vram() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def _build_estimator(
+    variant: str,
+    *,
+    mil_inner_folds: int = 3,
+    n_fold_jobs: int = 5,
+) -> tuple[UnifiedCausalPipelineV35, dict[str, Any]]:
+    """Construct matched estimator variant + explicit configuration provenance dictionary."""
+    if variant == "v35_default":
+        cfg = {
+            "variant": variant,
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_numeric": True,
+            "use_neural_mil": False,
+            "mil_mode": None,
+            "mil_inner_folds": None,
+            "mil_unfreeze_layers": None,
+        }
+        est = UnifiedCausalPipelineV35(
+            n_folds=5,
+            n_fold_jobs=n_fold_jobs,
+            use_neural_text=True,
+            use_neural_numeric=True,
+            use_neural_mil=False,
+            neural_device="auto",
+        )
+        est.name = "v35_default"
+        return est, cfg
+    if variant == "v35_mil_t1_numkm":
+        cfg = {
+            "variant": variant,
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_numeric": True,
+            "use_neural_mil": True,
+            "mil_mode": "tier1_frozen",
+            "mil_inner_folds": int(mil_inner_folds),
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 0,
+        }
+        est = UnifiedCausalPipelineV35(
+            n_folds=5,
+            n_fold_jobs=n_fold_jobs,
+            use_neural_text=True,
+            use_neural_numeric=True,
+            use_neural_mil=True,
+            mil_mode="tier1_frozen",
+            mil_inner_folds=int(mil_inner_folds),
+            mil_top_k_chunks=32,
+            mil_unfreeze_layers=0,
+            neural_device="auto",
+        )
+        est.name = f"v35_mil_t1_numkm_m{int(mil_inner_folds)}"
+        return est, cfg
+    if variant == "v35_mil_t2_frozen0_numkm":
+        cfg = {
+            "variant": variant,
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_numeric": True,
+            "use_neural_mil": True,
+            "mil_mode": "tier2_unfrozen",
+            "mil_inner_folds": int(mil_inner_folds),
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 0,
+        }
+        est = UnifiedCausalPipelineV35(
+            n_folds=5,
+            n_fold_jobs=n_fold_jobs,
+            use_neural_text=True,
+            use_neural_numeric=True,
+            use_neural_mil=True,
+            mil_mode="tier2_unfrozen",
+            mil_inner_folds=int(mil_inner_folds),
+            mil_top_k_chunks=32,
+            mil_unfreeze_layers=0,
+            neural_device="auto",
+        )
+        est.name = f"v35_mil_t2_frozen0_numkm_m{int(mil_inner_folds)}"
+        return est, cfg
+    if variant == "v35_mil_t2_numkm":
+        cfg = {
+            "variant": variant,
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_numeric": True,
+            "use_neural_mil": True,
+            "mil_mode": "tier2_unfrozen",
+            "mil_inner_folds": int(mil_inner_folds),
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 6,
+        }
+        est = UnifiedCausalPipelineV35(
+            n_folds=5,
+            n_fold_jobs=n_fold_jobs,
+            use_neural_text=True,
+            use_neural_numeric=True,
+            use_neural_mil=True,
+            mil_mode="tier2_unfrozen",
+            mil_inner_folds=int(mil_inner_folds),
+            mil_top_k_chunks=32,
+            mil_unfreeze_layers=6,
+            neural_device="auto",
+        )
+        est.name = f"v35_mil_t2_numkm_m{int(mil_inner_folds)}"
+        return est, cfg
+    raise ValueError(f"Unknown variant: {variant!r}")
+
+
+def _require_score_key(scored: Mapping[str, Any], key: str, *, context: str) -> Any:
+    if key not in scored:
+        raise KeyError(f"Expected scorer key {key!r} missing in {context}; available={sorted(scored.keys())}")
+    return scored[key]
+
+
+def _extract_record(
+    study: FactualStudy,
+    pred: CausalPrediction,
+    truth: OracleTruth,
+    *,
+    method_name: str,
+    runtime_sec: float,
+    peak_vram_gib: float | None,
+    seed: int = 0,
+    estimator_config: Mapping[str, Any] | None = None,
+    code_provenance: Mapping[str, Any] | None = None,
+    identification_stratum: str = "identifiable",
+    extra_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract verified metrics from ``score_prediction`` + ``CausalPrediction`` with strict key checks."""
+    digest = pred.digest(study.study_id, method_name)
+    scored = score_prediction(pred, truth, method_name=method_name, prediction_digest=digest)
+    ex = pred.extra if isinstance(pred.extra, Mapping) else {}
+
+    abstained = bool(ex.get("abstained", False))
+    prop_r = _safe_pearson(pred.propensity_q, truth.prop_q) if not abstained else None
+    prop_r2 = _safe_r2(pred.propensity_q, truth.prop_q) if not abstained else None
+    mu0_r = _safe_pearson(pred.mu0, truth.mu0_q) if not abstained else None
+    mu1_r = _safe_pearson(pred.mu1, truth.mu1_q) if not abstained else None
+    ite_r = _safe_pearson(pred.cate, truth.cate_q) if not abstained else None
+
+    ctx_lbl = f"{study.study_id}:{method_name}"
+    if not abstained:
+        ite_spearman = _require_score_key(scored, "spearman", context=ctx_lbl)
+        flat_pehe = _require_score_key(scored, "flat_est_ate_pehe", context=ctx_lbl)
+        pehe = _require_score_key(scored, "pehe", context=ctx_lbl)
+        centered_pehe = _require_score_key(scored, "centered_pehe", context=ctx_lbl)
+        het_skill = _require_score_key(scored, "het_skill", context=ctx_lbl)
+        cate_r2 = _require_score_key(scored, "cate_r2", context=ctx_lbl)
+        qini_ratio = _require_score_key(scored, "qini_ratio", context=ctx_lbl)
+        autoc_ratio = _require_score_key(scored, "autoc_ratio", context=ctx_lbl)
+        pred_cate_sd = _require_score_key(scored, "pred_cate_sd", context=ctx_lbl)
+        true_cate_sd = _require_score_key(scored, "true_cate_sd", context=ctx_lbl)
+        arm_ece_mean_norm = _require_score_key(scored, "arm_ece_mean_norm", context=ctx_lbl)
+        if study.outcome_type == "binary":
+            arm_auroc_ratio = _require_score_key(scored, "arm_auroc_ratio_mean", context=ctx_lbl)
+            arm_excess_brier = _require_score_key(scored, "arm_excess_brier_mean", context=ctx_lbl)
+            arm_r2_ratio = None
+            cont_r2_ratio = None
+            rmst_r2_ratio = None
+        else:
+            arm_auroc_ratio = None
+            arm_excess_brier = None
+            arm_r2_ratio = _require_score_key(scored, "arm_r2_ratio_mean", context=ctx_lbl)
+            cont_r2_ratio = arm_r2_ratio if study.outcome_type == "continuous" else None
+            rmst_r2_ratio = arm_r2_ratio if study.outcome_type == "rmst" else None
+    else:
+        ite_spearman = None
+        flat_pehe = None
+        pehe = None
+        centered_pehe = None
+        het_skill = None
+        cate_r2 = None
+        qini_ratio = None
+        autoc_ratio = None
+        pred_cate_sd = None
+        true_cate_sd = float(np.std(truth.cate_q))
+        arm_ece_mean_norm = None
+        arm_auroc_ratio = None
+        arm_excess_brier = None
+        arm_r2_ratio = None
+        cont_r2_ratio = None
+        rmst_r2_ratio = None
+
+    manski_b = ex.get("manski_ate_bound")
+    if manski_b is None and isinstance(ex.get("identification_bounds"), Mapping):
+        manski_b = ex["identification_bounds"].get("manski_ate_bound")
+    manski_covers_pop: bool | None = None
+    manski_width: float | None = None
+    if isinstance(manski_b, (list, tuple)) and len(manski_b) == 2:
+        lo_b, hi_b = float(manski_b[0]), float(manski_b[1])
+        if math.isfinite(lo_b) and math.isfinite(hi_b):
+            manski_covers_pop = bool(lo_b - 1e-12 <= float(truth.ate_pop) <= hi_b + 1e-12)
+            manski_width = float(hi_b - lo_b)
+
+    rec: dict[str, Any] = {
+        "study_id": study.study_id,
+        "method": method_name,
+        "seed": int(seed),
+        "identification_stratum": str(identification_stratum),
+        "outcome_type": study.outcome_type,
+        "modality": study.modality,
+        "n_ctx": int(study.n_ctx),
+        "n_q": int(study.n_q),
+        "d_manual": int(study.d_manual),
+        "has_notes": _study_has_ctx_notes(study),
+        "is_null_cate": bool(truth.is_null_cate),
+        "outcome_scale": float(truth.outcome_scale),
+        "input_digest": study.input_digest(),
+        "prediction_sha256": digest,
+        "runtime_sec": round(float(runtime_sec), 2),
+        "peak_vram_gib": peak_vram_gib,
+        "abstained": abstained,
+        "abstention_reason": ex.get("abstention_reason"),
+        "manski_ate_bound": list(manski_b) if isinstance(manski_b, (list, tuple)) else None,
+        "manski_covers_ate_pop": manski_covers_pop,
+        "manski_bound_width": manski_width,
+        "ate_true_pop": float(truth.ate_pop),
+        "ate_true_query": float(truth.ate_query),
+        "ate_pred": None if abstained else float(pred.ate),
+        "ate_bias_pop": None if abstained else float(pred.ate - truth.ate_pop),
+        "ate_abs_err_pop": None if abstained else float(abs(pred.ate - truth.ate_pop)),
+        "ate_se": None if abstained else float(pred.ate_se),
+        "ate_ci_low": None if abstained else float(pred.ate_ci_low),
+        "ate_ci_high": None if abstained else float(pred.ate_ci_high),
+        "ate_cov_pop": None if abstained else scored.get("ate_ci_covered_pop"),
+        "ate_cov_query": None if abstained else scored.get("ate_ci_covered_query"),
+        "ate_eif_se_n": float(truth.eif_se_n),
+        "prop_r": prop_r,
+        "prop_r2": prop_r2,
+        "mu0_r": mu0_r,
+        "mu1_r": mu1_r,
+        "ite_r": ite_r,
+        "ite_spearman": ite_spearman,
+        "pehe": pehe,
+        "flat_pehe": flat_pehe,
+        "centered_pehe": centered_pehe,
+        "het_skill": het_skill,
+        "cate_r2": cate_r2,
+        "qini_ratio": qini_ratio,
+        "autoc_ratio": autoc_ratio,
+        "pred_cate_sd": pred_cate_sd,
+        "true_cate_sd": true_cate_sd,
+        "selected_alpha": ex.get("selected_alpha"),
+        "arm_auroc_ratio": arm_auroc_ratio,
+        "arm_excess_brier": arm_excess_brier,
+        "arm_ece_mean_norm": arm_ece_mean_norm,
+        "arm_r2_ratio": arm_r2_ratio,
+        "cont_r2_ratio": cont_r2_ratio,
+        "rmst_r2_ratio": rmst_r2_ratio,
+        "neural_text_active": ex.get("neural_text_active"),
+        "neural_mil_active": ex.get("neural_mil_active"),
+        "neural_mil_requested_mode": ex.get("neural_mil_requested_mode"),
+        "neural_mil_mode": ex.get("neural_mil_mode"),
+        "neural_mil_effective_unfreeze_layers": ex.get("neural_mil_effective_unfreeze_layers"),
+        "neural_mil_weights_sha256": ex.get("neural_mil_weights_sha256"),
+        "neural_mil_tokenizer_sha256": ex.get("neural_mil_tokenizer_sha256"),
+        "neural_mil_device_used": ex.get("neural_mil_device_used"),
+        "neural_mil_inner_folds": ex.get("neural_mil_inner_folds"),
+        "neural_mil_n_features": ex.get("neural_mil_n_features"),
+        "neural_mil_dina_accepted_folds": ex.get("neural_mil_dina_accepted_folds"),
+        "neural_mil_dina_accepted_fits": ex.get("neural_mil_dina_accepted_fits"),
+        "neural_mil_dina_total_fits": ex.get("neural_mil_dina_total_fits"),
+        "neural_mil_encode_time_s": ex.get("neural_mil_encode_time_s"),
+        "neural_mil_fit_time_s": ex.get("neural_mil_fit_time_s"),
+        "neural_numeric_active": ex.get("neural_numeric_active"),
+        "n_num_km_clusters_mean": ex.get("n_num_km_clusters_mean"),
+        "balance_max_smd": ex.get("balance_max_smd_all"),
+        "estimator_config": dict(estimator_config) if estimator_config is not None else None,
+        "code_provenance": dict(code_provenance) if code_provenance is not None else None,
+    }
+    if extra_meta:
+        rec.update(extra_meta)
+    return _sanitize_json(rec)
+
+
+def _fmt_num(val: Any, fmt: str = ".4f") -> str:
+    if val is None:
+        return "n/a"
+    return format(val, fmt)
+
+
+def _log_row(rec: Mapping[str, Any]) -> None:
+    if rec.get("abstained"):
+        print(
+            f"  [{rec['study_id']}] {rec['method']:28s} | ABSTAINED ({rec['abstention_reason']}) | "
+            f"manski={rec['manski_ate_bound']} covers={rec['manski_covers_ate_pop']} "
+            f"t={rec['runtime_sec']}s",
+            flush=True,
+        )
+        return
+    print(
+        f"  [{rec['study_id']}] {rec['method']:28s} | "
+        f"ATE={_fmt_num(rec['ate_pred'])} (true={_fmt_num(rec['ate_true_pop'])}, "
+        f"bias={_fmt_num(rec['ate_bias_pop'], '+.4f')}, cov={rec['ate_cov_pop']}) | "
+        f"propR2={_fmt_num(rec['prop_r2'], '.3f')} mu0r={_fmt_num(rec['mu0_r'], '.3f')} "
+        f"mu1r={_fmt_num(rec['mu1_r'], '.3f')} ITEr={_fmt_num(rec['ite_r'], '.3f')} "
+        f"Sp={_fmt_num(rec['ite_spearman'], '.3f')} | "
+        f"PEHE={_fmt_num(rec['pehe'])} (flat={_fmt_num(rec['flat_pehe'])}) "
+        f"alpha={rec['selected_alpha']} dina={rec['neural_mil_dina_accepted_fits']}/{rec['neural_mil_dina_total_fits']} "
+        f"t={rec['runtime_sec']}s vram={rec['peak_vram_gib']}G",
+        flush=True,
+    )
+
+
+def run_hnscc01_t2_numkm(seed: int = 0, mil_inner_folds: int = 3) -> dict[str, Any]:
+    """Run matched V3.5 Tier 1 / Frozen Tier 2 (0L) / Unfrozen Tier 2 (6L) + NumKM on hnscc_01 (dev/exploratory)."""
+    prov = capture_code_provenance()
+    specs = [
+        s for s in get_external_cohort_specs("standard", n_ctx_val=2000)
+        if s.study_id == "oci_val_notes_hnscc01_neg"
+    ]
+    assert len(specs) == 1
+    spec = specs[0]
+    print(
+        f"=== Running hnscc01_t2_numkm (dev/exploratory, n_ctx={spec.n_ctx}, M_in={mil_inner_folds}, "
+        f"GPU={os.environ.get('CUDA_VISIBLE_DEVICES')}) ===",
+        flush=True,
+    )
+
+    study = load_factual_study(spec)
+    variants = (
+        "v35_mil_t1_numkm",
+        "v35_mil_t2_frozen0_numkm",
+        "v35_mil_t2_numkm",
+    )
+    frozen: list[tuple[str, dict[str, Any], CausalPrediction, str, float, float | None]] = []
+    for var in variants:
+        est, cfg = _build_estimator(var, mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+        _reset_peak_vram()
+        t0 = time.perf_counter()
+        pred = est.fit_predict(study, seed=seed)
+        dt = time.perf_counter() - t0
+        vram = _peak_vram_gib()
+        pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
+        dig = pred.digest(study.study_id, est.name)
+        frozen.append((est.name, cfg, pred, dig, dt, vram))
+        print(f"    froze {est.name:28s} in {dt:.1f}s (vram={vram}G)", flush=True)
+
+    truth = load_oracle_truth(spec)
+    records: list[dict[str, Any]] = []
+    for mname, cfg, pred, dig, dt, vram in frozen:
+        assert pred.digest(study.study_id, mname) == dig
+        rec = _extract_record(
+            study,
+            pred,
+            truth,
+            method_name=mname,
+            runtime_sec=dt,
+            peak_vram_gib=vram,
+            seed=seed,
+            estimator_config=cfg,
+            code_provenance=prov,
+            extra_meta={
+                "suite": "hnscc01_t2_numkm",
+                "split_note": "dev_exploratory_only",
+                "source": spec.source,
+                "regime": spec.regime,
+            },
+        )
+        records.append(rec)
+        _log_row(rec)
+    return {
+        "suite": "hnscc01_t2_numkm",
+        "code_provenance": prov,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "mil_inner_folds": int(mil_inner_folds),
+        "records": records,
+    }
+
+
+def run_oci_other4(seed: int = 0, n_ctx_val: int = 800, mil_inner_folds: int = 3) -> dict[str, Any]:
+    """Run matched V3.5 default vs Tier 1 vs Frozen Tier 2 (0L) vs Unfrozen Tier 2 (6L) on other OCI cohorts."""
+    prov = capture_code_provenance()
+    target_ids = (
+        "oci_val_long_dlbcl01_pos",
+        "oci_val_long_aml02_null",
+        "oci_llm_cervix_q04_v029",
+        "oci_llm_myeloma_q03_v049",
+        "oci_mm_nsclc_5c5m",
+    )
+    spec_map = {s.study_id: s for s in get_external_cohort_specs("standard", n_ctx_val=n_ctx_val)}
+    specs = [spec_map[sid] for sid in target_ids]
+
+    print(
+        f"=== Running oci_other4 (+ nsclc_5c5m), n_ctx_val={n_ctx_val}, M_in={mil_inner_folds}, "
+        f"GPU={os.environ.get('CUDA_VISIBLE_DEVICES')} ===",
+        flush=True,
+    )
+
+    factual_studies = [(s, load_factual_study(s)) for s in specs]
+    est_pairs = [
+        _build_estimator("v35_default", mil_inner_folds=mil_inner_folds, n_fold_jobs=5),
+        _build_estimator("v35_mil_t1_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5),
+        _build_estimator("v35_mil_t2_frozen0_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5),
+        _build_estimator("v35_mil_t2_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5),
+    ]
+
+    frozen: list[tuple[Any, FactualStudy, str, dict[str, Any], CausalPrediction, str, float, float | None]] = []
+    for spec, study in factual_studies:
+        print(f"\n--- Cohort: {spec.study_id} ({spec.modality}, n_ctx={study.n_ctx}, n_q={study.n_q}) ---", flush=True)
+        for est, cfg in est_pairs:
+            _reset_peak_vram()
+            t0 = time.perf_counter()
+            pred = est.fit_predict(study, seed=seed)
+            dt = time.perf_counter() - t0
+            vram = _peak_vram_gib()
+            pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
+            dig = pred.digest(study.study_id, est.name)
+            frozen.append((spec, study, est.name, cfg, pred, dig, dt, vram))
+            print(f"    froze {est.name:28s} in {dt:.1f}s (vram={vram}G)", flush=True)
+
+    truth_map = {s.study_id: load_oracle_truth(s) for s in specs}
+    records: list[dict[str, Any]] = []
+    for spec, study, mname, cfg, pred, dig, dt, vram in frozen:
+        assert pred.digest(study.study_id, mname) == dig
+        rec = _extract_record(
+            study,
+            pred,
+            truth_map[spec.study_id],
+            method_name=mname,
+            runtime_sec=dt,
+            peak_vram_gib=vram,
+            seed=seed,
+            estimator_config=cfg,
+            code_provenance=prov,
+            extra_meta={"suite": "oci_other4", "source": spec.source, "regime": spec.regime},
+        )
+        records.append(rec)
+        _log_row(rec)
+
+    return {
+        "suite": "oci_other4",
+        "code_provenance": prov,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "n_ctx_val": int(n_ctx_val),
+        "mil_inner_folds": int(mil_inner_folds),
+        "records": records,
+    }
+
+
+def run_bench_multimodal(seed: int = 0, mil_inner_folds: int = 3) -> dict[str, Any]:
+    """Evaluate existing benchmarks/swarm_bench_v1 multimodal, structured, MAR, RMST, and Lexicon F transfer suites."""
+    prov = capture_code_provenance()
+    print(
+        f"=== Running bench_multimodal (M_in={mil_inner_folds}, GPU={os.environ.get('CUDA_VISIBLE_DEVICES')}) ===",
+        flush=True,
+    )
+
+    items: list[tuple[str, str, FactualStudy, OracleTruth, bool, str]] = []
+    t1_fast = {s.study_id: s for s in get_tier1_specs("fast_dev")}
+    t1_rmst = {s.study_id: s for s in get_tier1_specs("rmst_dev")}
+    t1_picks = [
+        ("tier1_long_stream", t1_fast["t1_long_traj_bin"], True),
+        ("tier1_text_neg", t1_fast["t1_text_neg_bin"], True),
+        ("tier1_multimodal", t1_fast["t1_mm_z_plus_h"], True),
+        ("tier1_mar", t1_fast["t1_partial_mar"], False),
+        ("tier1_rmst_inf_cens", t1_rmst["t1_rmst_inf_cens"], False),
+        ("tier1_rmst_long", t1_rmst["t1_rmst_long"], True),
+        ("tier1_rmst_null", t1_rmst["t1_rmst_null"], False),
+    ]
+    for grp, sp, run_t2 in t1_picks:
+        st, tr = build_tier1_study(sp)
+        items.append((grp, sp.study_id, st, tr, run_t2, "identifiable"))
+
+    rd_map = {l.law_id: l for l in get_repeated_draw_laws()}
+    rd_picks = [
+        ("rd_rmst_diff_cens", "law06_nonph_diff_censor_rmst", 2, False),
+        ("rd_notes_het", "law07a_notes_only_het", 2, True),
+        ("rd_notes_null", "law07b_notes_only_null", 2, True),
+        ("rd_mar_bin", "law08_bin_vis_mar_het", 2, False),
+    ]
+    for grp, lid, n_draws, run_t2 in rd_picks:
+        law = rd_map[lid]
+        for d in range(n_draws):
+            st, tr = law.sample_draw(d)
+            items.append((grp, f"{lid}_d{d}", st, tr, run_t2, law.identification_stratum))
+
+    tr_map = {l.law_id: l for l in get_numeric_transfer_laws()}
+    for lid in (
+        "lawT1_transfer_overlap_bin_het",
+        "lawT2_transfer_overlap_bin_null",
+        "lawT3_transfer_overlap_cont_het",
+    ):
+        law = tr_map[lid]
+        for d in range(2):
+            st, tr = law.sample_draw(d)
+            items.append(("lexicon_f_transfer", f"{lid}_d{d}", st, tr, True, law.identification_stratum))
+
+    est_default = _build_estimator("v35_default", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t1 = _build_estimator("v35_mil_t1_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t2_f0 = _build_estimator("v35_mil_t2_frozen0_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t2 = _build_estimator("v35_mil_t2_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+
+    records: list[dict[str, Any]] = []
+    for grp, tag, study, truth, run_t2, stratum in items:
+        has_notes = _study_has_ctx_notes(study)
+        est_list = [est_default, est_t1]
+        if has_notes and run_t2:
+            est_list.extend([est_t2_f0, est_t2])
+        print(f"\n--- [{grp}] {tag} ({study.outcome_type}, {study.modality}, n={study.n_ctx}/{study.n_q}) ---", flush=True)
+        for est, cfg in est_list:
+            _reset_peak_vram()
+            t0 = time.perf_counter()
+            pred = est.fit_predict(study, seed=seed)
+            dt = time.perf_counter() - t0
+            vram = _peak_vram_gib()
+            pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
+            rec = _extract_record(
+                study,
+                pred,
+                truth,
+                method_name=est.name,
+                runtime_sec=dt,
+                peak_vram_gib=vram,
+                seed=seed,
+                estimator_config=cfg,
+                code_provenance=prov,
+                identification_stratum=stratum,
+                extra_meta={"suite": "bench_multimodal", "group": grp, "tag": tag},
+            )
+            records.append(rec)
+            _log_row(rec)
+
+    return {
+        "suite": "bench_multimodal",
+        "code_provenance": prov,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "mil_inner_folds": int(mil_inner_folds),
+        "records": records,
+    }
+
+
+def run_adv_r1_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) -> dict[str, Any]:
+    """Evaluate strictly DEV split of Round 1 Adversarial Messy-Healthcare DGPs (NEVER sealed_eval!)."""
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_dgps import get_adversarial_healthcare_dev_laws
+
+    prov = capture_code_provenance()
+    dev_laws = get_adversarial_healthcare_dev_laws()
+    print(
+        f"=== Running adv_r1_dev (DEV ONLY, {len(dev_laws)} laws x {n_draws} draws, "
+        f"M_in={mil_inner_folds}, GPU={os.environ.get('CUDA_VISIBLE_DEVICES')}) ===",
+        flush=True,
+    )
+
+    est_default = _build_estimator("v35_default", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t1 = _build_estimator("v35_mil_t1_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t2_f0 = _build_estimator("v35_mil_t2_frozen0_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+    est_t2 = _build_estimator("v35_mil_t2_numkm", mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
+
+    records: list[dict[str, Any]] = []
+    for law in dev_laws:
+        for d in range(int(n_draws)):
+            study, truth = law.sample_draw(d)
+            has_notes = _study_has_ctx_notes(study)
+            est_list = [est_default, est_t1]
+            if has_notes:
+                est_list.extend([est_t2_f0, est_t2])
+            tag = f"{law.law_id}_d{d}"
+            print(
+                f"\n--- [{law.identification_stratum}] {tag} ({study.outcome_type}, {study.modality}, "
+                f"has_notes={has_notes}, n={study.n_ctx}/{study.n_q}) ---",
+                flush=True,
+            )
+            for est, cfg in est_list:
+                _reset_peak_vram()
+                t0 = time.perf_counter()
+                pred = est.fit_predict(study, seed=seed)
+                dt = time.perf_counter() - t0
+                vram = _peak_vram_gib()
+                pred.validate(study.n_q, study.outcome_type, horizon=study.rmst_horizon)
+                rec = _extract_record(
+                    study,
+                    pred,
+                    truth,
+                    method_name=est.name,
+                    runtime_sec=dt,
+                    peak_vram_gib=vram,
+                    seed=seed,
+                    estimator_config=cfg,
+                    code_provenance=prov,
+                    identification_stratum=law.identification_stratum,
+                    extra_meta={
+                        "suite": "adv_r1_dev",
+                        "law_id": law.law_id,
+                        "draw_idx": int(d),
+                        "tag": tag,
+                    },
+                )
+                records.append(rec)
+                _log_row(rec)
+
+    return {
+        "suite": "adv_r1_dev",
+        "split": "dev",
+        "code_provenance": prov,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "mil_inner_folds": int(mil_inner_folds),
+        "n_draws": int(n_draws),
+        "records": records,
+    }
+
+
+def merge_parts(part_paths: Sequence[Path], out_path: Path, *, allow_mixed_revisions: bool = False) -> None:
+    """Strictly validate and merge partial JSON outputs into RFC-8259 JSON."""
+    merged_records: list[dict[str, Any]] = []
+    suites_meta: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int, str]] = set()
+    study_digests: dict[tuple[str, int], str] = {}
+    revisions: set[tuple[str, str]] = set()
+
+    for p in part_paths:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        recs = data.get("records", [])
+        part_prov = data.get("code_provenance") or {}
+        if part_prov:
+            revisions.add((str(part_prov.get("git_head", "")), str(part_prov.get("git_diff_sha256", ""))))
+        for r in recs:
+            r_prov = r.get("code_provenance") or part_prov
+            if r_prov:
+                revisions.add((str(r_prov.get("git_head", "")), str(r_prov.get("git_diff_sha256", ""))))
+            k = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)), str(r.get("suite", "")))
+            if k in seen_keys:
+                raise ValueError(f"Duplicate merged record key {k} in {p}")
+            seen_keys.add(k)
+            sk = (str(r["study_id"]), int(r.get("seed", 0)))
+            dig = str(r["input_digest"])
+            if sk in study_digests and study_digests[sk] != dig:
+                raise ValueError(
+                    f"Input digest mismatch for {sk}: {study_digests[sk]} vs {dig} in {p}"
+                )
+            study_digests[sk] = dig
+            merged_records.append(r)
+        suites_meta.append(
+            {
+                "part_file": p.name,
+                "suite": data.get("suite"),
+                "n_records": len(recs),
+                "cuda_visible_devices": data.get("cuda_visible_devices"),
+                "code_provenance": part_prov,
+            }
+        )
+
+    if len(revisions) > 1 and not allow_mixed_revisions:
+        raise ValueError(f"Refusing to merge mixed code revisions: {sorted(revisions)}")
+
+    prov_live = capture_code_provenance()
+    ident_recs = [r for r in merged_records if r.get("identification_stratum", "identifiable") == "identifiable"]
+    partial_recs = [r for r in merged_records if r.get("identification_stratum") == "partial_id_stress"]
+
+    payload = _sanitize_json(
+        {
+            "schema_version": "multimodal_mil_baseline_v2",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "code_provenance": prov_live,
+            "suites": suites_meta,
+            "n_records": len(merged_records),
+            "n_identifiable_records": len(ident_recs),
+            "n_partial_id_stress_records": len(partial_recs),
+            "records": merged_records,
+        }
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    out_path.write_text(text, encoding="utf-8")
+    print(f"Wrote strict RFC-8259 JSON ({len(merged_records)} records) -> {out_path}", flush=True)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Auditable Multimodal, OCI & Round 1 Dev MIL Evaluator.")
+    parser.add_argument(
+        "--suite",
+        choices=("hnscc01_t2_numkm", "oci_other4", "bench_multimodal", "adv_r1_dev"),
+        default=None,
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--n-ctx-val", type=int, default=800)
+    parser.add_argument("--mil-inner-folds", type=int, default=3)
+    parser.add_argument("--n-draws", type=int, default=2)
+    parser.add_argument("--json-out", type=Path, required=True)
+    parser.add_argument("--merge", nargs="+", type=Path, default=None)
+    parser.add_argument("--allow-mixed-revisions", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.merge:
+        merge_parts(args.merge, args.json_out, allow_mixed_revisions=args.allow_mixed_revisions)
+        return 0
+
+    if args.suite == "hnscc01_t2_numkm":
+        res = run_hnscc01_t2_numkm(seed=args.seed, mil_inner_folds=args.mil_inner_folds)
+    elif args.suite == "oci_other4":
+        res = run_oci_other4(seed=args.seed, n_ctx_val=args.n_ctx_val, mil_inner_folds=args.mil_inner_folds)
+    elif args.suite == "bench_multimodal":
+        res = run_bench_multimodal(seed=args.seed, mil_inner_folds=args.mil_inner_folds)
+    elif args.suite == "adv_r1_dev":
+        res = run_adv_r1_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
+    else:
+        raise SystemExit("Must pass either --suite or --merge")
+
+    args.json_out.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(_sanitize_json(res), indent=2, allow_nan=False) + "\n"
+    args.json_out.write_text(text, encoding="utf-8")
+    print(f"Saved strict JSON -> {args.json_out}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

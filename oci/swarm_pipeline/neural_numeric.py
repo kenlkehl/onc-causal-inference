@@ -64,7 +64,7 @@ from .neural_text import (
 from .schema import FactualStudy, PatientHistory, PatientNote
 
 TEXT_NUM_NEURAL_BLOCK_NAME = "text_num_neural"
-PREPROCESSING_VERSION = "num_v4_si_slot_2026_12_20"
+PREPROCESSING_VERSION = "num_v6_md_date_safe_2026_12_21"
 
 # General identifier-safe numeric pattern:
 # - Ignores alphanumeric codes (R05.9, T2N0M0, BRCA1) via negative lookbehind (?<![\w.])
@@ -92,6 +92,10 @@ _ISO_TIMESTAMP_RE = re.compile(
 )
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
 _US_DATE_RE = re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/](?:19|20)?\d{2}\b")
+_SHORT_MD_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./])(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])(?![A-Za-z0-9_./])"
+)
+_MONTH_MAX_DAYS: tuple[int, ...] = (0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _EXACT_MONTH = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
     r"jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
@@ -365,6 +369,12 @@ def _excluded_spans(text: str) -> list[tuple[int, int]]:
     ):
         for m in pat.finditer(text):
             spans.append((m.start(), m.end()))
+    for m in _SHORT_MD_DATE_RE.finditer(text):
+        mo, dy = int(m.group(1)), int(m.group(2))
+        if dy <= _MONTH_MAX_DAYS[mo]:
+            _, u_fam, _, _ = _parse_trailing_unit(text, m.end())
+            if u_fam == "unknown":
+                spans.append((m.start(), m.end()))
     m_bul = _LIST_BULLET_RE.match(text)
     if m_bul is not None:
         spans.append((m_bul.start(), m_bul.end()))
@@ -404,19 +414,43 @@ _PARALLEL_SLASH_PAIR_RE = re.compile(
 )
 
 
-def _expand_parallel_slash_pairs(text: str) -> str:
-    """Expand unambiguous parallel slash lists ('L1/L2 v1/v2 [unit]' -> 'L1 v1 [unit], L2 v2 [unit]').
+def _looks_like_date_tuple(raw_vals: Sequence[str]) -> bool:
+    """Detect slash-separated integer sequences that match calendar date patterns (M/D or M/D/Y)."""
+    if not all(v.isdigit() for v in raw_vals):
+        return False
+    nums = [int(v) for v in raw_vals]
+    if len(nums) == 2:
+        m, d = nums
+        return (1 <= m <= 12 and 1 <= d <= 31) or (1 <= d <= 12 and 1 <= m <= 31)
+    if len(nums) == 3:
+        a, b, c = nums
+        if (1 <= a <= 12 and 1 <= b <= 31 and (0 <= c <= 99 or 1900 <= c <= 2099)):
+            return True
+        if (1900 <= a <= 2099 and 1 <= b <= 12 and 1 <= c <= 31):
+            return True
+    return False
 
-    Strictly syntactic (ZERO hardcoded clinical/lab names): requires distinct alphabetic labels,
-    non-unit slash terms, and exact k-to-k count match between labels and values (k in 2..4).
+
+def _expand_parallel_slash_pairs(text: str) -> str:
+    """Expand unambiguous parallel slash lists ('L1/L2 v1/v2 <unit>' -> 'L1 v1 <unit>, L2 v2 <unit>').
+
+    Strictly syntactic (ZERO hardcoded clinical/lab names):
+    - Protects date, ID, phone, and reference-range spans on the original text BEFORE matching.
+    - Requires distinct alphabetic labels, non-unit slash terms, exact k-to-k count match (k in 2..4),
+      and affirmative measurement evidence: either a recognized trailing physical SI unit OR an
+      explicit key-value delimiter (':' / '=') with multi-character labels and non-date values.
     """
     if not text or "/" not in text:
         return text
+    blocked = _excluded_spans(text)
     out_parts: list[str] = []
     cursor = 0
     changed = False
     for m in _PARALLEL_SLASH_PAIR_RE.finditer(text):
         if m.start() < cursor:
+            continue
+        # Never rewrite across dates, IDs, timestamps, or reference ranges on the original text
+        if _overlaps_any(m.start(2), m.end(2), blocked) or _overlaps_any(m.start(1), m.end(1), blocked):
             continue
         raw_labels = [s.strip() for s in m.group(1).split("/")]
         raw_vals = [s.strip() for s in m.group(2).split("/")]
@@ -426,6 +460,9 @@ def _expand_parallel_slash_pairs(text: str) -> str:
         low_labels = [s.lower() for s in raw_labels]
         if len(set(low_labels)) != k:
             continue
+        # Reject single-character abbreviation slashes (e.g., "f/u", "n/v", "s/p", "c/o")
+        if all(len(lb) <= 1 for lb in low_labels):
+            continue
         # Reject physical compound units mistaken for labels (e.g., "mg/dL 5/10" or "cells/uL")
         if any(lb in _UNIT_LIKE_SLASH_DENOMS for lb in low_labels[1:]):
             continue
@@ -433,6 +470,12 @@ def _expand_parallel_slash_pairs(text: str) -> str:
         unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
         has_unit = unit_fam not in ("unknown", "overflow")
         raw_unit_str = text[m.end() : unit_end].strip() if has_unit else ""
+        # Require affirmative measurement evidence: physical unit OR explicit ':'/'=' with non-date values
+        sep_text = text[m.end(1) : m.start(2)]
+        has_explicit_kv_sep = (":" in sep_text) or ("=" in sep_text)
+        if not has_unit:
+            if (not has_explicit_kv_sep) or _looks_like_date_tuple(raw_vals):
+                continue
         span_end = unit_end if has_unit else m.end()
 
         expanded_items = [

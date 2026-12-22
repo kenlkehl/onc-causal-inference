@@ -32,6 +32,7 @@ FORBIDDEN_IMPORT_SUBSTRINGS = (
     "tier2c_locked",
     "numeric_notes_eval",
     "numeric_notes_transfer_eval",
+    "adversarial_healthcare_dgps",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -55,6 +56,11 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_tier2c_specs",
         "get_numeric_note_laws",
         "get_numeric_transfer_laws",
+        "ADV_DEV_LEXICON",
+        "ADV_SEALED_EVAL_LEXICON",
+        "get_adversarial_healthcare_laws",
+        "get_adversarial_healthcare_dev_laws",
+        "get_adversarial_healthcare_sealed_eval_laws",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -70,6 +76,7 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "tier2c_manifest",
     "numeric_notes_eval",
     "numeric_notes_transfer_eval",
+    "adversarial_healthcare_dgps",
     "eval_ledger",
 )
 

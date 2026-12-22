@@ -1,43 +1,48 @@
 """Fold-honest Sharp Top-K + Max-Concept MIL note encoder (Tier 1 frozen & Tier 2 unfrozen).
 
-Provides a narrow, task-adapted neural text bottleneck (`neural_mil`, ~30 dims) that plugs
-cleanly into ``UnifiedCausalPipelineV35`` strictly inside each outer cross-fitting fold and
-strictly aligned with V3.5's inner cross-fitting partition ``in_folds``.
+Provides a narrow, task-adapted neural text bottleneck (`neural_mil`, 30d binary / 29d continuous
+& RMST) that plugs into ``UnifiedCausalPipelineV35`` strictly inside each outer cross-fitting fold
+with EXACT 0.0 outer-validation, query-batch, AND downstream inner-fold decoupling.
 
 Design & Leakage Guarantees:
-1. Row-independent study chunk cache (``prepare_mil_chunk_cache``):
-   - Pre-index notes only (``day <= 0``), sorted chronologically, split into 64-token chunks
-     (12-token overlap), deduplicated per patient keeping the latest pre-index day -> exact
-     same-day duplicate-burst invariance.
-   - Zeroes temporal recency features when ``exclude_cadence=True``.
-   - Frozen TinyOncBERT (6L/384d) encodes unique chunks once; optional pre-tokenization for
-     Tier 2 non-LoRA unfrozen fine-tuning. Zero label access; content-digest verified.
-2. Exact zero outer-validation, query-batch, and inner-fold leakage (``fit_transform_fold_mil``):
-   - Receives ONLY ``tr_idx`` labels and V3.5's exact inner-fold assignment ``in_folds``.
-   - For every inner fold ``m`` in ``in_folds``, trains strictly on ``itr = tr[in_folds != m]``
-     (using an internal 90/10 train/early-stop split strictly inside ``itr`` -> never touches
-     ``iva = tr[in_folds == m]``, ``va``, or ``q`` even for early stopping or top-K selection!).
-   - With ``M_in = 5``, each inner model uses 80% of the outer training fold (e.g. 1,280 / 1,600
-     rows on n=2,000, with 1,152 gradient rows + 128 early-stop rows per fit) vs. 50% (800).
-   - Evaluates ``iva`` strictly out-of-fold and averages the ``M_in`` models on ``va`` and ``q``,
-     using identical deterministic parameter initialization per outer fold so bottleneck axes
-     stay aligned across inner folds without cross-fold leakage.
-3. Supports ``binary``, ``continuous``, and ``rmst`` endpoints, plus both:
-   - ``tier1_frozen``: Sharp Top-K gated attention + Max-Concept pooling on full 384d chunks
-     (0% chunk dropout, no chunk-to-chunk self-attention, Stage A Nuisance + Stage B
-     orthogonal Bernoulli DINA / Robinson R-loss).
-   - ``tier2_unfrozen``: Fold-local Tier 1 selector picks top-K unique chunks per patient
-     strictly inside each inner fold, then unfreezes the top TinyOncBERT transformer layers
-     (non-LoRA; word embeddings frozen) with within-chunk token attention + Sharp MIL.
+1. Row-independent, label-free study chunk cache (``prepare_mil_chunk_cache``):
+   - Pre-index notes only (``day <= 0``), sorted canonically by ``(day, text)`` (exact same-day
+     note-order invariance).
+   - Activation depends ONLY on context notes (query-only notes never activate MIL).
+   - Direct WordPiece token-ID chunking (64-token fixed windows, 12-token overlap, special tokens
+     added once, deduplicated by exact token-ID tuple keeping latest pre-index day -> zero
+     decode/re-tokenize truncation and exact duplicate-burst invariance).
+   - Context-unique chunks and query-only chunks are encoded in separate fixed-length passes
+     -> exact 0.0 query-batch independence on both CPU and GPU.
+   - Cache key hashes text/preprocessing/model/tokenizer/device ONLY (never ``A_ctx`` or ``Y_ctx``).
+2. Exact 0.0 outer-val, query-batch, AND downstream V3.5 inner-fold decoupling
+   (``fit_transform_fold_mil``):
+   - Produces ``(Z_tr, Z_va, Z_q)`` via ``M_in``-fold OOF MIL on ``tr`` for the outer-fold refit
+     predicting ``va`` and ``q``, PLUS strictly ``I_m``-free ``inner_fold_bundles[m]`` (and
+     strictly ``I_a``-only ``single_fold_bundles[a]`` for 3-fold pairwise sub-splits) so every
+     downstream V3.5 inner propensity, arm-outcome, RMST, and CATE fit predicting ``I_m`` has
+     EXACT 0.0 dependence on ``(A_tr[I_m], Y_tr[I_m])``.
+   - Uses strictly disjoint ``A``-symmetric ``(grad, es_a, es_b)`` internal splits (zero shared
+     rows between Stage A training, Stage A early stopping, and Stage B acceptance), isolated
+     PyTorch RNG (never mutating global RNG), and 2-fold internal OOF Stage A nuisances for Stage B.
+3. Exact treatment-swap equivariance (``A <-> 1 - A``):
+   - ``A``-independent permutation splitting, symmetric head initialization (``head_e`` zero-init,
+     ``head_y0 == head_y1``), and deterministic ``A``-independent minibatch & dropout seeding.
+4. Censoring-aware RMST (Stage A & Stage B):
+   - Event-before-censoring tie convention with left-continuous ``G_c(t-)`` fitted strictly on
+     ``grad`` rows, fixed train-fold IPCW denominators (unbiased minibatch averaging), aggregated
+     validation numerators/denominators, and IPCW-weighted Stage B Robinson R-loss.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import gc
+import hashlib
 import math
 import os
 import re
+import struct
 import threading
 import time
 from typing import Any, Callable, Literal, Sequence
@@ -45,31 +50,83 @@ from typing import Any, Callable, Literal, Sequence
 import numpy as np
 from scipy.special import expit
 
-from .neural_numeric import compute_encoder_weights_sha256
+from .neural_numeric import compute_encoder_weights_sha256, compute_tokenizer_sha256
 from .neural_text import DEFAULT_CLINICAL_ENCODER_PATH
 from .schema import FactualStudy, PatientHistory
 
 MILMode = Literal["tier1_frozen", "tier2_unfrozen"]
+VALID_MIL_MODES: frozenset[str] = frozenset({"tier1_frozen", "tier2_unfrozen"})
 
 _WS_RE = re.compile(r"\s+")
 _MIL_CACHE_LOCK = threading.Lock()
 _MIL_STUDY_CACHE: OrderedDict[tuple[Any, ...], "MILStudyChunkCache"] = OrderedDict()
 _MAX_MIL_STUDY_CACHE_ENTRIES = 4
+_BASE_BERT_CACHE_LOCK = threading.Lock()
+_BASE_BERT_TEMPLATE_CACHE: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
+_MIL_PREPROC_VERSION = "mil_v2_direct_tok_2026_12_21"
+
+
+def _load_fresh_base_bert(model_path: str) -> Any:
+    """Instantiate a fresh copy of the immutable pretrained base AutoModel (zero disk reload overhead).
+
+    Caches only the read-only CPU ``(config, detached state_dict)`` keyed by
+    ``(model_path, weights_sha256)`` and copies tensors into a brand-new ``from_config``
+    instance for every call so fits remain 100% independent and bit-for-bit identical.
+    """
+    import copy
+    from transformers import AutoModel
+
+    w_sha = compute_encoder_weights_sha256(model_path) or "missing_w"
+    key = (str(model_path), w_sha)
+    with _BASE_BERT_CACHE_LOCK:
+        entry = _BASE_BERT_TEMPLATE_CACHE.get(key)
+    if entry is None:
+        base = AutoModel.from_pretrained(model_path, local_files_only=True)
+        cfg = copy.deepcopy(base.config)
+        sd = {k: v.detach().cpu().clone() for k, v in base.state_dict().items()}
+        del base
+        with _BASE_BERT_CACHE_LOCK:
+            _BASE_BERT_TEMPLATE_CACHE[key] = (cfg, sd)
+            entry = (cfg, sd)
+    cfg, sd = entry
+    fresh = AutoModel.from_config(copy.deepcopy(cfg))
+    fresh.load_state_dict({k: v.clone() for k, v in sd.items()}, strict=True)
+    return fresh
+
+
+def validate_mil_config(mil_mode: str, *, has_custom_encode_fn: bool = False) -> MILMode:
+    """Validate MIL mode & configuration upfront (never silently coerce typos or invalid combos)."""
+    mode_s = str(mil_mode)
+    if mode_s not in VALID_MIL_MODES:
+        raise ValueError(
+            f"Invalid mil_mode {mil_mode!r}; expected one of {sorted(VALID_MIL_MODES)}"
+        )
+    if mode_s == "tier2_unfrozen" and has_custom_encode_fn:
+        raise ValueError(
+            "Invalid MIL config: mil_mode='tier2_unfrozen' requires a local HuggingFace "
+            "tokenizer/checkpoint and cannot be combined with a custom mil_encode_fn."
+        )
+    return mode_s  # type: ignore[return-value]
 
 
 @dataclass
 class MILStudyChunkCache:
-    """Row-independent cached chunk embeddings (and optional token IDs) for a study."""
+    """Row-independent, label-free cached chunk embeddings and exact token IDs for a study."""
 
     active: bool
-    study_digest: str
+    text_digest: str
     n_ctx: int
     n_q: int
     embed_dim: int
     exclude_cadence: bool
     model_path: str
+    weights_sha256: str | None = None
+    tokenizer_sha256: str | None = None
+    device_used: str | None = None
+    max_length: int = 64
     fallback_reason: str | None = None
     uniq_chunks: list[str] = field(default_factory=list)
+    uniq_sort_keys: list[Any] = field(default_factory=list)
     patient_chunk_ids: list[list[int]] = field(default_factory=list)
     patient_chunk_days: list[list[float]] = field(default_factory=list)
     chunk_embs_f16: np.ndarray | None = None
@@ -80,14 +137,21 @@ class MILStudyChunkCache:
 
 @dataclass
 class FoldMILResult:
-    """Strictly inner-OOF (on tr) and fold-averaged (on va, q) narrow MIL feature block."""
+    """Outer-fold MIL features + strictly decoupled inner-fold MIL feature bundles."""
 
     Z_tr: np.ndarray
     Z_va: np.ndarray
     Z_q: np.ndarray
     feature_names: list[str]
+    inner_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    single_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    effective_mode: str | None = None
+    effective_unfreeze_layers: int | None = None
     dina_accepted: bool = False
+    dina_accepted_fits: int = 0
+    dina_total_fits: int = 0
     mean_inner_epochs: float = 0.0
+    split_counts: list[dict[str, int]] = field(default_factory=list)
     fit_time_s: float = 0.0
 
 
@@ -97,10 +161,50 @@ def _empty_fold_mil(n_tr: int, n_va: int, n_q: int) -> FoldMILResult:
         Z_va=np.zeros((n_va, 0), dtype=np.float64),
         Z_q=np.zeros((n_q, 0), dtype=np.float64),
         feature_names=[],
+        inner_fold_bundles={},
+        single_fold_bundles={},
+        effective_mode=None,
+        effective_unfreeze_layers=None,
         dina_accepted=False,
+        dina_accepted_fits=0,
+        dina_total_fits=0,
         mean_inner_epochs=0.0,
+        split_counts=[],
         fit_time_s=0.0,
     )
+
+
+def _compute_text_only_digest(
+    histories_ctx: Sequence[PatientHistory] | None,
+    histories_q: Sequence[PatientHistory] | None,
+) -> str:
+    """Label-free SHA-256 over pre-index note timestamps & texts ONLY (never A_ctx or Y_ctx)."""
+    h = hashlib.sha256()
+    h.update(_MIL_PREPROC_VERSION.encode("utf-8"))
+    for tag, hs in (("ctx", histories_ctx), ("q", histories_q)):
+        h.update(tag.encode("utf-8"))
+        if hs is None:
+            h.update(b"\x00")
+            continue
+        h.update(b"\x01")
+        h.update(struct.pack("<Q", len(hs)))
+        for pat in hs:
+            items: list[tuple[float, str]] = []
+            for nt in pat.notes:
+                day = float(nt.day)
+                if not math.isfinite(day) or day > 0.0:
+                    continue
+                txt = _WS_RE.sub(" ", str(nt.text or "")).strip()
+                if txt:
+                    items.append((day, txt))
+            items.sort(key=lambda x: (x[0], x[1]))
+            h.update(struct.pack("<Q", len(items)))
+            for day, txt in items:
+                h.update(struct.pack("<d", day))
+                tb = txt.encode("utf-8")
+                h.update(struct.pack("<Q", len(tb)))
+                h.update(tb)
+    return h.hexdigest()
 
 
 def _split_words_fallback(text: str, max_words: int = 48, overlap_words: int = 10) -> list[str]:
@@ -126,9 +230,19 @@ def _extract_patient_chunks(
     max_length: int = 64,
     chunk_overlap: int = 12,
     max_chunks_per_patient: int = 1024,
-) -> tuple[list[str], list[list[int]], list[list[float]]]:
-    """Row-independent pre-index chunking with per-patient deduplication (exact burst invariance)."""
-    inner_len = max(8, int(max_length) - 2)
+) -> tuple[list[str], list[list[int]], list[list[float]], np.ndarray | None, np.ndarray | None, list[Any]]:
+    """Row-independent pre-index chunking with direct token-ID windowing & canonical ordering.
+
+    Guarantees:
+    - Exact same-day note-order invariance: notes sorted strictly by ``(day, txt)``.
+    - Exact duplicate-burst invariance: deduplicated per patient keeping latest pre-index day.
+    - Zero decode->re-tokenize truncation: when ``tok`` is provided, slices raw token IDs into
+      ``<= max_length - 2`` windows, wraps ONCE with ``[CLS] ... [SEP]``, deduplicates by exact
+      token-ID sequence, and constructs ``tok_ids``/``tok_am`` directly from those token IDs.
+    - Every patient's chunk sequence is sorted canonically by ``(day, canonical_key)``.
+    """
+    max_len = max(8, int(max_length))
+    inner_len = max(4, max_len - 2)
     stride = max(1, inner_len - min(int(chunk_overlap), inner_len // 2))
 
     all_note_texts: list[str] = []
@@ -136,18 +250,19 @@ def _extract_patient_chunks(
     patient_raw_notes: list[list[tuple[float, int]]] = []
 
     for h in histories:
-        items: list[tuple[float, int, str]] = []
-        for idx_n, note in enumerate(h.notes):
+        items: list[tuple[float, str]] = []
+        for note in h.notes:
             day = float(note.day)
             if not math.isfinite(day) or day > 0.0:
                 continue
             txt = _WS_RE.sub(" ", str(note.text or "")).strip()
             if not txt:
                 continue
-            items.append((day, idx_n, txt))
+            items.append((day, txt))
+        # Canonical same-day ordering by content (NEVER input list index!)
         items.sort(key=lambda x: (x[0], x[1]))
         p_notes: list[tuple[float, int]] = []
-        for day, _, txt in items:
+        for day, txt in items:
             nid = note_text_to_id.get(txt)
             if nid is None:
                 nid = len(all_note_texts)
@@ -156,42 +271,91 @@ def _extract_patient_chunks(
             p_notes.append((day, nid))
         patient_raw_notes.append(p_notes)
 
-    note_chunks_text: list[list[str]] = [[] for _ in range(len(all_note_texts))]
-    if tok is not None and all_note_texts:
-        for off in range(0, len(all_note_texts), 4096):
-            batch = all_note_texts[off : off + 4096]
-            enc = tok(
-                batch,
-                add_special_tokens=False,
-                truncation=False,
-                return_attention_mask=False,
-                return_token_type_ids=False,
-            )
-            for bi, ids in enumerate(enc["input_ids"]):
-                if not ids:
-                    continue
-                if len(ids) <= inner_len:
-                    c_ids = [ids]
-                else:
-                    starts = list(range(0, len(ids), stride))
-                    while len(starts) > 1 and starts[-2] + inner_len >= len(ids):
-                        starts.pop()
-                    c_ids = [ids[st : st + inner_len] for st in starts]
-                note_chunks_text[off + bi] = tok.batch_decode(c_ids, skip_special_tokens=True)
-    else:
-        for nid, txt in enumerate(all_note_texts):
-            note_chunks_text[nid] = _split_words_fallback(
-                txt, max_words=max(12, inner_len - 8), overlap_words=min(12, chunk_overlap)
-            )
-
     uniq_chunks: list[str] = []
-    chunk_to_id: dict[str, int] = {}
+    uniq_sort_keys: list[Any] = []
     patient_chunk_ids: list[list[int]] = []
     patient_chunk_days: list[list[float]] = []
 
+    if tok is not None:
+        cls_id = int(tok.cls_token_id if tok.cls_token_id is not None else 101)
+        sep_id = int(tok.sep_token_id if tok.sep_token_id is not None else 102)
+        pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else 0)
+
+        note_chunk_toks: list[list[tuple[int, ...]]] = [[] for _ in range(len(all_note_texts))]
+        if all_note_texts:
+            for off in range(0, len(all_note_texts), 4096):
+                batch = all_note_texts[off : off + 4096]
+                enc = tok(
+                    batch,
+                    add_special_tokens=False,
+                    truncation=False,
+                    return_attention_mask=False,
+                    return_token_type_ids=False,
+                )
+                for bi, ids in enumerate(enc["input_ids"]):
+                    if not ids:
+                        continue
+                    if len(ids) <= inner_len:
+                        wins = [ids]
+                    else:
+                        starts = list(range(0, len(ids), stride))
+                        while len(starts) > 1 and starts[-2] + inner_len >= len(ids):
+                            starts.pop()
+                        wins = [ids[st : st + inner_len] for st in starts]
+                    note_chunk_toks[off + bi] = [tuple([cls_id] + list(w) + [sep_id]) for w in wins]
+
+        tok_key_to_id: dict[tuple[int, ...], int] = {}
+        uniq_tok_seqs: list[tuple[int, ...]] = []
+        empty_key = (cls_id, sep_id)
+
+        for p_notes in patient_raw_notes:
+            seen_day: dict[int, float] = {}
+            for day, nid in p_notes:
+                for tkey in note_chunk_toks[nid]:
+                    cid = tok_key_to_id.get(tkey)
+                    if cid is None:
+                        cid = len(uniq_tok_seqs)
+                        tok_key_to_id[tkey] = cid
+                        uniq_tok_seqs.append(tkey)
+                    if cid not in seen_day or day > seen_day[cid]:
+                        seen_day[cid] = day
+            if not seen_day:
+                cid0 = tok_key_to_id.get(empty_key)
+                if cid0 is None:
+                    cid0 = len(uniq_tok_seqs)
+                    tok_key_to_id[empty_key] = cid0
+                    uniq_tok_seqs.append(empty_key)
+                seen_day[cid0] = 0.0
+            order_ids = sorted(seen_day.keys(), key=lambda c: (seen_day[c], uniq_tok_seqs[c]))
+            if len(order_ids) > max_chunks_per_patient:
+                half = max_chunks_per_patient // 2
+                order_ids = order_ids[:half] + order_ids[-(max_chunks_per_patient - half) :]
+            patient_chunk_ids.append(order_ids)
+            patient_chunk_days.append([seen_day[c] for c in order_ids])
+
+        n_u = len(uniq_tok_seqs)
+        tok_ids = np.full((n_u, max_len), pad_id, dtype=np.int32)
+        tok_am = np.zeros((n_u, max_len), dtype=np.uint8)
+        for ci, tseq in enumerate(uniq_tok_seqs):
+            L = min(len(tseq), max_len)
+            tok_ids[ci, :L] = tseq[:L]
+            tok_am[ci, :L] = 1
+        # Decode display strings ONLY for inspection/debugging (NEVER re-tokenized!)
+        uniq_chunks = [
+            _WS_RE.sub(" ", s).strip()
+            for s in tok.batch_decode([list(t[1:-1]) for t in uniq_tok_seqs], skip_special_tokens=True)
+        ]
+        uniq_sort_keys = list(uniq_tok_seqs)
+        return uniq_chunks, patient_chunk_ids, patient_chunk_days, tok_ids, tok_am, uniq_sort_keys
+
+    # Fallback when using a custom encode_fn (no HuggingFace tokenizer)
+    note_chunks_text: list[list[str]] = [
+        _split_words_fallback(txt, max_words=max(12, inner_len - 8), overlap_words=min(12, chunk_overlap))
+        for txt in all_note_texts
+    ]
+    chunk_to_id: dict[str, int] = {}
     for p_notes in patient_raw_notes:
-        seen_day: dict[int, float] = {}
-        order_ids: list[int] = []
+        seen_day = {}
         for day, nid in p_notes:
             for c_txt in note_chunks_text[nid]:
                 c_clean = _WS_RE.sub(" ", c_txt).strip()
@@ -202,28 +366,24 @@ def _extract_patient_chunks(
                     cid = len(uniq_chunks)
                     chunk_to_id[c_clean] = cid
                     uniq_chunks.append(c_clean)
-                if cid not in seen_day:
-                    order_ids.append(cid)
+                if cid not in seen_day or day > seen_day[cid]:
                     seen_day[cid] = day
-                elif day > seen_day[cid]:
-                    seen_day[cid] = day
-        if len(order_ids) > max_chunks_per_patient:
-            # Preserve both earliest (initial pathology/staging) and most recent chunks
-            s_ord = sorted(order_ids, key=lambda c: (seen_day[c], uniq_chunks[c]))
-            half = max_chunks_per_patient // 2
-            order_ids = s_ord[:half] + s_ord[-(max_chunks_per_patient - half) :]
-        if not order_ids:
+        if not seen_day:
             cid0 = chunk_to_id.get("")
             if cid0 is None:
                 cid0 = len(uniq_chunks)
                 chunk_to_id[""] = cid0
                 uniq_chunks.append("")
-            order_ids = [cid0]
             seen_day[cid0] = 0.0
+        order_ids = sorted(seen_day.keys(), key=lambda c: (seen_day[c], uniq_chunks[c]))
+        if len(order_ids) > max_chunks_per_patient:
+            half = max_chunks_per_patient // 2
+            order_ids = order_ids[:half] + order_ids[-(max_chunks_per_patient - half) :]
         patient_chunk_ids.append(order_ids)
         patient_chunk_days.append([seen_day[c] for c in order_ids])
 
-    return uniq_chunks, patient_chunk_ids, patient_chunk_days
+    uniq_sort_keys = list(uniq_chunks)
+    return uniq_chunks, patient_chunk_ids, patient_chunk_days, None, None, uniq_sort_keys
 
 
 def _resolve_torch_device(device: str) -> tuple[Any, bool]:
@@ -240,6 +400,15 @@ def _resolve_torch_device(device: str) -> tuple[Any, bool]:
     return torch.device("cpu"), False
 
 
+def _has_preindex_notes(histories: Sequence[PatientHistory] | None) -> bool:
+    if not histories:
+        return False
+    return any(
+        any(math.isfinite(float(nt.day)) and float(nt.day) <= 0.0 and str(nt.text or "").strip() for nt in h.notes)
+        for h in histories
+    )
+
+
 def prepare_mil_chunk_cache(
     study: FactualStudy,
     *,
@@ -254,80 +423,90 @@ def prepare_mil_chunk_cache(
     encode_fn: Callable[[list[str]], np.ndarray] | None = None,
     use_cache: bool = True,
 ) -> MILStudyChunkCache:
-    """Build a strictly row-independent chunk embedding cache for ``study`` (zero label access)."""
-    digest = study.input_digest()
-    cache_key: tuple[Any, ...] | None = None
-    if use_cache and encode_fn is None:
-        w_sha = compute_encoder_weights_sha256(model_path) or "missing_w"
-        cache_key = (
-            digest,
-            str(model_path),
-            w_sha,
-            int(max_length),
-            int(chunk_overlap),
-            int(max_chunks_per_patient),
-            bool(exclude_cadence),
-        )
-        with _MIL_CACHE_LOCK:
-            hit = _MIL_STUDY_CACHE.get(cache_key)
-            if hit is not None and ((not need_token_ids) or (hit.tok_ids is not None and hit.tok_am is not None)):
-                _MIL_STUDY_CACHE.move_to_end(cache_key)
-                return hit
+    """Build a strictly row-independent, label-free chunk embedding cache for ``study``.
+
+    Activation is gated STRICTLY on context notes (query-only notes never enable MIL).
+    Context chunks and query-only chunks are encoded in separate fixed-length passes to
+    guarantee exact 0.0 query-batch independence on both CPU and GPU.
+    """
+    text_digest = _compute_text_only_digest(study.histories_ctx, study.histories_q)
     if study.histories_ctx is None or study.histories_q is None:
         return MILStudyChunkCache(
             active=False,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
             embed_dim=0,
             exclude_cadence=bool(exclude_cadence),
             model_path=str(model_path),
+            max_length=int(max_length),
             fallback_reason="no_notes_in_study",
         )
 
-    all_hists = list(study.histories_ctx) + list(study.histories_q)
-    has_any_note = any(
-        any(math.isfinite(float(nt.day)) and float(nt.day) <= 0.0 and str(nt.text or "").strip() for nt in h.notes)
-        for h in all_hists
-    )
-    if not has_any_note:
+    # Gate activation STRICTLY on context notes (query-only notes MUST NOT switch MIL on!)
+    if not _has_preindex_notes(study.histories_ctx):
         return MILStudyChunkCache(
             active=False,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
             embed_dim=0,
             exclude_cadence=bool(exclude_cadence),
             model_path=str(model_path),
-            fallback_reason="no_preindex_notes",
+            max_length=int(max_length),
+            fallback_reason="no_preindex_ctx_notes",
         )
 
-    t0 = time.perf_counter()
+    w_sha = compute_encoder_weights_sha256(model_path) if encode_fn is None else None
+    tok_sha = compute_tokenizer_sha256(model_path) if encode_fn is None else None
+
     if encode_fn is not None:
-        uniq_chunks, p_cids, p_cdays = _extract_patient_chunks(
+        t0 = time.perf_counter()
+        all_hists = list(study.histories_ctx) + list(study.histories_q)
+        uniq_chunks, p_cids, p_cdays, _, _, uniq_skeys = _extract_patient_chunks(
             all_hists,
             None,
             max_length=max_length,
             chunk_overlap=chunk_overlap,
             max_chunks_per_patient=max_chunks_per_patient,
         )
-        raw_emb = np.asarray(encode_fn(uniq_chunks), dtype=np.float32)
-        if raw_emb.ndim != 2 or raw_emb.shape[0] != len(uniq_chunks) or raw_emb.shape[1] < 1:
-            raise ValueError(f"MIL encode_fn returned shape {raw_emb.shape}, expected ({len(uniq_chunks)}, D)")
-        norms = np.linalg.norm(raw_emb, axis=1, keepdims=True)
-        raw_emb = raw_emb / np.maximum(norms, 1e-12)
+        # Encode ctx chunks and query-only chunks in separate passes for exact 0.0 query isolation
+        ctx_cid_set = {cid for i in range(study.n_ctx) for cid in p_cids[i]}
+        ctx_order = sorted(ctx_cid_set, key=lambda c: uniq_skeys[c])
+        q_only_order = sorted([c for c in range(len(uniq_chunks)) if c not in ctx_cid_set], key=lambda c: uniq_skeys[c])
+
+        ctx_raw = np.asarray(encode_fn([uniq_chunks[c] for c in ctx_order]), dtype=np.float32)
+        if ctx_raw.ndim != 2 or ctx_raw.shape[0] != len(ctx_order) or ctx_raw.shape[1] < 1:
+            raise ValueError(f"MIL encode_fn returned shape {ctx_raw.shape}, expected ({len(ctx_order)}, D)")
+        d_emb = int(ctx_raw.shape[1])
+        out_emb = np.zeros((len(uniq_chunks), d_emb), dtype=np.float32)
+        out_emb[ctx_order] = ctx_raw
+        if q_only_order:
+            q_raw = np.asarray(encode_fn([uniq_chunks[c] for c in q_only_order]), dtype=np.float32)
+            if q_raw.shape != (len(q_only_order), d_emb):
+                raise ValueError(f"MIL encode_fn query shape {q_raw.shape} != ({len(q_only_order)}, {d_emb})")
+            out_emb[q_only_order] = q_raw
+        norms = np.linalg.norm(out_emb, axis=1, keepdims=True)
+        out_emb = out_emb / np.maximum(norms, 1e-12)
         return MILStudyChunkCache(
             active=True,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
-            embed_dim=int(raw_emb.shape[1]),
+            embed_dim=d_emb,
             exclude_cadence=bool(exclude_cadence),
             model_path="custom_encode_fn",
+            weights_sha256="custom_encode_fn",
+            tokenizer_sha256=None,
+            device_used="cpu",
+            max_length=int(max_length),
             uniq_chunks=uniq_chunks,
+            uniq_sort_keys=uniq_skeys,
             patient_chunk_ids=p_cids,
             patient_chunk_days=p_cdays,
-            chunk_embs_f16=raw_emb.astype(np.float16),
+            chunk_embs_f16=out_emb.astype(np.float16),
+            tok_ids=None,
+            tok_am=None,
             encode_time_s=float(time.perf_counter() - t0),
         )
 
@@ -339,78 +518,120 @@ def prepare_mil_chunk_cache(
     except Exception as exc:
         return MILStudyChunkCache(
             active=False,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
             embed_dim=0,
             exclude_cadence=bool(exclude_cadence),
             model_path=str(model_path),
+            weights_sha256=w_sha,
+            tokenizer_sha256=tok_sha,
+            max_length=int(max_length),
             fallback_reason=f"missing_torch_or_transformers:{type(exc).__name__}",
         )
 
+    dev, use_cuda = _resolve_torch_device(device)
+    dev_str = str(dev)
+    cache_key: tuple[Any, ...] | None = None
+    if use_cache:
+        cache_key = (
+            text_digest,
+            str(model_path),
+            w_sha or "missing_w",
+            tok_sha or "missing_tok",
+            dev_str,
+            int(max_length),
+            int(chunk_overlap),
+            int(max_chunks_per_patient),
+            bool(exclude_cadence),
+        )
+        with _MIL_CACHE_LOCK:
+            hit = _MIL_STUDY_CACHE.get(cache_key)
+            if hit is not None and ((not need_token_ids) or (hit.tok_ids is not None and hit.tok_am is not None)):
+                _MIL_STUDY_CACHE.move_to_end(cache_key)
+                return hit
+
+    t0 = time.perf_counter()
     try:
         tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True, use_fast=True)
     except Exception as exc:
         return MILStudyChunkCache(
             active=False,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
             embed_dim=0,
             exclude_cadence=bool(exclude_cadence),
             model_path=str(model_path),
+            weights_sha256=w_sha,
+            tokenizer_sha256=tok_sha,
+            device_used=dev_str,
+            max_length=int(max_length),
             fallback_reason=f"tokenizer_load_failed:{type(exc).__name__}",
         )
 
-    uniq_chunks, p_cids, p_cdays = _extract_patient_chunks(
+    all_hists = list(study.histories_ctx) + list(study.histories_q)
+    uniq_chunks, p_cids, p_cdays, tok_ids, tok_am, uniq_skeys = _extract_patient_chunks(
         all_hists,
         tok,
         max_length=max_length,
         chunk_overlap=chunk_overlap,
         max_chunks_per_patient=max_chunks_per_patient,
     )
+    assert tok_ids is not None and tok_am is not None
 
-    dev, use_cuda = _resolve_torch_device(device)
+    # Split ctx unique chunks vs query-only unique chunks and sort each deterministically by
+    # canonical token key -> ctx embeddings are 100% bit-for-bit independent of query notes!
+    ctx_cid_set = {cid for i in range(study.n_ctx) for cid in p_cids[i]}
+    ctx_order = sorted(ctx_cid_set, key=lambda c: (len(uniq_skeys[c]), uniq_skeys[c]))
+    q_only_order = sorted(
+        [c for c in range(len(uniq_chunks)) if c not in ctx_cid_set],
+        key=lambda c: (len(uniq_skeys[c]), uniq_skeys[c]),
+    )
+
     model = None
     try:
-        model = AutoModel.from_pretrained(model_path, local_files_only=True).to(dev)
+        model = _load_fresh_base_bert(model_path).to(dev)
         model.eval()
         h_dim = int(model.config.hidden_size)
         out_f16 = np.zeros((len(uniq_chunks), h_dim), dtype=np.float16)
 
-        order = sorted(range(len(uniq_chunks)), key=lambda i: (len(uniq_chunks[i]), i))
-        with torch.inference_mode():
-            for off in range(0, len(order), max(16, int(batch_size))):
-                b_idx = order[off : off + max(16, int(batch_size))]
-                b_txt = [uniq_chunks[i] for i in b_idx]
-                enc = tok(
-                    b_txt,
-                    padding=True,
-                    truncation=True,
-                    max_length=int(max_length),
-                    return_tensors="pt",
-                )
-                inp = enc["input_ids"].to(dev, non_blocking=use_cuda)
-                am = enc["attention_mask"].to(dev, non_blocking=use_cuda)
-                if use_cuda:
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        def _encode_index_list(order_list: list[int]) -> None:
+            if not order_list:
+                return
+            bs = max(16, int(batch_size))
+            with torch.inference_mode():
+                for off in range(0, len(order_list), bs):
+                    b_idx = order_list[off : off + bs]
+                    # Fixed max_length token IDs directly (ZERO re-tokenization, ZERO dynamic padding drift!)
+                    inp = torch.from_numpy(tok_ids[b_idx].astype(np.int64)).to(dev, non_blocking=use_cuda)
+                    am = torch.from_numpy(tok_am[b_idx].astype(np.int64)).to(dev, non_blocking=use_cuda)
+                    if use_cuda:
+                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                            hs = model(input_ids=inp, attention_mask=am).last_hidden_state
+                    else:
                         hs = model(input_ids=inp, attention_mask=am).last_hidden_state
-                else:
-                    hs = model(input_ids=inp, attention_mask=am).last_hidden_state
-                hs_f = hs.float()
-                am_f = am.unsqueeze(-1).float()
-                mean_v = (hs_f * am_f).sum(dim=1) / am_f.sum(dim=1).clamp_min(1.0)
-                mean_v = F.normalize(mean_v, p=2, dim=-1)
-                out_f16[b_idx] = mean_v.cpu().numpy().astype(np.float16)
+                    hs_f = hs.float()
+                    am_f = am.unsqueeze(-1).float()
+                    mean_v = (hs_f * am_f).sum(dim=1) / am_f.sum(dim=1).clamp_min(1.0)
+                    mean_v = F.normalize(mean_v, p=2, dim=-1)
+                    out_f16[b_idx] = mean_v.cpu().numpy().astype(np.float16)
+
+        _encode_index_list(ctx_order)
+        _encode_index_list(q_only_order)
     except Exception as exc:
         return MILStudyChunkCache(
             active=False,
-            study_digest=digest,
+            text_digest=text_digest,
             n_ctx=study.n_ctx,
             n_q=study.n_q,
             embed_dim=0,
             exclude_cadence=bool(exclude_cadence),
             model_path=str(model_path),
+            weights_sha256=w_sha,
+            tokenizer_sha256=tok_sha,
+            device_used=dev_str,
+            max_length=int(max_length),
             fallback_reason=f"encoder_failed:{type(exc).__name__}",
         )
     finally:
@@ -420,36 +641,22 @@ def prepare_mil_chunk_cache(
         if use_cuda:
             torch.cuda.empty_cache()
 
-    tok_ids: np.ndarray | None = None
-    tok_am: np.ndarray | None = None
-    if need_token_ids:
-        n_u = len(uniq_chunks)
-        pad_id = int(tok.pad_token_id or 0)
-        tok_ids = np.full((n_u, int(max_length)), pad_id, dtype=np.int32)
-        tok_am = np.zeros((n_u, int(max_length)), dtype=np.uint8)
-        for off in range(0, n_u, 8192):
-            hi = min(n_u, off + 8192)
-            enc_t = tok(
-                uniq_chunks[off:hi],
-                padding="max_length",
-                truncation=True,
-                max_length=int(max_length),
-                return_tensors="np",
-            )
-            tok_ids[off:hi] = enc_t["input_ids"].astype(np.int32)
-            tok_am[off:hi] = enc_t["attention_mask"].astype(np.uint8)
-
     del tok
     gc.collect()
     res_cache = MILStudyChunkCache(
         active=True,
-        study_digest=digest,
+        text_digest=text_digest,
         n_ctx=study.n_ctx,
         n_q=study.n_q,
         embed_dim=int(out_f16.shape[1]),
         exclude_cadence=bool(exclude_cadence),
         model_path=str(model_path),
+        weights_sha256=w_sha,
+        tokenizer_sha256=tok_sha,
+        device_used=dev_str,
+        max_length=int(max_length),
         uniq_chunks=uniq_chunks,
+        uniq_sort_keys=uniq_skeys,
         patient_chunk_ids=p_cids,
         patient_chunk_days=p_cdays,
         chunk_embs_f16=out_f16,
@@ -494,13 +701,15 @@ def _build_chunk_batch_tensors(
     n = len(indices)
     max_c = max(1, max(len(patient_chunk_ids[int(i)]) for i in indices))
     d = int(chunk_embs_f16.shape[1])
+    # Dimension-agnostic scale (equals ~3.92 for d=384 unit-norm embeddings)
+    scale = float(math.sqrt(max(float(d), 1.0)) * 0.2)
     X = np.zeros((n, max_c, d + 2), dtype=np.float32)
     M = np.zeros((n, max_c), dtype=bool)
     for r, idx in enumerate(indices):
         cids = patient_chunk_ids[int(idx)]
         days = patient_chunk_days[int(idx)]
         L = len(cids)
-        X[r, :L, :d] = (chunk_embs_f16[cids].astype(np.float32) - mean_vec) * 4.0
+        X[r, :L, :d] = (chunk_embs_f16[cids].astype(np.float32) - mean_vec) * scale
         if not exclude_cadence:
             neg_d = np.maximum(0.0, -np.asarray(days, dtype=np.float32))
             X[r, :L, d] = np.exp(-neg_d / 90.0)
@@ -548,44 +757,132 @@ def _build_token_batch_tensors(
     )
 
 
-def _km_ipcw_rmst_targets(
+def _fit_km_censoring_curves(
     t_norm: np.ndarray, ev: np.ndarray, a_int: np.ndarray
+) -> dict[int, tuple[np.ndarray, np.ndarray, float]]:
+    """Fit arm-wise event-before-censoring KM censoring survival G_c(t) strictly on train rows.
+
+    Tie convention (event-before-censoring, matching V3.4 RMST):
+      - Failures at time ``t`` leave the risk set BEFORE withdrawals at ``t``.
+      - Censoring risk set at ``tc`` is ``(ta > tc) | ((ta == tc) & (~obs))``.
+      - IPCW weight for an observed subject at ``t`` uses left-continuous ``G_c(t-)``.
+    """
+    t_raw = np.asarray(t_norm, dtype=np.float64)
+    ev_raw = np.asarray(ev, dtype=np.int8)
+    # Post-horizon invariance: subjects surviving past H=1.0 are administratively complete at 1.0
+    ev_cap = np.where(t_raw > 1.0 + 1e-12, np.int8(0), ev_raw)
+    y_t = np.clip(t_raw, 0.0, 1.0)
+    curves: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+    for arm in (0, 1):
+        ma = a_int == arm
+        idx = np.where(ma)[0]
+        if idx.size == 0:
+            curves[arm] = (np.array([0.0], dtype=np.float64), np.array([1.0], dtype=np.float64), 1.0)
+            continue
+        ta = y_t[idx]
+        ea = ev_cap[idx] > 0
+        obs = ea | (ta >= 1.0 - 1e-9)
+        uniq_c = np.unique(ta[~obs])
+        times_g = [0.0]
+        vals_g = [1.0]
+        if uniq_c.size > 0:
+            g_cur = 1.0
+            for tc in uniq_c:
+                # Event-before-censoring: exclude failures at tc from censoring risk set!
+                n_risk = float(np.sum((ta > tc) | ((ta == tc) & (~obs))))
+                d_c = float(np.sum((~obs) & (ta == tc)))
+                if n_risk > 0.0:
+                    g_cur *= max(0.0, 1.0 - d_c / n_risk)
+                times_g.append(float(tc))
+                vals_g.append(float(g_cur))
+        tg = np.asarray(times_g, dtype=np.float64)
+        vg = np.asarray(vals_g, dtype=np.float64)
+        # Left-limit G_c(t-) lookup via side="left" - 1
+        pos = np.clip(np.searchsorted(tg, ta, side="left") - 1, 0, len(vg) - 1)
+        g_at_i = np.maximum(vg[pos], 0.05)
+        w_arm = np.where(obs, 1.0 / g_at_i, 0.0)
+        mean_w = float(np.mean(w_arm[obs])) if bool(np.any(obs)) else 1.0
+        curves[arm] = (tg, vg, max(mean_w, 1e-6))
+    return curves
+
+
+def _apply_km_censoring_curves(
+    t_norm: np.ndarray,
+    ev: np.ndarray,
+    a_int: np.ndarray,
+    curves: dict[int, tuple[np.ndarray, np.ndarray, float]],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fold-local arm-wise Kaplan-Meier IPCW weights & capped survival targets strictly on train rows."""
-    n = len(t_norm)
-    y_t = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
-    w_t = np.zeros(n, dtype=np.float64)
+    t_raw = np.asarray(t_norm, dtype=np.float64)
+    ev_raw = np.asarray(ev, dtype=np.int8)
+    ev_cap = np.where(t_raw > 1.0 + 1e-12, np.int8(0), ev_raw)
+    y_t = np.clip(t_raw, 0.0, 1.0)
+    w_t = np.zeros(len(y_t), dtype=np.float64)
     for arm in (0, 1):
         ma = a_int == arm
         idx = np.where(ma)[0]
         if idx.size == 0:
             continue
         ta = y_t[idx]
-        ea = (ev[idx] > 0)
-        # Observed complete up to H: event occurred (ea) OR reached H (ta >= 1.0 - 1e-9)
+        ea = ev_cap[idx] > 0
         obs = ea | (ta >= 1.0 - 1e-9)
-        # Estimate censoring survival G_c(t) = P(C >= t) on arm
-        uniq_c = np.unique(ta[~obs])
-        g_at_i = np.ones(idx.size, dtype=np.float64)
-        if uniq_c.size > 0:
-            g_cur = 1.0
-            times_g = [0.0]
-            vals_g = [1.0]
-            for tc in uniq_c:
-                n_risk = float(np.sum(ta >= tc))
-                d_c = float(np.sum((~obs) & (ta == tc)))
-                if n_risk > 0.0:
-                    g_cur *= max(0.0, 1.0 - d_c / n_risk)
-                times_g.append(float(tc))
-                vals_g.append(float(g_cur))
-            tg = np.asarray(times_g, dtype=np.float64)
-            vg = np.asarray(vals_g, dtype=np.float64)
-            pos = np.clip(np.searchsorted(tg, ta, side="right") - 1, 0, len(vg) - 1)
-            g_at_i = np.maximum(vg[pos], 0.05)
-        w_arm = np.where(obs, 1.0 / g_at_i, 0.0)
-        mean_w = float(np.mean(w_arm[obs])) if bool(np.any(obs)) else 1.0
-        w_t[idx] = w_arm / max(mean_w, 1e-6)
+        tg, vg, mean_w = curves[arm]
+        pos = np.clip(np.searchsorted(tg, ta, side="left") - 1, 0, len(vg) - 1)
+        g_at_i = np.maximum(vg[pos], 0.05)
+        w_t[idx] = np.where(obs, 1.0 / g_at_i, 0.0) / mean_w
     return y_t, w_t
+
+
+def _km_ipcw_rmst_targets(
+    t_norm: np.ndarray, ev: np.ndarray, a_int: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fold-local event-first left-limit KM IPCW weights & capped survival targets."""
+    curves = _fit_km_censoring_curves(t_norm, ev, a_int)
+    return _apply_km_censoring_curves(t_norm, ev, a_int, curves)
+
+
+def _fork_torch_rng(device: Any, seed_val: int):
+    """Context manager isolating PyTorch RNG state so process-global RNG is never mutated."""
+    import torch
+
+    use_cuda = str(device).startswith("cuda")
+    devs = [device] if use_cuda else []
+
+    class _SeededFork:
+        def __init__(self) -> None:
+            self._ctx = torch.random.fork_rng(devices=devs, enabled=True)
+
+        def __enter__(self) -> None:
+            self._ctx.__enter__()
+            torch.manual_seed(int(seed_val) & 0x7FFFFFFF)
+            if use_cuda:
+                torch.cuda.manual_seed(int(seed_val) & 0x7FFFFFFF)
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self._ctx.__exit__(exc_type, exc, tb)
+
+    return _SeededFork()
+
+
+def _init_symmetric_nuisance_heads(head_e, head_y0, head_y1, max_heads, att_heads) -> None:
+    """Couple head initializations for exact treatment-swap equivariance (A <-> 1 - A).
+
+    - ``head_e`` & branch col 0 zero-initialized -> logits negate identically under A <-> 1 - A.
+    - ``head_y1`` & branch col 2 copied from ``head_y0`` / col 1 -> arm heads swap identically
+      and gradients backpropagated into the shared backbone are bit-for-bit identical.
+    """
+    import torch
+    import torch.nn as nn
+
+    with torch.no_grad():
+        nn.init.zeros_(head_e.weight)
+        nn.init.zeros_(head_e.bias)
+        head_y1.weight.copy_(head_y0.weight)
+        head_y1.bias.copy_(head_y0.bias)
+        for bh in (max_heads, att_heads):
+            bh.weight[0].zero_()
+            bh.bias[0].zero_()
+            bh.weight[2].copy_(bh.weight[1])
+            bh.bias[2].copy_(bh.bias[1])
 
 
 def _make_mil_modules():
@@ -624,7 +921,9 @@ def _make_mil_modules():
                 nn.GELU(),
             )
 
-        def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        def forward(
+            self, x: torch.Tensor, mask: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             B, C, _ = x.shape
             h = F.gelu(self.chunk_norm(self.chunk_proj(self.drop(x))))
             c_scores = self.concept_det(h).masked_fill(~mask.unsqueeze(-1), -1e4)
@@ -656,17 +955,19 @@ def _make_mil_modules():
             self.head_e = nn.Linear(bottleneck_dim, 1)
             self.head_y0 = nn.Linear(bottleneck_dim, 1)
             self.head_y1 = nn.Linear(bottleneck_dim, 1)
-            # Auxiliary branch-specific heads -> rotation-free canonical features separating max vs attention!
             self.max_heads = nn.Linear(16, 3)
             self.att_heads = nn.Linear(32, 3)
+            _init_symmetric_nuisance_heads(
+                self.head_e, self.head_y0, self.head_y1, self.max_heads, self.att_heads
+            )
 
         def forward(self, x: torch.Tensor, mask: torch.Tensor):
             b, z_max, z_att, attn = self.backbone(x, mask)
             le = self.head_e(b).squeeze(-1)
             ly0 = self.head_y0(b).squeeze(-1)
             ly1 = self.head_y1(b).squeeze(-1)
-            br_max = self.max_heads(z_max)  # (B, 3): e, y0, y1
-            br_att = self.att_heads(z_att)  # (B, 3): e, y0, y1
+            br_max = self.max_heads(z_max)
+            br_att = self.att_heads(z_att)
             return le, ly0, ly1, br_max, br_att, b, attn
 
     class SharpEffectMIL(nn.Module):
@@ -686,29 +987,38 @@ def _make_mil_modules():
     class UnfrozenTinyOncBertNuisanceMIL(nn.Module):
         def __init__(self, model_path: str, unfreeze_layers: int = 6, bottleneck_dim: int = 16) -> None:
             super().__init__()
-            from transformers import AutoModel
-
-            self.bert = AutoModel.from_pretrained(model_path, local_files_only=True)
+            self.bert = _load_fresh_base_bert(model_path)
             for p in self.bert.parameters():
                 p.requires_grad = False
+            n_unf = max(0, int(unfreeze_layers))
             layers = self.bert.encoder.layer
             n_l = len(layers)
-            for layer in layers[max(0, n_l - int(unfreeze_layers)) :]:
-                for p in layer.parameters():
-                    p.requires_grad = True
+            if n_unf > 0:
+                for layer in layers[max(0, n_l - n_unf) :]:
+                    for p in layer.parameters():
+                        p.requires_grad = True
             if getattr(self.bert, "pooler", None) is not None:
                 for p in self.bert.pooler.parameters():
                     p.requires_grad = False
+            self.effective_unfreeze_layers = min(n_unf, n_l)
             h_dim = int(self.bert.config.hidden_size)
             self.tok_attn = nn.Linear(h_dim, 1)
             self.backbone = SharpTopKMILBackbone(
-                in_dim=2 * h_dim + 2, n_heads=8, top_k=8, n_max_concepts=16, bottleneck_dim=bottleneck_dim, feat_dropout=0.25
+                in_dim=2 * h_dim + 2,
+                n_heads=8,
+                top_k=8,
+                n_max_concepts=16,
+                bottleneck_dim=bottleneck_dim,
+                feat_dropout=0.25,
             )
             self.head_e = nn.Linear(bottleneck_dim, 1)
             self.head_y0 = nn.Linear(bottleneck_dim, 1)
             self.head_y1 = nn.Linear(bottleneck_dim, 1)
             self.max_heads = nn.Linear(16, 3)
             self.att_heads = nn.Linear(32, 3)
+            _init_symmetric_nuisance_heads(
+                self.head_e, self.head_y0, self.head_y1, self.max_heads, self.att_heads
+            )
 
         def forward(
             self,
@@ -721,16 +1031,17 @@ def _make_mil_modules():
             valid_flat = chunk_mask_2d.reshape(-1)
             flat_ids = chunk_ids_3d.reshape(B * K, L)[valid_flat]
             flat_am = chunk_am_3d.reshape(B * K, L)[valid_flat]
-            max_l = max(2, min(L, int(flat_am.sum(dim=1).max().item()))) if flat_am.numel() > 0 else 2
-            hs = self.bert(input_ids=flat_ids[:, :max_l], attention_mask=flat_am[:, :max_l]).last_hidden_state
-            am_b = flat_am[:, :max_l] > 0
+            # Use full fixed sequence length L (or max_l >= 2) consistently across splits
+            hs = self.bert(input_ids=flat_ids, attention_mask=flat_am).last_hidden_state
+            am_b = flat_am > 0
             am_f = am_b.unsqueeze(-1).to(hs.dtype)
             mean_v = (hs * am_f).sum(dim=1) / am_f.sum(dim=1).clamp_min(1.0)
             t_logits = self.tok_attn(hs).squeeze(-1).masked_fill(~am_b, -1e4)
             t_w = F.softmax(t_logits, dim=-1).unsqueeze(-1)
             att_v = (hs * t_w).sum(dim=1)
             emb_valid = torch.cat(
-                [F.normalize(mean_v.float(), p=2, dim=-1), F.normalize(att_v.float(), p=2, dim=-1)], dim=-1
+                [F.normalize(mean_v.float(), p=2, dim=-1), F.normalize(att_v.float(), p=2, dim=-1)],
+                dim=-1,
             ) * 3.0
             H2 = emb_valid.shape[-1]
             emb_3d = emb_valid.new_zeros((B * K, H2))
@@ -751,9 +1062,28 @@ def _make_mil_modules():
 
 
 def _nuisance_loss_torch(
-    le, ly0, ly1, br_max, br_att, Ab, Yb, Wb, outcome_type: str
+    le,
+    ly0,
+    ly1,
+    br_max,
+    br_att,
+    Ab,
+    Yb,
+    Wb,
+    outcome_type: str,
+    *,
+    arm_w_rate0: float | None = None,
+    arm_w_rate1: float | None = None,
 ):
+    """Nuisance objective with exact fixed-denominator RMST IPCW weighting (unbiased minibatching).
+
+    When ``arm_w_rate0`` / ``arm_w_rate1`` are supplied (mean ``w * I(A==a)`` across the training
+    fold), batch arm losses divide by ``len(Ab) * arm_w_rate_a`` so equal-size batch averages
+    equal the exact full-sample weighted loss identically regardless of batch grouping.
+    """
     import torch.nn.functional as F
+
+    bs_f = float(max(int(Ab.shape[0]), 1))
 
     def _core(e_l, y0_l, y1_l):
         loss_e = F.binary_cross_entropy_with_logits(e_l, Ab)
@@ -765,43 +1095,185 @@ def _nuisance_loss_torch(
         elif outcome_type == "rmst":
             w0 = Wb[m0]
             w1 = Wb[m1]
-            l0 = (
-                ((y0_l[m0] - Yb[m0]) ** 2 * w0).sum() / w0.sum().clamp_min(1e-6)
-                if bool(m0.any()) and float(w0.sum().item()) > 1e-6
-                else loss_e.new_tensor(0.0)
-            )
-            l1 = (
-                ((y1_l[m1] - Yb[m1]) ** 2 * w1).sum() / w1.sum().clamp_min(1e-6)
-                if bool(m1.any()) and float(w1.sum().item()) > 1e-6
-                else loss_e.new_tensor(0.0)
-            )
+            if arm_w_rate0 is not None and arm_w_rate1 is not None:
+                d0 = max(bs_f * float(arm_w_rate0), 1e-6)
+                d1 = max(bs_f * float(arm_w_rate1), 1e-6)
+                l0 = (((y0_l[m0] - Yb[m0]) ** 2) * w0).sum() / d0 if bool(m0.any()) else loss_e.new_tensor(0.0)
+                l1 = (((y1_l[m1] - Yb[m1]) ** 2) * w1).sum() / d1 if bool(m1.any()) else loss_e.new_tensor(0.0)
+            else:
+                l0 = (
+                    (((y0_l[m0] - Yb[m0]) ** 2) * w0).sum() / w0.sum().clamp_min(1e-6)
+                    if bool(m0.any()) and float(w0.sum().item()) > 1e-6
+                    else loss_e.new_tensor(0.0)
+                )
+                l1 = (
+                    (((y1_l[m1] - Yb[m1]) ** 2) * w1).sum() / w1.sum().clamp_min(1e-6)
+                    if bool(m1.any()) and float(w1.sum().item()) > 1e-6
+                    else loss_e.new_tensor(0.0)
+                )
         else:
             l0 = F.mse_loss(y0_l[m0], Yb[m0]) if bool(m0.any()) else loss_e.new_tensor(0.0)
             l1 = F.mse_loss(y1_l[m1], Yb[m1]) if bool(m1.any()) else loss_e.new_tensor(0.0)
         return loss_e + 0.5 * (l0 + l1)
 
     main_l = _core(le, ly0, ly1)
-    # Auxiliary supervision (weight 0.15) keeps branch-specific heads calibrated & rotation-free
     aux_l = 0.15 * (_core(br_max[:, 0], br_max[:, 1], br_max[:, 2]) + _core(br_att[:, 0], br_att[:, 1], br_att[:, 2]))
     return main_l + aux_l
 
 
-def _split_train_early_stop(a_sub: np.ndarray, seed: int, val_frac: float = 0.10) -> tuple[np.ndarray, np.ndarray]:
-    """Arm-stratified 90/10 train/early-stop split strictly inside itr (symmetric under A <-> 1-A)."""
-    n = len(a_sub)
-    if n < 20:
-        return np.arange(n, dtype=np.int64), np.arange(n, dtype=np.int64)
-    rng = np.random.default_rng(seed)
+def _accumulate_val_nuisance_loss(
+    acc: dict[str, float],
+    le,
+    ly0,
+    ly1,
+    br_max,
+    br_att,
+    Av,
+    Yv,
+    Wv,
+    outcome_type: str,
+) -> None:
+    """Aggregate exact validation numerators and denominators across batches before dividing."""
+    import torch.nn.functional as F
+
+    def _add(prefix: str, e_l, y0_l, y1_l) -> None:
+        m0 = Av < 0.5
+        m1 = ~m0
+        acc[f"{prefix}_e_num"] += float(F.binary_cross_entropy_with_logits(e_l, Av, reduction="sum").item())
+        acc[f"{prefix}_e_den"] += float(len(Av))
+        if outcome_type == "binary":
+            if bool(m0.any()):
+                acc[f"{prefix}_0_num"] += float(F.binary_cross_entropy_with_logits(y0_l[m0], Yv[m0], reduction="sum").item())
+                acc[f"{prefix}_0_den"] += float(int(m0.sum().item()))
+            if bool(m1.any()):
+                acc[f"{prefix}_1_num"] += float(F.binary_cross_entropy_with_logits(y1_l[m1], Yv[m1], reduction="sum").item())
+                acc[f"{prefix}_1_den"] += float(int(m1.sum().item()))
+        elif outcome_type == "rmst":
+            if bool(m0.any()):
+                w0 = Wv[m0]
+                acc[f"{prefix}_0_num"] += float((((y0_l[m0] - Yv[m0]) ** 2) * w0).sum().item())
+                acc[f"{prefix}_0_den"] += float(w0.sum().item())
+            if bool(m1.any()):
+                w1 = Wv[m1]
+                acc[f"{prefix}_1_num"] += float((((y1_l[m1] - Yv[m1]) ** 2) * w1).sum().item())
+                acc[f"{prefix}_1_den"] += float(w1.sum().item())
+        else:
+            if bool(m0.any()):
+                acc[f"{prefix}_0_num"] += float(((y0_l[m0] - Yv[m0]) ** 2).sum().item())
+                acc[f"{prefix}_0_den"] += float(int(m0.sum().item()))
+            if bool(m1.any()):
+                acc[f"{prefix}_1_num"] += float(((y1_l[m1] - Yv[m1]) ** 2).sum().item())
+                acc[f"{prefix}_1_den"] += float(int(m1.sum().item()))
+
+    _add("main", le, ly0, ly1)
+    _add("max", br_max[:, 0], br_max[:, 1], br_max[:, 2])
+    _add("att", br_att[:, 0], br_att[:, 1], br_att[:, 2])
+
+
+def _finalize_val_nuisance_loss(acc: dict[str, float]) -> float:
+    def _one(p: str) -> float:
+        le_m = acc[f"{p}_e_num"] / max(acc[f"{p}_e_den"], 1e-12)
+        l0_m = acc[f"{p}_0_num"] / max(acc[f"{p}_0_den"], 1e-12) if acc[f"{p}_0_den"] > 1e-12 else 0.0
+        l1_m = acc[f"{p}_1_num"] / max(acc[f"{p}_1_den"], 1e-12) if acc[f"{p}_1_den"] > 1e-12 else 0.0
+        return le_m + 0.5 * (l0_m + l1_m)
+
+    return _one("main") + 0.15 * (_one("max") + _one("att"))
+
+
+def _new_val_acc() -> dict[str, float]:
+    out: dict[str, float] = {}
+    for p in ("main", "max", "att"):
+        for k in ("e_num", "e_den", "0_num", "0_den", "1_num", "1_den"):
+            out[f"{p}_{k}"] = 0.0
+    return out
+
+
+def _split_train_early_stop(
+    a_sub: np.ndarray, seed: int, val_frac: float = 0.10
+) -> tuple[np.ndarray, np.ndarray]:
+    """Arm-stratified train/early-stop split strictly symmetric under A <-> 1 - A with ZERO overlap.
+
+    Uses a SINGLE permutation independent of ``a_sub``, then filters by arm.
+    When ``n < 20`` or either arm has ``< 3`` samples, returns an empty validation array
+    (never reusing gradient rows for early stopping or starving an arm of training rows!).
+    """
+    a_arr = np.asarray(a_sub, dtype=np.int64).reshape(-1)
+    n = len(a_arr)
+    n0 = int(np.sum(a_arr == 0))
+    n1 = int(np.sum(a_arr == 1))
+    if n < 20 or min(n0, n1) < 3:
+        return np.arange(n, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    rng = np.random.default_rng(int(seed))
+    # Single A-independent permutation -> 100% identical split under A <-> 1 - A!
+    perm_all = rng.permutation(n)
     tr_l: list[int] = []
     va_l: list[int] = []
     for arm in (0, 1):
-        idx = np.where(a_sub == arm)[0]
-        perm = idx[rng.permutation(len(idx))]
-        n_v = max(2, int(round(val_frac * len(perm))))
-        n_v = min(n_v, max(1, len(perm) - 2))
-        va_l.extend(perm[:n_v].tolist())
-        tr_l.extend(perm[n_v:].tolist())
+        idx_arm = perm_all[a_arr[perm_all] == arm]
+        n_v = max(1, int(round(val_frac * len(idx_arm))))
+        n_v = min(n_v, max(1, len(idx_arm) - 2))
+        va_l.extend(idx_arm[:n_v].tolist())
+        tr_l.extend(idx_arm[n_v:].tolist())
     return np.sort(np.asarray(tr_l, dtype=np.int64)), np.sort(np.asarray(va_l, dtype=np.int64))
+
+
+def _split_train_es_a_es_b(
+    a_sub: np.ndarray, seed: int, val_frac: float = 0.10
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Disjoint A-symmetric 3-way split (grad, es_a, es_b) strictly inside a training subset.
+
+    Ensures Stage A early stopping (``es_a``) and Stage B acceptance (``es_b``) NEVER share
+    rows with each other or with ``grad``.
+    """
+    a_arr = np.asarray(a_sub, dtype=np.int64).reshape(-1)
+    n = len(a_arr)
+    n0 = int(np.sum(a_arr == 0))
+    n1 = int(np.sum(a_arr == 1))
+    if n < 20 or min(n0, n1) < 3:
+        return (
+            np.arange(n, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+        )
+    rng = np.random.default_rng(int(seed))
+    perm_all = rng.permutation(n)
+    grad_l: list[int] = []
+    esa_l: list[int] = []
+    esb_l: list[int] = []
+    can_split_b = (n >= 40) and (min(n0, n1) >= 6)
+    for arm in (0, 1):
+        idx_arm = perm_all[a_arr[perm_all] == arm]
+        m_a = len(idx_arm)
+        if can_split_b:
+            nv = max(2, int(round(val_frac * m_a)))
+            nv = min(nv, max(1, (m_a - 4) // 2))
+            esa_l.extend(idx_arm[:nv].tolist())
+            esb_l.extend(idx_arm[nv : 2 * nv].tolist())
+            grad_l.extend(idx_arm[2 * nv :].tolist())
+        else:
+            nv = max(1, int(round(val_frac * m_a)))
+            nv = min(nv, max(1, m_a - 2))
+            esa_l.extend(idx_arm[:nv].tolist())
+            grad_l.extend(idx_arm[nv:].tolist())
+    return (
+        np.sort(np.asarray(grad_l, dtype=np.int64)),
+        np.sort(np.asarray(esa_l, dtype=np.int64)),
+        np.sort(np.asarray(esb_l, dtype=np.int64)),
+    )
+
+
+def _swap_symmetric_2fold(a_sub: np.ndarray, seed: int) -> np.ndarray:
+    """A-symmetric 2-fold stratified partition strictly inside a subset (for Stage B OOF nuisances)."""
+    a_arr = np.asarray(a_sub, dtype=np.int64).reshape(-1)
+    n = len(a_arr)
+    rng = np.random.default_rng(int(seed))
+    perm_all = rng.permutation(n)
+    folds = np.zeros(n, dtype=np.int64)
+    for arm in (0, 1):
+        idx_arm = perm_all[a_arr[perm_all] == arm]
+        for r, idx in enumerate(idx_arm):
+            folds[int(idx)] = r % 2
+    return folds
 
 
 def _train_tier1_nuisance_model(
@@ -827,25 +1299,42 @@ def _train_tier1_nuisance_model(
     import torch
 
     assert cache.chunk_embs_f16 is not None
-    torch.manual_seed(init_seed)
-    model = SharpNuisanceMIL(in_dim=cache.embed_dim + 2, bottleneck_dim=16).to(device)
+    with _fork_torch_rng(device, init_seed):
+        model = SharpNuisanceMIL(in_dim=cache.embed_dim + 2, bottleneck_dim=16).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, max_epochs), eta_min=lr * 0.05)
 
-    rng = np.random.default_rng(shuffle_seed)
+    has_es = len(es_global) >= 2
+    eff_max_epochs = int(max_epochs) if has_es else min(int(max_epochs), 8)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_max_epochs), eta_min=lr * 0.05)
+
+    # Fixed training-fold arm IPCW denominators (unbiased RMST minibatch averaging!)
+    arm_w_rate0: float | None = None
+    arm_w_rate1: float | None = None
+    if outcome_type == "rmst":
+        n_tr_f = float(max(len(tr_global), 1))
+        a_tr_loc = a_all[tr_global]
+        w_tr_loc = w_all[tr_global]
+        arm_w_rate0 = max(float(np.sum(w_tr_loc[a_tr_loc == 0])) / n_tr_f, 1e-6)
+        arm_w_rate1 = max(float(np.sum(w_tr_loc[a_tr_loc == 1])) / n_tr_f, 1e-6)
+
+    rng = np.random.default_rng(int(shuffle_seed))
     best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     no_imp = 0
     epochs_ran = 0
 
-    for ep in range(1, max_epochs + 1):
+    for ep in range(1, eff_max_epochs + 1):
         epochs_ran = ep
         model.train()
         perm = tr_global[rng.permutation(len(tr_global))]
-        for off in range(0, len(perm), batch_size):
+        for b_step, off in enumerate(range(0, len(perm), batch_size)):
             b_idx = perm[off : off + batch_size]
             Xb, Mb = _build_chunk_batch_tensors(
-                b_idx, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                b_idx,
+                cache.patient_chunk_ids,
+                cache.patient_chunk_days,
+                cache.chunk_embs_f16,
+                mean_vec,
                 exclude_cadence=cache.exclude_cadence,
             )
             Xb, Mb = Xb.to(device), Mb.to(device)
@@ -853,20 +1342,41 @@ def _train_tier1_nuisance_model(
             Yb = torch.from_numpy(y_all[b_idx].astype(np.float32)).to(device)
             Wb = torch.from_numpy(w_all[b_idx].astype(np.float32)).to(device)
             opt.zero_grad(set_to_none=True)
-            le, ly0, ly1, br_max, br_att, _, _ = model(Xb, Mb)
-            loss = _nuisance_loss_torch(le, ly0, ly1, br_max, br_att, Ab, Yb, Wb, outcome_type)
+            with _fork_torch_rng(device, shuffle_seed * 31 + ep * 1009 + b_step * 17):
+                le, ly0, ly1, br_max, br_att, _, _ = model(Xb, Mb)
+            loss = _nuisance_loss_torch(
+                le,
+                ly0,
+                ly1,
+                br_max,
+                br_att,
+                Ab,
+                Yb,
+                Wb,
+                outcome_type,
+                arm_w_rate0=arm_w_rate0,
+                arm_w_rate1=arm_w_rate1,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
         sched.step()
 
+        if not has_es:
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            continue
+
         model.eval()
-        val_sum, val_n = 0.0, 0
+        acc = _new_val_acc()
         with torch.inference_mode():
             for off in range(0, len(es_global), 64):
                 vb = es_global[off : off + 64]
                 Xv, Mv = _build_chunk_batch_tensors(
-                    vb, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                    vb,
+                    cache.patient_chunk_ids,
+                    cache.patient_chunk_days,
+                    cache.chunk_embs_f16,
+                    mean_vec,
                     exclude_cadence=cache.exclude_cadence,
                 )
                 Xv, Mv = Xv.to(device), Mv.to(device)
@@ -874,10 +1384,8 @@ def _train_tier1_nuisance_model(
                 Yv = torch.from_numpy(y_all[vb].astype(np.float32)).to(device)
                 Wv = torch.from_numpy(w_all[vb].astype(np.float32)).to(device)
                 lev, ly0v, ly1v, bm, ba, _, _ = model(Xv, Mv)
-                vl = float(_nuisance_loss_torch(lev, ly0v, ly1v, bm, ba, Av, Yv, Wv, outcome_type).item())
-                val_sum += vl * len(vb)
-                val_n += len(vb)
-        v_loss = val_sum / max(val_n, 1)
+                _accumulate_val_nuisance_loss(acc, lev, ly0v, ly1v, bm, ba, Av, Yv, Wv, outcome_type)
+        v_loss = _finalize_val_nuisance_loss(acc)
         if v_loss < best_val - 1e-4:
             best_val = v_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -915,7 +1423,11 @@ def _predict_tier1_nuisance_model(
         for off in range(0, n, 64):
             b_idx = indices[off : off + 64]
             Xb, Mb = _build_chunk_batch_tensors(
-                b_idx, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                b_idx,
+                cache.patient_chunk_ids,
+                cache.patient_chunk_days,
+                cache.chunk_embs_f16,
+                mean_vec,
                 exclude_cadence=cache.exclude_cadence,
             )
             Xb, Mb = Xb.to(device), Mb.to(device)
@@ -939,6 +1451,7 @@ def _select_top_k_chunks_using_model(
     k_total: int = 32,
     device: Any,
 ) -> tuple[list[list[int]], list[list[float]]]:
+    """Select top-K chunks per patient deterministically (ALWAYS called per split, never mixed)."""
     import torch
     import torch.nn.functional as F
 
@@ -946,11 +1459,16 @@ def _select_top_k_chunks_using_model(
     nuis_model.eval()
     sel_cids: list[list[int]] = []
     sel_days: list[list[float]] = []
+    skeys = cache.uniq_sort_keys
     with torch.inference_mode():
         for off in range(0, len(indices), 64):
             b_idx = indices[off : off + 64]
             Xb, Mb = _build_chunk_batch_tensors(
-                b_idx, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                b_idx,
+                cache.patient_chunk_ids,
+                cache.patient_chunk_days,
+                cache.chunk_embs_f16,
+                mean_vec,
                 exclude_cadence=cache.exclude_cadence,
             )
             Xb, Mb = Xb.to(device), Mb.to(device)
@@ -970,19 +1488,27 @@ def _select_top_k_chunks_using_model(
                     continue
                 picked: list[int] = []
                 seen: set[int] = set()
+                # Canonical tie-breaking via (score desc, day asc, canonical_key asc)
                 for j in range(c_sc_np.shape[2]):
-                    pos = int(np.argmax(c_sc_np[r, :L, j]))
+                    scores_j = c_sc_np[r, :L, j]
+                    pos = min(
+                        range(L),
+                        key=lambda p: (-float(scores_j[p]), float(days[p]), skeys[cids[p]]),
+                    )
                     if pos not in seen and len(picked) < k_total:
                         seen.add(pos)
                         picked.append(pos)
-                for pos in np.argsort(-attn_np[r, :L]):
+                attn_ord = sorted(
+                    range(L),
+                    key=lambda p: (-float(attn_np[r, p]), float(days[p]), skeys[cids[p]]),
+                )
+                for pos in attn_ord:
                     if len(picked) >= k_total:
                         break
-                    pi = int(pos)
-                    if pi not in seen:
-                        seen.add(pi)
-                        picked.append(pi)
-                picked.sort(key=lambda p: (days[p], p))
+                    if pos not in seen:
+                        seen.add(pos)
+                        picked.append(pos)
+                picked.sort(key=lambda p: (days[p], skeys[cids[p]]))
                 sel_cids.append([cids[p] for p in picked])
                 sel_days.append([days[p] for p in picked])
     return sel_cids, sel_days
@@ -1012,59 +1538,107 @@ def _train_tier2_unfrozen_nuisance_model(
 
     assert cache.tok_ids is not None and cache.tok_am is not None
     use_cuda = str(device).startswith("cuda")
-    torch.manual_seed(init_seed)
-    model = UnfrozenCls(cache.model_path, unfreeze_layers=unfreeze_layers, bottleneck_dim=16).to(device)
+    with _fork_torch_rng(device, init_seed):
+        model = UnfrozenCls(cache.model_path, unfreeze_layers=int(unfreeze_layers), bottleneck_dim=16).to(device)
     bert_p = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("bert.")]
     head_p = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("bert.")]
-    opt = torch.optim.AdamW(
-        [
-            {"params": bert_p, "lr": 3.5e-5, "weight_decay": 0.05},
-            {"params": head_p, "lr": 1.5e-3, "weight_decay": 0.05},
-        ]
-    )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, max_epochs), eta_min=2e-6)
+    param_groups: list[dict[str, Any]] = []
+    if bert_p:
+        param_groups.append({"params": bert_p, "lr": 3.5e-5, "weight_decay": 0.05})
+    param_groups.append({"params": head_p, "lr": 1.5e-3, "weight_decay": 0.05})
+    opt = torch.optim.AdamW(param_groups)
 
-    rng = np.random.default_rng(shuffle_seed)
+    has_es = len(es_loc) >= 2
+    eff_max_epochs = int(max_epochs) if has_es else min(int(max_epochs), 3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_max_epochs), eta_min=2e-6)
+
+    arm_w_rate0: float | None = None
+    arm_w_rate1: float | None = None
+    if outcome_type == "rmst":
+        n_tr_f = float(max(len(tr_loc), 1))
+        a_tr_l = a_global_for_sel[tr_loc]
+        w_tr_l = w_global_for_sel[tr_loc]
+        arm_w_rate0 = max(float(np.sum(w_tr_l[a_tr_l == 0])) / n_tr_f, 1e-6)
+        arm_w_rate1 = max(float(np.sum(w_tr_l[a_tr_l == 1])) / n_tr_f, 1e-6)
+
+    rng = np.random.default_rng(int(shuffle_seed))
     best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     no_imp = 0
     epochs_ran = 0
 
-    for ep in range(1, max_epochs + 1):
+    for ep in range(1, eff_max_epochs + 1):
         epochs_ran = ep
         model.train()
         perm = tr_loc[rng.permutation(len(tr_loc))]
-        for off in range(0, len(perm), batch_size):
+        for b_step, off in enumerate(range(0, len(perm), batch_size)):
             b_idx = perm[off : off + batch_size]
             ids_b, am_b, days_b, mask_b = _build_token_batch_tensors(
-                b_idx, sel_cids_all, sel_days_all, cache.tok_ids, cache.tok_am, device,
+                b_idx,
+                sel_cids_all,
+                sel_days_all,
+                cache.tok_ids,
+                cache.tok_am,
+                device,
                 exclude_cadence=cache.exclude_cadence,
             )
             Ab = torch.from_numpy(a_global_for_sel[b_idx].astype(np.float32)).to(device)
             Yb = torch.from_numpy(y_global_for_sel[b_idx].astype(np.float32)).to(device)
             Wb = torch.from_numpy(w_global_for_sel[b_idx].astype(np.float32)).to(device)
             opt.zero_grad(set_to_none=True)
-            if use_cuda:
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            with _fork_torch_rng(device, shuffle_seed * 37 + ep * 1013 + b_step * 19):
+                if use_cuda:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        le, ly0, ly1, bm, ba, _, _ = model(ids_b, am_b, days_b, mask_b)
+                        loss = _nuisance_loss_torch(
+                            le.float(),
+                            ly0.float(),
+                            ly1.float(),
+                            bm.float(),
+                            ba.float(),
+                            Ab,
+                            Yb,
+                            Wb,
+                            outcome_type,
+                            arm_w_rate0=arm_w_rate0,
+                            arm_w_rate1=arm_w_rate1,
+                        )
+                else:
                     le, ly0, ly1, bm, ba, _, _ = model(ids_b, am_b, days_b, mask_b)
                     loss = _nuisance_loss_torch(
-                        le.float(), ly0.float(), ly1.float(), bm.float(), ba.float(), Ab, Yb, Wb, outcome_type
+                        le,
+                        ly0,
+                        ly1,
+                        bm,
+                        ba,
+                        Ab,
+                        Yb,
+                        Wb,
+                        outcome_type,
+                        arm_w_rate0=arm_w_rate0,
+                        arm_w_rate1=arm_w_rate1,
                     )
-            else:
-                le, ly0, ly1, bm, ba, _, _ = model(ids_b, am_b, days_b, mask_b)
-                loss = _nuisance_loss_torch(le, ly0, ly1, bm, ba, Ab, Yb, Wb, outcome_type)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.5)
             opt.step()
         sched.step()
 
+        if not has_es:
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            continue
+
         model.eval()
-        val_sum, val_n = 0.0, 0
+        acc = _new_val_acc()
         with torch.inference_mode():
             for off in range(0, len(es_loc), 32):
                 vb = es_loc[off : off + 32]
                 ids_v, am_v, days_v, mask_v = _build_token_batch_tensors(
-                    vb, sel_cids_all, sel_days_all, cache.tok_ids, cache.tok_am, device,
+                    vb,
+                    sel_cids_all,
+                    sel_days_all,
+                    cache.tok_ids,
+                    cache.tok_am,
+                    device,
                     exclude_cadence=cache.exclude_cadence,
                 )
                 Av = torch.from_numpy(a_global_for_sel[vb].astype(np.float32)).to(device)
@@ -1075,14 +1649,10 @@ def _train_tier2_unfrozen_nuisance_model(
                         lev, ly0v, ly1v, bm, ba, _, _ = model(ids_v, am_v, days_v, mask_v)
                 else:
                     lev, ly0v, ly1v, bm, ba, _, _ = model(ids_v, am_v, days_v, mask_v)
-                vl = float(
-                    _nuisance_loss_torch(
-                        lev.float(), ly0v.float(), ly1v.float(), bm.float(), ba.float(), Av, Yv, Wv, outcome_type
-                    ).item()
+                _accumulate_val_nuisance_loss(
+                    acc, lev.float(), ly0v.float(), ly1v.float(), bm.float(), ba.float(), Av, Yv, Wv, outcome_type
                 )
-                val_sum += vl * len(vb)
-                val_n += len(vb)
-        v_loss = val_sum / max(val_n, 1)
+        v_loss = _finalize_val_nuisance_loss(acc)
         if v_loss < best_val - 1e-4:
             best_val = v_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1122,7 +1692,12 @@ def _predict_tier2_unfrozen_nuisance_model(
         for off in range(0, n, 32):
             b_idx = loc_indices[off : off + 32]
             ids_b, am_b, days_b, mask_b = _build_token_batch_tensors(
-                b_idx, sel_cids_all, sel_days_all, cache.tok_ids, cache.tok_am, device,
+                b_idx,
+                sel_cids_all,
+                sel_days_all,
+                cache.tok_ids,
+                cache.tok_am,
+                device,
                 exclude_cadence=cache.exclude_cadence,
             )
             if use_cuda:
@@ -1153,6 +1728,7 @@ def _train_stage_b_effect_mil(
     cache: MILStudyChunkCache,
     mean_vec: np.ndarray,
     *,
+    w_all: np.ndarray | None = None,
     device: Any,
     init_seed: int,
     shuffle_seed: int,
@@ -1160,11 +1736,21 @@ def _train_stage_b_effect_mil(
     patience: int = 6,
     batch_size: int = 48,
 ) -> tuple[Any, bool]:
-    """Fit Stage B orthogonal Bernoulli DINA (binary) or Robinson R-loss (continuous) Sharp MIL."""
+    """Fit Stage B orthogonal Bernoulli DINA (binary) or IPCW Robinson R-loss (continuous/RMST) MIL.
+
+    For RMST, EVERY calculation (constant intercept ``d0``, baseline validation loss ``es_const``,
+    unbiased fixed-denominator minibatch loss, and early-stop validation loss) uses the IPCW
+    weights ``w_all`` (zeroing censored rows so censoring time never leaks as an effect!).
+    If ``es_global`` is empty or has zero IPCW weight, returns the constant-effect model with
+    ``accepted=False`` (never reusing gradient rows for acceptance!).
+    """
     import torch
     import torch.nn.functional as F
 
     assert cache.chunk_embs_f16 is not None
+    w_eff = np.ones(len(a_all), dtype=np.float64) if w_all is None else np.asarray(w_all, dtype=np.float64)
+    has_es = len(es_global) >= 2
+
     if outcome_type == "binary":
         from oci.models.dina import constant_effect as dina_const
         from oci.models.dina import loss as dina_loss_np
@@ -1175,57 +1761,90 @@ def _train_stage_b_effect_mil(
             np.clip(m0_hat_all[tr_global], 1e-4, 1.0 - 1e-4),
             np.clip(m1_hat_all[tr_global], 1e-4, 1.0 - 1e-4),
         )
-        dn_es = dina_nuis(
-            np.clip(e_hat_all[es_global], 1e-4, 1.0 - 1e-4),
-            np.clip(m0_hat_all[es_global], 1e-4, 1.0 - 1e-4),
-            np.clip(m1_hat_all[es_global], 1e-4, 1.0 - 1e-4),
-        )
         try:
-            d0 = dina_const(y_all[tr_global], a_all[tr_global], dn_tr["a"], dn_tr["nu"])
+            d0 = float(dina_const(y_all[tr_global], a_all[tr_global], dn_tr["a"], dn_tr["nu"]))
         except ValueError:
             d0 = 0.0
-        es_const = float(dina_loss_np(y_all[es_global], a_all[es_global], dn_es["a"], dn_es["nu"], d0).mean())
         a_dina_full = np.zeros(len(a_all), dtype=np.float32)
         nu_dina_full = np.zeros(len(a_all), dtype=np.float32)
         a_dina_full[tr_global] = dn_tr["a"].astype(np.float32)
         nu_dina_full[tr_global] = dn_tr["nu"].astype(np.float32)
-        a_dina_full[es_global] = dn_es["a"].astype(np.float32)
-        nu_dina_full[es_global] = dn_es["nu"].astype(np.float32)
+        if has_es:
+            dn_es = dina_nuis(
+                np.clip(e_hat_all[es_global], 1e-4, 1.0 - 1e-4),
+                np.clip(m0_hat_all[es_global], 1e-4, 1.0 - 1e-4),
+                np.clip(m1_hat_all[es_global], 1e-4, 1.0 - 1e-4),
+            )
+            a_dina_full[es_global] = dn_es["a"].astype(np.float32)
+            nu_dina_full[es_global] = dn_es["nu"].astype(np.float32)
+            es_const = float(
+                dina_loss_np(y_all[es_global], a_all[es_global], dn_es["a"], dn_es["nu"], d0).mean()
+            )
+        else:
+            es_const = float("inf")
+        w_tr_mean = 1.0
+        w_es_sum = float(len(es_global))
     else:
-        # Robinson orthogonal R-loss for continuous / RMST
+        # IPCW-weighted Robinson orthogonal R-loss (w_eff == 1 for continuous; IPCW for RMST)
         e_c = np.clip(e_hat_all, 0.02, 0.98)
         m_c = e_c * m1_hat_all + (1.0 - e_c) * m0_hat_all
         w_res = (a_all - e_c).astype(np.float64)
         y_res = (y_all - m_c).astype(np.float64)
-        denom = float(np.sum(w_res[tr_global] ** 2))
-        d0 = float(np.sum(w_res[tr_global] * y_res[tr_global]) / max(denom, 1e-6))
-        es_const = float(np.mean((y_res[es_global] - w_res[es_global] * d0) ** 2))
+        w_tr_arr = np.maximum(w_eff[tr_global], 0.0)
+        w_tr_sum = float(np.sum(w_tr_arr))
+        denom = float(np.sum(w_tr_arr * (w_res[tr_global] ** 2)))
+        if w_tr_sum < 1e-6 or denom < 1e-6:
+            d0 = 0.0
+            with _fork_torch_rng(device, init_seed):
+                model_zero = SharpEffectMIL(in_dim=cache.embed_dim + 2, init_delta0=0.0).to(device)
+            model_zero.eval()
+            return model_zero, False
+        d0 = float(np.sum(w_tr_arr * w_res[tr_global] * y_res[tr_global]) / denom)
+        w_tr_mean = max(w_tr_sum / float(max(len(tr_global), 1)), 1e-6)
+        w_es_arr = np.maximum(w_eff[es_global], 0.0) if has_es else np.zeros(0, dtype=np.float64)
+        w_es_sum = float(np.sum(w_es_arr))
+        if has_es and w_es_sum >= 1e-6:
+            es_const = float(np.sum(w_es_arr * ((y_res[es_global] - w_res[es_global] * d0) ** 2)) / w_es_sum)
+        else:
+            es_const = float("inf")
+            has_es = False
         a_dina_full = w_res.astype(np.float32)
         nu_dina_full = y_res.astype(np.float32)
 
-    torch.manual_seed(init_seed)
-    model = SharpEffectMIL(in_dim=cache.embed_dim + 2, init_delta0=d0).to(device)
+    with _fork_torch_rng(device, init_seed):
+        model = SharpEffectMIL(in_dim=cache.embed_dim + 2, init_delta0=d0).to(device)
+
+    # Without an independent validation split with positive weight, withhold non-constant effect!
+    if not has_es or w_es_sum < 1e-6:
+        model.eval()
+        return model, False
+
     opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, max_epochs), eta_min=1e-4)
 
-    rng = np.random.default_rng(shuffle_seed)
+    rng = np.random.default_rng(int(shuffle_seed))
     best_val = es_const
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     accepted = False
     no_imp = 0
 
-    for _ep in range(1, max_epochs + 1):
+    for ep in range(1, max_epochs + 1):
         model.train()
         perm = tr_global[rng.permutation(len(tr_global))]
-        for off in range(0, len(perm), batch_size):
+        for b_step, off in enumerate(range(0, len(perm), batch_size)):
             b_idx = perm[off : off + batch_size]
             Xb, Mb = _build_chunk_batch_tensors(
-                b_idx, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                b_idx,
+                cache.patient_chunk_ids,
+                cache.patient_chunk_days,
+                cache.chunk_embs_f16,
+                mean_vec,
                 exclude_cadence=cache.exclude_cadence,
             )
             Xb, Mb = Xb.to(device), Mb.to(device)
             opt.zero_grad(set_to_none=True)
-            delta_b, _, _ = model(Xb, Mb)
+            with _fork_torch_rng(device, shuffle_seed * 41 + ep * 1019 + b_step * 23):
+                delta_b, _, _ = model(Xb, Mb)
             if outcome_type == "binary":
                 Ab = torch.from_numpy(a_all[b_idx].astype(np.float32)).to(device)
                 Yb = torch.from_numpy(y_all[b_idx].astype(np.float32)).to(device)
@@ -1235,7 +1854,8 @@ def _train_stage_b_effect_mil(
             else:
                 wb = torch.from_numpy(a_dina_full[b_idx]).to(device)
                 yrb = torch.from_numpy(nu_dina_full[b_idx]).to(device)
-                loss = torch.mean((yrb - wb * delta_b) ** 2)
+                w_ipcw = torch.from_numpy((np.maximum(w_eff[b_idx], 0.0) / w_tr_mean).astype(np.float32)).to(device)
+                loss = torch.mean(w_ipcw * ((yrb - wb * delta_b) ** 2))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
@@ -1247,7 +1867,11 @@ def _train_stage_b_effect_mil(
             for off in range(0, len(es_global), 64):
                 vb = es_global[off : off + 64]
                 Xv, Mv = _build_chunk_batch_tensors(
-                    vb, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                    vb,
+                    cache.patient_chunk_ids,
+                    cache.patient_chunk_days,
+                    cache.chunk_embs_f16,
+                    mean_vec,
                     exclude_cadence=cache.exclude_cadence,
                 )
                 Xv, Mv = Xv.to(device), Mv.to(device)
@@ -1258,10 +1882,15 @@ def _train_stage_b_effect_mil(
             from oci.models.dina import loss as dina_loss_np
 
             v_loss = float(
-                dina_loss_np(y_all[es_global], a_all[es_global], a_dina_full[es_global], nu_dina_full[es_global], dv_all).mean()
+                dina_loss_np(
+                    y_all[es_global], a_all[es_global], a_dina_full[es_global], nu_dina_full[es_global], dv_all
+                ).mean()
             )
         else:
-            v_loss = float(np.mean((nu_dina_full[es_global] - a_dina_full[es_global] * dv_all) ** 2))
+            w_es_arr = np.maximum(w_eff[es_global], 0.0)
+            v_loss = float(
+                np.sum(w_es_arr * ((nu_dina_full[es_global] - a_dina_full[es_global] * dv_all) ** 2)) / w_es_sum
+            )
         if v_loss < best_val - 2e-4:
             best_val = v_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1294,7 +1923,11 @@ def _predict_stage_b_effect_mil(
         for off in range(0, len(indices), 64):
             b_idx = indices[off : off + 64]
             Xb, Mb = _build_chunk_batch_tensors(
-                b_idx, cache.patient_chunk_ids, cache.patient_chunk_days, cache.chunk_embs_f16, mean_vec,
+                b_idx,
+                cache.patient_chunk_ids,
+                cache.patient_chunk_days,
+                cache.chunk_embs_f16,
+                mean_vec,
                 exclude_cadence=cache.exclude_cadence,
             )
             Xb, Mb = Xb.to(device), Mb.to(device)
@@ -1308,12 +1941,12 @@ def _assemble_mil_feature_matrix(
     eff_delta: np.ndarray,
     outcome_type: str,
 ) -> tuple[np.ndarray, list[str]]:
-    """Assemble 30 canonical + same-init bottleneck columns (all finite, clipped to [-10, 10])."""
+    """Assemble canonical + bottleneck columns on a common raw outcome scale (no duplicate non-binary cols)."""
     le = np.clip(pred["le"], -10.0, 10.0)
     pe = expit(le)
-    ly0 = np.clip(pred["ly0"], -10.0, 10.0)
-    ly1 = np.clip(pred["ly1"], -10.0, 10.0)
     if outcome_type == "binary":
+        ly0 = np.clip(pred["ly0"], -10.0, 10.0)
+        ly1 = np.clip(pred["ly1"], -10.0, 10.0)
         m0 = expit(ly0)
         m1 = expit(ly1)
         from oci.models.dina import counterfactuals as dina_cf
@@ -1322,31 +1955,402 @@ def _assemble_mil_feature_matrix(
         dn = dina_nuis(np.clip(pe, 1e-4, 1.0 - 1e-4), np.clip(m0, 1e-4, 1.0 - 1e-4), np.clip(m1, 1e-4, 1.0 - 1e-4))
         c0, c1 = dina_cf(np.clip(eff_delta, -10.0, 10.0), dn["a"], dn["nu"])
         eff_cate = c1 - c0
+        br_max = np.clip(pred["br_max"], -10.0, 10.0)
+        br_att = np.clip(pred["br_att"], -10.0, 10.0)
+        eff_cols = [np.clip(eff_delta, -10.0, 10.0), np.clip(eff_cate, -10.0, 10.0)]
+        eff_names = ["mil__eff_delta", "mil__eff_cate"]
+    elif outcome_type == "rmst":
+        m0 = np.clip(pred["ly0"], 0.0, 1.0)
+        m1 = np.clip(pred["ly1"], 0.0, 1.0)
+        eff_cate = np.clip(eff_delta, -1.0, 1.0)
+        br_max = np.column_stack([np.clip(pred["br_max"][:, 0], -10.0, 10.0), np.clip(pred["br_max"][:, 1:], 0.0, 1.0)])
+        br_att = np.column_stack([np.clip(pred["br_att"][:, 0], -10.0, 10.0), np.clip(pred["br_att"][:, 1:], 0.0, 1.0)])
+        eff_cols = [eff_cate]
+        eff_names = ["mil__eff_cate"]
     else:
-        m0 = ly0
-        m1 = ly1
-        eff_cate = np.clip(eff_delta, -10.0, 10.0)
+        # Continuous: already restored to raw common outcome scale before pooling!
+        m0 = np.clip(pred["ly0"], -1e6, 1e6)
+        m1 = np.clip(pred["ly1"], -1e6, 1e6)
+        eff_cate = np.clip(eff_delta, -1e6, 1e6)
+        br_max = np.column_stack([np.clip(pred["br_max"][:, 0], -10.0, 10.0), np.clip(pred["br_max"][:, 1:], -1e6, 1e6)])
+        br_att = np.column_stack([np.clip(pred["br_att"][:, 0], -10.0, 10.0), np.clip(pred["br_att"][:, 1:], -1e6, 1e6)])
+        eff_cols = [eff_cate]
+        eff_names = ["mil__eff_cate"]
+
     prog = 0.5 * (m0 + m1)
     t_diff = m1 - m0
-    br_max = np.clip(pred["br_max"], -10.0, 10.0)
-    br_att = np.clip(pred["br_att"], -10.0, 10.0)
     b = np.clip(pred["b"], -10.0, 10.0)
     mat = np.column_stack(
         [
-            le, pe, m0, m1, prog, t_diff,
-            br_max, br_att,
-            np.clip(eff_delta, -10.0, 10.0), np.clip(eff_cate, -10.0, 10.0),
+            le,
+            pe,
+            m0,
+            m1,
+            prog,
+            t_diff,
+            br_max,
+            br_att,
+            *eff_cols,
             b,
         ]
     ).astype(np.float64)
     mat = np.where(np.isfinite(mat), mat, 0.0)
-    names = [
-        "mil__logit_e", "mil__prob_e", "mil__mu0", "mil__mu1", "mil__prog", "mil__t_diff",
-        "mil__max_e", "mil__max_y0", "mil__max_y1",
-        "mil__att_e", "mil__att_y0", "mil__att_y1",
-        "mil__eff_delta", "mil__eff_cate",
-    ] + [f"mil__b{j:02d}" for j in range(b.shape[1])]
+    names = (
+        [
+            "mil__logit_e",
+            "mil__prob_e",
+            "mil__mu0",
+            "mil__mu1",
+            "mil__prog",
+            "mil__t_diff",
+            "mil__max_e",
+            "mil__max_y0",
+            "mil__max_y1",
+            "mil__att_e",
+            "mil__att_y0",
+            "mil__att_y1",
+        ]
+        + eff_names
+        + [f"mil__b{j:02d}" for j in range(b.shape[1])]
+    )
     return mat, names
+
+
+def _canonical_arm_flip(a_vec: np.ndarray) -> bool:
+    """Return a deterministic flip flag strictly from ``a_vec`` such that flip(1-a) == not flip(a).
+
+    Used so training runs on the exact same canonical binary vector ``a_can`` under global
+    treatment relabeling ``A <-> 1 - A`` (eliminating even 1-ULP float32 gradient order drift).
+    """
+    a = np.asarray(a_vec, dtype=np.int64).reshape(-1)
+    if a.size == 0:
+        return False
+    n1 = int(np.sum(a == 1))
+    n0 = int(a.size - n1)
+    if n1 != n0:
+        return n1 > n0
+    return bool(a[0] == 1)
+
+
+def _flip_stage_a_pred_dict(p: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Map Stage A predictions trained on (1 - A) back to original A orientation."""
+    out = {k: v.copy() for k, v in p.items()}
+    out["le"] = -out["le"]
+    out["ly0"], out["ly1"] = p["ly1"].copy(), p["ly0"].copy()
+    for bk in ("br_max", "br_att"):
+        arr = p[bk].copy()
+        arr[:, 0] = -arr[:, 0]
+        arr[:, 1], arr[:, 2] = p[bk][:, 2].copy(), p[bk][:, 1].copy()
+        out[bk] = arr
+    return out
+
+
+def canonicalize_mil_matrix_for_arms(
+    Z: np.ndarray,
+    a_ref: np.ndarray,
+    outcome_type: str,
+) -> np.ndarray:
+    """Apply canonical arm orientation strictly from ``a_ref`` so X_mil(1-A) == X_mil(A) bit-for-bit."""
+    if Z is None or Z.shape[1] == 0 or not _canonical_arm_flip(a_ref):
+        return Z
+    out = np.asarray(Z, dtype=np.float64).copy()
+    # Columns: 0:le, 1:pe, 2:m0, 3:m1, 4:prog, 5:t_diff,
+    #          6:max_e, 7:max_y0, 8:max_y1, 9:att_e, 10:att_y0, 11:att_y1,
+    #          12:(eff_delta if bin else eff_cate), [13:eff_cate if bin], b00..b15
+    out[:, 0] = -out[:, 0]
+    out[:, 1] = 1.0 - out[:, 1]
+    out[:, 2], out[:, 3] = Z[:, 3], Z[:, 2]
+    out[:, 5] = -out[:, 5]
+    out[:, 6] = -out[:, 6]
+    out[:, 7], out[:, 8] = Z[:, 8], Z[:, 7]
+    out[:, 9] = -out[:, 9]
+    out[:, 10], out[:, 11] = Z[:, 11], Z[:, 10]
+    out[:, 12] = -out[:, 12]
+    if outcome_type == "binary" and out.shape[1] > 13:
+        out[:, 13] = -out[:, 13]
+    return out
+
+
+def _unscale_continuous_pred_dict(p: dict[str, np.ndarray], mu_y: float, sd_y: float) -> dict[str, np.ndarray]:
+    """Restore raw continuous outcome scale to Stage A predictions BEFORE pooling across folds."""
+    out = {k: v.copy() for k, v in p.items()}
+    out["ly0"] = out["ly0"] * sd_y + mu_y
+    out["ly1"] = out["ly1"] * sd_y + mu_y
+    out["br_max"][:, 1:] = out["br_max"][:, 1:] * sd_y + mu_y
+    out["br_att"][:, 1:] = out["br_att"][:, 1:] * sd_y + mu_y
+    return out
+
+
+def _fit_one_mil_unit(
+    fit_glob: np.ndarray,
+    eval_groups: dict[str, np.ndarray],
+    a_full: np.ndarray,
+    y_raw_full: np.ndarray,
+    t_norm_full: np.ndarray | None,
+    ev_full: np.ndarray | None,
+    outcome_type: str,
+    cache: MILStudyChunkCache,
+    *,
+    SharpNuisanceMIL: Any,
+    SharpEffectMIL: Any,
+    UnfrozenCls: Any,
+    use_tier2: bool,
+    device: Any,
+    top_k_chunks: int,
+    unfreeze_layers: int,
+    max_epochs_tier1: int,
+    max_epochs_tier2: int,
+    init_seed_nuis: int,
+    init_seed_eff: int,
+    split_seed: int,
+    shuffle_seed: int,
+) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, np.ndarray], bool, int, dict[str, int]]:
+    """Train ONE strictly self-contained Stage A + honest OOF Stage B MIL model on ``fit_glob``.
+
+    Guarantees:
+    - ZERO access to any row outside ``fit_glob`` for scaling, IPCW, chunk mean, chunk selection,
+      early stopping, or Stage B acceptance.
+    - Disjoint ``(grad, es_a, es_b)`` internal split (0 shared rows between Stage A & Stage B).
+    - Stage B uses strictly 2-fold internal OOF Tier 1 nuisances fitted inside ``grad`` (never
+      in-sample Stage A / Tier 2 predictions!).
+    - Each split in ``eval_groups`` is scored in its own isolated call (never concatenated!).
+    - Continuous predictions are restored to the raw common outcome scale before returning.
+    """
+    import torch
+
+    use_cuda = str(device).startswith("cuda")
+    n_total = len(a_full)
+    # Canonical arm orientation strictly from fit_glob -> exact 0.0 bit-for-bit A <-> 1 - A symmetry!
+    flip_fit = _canonical_arm_flip(a_full[fit_glob])
+    if flip_fit:
+        a_work_full = a_full.copy()
+        a_work_full[fit_glob] = 1 - a_full[fit_glob]
+    else:
+        a_work_full = a_full
+    a_fit = a_work_full[fit_glob]
+    g_loc, esa_loc, esb_loc = _split_train_es_a_es_b(a_fit, seed=split_seed, val_frac=0.10)
+    grad_glob = fit_glob[g_loc]
+    esa_glob = fit_glob[esa_loc]
+    esb_glob = fit_glob[esb_loc]
+
+    split_info = {
+        "n_fit": int(len(fit_glob)),
+        "n_grad": int(len(grad_glob)),
+        "n_es_a": int(len(esa_glob)),
+        "n_es_b": int(len(esb_glob)),
+        "overlap_grad_esa": int(len(np.intersect1d(grad_glob, esa_glob))),
+        "overlap_grad_esb": int(len(np.intersect1d(grad_glob, esb_glob))),
+        "overlap_esa_esb": int(len(np.intersect1d(esa_glob, esb_glob))),
+    }
+
+    # Strictly grad-only continuous scaling or RMST IPCW curves (never touching es_a or es_b!)
+    y_work_full = np.zeros(n_total, dtype=np.float64)
+    w_work_full = np.ones(n_total, dtype=np.float64)
+    mu_y, sd_y = 0.0, 1.0
+    if outcome_type == "continuous":
+        mu_y = float(np.mean(y_raw_full[grad_glob]))
+        sd_y = max(float(np.std(y_raw_full[grad_glob])), 1e-6)
+        y_work_full[fit_glob] = (y_raw_full[fit_glob] - mu_y) / sd_y
+    elif outcome_type == "rmst" and t_norm_full is not None and ev_full is not None:
+        curves = _fit_km_censoring_curves(t_norm_full[grad_glob], ev_full[grad_glob], a_work_full[grad_glob])
+        y_f, w_f = _apply_km_censoring_curves(
+            t_norm_full[fit_glob], ev_full[fit_glob], a_work_full[fit_glob], curves
+        )
+        y_work_full[fit_glob] = y_f
+        w_work_full[fit_glob] = w_f
+    else:
+        y_work_full[fit_glob] = y_raw_full[fit_glob]
+
+    mean_vec = _fold_chunk_mean(grad_glob, cache.patient_chunk_ids, cache.chunk_embs_f16)
+    m_t1, ep_t1 = _train_tier1_nuisance_model(
+        SharpNuisanceMIL,
+        grad_glob,
+        esa_glob,
+        a_work_full,
+        y_work_full,
+        w_work_full,
+        outcome_type,
+        cache,
+        mean_vec,
+        device=device,
+        init_seed=init_seed_nuis,
+        shuffle_seed=shuffle_seed,
+        max_epochs=max_epochs_tier1 if not use_tier2 else min(22, max_epochs_tier1),
+        patience=7 if not use_tier2 else 5,
+    )
+
+    stage_a_preds: dict[str, dict[str, np.ndarray]] = {}
+    if not use_tier2:
+        ep_used = ep_t1
+        for gname, g_idx in eval_groups.items():
+            p_g = _predict_tier1_nuisance_model(m_t1, g_idx, cache, mean_vec, device=device)
+            if outcome_type == "continuous":
+                p_g = _unscale_continuous_pred_dict(p_g, mu_y, sd_y)
+            if flip_fit:
+                p_g = _flip_stage_a_pred_dict(p_g)
+            stage_a_preds[gname] = p_g
+        del m_t1
+    else:
+        # Select top-K chunks per split SEPARATELY (never concatenating ctx/va/q batches!)
+        sel_grad_c, sel_grad_d = _select_top_k_chunks_using_model(
+            m_t1, grad_glob, cache, mean_vec, k_total=int(top_k_chunks), device=device
+        )
+        sel_esa_c, sel_esa_d = (
+            _select_top_k_chunks_using_model(
+                m_t1, esa_glob, cache, mean_vec, k_total=int(top_k_chunks), device=device
+            )
+            if len(esa_glob) > 0
+            else ([], [])
+        )
+        eval_sel: dict[str, tuple[list[list[int]], list[list[float]]]] = {}
+        for gname, g_idx in eval_groups.items():
+            eval_sel[gname] = _select_top_k_chunks_using_model(
+                m_t1, g_idx, cache, mean_vec, k_total=int(top_k_chunks), device=device
+            )
+        del m_t1
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+        sel_fit_c = sel_grad_c + sel_esa_c
+        sel_fit_d = sel_grad_d + sel_esa_d
+        fit_pair_glob = np.concatenate([grad_glob, esa_glob]) if len(esa_glob) > 0 else grad_glob
+        tr_loc_t2 = np.arange(len(grad_glob), dtype=np.int64)
+        es_loc_t2 = np.arange(len(grad_glob), len(fit_pair_glob), dtype=np.int64)
+
+        m_t2, ep_t2 = _train_tier2_unfrozen_nuisance_model(
+            UnfrozenCls,
+            tr_loc_t2,
+            es_loc_t2,
+            sel_fit_c,
+            sel_fit_d,
+            a_work_full[fit_pair_glob],
+            y_work_full[fit_pair_glob],
+            w_work_full[fit_pair_glob],
+            outcome_type,
+            cache,
+            device=device,
+            unfreeze_layers=int(unfreeze_layers),
+            init_seed=init_seed_nuis,
+            shuffle_seed=shuffle_seed,
+            max_epochs=int(max_epochs_tier2),
+            patience=3,
+        )
+        ep_used = ep_t2
+        for gname, g_idx in eval_groups.items():
+            sc, sd_l = eval_sel[gname]
+            p_g = _predict_tier2_unfrozen_nuisance_model(
+                m_t2, np.arange(len(g_idx), dtype=np.int64), sc, sd_l, cache, device=device
+            )
+            if outcome_type == "continuous":
+                p_g = _unscale_continuous_pred_dict(p_g, mu_y, sd_y)
+            if flip_fit:
+                p_g = _flip_stage_a_pred_dict(p_g)
+            stage_a_preds[gname] = p_g
+        del m_t2
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+    # Stage B: compute strictly 2-fold INTERNAL OOF Tier 1 nuisances inside grad_glob
+    # (NEVER in-sample Stage A / Tier 2 predictions, NEVER reusing es_a for es_b!)
+    e_hat_full = np.full(n_total, 0.5, dtype=np.float64)
+    m0_hat_full = np.zeros(n_total, dtype=np.float64)
+    m1_hat_full = np.zeros(n_total, dtype=np.float64)
+    can_oof_b = (
+        len(esb_glob) >= 2
+        and len(grad_glob) >= 16
+        and min(int(np.sum(a_work_full[grad_glob] == 0)), int(np.sum(a_work_full[grad_glob] == 1))) >= 4
+    )
+    if can_oof_b:
+        b_folds = _swap_symmetric_2fold(a_work_full[grad_glob], seed=split_seed + 557)
+        esb_le = np.zeros(len(esb_glob), dtype=np.float64)
+        esb_ly0 = np.zeros(len(esb_glob), dtype=np.float64)
+        esb_ly1 = np.zeros(len(esb_glob), dtype=np.float64)
+        for bf in (0, 1):
+            btr = grad_glob[b_folds != bf]
+            bva = grad_glob[b_folds == bf]
+            mv_b = _fold_chunk_mean(btr, cache.patient_chunk_ids, cache.chunk_embs_f16)
+            m_b, _ = _train_tier1_nuisance_model(
+                SharpNuisanceMIL,
+                btr,
+                np.zeros(0, dtype=np.int64),
+                a_work_full,
+                y_work_full,
+                w_work_full,
+                outcome_type,
+                cache,
+                mv_b,
+                device=device,
+                init_seed=init_seed_nuis,
+                shuffle_seed=shuffle_seed + 43 + bf * 17,
+                max_epochs=min(12, max_epochs_tier1),
+                patience=5,
+            )
+            p_bva = _predict_tier1_nuisance_model(m_b, bva, cache, mv_b, device=device)
+            p_besb = _predict_tier1_nuisance_model(m_b, esb_glob, cache, mv_b, device=device)
+            del m_b
+            e_hat_full[bva] = expit(np.clip(p_bva["le"], -10.0, 10.0))
+            if outcome_type == "binary":
+                m0_hat_full[bva] = expit(np.clip(p_bva["ly0"], -10.0, 10.0))
+                m1_hat_full[bva] = expit(np.clip(p_bva["ly1"], -10.0, 10.0))
+            else:
+                m0_hat_full[bva] = p_bva["ly0"]
+                m1_hat_full[bva] = p_bva["ly1"]
+            esb_le += p_besb["le"] * 0.5
+            esb_ly0 += p_besb["ly0"] * 0.5
+            esb_ly1 += p_besb["ly1"] * 0.5
+        e_hat_full[esb_glob] = expit(np.clip(esb_le, -10.0, 10.0))
+        if outcome_type == "binary":
+            m0_hat_full[esb_glob] = expit(np.clip(esb_ly0, -10.0, 10.0))
+            m1_hat_full[esb_glob] = expit(np.clip(esb_ly1, -10.0, 10.0))
+        else:
+            m0_hat_full[esb_glob] = esb_ly0
+            m1_hat_full[esb_glob] = esb_ly1
+
+        m_eff, acc_b = _train_stage_b_effect_mil(
+            SharpEffectMIL,
+            grad_glob,
+            esb_glob,
+            a_work_full,
+            y_work_full,
+            e_hat_full,
+            m0_hat_full,
+            m1_hat_full,
+            outcome_type,
+            cache,
+            mean_vec,
+            w_all=w_work_full,
+            device=device,
+            init_seed=init_seed_eff,
+            shuffle_seed=shuffle_seed + 193,
+        )
+        eff_preds: dict[str, np.ndarray] = {}
+        for gname, g_idx in eval_groups.items():
+            dv = _predict_stage_b_effect_mil(m_eff, g_idx, cache, mean_vec, device=device)
+            if outcome_type == "continuous":
+                dv = dv * sd_y
+            if flip_fit:
+                dv = -dv
+            eff_preds[gname] = dv
+        del m_eff
+    else:
+        acc_b = False
+        eff_preds = {gname: np.zeros(len(g_idx), dtype=np.float64) for gname, g_idx in eval_groups.items()}
+
+    if use_cuda:
+        torch.cuda.empty_cache()
+
+    return stage_a_preds, eff_preds, bool(acc_b), int(ep_used), split_info
+
+
+def _zero_pred_accum(n: int) -> dict[str, np.ndarray]:
+    return {
+        "le": np.zeros(n, dtype=np.float64),
+        "ly0": np.zeros(n, dtype=np.float64),
+        "ly1": np.zeros(n, dtype=np.float64),
+        "br_max": np.zeros((n, 3), dtype=np.float64),
+        "br_att": np.zeros((n, 3), dtype=np.float64),
+        "b": np.zeros((n, 16), dtype=np.float64),
+    }
 
 
 def fit_transform_fold_mil(
@@ -1368,13 +2372,22 @@ def fit_transform_fold_mil(
     max_epochs_tier2: int = 10,
     seed: int = 0,
     fold_k: int = 0,
+    build_inner_bundles: bool = True,
 ) -> FoldMILResult:
-    """Fit Sharp MIL strictly on ``tr_idx`` aligned with V3.5's exact inner partition ``in_folds``.
+    """Fit Sharp MIL strictly on ``tr_idx`` with exact outer, query, AND inner-fold decoupling.
 
     Guarantees EXACT 0.0 leakage:
-      - from ``va_idx`` or ``query`` into ``tr_idx`` (or from ``query`` into ``va_idx``), AND
-      - from any inner fold ``in_folds == m`` into the MIL features attached to ``tr_idx[in_folds == m]``.
+      - from ``va_idx`` or ``query`` into ``tr_idx`` (or from ``query`` into ``va_idx``),
+      - from ``tr_idx[in_folds == m]`` into ``Z_tr[in_folds == m]``, AND
+      - from ``tr_idx[in_folds == m]`` into ``inner_fold_bundles[m]`` (used by V3.5's downstream
+        inner propensity, arm-outcome, RMST, and CATE fits predicting ``in_folds == m``) AND
+        into ``single_fold_bundles[a]`` for ``a != m``!
     """
+    has_tok = (cache.tok_ids is not None) and (cache.tok_am is not None)
+    validated_mode = validate_mil_config(mode, has_custom_encode_fn=(cache.model_path == "custom_encode_fn"))
+    if validated_mode == "tier2_unfrozen" and not has_tok:
+        raise ValueError("mil_mode='tier2_unfrozen' requested but MILStudyChunkCache has no token arrays.")
+
     n_tr, n_va, n_q = len(tr_idx), len(va_idx), int(cache.n_q)
     if (not cache.active) or cache.chunk_embs_f16 is None or n_tr < 24:
         return _empty_fold_mil(n_tr, n_va, n_q)
@@ -1386,7 +2399,8 @@ def fit_transform_fold_mil(
 
     dev, use_cuda = _resolve_torch_device(device)
     SharpNuisanceMIL, SharpEffectMIL, UnfrozenCls = _make_mil_modules()
-    use_tier2 = (mode == "tier2_unfrozen") and (cache.tok_ids is not None) and (cache.tok_am is not None)
+    use_tier2 = validated_mode == "tier2_unfrozen"
+    eff_unfreeze = max(0, int(unfreeze_layers)) if use_tier2 else 0
 
     tr_idx = np.asarray(tr_idx, dtype=np.int64)
     va_idx = np.asarray(va_idx, dtype=np.int64)
@@ -1395,212 +2409,280 @@ def fit_transform_fold_mil(
     uniq_in = np.unique(in_folds)
     n_in = len(uniq_in)
 
-    # Prepare global-indexed arrays populated ONLY on tr_idx (never touching va or q!)
     n_total = cache.n_ctx + n_q
     a_full = np.zeros(n_total, dtype=np.int64)
     a_full[tr_idx] = np.asarray(a_tr_int, dtype=np.int64)
+    y_raw_full = np.zeros(n_total, dtype=np.float64)
+    y_raw_full[tr_idx] = np.asarray(y_tr_raw, dtype=np.float64)
 
-    y_tr_f = np.asarray(y_tr_raw, dtype=np.float64)
-    w_tr_f = np.ones(n_tr, dtype=np.float64)
+    t_norm_full: np.ndarray | None = None
+    ev_full: np.ndarray | None = None
     if outcome_type == "rmst" and t_tr_norm is not None and ev_tr is not None:
-        y_tr_f, w_tr_f = _km_ipcw_rmst_targets(
-            np.asarray(t_tr_norm, dtype=np.float64),
-            np.asarray(ev_tr, dtype=np.int8),
-            np.asarray(a_tr_int, dtype=np.int64),
-        )
-    elif outcome_type == "continuous":
-        # Strictly fold-local scaling inside each inner fold below; store raw on tr_idx
-        pass
+        t_norm_full = np.zeros(n_total, dtype=np.float64)
+        ev_full = np.zeros(n_total, dtype=np.int8)
+        t_norm_full[tr_idx] = np.asarray(t_tr_norm, dtype=np.float64)
+        ev_full[tr_idx] = np.asarray(ev_tr, dtype=np.int8)
 
-    y_full = np.zeros(n_total, dtype=np.float64)
-    w_full = np.zeros(n_total, dtype=np.float64)
-    y_full[tr_idx] = y_tr_f
-    w_full[tr_idx] = w_tr_f
-
-    # Shared deterministic init seed across inner folds m -> preserves bottleneck mode alignment!
     init_seed_nuis = int(seed * 97 + fold_k * 1009 + 701)
     init_seed_eff = int(seed * 97 + fold_k * 1009 + 1907)
 
-    # Accumulators: strictly inner-OOF on tr_idx, and M_in-averaged on va_idx and q_idx
-    tr_preds = {
-        "le": np.zeros(n_tr, dtype=np.float64),
-        "ly0": np.zeros(n_tr, dtype=np.float64),
-        "ly1": np.zeros(n_tr, dtype=np.float64),
-        "br_max": np.zeros((n_tr, 3), dtype=np.float64),
-        "br_att": np.zeros((n_tr, 3), dtype=np.float64),
-        "b": np.zeros((n_tr, 16), dtype=np.float64),
-    }
-    va_preds = {k: np.zeros((n_va, *v.shape[1:]), dtype=np.float64) for k, v in tr_preds.items()}
-    q_preds = {k: np.zeros((n_q, *v.shape[1:]), dtype=np.float64) for k, v in tr_preds.items()}
-
-    # Stage A: M_in-fold inner cross-fitting aligned with V3.5's exact in_folds!
-    # Every inner fold trains on (M_in - 1)/M_in of tr_idx (80% = 1,280 rows at M_in=5!).
-    ep_counts: list[int] = []
-    # Also retain strictly inner-fold-specific Stage B effect predictions
+    # 1. Full-tr M_in-fold OOF MIL -> (Z_tr, Z_va, Z_q) for final outer-fold refit predicting va & q
+    tr_preds = _zero_pred_accum(n_tr)
+    va_preds = _zero_pred_accum(n_va)
+    q_preds = _zero_pred_accum(n_q)
     tr_eff_delta = np.zeros(n_tr, dtype=np.float64)
     va_eff_delta = np.zeros(n_va, dtype=np.float64)
     q_eff_delta = np.zeros(n_q, dtype=np.float64)
-    any_dina_acc = False
 
-    # Keep per-inner-fold normalized y stats for continuous outcomes
-    # Note: for continuous outcomes, standardize Y strictly on itr_m (never iva_m!)
+    ep_counts: list[int] = []
+    split_counts: list[dict[str, int]] = []
+    dina_acc_fits = 0
+    dina_total_fits = 0
+
     for m_pos, m in enumerate(uniq_in):
         itr_loc = np.where(in_folds != m)[0]
         iva_loc = np.where(in_folds == m)[0]
         itr_glob = tr_idx[itr_loc]
         iva_glob = tr_idx[iva_loc]
 
-        y_work_full = y_full.copy()
-        w_work_full = w_full.copy()
-        if outcome_type == "continuous":
-            mu_y = float(np.mean(y_tr_f[itr_loc]))
-            sd_y = max(float(np.std(y_tr_f[itr_loc])), 1e-6)
-            y_work_full[itr_glob] = (y_tr_f[itr_loc] - mu_y) / sd_y
-        elif outcome_type == "rmst" and t_tr_norm is not None and ev_tr is not None:
-            # Recompute KM IPCW weights strictly inside itr_loc -> zero leakage from iva_loc!
-            y_sub, w_sub = _km_ipcw_rmst_targets(
-                np.asarray(t_tr_norm, dtype=np.float64)[itr_loc],
-                np.asarray(ev_tr, dtype=np.int8)[itr_loc],
-                np.asarray(a_tr_int, dtype=np.int64)[itr_loc],
-            )
-            y_work_full[itr_glob] = y_sub
-            w_work_full[itr_glob] = w_sub
-
-        # 90/10 train/early-stop split strictly inside itr_loc (never touches iva_loc!)
-        sub_tr_i, sub_es_i = _split_train_early_stop(
-            a_tr_int[itr_loc], seed=init_seed_nuis + 37 * int(m) + 11, val_frac=0.10
-        )
-        grad_glob = itr_glob[sub_tr_i]
-        es_glob = itr_glob[sub_es_i]
-        mean_vec_m = _fold_chunk_mean(grad_glob, cache.patient_chunk_ids, cache.chunk_embs_f16)
-
-        m_t1, ep_t1 = _train_tier1_nuisance_model(
-            SharpNuisanceMIL,
-            grad_glob,
-            es_glob,
+        sa_p, eff_p, acc_m, ep_m, s_info = _fit_one_mil_unit(
+            itr_glob,
+            {"iva": iva_glob, "va": va_idx, "q": q_idx},
             a_full,
-            y_work_full,
-            w_work_full,
+            y_raw_full,
+            t_norm_full,
+            ev_full,
             outcome_type,
             cache,
-            mean_vec_m,
+            SharpNuisanceMIL=SharpNuisanceMIL,
+            SharpEffectMIL=SharpEffectMIL,
+            UnfrozenCls=UnfrozenCls,
+            use_tier2=use_tier2,
             device=dev,
-            init_seed=init_seed_nuis,
-            shuffle_seed=init_seed_nuis + 101 * int(m_pos),
-            max_epochs=max_epochs_tier1 if not use_tier2 else min(22, max_epochs_tier1),
-            patience=7 if not use_tier2 else 5,
+            top_k_chunks=int(top_k_chunks),
+            unfreeze_layers=eff_unfreeze,
+            max_epochs_tier1=int(max_epochs_tier1),
+            max_epochs_tier2=int(max_epochs_tier2),
+            init_seed_nuis=init_seed_nuis,
+            init_seed_eff=init_seed_eff,
+            split_seed=init_seed_nuis + 37 * int(m) + 11,
+            shuffle_seed=init_seed_nuis + 101 * int(m_pos) + 13,
         )
+        ep_counts.append(ep_m)
+        split_counts.append(s_info)
+        dina_total_fits += 1
+        if acc_m:
+            dina_acc_fits += 1
 
-        if not use_tier2:
-            ep_counts.append(ep_t1)
-            p_iva = _predict_tier1_nuisance_model(m_t1, iva_glob, cache, mean_vec_m, device=dev)
-            p_va = _predict_tier1_nuisance_model(m_t1, va_idx, cache, mean_vec_m, device=dev)
-            p_q = _predict_tier1_nuisance_model(m_t1, q_idx, cache, mean_vec_m, device=dev)
-            # For Stage B on itr_glob, get es_glob & grad_glob nuisance predictions strictly inside itr_glob
-            p_itr_all = _predict_tier1_nuisance_model(m_t1, itr_glob, cache, mean_vec_m, device=dev)
-            del m_t1
-        else:
-            # Tier 2: select top-K chunks strictly using m_t1 (which NEVER saw iva_glob, va_idx, or q_idx!)
-            eval_glob = np.concatenate([itr_glob, iva_glob, va_idx, q_idx])
-            sel_cids, sel_days = _select_top_k_chunks_using_model(
-                m_t1, eval_glob, cache, mean_vec_m, k_total=int(top_k_chunks), device=dev
-            )
-            del m_t1
-            if use_cuda:
-                torch.cuda.empty_cache()
-
-            n_itr_m = len(itr_glob)
-            n_iva_m = len(iva_glob)
-            a_sel = a_full[eval_glob]
-            y_sel = y_work_full[eval_glob]
-            w_sel = w_work_full[eval_glob]
-            m_t2, ep_t2 = _train_tier2_unfrozen_nuisance_model(
-                UnfrozenCls,
-                sub_tr_i,
-                sub_es_i,
-                sel_cids,
-                sel_days,
-                a_sel,
-                y_sel,
-                w_sel,
-                outcome_type,
-                cache,
-                device=dev,
-                unfreeze_layers=int(unfreeze_layers),
-                init_seed=init_seed_nuis,
-                shuffle_seed=init_seed_nuis + 101 * int(m_pos),
-                max_epochs=int(max_epochs_tier2),
-                patience=3,
-            )
-            ep_counts.append(ep_t2)
-            iva_sel_loc = np.arange(n_itr_m, n_itr_m + n_iva_m, dtype=np.int64)
-            va_sel_loc = np.arange(n_itr_m + n_iva_m, n_itr_m + n_iva_m + n_va, dtype=np.int64)
-            q_sel_loc = np.arange(n_itr_m + n_iva_m + n_va, len(eval_glob), dtype=np.int64)
-            p_iva = _predict_tier2_unfrozen_nuisance_model(m_t2, iva_sel_loc, sel_cids, sel_days, cache, device=dev)
-            p_va = _predict_tier2_unfrozen_nuisance_model(m_t2, va_sel_loc, sel_cids, sel_days, cache, device=dev)
-            p_q = _predict_tier2_unfrozen_nuisance_model(m_t2, q_sel_loc, sel_cids, sel_days, cache, device=dev)
-            p_itr_all = _predict_tier2_unfrozen_nuisance_model(
-                m_t2, np.arange(n_itr_m, dtype=np.int64), sel_cids, sel_days, cache, device=dev
-            )
-            del m_t2
-
-        for k_p in tr_preds:
-            tr_preds[k_p][iva_loc] = p_iva[k_p]
-            va_preds[k_p] += p_va[k_p] / float(n_in)
-            q_preds[k_p] += p_q[k_p] / float(n_in)
-
-        # Stage B: Orthogonal Bernoulli DINA / R-loss Sharp MIL trained strictly inside itr_glob
-        # (Zero leakage from iva_glob, va_idx, or q_idx!)
-        e_hat_full = np.full(n_total, 0.5, dtype=np.float64)
-        m0_hat_full = np.zeros(n_total, dtype=np.float64)
-        m1_hat_full = np.zeros(n_total, dtype=np.float64)
-        e_hat_full[itr_glob] = expit(np.clip(p_itr_all["le"], -10.0, 10.0))
-        if outcome_type == "binary":
-            m0_hat_full[itr_glob] = expit(np.clip(p_itr_all["ly0"], -10.0, 10.0))
-            m1_hat_full[itr_glob] = expit(np.clip(p_itr_all["ly1"], -10.0, 10.0))
-        else:
-            m0_hat_full[itr_glob] = p_itr_all["ly0"]
-            m1_hat_full[itr_glob] = p_itr_all["ly1"]
-
-        m_eff, acc_m = _train_stage_b_effect_mil(
-            SharpEffectMIL,
-            grad_glob,
-            es_glob,
-            a_full,
-            y_work_full,
-            e_hat_full,
-            m0_hat_full,
-            m1_hat_full,
-            outcome_type,
-            cache,
-            mean_vec_m,
-            device=dev,
-            init_seed=init_seed_eff,
-            shuffle_seed=init_seed_eff + 101 * int(m_pos),
-        )
-        any_dina_acc = any_dina_acc or bool(acc_m)
-        tr_eff_delta[iva_loc] = _predict_stage_b_effect_mil(m_eff, iva_glob, cache, mean_vec_m, device=dev)
-        va_eff_delta += _predict_stage_b_effect_mil(m_eff, va_idx, cache, mean_vec_m, device=dev) / float(n_in)
-        q_eff_delta += _predict_stage_b_effect_mil(m_eff, q_idx, cache, mean_vec_m, device=dev) / float(n_in)
-        del m_eff
-        if use_cuda:
-            torch.cuda.empty_cache()
-
-    gc.collect()
-    if use_cuda:
-        torch.cuda.empty_cache()
+        for kp in tr_preds:
+            tr_preds[kp][iva_loc] = sa_p["iva"][kp]
+            va_preds[kp] += sa_p["va"][kp] / float(n_in)
+            q_preds[kp] += sa_p["q"][kp] / float(n_in)
+        tr_eff_delta[iva_loc] = eff_p["iva"]
+        va_eff_delta += eff_p["va"] / float(n_in)
+        q_eff_delta += eff_p["q"] / float(n_in)
 
     Z_tr, names = _assemble_mil_feature_matrix(tr_preds, tr_eff_delta, outcome_type)
     Z_va, _ = _assemble_mil_feature_matrix(va_preds, va_eff_delta, outcome_type)
     Z_q, _ = _assemble_mil_feature_matrix(q_preds, q_eff_delta, outcome_type)
+
+    # 2. Strictly I_m-free inner-fold MIL bundles for downstream V3.5 inner CV (EXACT 0.0 decoupling!)
+    inner_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    single_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    if build_inner_bundles:
+        if n_in == 3:
+            # Fast exact 3-fold reuse: train 3 single-fold models f_0 (on I_0), f_1 (on I_1), f_2 (on I_2)
+            # -> inner fold m=0 uses ONLY {f_1, f_2} (EXACT 0.0 I_0 dependence!)
+            fold_preds: dict[int, tuple[dict[str, dict[str, np.ndarray]], dict[str, np.ndarray]]] = {}
+            fold_locs = {int(u): np.where(in_folds == u)[0] for u in uniq_in}
+            can_single_tier = all(
+                len(fold_locs[int(u)]) >= 12
+                and min(
+                    int(np.sum(a_tr_int[fold_locs[int(u)]] == 0)),
+                    int(np.sum(a_tr_int[fold_locs[int(u)]] == 1)),
+                )
+                >= 2
+                for u in uniq_in
+            )
+            if can_single_tier:
+                for u in uniq_in:
+                    ui = int(u)
+                    others = {f"f{int(v)}": tr_idx[fold_locs[int(v)]] for v in uniq_in if int(v) != ui}
+                    sa_u, eff_u, _, _, _ = _fit_one_mil_unit(
+                        tr_idx[fold_locs[ui]],
+                        others,
+                        a_full,
+                        y_raw_full,
+                        t_norm_full,
+                        ev_full,
+                        outcome_type,
+                        cache,
+                        SharpNuisanceMIL=SharpNuisanceMIL,
+                        SharpEffectMIL=SharpEffectMIL,
+                        UnfrozenCls=UnfrozenCls,
+                        use_tier2=use_tier2,
+                        device=dev,
+                        top_k_chunks=int(top_k_chunks),
+                        unfreeze_layers=eff_unfreeze,
+                        max_epochs_tier1=int(max_epochs_tier1),
+                        max_epochs_tier2=int(max_epochs_tier2),
+                        init_seed_nuis=init_seed_nuis,
+                        init_seed_eff=init_seed_eff,
+                        split_seed=init_seed_nuis + 503 + 41 * ui,
+                        shuffle_seed=init_seed_nuis + 709 + 53 * ui,
+                    )
+                    fold_preds[ui] = (sa_u, eff_u)
+
+                for m in uniq_in:
+                    mi = int(m)
+                    a_f, b_f = [int(u) for u in uniq_in if int(u) != mi]
+                    itr_loc = np.where(in_folds != mi)[0]
+                    iva_loc = fold_locs[mi]
+                    pos_a = np.searchsorted(itr_loc, fold_locs[a_f])
+                    pos_b = np.searchsorted(itr_loc, fold_locs[b_f])
+                    itr_p = _zero_pred_accum(len(itr_loc))
+                    iva_p = _zero_pred_accum(len(iva_loc))
+                    itr_e = np.zeros(len(itr_loc), dtype=np.float64)
+                    iva_e = np.zeros(len(iva_loc), dtype=np.float64)
+                    sa_a, eff_a = fold_preds[a_f]
+                    sa_b, eff_b = fold_preds[b_f]
+                    for kp in itr_p:
+                        itr_p[kp][pos_a] = sa_b[f"f{a_f}"][kp]
+                        itr_p[kp][pos_b] = sa_a[f"f{b_f}"][kp]
+                        iva_p[kp] = 0.5 * (sa_a[f"f{mi}"][kp] + sa_b[f"f{mi}"][kp])
+                    itr_e[pos_a] = eff_b[f"f{a_f}"]
+                    itr_e[pos_b] = eff_a[f"f{b_f}"]
+                    iva_e = 0.5 * (eff_a[f"f{mi}"] + eff_b[f"f{mi}"])
+                    z_itr_m, _ = _assemble_mil_feature_matrix(itr_p, itr_e, outcome_type)
+                    z_iva_m, _ = _assemble_mil_feature_matrix(iva_p, iva_e, outcome_type)
+                    inner_fold_bundles[mi] = (z_itr_m, z_iva_m)
+
+                # Strictly I_a-only single-fold bundles for v33_deep 3-fold pairwise stacking weights
+                can_sub_pair = all(
+                    len(fold_locs[int(u)]) >= 16
+                    and min(
+                        int(np.sum(a_tr_int[fold_locs[int(u)]] == 0)),
+                        int(np.sum(a_tr_int[fold_locs[int(u)]] == 1)),
+                    )
+                    >= 4
+                    for u in uniq_in
+                )
+                if can_sub_pair:
+                    for u in uniq_in:
+                        ui = int(u)
+                        ia_loc = fold_locs[ui]
+                        oth_loc = np.where(in_folds != ui)[0]
+                        ia_glob = tr_idx[ia_loc]
+                        oth_glob = tr_idx[oth_loc]
+                        sf_a = _swap_symmetric_2fold(a_tr_int[ia_loc], seed=init_seed_nuis + 907 + 29 * ui)
+                        ia_p = _zero_pred_accum(len(ia_loc))
+                        oth_p = _zero_pred_accum(len(oth_loc))
+                        ia_e = np.zeros(len(ia_loc), dtype=np.float64)
+                        oth_e = np.zeros(len(oth_loc), dtype=np.float64)
+                        for sk in (0, 1):
+                            s_tr_l = np.where(sf_a != sk)[0]
+                            s_va_l = np.where(sf_a == sk)[0]
+                            sa_s, eff_s, _, _, _ = _fit_one_mil_unit(
+                                ia_glob[s_tr_l],
+                                {"sva": ia_glob[s_va_l], "oth": oth_glob},
+                                a_full,
+                                y_raw_full,
+                                t_norm_full,
+                                ev_full,
+                                outcome_type,
+                                cache,
+                                SharpNuisanceMIL=SharpNuisanceMIL,
+                                SharpEffectMIL=SharpEffectMIL,
+                                UnfrozenCls=UnfrozenCls,
+                                use_tier2=False,  # Tier 1 on n_tr/6 sub-split: fast, calibrated, 100% I_a-only
+                                device=dev,
+                                top_k_chunks=int(top_k_chunks),
+                                unfreeze_layers=0,
+                                max_epochs_tier1=min(16, int(max_epochs_tier1)),
+                                max_epochs_tier2=1,
+                                init_seed_nuis=init_seed_nuis,
+                                init_seed_eff=init_seed_eff,
+                                split_seed=init_seed_nuis + 1103 + 31 * ui + 7 * sk,
+                                shuffle_seed=init_seed_nuis + 1201 + 37 * ui + 11 * sk,
+                            )
+                            for kp in ia_p:
+                                ia_p[kp][s_va_l] = sa_s["sva"][kp]
+                                oth_p[kp] += 0.5 * sa_s["oth"][kp]
+                            ia_e[s_va_l] = eff_s["sva"]
+                            oth_e += 0.5 * eff_s["oth"]
+                        z_ia, _ = _assemble_mil_feature_matrix(ia_p, ia_e, outcome_type)
+                        z_oth, _ = _assemble_mil_feature_matrix(oth_p, oth_e, outcome_type)
+                        single_fold_bundles[ui] = (z_ia, z_oth)
+        else:
+            # General M_in (e.g. M_in = 5 or M_in = 2): strictly I_m-free 2-fold internal OOF inside itr_m!
+            for m_pos, m in enumerate(uniq_in):
+                mi = int(m)
+                itr_loc = np.where(in_folds != mi)[0]
+                iva_loc = np.where(in_folds == mi)[0]
+                itr_glob = tr_idx[itr_loc]
+                iva_glob = tr_idx[iva_loc]
+                if len(itr_loc) < 16 or min(
+                    int(np.sum(a_tr_int[itr_loc] == 0)), int(np.sum(a_tr_int[itr_loc] == 1))
+                ) < 4:
+                    continue
+                sf_m = _swap_symmetric_2fold(a_tr_int[itr_loc], seed=init_seed_nuis + 1511 + 43 * mi)
+                itr_p = _zero_pred_accum(len(itr_loc))
+                iva_p = _zero_pred_accum(len(iva_loc))
+                itr_e = np.zeros(len(itr_loc), dtype=np.float64)
+                iva_e = np.zeros(len(iva_loc), dtype=np.float64)
+                for sk in (0, 1):
+                    s_tr_l = np.where(sf_m != sk)[0]
+                    s_va_l = np.where(sf_m == sk)[0]
+                    sa_s, eff_s, _, _, _ = _fit_one_mil_unit(
+                        itr_glob[s_tr_l],
+                        {"sva": itr_glob[s_va_l], "iva": iva_glob},
+                        a_full,
+                        y_raw_full,
+                        t_norm_full,
+                        ev_full,
+                        outcome_type,
+                        cache,
+                        SharpNuisanceMIL=SharpNuisanceMIL,
+                        SharpEffectMIL=SharpEffectMIL,
+                        UnfrozenCls=UnfrozenCls,
+                        use_tier2=use_tier2,
+                        device=dev,
+                        top_k_chunks=int(top_k_chunks),
+                        unfreeze_layers=eff_unfreeze,
+                        max_epochs_tier1=int(max_epochs_tier1),
+                        max_epochs_tier2=int(max_epochs_tier2),
+                        init_seed_nuis=init_seed_nuis,
+                        init_seed_eff=init_seed_eff,
+                        split_seed=init_seed_nuis + 1601 + 47 * mi + 13 * sk,
+                        shuffle_seed=init_seed_nuis + 1709 + 59 * m_pos + 17 * sk,
+                    )
+                    for kp in itr_p:
+                        itr_p[kp][s_va_l] = sa_s["sva"][kp]
+                        iva_p[kp] += 0.5 * sa_s["iva"][kp]
+                    itr_e[s_va_l] = eff_s["sva"]
+                    iva_e += 0.5 * eff_s["iva"]
+                z_itr_m, _ = _assemble_mil_feature_matrix(itr_p, itr_e, outcome_type)
+                z_iva_m, _ = _assemble_mil_feature_matrix(iva_p, iva_e, outcome_type)
+                inner_fold_bundles[mi] = (z_itr_m, z_iva_m)
+
+    gc.collect()
+    if use_cuda:
+        torch.cuda.empty_cache()
 
     return FoldMILResult(
         Z_tr=Z_tr,
         Z_va=Z_va,
         Z_q=Z_q,
         feature_names=names,
-        dina_accepted=bool(any_dina_acc),
+        inner_fold_bundles=inner_fold_bundles,
+        single_fold_bundles=single_fold_bundles,
+        effective_mode=validated_mode,
+        effective_unfreeze_layers=eff_unfreeze,
+        dina_accepted=bool(dina_acc_fits > 0),
+        dina_accepted_fits=int(dina_acc_fits),
+        dina_total_fits=int(dina_total_fits),
         mean_inner_epochs=float(np.mean(ep_counts)) if ep_counts else 0.0,
+        split_counts=split_counts,
         fit_time_s=float(time.perf_counter() - t0),
     )
 
@@ -1609,6 +2691,9 @@ __all__ = [
     "FoldMILResult",
     "MILMode",
     "MILStudyChunkCache",
+    "VALID_MIL_MODES",
+    "canonicalize_mil_matrix_for_arms",
     "fit_transform_fold_mil",
     "prepare_mil_chunk_cache",
+    "validate_mil_config",
 ]

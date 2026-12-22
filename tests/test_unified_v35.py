@@ -456,3 +456,178 @@ def test_v35_audit_survival_tie_cv_compact_breslow_and_digest_contract() -> None
         n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
     ).fit_predict(st_small, seed=0)
     p_sm.validate(4, "continuous")
+
+
+def test_v35_audit_2026_12_21_rmst_exhaustion_positivity_scale_bounds_post_horizon_and_slash(tmp_path) -> None:
+    """Astra 2026-12-21 §7.1–§7.4, §8.1 & #214: RMST risk-set exhaustion, positivity cliff,
+    scale-invariant discrete cells, post-horizon invariance, strict JSON abstention, date-safe
+    slash expansion, and baseline evaluator serializer round-trip.
+    """
+    import dataclasses
+    import json
+    import runpy
+
+    from oci.swarm_pipeline.neural_numeric import (
+        canonicalize_note_units_text,
+        parse_patient_numeric_mentions,
+    )
+    from oci.swarm_pipeline.schema import CausalPrediction, PatientHistory, PatientNote
+
+    est = UnifiedCausalPipelineV35(
+        n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    )
+
+    # 1. §7.1: Direct consequential risk-set exhaustion independent of r outside the stratum
+    a9 = np.tile([0, 1], 200).astype(np.int8)
+    j9 = np.arange(400) // 2
+    for r in (6, 7, 10):
+        s = j9 < 100
+        early = j9 < 60
+        cens = (a9 == 1) & s & ~early
+        t9 = np.select([early, cens, s, j9 < 200 - r], [0.10, 0.20, 0.35, 0.99], 1.0)
+        e9 = ((s & ~cens) | (~s & (j9 < 200 - r))).astype(np.int8)
+        st9 = FactualStudy(
+            f"risk{r}", "rmst", "tabular_only", a9, t9, 16,
+            s[:, None].astype(float), s[:16, None].astype(float),
+            event_time_ctx=t9, event_indicator_ctx=e9, rmst_horizon=1.0,
+        )
+        p9 = est.fit_predict(st9, seed=0)
+        p9.validate(16, "rmst", horizon=1.0)
+        assert p9.extra["abstained"] is True
+        json.dumps(p9.extra, allow_nan=False)  # Strict RFC-8259 JSON (#214)
+
+    # 2. §7.2 + QA-1: Positivity cliff (14/400 & 29/1000) withheld strictly from context (0 query-batch leak!)
+    for n_p, k_p in ((400, 14), (1000, 29)):
+        grp = np.arange(n_p) < k_p
+        a_p = np.where(grp, 1, np.arange(n_p) % 2).astype(np.int8)
+        st_p = FactualStudy(
+            f"pos_{n_p}_{k_p}", "continuous", "tabular_only", a_p, grp.astype(float), 16,
+            grp[:, None].astype(float), grp[:16, None].astype(float),
+        )
+        p_p = est.fit_predict(st_p, seed=0)
+        p_p.validate(16, "continuous")
+        assert p_p.extra["abstained"] is True
+        assert p_p.extra["overlap_ate_estimate"] is not None
+        json.dumps(p_p.extra, allow_nan=False)
+        # Same context with 1 supported query row MUST also abstain (strictly context-only!)
+        st_p1 = FactualStudy(
+            f"pos_{n_p}_{k_p}_q1", "continuous", "tabular_only", a_p, grp.astype(float), 1,
+            grp[:, None].astype(float), np.array([[0.0]], dtype=float),
+        )
+        p_p1 = est.fit_predict(st_p1, seed=0)
+        assert p_p1.extra["abstained"] is True
+
+    # QA-1: Exact query-batch invariance when adding 9 unsupported queries to 1 supported query row
+    est3_q = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    for k_qa in (12, 9):
+        grp_qa = np.arange(1000) < k_qa
+        a_qa = np.where(grp_qa, 1, np.arange(1000) % 2).astype(np.int8)
+        x_qa = grp_qa[:, None].astype(float)
+        p_q1 = est3_q.fit_predict(
+            FactualStudy(f"qa_{k_qa}_1", "continuous", "tabular_only", a_qa, grp_qa.astype(float), 1, x_qa, np.array([[0.0]])),
+            seed=0,
+        )
+        p_q10 = est3_q.fit_predict(
+            FactualStudy(
+                f"qa_{k_qa}_10", "continuous", "tabular_only", a_qa, grp_qa.astype(float), 10, x_qa,
+                np.vstack([[[0.0]], np.ones((9, 1))]),
+            ),
+            seed=0,
+        )
+        assert p_q1.extra["abstained"] == p_q10.extra["abstained"]
+        if not p_q1.extra["abstained"]:
+            assert abs(p_q1.ate - p_q10.ate) == 0.0
+            assert abs(p_q1.cate[0] - p_q10.cate[0]) < 1e-12
+
+    # 3. §7.3: Scale-invariant discrete cells for exact-cell standardized RMST bounds
+    X_b = ((np.arange(1600)[:, None] // 100 >> np.arange(4)) & 1).astype(float)
+    hi_b = X_b.sum(1) % 2 == 1
+    a_b = (np.arange(len(X_b)) % 100 < np.where(hi_b, 55, 45)).astype(np.int8)
+    tb = np.where(hi_b, 0.99, 0.10)
+    eb = (~hi_b).astype(np.int8)
+    b1 = est.fit_predict(
+        FactualStudy("b1", "rmst", "tabular_only", a_b, tb, 16, X_b, X_b[:16], event_time_ctx=tb, event_indicator_ctx=eb, rmst_horizon=1.0),
+        seed=0,
+    )
+    b2 = est.fit_predict(
+        FactualStudy("b2", "rmst", "tabular_only", a_b, tb, 16, X_b * 1e-7, X_b[:16] * 1e-7, event_time_ctx=tb, event_indicator_ctx=eb, rmst_horizon=1.0),
+        seed=0,
+    )
+    sb1 = b1.extra["identification_bounds"]["exact_cell_standardized_sensitivity_bound"]
+    sb2 = b2.extra["identification_bounds"]["exact_cell_standardized_sensitivity_bound"]
+    assert sb1 is not None and sb2 is not None and np.allclose(sb1, sb2, atol=1e-9)
+
+    # 4. #214: Exact RMST post-horizon invariance (t_obs > H with ev=1 vs capped at H with ev=0)
+    rng = np.random.default_rng(77)
+    n_h = 160
+    X_h = rng.normal(size=(n_h, 3))
+    a_h = np.tile([0, 1], n_h // 2).astype(np.int8)
+    t_raw = np.clip(rng.exponential(scale=400.0, size=n_h), 5.0, 900.0)
+    ev_raw = (rng.random(n_h) < 0.75).astype(np.int8)
+    st_raw = FactualStudy(
+        "rmst_raw", "rmst", "tabular_only", a_h, t_raw, 12, X_h, X_h[:12],
+        event_time_ctx=t_raw, event_indicator_ctx=ev_raw, rmst_horizon=365.0,
+    )
+    st_cap = dataclasses.replace(
+        st_raw,
+        Y_ctx=np.minimum(t_raw, 365.0),
+        event_time_ctx=np.minimum(t_raw, 365.0),
+        event_indicator_ctx=np.where(t_raw > 365.0, np.int8(0), ev_raw).astype(np.int8),
+    )
+    est3 = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    pr_raw = est3.fit_predict(st_raw, seed=0)
+    pr_cap = est3.fit_predict(st_cap, seed=0)
+    assert abs(pr_raw.ate - pr_cap.ate) == 0.0
+    assert float(np.max(np.abs(pr_raw.cate - pr_cap.cate))) == 0.0
+
+    # 5. §7.4 + QA-2: Date-safe parallel slash expansion AND unitless M/D date exclusion
+    for raw_txt in (
+        "CT chest/abdomen/pelvis 03/20/2025",
+        "CT chest/abdomen/pelvis 03/20/25",
+        "CT chest/abdomen/pelvis dated 03/20/25",
+        "CT chest/abdomen 3/20",
+        "follow-up 3/20/2025",
+        "return for f/u 3/20",
+        "History of n/v 3/10",
+        "MRI brain/spine 11/20",
+        "MRI head/neck 11/20/25",
+    ):
+        c_txt = canonicalize_note_units_text(raw_txt)
+        assert c_txt == raw_txt
+        assert parse_patient_numeric_mentions(
+            PatientHistory(notes=(PatientNote(-1.0, "clinic", c_txt),))
+        ) == [], f"Date leaked numeric mention on {raw_txt!r}"
+    assert canonicalize_note_units_text("AST/ALT 20/55 U/L") == "AST 20 U/L, ALT 55 U/L"
+    assert canonicalize_note_units_text("Neutrophils/lymphocytes 22/32%") == "Neutrophils 22 %, lymphocytes 32 %"
+    assert len(
+        parse_patient_numeric_mentions(
+            PatientHistory(notes=(PatientNote(-1.0, "clinic", canonicalize_note_units_text("BP 120/80 mmHg")),))
+        )
+    ) == 2
+
+    # 6. §8.1: Evaluator serializer exact key mapping, has_notes, strict JSON, & merge validation
+    ev_mod = runpy.run_path("scripts/swarm/eval_multimodal_mil_baseline.py")
+    spec = next(z for z in ev_mod["get_tier1_specs"]("rmst_dev") if z.study_id == "t1_rmst_long")
+    st_s, tr_s = ev_mod["build_tier1_study"](spec)
+    xv = np.linspace(0.1, 0.3, st_s.n_q)
+    pr_s = CausalPrediction(mu0=xv, mu1=2 * xv, cate=xv, propensity_q=xv, ate=0.2, ate_se=0.05)
+    sc_s = ev_mod["score_prediction"](pr_s, tr_s, method_name="m")
+    rec = ev_mod["_extract_record"](st_s, pr_s, tr_s, method_name="m", runtime_sec=1.0, peak_vram_gib=None)
+    assert abs(rec["flat_pehe"] - sc_s["flat_est_ate_pehe"]) < 1e-12
+    assert abs(rec["ite_spearman"] - sc_s["spearman"]) < 1e-12
+    assert abs(rec["rmst_r2_ratio"] - sc_s["arm_r2_ratio_mean"]) < 1e-12
+    # Structured-only histories (notes=()) must have has_notes=False
+    st_no_notes = dataclasses.replace(
+        st_s,
+        histories_ctx=tuple(PatientHistory(notes=(), labs=h.labs) for h in st_s.histories_ctx),
+        histories_q=tuple(PatientHistory(notes=(), labs=h.labs) for h in st_s.histories_q),
+    )
+    assert ev_mod["_study_has_ctx_notes"](st_no_notes) is False
+    # Strict JSON round-trip & merge duplicate rejection
+    p_a = tmp_path / "a.json"
+    p_b = tmp_path / "b.json"
+    p_out = tmp_path / "merged.json"
+    p_a.write_text(json.dumps({"suite": "s", "code_provenance": {"git_head": "h", "git_diff_sha256": "d"}, "records": [rec]}, allow_nan=False))
+    p_b.write_text(json.dumps({"suite": "s", "code_provenance": {"git_head": "h", "git_diff_sha256": "d"}, "records": [rec]}, allow_nan=False))
+    with pytest.raises(ValueError, match="Duplicate"):
+        ev_mod["merge_parts"]([p_a, p_b], p_out)
