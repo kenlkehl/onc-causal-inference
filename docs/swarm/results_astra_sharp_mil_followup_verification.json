@@ -1,0 +1,188 @@
+{
+  "schema_version": "astra_sharp_mil_followup_verification_v1",
+  "audit_date": "2026-12-22",
+  "audit_document": "docs/swarm/independent_unified_pipeline_sharp_mil_followup_2026-12-22.md",
+  "response_document": "docs/swarm/response_to_astra_sharp_mil_followup_2026-12-22.md",
+  "audited_base_commit": "099ca0eea5a8586ebaa107691c17cdb5ada44ef8",
+  "branch": "swarm/bounds-and-hillclimb",
+  "deployment_decision": "keep_in_development_defer_encoder_promotion_keep_sealed_eval_closed",
+  "sign_offs": {
+    "honesty_guard": {
+      "status": "APPROVED_FOR_LOCAL_COMMIT",
+      "board_seq": 324,
+      "ledger_entry": "Entry 12 (docs/swarm/honesty_guard_log.md)",
+      "prior_veto_seq": 304,
+      "prior_veto_lifted": true
+    },
+    "qa_verifier": {
+      "status": "QA_APPROVED_FOR_LOCAL_COMMIT",
+      "board_seq": 327,
+      "prior_hold_seq": 301,
+      "prior_hold_cleared": true
+    }
+  },
+  "locked_sealed_eval_manifests": {
+    "all_sealed_eval_splits_untouched_and_closed": true,
+    "r1_manifest_sha256": "a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9",
+    "r2_manifest_sha256": "5b0051d731086942a84b686cc0d2769e01097d7f4bc5dc49383610150144028d",
+    "power_manifest_sha256": "07b59a0e8cb592a17f8d380e481054a9d80e0a31c2c8c13b838dc99200e090c5"
+  },
+  "honesty_disclosures": {
+    "outer_fold_unsupervised_scope": "MultimodalLongitudinalFeaturizerV2 (cross-channel MAR TS imputation) and NumKM (BERT anisotropy centering) are fitted per outer fold tr_idx (zero outer-va or query leakage; transductive across inner folds inside outer tr_idx, not refitted inside in_folds). All supervised MIL and downstream V3.5 stages are strictly I_m-decoupled (exact 0.0).",
+    "dev_informed_si_parser_rules": "SI katal catalytic activity conversions (ukat/L -> 60 U/L) and paired slash trailing-unit propagation (BP 120/80 mmHg) are domain-general SI/syntactic rules motivated by audit and dev review.",
+    "tinyoncbert_pretraining_overlap_pct": 67.4,
+    "tinyoncbert_weights_sha256": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+    "tinyoncbert_tokenizer_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+    "tier2_unfreezing_status": "exploratory_only_no_promotion"
+  },
+  "ast_hygiene": {
+    "audit_estimator_source_passed": true,
+    "files_audited": 13,
+    "violations": 0,
+    "np_empty_count_in_v35_modules": 0,
+    "benchmarks_imports_in_v35_modules": 0,
+    "hardcoded_clinical_keywords_in_oci": 0
+  },
+  "pytest_summary": {
+    "pipeline_dev_gpu0_passed": 75,
+    "pipeline_dev_gpu0_failed": 0,
+    "qa_verifier_cpu_pipeline_and_bench_passed": 98,
+    "qa_verifier_cpu_dgp_suites_passed": 140,
+    "qa_verifier_total_passed": 238,
+    "qa_verifier_total_failed": 0
+  },
+  "invariance_probes_k5_extended": {
+    "mandatory_passed": 5,
+    "mandatory_total": 5,
+    "extended_passed": 3,
+    "extended_total": 3,
+    "treatment_swap_equivariance_max_err": 1.18e-08,
+    "continuous_swap_equivariance_max_err": 5.26e-13,
+    "continuous_affine_equivariance_max_err": 3.77e-08,
+    "column_permutation_invariance_max_err": 0.000633,
+    "query_batch_independence_max_err": 9.44e-10,
+    "null_and_prognostic_falsification_passed": true,
+    "text_note_order_invariance_max_err": 0.0,
+    "small_n_passed": true,
+    "rmst_swap_max_err": 7.01e-16,
+    "rmst_post_horizon_max_err": 4.52e-15
+  },
+  "item_verifications": {
+    "A22_1_lgb_censoring_admin_survivors": {
+      "section": "§3.1",
+      "status": "PASS",
+      "final_bin_total_records": 170,
+      "final_bin_positive_censoring": 10,
+      "final_bin_admin_survivors_retained": 160,
+      "final_bin_admin_survivors_expected": 160
+    },
+    "A22_2_piecewise_exponential_proper_nll": {
+      "section": "§3.2",
+      "status": "PASS",
+      "coarse_4bin_truth_nll": 0.040361,
+      "coarse_4bin_delayed_same_bins_nll": 0.040361,
+      "coarse_4bin_false_preference": 0.0,
+      "fine_6bin_truth_nll": 0.039953,
+      "fine_6bin_delayed_nll": 2.39625
+    },
+    "A22_3_stages_5_6_inner_fold_isolation_real_tau": {
+      "section": "§2.1",
+      "status": "PASS",
+      "grid_rows_tested": 9,
+      "modes_tested": ["off", "toy", "tier2_6L_real_tinyoncbert"],
+      "configs_tested": ["(96,3,binary)", "(150,5,binary)", "(150,3,continuous)"],
+      "max_diff_binary_all_11_arrays": 0.0,
+      "max_diff_continuous_ulp_bound": 1.11e-16
+    },
+    "A22_4_stage_b_subfold_preprocessing_isolation": {
+      "section": "§2.2",
+      "status": "PASS",
+      "binary_max_diff": 0.0,
+      "rmst_max_diff": 0.0,
+      "continuous_max_diff_original_units": 1.11e-16
+    },
+    "A22_5_validation_only_notes_mil_gate": {
+      "section": "§2.3",
+      "status": "PASS",
+      "no_notes_z_tr_shape": [64, 0],
+      "query_only_notes_z_tr_shape": [64, 0],
+      "validation_only_notes_z_tr_shape": [64, 0]
+    },
+    "A22_6_conditional_censoring_mil_rmst": {
+      "section": "§3.3",
+      "status": "PASS",
+      "prior_arm_km_bias": -0.035,
+      "post_fix_conditional_censoring_delta": -0.000311,
+      "bias_reduction_pct": 99.1,
+      "stage_b_null_accepted": false
+    },
+    "A22_7_and_QA_P2_1_positivity_and_rmst_support": {
+      "section": "§4.1-§4.2 + #301",
+      "status": "PASS",
+      "astra_appendix9_abstained": 13,
+      "astra_appendix9_total": 13,
+      "qa1_query_indep_1000_12_and_1000_9": 0.0,
+      "adv06_d0_to_d2_x_seed0_to_4_orig_abstained": 15,
+      "adv06_d0_to_d2_x_seed0_to_4_swap_abstained": 15,
+      "adv06_d0_to_d2_x_seed0_to_4_asymmetry": 0,
+      "adv06_5x5_abstained": 24,
+      "adv06_5x5_total": 25,
+      "adv06_5x5_swap_symmetry": 25,
+      "r2_06_d0_to_d2_abstained": 3,
+      "r2_06_d0_to_d2_manski_covers_pop": 3,
+      "real_oci_cohorts_non_abstained": 5,
+      "real_oci_cohorts_total": 5,
+      "identifiable_rmst_false_abstentions": 0,
+      "identifiable_positivity_r2_02_false_abstentions": 0
+    },
+    "A22_8_r2_04_copyforward_null_localization": {
+      "section": "§1.2",
+      "status": "LOCALIZED_CANDIDLY_WITHOUT_OVERFITTING",
+      "symmetric_3way_tanh_block_added": true,
+      "r2_04_d0_oracle_aipw_ate": -0.0124,
+      "r2_04_d0_oracle_aipw_se": 0.0309,
+      "r2_04_d0_naive_contrast": 0.3677,
+      "r2_04_d0_feature_recovery_r2_logit_e_and_m": {
+        "manual": [0.583, 0.609],
+        "longitudinal_ts": [0.567, 0.613],
+        "text_svd": [0.219, 0.226],
+        "frozen_tinyoncbert": [0.028, 0.029],
+        "linear_combined": [0.639, 0.679],
+        "lgb_nonlinear_with_bert": [0.700, 0.739]
+      },
+      "r2_04_cate_sd": 0.0,
+      "r2_04_remaining_finite_sample_ate_bias_range": [0.139, 0.171],
+      "r2_04_cov0": false,
+      "adv08_d0_ate_range": [0.024, 0.030],
+      "adv08_d0_cov0": true,
+      "adv08_d0_cate_sd": 0.0
+    },
+    "A22_9_provenance_and_roster_reconciliation": {
+      "section": "§5.1-§5.2",
+      "status": "PASS",
+      "hashes_untracked_files": true,
+      "binds_all_three_manifests": true,
+      "binds_encoder_and_tokenizer_sha256": true,
+      "incomplete_merge_rejected_by_default": true,
+      "allow_incomplete_flags_status_incomplete_and_roster_complete_false": true,
+      "separates_run_provenance_and_merge_provenance": true,
+      "emits_hte_power_regime": true
+    },
+    "A22_10_si_katal_and_paired_slash_trailing_unit": {
+      "section": "§5.3",
+      "status": "PASS",
+      "astra_appendix11_passed": 14,
+      "astra_appendix11_total": 14,
+      "alt_5_01_ukat_l_canonical": [300.6, "activity_per_vol"],
+      "bp_120_80_mmhg_canonical": [[120.0, "pressure"], [80.0, "pressure"]],
+      "dates_extracted_count": 0
+    },
+    "power_suite_dev_smoke_d0": {
+      "status": "PASS",
+      "non_abstained": 6,
+      "total": 6,
+      "underpowered_hte_safe_shrinkage": "3/3 (alpha=0.0, PEHE/flat=1.000, 3/3 CI cov)",
+      "adequately_powered_hte_pehe_over_flat": [0.579, 0.648, 0.293]
+    }
+  }
+}

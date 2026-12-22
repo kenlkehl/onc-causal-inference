@@ -68,7 +68,7 @@ def _sanitize_json(obj: Any) -> Any:
 
 
 def capture_code_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
-    """Capture live Git HEAD and dirty diff SHA-256 at runtime (never hardcoded)."""
+    """Capture live Git HEAD, tracked diff SHA-256, untracked source SHA-256, encoder & manifest digests."""
     def _git(*args: str) -> str:
         res = subprocess.run(
             ["git", *args],
@@ -86,11 +86,83 @@ def capture_code_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     ]
     diff_text = _git("diff", "HEAD", "--", "oci", "scripts", "benchmarks", "tests")
     diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text else "clean"
+
+    # Hash ALL untracked files under oci/scripts/benchmarks/tests so untracked generators are fingerprinted!
+    untracked_rel = sorted(
+        ln.strip()
+        for ln in _git("ls-files", "--others", "--exclude-standard", "--", "oci", "scripts", "benchmarks", "tests").splitlines()
+        if ln.strip()
+    )
+    if untracked_rel:
+        uh = hashlib.sha256()
+        for rel in untracked_rel:
+            fp = repo_root / rel
+            if fp.is_file():
+                uh.update(rel.encode("utf-8"))
+                uh.update(b"\x00")
+                uh.update(fp.read_bytes())
+                uh.update(b"\x00")
+        untracked_sha = uh.hexdigest()
+    else:
+        untracked_sha = "none"
+
+    worktree_sha = hashlib.sha256(f"{head}|{diff_sha}|{untracked_sha}".encode("utf-8")).hexdigest()
+
+    # Bind locked benchmark generator & scorer manifests (integrity SHA-256s only; zero sealed sampling)
+    manifests: dict[str, Any] = {}
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_dgps import compute_sealed_eval_manifest
+
+        m1 = compute_sealed_eval_manifest()
+        manifests["r1_manifest_sha256"] = m1.get("manifest_sha256")
+        manifests["r1_generator_sha256"] = m1.get("generator_source_sha256")
+    except Exception:
+        manifests["r1_manifest_sha256"] = None
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r2_dgps import compute_r2_sealed_eval_manifest
+
+        m2 = compute_r2_sealed_eval_manifest()
+        manifests["r2_manifest_sha256"] = m2.get("manifest_sha256")
+        manifests["r2_generator_sha256"] = m2.get("generator_source_sha256")
+        manifests["r2_scorer_sha256"] = m2.get("scorer_source_sha256")
+    except Exception:
+        manifests["r2_manifest_sha256"] = None
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_power_dgps import compute_power_sealed_eval_manifest
+
+        mp = compute_power_sealed_eval_manifest()
+        manifests["power_manifest_sha256"] = mp.get("manifest_sha256")
+        manifests["power_generator_sha256"] = mp.get("generator_source_sha256")
+    except Exception:
+        manifests["power_manifest_sha256"] = None
+
+    # Bind local clinical encoder weights & tokenizer digests
+    encoder_prov: dict[str, Any] = {}
+    try:
+        from oci.swarm_pipeline.neural_mil import (
+            DEFAULT_CLINICAL_ENCODER_PATH,
+            compute_encoder_weights_sha256,
+            compute_tokenizer_sha256,
+        )
+
+        encoder_prov["model_path"] = str(DEFAULT_CLINICAL_ENCODER_PATH)
+        encoder_prov["weights_sha256"] = compute_encoder_weights_sha256(DEFAULT_CLINICAL_ENCODER_PATH)
+        encoder_prov["tokenizer_sha256"] = compute_tokenizer_sha256(DEFAULT_CLINICAL_ENCODER_PATH)
+    except Exception:
+        encoder_prov["weights_sha256"] = None
+        encoder_prov["tokenizer_sha256"] = None
+
     return {
         "git_head": head,
         "git_dirty": bool(status_lines),
         "git_diff_sha256": diff_sha,
         "git_modified_count": len(status_lines),
+        "untracked_files_count": len(untracked_rel),
+        "untracked_files": untracked_rel,
+        "untracked_files_sha256": untracked_sha,
+        "worktree_content_sha256": worktree_sha,
+        "benchmark_manifests": manifests,
+        "clinical_encoder_provenance": encoder_prov,
     }
 
 
@@ -353,11 +425,20 @@ def _extract_record(
             manski_covers_pop = bool(lo_b - 1e-12 <= float(truth.ate_pop) <= hi_b + 1e-12)
             manski_width = float(hi_b - lo_b)
 
+    t_meta = truth.metadata if isinstance(truth.metadata, Mapping) else {}
+    hte_power_regime = t_meta.get("hte_power_regime")
+    if hte_power_regime is None:
+        if str(identification_stratum) == "partial_id_stress":
+            hte_power_regime = "partial_id_stress"
+        elif bool(truth.is_null_cate):
+            hte_power_regime = "null"
+
     rec: dict[str, Any] = {
         "study_id": study.study_id,
         "method": method_name,
         "seed": int(seed),
         "identification_stratum": str(identification_stratum),
+        "hte_power_regime": hte_power_regime,
         "outcome_type": study.outcome_type,
         "modality": study.modality,
         "n_ctx": int(study.n_ctx),
@@ -761,24 +842,161 @@ def run_adv_r1_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) ->
     }
 
 
-def merge_parts(part_paths: Sequence[Path], out_path: Path, *, allow_mixed_revisions: bool = False) -> None:
-    """Strictly validate and merge partial JSON outputs into RFC-8259 JSON."""
+def build_expected_roster_for_suite(
+    suite: str,
+    *,
+    seed: int = 0,
+    n_ctx_val: int = 800,
+    mil_inner_folds: int = 3,
+    n_draws: int = 2,
+) -> list[tuple[str, str, int, str]]:
+    """Build deterministic expected (study_id, method, seed, suite) keys for a standard suite."""
+    m_def = "v35_default"
+    m_t1 = f"v35_mil_t1_numkm_m{int(mil_inner_folds)}"
+    m_f0 = f"v35_mil_t2_frozen0_numkm_m{int(mil_inner_folds)}"
+    m_t2 = f"v35_mil_t2_numkm_m{int(mil_inner_folds)}"
+    all4 = (m_def, m_t1, m_f0, m_t2)
+    base2 = (m_def, m_t1)
+    keys: list[tuple[str, str, int, str]] = []
+
+    if suite == "hnscc01_t2_numkm":
+        for m in all4:
+            keys.append(("oci_val_notes_hnscc01_neg", m, int(seed), suite))
+    elif suite == "oci_other4":
+        target_ids = (
+            "oci_val_long_dlbcl01_pos",
+            "oci_val_long_aml02_null",
+            "oci_llm_cervix_q04_v029",
+            "oci_llm_myeloma_q03_v049",
+            "oci_mm_nsclc_5c5m",
+        )
+        for sid in target_ids:
+            for m in all4:
+                keys.append((sid, m, int(seed), suite))
+    elif suite == "bench_multimodal":
+        t1_fast = {s.study_id: s for s in get_tier1_specs("fast_dev")}
+        t1_rmst = {s.study_id: s for s in get_tier1_specs("rmst_dev")}
+        t1_picks = [
+            (t1_fast["t1_long_traj_bin"], True),
+            (t1_fast["t1_text_neg_bin"], True),
+            (t1_fast["t1_mm_z_plus_h"], True),
+            (t1_fast["t1_partial_mar"], False),
+            (t1_rmst["t1_rmst_inf_cens"], False),
+            (t1_rmst["t1_rmst_long"], True),
+            (t1_rmst["t1_rmst_null"], False),
+        ]
+        for sp, run_t2 in t1_picks:
+            st, _ = build_tier1_study(sp)
+            ms = all4 if (_study_has_ctx_notes(st) and run_t2) else base2
+            for m in ms:
+                keys.append((st.study_id, m, int(seed), suite))
+        rd_map = {l.law_id: l for l in get_repeated_draw_laws()}
+        for lid, nd, run_t2 in [
+            ("law06_nonph_diff_censor_rmst", 2, False),
+            ("law07a_notes_only_het", 2, True),
+            ("law07b_notes_only_null", 2, True),
+            ("law08_bin_vis_mar_het", 2, False),
+        ]:
+            law = rd_map[lid]
+            for d in range(nd):
+                st, _ = law.sample_draw(d)
+                ms = all4 if (_study_has_ctx_notes(st) and run_t2) else base2
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+        tr_map = {l.law_id: l for l in get_numeric_transfer_laws()}
+        for lid in (
+            "lawT1_transfer_overlap_bin_het",
+            "lawT2_transfer_overlap_bin_null",
+            "lawT3_transfer_overlap_cont_het",
+        ):
+            law = tr_map[lid]
+            for d in range(2):
+                st, _ = law.sample_draw(d)
+                ms = all4 if _study_has_ctx_notes(st) else base2
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+    elif suite == "adv_r1_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_dgps import get_adversarial_healthcare_dev_laws
+
+        for law in get_adversarial_healthcare_dev_laws():
+            for d in range(int(n_draws)):
+                st, _ = law.sample_draw(d)
+                ms = all4 if _study_has_ctx_notes(st) else base2
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+    elif suite == "adv_r2_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r2_dgps import get_adversarial_healthcare_r2_dev_laws
+
+        for law in get_adversarial_healthcare_r2_dev_laws():
+            for d in range(int(n_draws)):
+                st, _ = law.sample_draw(d)
+                ms = all4 if _study_has_ctx_notes(st) else base2
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+    elif suite == "adv_power_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_power_dgps import (
+            get_adversarial_healthcare_power_dev_laws,
+        )
+
+        for law in get_adversarial_healthcare_power_dev_laws():
+            for d in range(int(n_draws)):
+                st, _ = law.sample_draw(d)
+                ms = all4 if _study_has_ctx_notes(st) else base2
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+    return keys
+
+
+def merge_parts(
+    part_paths: Sequence[Path],
+    out_path: Path,
+    *,
+    allow_mixed_revisions: bool = False,
+    expected_keys: Sequence[tuple[str, str, int, str]] | None = None,
+    allow_incomplete: bool = False,
+) -> None:
+    """Strictly validate roster completeness, provenance, and digests before emitting RFC-8259 JSON."""
     merged_records: list[dict[str, Any]] = []
     suites_meta: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, int, str]] = set()
     study_digests: dict[tuple[str, int], str] = {}
-    revisions: set[tuple[str, str]] = set()
+    revisions: set[tuple[str, str, str]] = set()
+    run_provs: list[dict[str, Any]] = []
+    seen_prov_sigs: set[tuple[str, str, str]] = set()
+    suite_params: dict[str, dict[str, int]] = {}
 
     for p in part_paths:
         data = json.loads(p.read_text(encoding="utf-8"))
         recs = data.get("records", [])
         part_prov = data.get("code_provenance") or {}
         if part_prov:
-            revisions.add((str(part_prov.get("git_head", "")), str(part_prov.get("git_diff_sha256", ""))))
+            sig = (
+                str(part_prov.get("git_head", "")),
+                str(part_prov.get("git_diff_sha256", "")),
+                str(part_prov.get("untracked_files_sha256", "legacy_none")),
+            )
+            revisions.add(sig)
+            if sig not in seen_prov_sigs:
+                seen_prov_sigs.add(sig)
+                run_provs.append(part_prov)
+        st_name = str(data.get("suite") or "")
+        if st_name:
+            sp_cur = suite_params.setdefault(st_name, {})
+            if "mil_inner_folds" in data:
+                sp_cur["mil_inner_folds"] = int(data["mil_inner_folds"])
+            if "n_draws" in data:
+                sp_cur["n_draws"] = int(data["n_draws"])
+            if "n_ctx_val" in data:
+                sp_cur["n_ctx_val"] = int(data["n_ctx_val"])
         for r in recs:
             r_prov = r.get("code_provenance") or part_prov
             if r_prov:
-                revisions.add((str(r_prov.get("git_head", "")), str(r_prov.get("git_diff_sha256", ""))))
+                rsig = (
+                    str(r_prov.get("git_head", "")),
+                    str(r_prov.get("git_diff_sha256", "")),
+                    str(r_prov.get("untracked_files_sha256", "legacy_none")),
+                )
+                revisions.add(rsig)
             k = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)), str(r.get("suite", "")))
             if k in seen_keys:
                 raise ValueError(f"Duplicate merged record key {k} in {p}")
@@ -804,15 +1022,52 @@ def merge_parts(part_paths: Sequence[Path], out_path: Path, *, allow_mixed_revis
     if len(revisions) > 1 and not allow_mixed_revisions:
         raise ValueError(f"Refusing to merge mixed code revisions: {sorted(revisions)}")
 
-    prov_live = capture_code_provenance()
+    # Roster completeness validation: auto-build expected keys for known standard suites if not supplied
+    known_std = {"hnscc01_t2_numkm", "oci_other4", "bench_multimodal", "adv_r1_dev", "adv_r2_dev", "adv_power_dev"}
+    if expected_keys is None:
+        exp_set: set[tuple[str, str, int, str]] = set()
+        seeds_seen = sorted({int(r.get("seed", 0)) for r in merged_records}) or [0]
+        suites_present = sorted({str(r.get("suite", "")) for r in merged_records} & known_std)
+        for s_nm in suites_present:
+            sp = suite_params.get(s_nm, {})
+            for sd_v in seeds_seen:
+                exp_set.update(
+                    build_expected_roster_for_suite(
+                        s_nm,
+                        seed=sd_v,
+                        n_ctx_val=sp.get("n_ctx_val", 800),
+                        mil_inner_folds=sp.get("mil_inner_folds", 3),
+                        n_draws=sp.get("n_draws", 2),
+                    )
+                )
+    else:
+        exp_set = {tuple(x) for x in expected_keys}  # type: ignore[misc]
+
+    missing_keys = sorted(exp_set - seen_keys) if exp_set else []
+    unexpected_keys = sorted(seen_keys - exp_set) if exp_set else []
+    roster_complete = (len(missing_keys) == 0) if exp_set else True
+    if missing_keys and not allow_incomplete:
+        raise ValueError(
+            f"Refusing to certify incomplete merge ({len(seen_keys)}/{len(exp_set)} expected records; "
+            f"missing {len(missing_keys)}, e.g. {missing_keys[:5]}). Pass allow_incomplete=True for recovery output."
+        )
+
+    merge_prov = capture_code_provenance()
     ident_recs = [r for r in merged_records if r.get("identification_stratum", "identifiable") == "identifiable"]
     partial_recs = [r for r in merged_records if r.get("identification_stratum") == "partial_id_stress"]
 
     payload = _sanitize_json(
         {
-            "schema_version": "multimodal_mil_baseline_v2",
+            "schema_version": "multimodal_mil_baseline_v3",
+            "status": "complete" if roster_complete else "incomplete",
+            "roster_complete": bool(roster_complete),
+            "n_expected": int(len(exp_set)) if exp_set else None,
+            "missing_expected_keys": [list(x) for x in missing_keys],
+            "unexpected_keys": [list(x) for x in unexpected_keys],
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "code_provenance": prov_live,
+            "run_provenance": run_provs[0] if len(run_provs) == 1 else run_provs,
+            "merge_provenance": merge_prov,
+            "code_provenance": merge_prov,
             "suites": suites_meta,
             "n_records": len(merged_records),
             "n_identifiable_records": len(ident_recs),
@@ -823,7 +1078,10 @@ def merge_parts(part_paths: Sequence[Path], out_path: Path, *, allow_mixed_revis
     out_path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     out_path.write_text(text, encoding="utf-8")
-    print(f"Wrote strict RFC-8259 JSON ({len(merged_records)} records) -> {out_path}", flush=True)
+    print(
+        f"Wrote strict RFC-8259 JSON ({len(merged_records)} records, status={payload['status']}) -> {out_path}",
+        flush=True,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -840,10 +1098,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--merge", nargs="+", type=Path, default=None)
     parser.add_argument("--allow-mixed-revisions", action="store_true")
+    parser.add_argument("--allow-incomplete", action="store_true")
     args = parser.parse_args(argv)
 
     if args.merge:
-        merge_parts(args.merge, args.json_out, allow_mixed_revisions=args.allow_mixed_revisions)
+        merge_parts(
+            args.merge,
+            args.json_out,
+            allow_mixed_revisions=args.allow_mixed_revisions,
+            allow_incomplete=args.allow_incomplete,
+        )
         return 0
 
     if args.suite == "hnscc01_t2_numkm":

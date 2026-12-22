@@ -631,3 +631,475 @@ def test_v35_audit_2026_12_21_rmst_exhaustion_positivity_scale_bounds_post_horiz
     p_b.write_text(json.dumps({"suite": "s", "code_provenance": {"git_head": "h", "git_diff_sha256": "d"}, "records": [rec]}, allow_nan=False))
     with pytest.raises(ValueError, match="Duplicate"):
         ev_mod["merge_parts"]([p_a, p_b], p_out)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Principled Structural Fixes Regression Tests (Round 1 + Round 2)
+# ---------------------------------------------------------------------------
+
+
+def test_v35_phase2_rmst_numkm_no_nameerror_and_inf_censoring_nll() -> None:
+    """Fix #0 & Fix #1: RMST+NumKM support check (no NameError) & proper NLL unbiasedness under informative censoring."""
+    from oci.swarm_pipeline.neural_numeric import NeuralNumericMentionEncoder
+    from oci.swarm_pipeline.unified_v3 import _BlockBundle, _ExactTimeRMSTArmModel
+
+    # 1. Fix #0: RMST study with numeric clinical notes + use_neural_numeric=True must not crash with NameError
+    rng = np.random.default_rng(20261222)
+    n_ctx, n_q = 120, 24
+    X = rng.normal(size=(n_ctx + n_q, 3))
+    A = (rng.random(n_ctx) < expit(0.4 * X[:n_ctx, 0])).astype(np.int8)
+    haz = 0.6 * np.exp(0.5 * X[:n_ctx, 0] - 0.3 * A)
+    T = rng.exponential(scale=1.0 / haz)
+    C = rng.exponential(scale=1.0 / 0.25, size=n_ctx)
+    t_obs = np.minimum(np.minimum(T, C), 1.0) * 365.0
+    ev = ((T <= C) & (T < 1.0)).astype(np.int8)
+
+    def _toy_num_enc(tpls):
+        out = []
+        for tpl in tpls:
+            k = max(1, tpl.count("[MASK]"))
+            v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            out.append(np.tile(v, (k, 1)))
+        return out
+
+    hists = tuple(
+        PatientHistory(
+            notes=(PatientNote(-7.0, "clinic", f"biomarker alpha level {10.0 + X[i, 0]:.2f} g/dL"),)
+        )
+        for i in range(n_ctx + n_q)
+    )
+    st = FactualStudy(
+        "rmst_numkm_reg",
+        "rmst",
+        "multimodal",
+        A,
+        t_obs,
+        n_q,
+        X[:n_ctx],
+        X[n_ctx:],
+        histories_ctx=hists[:n_ctx],
+        histories_q=hists[n_ctx:],
+        event_time_ctx=t_obs,
+        event_indicator_ctx=ev,
+        rmst_horizon=365.0,
+    )
+    num_enc = NeuralNumericMentionEncoder(encode_fn=_toy_num_enc, encode_fn_id="rmst_fix0_v1", use_global_cache=False)
+    est = UnifiedCausalPipelineV35(
+        n_folds=3,
+        use_neural_text=False,
+        use_neural_numeric=True,
+        numeric_embedder=num_enc,
+        n_fold_jobs=1,
+    )
+    pred = est.fit_predict(st, seed=0)
+    pred.validate(n_q, "rmst", horizon=365.0)
+    assert pred.extra.get("abstained") is False
+    assert np.isfinite(pred.ate)
+
+    # 2. Fix #1: Strong covariate-dependent informative censoring (naive KM biased by +0.045;
+    #    proper interval-density survival NLL CV recovers unbiased RMST & weights covariate hazard > 0.8)
+    n_s = 1200
+    Xs = rng.normal(size=(n_s, 4))
+    h_ev = 1.2 * np.exp(0.8 * Xs[:, 0] - 0.6 * Xs[:, 1])
+    h_ce = 0.9 * np.exp(0.8 * Xs[:, 0] - 0.6 * Xs[:, 1] + 0.4 * Xs[:, 2])
+    Ts = rng.exponential(scale=1.0 / h_ev)
+    Cs = rng.exponential(scale=1.0 / h_ce)
+    ts_obs = np.minimum(np.minimum(Ts, Cs), 1.0)
+    evs = ((Ts <= Cs) & (Ts < 1.0)).astype(np.int8)
+    rmst_true = (1.0 - np.exp(-h_ev)) / h_ev
+
+    bf_s = _BlockBundle({"manual": Xs}, {"manual": ["x0", "x1", "x2", "x3"]}, ("manual",))
+    sm = _ExactTimeRMSTArmModel(max_times=100_000, v34_exact_rmst=True, seed=0).fit(
+        bf_s, ts_obs, evs, np.arange(n_s, dtype=np.int64) % 2
+    )
+    rmst_hat, yrr_hat, _ = sm.predict_mu_and_pseudo(bf_s, ts_obs, evs)
+    assert float(sm.ev_bundle["ws"][0]) < 0.15, f"Over-weighted biased KM under inf censoring: {sm.ev_bundle['ws']}"
+    assert float(sm.ce_bundle["ws"][0]) < 0.15, f"Censoring model collapsed to KM: {sm.ce_bundle['ws']}"
+    assert abs(float(np.mean(rmst_hat)) - float(np.mean(rmst_true))) < 0.015
+    assert yrr_hat is not None and abs(float(np.mean(yrr_hat)) - float(np.mean(rmst_true))) < 0.02
+    assert float(np.corrcoef(rmst_hat, rmst_true)[0, 1]) > 0.99
+
+
+def test_v35_phase2_modality_balanced_screening_and_permutation_invariance() -> None:
+    """Fix #2: Prevents a wide correlated block from crowding out clean features in other compact blocks."""
+    from oci.swarm_pipeline.unified_v3 import _BlockBundle, _modality_balanced_screen_cols
+
+    rng = np.random.default_rng(771)
+    n = 300
+    z_man = rng.normal(size=(n, 4))
+    # 30 strongly correlated MIL-like columns + 40 noisy TS columns
+    z_shared = rng.normal(size=(n, 1))
+    z_mil = z_shared + 0.05 * rng.normal(size=(n, 30))
+    z_ts = rng.normal(size=(n, 40))
+
+    bf = _BlockBundle(
+        {"manual": z_man, "longitudinal_ts": z_ts, "neural_mil": z_mil},
+        {
+            "manual": [f"m{i}" for i in range(4)],
+            "longitudinal_ts": [f"t{i}" for i in range(40)],
+            "neural_mil": [f"mil{i}" for i in range(30)],
+        },
+        ("manual", "longitudinal_ts", "neural_mil"),
+    )
+    Xc = bf.compact_matrix()
+    # Give neural_mil huge primary scores (100), manual modest primary (1) but strong prognostic aux (50)
+    pri = np.zeros(Xc.shape[1], dtype=np.float64)
+    pri[44:] = 100.0
+    pri[0:2] = 1.0
+    aux = np.zeros(Xc.shape[1], dtype=np.float64)
+    aux[0:2] = 50.0
+    sel = _modality_balanced_screen_cols(bf, Xc, pri, aux_scores=aux, mult=1.7, min_k=4, max_k=32)
+    # Clean manual signals MUST survive despite 30 correlated neural_mil cols scoring 100!
+    assert 0 in sel and 1 in sel
+    # Collinear neural_mil block must be deduplicated & capped (never eating all 30 slots!)
+    n_mil_sel = int(np.sum(sel >= 44))
+    assert 1 <= n_mil_sel <= 12
+
+    # Exact column-permutation invariance within a single block
+    perm = rng.permutation(4)
+    bf_p = _BlockBundle(
+        {"manual": z_man[:, perm], "longitudinal_ts": z_ts, "neural_mil": z_mil},
+        bf.feature_names,
+        bf.block_order,
+    )
+    Xc_p = bf_p.compact_matrix()
+    pri_p = pri.copy()
+    pri_p[:4] = pri[:4][perm]
+    aux_p = aux.copy()
+    aux_p[:4] = aux[:4][perm]
+    sel_p = _modality_balanced_screen_cols(bf_p, Xc_p, pri_p, aux_scores=aux_p, mult=1.7, min_k=4, max_k=32)
+    orig_man_sel = sorted(int(j) for j in sel if j < 4)
+    perm_man_sel = sorted(int(perm[j]) for j in sel_p if j < 4)
+    assert orig_man_sel == perm_man_sel
+
+
+def test_v35_phase2_featurizer_robust_stats_mar_ts_and_copy_forward_invariance() -> None:
+    """Fix #3: Robust median/MAD TS stats, cross-channel MAR TS imputation (0 miss flags), & copy-forward dedup."""
+    from oci.swarm_pipeline.featurizer_v2 import MultimodalLongitudinalFeaturizerV2
+
+    rng = np.random.default_rng(882)
+    n = 160
+    x_man = rng.normal(size=(n, 2))
+    hists_norm = []
+    hists_burst = []
+    for i in range(n):
+        base = 50.0 + 8.0 * x_man[i, 0] + rng.normal(0.0, 1.0)
+        # Single-visit 10x typo on visit 3 (out of 5): median/recent_median must stay robust!
+        pts_a = (
+            (-90.0, base),
+            (-60.0, base + 0.5),
+            (-30.0, base * 10.0 if i % 4 == 0 else base + 1.0),
+            (-10.0, base + 1.2),
+            (-2.0, base + 1.5),
+        )
+        # Channel b strongly correlated with channel a & x_man[:, 0], with 30% MAR missingness
+        labs = {"ch_a": pts_a}
+        if rng.random() > 0.30:
+            labs["ch_b"] = ((-30.0, 20.0 + 0.5 * base), (-2.0, 20.5 + 0.5 * base))
+
+        early_txt = "Routine baseline evaluation stable; normal examination."
+        novel_phrase = "severe worsening edema noted" if (i % 2 == 0) else "complete remission achieved"
+        late_txt = f"{early_txt} {novel_phrase}."
+        notes_norm = (
+            PatientNote(-60.0, "clinic", early_txt),
+            PatientNote(-5.0, "clinic", late_txt),
+        )
+        # Duplicate-note burst repeating BOTH early and late notes multiple times!
+        notes_burst = (
+            PatientNote(-60.0, "clinic", early_txt),
+            PatientNote(-60.0, "clinic", early_txt),
+            PatientNote(-5.0, "clinic", late_txt),
+            PatientNote(-5.0, "clinic", late_txt),
+            PatientNote(-5.0, "clinic", late_txt),
+        )
+        hists_norm.append(PatientHistory(notes=notes_norm, labs=labs))
+        hists_burst.append(PatientHistory(notes=notes_burst, labs=labs))
+
+    f2 = MultimodalLongitudinalFeaturizerV2()
+    bf_n = f2.fit_transform(x_man, hists_norm)
+    ts_names = bf_n.feature_names["longitudinal_ts"]
+    assert any(nm.endswith("__median") for nm in ts_names)
+    assert any(nm.endswith("__mad") for nm in ts_names)
+    assert any(nm.endswith("__recent_median") for nm in ts_names)
+    assert any(nm.endswith("__robust_late_minus_early") for nm in ts_names)
+    # Zero missingness indicators leaked into longitudinal_ts!
+    assert all(("miss" not in nm and "present" not in nm) for nm in ts_names)
+    assert f2._ts_mar_active is True
+    # Copy-forward novel-late features emitted in BOTH text_svd and text_temporal!
+    assert any(nm.startswith("text_svd__novel_") for nm in bf_n.feature_names["text_svd"])
+    assert any(nm.startswith("tnovel__") for nm in bf_n.feature_names["text_temporal"])
+
+    # Exact 0.0 duplicate-note burst invariance on novel-late token counts
+    p_n = f2._parse_histories(hists_norm)
+    p_b = f2._parse_histories(hists_burst)
+    for pn, pb in zip(p_n, p_b, strict=True):
+        assert pn.novel_late_token_counts == pb.novel_late_token_counts
+
+
+def test_v35_phase2_positivity_smooth_weak_overlap_vs_lexical_trap() -> None:
+    """Fix #5: Smooth weak overlap e in [0.04, 0.96] does not abstain; deterministic lexical trap abstains cleanly."""
+    rng = np.random.default_rng(993)
+    n_ctx, n_q = 600, 30
+    X = rng.normal(size=(n_ctx + n_q, 4))
+
+    # 1. Identifiable smooth weak overlap (e clipped to [0.04, 0.96], marginal ~0.25) -> MUST NOT abstain!
+    e_smooth = np.clip(expit(-1.5 + 1.8 * X[:n_ctx, 0] - 0.8 * X[:n_ctx, 1]), 0.04, 0.96)
+    A_sm = (rng.random(n_ctx) < e_smooth).astype(np.int8)
+    Y_sm = (rng.random(n_ctx) < expit(0.5 * X[:n_ctx, 0] + 0.4 * A_sm)).astype(float)
+    st_sm = FactualStudy("smooth_weak_ov", "binary", "tabular_only", A_sm, Y_sm, n_q, X[:n_ctx], X[n_ctx:])
+    est = UnifiedCausalPipelineV35(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1)
+    p_sm = est.fit_predict(st_sm, seed=0)
+    assert p_sm.extra.get("abstained") is False and np.isfinite(p_sm.ate)
+
+    # 2. Deterministic text-only zero-overlap trap on 18% of patients -> MUST abstain + valid Manski bounds
+    #    with exact 0.0 query-batch independence & treatment-swap symmetry!
+    trap = np.zeros(n_ctx + n_q, dtype=bool)
+    trap[: int(0.18 * n_ctx)] = True
+    h_trap = tuple(
+        PatientHistory(
+            notes=(
+                PatientNote(
+                    -5.0,
+                    "clinic",
+                    "Baseline consult: alphaq contraindicated absolute exclusion." if trap[i] else "Baseline consult: standard candidate eligible.",
+                ),
+            )
+        )
+        for i in range(n_ctx + n_q)
+    )
+    A_tr = np.where(trap[:n_ctx], 0, (rng.random(n_ctx) < 0.5).astype(np.int8)).astype(np.int8)
+    Y_tr = (rng.random(n_ctx) < expit(0.4 * X[:n_ctx, 0] + 0.3 * A_tr)).astype(float)
+    st_t1 = FactualStudy("lex_trap_1", "binary", "multimodal", A_tr, Y_tr, 1, X[:n_ctx], X[n_ctx : n_ctx + 1], histories_ctx=h_trap[:n_ctx], histories_q=h_trap[n_ctx : n_ctx + 1])
+    st_t20 = FactualStudy("lex_trap_20", "binary", "multimodal", A_tr, Y_tr, 20, X[:n_ctx], X[n_ctx : n_ctx + 20], histories_ctx=h_trap[:n_ctx], histories_q=h_trap[n_ctx : n_ctx + 20])
+    st_swap = FactualStudy("lex_trap_swap", "binary", "multimodal", (1 - A_tr).astype(np.int8), Y_tr, 1, X[:n_ctx], X[n_ctx : n_ctx + 1], histories_ctx=h_trap[:n_ctx], histories_q=h_trap[n_ctx : n_ctx + 1])
+    p_t1 = est.fit_predict(st_t1, seed=0)
+    p_t20 = est.fit_predict(st_t20, seed=0)
+    p_sw = est.fit_predict(st_swap, seed=0)
+    assert p_t1.extra.get("abstained") is True and p_t1.extra.get("abstention_reason") == "treatment_positivity_violation"
+    assert p_t20.extra.get("abstained") is True
+    assert p_sw.extra.get("abstained") is True
+    assert p_t1.extra.get("manski_ate_bound") is not None
+    assert abs(float(p_t1.propensity_q[0]) - float(p_t20.propensity_q[0])) < 1e-6
+
+
+def test_v35_astra_2026_12_22_lgb_censoring_survivors_and_proper_likelihood() -> None:
+    """Astra 2026-12-22 §3.1 & §3.2 (A22-1, A22-2): LGB censoring retains horizon survivors; proper PE NLL."""
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as u
+
+    H = u._ExactTimeRMSTArmModel
+    Z = np.arange(200.0)[:, None]
+    t = np.r_[np.linspace(0.02, 0.90, 40), np.ones(160)]
+    orig_fit = u.lgb.LGBMClassifier.fit
+    captured: list[tuple[int, int, int]] = []
+
+    def _chk(cls, x, y, **kw):
+        k_fin = x[:, -2] == np.max(x[:, -2])
+        captured.append((int(np.sum(k_fin)), int(np.sum(y[k_fin])), int(np.sum(x[k_fin, 0] >= 40))))
+        return orig_fit(cls, x, y, **kw)
+
+    for is_c in (True, False):
+        ev = np.r_[np.full(40, int(not is_c)), np.zeros(160)].astype(np.int8)
+        with patch.object(u.lgb.LGBMClassifier, "fit", _chk):
+            fit = H._fit_lgb_discrete_hazard(Z, t, ev, is_censor=is_c, seed=7)
+        assert fit is not None
+    # Both censoring and event final bins MUST retain ALL 160 administrative horizon survivors!
+    assert captured[0] == (170, 10, 160), f"Censoring final bin dropped survivors: {captured[0]}"
+    assert captured[1] == (170, 10, 160), f"Event final bin mismatch: {captured[1]}"
+
+    # §3.2 exact 8-point population counterexample: delayed first event MUST NOT beat truth!
+    T = np.repeat([0.05, 0.2, 0.5, 0.85], 2)
+    C = np.tile([0.1, 1.0], 4)
+    time_v = np.minimum(T, C)
+    e_v = (T <= C).astype(np.int8)
+
+    def _nll(cand: list[float], bins: np.ndarray) -> float:
+        s_fn = lambda z: (np.array(cand)[None, :] > z[:, None]).mean(axis=1)
+        L = H._eval_interval_density_likelihood(
+            np.tile(s_fn(bins), (len(T), 1)), s_fn(time_v), time_v, e_v, bins, is_censor=False
+        )
+        return float(-np.mean(np.log(L)))
+
+    bins_coarse = np.linspace(0.0, 1.0, 5)
+    assert abs(_nll([0.05, 0.2, 0.5, 0.85], bins_coarse) - _nll([0.15, 0.2, 0.5, 0.85], bins_coarse)) < 1e-12
+    bins_fine = np.array([0.0, 0.1, 0.25, 0.5, 0.75, 1.0])
+    assert _nll([0.05, 0.2, 0.5, 0.85], bins_fine) + 0.5 < _nll([0.15, 0.2, 0.5, 0.85], bins_fine)
+
+
+def test_v35_astra_2026_12_22_positivity_rmst_materiality_and_swap_symmetry() -> None:
+    """Astra 2026-12-22 §4.1–§4.2 & QA-P2-1: d-invariant zero-cell, jittered continuous, risk(11,6), RMST swap."""
+    from oci.swarm_pipeline.unified_v3 import _check_conditional_rmst_support_and_bounds
+
+    n = 400
+    idx = np.arange(n)
+    est = UnifiedCausalPipelineV35(n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+
+    # §4.1 discrete zero-arm strata regardless of treatment prevalence elsewhere (d=4, d=10)
+    for k, d in ((29, 4), (56, 10), (64, 10)):
+        g = idx < k
+        a = np.where(g, 1, (idx % d) != 0).astype(np.int8)
+        st = FactualStudy(f"pos_{k}_{d}", "continuous", "tabular_only", a, g.astype(float), 16, g[:, None].astype(float), g[:16, None].astype(float))
+        p = est.fit_predict(st, seed=0)
+        assert p.extra["abstained"] is True and p.extra["abstention_reason"] == "treatment_positivity_violation"
+
+    # §4.1 continuous jittered zero-arm strata (k=56 and k=90)
+    for k in (56, 90):
+        g = idx < k
+        a = np.where(g, 1, idx % 2).astype(np.int8)
+        xc = (g + np.random.default_rng(12).normal(0.0, 0.01, n))[:, None]
+        st = FactualStudy(f"cont_{k}", "continuous", "tabular_only", a, g.astype(float), 16, xc, xc[:16])
+        p = est.fit_predict(st, seed=0)
+        assert p.extra["abstained"] is True and p.extra["abstention_reason"] == "treatment_positivity_violation"
+
+    # §4.2 materiality-backed complete withdrawal in fixed discrete stratum (k=10, 11)
+    a_r = (idx % 2).astype(np.int8)
+    j_r = idx // 2
+    s_r = j_r < 100
+    for k in (10, 11):
+        early = j_r < 100 - k
+        cens = (a_r == 1) & s_r & ~early
+        t_r = np.select([early, cens, s_r, j_r < 200 - 6], [0.10, 0.20, 0.35, 0.99], 1.0)
+        ev_r = ((s_r & ~cens) | (~s_r & (j_r < 200 - 6))).astype(np.int8)
+        st = FactualStudy(
+            f"risk_{k}", "rmst", "tabular_only", a_r, t_r, 16, s_r[:, None].astype(float), s_r[:16, None].astype(float),
+            event_time_ctx=t_r, event_indicator_ctx=ev_r, rmst_horizon=1.0,
+        )
+        p = est.fit_predict(st, seed=0)
+        assert p.extra["abstained"] is True and p.extra["abstention_reason"] == "insufficient_conditional_followup_support"
+
+    # QA-P2-1: exact treatment-swap symmetry + multi-seed stability on continuous early-truncation subgroup
+    rng = np.random.default_rng(4242)
+    Z_s = rng.normal(size=(700, 8))
+    a_s = (rng.random(700) < 0.5).astype(np.int8)
+    trapped = (a_s == 1) & (Z_s[:, 0] > 0.85)
+    t_ev = rng.exponential(1.2, size=700)
+    t_ce = np.where(trapped, rng.uniform(0.10, 0.45, size=700), rng.uniform(0.15, 2.2, size=700))
+    t_obs = np.minimum(np.minimum(t_ev, t_ce), 1.0)
+    ev_obs = ((t_ev <= t_ce) & (t_ev <= 1.0)).astype(np.int8)
+    for sd in range(5):
+        r0 = _check_conditional_rmst_support_and_bounds(
+            t_norm_ctx=t_obs, ev_ctx=ev_obs, a_int=a_s, Z_ctx=Z_s, horizon=1.0, g_min_threshold=0.03, seed=sd
+        )
+        r1 = _check_conditional_rmst_support_and_bounds(
+            t_norm_ctx=t_obs, ev_ctx=ev_obs, a_int=(1 - a_s).astype(np.int8), Z_ctx=Z_s, horizon=1.0, g_min_threshold=0.03, seed=sd
+        )
+        assert r0["support_failed"] is True
+        assert r0["support_failed"] == r1["support_failed"]
+
+
+def test_v35_astra_2026_12_22_stages56_inner_fold_exact_isolation_real_tau() -> None:
+    """Astra 2026-12-22 §2.1 (A22-3): Exact 0.0 inner-fold isolation through Stages 5 & 6 with real tau_tr."""
+    import dataclasses
+    import sys
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as u
+
+    for ot in ("binary", "continuous"):
+        rng = np.random.default_rng(77 if ot == "binary" else 88)
+        n_ctx, n_q = 120, 8
+        X = rng.normal(size=(n_ctx + n_q, 4))
+        A = (rng.random(n_ctx) < expit(0.5 * X[:n_ctx, 0])).astype(np.int8)
+        if ot == "binary":
+            Y = (rng.random(n_ctx) < expit(0.6 * X[:n_ctx, 0] + (0.4 + 0.6 * X[:n_ctx, 1]) * A)).astype(float)
+        else:
+            Y = 1.5 * X[:n_ctx, 0] + (0.8 + 0.9 * X[:n_ctx, 1]) * A + rng.normal(0.0, 0.5, size=n_ctx)
+        st = FactualStudy(f"s56_{ot}", ot, "tabular_only", A, Y, n_q, X[:n_ctx], X[n_ctx:])
+        tr = np.flatnonzero(u._swap_symmetric_folds(st.A_ctx, 3, seed=17) != 0)
+        inner = u._swap_symmetric_folds(st.A_ctx[tr], 3, seed=101)
+        h = inner == 0
+
+        class _Done(Exception):
+            pass
+
+        def _run(alter: bool) -> dict[str, np.ndarray]:
+            y_v = st.Y_ctx.copy()
+            if alter:
+                y_v[tr[h]] = (1.0 - y_v[tr[h]]) if ot == "binary" else (y_v[tr[h]] + 3.0 * st.A_ctx[tr[h]])
+            s = dataclasses.replace(st, Y_ctx=y_v)
+            out: dict[str, np.ndarray] = {}
+
+            def _dispatch(jobs, **kw):
+                jobs[0]["in_folds_override"] = inner
+                u._fit_outer_fold_universe(**jobs[0])
+                raise _Done
+
+            orig_mid = u._fit_pooled_midpoint_inside_tr
+
+            def _mid(*args, **kw):
+                f = sys._getframe(1).f_locals
+                sc = f["y_scale_k"]
+                loc = f["y_loc_k"]
+                out["direction"] = f["d_in_nested"][h] * sc
+                out["delta"] = f["delta_in"][h] * sc
+                out["weights"] = f["_fit_cate_simplex"](~h)
+                out["tau"] = args[11][h] * sc
+                orig_sm = u._solve_simplex_mse
+
+                def _grab(B, y_t, *ar, **kwa):
+                    out["mid"] = B[h] * sc + loc
+                    return orig_sm(B, y_t, *ar, **kwa)
+
+                with patch.object(u, "_solve_simplex_mse", _grab):
+                    orig_mid(*args, **kw)
+                raise _Done
+
+            est = u.UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+            with (
+                patch.object(u, "_execute_outer_fold_universes", _dispatch),
+                patch.object(u, "_fit_pooled_midpoint_inside_tr", _mid),
+            ):
+                try:
+                    est.fit_predict(s, seed=0)
+                except _Done:
+                    pass
+            return out
+
+        o0, o1 = _run(False), _run(True)
+        for k in ("direction", "delta", "weights", "tau", "mid"):
+            assert o0[k].shape == o1[k].shape
+            assert float(np.max(np.abs(o0[k] - o1[k]))) < 1e-12, f"{ot} {k} leaked: {float(np.max(np.abs(o0[k] - o1[k])))}"
+
+
+def test_eval_harness_astra_2026_12_22_roster_completeness_and_provenance(tmp_path) -> None:
+    """Astra 2026-12-22 §5.1–§5.2 (A22-9): Incomplete merges rejected by default; provenance fingerprints untracked + manifests."""
+    import json
+    import scripts.swarm.eval_multimodal_mil_baseline as ev
+
+    prov = ev.capture_code_provenance()
+    for req in ("git_head", "git_diff_sha256", "untracked_files_sha256", "worktree_content_sha256", "benchmark_manifests", "clinical_encoder_provenance"):
+        assert req in prov
+    assert prov["benchmark_manifests"].get("r1_manifest_sha256")
+    assert prov["benchmark_manifests"].get("r2_manifest_sha256")
+
+    part_p = tmp_path / "partial_oci.json"
+    part_p.write_text(
+        json.dumps(
+            {
+                "suite": "oci_other4",
+                "mil_inner_folds": 3,
+                "code_provenance": prov,
+                "records": [
+                    {
+                        "study_id": "oci_val_long_dlbcl01_pos",
+                        "method": "v35_default",
+                        "seed": 0,
+                        "suite": "oci_other4",
+                        "input_digest": "abc123",
+                        "identification_stratum": "identifiable",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="incomplete merge"):
+        ev.merge_parts([part_p], tmp_path / "out_fail.json")
+    out_inc = tmp_path / "out_inc.json"
+    ev.merge_parts([part_p], out_inc, allow_incomplete=True)
+    merged = json.loads(out_inc.read_text(encoding="utf-8"))
+    assert merged["status"] == "incomplete" and merged["roster_complete"] is False
+    assert merged["n_expected"] == 20 and len(merged["missing_expected_keys"]) == 19
+    assert "run_provenance" in merged and "merge_provenance" in merged
+
+
+

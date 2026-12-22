@@ -673,3 +673,96 @@ def test_audit_2026_12_21_parallel_slash_expansion_slash_sep_and_typed_comparato
     assert not _units_compatible("mass_conc:cens_lt", "mass_conc:cens_gt")
     assert not _units_compatible("mass_conc:cens_lt", "mass_conc")
     assert _units_compatible("mass_conc:cens_lt", "mass_conc:cens_lt")
+
+
+def test_numkm_fold_local_anisotropy_centering_disentangles_cone_and_zero_leakage() -> None:
+    """Fix #4: Fold-local centering disentangles anisotropic BERT-cone embeddings with exact 0.0 va/q leakage."""
+    rng = np.random.default_rng(20261222)
+    dim = 64
+    # Shared cone direction with ||mean|| ~ 0.87 (mimicking Transformer [MASK] anisotropy!)
+    u_cone = np.zeros(dim, dtype=np.float64)
+    u_cone[0] = 1.0
+    u_a = np.zeros(dim, dtype=np.float64)
+    u_a[1] = 1.0
+    u_b = np.zeros(dim, dtype=np.float64)
+    u_b[2] = 1.0
+    u_decoy = np.zeros(dim, dtype=np.float64)
+    u_decoy[3] = 1.0
+
+    def _aniso_enc(tpls: list[str]) -> list[np.ndarray]:
+        out = []
+        for tpl in tpls:
+            low = tpl.lower()
+            if "active_a" in low or "syn_a" in low:
+                v = 0.88 * u_cone + 0.47 * u_a
+            elif "active_b" in low or "syn_b" in low:
+                v = 0.88 * u_cone + 0.47 * u_b
+            else:
+                v = 0.88 * u_cone + 0.47 * u_decoy
+            # Add tiny deterministic phrasing jitter
+            h = abs(hash(tpl)) % 1000
+            v = v + 0.01 * np.sin(np.arange(dim) + h)
+            v = (v / np.linalg.norm(v)).astype(np.float32)
+            out.append(v[None, :])
+        return out
+
+    n_ctx, n_q = 80, 20
+    xa = rng.normal(12.0, 2.0, size=n_ctx + n_q)
+    xb = rng.normal(14.0, 2.0, size=n_ctx + n_q)
+    xd = rng.normal(13.0, 2.0, size=n_ctx + n_q)  # same unit & scale decoy!
+    ph_a = ("active_a span {:.2f} cm", "syn_a span {:.2f} cm")
+    ph_b = ("active_b extent {:.2f} cm", "syn_b extent {:.2f} cm")
+    ph_d = ("archived ref {:.2f} cm", "historical limit {:.2f} cm")
+    hists = [
+        PatientHistory(
+            notes=(
+                PatientNote(-10.0, "n", ph_a[i % 2].format(xa[i])),
+                PatientNote(-10.0, "n", ph_b[i % 2].format(xb[i])),
+                PatientNote(-10.0, "n", ph_d[i % 2].format(xd[i])),
+            )
+        )
+        for i in range(n_ctx + n_q)
+    ]
+    A = (rng.random(n_ctx) < 0.5).astype(np.int8)
+    Y = rng.normal(size=n_ctx)
+    st1 = FactualStudy("aniso1", "continuous", "longitudinal_text_only", A, Y, n_q, histories_ctx=hists[:n_ctx], histories_q=hists[n_ctx:])
+    # Perturb query completely to verify exact 0.0 query leakage into tr/va!
+    h_q_pert = [PatientHistory(notes=(PatientNote(-10.0, "n", "active_a span 999.0 cm"),)) for _ in range(n_q)]
+    st2 = FactualStudy("aniso2", "continuous", "longitudinal_text_only", A, Y, n_q, histories_ctx=hists[:n_ctx], histories_q=h_q_pert)
+
+    enc = NeuralNumericMentionEncoder(encode_fn=_aniso_enc, encode_fn_id="aniso_v1", use_global_cache=False)
+    c1 = enc.prepare_study_cache(st1)
+    c2 = enc.prepare_study_cache(st2)
+    tr = np.arange(0, 64, dtype=np.int64)
+    va = np.arange(64, 80, dtype=np.int64)
+    r1 = fit_transform_fold_num_km(c1.ctx, c1.query, tr, va, max_clusters=16, sim_threshold=0.70)
+    r2 = fit_transform_fold_num_km(c2.ctx, c2.query, tr, va, max_clusters=16, sim_threshold=0.70)
+
+    # All 3 same-unit same-scale concepts must stay cleanly separated (raw cos was ~0.77 > 0.72!)
+    assert r1.n_clusters_kept == 3, f"Expected 3 disentangled clusters, got {r1.n_clusters_kept}: {r1.cluster_labels}"
+    corrs_a = [abs(float(np.corrcoef(r1.Z_q[:, j], xa[n_ctx:])[0, 1])) for j in range(r1.Z_q.shape[1])]
+    corrs_b = [abs(float(np.corrcoef(r1.Z_q[:, j], xb[n_ctx:])[0, 1])) for j in range(r1.Z_q.shape[1])]
+    assert max(corrs_a) > 0.98 and max(corrs_b) > 0.98
+    # Exact 0.0 query leakage into tr and va
+    assert float(np.max(np.abs(r1.Z_tr - r2.Z_tr))) == 0.0
+    assert float(np.max(np.abs(r1.Z_va - r2.Z_va))) == 0.0
+
+
+def test_v35_astra_2026_12_22_si_katal_and_paired_slash_trailing_unit() -> None:
+    """Astra 2026-12-22 §5.3 (A22-10): SI ukat/L -> U/L conversion and BP 120/80 mmHg unit propagation."""
+    from oci.swarm_pipeline.neural_numeric import canonicalize_note_units_text, parse_patient_numeric_mentions
+
+    def _p(text: str) -> list[tuple[float, str]]:
+        t = canonicalize_note_units_text(text)
+        return [(round(v.value, 4), v.unit_family) for v in parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-3.0, "clinic", t),)))]
+
+    assert _p("ALT 300 U/L") == [(300.0, "activity_per_vol")]
+    assert _p("ALT 5.0 ukat/L") == [(300.0, "activity_per_vol")]
+    assert _p("ALT 5.01 ukat/L") == [(300.6, "activity_per_vol")]
+    assert _p("ALT 500 nkat/L") == [(30.0, "activity_per_vol")]
+    assert _p("BP 120/80 mmHg") == [(120.0, "pressure"), (80.0, "pressure")]
+    assert _p("AST/ALT 5/10 U/L") == [(5.0, "activity_per_vol"), (10.0, "activity_per_vol")]
+    assert _p("Follow up 3/20") == []
+    assert _p("CT chest/abdomen/pelvis 03/20/2025") == []
+
+

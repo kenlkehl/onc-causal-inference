@@ -552,3 +552,97 @@ def test_neural_mil_direct_token_id_no_truncation_and_zero_layer_frozen_tier2() 
     mod0 = UnfrozenCls(DEFAULT_CLINICAL_ENCODER_PATH, unfreeze_layers=0)
     assert sum(p.numel() for p in mod0.bert.parameters() if p.requires_grad) == 0
     assert mod0.effective_unfreeze_layers == 0
+
+
+def test_neural_mil_astra_2026_12_22_stage_b_subfold_val_only_and_conditional_rmst() -> None:
+    """Astra 2026-12-22 §2.2, §2.3 & §3.3 (A22-4, A22-5, A22-6): exact subfold isolation, tr-only gate, cond RMST."""
+    import dataclasses
+    from unittest.mock import patch
+    import torch
+    import oci.swarm_pipeline.neural_mil as m
+
+    # 1. A22-4 (§2.2): Stage B internal 2-fold preprocessing has exact 0.0 subfold leakage (cont, rmst, bin)
+    class _Stop(Exception):
+        pass
+
+    def _run_stage_b_probe(ot: str, alter: bool) -> dict[str, np.ndarray]:
+        st = _make_synthetic_note_study(96, 8, ot, 13)
+        cache = m.prepare_mil_chunk_cache(st, encode_fn=_toy_chunk_encoder, device="cpu")
+        g, _, _ = m._split_train_es_a_es_b(st.A_ctx, seed=7)
+        idx = g[m._swap_symmetric_2fold(st.A_ctx[g], seed=564) == 0]
+        a = st.A_ctx.copy()
+        y = st.Y_ctx.copy()
+        t = ev = None
+        if ot == "rmst":
+            t = st.event_time_ctx.copy()
+            ev = st.event_indicator_ctx.copy()
+            if alter:
+                t[idx] = 0.5
+                ev[idx] = 0
+        elif alter:
+            y[idx] = (1 - y[idx]) if ot == "binary" else (y[idx] + 3.0)
+        A_cls, B_cls, C_cls = m._make_mil_modules()
+        z: dict[str, np.ndarray] = {}
+        ys = y.copy()
+
+        def _grab(cls, tr, es, a_i, y_i, e_i, m0_i, m1_i, *ar, **kw):
+            for k, arr in (("e", e_i), ("m0", m0_i), ("m1", m1_i)):
+                z[k] = arr[idx].copy()
+                if ot == "continuous" and k != "e":
+                    z[k] = z[k] * np.std(ys[g]) + np.mean(ys[g])
+            raise _Stop
+
+        with patch.object(m, "_train_stage_b_effect_mil", _grab):
+            try:
+                m._fit_one_mil_unit(
+                    np.arange(96), {"q": np.arange(96, 104)}, a, y, t, ev, ot, cache,
+                    SharpNuisanceMIL=A_cls, SharpEffectMIL=B_cls, UnfrozenCls=C_cls,
+                    use_tier2=False, device=torch.device("cpu"), top_k_chunks=4, unfreeze_layers=0,
+                    max_epochs_tier1=4, max_epochs_tier2=1, init_seed_nuis=701, init_seed_eff=1907,
+                    split_seed=7, shuffle_seed=5,
+                )
+            except _Stop:
+                pass
+        return z
+
+    for ot in ("continuous", "rmst", "binary"):
+        z0, z1 = _run_stage_b_probe(ot, False), _run_stage_b_probe(ot, True)
+        for k in ("e", "m0", "m1"):
+            assert float(np.max(np.abs(z0[k] - z1[k]))) < 1e-12, f"A22-4 {ot} {k} leaked"
+
+    # 2. A22-5 (§2.3): Validation-only notes MUST NOT activate MIL on empty training fold
+    study = _make_synthetic_note_study(96, 8, "binary", 13)
+    tr, va = np.arange(64), np.arange(64, 96)
+    emp = PatientHistory(notes=())
+    h_val = [emp] * 96
+    h_val[64] = study.histories_ctx[64]
+    s_val = dataclasses.replace(study, histories_ctx=tuple(h_val), histories_q=(emp,) * 8)
+    c_val = m.prepare_mil_chunk_cache(s_val, encode_fn=_toy_chunk_encoder, device="cpu")
+    res_val = m.fit_transform_fold_mil(
+        c_val, tr, va, s_val.A_ctx[tr], s_val.Y_ctx[tr], "binary",
+        _swap_symmetric_folds(s_val.A_ctx[tr], 3, seed=101), device="cpu", max_epochs_tier1=2,
+    )
+    assert res_val.Z_tr.shape == (64, 0) and res_val.Z_va.shape == (32, 0)
+
+    # 3. A22-6 (§3.3): Conditional censoring weights eliminate covariate-dependent Stage B RMST bias
+    x, a, u_v, v = np.tile(np.indices((2, 2, 2, 2)).reshape(4, -1), (1, 25))
+    t_r = np.where((x == 1) & (u_v == 0), 0.25, 1.0)
+    mu_r = np.where(x == 1, 0.625, 1.0)
+    c_r = np.where((a == 1) & (x == 1) & (v == 0), 0.5, 1.0)
+    y_r = np.minimum(t_r, c_r)
+    e_r = (t_r == 0.25).astype(np.int8)
+    tr8, es8 = np.arange(320), np.arange(320, 400)
+    cm = m._fit_conditional_censoring_model(y_r[tr8], e_r[tr8], a[tr8], x[tr8, None].astype(float))
+    yt_c, w_cond = m._apply_conditional_censoring_model(y_r, e_r, a, x[:, None].astype(float), cm)
+    cache8 = m.MILStudyChunkCache(
+        True, "test", 400, 0, 8, False, "mock",
+        patient_chunk_ids=[[0] for _ in a], patient_chunk_days=[[-1.0] for _ in a],
+        chunk_embs_f16=np.zeros((1, 8), np.float16),
+    )
+    mod, ok = m._train_stage_b_effect_mil(
+        m._make_mil_modules()[1], tr8, es8, a, yt_c, x * 0.0 + 0.5, mu_r, mu_r, "rmst",
+        cache8, np.zeros(8), w_all=w_cond, device=torch.device("cpu"), init_seed=1907, shuffle_seed=1907,
+    )
+    delta_est = m._predict_stage_b_effect_mil(mod, np.arange(2), cache8, np.zeros(8), device=torch.device("cpu"))
+    assert ok is False and float(np.max(np.abs(delta_est))) < 0.002
+

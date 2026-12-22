@@ -161,9 +161,13 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*(?:mg\s*/\s*L|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*mL)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-4, "g/dL"),
     (re.compile(rf"^\s*(?:ng\s*/\s*mL|(?:ug|mcg|\u00b5g|\u03bcg)\s*/\s*L)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-7, "g/dL"),
     (re.compile(rf"^\s*(?:pg\s*/\s*mL|ng\s*/\s*L)\b{_NO_TRAIL_DIV}", re.I), "mass_conc", 1e-10, "g/dL"),
-    # Activity concentration -> canonical "U/L"
+    # Activity concentration -> canonical "U/L" (SI katal: 1 kat = 6e7 U, 1 ukat/L = 60 U/L)
     (re.compile(rf"^\s*(?:IU|U|units?)\s*/\s*mL\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 1e3, "U/L"),
     (re.compile(rf"^\s*(?:IU|U|units?)\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 1.0, "U/L"),
+    (re.compile(rf"^\s*(?:ukat|\u00b5kat|\u03bckat)\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 60.0, "U/L"),
+    (re.compile(rf"^\s*nkat\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 0.06, "U/L"),
+    (re.compile(rf"^\s*mkat\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 6e4, "U/L"),
+    (re.compile(rf"^\s*kat\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "activity_per_vol", 6e7, "U/L"),
     # Equivalent concentration -> canonical "mEq/L"
     (re.compile(rf"^\s*mEq\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "equiv_conc", 1.0, "mEq/L"),
     # Molar concentration -> canonical "mmol/L"
@@ -506,6 +510,49 @@ _SHARED_HEAD_UNIT_LIST_RE = re.compile(
 )
 
 
+_SLASH_NUMERIC_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"/"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"(?![A-Za-z0-9_/])"
+)
+
+
+def _propagate_slash_numeric_trailing_unit(text: str) -> str:
+    """Propagate a recognized trailing SI unit across a paired numeric slash ('120/80 mmHg').
+
+    Strictly syntactic (ZERO clinical lexicon): protects excluded date/ID/range spans on the
+    original text and fires ONLY when an explicit recognized physical SI unit immediately
+    follows ``<num1>/<num2>`` (so dates like ``3/20`` or ``03/20/2025`` are never touched).
+    """
+    if not text or "/" not in text:
+        return text
+    blocked = _excluded_spans(text)
+    out_parts: list[str] = []
+    cursor = 0
+    changed = False
+    for m in _SLASH_NUMERIC_PAIR_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        if _overlaps_any(m.start(), m.end(), blocked):
+            continue
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        if unit_fam in ("unknown", "overflow"):
+            continue
+        raw_unit = text[m.end() : unit_end].strip()
+        if not raw_unit:
+            continue
+        out_parts.append(text[cursor : m.start()])
+        out_parts.append(f"{m.group(1)} {raw_unit}/{m.group(2)} {raw_unit}")
+        cursor = unit_end
+        changed = True
+    if not changed:
+        return text
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
+
+
 def _propagate_shared_head_trailing_unit(text: str) -> str:
     """Propagate a trailing physical unit across parallel phrases sharing the same head noun.
 
@@ -643,8 +690,10 @@ def _extract_masked_clause_mentions_full(
     mask_token: str = "[MASK]",
 ) -> tuple[str, tuple[float, ...], tuple[str, ...], tuple[str, ...]]:
     """Extract canonicalized numeric measurements, unit families, and typed comparators."""
-    raw = _propagate_shared_head_trailing_unit(
-        _expand_parallel_slash_pairs(str(clause or "").replace("\u2212", "-"))
+    raw = _propagate_slash_numeric_trailing_unit(
+        _propagate_shared_head_trailing_unit(
+            _expand_parallel_slash_pairs(str(clause or "").replace("\u2212", "-"))
+        )
     )
     if not raw:
         return "", (), (), ()
@@ -690,8 +739,10 @@ def canonicalize_note_units_text(text: str) -> str:
     """
     if not text:
         return ""
-    raw = _propagate_shared_head_trailing_unit(
-        _expand_parallel_slash_pairs(str(text).replace("\u2212", "-"))
+    raw = _propagate_slash_numeric_trailing_unit(
+        _propagate_shared_head_trailing_unit(
+            _expand_parallel_slash_pairs(str(text).replace("\u2212", "-"))
+        )
     )
     if HTR_NUMBER_PATTERN.search(raw) is None:
         return raw
@@ -2442,6 +2493,38 @@ def _extract_split_matrices(
     return V, C
 
 
+def _center_normalize_dense_embs(embs: np.ndarray, mu: np.ndarray) -> np.ndarray:
+    """Apply a strictly tr-fitted centering mean and L2-normalize row-independently."""
+    if embs.shape[0] == 0:
+        return np.ascontiguousarray(embs, dtype=np.float64)
+    centered = np.asarray(embs, dtype=np.float64) - mu[None, :]
+    norms = np.linalg.norm(centered, axis=1, keepdims=True)
+    out = np.zeros_like(centered, dtype=np.float64)
+    np.divide(centered, np.maximum(norms, 1e-12), out=out, where=(norms > 1e-12))
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
+def _center_encoded_mention_set(
+    mset: EncodedMentionSet, center_mu: np.ndarray | None
+) -> EncodedMentionSet:
+    """Return a copy of ``mset`` centered with fold-local ``center_mu`` (no-op if None/sparse)."""
+    if center_mu is None or mset.unique_embs.shape[0] == 0 or sp_sparse.issparse(mset.unique_embs):
+        return mset
+    return EncodedMentionSet(
+        unique_anchors=mset.unique_anchors,
+        unique_embs=_center_normalize_dense_embs(np.asarray(mset.unique_embs, dtype=np.float64), center_mu),
+        patient_ids=mset.patient_ids,
+        anchor_ids=mset.anchor_ids,
+        values=mset.values,
+        note_days=mset.note_days,
+        note_pos=mset.note_pos,
+        n_patients=mset.n_patients,
+        embed_dim=mset.embed_dim,
+        n_unique_templates=mset.n_unique_templates,
+        vocab_terms=mset.vocab_terms,
+    )
+
+
 def fit_transform_fold_num_km(
     ctx_mentions: EncodedMentionSet,
     q_mentions: EncodedMentionSet,
@@ -2574,6 +2657,42 @@ def fit_transform_fold_num_km(
                     if not is_repeat:
                         cannot_merge_pairs.add((min(pa, pb), max(pa, pb)))
 
+    # Fold-local anisotropy centering for dense Transformer [MASK] embeddings (strictly tr-only!).
+    # Pretrained BERT-family token representations occupy a narrow cone (||mean|| ~ 0.85), inflating
+    # raw cosines between unrelated same-unit clauses above 0.70. Subtracting the tr-only weighted
+    # mean restores isotropic cosine geometry while preserving exact 0.0 va/q/row-order isolation.
+    center_mu: np.ndarray | None = None
+    eff_sim_threshold = float(sim_threshold)
+    eff_seed_stop_sim = max(float(sim_threshold), 0.80)
+    eff_merge_sim = max(float(sim_threshold), 0.72)
+    if (
+        (not sp_sparse.issparse(pool_embs))
+        and pool_embs.shape[0] >= 6
+        and pool_embs.shape[1] >= 32
+    ):
+        pool_dense = np.asarray(pool_embs, dtype=np.float64)
+        w_norm = pool_w / max(float(np.sum(pool_w)), 1e-12)
+        mu_raw = np.asarray(w_norm @ pool_dense, dtype=np.float64).ravel()
+        r_mu = float(np.linalg.norm(mu_raw))
+        if r_mu >= 0.55:
+            mu_hat = mu_raw / max(r_mu, 1e-12)
+            cos_to_mu = np.asarray(pool_dense @ mu_hat, dtype=np.float64).ravel()
+            if float(np.percentile(cos_to_mu, 10.0)) < 0.96:
+                center_mu = mu_raw
+                pool_embs = _center_normalize_dense_embs(pool_dense, center_mu)
+                tr_set = _center_encoded_mention_set(tr_set, center_mu)
+                va_set = _center_encoded_mention_set(va_set, center_mu)
+                q_mentions_routed = _center_encoded_mention_set(q_mentions, center_mu)
+                eff_sim_threshold = min(float(sim_threshold), 0.35)
+                eff_seed_stop_sim = 0.75
+                eff_merge_sim = 0.55
+            else:
+                q_mentions_routed = q_mentions
+        else:
+            q_mentions_routed = q_mentions
+    else:
+        q_mentions_routed = q_mentions
+
     k_num = min(int(max_clusters), pool_embs.shape[0])
     tcent = _fit_typed_spherical_kmeans_np(
         pool_embs,
@@ -2583,15 +2702,15 @@ def fit_transform_fold_num_km(
         k_num,
         weights=pool_w,
         n_iter=n_iter,
-        seed_stop_sim=max(float(sim_threshold), 0.80),
-        merge_sim=max(float(sim_threshold), 0.72),
+        seed_stop_sim=eff_seed_stop_sim,
+        merge_sim=eff_merge_sim,
         cannot_merge_pairs=cannot_merge_pairs,
     )
     if tcent.embs.shape[0] == 0:
         return empty
 
     # Route tr mentions strictly to typed tr centroids; filter sparse & constant clusters on tr ONLY
-    agg_tr = _route_and_collect_mentions(tr_set, tcent, sim_threshold=sim_threshold)
+    agg_tr = _route_and_collect_mentions(tr_set, tcent, sim_threshold=eff_sim_threshold)
     min_patients = min(8, max(3, int(0.03 * n_tr)))
     min_multi_patients = max(8, int(0.05 * n_tr))
 
@@ -2655,8 +2774,8 @@ def fit_transform_fold_num_km(
         cov_rates.append(float(obs_counts_tr[ci]) / float(max(n_tr, 1)))
 
     # Route va & q mentions independently against frozen typed tr centroids
-    agg_va = _route_and_collect_mentions(va_set, tcent, sim_threshold=sim_threshold)
-    agg_q = _route_and_collect_mentions(q_mentions, tcent, sim_threshold=sim_threshold)
+    agg_va = _route_and_collect_mentions(va_set, tcent, sim_threshold=eff_sim_threshold)
+    agg_q = _route_and_collect_mentions(q_mentions_routed, tcent, sim_threshold=eff_sim_threshold)
 
     V_tr, C_tr = _extract_split_matrices(agg_tr, cand_clusters, kept_multi, kept_bounds)
     V_va, C_va = _extract_split_matrices(agg_va, cand_clusters, kept_multi, kept_bounds)

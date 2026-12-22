@@ -775,10 +775,16 @@ _TS_VAL_STAT_NAMES_V2: tuple[str, ...] = (
     "win30_minus_prior",
     "accel30",
     "recent_shift",
+    "median",
+    "mad",
+    "recent_median",
+    "robust_late_minus_early",
 )
-# Indices of rec30_avg and rec180_avg inside _TS_VAL_STAT_NAMES_V2
+# Indices of rec30_avg, rec180_avg, median, and recent_median inside _TS_VAL_STAT_NAMES_V2
 _TS_IDX_REC30_AVG = 8
 _TS_IDX_REC180_AVG = 9
+_TS_IDX_MEDIAN = 16
+_TS_IDX_RECENT_MEDIAN = 18
 
 # Per-channel TS cadence stats (isolated into the "cadence" block)
 _TS_CH_CAD_NAMES_V2: tuple[str, ...] = (
@@ -804,6 +810,9 @@ _TEXT_NUM_VAL_STAT_NAMES_V2: tuple[str, ...] = (
     "delta",
     "late_minus_early",
     "win30_minus_prior",
+    "median",
+    "recent_median",
+    "robust_late_minus_early",
 )
 _TN_IDX_REC30_AVG = 6
 _TN_IDX_REC180_AVG = 7
@@ -932,6 +941,7 @@ class _ParsedPatientV2:
     note_rec_weights_long: tuple[float, ...]   # index-anchored exp(d_last/tau_l) * softmax
     note_is_late: tuple[bool, ...]
     has_temporal_span: bool
+    novel_late_token_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -945,6 +955,7 @@ class _SplitRawCSRV2:
     late_log_tf: sparse.csr_matrix
     note_log_tf: sparse.csr_matrix
     note_indptr: np.ndarray  # shape (n_patients + 1,)
+    novel_late_log_tf: sparse.csr_matrix | None = None
 
 
 @dataclass(frozen=True)
@@ -1059,6 +1070,16 @@ def _signed_log1p(v: float) -> float:
     return math.copysign(math.log1p(abs(v)), v)
 
 
+def _median_sorted(vals: Sequence[float]) -> float:
+    m = len(vals)
+    if m == 0:
+        return math.nan
+    mid = m // 2
+    if m % 2 == 1:
+        return float(vals[mid])
+    return 0.5 * (float(vals[mid - 1]) + float(vals[mid]))
+
+
 def _summarize_series_v2(
     days_vals: Sequence[tuple[float, float]],
     *,
@@ -1083,10 +1104,18 @@ def _summarize_series_v2(
     m = len(valid)
     if m == 0:
         if include_ts_extras:
-            val_empty = (math.nan,) * 5 + (0.0, 0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            val_empty = (
+                (math.nan,) * 5
+                + (0.0, 0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                + (math.nan, 0.0, math.nan, 0.0)
+            )
             cad_empty = (0.0, math.nan, 0.0, 0.0, 0.0, 0.0)
         else:
-            val_empty = (math.nan,) * 4 + (0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0)
+            val_empty = (
+                (math.nan,) * 4
+                + (0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0)
+                + (math.nan, math.nan, 0.0)
+            )
             cad_empty = (0.0, math.nan, 0.0, 0.0)
         return val_empty, (0.0, 0.0), cad_empty, 0
 
@@ -1099,10 +1128,16 @@ def _summarize_series_v2(
         cnt_log = math.log1p(1.0)
         obs30 = math.log1p(1.0) if d0 >= -30.0 else 0.0
         if include_ts_extras:
-            val_one = (v0, v0, v0, v0, v0, 0.0, 0.0, slog0, v0, v0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            val_one = (
+                v0, v0, v0, v0, v0, 0.0, 0.0, slog0, v0, v0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                v0, 0.0, v0, 0.0,
+            )
             cad_one = (cnt_log, dsl, w_s, w_l, obs30, 1.0)
         else:
-            val_one = (v0, v0, v0, v0, 0.0, slog0, v0, v0, 0.0, 0.0, 0.0, 0.0)
+            val_one = (
+                v0, v0, v0, v0, 0.0, slog0, v0, v0, 0.0, 0.0, 0.0, 0.0,
+                v0, v0, 0.0,
+            )
             cad_one = (cnt_log, dsl, w_s, 1.0)
         return val_one, (w_s, w_l), cad_one, 1
 
@@ -1174,6 +1209,15 @@ def _summarize_series_v2(
     late_mean = sum(v for _, v in late_half) / float(len(late_half))
     late_minus_early = late_mean - early_mean
 
+    sorted_all = sorted(v for _, v in valid)
+    median_v = _median_sorted(sorted_all)
+    mad_v = _median_sorted(sorted(abs(v - median_v) for v in sorted_all))
+    recent_med_v = _median_sorted(sorted(v for _, v in valid[-3:]))
+    rob_late_minus_early = (
+        _median_sorted(sorted(v for _, v in late_half))
+        - _median_sorted(sorted(v for _, v in early_half))
+    )
+
     win30_minus_prior = (
         (win30_sum / float(win30_n)) - (prior_sum / float(prior_n))
         if (win30_n > 0 and prior_n > 0)
@@ -1205,6 +1249,10 @@ def _summarize_series_v2(
             win30_minus_prior,
             accel30_v,
             rec_s_avg - mean_v,
+            median_v,
+            mad_v,
+            recent_med_v,
+            rob_late_minus_early,
         )
         cad_stats = (cnt_log, dsl, w_s_last, w_l_last, math.log1p(float(win30_n)), 1.0)
         return val_stats, (w_s_last, w_l_last), cad_stats, m
@@ -1222,6 +1270,9 @@ def _summarize_series_v2(
         delta_v,
         late_minus_early,
         win30_minus_prior,
+        median_v,
+        recent_med_v,
+        rob_late_minus_early,
     )
     cad_stats_tn = (cnt_log, dsl, w_s_last, 1.0)
     return val_stats_tn, (w_s_last, w_l_last), cad_stats_tn, m
@@ -2023,9 +2074,33 @@ def _parse_single_patient_v2(
     note_rec_weights_long = tuple(w * inv_wl_sum for w in raw_wl)
 
     has_temporal_span = span_nd > 1e-9
+    novel_late_token_counts: dict[str, int] = {}
     if has_temporal_span:
         t_mid = 0.5 * (min_nd + max_nd)
         note_is_late = tuple(d > t_mid for d in note_days)
+        # Domain-agnostic within-patient copy-forward deduplication:
+        # isolate unique clauses appearing in late notes that were absent from early notes.
+        # Set-based canonicalization guarantees exact 0.0 invariance to duplicate-note bursts
+        # and same-day note permutation.
+        early_clauses: set[str] = set()
+        late_clauses: set[str] = set()
+        for nt, is_late_f in zip(valid_notes, note_is_late, strict=True):
+            for raw_cl in _split_clauses_smart_colon(str(nt.text)):
+                norm_cl = " ".join(raw_cl.lower().split())
+                if not norm_cl:
+                    continue
+                if is_late_f:
+                    late_clauses.add(norm_cl)
+                else:
+                    early_clauses.add(norm_cl)
+        novel_clauses = sorted(late_clauses - early_clauses)
+        if novel_clauses:
+            novel_late_token_counts, _, _, _ = tokenize_clinical_scope(
+                "; ".join(novel_clauses),
+                include_prefix_tokens=include_prefix_tokens,
+                max_pre_scope=max_pre_scope,
+                max_post_scope=max_post_scope,
+            )
     else:
         note_is_late = ()
 
@@ -2048,6 +2123,7 @@ def _parse_single_patient_v2(
         note_rec_weights_long=note_rec_weights_long,
         note_is_late=note_is_late,
         has_temporal_span=has_temporal_span,
+        novel_late_token_counts=novel_late_token_counts,
     )
 
 
@@ -2078,6 +2154,7 @@ def _build_split_raw_csr_v2(
             late_log_tf=empty_p,
             note_log_tf=empty_n,
             note_indptr=note_indptr,
+            novel_late_log_tf=empty_p,
         )
 
     n_indptr = np.zeros(total_notes + 1, dtype=np.int64)
@@ -2119,6 +2196,7 @@ def _build_split_raw_csr_v2(
             late_log_tf=empty_p,
             note_log_tf=empty_n,
             note_indptr=note_indptr,
+            novel_late_log_tf=empty_p,
         )
 
     note_counts = sparse.csr_matrix(
@@ -2163,6 +2241,33 @@ def _build_split_raw_csr_v2(
     late_csr.sort_indices()
     np.log1p(late_csr.data, out=late_csr.data)
 
+    # Novel late clauses (copy-forward deduplicated per patient)
+    nov_indptr = np.zeros(n + 1, dtype=np.int64)
+    nov_indices: list[int] = []
+    nov_data: list[float] = []
+    for i, p in enumerate(parsed):
+        if p.novel_late_token_counts:
+            for tok, cnt in p.novel_late_token_counts.items():
+                j = get_id(tok)
+                if j is not None and cnt > 0:
+                    nov_indices.append(j)
+                    nov_data.append(float(cnt))
+        nov_indptr[i + 1] = len(nov_indices)
+    if nov_data:
+        novel_csr = sparse.csr_matrix(
+            (
+                np.asarray(nov_data, dtype=np.float64),
+                np.asarray(nov_indices, dtype=np.int64),
+                nov_indptr,
+            ),
+            shape=(n, n_symbols),
+            dtype=np.float64,
+        )
+        novel_csr.sort_indices()
+        np.log1p(novel_csr.data, out=novel_csr.data)
+    else:
+        novel_csr = sparse.csr_matrix((n, n_symbols), dtype=np.float64)
+
     np.log1p(note_counts.data, out=note_counts.data)
 
     return _SplitRawCSRV2(
@@ -2173,6 +2278,7 @@ def _build_split_raw_csr_v2(
         late_log_tf=late_csr,
         note_log_tf=note_counts,
         note_indptr=note_indptr,
+        novel_late_log_tf=novel_csr,
     )
 
 
@@ -2193,7 +2299,7 @@ def _slice_split_notes_v2(
     if total_notes == 0:
         return sparse.csr_matrix((0, len(col_ids)), dtype=np.float64), local_indptr
 
-    note_rows = np.empty(total_notes, dtype=np.int64)
+    note_rows = np.zeros(total_notes, dtype=np.int64)
     pos = 0
     for s, e in zip(starts.tolist(), ends.tolist()):
         c = e - s
@@ -2231,8 +2337,8 @@ def _build_note_recency_pools(
         empty = sparse.csr_matrix((n, total_notes), dtype=np.float64)
         return empty, empty
 
-    ws_data = np.empty(total_notes, dtype=np.float64)
-    wl_data = np.empty(total_notes, dtype=np.float64)
+    ws_data = np.zeros(total_notes, dtype=np.float64)
+    wl_data = np.zeros(total_notes, dtype=np.float64)
     pos = 0
     for p in parsed:
         m = p.n_notes
@@ -2310,7 +2416,7 @@ def _rowwise_matmul(X: np.ndarray, W: np.ndarray) -> np.ndarray:
     k = int(W.shape[1])
     if n == 0 or k == 0:
         return np.zeros((n, k), dtype=np.float64)
-    out = np.empty((n, k), dtype=np.float64)
+    out = np.full((n, k), np.nan, dtype=np.float64)
     for i in range(n):
         out[i] = X[i] @ W
     return out
@@ -2428,16 +2534,16 @@ class _MultivariateMARManualScaler:
         self.mar_max_predictors = max(2, int(mar_max_predictors))
 
         self.n_features: int = 0
-        self.is_binary: np.ndarray = np.empty(0, dtype=bool)
-        self.is_low_card_ord: np.ndarray = np.empty(0, dtype=bool)
-        self.non_const_obs: np.ndarray = np.empty(0, dtype=bool)
-        self.non_const: np.ndarray = np.empty(0, dtype=bool)
+        self.is_binary: np.ndarray = np.zeros(0, dtype=bool)
+        self.is_low_card_ord: np.ndarray = np.zeros(0, dtype=bool)
+        self.non_const_obs: np.ndarray = np.zeros(0, dtype=bool)
+        self.non_const: np.ndarray = np.zeros(0, dtype=bool)
 
         # Stage 1 observed-only pre-standardization params
-        self._loc1: np.ndarray = np.empty(0, dtype=np.float64)
-        self._scale1: np.ndarray = np.empty(0, dtype=np.float64)
-        self._loc1b: np.ndarray = np.empty(0, dtype=np.float64)
-        self._scale1b: np.ndarray = np.empty(0, dtype=np.float64)
+        self._loc1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._scale1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._loc1b: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._scale1b: np.ndarray = np.zeros(0, dtype=np.float64)
 
         # Stage 2 Jacobi MAR ridge models: list over iterations of (W_p_x_p, b0_p, active_p)
         self._jacobi_steps: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -2445,13 +2551,13 @@ class _MultivariateMARManualScaler:
         self.mar_loo_r2: dict[int, float] = {}
 
         # Stage 3 post-imputation zero-mean / unit-std standardization params
-        self._post_mean: np.ndarray = np.empty(0, dtype=np.float64)
-        self._post_std: np.ndarray = np.empty(0, dtype=np.float64)
+        self._post_mean: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._post_std: np.ndarray = np.zeros(0, dtype=np.float64)
 
         # Missingness indicators
-        self._miss_cols: np.ndarray = np.empty(0, dtype=np.int64)
-        self._miss_mean: np.ndarray = np.empty(0, dtype=np.float64)
-        self._miss_std: np.ndarray = np.empty(0, dtype=np.float64)
+        self._miss_cols: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._miss_mean: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._miss_std: np.ndarray = np.zeros(0, dtype=np.float64)
 
     def _prestandardize_apply(self, X: np.ndarray, is_bad: np.ndarray) -> np.ndarray:
         n, p = X.shape
@@ -2726,14 +2832,14 @@ class _AffineRobustScalerV2:
     def __init__(self, clip_value: float = 10.0) -> None:
         self.clip_value = float(clip_value)
         self.n_features: int = 0
-        self.fill_values: np.ndarray = np.empty(0, dtype=np.float64)
-        self.is_binary: np.ndarray = np.empty(0, dtype=bool)
-        self.loc1: np.ndarray = np.empty(0, dtype=np.float64)
-        self.scale1: np.ndarray = np.empty(0, dtype=np.float64)
-        self.loc2: np.ndarray = np.empty(0, dtype=np.float64)
-        self.scale2: np.ndarray = np.empty(0, dtype=np.float64)
-        self.non_const: np.ndarray = np.empty(0, dtype=bool)
-        self.keep_mask: np.ndarray = np.empty(0, dtype=bool)
+        self.fill_values: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.is_binary: np.ndarray = np.zeros(0, dtype=bool)
+        self.loc1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.loc2: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale2: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.non_const: np.ndarray = np.zeros(0, dtype=bool)
+        self.keep_mask: np.ndarray = np.zeros(0, dtype=bool)
 
     def fit_transform(
         self,
@@ -2781,7 +2887,7 @@ class _AffineRobustScalerV2:
         loc2 = np.zeros(p, dtype=np.float64)
         scale2 = np.ones(p, dtype=np.float64)
         non_const = np.zeros(p, dtype=bool)
-        Z = np.empty((n, p), dtype=np.float64)
+        Z = np.zeros((n, p), dtype=np.float64)
         c = self.clip_value
 
         for j in range(p):
@@ -3541,10 +3647,12 @@ class MultimodalLongitudinalFeaturizerV2:
         svd_rec30_dim: int = 10,
         svd_rec180_dim: int = 8,
         svd_delta_dim: int = 6,
+        svd_novel_dim: int = 8,
         max_lexical_features: int = 256,
         max_temporal_rec30_features: int = 128,
         max_temporal_rec180_features: int = 64,
         max_temporal_delta_features: int = 48,
+        max_temporal_novel_features: int = 48,
         max_temporal_peak_features: int = 0,
         max_numeric_keys: int = 40,
         min_numeric_key_fraction: float = 0.03,
@@ -3555,6 +3663,7 @@ class MultimodalLongitudinalFeaturizerV2:
         max_pre_scope: int = 8,
         max_post_scope: int = 6,
         mar_impute_manual: bool = True,
+        mar_impute_ts: bool = True,
         mar_min_loo_r2: float = 0.02,
         mar_min_obs: int = 12,
         mar_max_iter: int = 3,
@@ -3575,10 +3684,12 @@ class MultimodalLongitudinalFeaturizerV2:
         self.svd_rec30_dim = max(0, int(svd_rec30_dim))
         self.svd_rec180_dim = max(0, int(svd_rec180_dim))
         self.svd_delta_dim = max(0, int(svd_delta_dim))
+        self.svd_novel_dim = max(0, int(svd_novel_dim))
         self.max_lexical_features = max(0, int(max_lexical_features))
         self.max_temporal_rec30_features = max(0, int(max_temporal_rec30_features))
         self.max_temporal_rec180_features = max(0, int(max_temporal_rec180_features))
         self.max_temporal_delta_features = max(0, int(max_temporal_delta_features))
+        self.max_temporal_novel_features = max(0, int(max_temporal_novel_features))
         self.max_temporal_peak_features = max(0, int(max_temporal_peak_features))
         self.max_numeric_keys = max(0, int(max_numeric_keys))
         self.min_numeric_key_fraction = float(min_numeric_key_fraction)
@@ -3588,6 +3699,7 @@ class MultimodalLongitudinalFeaturizerV2:
         self.max_pre_scope = max(1, int(max_pre_scope))
         self.max_post_scope = max(1, int(max_post_scope))
         self.mar_impute_manual = bool(mar_impute_manual)
+        self.mar_impute_ts = bool(mar_impute_ts)
         self.mar_min_loo_r2 = float(mar_min_loo_r2)
         self.mar_min_obs = max(4, int(mar_min_obs))
         self.mar_max_iter = max(1, int(mar_max_iter))
@@ -3631,6 +3743,17 @@ class MultimodalLongitudinalFeaturizerV2:
         self._ts_active: bool = False
         self._ts_channels: list[tuple[str, str]] = []
         self._ts_val_scaler = _AffineRobustScalerV2(clip_value=self.clip_value)
+        self._ts_mar_active: bool = False
+        self._ts_mar_cols: tuple[int, ...] = ()
+        self._ts_mar_uses_manual: bool = False
+        self._ts_mar_scaler = _MultivariateMARManualScaler(
+            clip_value=self.clip_value,
+            mar_impute=True,
+            mar_min_loo_r2=max(0.05, self.mar_min_loo_r2),
+            mar_min_obs=max(16, self.mar_min_obs),
+            mar_max_iter=min(2, self.mar_max_iter),
+            mar_max_predictors=32,
+        )
         self._ts_rec_idx_keep: list[tuple[int, int]] = []  # list of (ch_i, 0 for rec30 | 1 for rec180)
         self._ts_feat_names: list[str] = []
 
@@ -3656,40 +3779,46 @@ class MultimodalLongitudinalFeaturizerV2:
         self._text_has_temporal_span: bool = False
         self._vocab: dict[str, int] = {}
         self._vocab_terms: list[str] = []
-        self._idf: np.ndarray = np.empty(0, dtype=np.float64)
+        self._idf: np.ndarray = np.zeros(0, dtype=np.float64)
 
-        self._svd_lex_mu = np.empty(0, dtype=np.float64)
-        self._svd_lex_proj = np.empty((0, 0), dtype=np.float64)
-        self._svd_lex_mean = np.empty(0, dtype=np.float64)
+        self._svd_lex_mu = np.zeros(0, dtype=np.float64)
+        self._svd_lex_proj = np.zeros((0, 0), dtype=np.float64)
+        self._svd_lex_mean = np.zeros(0, dtype=np.float64)
         self._svd_lex_rms = 1.0
 
-        self._svd_rec30_mu = np.empty(0, dtype=np.float64)
-        self._svd_rec30_proj = np.empty((0, 0), dtype=np.float64)
-        self._svd_rec30_mean = np.empty(0, dtype=np.float64)
+        self._svd_rec30_mu = np.zeros(0, dtype=np.float64)
+        self._svd_rec30_proj = np.zeros((0, 0), dtype=np.float64)
+        self._svd_rec30_mean = np.zeros(0, dtype=np.float64)
         self._svd_rec30_rms = 1.0
 
-        self._svd_rec180_mu = np.empty(0, dtype=np.float64)
-        self._svd_rec180_proj = np.empty((0, 0), dtype=np.float64)
-        self._svd_rec180_mean = np.empty(0, dtype=np.float64)
+        self._svd_rec180_mu = np.zeros(0, dtype=np.float64)
+        self._svd_rec180_proj = np.zeros((0, 0), dtype=np.float64)
+        self._svd_rec180_mean = np.zeros(0, dtype=np.float64)
         self._svd_rec180_rms = 1.0
 
-        self._svd_delta_mu = np.empty(0, dtype=np.float64)
-        self._svd_delta_proj = np.empty((0, 0), dtype=np.float64)
-        self._svd_delta_mean = np.empty(0, dtype=np.float64)
+        self._svd_delta_mu = np.zeros(0, dtype=np.float64)
+        self._svd_delta_proj = np.zeros((0, 0), dtype=np.float64)
+        self._svd_delta_mean = np.zeros(0, dtype=np.float64)
         self._svd_delta_rms = 1.0
+
+        self._svd_novel_mu = np.zeros(0, dtype=np.float64)
+        self._svd_novel_proj = np.zeros((0, 0), dtype=np.float64)
+        self._svd_novel_mean = np.zeros(0, dtype=np.float64)
+        self._svd_novel_rms = 1.0
         self._svd_feat_names: list[str] = []
 
         self._lex_col_idx: list[int] = []
-        self._lex_mean = np.empty(0, dtype=np.float64)
-        self._lex_scale = np.empty(0, dtype=np.float64)
+        self._lex_mean = np.zeros(0, dtype=np.float64)
+        self._lex_scale = np.zeros(0, dtype=np.float64)
         self._lex_feat_names: list[str] = []
 
         self._temp_rec30_idx: list[int] = []
         self._temp_rec180_idx: list[int] = []
         self._temp_delta_idx: list[int] = []
+        self._temp_novel_idx: list[int] = []
         self._temp_peak_idx: list[int] = []
-        self._temp_mean = np.empty(0, dtype=np.float64)
-        self._temp_scale = np.empty(0, dtype=np.float64)
+        self._temp_mean = np.zeros(0, dtype=np.float64)
+        self._temp_scale = np.zeros(0, dtype=np.float64)
         self._temp_feat_names: list[str] = []
 
         # Block 9: separated cadence block
@@ -3707,10 +3836,12 @@ class MultimodalLongitudinalFeaturizerV2:
             svd_rec30_dim=self.svd_rec30_dim,
             svd_rec180_dim=self.svd_rec180_dim,
             svd_delta_dim=self.svd_delta_dim,
+            svd_novel_dim=self.svd_novel_dim,
             max_lexical_features=self.max_lexical_features,
             max_temporal_rec30_features=self.max_temporal_rec30_features,
             max_temporal_rec180_features=self.max_temporal_rec180_features,
             max_temporal_delta_features=self.max_temporal_delta_features,
+            max_temporal_novel_features=self.max_temporal_novel_features,
             max_temporal_peak_features=self.max_temporal_peak_features,
             max_numeric_keys=self.max_numeric_keys,
             min_numeric_key_fraction=self.min_numeric_key_fraction,
@@ -3721,6 +3852,7 @@ class MultimodalLongitudinalFeaturizerV2:
             max_pre_scope=self.max_pre_scope,
             max_post_scope=self.max_post_scope,
             mar_impute_manual=self.mar_impute_manual,
+            mar_impute_ts=self.mar_impute_ts,
             mar_min_loo_r2=self.mar_min_loo_r2,
             mar_min_obs=self.mar_min_obs,
             mar_max_iter=self.mar_max_iter,
@@ -3758,6 +3890,8 @@ class MultimodalLongitudinalFeaturizerV2:
             for p in ctx_parsed:
                 for d in p.note_token_counts:
                     sym_set.update(d.keys())
+                if p.novel_late_token_counts:
+                    sym_set.update(p.novel_late_token_counts.keys())
             ctx_symbols = tuple(sorted(sym_set))
             ctx_sym_to_id = {tok: j for j, tok in enumerate(ctx_symbols)}
             n_sym = len(ctx_symbols)
@@ -3831,10 +3965,14 @@ class MultimodalLongitudinalFeaturizerV2:
                 np.zeros((n, 0), dtype=np.float64),
             )
         n_stat = len(_TS_VAL_STAT_NAMES_V2)
-        out = np.empty((n, n_ch * n_stat), dtype=np.float64)
+        out = np.full((n, n_ch * n_stat), np.nan, dtype=np.float64)
         w30 = np.zeros((n, n_ch), dtype=np.float64)
         w180 = np.zeros((n, n_ch), dtype=np.float64)
-        missing_row = (math.nan,) * 5 + (0.0, 0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        missing_row = (
+            (math.nan,) * 5
+            + (0.0, 0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            + (math.nan, 0.0, math.nan, 0.0)
+        )
         for i, p in enumerate(parsed):
             col = 0
             vmap = p.ts_val_stats
@@ -3861,10 +3999,14 @@ class MultimodalLongitudinalFeaturizerV2:
             )
         n_multi_st = len(_TEXT_NUM_VAL_STAT_NAMES_V2)
         n_cols = sum(n_multi_st if is_m else 2 for _, is_m in self._text_num_keys)
-        out = np.empty((n, n_cols), dtype=np.float64)
+        out = np.full((n, n_cols), np.nan, dtype=np.float64)
         w30 = np.zeros((n, n_k), dtype=np.float64)
         w180 = np.zeros((n, n_k), dtype=np.float64)
-        missing_multi = (math.nan,) * 4 + (0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0)
+        missing_multi = (
+            (math.nan,) * 4
+            + (0.0, math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0)
+            + (math.nan, math.nan, 0.0)
+        )
         missing_single = (math.nan, math.nan)
 
         for i, p in enumerate(parsed):
@@ -3939,7 +4081,7 @@ class MultimodalLongitudinalFeaturizerV2:
                         upper_cols.add(col_offset + j)
                 col_offset += len(_TEXT_NUM_CH_CAD_NAMES_V2)
 
-        out = np.empty((n, col_offset), dtype=np.float64)
+        out = np.full((n, col_offset), np.nan, dtype=np.float64)
         ts_ch_miss = (0.0, math.nan, 0.0, 0.0, 0.0, 0.0)
         tn_ch_miss = (0.0, math.nan, 0.0, 0.0)
 
@@ -4172,14 +4314,50 @@ class MultimodalLongitudinalFeaturizerV2:
             raw_ts_names = [
                 f"ts__{s}__{ch}__{st}" for s, ch in channels for st in _TS_VAL_STAT_NAMES_V2
             ]
-            Z_ts_base = self._ts_val_scaler.fit_transform(raw_ts, drop_constant=True)
+            self._ts_val_scaler.fit_transform(raw_ts, drop_constant=True)
             Z_ts_full = self._ts_val_scaler.transform_full(raw_ts)
+
+            # Fold-local cross-channel MAR clinical value imputation for longitudinal_ts
+            # (strictly clinical values -> clinical values; ZERO missingness indicators added here,
+            # preserving M-bias collider isolation in the separate "cadence" block).
+            n_stat = len(_TS_VAL_STAT_NAMES_V2)
+            n_ch = len(channels)
+            self._ts_mar_active = False
+            self._ts_mar_cols = ()
+            self._ts_mar_uses_manual = False
+            if self.mar_impute_ts and n_ch >= 1:
+                rec_med_idx = [ch_i * n_stat + _TS_IDX_RECENT_MEDIAN for ch_i in range(n_ch)]
+                M_rec_raw = raw_ts[:, rec_med_idx]
+                miss_cnts = np.sum(~np.isfinite(M_rec_raw), axis=0)
+                has_partial_miss = bool(np.any((miss_cnts > 0) & (miss_cnts < n)))
+                d_man_clin = int(self._manual_metadata.get("manual_n_raw", 0))
+                if has_partial_miss and (n_ch + d_man_clin >= 2):
+                    if d_man_clin > 0 and Z_manual.shape[1] >= d_man_clin:
+                        X_mar_in = np.hstack([M_rec_raw, Z_manual[:, :d_man_clin]])
+                        self._ts_mar_uses_manual = True
+                    else:
+                        X_mar_in = M_rec_raw
+                        self._ts_mar_uses_manual = False
+                    Z_mar_tr, _ = self._ts_mar_scaler.fit_transform(
+                        X_mar_in, add_missing_indicators=False
+                    )
+                    mar_ch_cols = tuple(
+                        int(c_j) for c_j in self._ts_mar_scaler.mar_imputed_cols if int(c_j) < n_ch
+                    )
+                    if mar_ch_cols:
+                        self._ts_mar_active = True
+                        self._ts_mar_cols = mar_ch_cols
+                        for ch_i in mar_ch_cols:
+                            Z_ts_full[:, ch_i * n_stat + _TS_IDX_RECENT_MEDIAN] = Z_mar_tr[:, ch_i]
+
+            Z_ts_base = np.ascontiguousarray(
+                Z_ts_full[:, self._ts_val_scaler.keep_mask], dtype=np.float64
+            )
             ts_names = [
                 nm for nm, keep in zip(raw_ts_names, self._ts_val_scaler.keep_mask, strict=True) if keep
             ]
 
             # Append index-anchored decayed deviations (exp(d_last / tau) * z_rec_avg)
-            n_stat = len(_TS_VAL_STAT_NAMES_V2)
             rec_idx_cols: list[np.ndarray] = []
             rec_idx_keep: list[tuple[int, int]] = []
             rec_idx_names: list[str] = []
@@ -4366,6 +4544,8 @@ class MultimodalLongitudinalFeaturizerV2:
                 for p in parsed:
                     for d in p.note_token_counts:
                         sym_set_local.update(d.keys())
+                    if p.novel_late_token_counts:
+                        sym_set_local.update(p.novel_late_token_counts.keys())
                 local_symbols = tuple(sorted(sym_set_local))
                 local_s2i = {tok: j for j, tok in enumerate(local_symbols)}
                 local_raw_csr = _build_split_raw_csr_v2(parsed, local_s2i, len(local_symbols))
@@ -4464,8 +4644,18 @@ class MultimodalLongitudinalFeaturizerV2:
                 M_early = _csr_apply_idf_and_l2(early_tf, self._idf)
                 M_late = _csr_apply_idf_and_l2(late_tf, self._idf)
                 M_delta = (M_late - M_early).tocsr()
+                if local_raw_csr.novel_late_log_tf is not None:
+                    novel_tf = (
+                        local_raw_csr.novel_late_log_tf[:, chosen_sym_ids]
+                        if local_row_idx is None
+                        else local_raw_csr.novel_late_log_tf[local_row_idx][:, chosen_sym_ids]
+                    ).tocsr()
+                    M_novel = _csr_apply_idf_and_l2(novel_tf, self._idf)
+                else:
+                    M_novel = None
             else:
                 M_delta = None
+                M_novel = None
 
             # --- Block 6: text_svd ---
             svd_parts: list[np.ndarray] = []
@@ -4513,6 +4703,17 @@ class MultimodalLongitudinalFeaturizerV2:
                     )
                     svd_parts.append(Z_s_del)
                     svd_names.extend(f"text_svd__delta_{j:02d}" for j in range(Z_s_del.shape[1]))
+
+            if self._text_has_temporal_span and M_novel is not None and self.svd_novel_dim > 0 and M_novel.nnz > 0:
+                self._svd_novel_mu, self._svd_novel_proj, S_nov = _fit_deterministic_centered_svd_sparse(
+                    M_novel, self.svd_novel_dim
+                )
+                if S_nov.shape[1] > 0:
+                    Z_s_nov, self._svd_novel_mean, self._svd_novel_rms = _rms_standardize_fit(
+                        S_nov, clip_value=self.clip_value
+                    )
+                    svd_parts.append(Z_s_nov)
+                    svd_names.extend(f"text_svd__novel_{j:02d}" for j in range(Z_s_nov.shape[1]))
 
             Z_svd = np.hstack(svd_parts) if svd_parts else np.zeros((n, 0), dtype=np.float64)
             self._svd_feat_names = svd_names
@@ -4602,6 +4803,20 @@ class MultimodalLongitudinalFeaturizerV2:
                     self._temp_delta_idx = [delta_idx[p] for p in kd]
                     temp_parts.append(X_d[:, kd])
                     temp_names.extend(dn)
+
+                if M_novel is not None and self.max_temporal_novel_features > 0 and M_novel.nnz > 0:
+                    nov_vars = _sparse_col_variance(M_novel)
+                    nov_idx = sorted(
+                        (j for j in range(len(chosen_terms)) if nov_vars[j] > 1e-10),
+                        key=lambda j: (-float(nov_vars[j]), chosen_terms[j]),
+                    )[: self.max_temporal_novel_features]
+                    if nov_idx:
+                        X_nv = M_novel[:, nov_idx].toarray()
+                        nn_v = [f"tnovel__{chosen_terms[j]}" for j in nov_idx]
+                        knv, nn_v = _deduplicate_prefix_cols(X_nv, list(range(len(nov_idx))), nn_v)
+                        self._temp_novel_idx = [nov_idx[p] for p in knv]
+                        temp_parts.append(X_nv[:, knv])
+                        temp_names.extend(nn_v)
 
                 if self.max_temporal_peak_features > 0 and M_note_tfidf is not None:
                     peak_vars, _ = _compute_peak_stats_and_matrix(M_note_tfidf, local_note_ptr, M_all)
@@ -4810,6 +5025,19 @@ class MultimodalLongitudinalFeaturizerV2:
         if self._ts_active:
             raw_ts, ts_w30, ts_w180 = self._build_raw_ts_values_and_weights(parsed)
             Z_ts_full = self._ts_val_scaler.transform_full(raw_ts)
+            if self._ts_mar_active and self._ts_mar_cols:
+                n_stat = len(_TS_VAL_STAT_NAMES_V2)
+                n_ch = len(self._ts_channels)
+                rec_med_idx = [ch_i * n_stat + _TS_IDX_RECENT_MEDIAN for ch_i in range(n_ch)]
+                M_rec_raw = raw_ts[:, rec_med_idx]
+                if self._ts_mar_uses_manual:
+                    d_man_clin = int(self._manual_metadata.get("manual_n_raw", 0))
+                    X_mar_in = np.hstack([M_rec_raw, Z_manual[:, :d_man_clin]])
+                else:
+                    X_mar_in = M_rec_raw
+                Z_mar_tr = self._ts_mar_scaler.transform(X_mar_in)
+                for ch_i in self._ts_mar_cols:
+                    Z_ts_full[:, ch_i * n_stat + _TS_IDX_RECENT_MEDIAN] = Z_mar_tr[:, ch_i]
             Z_ts_base = np.ascontiguousarray(Z_ts_full[:, self._ts_val_scaler.keep_mask], dtype=np.float64)
             if self._ts_rec_idx_keep:
                 n_stat = len(_TS_VAL_STAT_NAMES_V2)
@@ -4901,8 +5129,18 @@ class MultimodalLongitudinalFeaturizerV2:
                 M_early = _csr_apply_idf_and_l2(early_tf, self._idf)
                 M_late = _csr_apply_idf_and_l2(late_tf, self._idf)
                 M_delta = (M_late - M_early).tocsr()
+                if local_tr_csr.novel_late_log_tf is not None:
+                    novel_tf = (
+                        local_tr_csr.novel_late_log_tf[:, col_ids]
+                        if local_tr_rows is None
+                        else local_tr_csr.novel_late_log_tf[local_tr_rows][:, col_ids]
+                    ).tocsr()
+                    M_novel = _csr_apply_idf_and_l2(novel_tf, self._idf)
+                else:
+                    M_novel = None
             else:
                 M_delta = None
+                M_novel = None
 
             svd_parts: list[np.ndarray] = []
             if self._svd_lex_proj.shape[1] > 0:
@@ -4925,6 +5163,11 @@ class MultimodalLongitudinalFeaturizerV2:
                 svd_parts.append(
                     _rms_standardize_transform(S_del, self._svd_delta_mean, self._svd_delta_rms, clip_value=self.clip_value)
                 )
+            if self._text_has_temporal_span and M_novel is not None and self._svd_novel_proj.shape[1] > 0:
+                S_nov = _transform_centered_svd_sparse(M_novel, self._svd_novel_mu, self._svd_novel_proj)
+                svd_parts.append(
+                    _rms_standardize_transform(S_nov, self._svd_novel_mean, self._svd_novel_rms, clip_value=self.clip_value)
+                )
             Z_svd = np.hstack(svd_parts) if svd_parts else np.zeros((n, 0), dtype=np.float64)
 
             if self._lex_col_idx:
@@ -4943,6 +5186,8 @@ class MultimodalLongitudinalFeaturizerV2:
                     t_parts.append(M_rec180[:, self._temp_rec180_idx].toarray())
                 if self._temp_delta_idx and M_delta is not None:
                     t_parts.append(M_delta[:, self._temp_delta_idx].toarray())
+                if self._temp_novel_idx and M_novel is not None:
+                    t_parts.append(M_novel[:, self._temp_novel_idx].toarray())
                 if self._temp_peak_idx and M_note_tfidf is not None:
                     _, X_p = _compute_peak_stats_and_matrix(
                         M_note_tfidf, local_note_ptr, M_all, col_subset=self._temp_peak_idx
