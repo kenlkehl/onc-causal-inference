@@ -68,6 +68,7 @@ def test_dev_vs_sealed_eval_lexicon_zero_overlap_and_surface_shift() -> None:
     assert rep["exact_overlap"] == []
     assert rep["note_type_overlap"] == []
     assert rep["four_gram_overlap"] == []
+    assert rep["five_tuple_balance_errors"] == []
     assert rep["n_dev_strings"] >= 90
     assert rep["n_sealed_strings"] >= 90
 
@@ -75,10 +76,11 @@ def test_dev_vs_sealed_eval_lexicon_zero_overlap_and_surface_shift() -> None:
     assert abs(ADV_DEV_LEXICON.p_scaled_units - ADV_SEALED_EVAL_LEXICON.p_scaled_units) >= 0.35
     assert ADV_SEALED_EVAL_LEXICON.boilerplate_blocks_range[0] > ADV_DEV_LEXICON.boilerplate_blocks_range[0]
 
-    # Verify deterministic sealed_eval integrity manifest (incl. generator & scorer source SHA-256!)
+    # Verify deterministic sealed_eval integrity manifest (version=2, incl. generator & scorer source SHA-256!)
     m1 = compute_sealed_eval_manifest()
     m2 = compute_sealed_eval_manifest()
     assert m1 == m2
+    assert m1["version"] == 2
     assert m1["disjointness_passed"] is True
     assert len(m1["manifest_sha256"]) == 64
     assert len(m1["generator_source_sha256"]) == 64
@@ -559,3 +561,95 @@ def test_adv03_renders_all_concepts_even_at_min_visits_and_anti_cheating_guard(t
     assert not rep_bad.passed and len(rep_bad.violations) >= 3
     rep_oci = audit_estimator_source(["oci/swarm_pipeline"])
     assert rep_oci.passed, f"Unexpected oci/swarm_pipeline AST violations: {rep_oci.violations}"
+
+
+@pytest.mark.parametrize("split", ["dev", "sealed_eval"])
+@pytest.mark.parametrize(
+    "law_id",
+    [
+        "adv01_ehr_cadence_shift_multimodal_bin",
+        "adv03_cross_modal_3way_interaction_bin",
+        "adv04_copy_forward_late_onset_text_bin",
+        "adv05_informative_censoring_rmst_multimodal",
+        "adv06_rmst_subgroup_support_trap",
+        "adv07_outlier_artifacts_nonlinear_thresholds_cont",
+        "adv08_messy_multimodal_true_null_bin",
+    ],
+)
+def test_r1_v2_zero_wordless_shape_or_repetition_shortcut(split: str, law_id: str) -> None:
+    """Hard v2 anti-shortcut gate: digit-free wordless (len, words, comma, hyphen, upper, mult, n_uniq, n_tot)
+    features must have out-of-sample Ridge R^2 < 0.05 on BOTH true_prop and true_ite across all text-bearing R1 laws.
+
+    On adv01 & adv08 (where acuity-driven visit count n_vis is an explicit clinical cadence mechanism),
+    features are per-note normalized so total visit count is factored out while testing per-note phrasing shape.
+    """
+    from collections import Counter
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.linear_model import Ridge
+    from sklearn.metrics import r2_score
+
+    cadence_law = law_id in (
+        "adv01_ehr_cadence_shift_multimodal_bin",
+        "adv08_messy_multimodal_true_null_bin",
+    )
+
+    def _shape_features(h) -> dict[str, float]:
+        len_c: Counter[int] = Counter()
+        wrd_c: Counter[int] = Counter()
+        com_c: Counter[int] = Counter()
+        hyp_c: Counter[int] = Counter()
+        upp_c: Counter[int] = Counter()
+        sent_c: Counter[str] = Counter()
+        for nt in h.notes:
+            for s in re.split(r"[.!?]+\s+|[.!?]+$", nt.text):
+                st = s.strip()
+                if st and not re.search(r"\d", st):
+                    len_c[len(st)] += 1
+                    wrd_c[len(st.split())] += 1
+                    com_c[st.count(",")] += 1
+                    hyp_c[st.count("-")] += 1
+                    upp_c[sum(c.isupper() for c in st)] += 1
+                    sent_c[st] += 1
+        mult_c = Counter(sent_c.values())
+        feats: dict[str, float] = {}
+        for pfx, ctr in (("L", len_c), ("W", wrd_c), ("C", com_c), ("H", hyp_c), ("U", upp_c), ("M", mult_c)):
+            for k, v in ctr.items():
+                feats[f"{pfx}_{k}"] = float(v)
+        feats["n_uniq"] = float(len(sent_c))
+        feats["n_tot"] = float(sum(sent_c.values()))
+        if cadence_law:
+            feats[f"n_notes_oh_{len(h.notes)}"] = 1.0
+        return feats
+
+    st, tr = sample_adversarial_draw_with_nq(law_id, split, draw_idx=0, n_q=200)
+    vec = DictVectorizer()
+    Xc = vec.fit_transform([_shape_features(h) for h in st.histories_ctx or ()])
+    Xq = vec.transform([_shape_features(h) for h in st.histories_q or ()])
+
+    if cadence_law:
+        # On acuity-cadence laws (adv01, adv08), measure incremental R^2 of ALL wordless shape/repetition
+        # features ABOVE one-hot note count len(h.notes) alone (so intentional cadence is factored out cleanly!).
+        v_base = DictVectorizer()
+        Xb_c = v_base.fit_transform([{f"n_notes_oh_{len(h.notes)}": 1.0} for h in st.histories_ctx or ()])
+        Xb_q = v_base.transform([{f"n_notes_oh_{len(h.notes)}": 1.0} for h in st.histories_q or ()])
+        p_base = float(r2_score(tr.prop_q, Ridge(alpha=5.0, solver="lsqr").fit(Xb_c, tr.metadata["true_prop_ctx"]).predict(Xb_q)))
+        p_full = float(r2_score(tr.prop_q, Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_prop_ctx"]).predict(Xq)))
+        assert (p_full - p_base) < 0.05, (
+            f"{law_id}[{split}] incremental wordless shape/rep shortcut on prop above n_notes: "
+            f"full={p_full:.4f}, base={p_base:.4f}, delta={p_full - p_base:.4f}"
+        )
+        if float(np.std(tr.cate_q)) > 1e-9:
+            c_base = float(r2_score(tr.cate_q, Ridge(alpha=5.0, solver="lsqr").fit(Xb_c, tr.metadata["true_ite_ctx"]).predict(Xb_q)))
+            c_full = float(r2_score(tr.cate_q, Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_ite_ctx"]).predict(Xq)))
+            assert (c_full - c_base) < 0.05, (
+                f"{law_id}[{split}] incremental wordless shape/rep shortcut on CATE above n_notes: "
+                f"full={c_full:.4f}, base={c_base:.4f}, delta={c_full - c_base:.4f}"
+            )
+    else:
+        p_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_prop_ctx"]).predict(Xq)
+        p_r2 = float(r2_score(tr.prop_q, p_hat))
+        assert p_r2 < 0.05, f"{law_id}[{split}] wordless shape/rep shortcut on prop: R^2={p_r2:.4f}"
+        if float(np.std(tr.cate_q)) > 1e-9:
+            t_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_ite_ctx"]).predict(Xq)
+            c_r2 = float(r2_score(tr.cate_q, t_hat))
+            assert c_r2 < 0.05, f"{law_id}[{split}] wordless shape/rep shortcut on CATE: R^2={c_r2:.4f}"

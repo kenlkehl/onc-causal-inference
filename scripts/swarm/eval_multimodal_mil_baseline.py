@@ -242,6 +242,9 @@ def _build_estimator(
             "variant": variant,
             "n_folds": 5,
             "use_neural_text": True,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": True,
+            "mil_replace_note_embedder": False,
             "use_neural_numeric": True,
             "use_neural_mil": False,
             "mil_mode": None,
@@ -262,7 +265,10 @@ def _build_estimator(
         cfg = {
             "variant": variant,
             "n_folds": 5,
-            "use_neural_text": True,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "mil_replace_note_embedder": True,
             "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier1_frozen",
@@ -288,7 +294,10 @@ def _build_estimator(
         cfg = {
             "variant": variant,
             "n_folds": 5,
-            "use_neural_text": True,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "mil_replace_note_embedder": True,
             "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier2_unfrozen",
@@ -314,7 +323,10 @@ def _build_estimator(
         cfg = {
             "variant": variant,
             "n_folds": 5,
-            "use_neural_text": True,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "mil_replace_note_embedder": True,
             "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier2_unfrozen",
@@ -432,6 +444,37 @@ def _extract_record(
             hte_power_regime = "partial_id_stress"
         elif bool(truth.is_null_cate):
             hte_power_regime = "null"
+        else:
+            # Predeclared Round 1 / Round 2 / Power reporting standard (honesty_guard_log Entry 11)
+            _predeclared_prefixes = {
+                "adv01": "adequately_powered_hte",
+                "adv02": "adequately_powered_hte",
+                "adv03": "underpowered_hte",
+                "adv04": "underpowered_hte",
+                "adv05": "underpowered_hte",
+                "adv06": "partial_id_stress",
+                "adv07": "adequately_powered_hte",
+                "adv08": "null",
+                "r2_01": "adequately_powered_hte",
+                "r2_02": "adequately_powered_hte",
+                "r2_03": "adequately_powered_hte",
+                "r2_04": "null",
+                "r2_05": "adequately_powered_hte",
+                "r2_06": "partial_id_stress",
+                "pwr01a": "underpowered_hte",
+                "pwr01b": "adequately_powered_hte",
+                "pwr02a": "underpowered_hte",
+                "pwr02b": "adequately_powered_hte",
+                "pwr03a": "underpowered_hte",
+                "pwr03b": "adequately_powered_hte",
+            }
+            lid_probe = str((extra_meta or {}).get("law_id") or study.study_id).lower()
+            for pfx, reg_lbl in _predeclared_prefixes.items():
+                if lid_probe.startswith(pfx):
+                    hte_power_regime = reg_lbl
+                    break
+            if hte_power_regime is None:
+                hte_power_regime = "unclassified"
 
     rec: dict[str, Any] = {
         "study_id": study.study_id,
@@ -506,6 +549,11 @@ def _extract_record(
         "neural_mil_fit_time_s": ex.get("neural_mil_fit_time_s"),
         "neural_numeric_active": ex.get("neural_numeric_active"),
         "n_num_km_clusters_mean": ex.get("n_num_km_clusters_mean"),
+        "num_km_anisotropy_centering_applied": ex.get("num_km_anisotropy_centering_applied"),
+        "num_km_eff_sim_threshold": ex.get("num_km_eff_sim_threshold"),
+        "num_km_eff_seed_stop_sim": ex.get("num_km_eff_seed_stop_sim"),
+        "num_km_eff_merge_sim": ex.get("num_km_eff_merge_sim"),
+        "use_neural_text_effective": bool(ex.get("neural_text_active", False)),
         "balance_max_smd": ex.get("balance_max_smd_all"),
         "estimator_config": dict(estimator_config) if estimator_config is not None else None,
         "code_provenance": dict(code_provenance) if code_provenance is not None else None,
@@ -842,15 +890,19 @@ def run_adv_r1_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) ->
     }
 
 
-def build_expected_roster_for_suite(
+_CANONICAL_DIGEST_CACHE: dict[tuple[str, int, int, int, int], dict[tuple[str, int, str], str]] = {}
+
+
+def build_expected_roster_and_digests_for_suite(
     suite: str,
     *,
     seed: int = 0,
     n_ctx_val: int = 800,
     mil_inner_folds: int = 3,
     n_draws: int = 2,
-) -> list[tuple[str, str, int, str]]:
-    """Build deterministic expected (study_id, method, seed, suite) keys for a standard suite."""
+    include_digests: bool = True,
+) -> tuple[list[tuple[str, str, int, str]], dict[tuple[str, int, str], str]]:
+    """Build deterministic expected (study_id, method, seed, suite) keys and canonical input_digests."""
     m_def = "v35_default"
     m_t1 = f"v35_mil_t1_numkm_m{int(mil_inner_folds)}"
     m_f0 = f"v35_mil_t2_frozen0_numkm_m{int(mil_inner_folds)}"
@@ -858,10 +910,25 @@ def build_expected_roster_for_suite(
     all4 = (m_def, m_t1, m_f0, m_t2)
     base2 = (m_def, m_t1)
     keys: list[tuple[str, str, int, str]] = []
+    cache_k = (str(suite), int(seed), int(n_ctx_val), int(mil_inner_folds), int(n_draws))
+    digests: dict[tuple[str, int, str], str] = {}
+    if include_digests and cache_k in _CANONICAL_DIGEST_CACHE:
+        digests = dict(_CANONICAL_DIGEST_CACHE[cache_k])
+        include_digests_compute = False
+    else:
+        include_digests_compute = bool(include_digests)
 
     if suite == "hnscc01_t2_numkm":
         for m in all4:
             keys.append(("oci_val_notes_hnscc01_neg", m, int(seed), suite))
+        if include_digests_compute:
+            specs = [
+                s for s in get_external_cohort_specs("standard", n_ctx_val=2000)
+                if s.study_id == "oci_val_notes_hnscc01_neg"
+            ]
+            if specs:
+                st = load_factual_study(specs[0])
+                digests[(st.study_id, int(seed), suite)] = st.input_digest()
     elif suite == "oci_other4":
         target_ids = (
             "oci_val_long_dlbcl01_pos",
@@ -870,9 +937,17 @@ def build_expected_roster_for_suite(
             "oci_llm_myeloma_q03_v049",
             "oci_mm_nsclc_5c5m",
         )
+        spec_map = (
+            {s.study_id: s for s in get_external_cohort_specs("standard", n_ctx_val=n_ctx_val)}
+            if include_digests_compute
+            else {}
+        )
         for sid in target_ids:
             for m in all4:
                 keys.append((sid, m, int(seed), suite))
+            if include_digests_compute and sid in spec_map:
+                st = load_factual_study(spec_map[sid])
+                digests[(st.study_id, int(seed), suite)] = st.input_digest()
     elif suite == "bench_multimodal":
         t1_fast = {s.study_id: s for s in get_tier1_specs("fast_dev")}
         t1_rmst = {s.study_id: s for s in get_tier1_specs("rmst_dev")}
@@ -887,6 +962,8 @@ def build_expected_roster_for_suite(
         ]
         for sp, run_t2 in t1_picks:
             st, _ = build_tier1_study(sp)
+            if include_digests:
+                digests[(st.study_id, int(seed), suite)] = st.input_digest()
             ms = all4 if (_study_has_ctx_notes(st) and run_t2) else base2
             for m in ms:
                 keys.append((st.study_id, m, int(seed), suite))
@@ -900,6 +977,8 @@ def build_expected_roster_for_suite(
             law = rd_map[lid]
             for d in range(nd):
                 st, _ = law.sample_draw(d)
+                if include_digests:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
                 ms = all4 if (_study_has_ctx_notes(st) and run_t2) else base2
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -912,6 +991,8 @@ def build_expected_roster_for_suite(
             law = tr_map[lid]
             for d in range(2):
                 st, _ = law.sample_draw(d)
+                if include_digests:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
                 ms = all4 if _study_has_ctx_notes(st) else base2
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -921,6 +1002,8 @@ def build_expected_roster_for_suite(
         for law in get_adversarial_healthcare_dev_laws():
             for d in range(int(n_draws)):
                 st, _ = law.sample_draw(d)
+                if include_digests:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
                 ms = all4 if _study_has_ctx_notes(st) else base2
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -930,6 +1013,8 @@ def build_expected_roster_for_suite(
         for law in get_adversarial_healthcare_r2_dev_laws():
             for d in range(int(n_draws)):
                 st, _ = law.sample_draw(d)
+                if include_digests:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
                 ms = all4 if _study_has_ctx_notes(st) else base2
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -941,10 +1026,60 @@ def build_expected_roster_for_suite(
         for law in get_adversarial_healthcare_power_dev_laws():
             for d in range(int(n_draws)):
                 st, _ = law.sample_draw(d)
+                if include_digests:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
                 ms = all4 if _study_has_ctx_notes(st) else base2
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
+    if include_digests and digests:
+        _CANONICAL_DIGEST_CACHE[cache_k] = dict(digests)
+    return keys, digests
+
+
+def build_expected_roster_for_suite(
+    suite: str,
+    *,
+    seed: int = 0,
+    n_ctx_val: int = 800,
+    mil_inner_folds: int = 3,
+    n_draws: int = 2,
+) -> list[tuple[str, str, int, str]]:
+    """Build deterministic expected (study_id, method, seed, suite) keys for a standard suite."""
+    keys, _ = build_expected_roster_and_digests_for_suite(
+        suite,
+        seed=seed,
+        n_ctx_val=n_ctx_val,
+        mil_inner_folds=mil_inner_folds,
+        n_draws=n_draws,
+        include_digests=False,
+    )
     return keys
+
+
+def _validate_and_sig_provenance(prov: Mapping[str, Any] | None, *, context: str) -> tuple[str, ...]:
+    """Validate that a code_provenance mapping is complete and build a canonical consistency signature."""
+    if not isinstance(prov, Mapping) or not prov:
+        raise ValueError(f"Missing required code_provenance stamp in {context}")
+    git_head = str(prov.get("git_head") or "").strip()
+    git_diff = str(prov.get("git_diff_sha256") or "").strip()
+    untracked = str(prov.get("untracked_files_sha256") or "").strip()
+    worktree = str(prov.get("worktree_content_sha256") or "").strip()
+    if not git_head or not git_diff or not worktree:
+        raise ValueError(f"Incomplete git/worktree fields in code_provenance ({context})")
+    bm = prov.get("benchmark_manifests")
+    if not isinstance(bm, Mapping) or not bm:
+        raise ValueError(f"Missing required benchmark_manifests in code_provenance ({context})")
+    enc = prov.get("clinical_encoder_provenance")
+    if not isinstance(enc, Mapping) or not enc.get("weights_sha256") or not enc.get("tokenizer_sha256"):
+        raise ValueError(f"Missing required clinical_encoder_provenance digests in {context}")
+    return (
+        git_head,
+        git_diff,
+        untracked,
+        worktree,
+        json.dumps(dict(bm), sort_keys=True),
+        json.dumps(dict(enc), sort_keys=True),
+    )
 
 
 def merge_parts(
@@ -954,33 +1089,32 @@ def merge_parts(
     allow_mixed_revisions: bool = False,
     expected_keys: Sequence[tuple[str, str, int, str]] | None = None,
     allow_incomplete: bool = False,
+    verify_canonical_digests: bool = True,
 ) -> None:
-    """Strictly validate roster completeness, provenance, and digests before emitting RFC-8259 JSON."""
+    """Strictly validate roster completeness, provenance, and canonical digests before emitting RFC-8259 JSON."""
     merged_records: list[dict[str, Any]] = []
     suites_meta: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, int, str]] = set()
     study_digests: dict[tuple[str, int], str] = {}
-    revisions: set[tuple[str, str, str]] = set()
+    revisions: set[tuple[str, ...]] = set()
     run_provs: list[dict[str, Any]] = []
-    seen_prov_sigs: set[tuple[str, str, str]] = set()
+    seen_prov_sigs: set[tuple[str, ...]] = set()
     suite_params: dict[str, dict[str, int]] = {}
+    part_suites_declared: set[str] = set()
 
     for p in part_paths:
         data = json.loads(p.read_text(encoding="utf-8"))
         recs = data.get("records", [])
-        part_prov = data.get("code_provenance") or {}
-        if part_prov:
-            sig = (
-                str(part_prov.get("git_head", "")),
-                str(part_prov.get("git_diff_sha256", "")),
-                str(part_prov.get("untracked_files_sha256", "legacy_none")),
-            )
+        part_prov = data.get("code_provenance") or None
+        if part_prov is not None:
+            sig = _validate_and_sig_provenance(part_prov, context=f"part:{p.name}")
             revisions.add(sig)
             if sig not in seen_prov_sigs:
                 seen_prov_sigs.add(sig)
                 run_provs.append(part_prov)
         st_name = str(data.get("suite") or "")
         if st_name:
+            part_suites_declared.add(st_name)
             sp_cur = suite_params.setdefault(st_name, {})
             if "mil_inner_folds" in data:
                 sp_cur["mil_inner_folds"] = int(data["mil_inner_folds"])
@@ -990,14 +1124,21 @@ def merge_parts(
                 sp_cur["n_ctx_val"] = int(data["n_ctx_val"])
         for r in recs:
             r_prov = r.get("code_provenance") or part_prov
-            if r_prov:
-                rsig = (
-                    str(r_prov.get("git_head", "")),
-                    str(r_prov.get("git_diff_sha256", "")),
-                    str(r_prov.get("untracked_files_sha256", "legacy_none")),
+            rsig = _validate_and_sig_provenance(
+                r_prov, context=f"record:{r.get('study_id')}:{r.get('method')} in {p.name}"
+            )
+            revisions.add(rsig)
+            if rsig not in seen_prov_sigs:
+                seen_prov_sigs.add(rsig)
+                run_provs.append(r_prov)
+            enc_prov = r_prov.get("clinical_encoder_provenance", {})
+            rec_mil_w = r.get("neural_mil_weights_sha256")
+            if rec_mil_w is not None and str(rec_mil_w) != str(enc_prov.get("weights_sha256")):
+                raise ValueError(
+                    f"Record neural_mil_weights_sha256 ({rec_mil_w}) disagrees with "
+                    f"code_provenance.clinical_encoder_provenance.weights_sha256 ({enc_prov.get('weights_sha256')}) in {p.name}"
                 )
-                revisions.add(rsig)
-            k = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)), str(r.get("suite", "")))
+            k = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)), str(r.get("suite", st_name)))
             if k in seen_keys:
                 raise ValueError(f"Duplicate merged record key {k} in {p}")
             seen_keys.add(k)
@@ -1019,38 +1160,84 @@ def merge_parts(
             }
         )
 
-    if len(revisions) > 1 and not allow_mixed_revisions:
-        raise ValueError(f"Refusing to merge mixed code revisions: {sorted(revisions)}")
+    if len(merged_records) == 0 and not allow_incomplete:
+        raise ValueError("Refusing to certify empty merge with 0 records. Pass allow_incomplete=True for recovery output.")
 
-    # Roster completeness validation: auto-build expected keys for known standard suites if not supplied
+    if len(revisions) == 0:
+        raise ValueError("Refusing to certify merge with no validated code_provenance stamps.")
+
+    if len(revisions) > 1 and not allow_mixed_revisions:
+        raise ValueError(f"Refusing to merge mixed code/encoder/manifest provenance ({len(revisions)} distinct signatures)")
+
+    # Roster & canonical input_digest validation: derive standard suites from BOTH part metadata AND records!
     known_std = {"hnscc01_t2_numkm", "oci_other4", "bench_multimodal", "adv_r1_dev", "adv_r2_dev", "adv_power_dev"}
+    suites_present: list[str] = []
+    seeds_seen = sorted({int(r.get("seed", 0)) for r in merged_records}) or [0]
     if expected_keys is None:
         exp_set: set[tuple[str, str, int, str]] = set()
-        seeds_seen = sorted({int(r.get("seed", 0)) for r in merged_records}) or [0]
-        suites_present = sorted({str(r.get("suite", "")) for r in merged_records} & known_std)
+        suites_present = sorted((part_suites_declared | {str(r.get("suite", "")) for r in merged_records}) & known_std)
         for s_nm in suites_present:
             sp = suite_params.get(s_nm, {})
             for sd_v in seeds_seen:
-                exp_set.update(
-                    build_expected_roster_for_suite(
-                        s_nm,
-                        seed=sd_v,
-                        n_ctx_val=sp.get("n_ctx_val", 800),
-                        mil_inner_folds=sp.get("mil_inner_folds", 3),
-                        n_draws=sp.get("n_draws", 2),
-                    )
+                sk_list, _ = build_expected_roster_and_digests_for_suite(
+                    s_nm,
+                    seed=sd_v,
+                    n_ctx_val=sp.get("n_ctx_val", 800),
+                    mil_inner_folds=sp.get("mil_inner_folds", 3),
+                    n_draws=sp.get("n_draws", 2),
+                    include_digests=False,
                 )
+                exp_set.update(sk_list)
     else:
         exp_set = {tuple(x) for x in expected_keys}  # type: ignore[misc]
 
     missing_keys = sorted(exp_set - seen_keys) if exp_set else []
     unexpected_keys = sorted(seen_keys - exp_set) if exp_set else []
-    roster_complete = (len(missing_keys) == 0) if exp_set else True
     if missing_keys and not allow_incomplete:
         raise ValueError(
             f"Refusing to certify incomplete merge ({len(seen_keys)}/{len(exp_set)} expected records; "
             f"missing {len(missing_keys)}, e.g. {missing_keys[:5]}). Pass allow_incomplete=True for recovery output."
         )
+    if unexpected_keys and not allow_incomplete:
+        raise ValueError(
+            f"Refusing to certify merge with {len(unexpected_keys)} unexpected record key(s), "
+            f"e.g. {unexpected_keys[:5]}. Pass allow_incomplete=True for recovery output."
+        )
+
+    expected_digests: dict[tuple[str, int, str], str] = {}
+    if verify_canonical_digests and suites_present and (not allow_incomplete):
+        for s_nm in suites_present:
+            sp = suite_params.get(s_nm, {})
+            for sd_v in seeds_seen:
+                _, sd_map = build_expected_roster_and_digests_for_suite(
+                    s_nm,
+                    seed=sd_v,
+                    n_ctx_val=sp.get("n_ctx_val", 800),
+                    mil_inner_folds=sp.get("mil_inner_folds", 3),
+                    n_draws=sp.get("n_draws", 2),
+                    include_digests=True,
+                )
+                expected_digests.update(sd_map)
+
+    canonical_digest_mismatches: list[list[Any]] = []
+    if verify_canonical_digests and expected_digests:
+        for r in merged_records:
+            dk = (str(r["study_id"]), int(r.get("seed", 0)), str(r.get("suite", "")))
+            if dk in expected_digests and str(r["input_digest"]) != expected_digests[dk]:
+                canonical_digest_mismatches.append([dk[0], dk[1], dk[2], str(r["input_digest"]), expected_digests[dk]])
+        if canonical_digest_mismatches and not allow_incomplete:
+            bad0 = canonical_digest_mismatches[0]
+            raise ValueError(
+                f"Canonical input_digest mismatch for {(bad0[0], bad0[1], bad0[2])}: "
+                f"got {bad0[3]}, expected {bad0[4]}"
+            )
+
+    roster_complete = bool(
+        len(merged_records) > 0
+        and len(missing_keys) == 0
+        and len(unexpected_keys) == 0
+        and len(canonical_digest_mismatches) == 0
+    )
 
     merge_prov = capture_code_provenance()
     ident_recs = [r for r in merged_records if r.get("identification_stratum", "identifiable") == "identifiable"]

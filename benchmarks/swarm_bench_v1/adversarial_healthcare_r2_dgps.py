@@ -154,186 +154,216 @@ R2_DEV_LEXICON = R2ClinicalLexicon(
         ),
     ),
     crisis_phrases={
-        "affirmed_crisis": (
-            "Acute grade three immune-mediated hepatobiliary and pulmonary flare prompted urgent ward admission with high-dose methylprednisolone rescue.",
-            "Severe intercurrent checkpoint-induced transaminitis and hypoxic pneumonitis required systemic corticosteroid pulse and therapy hold.",
-            "Hospitalized mid-course for fulminant drug-induced liver injury alongside acute interstitial lung infiltrates needing supplemental oxygen.",
-            "Emergency escalation initiated for severe grade three immune toxicity combining marked hepatocellular injury and acute dyspnea.",
+        'affirmed_crisis': (
+            'Acute high grade immune liver and lung flare prompted urgent ward admission with steroid rescue here.',
+            'Severe intercurrent immune transaminitis and hypoxic pneumonitis forced high dose systemic steroid pulse care on visit.',
+            'Hospitalized mid course for fulminant drug liver injury alongside acute lung infiltrates and oxygen within encounter.',
+            'Emergency escalation started for severe immune toxicity combining marked liver injury and dyspnea on review.',
         ),
-        "clear_baseline": (
-            "Hepatic and pulmonary organ review remains completely clear with normal baseline exercise tolerance and full clearance for upcoming regimen.",
-            "Organ toxicity screen is unremarkable today with restored physiologic baseline and unrestricted readiness for next systemic protocol.",
-            "Zero active hepatic or respiratory toxicity present on current visit; patient stands fully cleared for planned therapeutic line.",
-            "Baseline hepatic function and pulmonary reserve look entirely healthy today without residual inflammation or treatment barriers.",
+        'clear_baseline': (
+            'Hepatic and pulmonary organ review stays completely clear with normal baseline endurance and regimen clearance.',
+            'Organ toxicity screen looks unremarkable with restored physiologic baseline and unrestricted protocol readiness.',
+            'Zero active hepatic or respiratory toxicity appears on visit and patient stands cleared for planned therapy.',
+            'Baseline hepatic function and pulmonary reserve appear wholly healthy lacking residual inflammation or barriers.',
         ),
-        "mid_absent": (
-            "Interval toxicity check shows no hepatic flare, no interstitial lung injury, and zero requirement for steroid rescue.",
-            "Denies acute dyspnea, jaundice, or severe organ toxicity during mid-course check; regimen continued without interruption.",
-            "Unclear whether brief mild afternoon malaise reflects minor dehydration; no objective hepatotoxicity or pneumonitis identified.",
-            "Remote minor transaminase blip from an unrelated antibiotic five years ago remains clinically irrelevant with quiet interval organ review.",
+        'mid_routine': (
+            'Mid course organ surveillance confirms steady baseline hepatic and pulmonary function without interval changes.',
+            'Routine interim chart audit documents stable liver chemistry and clear chest auscultation during therapy.',
+            'Scheduled mid interval assessment shows calm respiratory status and preserved hepatic reserve across visits.',
+            'Interim outpatient review verifies uncomplicated mid course tolerance with unremarkable chest and liver status.',
+        ),
+        'mid_absent': (
+            'Interval toxicity check shows zero hepatic flare and clear lungs with zero steroid rescue needed now.',
+            'Denies acute dyspnea or jaundice or severe organ toxicity while continuing systemic regimen smoothly within assessment.',
+            'Mild fleeting afternoon tiredness suggests simple dehydration lacking any liver injury or pneumonitis on fresh visit.',
+            'Distant minor transaminase blip from an unrelated antibiotic years back stays clinically quiet within visit.',
         ),
     },
     benign_decoy_phrases={
-        "affirmed_active": (
-            "Intercurrent mild viral nasal congestion and scratchy throat managed conservatively with saline spray over three days.",
-            "Brief self-limited contact irritation on left forearm from adhesive bandage resolved promptly with bland petrolatum ointment.",
-            "Transient tension brow ache following poor overnight sleep subsided completely after single acetaminophen tablet.",
+        'affirmed_active': (
+            'Intercurrent mild viral nasal congestion and scratchy throat managed with saline spray promptly.',
+            'Short superficial contact irritation on left forearm from adhesive cleared with ointment within visit.',
+            'Transient tension brow ache following poor overnight rest eased after mild analgesic within fresh visit.',
         ),
-        "absent": (
-            "No intercurrent minor upper respiratory sniffles or superficial skin irritation reported between clinic dates.",
-            "Denies trivial viral cold symptoms, adhesive rash, or fleeting tension headache during interval check.",
+        'absent': (
+            'Zero intercurrent minor upper nasal congestion or throat irritation reported between visits now.',
+            'Denies superficial adhesive skin redness or mild forearm irritation during recent weeks within review.',
+            'Patient reports zero brief tension headache or minor muscle soreness since last clinic within encounter.',
         ),
     },
     concept_phrases={
-        "chronic_burden": {
-            "affirmed_active": (
-                "Persistent multi-organ frailty with moderate chronic kidney insufficiency and deconditioned baseline endurance continues.",
-                "Ongoing heavy comorbidity burden featuring longstanding diabetic microangiopathy and fragile functional reserve.",
-                "Sustained baseline physiologic frailty with chronic hypoalbuminemia and limited ambulatory stamina persists.",
+        'chronic_burden': {
+            'affirmed_active': (
+                'Ongoing multi organ frailty with chronic renal impairment and low endurance continues on staging.',
+                'Ongoing heavy comorbidity burden featuring diabetic vessel injury and frailty persists within review.',
+                'Chronic baseline physiologic frailty with nutritional depletion and weak stamina continues within visit.',
+                'Pronounced multisystem chronic debility limits walking speed and daily independence on fresh clinic visit.',
+                'Enduring severe baseline comorbidity burden weakens functional organ reserve steadily within visit.',
+                'Established chronic physical frailty with muscle wasting and renal decline stays prominent on review.',
             ),
-            "negated_absent": (
-                "No chronic multi-organ frailty or severe comorbidity impairment; independent daily physical stamina preserved.",
-                "Denies baseline deconditioning, diabetic organ damage, or limiting chronic comorbidity burden.",
+            'negated_absent': (
+                'Zero chronic multi organ frailty or limiting kidney comorbidity with strong stamina within visit.',
+                'Denies baseline deconditioning or diabetic vessel damage or limiting chronic disease on surveillance.',
             ),
-            "uncertain_hedged": (
-                "Borderline subjective tiredness of unclear significance, insufficient to establish chronic multi-organ frailty.",
-                "Questionable mild stamina dip possibly tied to travel fatigue rather than true baseline frailty.",
+            'uncertain_hedged': (
+                'Borderline subjective tiredness stays unclear and cannot establish chronic frailty within fresh staging.',
+                'Questionable mild stamina dip may reflect travel strain rather than baseline frailty within documentation.',
             ),
-            "historical_resolved": (
-                "Prior temporary deconditioning after orthopedic knee surgery four years ago fully rehabilitated with strong stamina since.",
-                "Past transient nutritional decline during earlier surgical recovery resolved completely years prior.",
-            ),
-        },
-        "high_burden": {
-            "affirmed_active": (
-                "Extensive bulky retroperitoneal and hepatic tumor volume confirms high systemic disease burden requiring aggressive escalation.",
-                "Substantial widespread nodal and solid-organ tumor load indicates heavy anatomic malignancy burden.",
-                "Markedly elevated systemic tumor volume across multiple visceral sites reflects advanced high-burden presentation.",
-            ),
-            "negated_absent": (
-                "Minimal low-volume localized disease without bulky visceral spread or heavy systemic tumor burden.",
-                "No extensive retroperitoneal bulk or widespread organ involvement detected on staging survey.",
-            ),
-            "uncertain_hedged": (
-                "Equivocal sub-centimeter retroperitoneal prominence cannot confirm high systemic tumor burden.",
-                "Borderline indeterminate hepatic attenuation of uncertain malignant significance.",
-            ),
-            "historical_resolved": (
-                "Previously bulky abdominal mass prior to definitive resection thirty-six months prior stays cleared with minimal disease.",
-                "Historic high-volume nodal presentation cleared after initial induction therapy without bulky recurrence.",
+            'historical_resolved': (
+                'Past brief deconditioning after orthopedic knee repair years earlier recovered completely promptly.',
+                'Distant mild nutritional dip after older surgery cleared completely with strong vigor within staging.',
             ),
         },
-        "organ_reserve": {
-            "affirmed_active": (
-                "Robust cardiopulmonary and marrow reserve confirmed with brisk stair climbing and normal multiorgan synthetic capacity.",
-                "Strong baseline physiologic resilience and preserved end-organ reserve support intensive therapeutic tolerance.",
-                "Excellent cardiopulmonary conditioning and intact renal-hepatic reserve documented during clinical clearance.",
+        'high_burden': {
+            'affirmed_active': (
+                'Substantial bulky abdominal and liver tumor mass establishes heavy systemic burden on fresh clinic chart.',
+                'Widespread nodal and solid organ tumor deposits indicate heavy anatomic cancer burden within staging.',
+                'Markedly elevated systemic tumor volume across visceral sites reflects heavy burden within fresh review.',
+                'Dominant bulky chest and liver disease bulk demands urgent intensive systemic therapy within documentation.',
+                'Extensive multifocal cancer bulk across torso organs confirms high total tumor load within review.',
+                'Pronounced bulky visceral and nodal tumor load marks aggressive high volume presentation on staging.',
             ),
-            "negated_absent": (
-                "Impaired baseline organ reserve with reduced cardiopulmonary tolerance and diminished functional capacity.",
-                "Lacks robust cardiopulmonary reserve; limited exertional ceiling noted across clinic assessments.",
+            'negated_absent': (
+                'Minimal low volume localized disease lacking bulky visceral spread or heavy tumor load within assessment.',
+                'Zero extensive retroperitoneal bulk or widespread organ mass detected on body staging within staging.',
             ),
-            "uncertain_hedged": (
-                "Cardiopulmonary conditioning appears intermediate with uncertain exertional reserve pending formal walk test.",
-                "Equivocal baseline physiologic resilience; functional ceiling remains difficult to grade today.",
+            'uncertain_hedged': (
+                'Equivocal tiny retroperitoneal node prominence cannot prove heavy systemic tumor burden on fresh review.',
+                'Borderline indeterminate liver spot stays uncertain for extensive systemic cancer load within fresh review.',
             ),
-            "historical_resolved": (
-                "Formerly strong marathon conditioning prior to diagnosis has waned and no longer reflects current reduced reserve.",
-                "Historical athletic stamina noted in distant records does not persist at present evaluation.",
-            ),
-        },
-        "immune_signature": {
-            "affirmed_active": (
-                "Pathology addendum demonstrates dense intratumoral CD8 lymphocytic infiltration and strongly inflamed interferon signature.",
-                "Biopsy immunophenotyping reveals brisk T-cell inflamed microenvironment with high PD-L1 combined positivity.",
-                "Active immune-inflamed tumor phenotype confirmed by abundant cytotoxic lymphocytes and interferon-gamma gene activation.",
-            ),
-            "negated_absent": (
-                "Immune-desert pathology profile shows sparse lymphocytic infiltrate and negative PD-L1 microenvironment staining.",
-                "No T-cell inflamed signature or brisk intratumoral CD8 infiltration observed on tissue review.",
-            ),
-            "uncertain_hedged": (
-                "Patchy focal lymphoid aggregates of uncertain predictive significance without confirmed inflamed immune signature.",
-                "Borderline heterogeneous PD-L1 staining yields equivocal immune microenvironment classification.",
-            ),
-            "historical_resolved": (
-                "Archived primary biopsy from six years ago showed mild lymphoid rimming, superseded by current cold metastatic profile.",
-                "Old historical immune stain from remote primary lesion does not represent active metastatic biology.",
+            'historical_resolved': (
+                'Previously bulky abdominal mass prior to definitive resection years back stays cleared on staging.',
+                'Historic high volume nodal disease cleared after initial induction without bulky relapse on staging.',
             ),
         },
-        "visceral_involvement": {
-            "affirmed_active": (
-                "Confirmed active bilobar hepatic and adrenal visceral metastases with progressive parenchymal distortion.",
-                "Substantial visceral organ involvement spans both liver lobes and pleura on current staging series.",
-                "Active visceral metastatic seeding within hepatic parenchyma and pulmonary bases documented today.",
+        'organ_reserve': {
+            'affirmed_active': (
+                'Strong cardiopulmonary and marrow reserve verified with effortless stair endurance on fresh visit.',
+                'Strong baseline physiologic resilience and intact organ reserve support potent dosing on fresh visit.',
+                'Solid heart lung conditioning alongside normal kidney and liver reserve documented within fresh staging.',
+                'Healthy baseline physical conditioning and strong organ reserve clear intensive regimens within assessment.',
+                'Intact cardiac pulmonary and renal reserve with brisk daily endurance confirmed on clinic staging.',
+                'High functional cardiopulmonary reserve and normal marrow capacity stand documented on fresh clinic panel.',
             ),
-            "negated_absent": (
-                "Zero visceral parenchymal metastases identified; liver, adrenal glands, and lungs remain free of seeding.",
-                "Denies visceral organ spread with completely clear hepatic and pulmonary parenchyma.",
+            'negated_absent': (
+                'Impaired baseline organ reserve with poor cardiopulmonary ceiling limits exertion on fresh review.',
+                'Lacks robust cardiopulmonary reserve with low exertional ceiling noted across checks on fresh review.',
             ),
-            "uncertain_hedged": (
-                "Tiny indeterminate hepatic cyst versus possible early visceral focus remains unverified.",
-                "Subtle equivocal adrenal nodularity lacks definitive radiographic features of visceral metastasis.",
+            'uncertain_hedged': (
+                'Baseline heart lung resilience stays borderline with uncertain reserve awaiting testing on fresh review.',
+                'Equivocal baseline physiologic resilience leaves functional ceiling difficult to grade within fresh review.',
             ),
-            "historical_resolved": (
-                "Single solitary liver lesion ablated four years ago leaves only inert scar without active visceral spread.",
-                "Remote excised adrenal deposit shows no recurrent visceral involvement on interval scans.",
-            ),
-        },
-        "prior_intolerance": {
-            "affirmed_active": (
-                "Documented recurrent intolerance to outpatient infusion clinic schedules with repeated severe nausea and missed follow-up.",
-                "Active treatment-fatigue syndrome and persistent GI intolerance threaten protocol adherence and timely monitoring.",
-                "Ongoing marked emetic intolerance and logistical clinic dropout risk flagged by oncology social work.",
-            ),
-            "negated_absent": (
-                "No therapy intolerance or attendance barriers; patient maintains reliable scheduled monitoring without severe emesis.",
-                "Denies persistent treatment intolerance, uncontrolled nausea, or missed clinic visits.",
-            ),
-            "uncertain_hedged": (
-                "Occasional mild queasiness of uncertain durability without clear pattern of treatment intolerance.",
-                "Possible mild schedule friction raised briefly, though adherence risk remains indeterminate.",
-            ),
-            "historical_resolved": (
-                "Past nausea during an unrelated regimen sixty months back subsided fully under updated prophylaxis.",
-                "Historical clinic transportation obstacle ended after relocation and no longer impairs monitoring.",
+            'historical_resolved': (
+                'Formerly strong marathon stamina predating illness faded and no longer persists on clinic staging.',
+                'Historical athletic stamina recorded in distant charts does not reflect current state within surveillance.',
             ),
         },
-        "late_prog_flare": {
-            "affirmed_active": (
-                "Sudden pre-index clinical deterioration with rapid malignant ascites accumulation and escalating refractory bone pain.",
-                "Abrupt pre-baseline progression surge manifests as fresh neoplastic chest effusion and escalating spinal pain.",
-                "Acute pre-index tumor flare evidenced by fast-rising symptomatic organ compression and abrupt functional drop.",
+        'immune_signature': {
+            'affirmed_active': (
+                'Pathology addendum proves dense intratumoral cytotoxic lymphocyte infiltration and hot interferon profile on visit.',
+                'Biopsy immune assay shows brisk inflamed lymphocyte infiltrate with elevated checkpoint ligand staining on visit.',
+                'Confirmed inflamed tumor microenvironment marked by rich effector lymphocytes and strong interferon genes.',
+                'Strongly immunogenic core biopsy shows dense lymphoid infiltrate and marked checkpoint ligand expression clearly.',
+                'Brisk effector lymphocyte infiltration with activated interferon gamma signature confirmed on tumor core on fresh clinic check.',
+                'Active hot immune profile verified via abundant cytotoxic lymphocytes and strong checkpoint ligand staining now.',
             ),
-            "negated_absent": (
-                "Stable disease trajectory with zero acute progression surge, no malignant fluid shift, and quiet bone symptoms.",
-                "No sudden pre-index clinical deterioration or abrupt symptomatic progression observed.",
+            'negated_absent': (
+                'Immune desert pathology profile shows sparse lymphocytes and negative checkpoint ligand staining within assessment.',
+                'Zero inflamed effector lymphocyte signature or dense cytotoxic infiltration seen on tissue review within staging.',
             ),
-            "uncertain_hedged": (
-                "Mild transient flank ache of uncertain etiology without objective radiographic progression flare.",
-                "Equivocal subtle symptom fluctuation insufficient to diagnose acute malignant progression.",
+            'uncertain_hedged': (
+                'Patchy focal lymphoid clusters stay uncertain without confirmed inflamed immune microenvironment on visit.',
+                'Heterogeneous borderline checkpoint ligand staining across biopsy zones leaves tumor immune grading unclear here.',
             ),
-            "historical_resolved": (
-                "Remote tumor pain crisis prior to palliative radiation two years ago subsided fully with durable control.",
-                "Previous pleural effusion episode cleared after earlier pleurodesis and remains inactive.",
+            'historical_resolved': (
+                'Archived primary biopsy from years earlier showed mild lymphoid rimming replaced by cold relapse within oncology documentation.',
+                'Distant archival immune staining from prior primary tumor no longer represents cold metastasis within encounter.',
             ),
         },
-        "absolute_contra": {
-            "affirmed_active": (
-                "Absolute clinical contraindication logged: active uncontrolled autoimmune myocarditis with elevated troponin strictly prohibits investigational agent.",
-                "Strict therapeutic contraindication confirmed due to ongoing symptomatic drug-class anaphylaxis history and active CNS bleed.",
-                "Definitive eligibility exclusion documented: active severe lupus cerebritis and recent hemorrhagic stroke bar assigned drug class.",
-                "Unambiguous absolute contraindication present: active refractory myasthenic crisis strictly forbids administration of experimental therapy.",
+        'visceral_involvement': {
+            'affirmed_active': (
+                'Verified active bilobar liver and adrenal visceral deposits distort adjacent parenchyma on review.',
+                'Substantial visceral organ involvement spans both liver lobes and pleura on current staging promptly.',
+                'Active visceral metastatic seeding inside hepatic parenchyma and lower lung bases documented on staging.',
+                'Progressive multifocal liver and pulmonary visceral metastases expand across deep parenchyma within review.',
+                'Definite solid organ visceral tumor deposits occupy hepatic dome and adrenal gland clearly today.',
+                'Confirmed active deep visceral spread affects both hepatic segments and lower lung fields on staging.',
             ),
-            "negated_absent": (
-                "Formal safety clearance confirms zero autoimmune myocarditis, no severe drug-class anaphylaxis, and no CNS hemorrhage.",
-                "Absolute contraindication screen is entirely negative with intact cardiac conduction and zero bleeding exclusion.",
-                "Cleared without absolute therapeutic contraindications; no neuromuscular crisis or severe hypersensitivity barriers.",
+            'negated_absent': (
+                'Zero visceral parenchymal metastases identified as liver and lungs stay completely clear promptly.',
+                'Denies visceral organ spread with clean hepatic parenchyma and clear pulmonary bases on surveillance.',
             ),
-            "historical_resolved": (
-                "Remote childhood penicillin rash forty years ago carries zero cross-reactivity and imposes no contraindication today.",
-                "Prior minor self-limited pericardial rub ten years ago resolved completely without cardiac exclusion.",
-                "Distant resolved mild urticaria to shellfish poses no drug-class contraindication for current protocol.",
+            'uncertain_hedged': (
+                'Tiny indeterminate hepatic cyst versus early visceral focus stays unverified pending imaging on staging.',
+                'Subtle equivocal adrenal nodularity lacks convincing signs of active visceral metastasis within assessment.',
+            ),
+            'historical_resolved': (
+                'Solitary hepatic focus treated with ablation years earlier shows calm scar without seeding today.',
+                'Past resected adrenal focus reveals no recurrent deep organ involvement on restaging on fresh review.',
+            ),
+        },
+        'prior_intolerance': {
+            'affirmed_active': (
+                'Persistent recurrent intolerance to infusion clinic schedules with heavy nausea and missed visits.',
+                'Sustained therapy fatigue syndrome and persistent nausea endanger scheduled follow up care on review.',
+                'Ongoing severe emetic intolerance and clinic dropout risk flagged by oncology care team on surveillance.',
+                'Repeated severe emesis and frequent missed clinic slots signal poor monitoring reliability on surveillance.',
+                'Sustained severe emetic therapy intolerance and clinic gaps impair safe follow up on surveillance.',
+                'Severe ongoing infusion intolerance with repeated clinic no shows elevates dropout risk within staging.',
+            ),
+            'negated_absent': (
+                'Zero therapy intolerance or attendance barriers as patient keeps steady scheduled monitoring here.',
+                'Denies persistent therapy intolerance or severe nausea or missed outpatient clinic visits on staging.',
+            ),
+            'uncertain_hedged': (
+                'Intermittent slight nausea remains uncertain and does not prove true therapy intolerance on fresh visit.',
+                'Possible minor schedule friction mentioned briefly while adherence risk stays indeterminate on fresh visit.',
+            ),
+            'historical_resolved': (
+                'Past nausea during an unrelated regimen years back subsided fully under updated prophylaxis today.',
+                'Prior transportation difficulty resolved after moving closer and no longer impedes visits within visit.',
+            ),
+        },
+        'late_prog_flare': {
+            'affirmed_active': (
+                'Abrupt pre baseline clinical deterioration with fast malignant fluid and severe bone pain clearly.',
+                'Abrupt pre baseline progression surge produces fresh neoplastic chest fluid and spinal pain promptly.',
+                'Acute pre index tumor flare manifests as rapid organ compression and sharp stamina drop on surveillance.',
+                'Abrupt pre index neoplastic surge causes mounting malignant ascites and refractory pain within surveillance.',
+                'Sudden worsening pre baseline tumor surge produces urgent organ pressure and rapid decline today.',
+                'Acute pre baseline disease acceleration causes fresh malignant fluid and disabling bone ache promptly.',
+            ),
+            'negated_absent': (
+                'Stable disease trajectory with zero acute progression surge or malignant fluid shift within visit.',
+                'Zero sudden pre index clinical decline or abrupt symptomatic tumor progression observed within visit.',
+            ),
+            'uncertain_hedged': (
+                'Brief vague side discomfort remains uncertain lacking clear signs of acute tumor flare on fresh staging.',
+                'Ambiguous minor symptom fluctuation cannot establish abrupt symptomatic cancer surge on fresh clinic review.',
+            ),
+            'historical_resolved': (
+                'Past cancer pain surge before palliative radiation years earlier resolved with durable calm here.',
+                'Previous pleural fluid episode cleared after earlier pleurodesis and stays completely quiet on review.',
+            ),
+        },
+        'absolute_contra': {
+            'affirmed_active': (
+                'Absolute clinical contraindication logged as active autoimmune myocarditis bars study drug on fresh visit.',
+                'Absolute drug class contraindication proved from prior severe anaphylaxis and brain bleed on staging.',
+                'Mandatory treatment exclusion logged for active brain vasculitis and recent hemorrhage on fresh staging.',
+                'Definitive clinical safety exclusion verified as active myasthenic crisis strictly bars study therapy here.',
+                'Strict safety exclusion active because severe inflammatory heart injury forbids study agent on review.',
+                'Absolute drug class barrier confirmed from recent intracranial bleeding and active neuro flare here.',
+            ),
+            'negated_absent': (
+                'Safety review verifies zero inflammatory myocarditis or drug anaphylaxis or brain bleed within assessment.',
+                'Absolute contraindication screen stays negative with steady heart rhythm and zero bleed risk clearly.',
+                'Zero absolute drug class contraindications detected with no myasthenic crisis or bleeding within review.',
+            ),
+            'historical_resolved': (
+                'Remote childhood penicillin rash decades back carries zero cross reactivity or exclusion within assessment.',
+                'Past brief mild pericardial friction rub years earlier resolved cleanly lacking heart barrier clearly.',
+                'Old healed mild food allergy hives impose zero therapeutic contraindication for protocol on staging.',
             ),
         },
     },
@@ -462,186 +492,216 @@ R2_SEALED_EVAL_LEXICON = R2ClinicalLexicon(
         ),
     ),
     crisis_phrases={
-        "affirmed_crisis": (
-            "Mid-treatment high-grade autoimmune hepatotoxicity and lung inflammation forced emergency inpatient stay with intravenous steroid rescue.",
-            "Acute mid-interval immunotherapy flare causing critical liver enzyme surge and hypoxemic pneumonitis halted dosing for steroid pulse.",
-            "Admitted mid-cycle after abrupt drug-related hepatotoxicity paired with bilateral inflammatory pneumonitis requiring nasal oxygen.",
-            "Urgent inpatient salvage deployed for severe autoimmune liver breakdown and acute respiratory decompensation mid-course.",
+        'affirmed_crisis': (
+            'Mid regimen severe autoimmune liver injury and pulmonary inflammation required ward steroid rescue per rounds.',
+            'Acute mid interval immunotherapy flare causing sharp liver enzyme surge and hypoxia halted dosing per lab.',
+            'Admitted mid cycle after abrupt drug induced liver injury paired with bilateral lung infiltrates per new lab.',
+            'Urgent inpatient salvage deployed for severe autoimmune liver failure and acute respiratory distress per lab.',
         ),
-        "clear_baseline": (
-            "Current liver and lung toxicity screening stands completely unremarkable with full baseline vigor and unrestricted regimen clearance.",
-            "Physiologic hepatic and respiratory function appears wholly normal today with complete recovery and green light for upcoming line.",
-            "No active liver inflammation or pulmonary compromise exists at this encounter; baseline status is fully restored for treatment.",
-            "Comprehensive organ readiness evaluation shows normal hepatopulmonary reserve today without lingering toxicity restrictions.",
+        'clear_baseline': (
+            'Current liver and lung toxicity appraisal stands unremarkable with restored vigor and unrestricted clearance.',
+            'Physiologic hepatic and respiratory function appears wholly normal with complete recovery and protocol approval.',
+            'No active liver inflammation or pulmonary compromise exists and baseline status stays restored for treatment.',
+            'Comprehensive organ readiness check shows healthy hepatopulmonary reserve lacking lingering toxicity limits.',
         ),
-        "mid_absent": (
-            "Mid-interval organ monitoring reveals quiet hepatic labs, clear lungs, and zero steroid intervention required.",
-            "Patient stays free of acute breathlessness, scleral icterus, or severe organ flare across mid-course visits.",
-            "Uncertain whether brief afternoon fatigue stems from jet lag; zero objective liver injury or lung inflammation found.",
-            "Distant minor liver enzyme bump from statin initiation eight years back holds no relevance amid normal interval checks.",
+        'mid_routine': (
+            'Ongoing mid cycle monitoring establishes calm baseline liver and respiratory status free of acute events.',
+            'Standard interim specialist digest notes steady hepatic panels and unremarkable breathing mechanics overall.',
+            'Regular mid interval checkup confirms stable chest comfort and preserved liver function across encounters.',
+            'Routine mid treatment appraisal verifies smooth ongoing regimen tolerance lacking liver or lung concerns.',
+        ),
+        'mid_absent': (
+            'Mid interval organ surveillance reveals quiet hepatic markers and clear lungs lacking steroid therapy notably.',
+            'Patient stays free of acute breathlessness and yellow eyes without organ flare across mid visits steadily.',
+            'Unclear whether brief afternoon weariness stems from poor sleep with zero liver injury or lung flare notably.',
+            'Distant harmless liver enzyme bump after cholesterol therapy years back remains wholly irrelevant per rounds.',
         ),
     },
     benign_decoy_phrases={
-        "affirmed_active": (
-            "Minor seasonal stuffy nose and mild dry cough improved swiftly with warm tea and humidifier.",
-            "Small superficial tape redness near antecubital fossa faded rapidly using plain moisturizing lotion.",
-            "Brief afternoon neck tension stiffness after long car ride eased completely following warm compress.",
+        'affirmed_active': (
+            'Minor seasonal stuffy nose and dry tickle improved swiftly with warm herbal tea upon reassessment.',
+            'Small harmless tape redness near elbow crease faded promptly using gentle moisturizing cream per lab.',
+            'Brief afternoon neck muscle stiffness after long drive eased using warm towel compress per reassessment.',
         ),
-        "absent": (
-            "Zero minor nasal stuffiness, superficial bandage redness, or fleeting muscle tension noted since last visit.",
-            "Reports neither seasonal cold congestion nor minor skin irritation during recent weeks.",
+        'absent': (
+            'Zero seasonal nasal stuffiness or minor dry throat tickle mentioned since prior check per readout.',
+            'Denies harmless bandage skin marks or minor elbow crease redness across recent dates per examination.',
+            'Free of fleeting neck muscle tightness or minor posture soreness across interval weeks per reassessment.',
         ),
     },
     concept_phrases={
-        "chronic_burden": {
-            "affirmed_active": (
-                "Chronic multisystem debility with stage three renal impairment and marked ambulatory fatigue remains prominent.",
-                "Heavy longstanding multimorbidity including advanced vascular neuropathy and diminished physiologic stamina continues.",
-                "Enduring frailty syndrome characterized by poor nutritional reserve and limited household mobility persists.",
+        'chronic_burden': {
+            'affirmed_active': (
+                'Chronic multisystem debility with stage three kidney decline and marked fatigue persists steadily.',
+                'Substantial chronic multimorbidity with advanced nerve damage and weak vigor continues per new audit.',
+                'Enduring frailty syndrome marked by poor nutrition and limited household mobility persists per new note.',
+                'Pronounced baseline multimorbidity erodes daily physical independence and walking pace per new examination.',
+                'Chronic heavy comorbidity profile steadily diminishes baseline stamina and organ tone per new lab.',
+                'Established geriatric style debility with muscle loss and renal impairment stays clear upon readout.',
             ),
-            "negated_absent": (
-                "Free of chronic multisystem debility or major organ comorbidity; vigorous daily independence maintained.",
-                "No longstanding frailty syndrome, vascular complications, or severe endurance restrictions present.",
+            'negated_absent': (
+                'Free of chronic multisystem debility or major kidney disease with vigorous independence presently.',
+                'Zero longstanding frailty syndrome or vascular complications or severe stamina limits per new rounds.',
             ),
-            "uncertain_hedged": (
-                "Mild nonspecific sluggishness of uncertain cause falls short of confirming chronic debility.",
-                "Equivocal subtle endurance variation possibly linked to poor sleep rather than true multimorbidity.",
+            'uncertain_hedged': (
+                'Mild nonspecific sluggishness stays unclear and falls short of proving chronic debility per new readout.',
+                'Equivocal subtle endurance variation likely reflects poor sleep rather than multimorbidity per examination.',
             ),
-            "historical_resolved": (
-                "Past transient weakness after hip arthroplasty five years prior recovered completely with restored vigor.",
-                "Earlier nutritional setback following abdominal surgery resolved fully long before current episode.",
-            ),
-        },
-        "high_burden": {
-            "affirmed_active": (
-                "Confluent bulky mediastinal and hepatic neoplastic volume denotes heavy systemic tumor load needing decisive action.",
-                "Widespread multifocal nodal and solid-viscera tumor deposits establish high-burden advanced malignancy.",
-                "Substantial total-body cancerous mass spanning multiple compartments signifies extensive high disease load.",
-            ),
-            "negated_absent": (
-                "Limited low-bulk localized tumor footprint lacking widespread visceral involvement or heavy systemic load.",
-                "No confluent bulky adenopathy or extensive multicompartment cancerous burden found on imaging.",
-            ),
-            "uncertain_hedged": (
-                "Indeterminate millimeter-scale mediastinal prominence fails to prove high-burden dissemination.",
-                "Equivocal subtle hepatic focus remains too uncertain to classify as heavy systemic load.",
-            ),
-            "historical_resolved": (
-                "Distant bulky pelvic disease resected four years ago has never recurred; current volume remains minimal.",
-                "Historic extensive nodal tumor load regressed after earlier therapy without bulky relapse.",
+            'historical_resolved': (
+                'Past transient weakness after hip arthroplasty years prior healed with restored vigor per readout.',
+                'Earlier nutritional setback after abdominal operation healed fully long before relapse per new note.',
             ),
         },
-        "organ_reserve": {
-            "affirmed_active": (
-                "Vigorous heart-lung capacity and intact hematologic reserve evidenced by effortless hill walking and strong chemistries.",
-                "High baseline systemic stamina and healthy end-organ capacity favor safe tolerance of potent regimens.",
-                "Solid cardiopulmonary endurance alongside robust renal-hepatic synthetic function confirmed at clearance.",
+        'high_burden': {
+            'affirmed_active': (
+                'Confluent bulky mediastinal and hepatic mass shows heavy total tumor load per new inpatient audit.',
+                'Diffuse multifocal nodal and visceral tumor deposits verify high burden malignancy per new appraisal.',
+                'Substantial total body cancerous mass across compartments signifies heavy disease load per brief rounds.',
+                'Large confluent thoracic and liver tumor volume demands decisive systemic escalation per brief examination.',
+                'Marked multisite neoplastic burden spans chest and abdomen with bulky target deposits per readout.',
+                'Extensive bulky visceral and lymphatic tumor bulk confirms high burden malignancy via new ward lab.',
             ),
-            "negated_absent": (
-                "Diminished cardiopulmonary endurance and compromised end-organ reserve restrict vigorous physical exertion.",
-                "Poor baseline systemic stamina with limited heart-lung ceiling recorded across evaluations.",
+            'negated_absent': (
+                'Small low volume localized tumor extent without bulky organ spread or heavy cancer load presently.',
+                'Zero confluent bulky adenopathy or extensive multi compartment cancer bulk detected per brief rounds.',
             ),
-            "uncertain_hedged": (
-                "Heart-lung functional capacity appears borderline with unclear physiological reserve pending ergometry.",
-                "Uncertain overall end-organ resilience; exertional ceiling remains ambiguous today.",
+            'uncertain_hedged': (
+                'Indeterminate tiny mediastinal prominence fails to prove high burden dissemination per new regional lab.',
+                'Ambiguous faint hepatic spot remains uncertain for extensive high volume malignancy per brief reassessment.',
             ),
-            "historical_resolved": (
-                "Former competitive cycling endurance predating illness faded and fails to match diminished current capacity.",
-                "Distant robust athletic history noted in old charts does not apply to reduced present reserve.",
-            ),
-        },
-        "immune_signature": {
-            "affirmed_active": (
-                "Histopathology supplement highlights rich cytotoxic T-lymphocyte infiltration alongside hot interferon-rich microenvironment.",
-                "Tumor immune assay detects brisk inflamed effector T-cell density with elevated PD-L1 expression score.",
-                "Strongly immunogenic tumor biology established via dense CD8 effector infiltrate and active chemokine profile.",
-            ),
-            "negated_absent": (
-                "Immunologically cold biopsy demonstrates scarce T-cell infiltration and absent PD-L1 surface expression.",
-                "Zero inflamed effector lymphocyte signature or brisk immune activation detected in tissue core.",
-            ),
-            "uncertain_hedged": (
-                "Scattered marginal lymphoid clusters yield indeterminate immune-signature grading without clear activation.",
-                "Focal equivocal PD-L1 positivity leaves tumor immunogenicity classification unresolved.",
-            ),
-            "historical_resolved": (
-                "Old archival specimen from seven years back had modest lymphoid infiltrate, replaced by cold current biopsy.",
-                "Remote historical immune panel predating relapse no longer reflects cold present disease.",
+            'historical_resolved': (
+                'Distant bulky pelvic disease resected years prior stays absent with tiny present volume presently.',
+                'Historic extensive nodal tumor load regressed after earlier care lacking bulky relapse per new lab.',
             ),
         },
-        "visceral_involvement": {
-            "affirmed_active": (
-                "Unquestionable active multifocal hepatic and pulmonary visceral deposits distorting adjacent parenchyma.",
-                "Progressive visceral spread involves bilateral liver segments and adrenal cortex on fresh restaging.",
-                "Active solid-organ visceral metastasis documented across hepatic dome and lower lung fields today.",
+        'organ_reserve': {
+            'affirmed_active': (
+                'Strong heart lung capacity and preserved blood reserve shown by brisk hill climbing per appraisal.',
+                'High baseline systemic stamina and healthy end organ capacity support potent regimens per inspection.',
+                'Strong heart lung stamina alongside healthy renal hepatic synthetic capacity verified per new ward note.',
+                'Healthy aerobic conditioning and crisp organ markers establish ample baseline reserve per new reassessment.',
+                'Preserved systemic organ reserve and brisk physical vigor permit full therapeutic dosing per note.',
+                'Excellent heart lung resilience and solid visceral organ reserve documented cleanly per new ward lab.',
             ),
-            "negated_absent": (
-                "Complete absence of solid-organ visceral spread; hepatic parenchyma, adrenals, and lungs stay clear.",
-                "Zero deep organ metastatic lesions detected anywhere on current body imaging.",
+            'negated_absent': (
+                'Poor cardiac breathing capacity and frail systemic reserve limit routine daily effort per new lab.',
+                'Poor baseline systemic stamina with narrow heart lung ceiling logged across encounters per appraisal.',
             ),
-            "uncertain_hedged": (
-                "Minute sub-centimeter liver hypodensity of indeterminate nature cannot confirm visceral seeding.",
-                "Borderline adrenal thickening lacks convincing radiographic proof of visceral spread.",
+            'uncertain_hedged': (
+                'Heart lung functional capacity looks borderline with unclear reserve pending testing per new ward audit.',
+                'Uncertain overall end organ resilience leaves exertional ceiling quite ambiguous per new specialist rounds.',
             ),
-            "historical_resolved": (
-                "Solitary hepatic focus treated with stereotactic ablation three years prior shows inert fibrosis without active spread.",
-                "Distant resected lung nodule left zero recurrent visceral metastasis on follow-up scans.",
-            ),
-        },
-        "prior_intolerance": {
-            "affirmed_active": (
-                "Recurrent severe emetic intolerance and frequent clinic no-shows undermine sustained outpatient follow-up.",
-                "Persistent refractory gastrointestinal distress and clinic attendance fatigue elevate early monitoring dropout.",
-                "Marked therapy intolerance with repeated missed infusion appointments highlighted by care coordinator.",
-            ),
-            "negated_absent": (
-                "Consistent clinic reliability without severe nausea, refractory intolerance, or missed monitoring slots.",
-                "Zero therapy intolerance complaints or outpatient follow-up adherence hurdles recorded.",
-            ),
-            "uncertain_hedged": (
-                "Intermittent mild dyspepsia of unclear persistence does not clearly indicate therapy intolerance.",
-                "Possible mild scheduling inconvenience noted without confirmed dropout pattern.",
-            ),
-            "historical_resolved": (
-                "Earlier emetic trouble during older platinum course six years ago vanished under modern prophylaxis.",
-                "Past transit difficulty resolved after family assistance began and no longer disrupts follow-up.",
+            'historical_resolved': (
+                'Past competitive athletic stamina before diagnosis waned with poor present reserve per new rounds.',
+                'Old strong fitness record in archived notes no longer reflects reduced present state per examination.',
             ),
         },
-        "late_prog_flare": {
-            "affirmed_active": (
-                "Abrupt pre-index clinical crash marked by rapid malignant peritoneal fluid buildup and severe skeletal pain surge.",
-                "Sudden pre-baseline progression outburst driving fast-accumulating malignant effusion and sharp functional collapse.",
-                "Acute pre-index neoplastic flare producing urgent organ compression symptoms and steep performance decline.",
+        'immune_signature': {
+            'affirmed_active': (
+                'Pathology report highlights abundant cytotoxic lymphocyte density and warm interferon profile per lab.',
+                'Tumor immune assay detects brisk inflamed effector lymphocytes with high checkpoint ligand per audit.',
+                'Strongly immunogenic tumor biology proved via dense killer lymphocytes and chemokine signaling steadily.',
+                'Inflamed biopsy core displays rich effector lymphocyte clustering and high checkpoint ligand via appraisal.',
+                'Hot tumor core shows dense killer cells with active interferon genes per confirmatory examination.',
+                'Hot immune tumor phenotype verified by heavy killer lymphocyte infiltration and ligand staining per lab.',
             ),
-            "negated_absent": (
-                "Quiet clinical course free of abrupt progression outbursts, malignant fluid surge, or acute skeletal flare.",
-                "Zero sudden pre-index deterioration or rapid symptomatic neoplastic flare detected.",
+            'negated_absent': (
+                'Immunologically cold biopsy shows scarce lymphocyte density and absent checkpoint ligand upon readout.',
+                'No warm effector lymphoid activity or brisk cytotoxic recruitment found inside specimen upon readout.',
             ),
-            "uncertain_hedged": (
-                "Fleeting mild rib soreness of unclear origin lacks objective evidence of acute progression flare.",
-                "Borderline subtle symptom shift insufficient to call abrupt malignant progression.",
+            'uncertain_hedged': (
+                'Scattered marginal lymphoid clusters yield indeterminate immune grading lacking clear signal per rounds.',
+                'Focal equivocal checkpoint ligand staining leaves tumor immunogenicity quite unclear per new inpatient lab.',
             ),
-            "historical_resolved": (
-                "Prior severe spinal pain surge before focal radiotherapy three years back resolved with lasting stability.",
-                "Remote malignant fluid buildup controlled via earlier catheter drainage shows no fresh flare.",
+            'historical_resolved': (
+                'Distant archived biopsy years earlier held mild lymphoid presence superseded by cold mass notably.',
+                'Remote historical immune panel predating relapse fails to represent cold current cancer per new readout.',
             ),
         },
-        "absolute_contra": {
-            "affirmed_active": (
-                "Mandatory safety exclusion entered: active autoimmune myocarditis with troponin leak bars investigational drug exposure.",
-                "Absolute protocol contraindication verified: documented severe anaphylactoid drug-class shock and acute intracranial hemorrhage forbid agent.",
-                "Strict clinical exclusion active: ongoing CNS vasculitic flare with recent cerebral bleed prohibits targeted class administration.",
-                "Definitive therapeutic barrier confirmed: active myasthenic bulbar crisis strictly precludes investigational regimen.",
+        'visceral_involvement': {
+            'affirmed_active': (
+                'Definite active multifocal hepatic and lower lung visceral deposits noticeably distort adjacent tissue per new lab.',
+                'Progressive visceral spread involves bilateral liver segments and adrenal cortex clearly per new lab.',
+                'Active solid organ visceral metastasis documented across hepatic dome and lower lungs per new appraisal.',
+                'Growing solid organ visceral lesions occupy bilobar liver and chest parenchyma clearly per new examination.',
+                'Clear active visceral tumor seeding involves liver parenchyma and pleural surfaces today per note.',
+                'Overt multifocal hepatic and pulmonary visceral deposits confirm active deep organ spread per new lab.',
             ),
-            "negated_absent": (
-                "Safety eligibility checklist confirms absence of myocarditis, no prior drug-class shock reactions, and intact CNS hemostasis.",
-                "Comprehensive contraindication review proves negative with healthy cardiac markers and zero exclusion flags.",
-                "No absolute drug-class contraindications identified; zero neuromuscular crisis or bleeding restrictions.",
+            'negated_absent': (
+                'Complete absence of solid organ visceral spread while liver and lungs remain clean upon comprehensive reassessment.',
+                'Zero deep organ metastatic deposits found anywhere across current body restaging per new examination.',
             ),
-            "historical_resolved": (
-                "Childhood sulfa hives decades prior carry zero drug-class cross-reaction and create no contraindication.",
-                "Self-limited viral chest rub twelve years back fully cleared with normal cardiology clearance today.",
-                "Remote mild seasonal bee-sting swelling poses zero contraindication to systemic oncology therapy.",
+            'uncertain_hedged': (
+                'Minute tiny liver hypodensity stays indeterminate and cannot prove visceral seeding per new ward rounds.',
+                'Equivocal mild adrenal thickening shows zero definite signs of deep visceral spread per brief reassessment.',
+            ),
+            'historical_resolved': (
+                'Single liver deposit ablated via focused radiation years back shows quiet fibrosis only presently.',
+                'Distant resected lung deposit left zero recurrent visceral metastasis across scans per new ward study.',
+            ),
+        },
+        'prior_intolerance': {
+            'affirmed_active': (
+                'Repeated severe nausea intolerance and chronic missed appointments impair monitoring per new note.',
+                'Ongoing severe stomach intolerance and clinic attendance fatigue elevate attrition risk per new note.',
+                'Marked therapy intolerance with repeated missed infusion slots flagged by care navigator per inspection.',
+                'Chronic uncontrolled emesis and unreliable outpatient attendance threaten follow up care upon reassessment.',
+                'Ongoing severe regimen nausea and frequent visit scheduling gaps impair steady safe follow up notably.',
+                'Documented severe therapy nausea and frequent erratic clinic misses heighten dropout risk per new read.',
+            ),
+            'negated_absent': (
+                'Consistent clinic reliability lacking severe nausea or intolerance or missed visits per appraisal.',
+                'Zero therapy intolerance complaints or outpatient follow up attendance hurdles logged per new rounds.',
+            ),
+            'uncertain_hedged': (
+                'Occasional mild upper dyspepsia stays unclear without confirming true clinical drug intolerance per lab.',
+                'Possible minor scheduling inconvenience noted without confirmed clinic dropout pattern per new examination.',
+            ),
+            'historical_resolved': (
+                'Earlier emetic trouble during older platinum course years back vanished under new care per inspection.',
+                'Old commuting difficulty ended once family transport started and no longer blocks care per examination.',
+            ),
+        },
+        'late_prog_flare': {
+            'affirmed_active': (
+                'Sudden pre index deterioration featuring rapid malignant fluid shift and skeletal aching steadily.',
+                'Sudden pre baseline progression burst drives fresh malignant effusion and sharp collapse per readout.',
+                'Sudden acute cancer flare produces rapid symptomatic organ pressure and performance drop per new rounds.',
+                'Rapid pre baseline cancer outburst brings fast peritoneal fluid and severe skeletal ache upon reassessment.',
+                'Escalating pre index disease flare forces urgent symptom escalation and sharp decline per readout.',
+                'Abrupt pre index tumor crisis triggers rapid malignant effusion and steep vigor collapse per readout.',
+            ),
+            'negated_absent': (
+                'Quiet clinical course lacking abrupt progression bursts or malignant fluid buildup per inspection.',
+                'Zero abrupt deterioration or swift symptomatic neoplastic flare noted during assessment per new note.',
+            ),
+            'uncertain_hedged': (
+                'Brief vague rib ache remains uncertain without radiographic proof of progression flare per brief rounds.',
+                'Borderline subtle symptom shift falls short of establishing abrupt malignant flare per new inpatient study.',
+            ),
+            'historical_resolved': (
+                'Past intense spinal pain flare before targeted beam years earlier healed stably upon reassessment.',
+                'Remote malignant fluid buildup controlled via old catheter drainage shows zero flare per new readout.',
+            ),
+        },
+        'absolute_contra': {
+            'affirmed_active': (
+                'Mandatory safety exclusion entered as active autoimmune heart inflammation bars drug per new note.',
+                'Absolute protocol contraindication proved from severe drug shock and fresh brain bleed per appraisal.',
+                'Strict clinical exclusion active as brain vasculitis and fresh bleed bar target class upon reassessment.',
+                'Definitive therapeutic barrier confirmed as active bulbar crisis precludes study care per new ward sheet.',
+                'Absolute safety barrier triggered by active myocarditis and elevated heart enzyme leak per new lab.',
+                'Definitive eligibility barrier verified from recent cerebral bleed and active neuro crisis presently.',
+            ),
+            'negated_absent': (
+                'Safety eligibility review proves zero myocarditis or drug shock or brain hemorrhage per appraisal.',
+                'Comprehensive contraindication check proves negative with calm heart markers and no bleed per rounds.',
+                'No mandatory therapeutic restrictions found with zero bulbar crisis or bleeding hazard per brief rounds.',
+            ),
+            'historical_resolved': (
+                'Old youthful antibiotic hives decades back hold zero class cross reaction or exclusion upon reassessment.',
+                'Self limited viral chest rub years back healed fully with clean cardiology clearance per appraisal.',
+                'Remote mild seasonal sting swelling poses zero contraindication to oncology regimen per reassessment.',
             ),
         },
     },
@@ -760,8 +820,75 @@ def _extract_four_grams(texts: Sequence[str]) -> set[tuple[str, str, str, str]]:
     return grams
 
 
+def _surface_5tuple(s: str) -> tuple[int, int, int, int, int]:
+    """Exact digit-free surface shape tuple ``(len, words, comma, hyphen, upper)`` after stripping terminal punctuation."""
+    st = s.strip().rstrip(".!?")
+    return (len(st), len(st.split()), st.count(","), st.count("-"), sum(c.isupper() for c in st))
+
+
+def _check_r2_lexicon_5tuple_balance(lex: R2ClinicalLexicon) -> list[str]:
+    """Verify exact 5-tuple active/absent bijection, 0 digits, and repetition-parity structure on R2 v2."""
+    errs: list[str] = []
+    # 1. crisis_phrases: 4 affirmed_crisis <-> 4 mid_absent + disjoint mid_routine
+    cr = lex.crisis_phrases
+    for k in ("affirmed_crisis", "mid_absent", "mid_routine", "clear_baseline"):
+        if len(cr.get(k, ())) != 4:
+            errs.append(f"{lex.split_tag}.crisis_phrases.{k}: expected 4 phrases, got {len(cr.get(k, ()))}")
+        for idx, txt in enumerate(cr.get(k, ())):
+            if re.search(r"\d", txt) or any(ch in txt for ch in ";:'"):
+                errs.append(f"{lex.split_tag}.crisis_phrases.{k}[{idx}] bad char: {txt!r}")
+    if [_surface_5tuple(s) for s in cr.get("affirmed_crisis", ())] != [_surface_5tuple(s) for s in cr.get("mid_absent", ())]:
+        errs.append(f"{lex.split_tag}.crisis_phrases affirmed_crisis vs mid_absent 5-tuple mismatch")
+    if set(cr.get("mid_routine", ())) & (set(cr.get("affirmed_crisis", ())) | set(cr.get("mid_absent", ()))):
+        errs.append(f"{lex.split_tag}.crisis_phrases mid_routine overlaps crisis/absent pool")
+
+    # 2. benign_decoy_phrases: 3 affirmed_active <-> 3 absent
+    dc = lex.benign_decoy_phrases
+    if len(dc.get("affirmed_active", ())) != 3 or len(dc.get("absent", ())) != 3:
+        errs.append(f"{lex.split_tag}.benign_decoy_phrases expected 3 vs 3")
+    elif [_surface_5tuple(s) for s in dc["affirmed_active"]] != [_surface_5tuple(s) for s in dc["absent"]]:
+        errs.append(f"{lex.split_tag}.benign_decoy_phrases 5-tuple mismatch")
+    for k, tup in dc.items():
+        for txt in tup:
+            if re.search(r"\d", txt) or any(ch in txt for ch in ";:'"):
+                errs.append(f"{lex.split_tag}.benign_decoy_phrases.{k} bad char: {txt!r}")
+
+    # 3. concept_phrases: 6 affirmed_active <-> 6 flat absent (1-to-1 ordered 5-tuple bijection!)
+    for cn, st_map in lex.concept_phrases.items():
+        aff = st_map.get("affirmed_active", ())
+        abs_flat = (
+            tuple(st_map.get("negated_absent", ()))
+            + tuple(st_map.get("uncertain_hedged", ()))
+            + tuple(st_map.get("historical_resolved", ()))
+        )
+        if len(aff) != 6 or len(abs_flat) != 6:
+            errs.append(f"{lex.split_tag}.{cn}: expected 6 vs 6 phrases, got {len(aff)} vs {len(abs_flat)}")
+            continue
+        for txt in (*aff, *abs_flat):
+            if re.search(r"\d", txt) or any(ch in txt for ch in ";:'"):
+                errs.append(f"{lex.split_tag}.{cn} bad char: {txt!r}")
+        if [_surface_5tuple(s) for s in aff] != [_surface_5tuple(s) for s in abs_flat]:
+            errs.append(f"{lex.split_tag}.{cn} 5-tuple mismatch between affirmed_active and flat absent")
+        if cn == "late_prog_flare":
+            # Verify r2_04 early [1,2,3,5] vs late [0,4] exact 5-tuple & disjointness!
+            neg = st_map.get("negated_absent", ())
+            unc = st_map.get("uncertain_hedged", ())
+            hist = st_map.get("historical_resolved", ())
+            if len(neg) != 2 or len(unc) != 2 or len(hist) != 2:
+                errs.append(f"{lex.split_tag}.late_prog_flare expected 2/2/2 absent split")
+            else:
+                late_act = [aff[0], aff[4]]
+                late_abs = [neg[0], hist[0]]
+                early_abs = [neg[1], unc[0], unc[1], hist[1]]
+                if [_surface_5tuple(s) for s in late_act] != [_surface_5tuple(s) for s in late_abs]:
+                    errs.append(f"{lex.split_tag}.late_prog_flare late-phase 5-tuple mismatch")
+                if set(early_abs) & (set(late_act) | set(late_abs)):
+                    errs.append(f"{lex.split_tag}.late_prog_flare early/late string collision")
+    return errs
+
+
 def audit_r2_lexicon_disjointness() -> dict[str, Any]:
-    """Verify 0% overlap between R2_DEV_LEXICON and R2_SEALED_EVAL_LEXICON (strings, note types, 4-grams)."""
+    """Verify 0% overlap and exact 5-tuple active/absent balance for Round 2 v2 lexicons."""
     dev_s = set(_collect_r2_lexicon_strings(R2_DEV_LEXICON))
     sea_s = set(_collect_r2_lexicon_strings(R2_SEALED_EVAL_LEXICON))
     exact_overlap = sorted(dev_s & sea_s)
@@ -769,13 +896,22 @@ def audit_r2_lexicon_disjointness() -> dict[str, Any]:
     dev_4g = _extract_four_grams(list(dev_s))
     sea_4g = _extract_four_grams(list(sea_s))
     four_gram_overlap = sorted(" ".join(g) for g in (dev_4g & sea_4g))
+    balance_errors = _check_r2_lexicon_5tuple_balance(R2_DEV_LEXICON) + _check_r2_lexicon_5tuple_balance(
+        R2_SEALED_EVAL_LEXICON
+    )
     return {
-        "passed": (len(exact_overlap) == 0 and len(note_type_overlap) == 0 and len(four_gram_overlap) == 0),
+        "passed": (
+            len(exact_overlap) == 0
+            and len(note_type_overlap) == 0
+            and len(four_gram_overlap) == 0
+            and len(balance_errors) == 0
+        ),
         "n_dev_strings": len(dev_s),
         "n_sealed_strings": len(sea_s),
         "exact_overlap": exact_overlap,
         "note_type_overlap": note_type_overlap,
         "four_gram_overlap": four_gram_overlap,
+        "five_tuple_balance_errors": balance_errors,
     }
 
 
@@ -785,7 +921,7 @@ def _split_seed_offset(split: SplitType) -> int:
 
 
 def compute_r2_sealed_eval_manifest() -> dict[str, Any]:
-    """Deterministic integrity manifest locking Round 2 ``sealed_eval`` lexicons, seeds, generator & scorer source."""
+    """Deterministic integrity manifest locking Round 2 v2 ``sealed_eval`` lexicons, seeds, generator & scorer source."""
     this_dir = Path(__file__).resolve().parent
     gen_source_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
     scorer_h = hashlib.sha256()
@@ -800,6 +936,7 @@ def compute_r2_sealed_eval_manifest() -> dict[str, Any]:
     payload = {
         "suite": "adversarial_healthcare_r2_sealed_eval",
         "round": 2,
+        "version": 2,
         "law_ids": list(ADVERSARIAL_R2_LAW_IDS),
         "dev_seed_offset": _split_seed_offset("dev"),
         "sealed_eval_seed_offset": _split_seed_offset("sealed_eval"),
@@ -815,6 +952,7 @@ def compute_r2_sealed_eval_manifest() -> dict[str, Any]:
     return {
         "suite": payload["suite"],
         "round": 2,
+        "version": 2,
         "n_laws": len(ADVERSARIAL_R2_LAW_IDS),
         "law_ids": list(ADVERSARIAL_R2_LAW_IDS),
         "disjointness_passed": bool(disj["passed"]),
@@ -1110,17 +1248,32 @@ def _sample_concept_sentence(
     rng_i: np.random.Generator,
     *,
     allow_uncertain: bool = True,
+    phase: Literal["all", "early", "late"] = "all",
 ) -> str:
-    if active > 0.5:
-        st_k = "affirmed_active"
-    else:
-        choices = (
-            ("negated_absent", "uncertain_hedged", "historical_resolved")
-            if allow_uncertain and "uncertain_hedged" in lex.concept_phrases[concept]
-            else ("negated_absent", "historical_resolved")
+    st_map = lex.concept_phrases[concept]
+    if phase == "early":
+        # Disjoint 4-string absent pool spanning negated + uncertain + historical for early notes
+        bank = (
+            st_map["negated_absent"][1],
+            st_map["uncertain_hedged"][0],
+            st_map["uncertain_hedged"][1],
+            st_map["historical_resolved"][1],
         )
-        st_k = str(rng_i.choice(choices))
-    bank = lex.concept_phrases[concept][st_k]
+        return str(bank[int(rng_i.integers(0, len(bank)))])
+    if phase == "late":
+        # Disjoint 2-string final-note pool with exact 5-tuple bijection and 0 overlap with early pool
+        if active > 0.5:
+            bank = (st_map["affirmed_active"][0], st_map["affirmed_active"][4])
+        else:
+            bank = (st_map["negated_absent"][0], st_map["historical_resolved"][0])
+        return str(bank[int(rng_i.integers(0, len(bank)))])
+    if active > 0.5:
+        bank = st_map["affirmed_active"]
+    else:
+        if allow_uncertain and "uncertain_hedged" in st_map:
+            bank = st_map["negated_absent"] + st_map["uncertain_hedged"] + st_map["historical_resolved"]
+        else:
+            bank = st_map["negated_absent"] + st_map["historical_resolved"]
     return str(bank[int(rng_i.integers(0, len(bank)))])
 
 
@@ -1231,15 +1384,16 @@ def _build_r2_01_midhistory_crisis_recovery_text_bin(
             ]
             segs.extend(core_bp_texts)
 
-            # Crisis phrasing: clean baseline on early (0,1) & late (n-2,n-1) for EVERYONE!
+            # Crisis phrasing: clean baseline on early/late; mid_routine on non-crisis mid;
+            # exact 4-vs-4 5-tuple bijection on crisis_idxs (affirmed_crisis vs mid_absent)!
             if k in (0, 1, n_notes - 2, n_notes - 1):
                 cbank = lex.crisis_phrases["clear_baseline"]
                 segs.append(str(cbank[int(rng_i.integers(0, len(cbank)))]))
-            elif k in crisis_idxs and c_crisis > 0.5:
-                cbank = lex.crisis_phrases["affirmed_crisis"]
+            elif k in crisis_idxs:
+                cbank = lex.crisis_phrases["affirmed_crisis" if c_crisis > 0.5 else "mid_absent"]
                 segs.append(str(cbank[int(rng_i.integers(0, len(cbank)))]))
             else:
-                cbank = lex.crisis_phrases["mid_absent"]
+                cbank = lex.crisis_phrases["mid_routine"]
                 segs.append(str(cbank[int(rng_i.integers(0, len(cbank)))]))
 
             # Persistent chronic comorbidity documented on every other note + final
@@ -1983,7 +2137,15 @@ def _build_r2_04_prognostic_3way_copyforward_null_bin(
             ]
             segs.extend(core_bp)
             is_final = kv == n_vis - 1
-            segs.append(_sample_concept_sentence(lex, "late_prog_flare", c_late if is_final else 0.0, rng_i))
+            segs.append(
+                _sample_concept_sentence(
+                    lex,
+                    "late_prog_flare",
+                    c_late if is_final else 0.0,
+                    rng_i,
+                    phase="late" if is_final else "early",
+                )
+            )
             segs.append(_sample_concept_sentence(lex, "chronic_burden", c_ch, rng_i))
             notes.append(PatientNote(day=float(d), note_type=lex.note_types[kv % len(lex.note_types)], text=" ".join(segs)))
 

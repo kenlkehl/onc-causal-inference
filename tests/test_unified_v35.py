@@ -606,7 +606,11 @@ def test_v35_audit_2026_12_21_rmst_exhaustion_positivity_scale_bounds_post_horiz
     ) == 2
 
     # 6. §8.1: Evaluator serializer exact key mapping, has_notes, strict JSON, & merge validation
-    ev_mod = runpy.run_path("scripts/swarm/eval_multimodal_mil_baseline.py")
+    from pathlib import Path
+
+    ev_mod = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "scripts/swarm/eval_multimodal_mil_baseline.py")
+    )
     spec = next(z for z in ev_mod["get_tier1_specs"]("rmst_dev") if z.study_id == "t1_rmst_long")
     st_s, tr_s = ev_mod["build_tier1_study"](spec)
     xv = np.linspace(0.1, 0.3, st_s.n_q)
@@ -624,11 +628,12 @@ def test_v35_audit_2026_12_21_rmst_exhaustion_positivity_scale_bounds_post_horiz
     )
     assert ev_mod["_study_has_ctx_notes"](st_no_notes) is False
     # Strict JSON round-trip & merge duplicate rejection
+    prov_s = ev_mod["capture_code_provenance"]()
     p_a = tmp_path / "a.json"
     p_b = tmp_path / "b.json"
     p_out = tmp_path / "merged.json"
-    p_a.write_text(json.dumps({"suite": "s", "code_provenance": {"git_head": "h", "git_diff_sha256": "d"}, "records": [rec]}, allow_nan=False))
-    p_b.write_text(json.dumps({"suite": "s", "code_provenance": {"git_head": "h", "git_diff_sha256": "d"}, "records": [rec]}, allow_nan=False))
+    p_a.write_text(json.dumps({"suite": "s", "code_provenance": prov_s, "records": [rec]}, allow_nan=False))
+    p_b.write_text(json.dumps({"suite": "s", "code_provenance": prov_s, "records": [rec]}, allow_nan=False))
     with pytest.raises(ValueError, match="Duplicate"):
         ev_mod["merge_parts"]([p_a, p_b], p_out)
 
@@ -1100,6 +1105,287 @@ def test_eval_harness_astra_2026_12_22_roster_completeness_and_provenance(tmp_pa
     assert merged["status"] == "incomplete" and merged["roster_complete"] is False
     assert merged["n_expected"] == 20 and len(merged["missing_expected_keys"]) == 19
     assert "run_provenance" in merged and "merge_provenance" in merged
+
+
+def test_v35_astra_dd3ae76a_d22_1_pair_spline_local_indices_and_tie_invariance() -> None:
+    """Astra dd3ae76a §1 (D22-1): Local Xs_tr indices (no IndexError/substitution) + S_n x S_p tie invariance."""
+    import oci.swarm_pipeline.unified_v3 as u
+
+    rng = np.random.default_rng(5)
+    # 1. End-to-end 48-col continuous & 34-col binary studies (Astra App #1)
+    x48 = rng.normal(size=(430, 48))
+    a48 = (x48[:400, -1] + rng.normal(size=400) > 0).astype(np.int8)
+    y48 = x48[:400, -1] + rng.normal(size=400)
+    s48 = u.FactualStudy("wide48", "continuous", "tabular_only", a48, y48, 30, x48[:400], x48[400:])
+    p48 = u.UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    ).fit_predict(s48, seed=0)
+    assert np.isfinite(p48.ate)
+
+    # 2. Edge dimensions p in {31,32,33,48,64,65} x n in {199,200}
+    for n_tr in (199, 200):
+        for p_dim in (31, 32, 33, 48, 64, 65):
+            X_e = rng.normal(size=(n_tr + 20, p_dim))
+            r_e = np.arange(p_dim, dtype=np.float64)
+            y_e = rng.normal(size=n_tr)
+            b_tr, b_va, b_q = u._build_pair_spline_blocks(
+                X_e[:n_tr], X_e[n_tr : n_tr + 10], X_e[n_tr + 10 :], y_e, r_e, include_3way=False
+            )
+            assert b_tr.n_rows == n_tr and b_va.n_rows == 10 and b_q is not None and b_q.n_rows == 10
+
+    # 3. Exact 16:19 triple identity (zero silent column substitution; Astra App #2b)
+    xs = np.random.default_rng(55).normal(size=(240, 48))
+    rs = np.zeros(48, dtype=np.float64)
+    rs[16:] = np.arange(32, 0, -1, dtype=np.float64)
+    bs = u._build_pair_spline_blocks(xs, xs, None, np.zeros(len(xs)), rs, include_3way=False)[0].blocks["inter"]
+    assert abs(float(np.corrcoef(bs[:, 0], np.tanh(xs[:, 16:19]).prod(1))[0, 1])) > 0.999999
+    assert abs(float(np.corrcoef(bs[:, 0], np.tanh(xs[:, 32:35]).prod(1))[0, 1])) < 0.20
+
+    # 4. {-1,+1}^8 column-permutation & row-order invariance under tied marginal scores (Astra App #2a)
+    xh = 2.0 * np.indices((2,) * 8).reshape(8, -1).T.astype(np.float64) - 1.0
+    yh = xh[:, :3].prod(1)
+    mses: list[float] = []
+    for perm in (np.arange(8), np.arange(7, -1, -1), np.array([3, 1, 7, 0, 5, 2, 6, 4])):
+        xp = xh[:, perm]
+        rp = u._marginal_relevance_scores(xp, yh)
+        bp = u._build_pair_spline_blocks(xp, xp, None, yh, rp, include_3way=False)[0].blocks["inter"]
+        qp = u._fit_pair_spline_model(xp, xp, None, yh, None, is_binary=False, include_3way=False)[1]
+        assert abs(float(np.max(np.abs(yh @ bp)) / 256.0) - 1.0) < 1e-6
+        mses.append(float(np.mean((qp - yh) ** 2)))
+    assert max(mses) < 1e-6 and (max(mses) - min(mses)) < 1e-9
+
+    row_p = rng.permutation(len(xh))
+    q_orig = u._fit_pair_spline_model(xh, xh, None, yh, None, is_binary=False, include_3way=False)[1]
+    q_shuf = u._fit_pair_spline_model(xh[row_p], xh, None, yh[row_p], None, is_binary=False, include_3way=False)[1]
+    assert float(np.max(np.abs(q_orig - q_shuf))) < 1e-9
+
+
+def test_v35_astra_dd3ae76a_d22_2_joint_lowcard_positivity_and_swap_symmetry() -> None:
+    """Astra dd3ae76a §2.1 (D22-2): 3-way discrete conjunction zero-arm cell withheld + query flagging + swap symmetry."""
+    from dataclasses import replace
+    import oci.swarm_pipeline.unified_v3 as u
+
+    for b_bits in (3, 2):
+        x = np.tile(np.indices((2,) * b_bits).reshape(b_bits, -1).T, (48, 1)).astype(np.float64)
+        ix = np.arange(len(x))
+        g = x.sum(1) == b_bits
+        a = np.where(g, 1, (ix // (2**b_bits)) % 2).astype(np.int8)
+        order = np.argsort(-g.astype(int), kind="stable")
+        for tag, X_in in ((f"allbits{b_bits}", x[order]), (f"indicator{b_bits}", g[order, None].astype(np.float64))):
+            st = u.FactualStudy(tag, "continuous", "tabular_only", a[order], g[order].astype(np.float64), 16, X_in, X_in[:16])
+            p = u.UnifiedCausalPipelineV35(
+                n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+            ).fit_predict(st, seed=0)
+            p.validate(16, "continuous")
+            assert p.extra.get("abstained") is True
+            assert p.extra.get("abstention_reason") == "treatment_positivity_violation"
+            assert p.extra.get("n_unsupported_queries") == 16
+            assert p.extra.get("worst_observed_subgroup") is not None
+            if tag == "allbits3":
+                p_sw = u.UnifiedCausalPipelineV35(
+                    n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+                ).fit_predict(replace(st, A_ctx=(1 - st.A_ctx).astype(np.int8)), seed=0)
+                assert p_sw.extra.get("abstained") is True and p_sw.extra.get("n_unsupported_queries") == 16
+
+
+def test_v35_astra_dd3ae76a_d22_3_encoder_invariant_rmst_support_and_worst_stratum() -> None:
+    """Astra dd3ae76a §2.2 (D22-3): Identical primary RMST support matrix & decision across default vs MIL."""
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as u
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_dgps import get_adversarial_healthcare_dev_laws
+    from scripts.swarm.eval_multimodal_mil_baseline import _build_estimator
+
+    r1_map = {l.law_id: l for l in get_adversarial_healthcare_dev_laws()}
+    adv06 = next(v for k, v in r1_map.items() if k.startswith("adv06"))
+    s_trap, _ = adv06.sample_draw(1)
+    gate = u._check_conditional_rmst_support_and_bounds
+    captured: dict[str, tuple[np.ndarray, Any, dict[str, Any]]] = {}
+
+    class _Done(Exception):
+        pass
+
+    for var in ("v35_default", "v35_mil_t1_numkm"):
+        def _cap(z, *a, _v=var, **kw):
+            d = gate(z, *a, **kw)
+            captured[_v] = (z.copy(), kw.get("block_slices"), d)
+            raise _Done
+
+        est, _ = _build_estimator(var, n_fold_jobs=1)
+        with patch.object(u, "_check_conditional_rmst_support_and_bounds", _cap):
+            try:
+                est.fit_predict(s_trap, seed=0)
+            except _Done:
+                pass
+
+    z0, bs0, d0 = captured["v35_default"]
+    z1, bs1, d1 = captured["v35_mil_t1_numkm"]
+    assert z0.shape == z1.shape and np.array_equal(z0, z1)
+    assert bs0 == bs1
+    assert d0["support_failed"] is True and d1["support_failed"] is True
+    assert d0["worst_observed_stratum"] is not None
+
+    # Identifiable RMST law (adv05 d0) must NOT falsely abstain and still reports worst_observed_stratum
+    adv05 = next(v for k, v in r1_map.items() if k.startswith("adv05"))
+    s_ok, _ = adv05.sample_draw(0)
+    ok_res: list[dict[str, Any]] = []
+
+    def _cap_ok(z, *a, **kw):
+        ok_res.append(gate(z, *a, **kw))
+        raise _Done
+
+    est_ok = u.UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    with patch.object(u, "_check_conditional_rmst_support_and_bounds", _cap_ok):
+        try:
+            est_ok.fit_predict(s_ok, seed=0)
+        except _Done:
+            pass
+    assert len(ok_res) == 1 and ok_res[0]["support_failed"] is False
+    assert ok_res[0]["worst_observed_stratum"] is not None
+
+
+def test_v35_astra_dd3ae76a_d22_5_stage5_subfold_and_stage6_bin_isolation() -> None:
+    """Astra dd3ae76a §3.1–§3.2 (D22-5): Exact 0.0 Stage 5 subfold s_va-isolation & Stage 6 b_in_out isolation."""
+    from dataclasses import replace
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as u
+    from tests.test_neural_mil import _make_synthetic_note_study, _toy_chunk_encoder
+
+    s = _make_synthetic_note_study(150, 8, "binary", 13)
+    tr = np.where(u._swap_symmetric_folds(s.A_ctx, 3, seed=17) != 0)[0]
+    f = u._swap_symmetric_folds(s.A_ctx[tr], 3, seed=101)
+
+    class _Stop(Exception):
+        pass
+
+    def _run_app5(alter: bool, mil: bool) -> dict[str, np.ndarray]:
+        y = s.Y_ctx.copy()
+        if alter:
+            y[tr[f == 1]] = 1.0 - y[tr[f == 1]]
+        out: dict[str, np.ndarray] = {}
+        orig = u._fit_cate_experts_set
+
+        def _chk(*a, **kw):
+            r = orig(*a, **kw)
+            if kw["stage_label"] == "fold0_in0_sub0_cate":
+                assert np.array_equal(a[4], s.Y_ctx[tr[f == 2]])
+                for j in (4, 5, 8, 9, 15, 17):
+                    out[f"in{j}"] = a[j].copy()
+                out["trainX"] = a[0].compact_matrix()
+                out["valX"] = a[1].compact_matrix()
+                for k, v in r.items():
+                    out[k] = v[0].copy()
+                    out[k + "_centered"] = v[0] - v[0].mean()
+                raise _Stop
+            return r
+
+        def _first(jobs, **kw):
+            u._fit_outer_fold_universe(**jobs[0])
+
+        est = u.UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False,
+            use_neural_mil=mil, mil_encode_fn=_toy_chunk_encoder if mil else None,
+            mil_max_epochs_tier1=4, neural_device="cpu",
+        )
+        with patch.object(u, "_fit_cate_experts_set", _chk), patch.object(u, "_execute_outer_fold_universes", _first):
+            try:
+                est.fit_predict(replace(s, Y_ctx=y), seed=0)
+            except _Stop:
+                pass
+        assert out
+        return out
+
+    for mil in (False, True):
+        p0, p1 = _run_app5(False, mil), _run_app5(True, mil)
+        for k in p0:
+            assert float(np.max(np.abs(p0[k] - p1[k]))) == 0.0, f"App #5 leak mil={mil} key={k}"
+
+    # Stage 6 b_in_out isolation (M_in=5 binary)
+    f5 = u._swap_symmetric_folds(s.A_ctx[tr], 5, seed=101)
+
+    def _get_b_in(alter: bool) -> np.ndarray:
+        y5 = s.Y_ctx.copy()
+        if alter:
+            y5[tr[f5 == 0]] = 1.0 - y5[tr[f5 == 0]]
+        got: list[np.ndarray] = []
+        orig_mid = u._fit_pooled_midpoint_inside_tr
+
+        def _wrap(*a, **kw):
+            b_in, _, _ = orig_mid(*a, **kw)
+            got.append(b_in[f5 == 0].copy())
+            raise _Stop
+
+        def _first5(jobs, **kw):
+            u._fit_outer_fold_universe(**jobs[0])
+
+        est5 = u.UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False,
+            use_neural_mil=True, mil_inner_folds=5, mil_encode_fn=_toy_chunk_encoder,
+            mil_max_epochs_tier1=4, neural_device="cpu",
+        )
+        with patch.object(u, "_fit_pooled_midpoint_inside_tr", _wrap), patch.object(u, "_execute_outer_fold_universes", _first5):
+            try:
+                est5.fit_predict(replace(s, Y_ctx=y5), seed=0)
+            except _Stop:
+                pass
+        return got[0]
+
+    assert float(np.max(np.abs(_get_b_in(False) - _get_b_in(True)))) < 1e-12
+
+
+def test_eval_harness_astra_dd3ae76a_d22_6_strict_merge_and_effective_config(tmp_path) -> None:
+    """Astra dd3ae76a §6.2 & §7.1 (D22-6): Reject all 6 merge failure modes + effective modality config."""
+    import json
+    import scripts.swarm.eval_multimodal_mil_baseline as ev
+
+    # 1. Effective modality replacement recorded honestly in estimator_config
+    _, cfg_def = ev._build_estimator("v35_default", n_fold_jobs=1)
+    _, cfg_t1 = ev._build_estimator("v35_mil_t1_numkm", n_fold_jobs=1)
+    assert cfg_def["use_neural_text_effective"] is True and cfg_def["mil_replace_note_embedder"] is False
+    assert cfg_t1["use_neural_text_effective"] is False and cfg_t1["mil_replace_note_embedder"] is True
+
+    # 2. All 6 Astra Appendix #12 merge failure modes rejected (real unmocked canonical digest check)
+    prov = ev.capture_code_provenance()
+    keys, digests = ev.build_expected_roster_and_digests_for_suite("adv_r2_dev", seed=0, mil_inner_folds=3, n_draws=1)
+    base_rows = [
+        {
+            "study_id": sid,
+            "method": meth,
+            "seed": sd,
+            "suite": st,
+            "input_digest": digests[(sid, sd, st)],
+            "identification_stratum": "identifiable",
+            "code_provenance": json.loads(json.dumps(prov)),
+        }
+        for (sid, meth, sd, st) in keys
+    ]
+
+    part_f = tmp_path / "part.json"
+    out_f = tmp_path / "merged.json"
+    part_f.write_text(json.dumps({"records": base_rows, "suite": "adv_r2_dev", "n_draws": 1}), encoding="utf-8")
+    ev.merge_parts([part_f], out_f)
+    z_ok = json.loads(out_f.read_text(encoding="utf-8"))
+    assert z_ok["status"] == "complete" and z_ok["roster_complete"] is True and z_ok["run_provenance"]
+
+    for case in ("missing", "empty", "extra", "no_stamp", "wrong_stamp", "wrong_digest"):
+        d = json.loads(json.dumps(base_rows))
+        if case == "missing":
+            d.pop()
+        elif case == "empty":
+            d = []
+        elif case == "extra":
+            d.append(dict(d[0], method="accidental_extra_run"))
+        elif case == "no_stamp":
+            for r in d:
+                r.pop("code_provenance", None)
+        elif case == "wrong_stamp":
+            d[0]["code_provenance"]["clinical_encoder_provenance"]["weights_sha256"] = "0" * 64
+        elif case == "wrong_digest":
+            for r in d:
+                r["input_digest"] = "0" * 64
+        part_f.write_text(json.dumps({"records": d, "suite": "adv_r2_dev", "n_draws": 1}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ev.merge_parts([part_f], out_f)
+
 
 
 

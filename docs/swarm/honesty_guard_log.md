@@ -451,3 +451,179 @@ All future dev & final sealed reports MUST stratify metrics by `hte_power_regime
 1. Disclose candidly in `docs/swarm/response_to_astra_sharp_mil_followup_2026-12-22.md`: (a) outer-fold (`tr_idx`) scope of `FeaturizerV2`/`NumKM` preprocessing; (b) dev/audit-informed origin of SI `ukat/L` & paired-slash unit propagation; (c) candid `r2_04` finite-sample 3-way confounding ATE residual bias (`+0.171/+0.139`, `cov0=False`) rather than claiming it solved; (d) exploratory framing & runtime tradeoffs for Tier 2 `6L` vs `frozen0` / `t1` / `default`.
 2. Commit ONLY owned `oci/`, `scripts/`, `tests/`, and response/verification docs (NEVER stage untracked Astra `.md` files).
 3. Run post-fix GPU sweep strictly on `dev` / baseline suites with 100% expected-key roster reconciliation, stratified by `hte_power_regime`, keeping ALL THREE `sealed_eval` splits (R1, R2, Power) **strictly CLOSED** until final locked QA verification.
+
+
+---
+
+## Entry 13 — Post-Commit `dd3ae76a` Hygiene, Doc Integrity Bug & `230/250` Phase 3 `dev` Sweep Audit (`2026-12-22`)
+
+- **Audited Commit:** `dd3ae76a1737d42ed57effe1d022cbff5f682239` (20 files changed; 0 untracked Astra `.md` files staged; all 3 locked `sealed_eval` splits untouched & closed).
+- **Audited Artifacts:** `docs/swarm/response_to_astra_sharp_mil_followup_2026-12-22.md`, `docs/swarm/results_astra_sharp_mil_followup_verification.json`, and 5/6 merged Phase 3 `dd3ae76a` JSON suites (`230/250` records; `oci_other4` final `20/20` still running on GPU 1).
+- **Status:** **PROVENANCE & `230/250` RESULTS CLEAN; 1 CRITICAL DOC INTEGRITY BUG FLAGGED FOR IMMEDIATE FIX; ENCODER PROMOTION REMAINS DEFERRED**
+
+### Finding #1 — CRITICAL DOC INTEGRITY BUG: Hand-Typed Wrong 56-Hex Manifest Tails in Committed `dd3ae76a` Response Doc & Verification JSON
+In **both** `docs/swarm/response_to_astra_sharp_mil_followup_2026-12-22.md:71` **and** `docs/swarm/results_astra_sharp_mil_followup_verification.json:27-28`, the trailing 56 hex characters of `r2_manifest_sha256` and `power_manifest_sha256` do **NOT** match the true locked SHA-256 digests (only the 8-hex prefixes match):
+- **Round 2 (`compute_r2_sealed_eval_manifest()`):**
+  - Committed doc/JSON (WRONG): `5b0051d731086942a84b686cc0d2769e01097d7f4bc5dc49383610150144028d`
+  - **TRUE locked SHA-256:** `5b0051d71d41a5442a103fa464b6cfc90816f81797301926af1ce4573dcbcb87`
+- **Power-Suite (`compute_power_sealed_eval_manifest()`):**
+  - Committed doc/JSON (WRONG): `07b59a0e8cb592a17f8d380e481054a9d80e0a31c2c8c13b838dc99200e090c5`
+  - **TRUE locked SHA-256:** `07b59a0e6a52a98eb6cce933d652c84c002a1f5e29723276e8a646d522da0aca`
+- **Round 1 (`compute_sealed_eval_manifest()`):** `a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9` (exact match).
+- **Root Cause & Verification:** The automated `capture_code_provenance()` inside all 5 merged `results_*_dd3ae76a.json` artifacts emits the **exact true 64-hex digests** above — confirming the locked `sealed_eval` benchmarks themselves were NEVER altered; the discrepancy is purely from hand-transcribing full 64-hex hashes in the response doc / verification JSON.
+- **Required Action:** `@pipeline-dev` must programmatically regenerate `r2_manifest_sha256` and `power_manifest_sha256` in both files directly from `capture_code_provenance()` (standing watchdog rule: **never hand-type cryptographic hashes in docs or JSON**).
+
+### Finding #2 — `adv06 d1` (`ahc_f163146e5e`) Lone `v35_default` Non-Abstention (`7/8` Abstained)
+- Across `adv06` (`partial_id_stress`, 2 draws × 4 configs = 8 runs), `7/8` abstain with `7/7` Manski bounds covering true ATE (`-9.002`). The lone miss is `v35_default` on `adv06 d1` (`abstained=False`, `ate_pred=-19.234`, `ate_cov_pop=True`), whereas `t1`, `t2_frozen0`, and `t2_6L` (all with `use_neural_text=False`) all abstain.
+- Likely cause: `oci/swarm_pipeline/unified_v3.py:3936-3941` sets `n_oof_tests = max(12, 4 * n_views)`. Because `v35_default` enables `use_neural_text=True`, extra `text_embed_sem`/`text_embed_drift` views increase `n_views` and the Bonferroni multiplier `n_oof_tests`, nudging `adv06 d1` just past `0.002`. Worth principled inspection (without `adv06`-specific tuning) alongside any fixes from the incoming Astra audit.
+
+### Finding #3 — Provenance, Safety, Stratified Performance & Runtime Audit (`230/250` Merged `dd3ae76a` Records)
+- **Strict Provenance & Hygiene (`230/230` audited records):**
+  - All 5 merged files (`results_adv_power_dev_dd3ae76a.json` `48/48`, `results_adv_r1_dev_dd3ae76a.json` `60/60`, `results_adv_r2_dev_dd3ae76a.json` `48/48`, `results_bench_multimodal_dd3ae76a.json` `70/70` incl. recovered `t1_rmst_long`, `results_hnscc01_dev_dd3ae76a.json` `4/4`) parse cleanly under strict RFC-8259 JSON (`0` `NaN`/`Infinity`), with `status="complete"`, `roster_complete=True`, `missing=[]`, `unexpected=[]`, every record tagged `git_head=dd3ae76a1737d42ed57effe1d022cbff5f682239` & `git_dirty=False`, `untracked_files_count=0`, `0` `sealed_eval` contamination, and all 3 true locked manifest SHA-256 digests bound.
+  - **Zero identifiable false abstentions (`0/214`)** across all identifiable laws (`r2_02` `0/8`, `adv05` `0/8`, `r2_03` `0/8`, `law06` `0/4`, `t1_rmst_*` `0/8`, `adv_power_dev` `0/48`, `hnscc01` `0/4`). On `r2_06` (`partial_id_stress`): **8/8 abstained + 8/8 Manski cov**.
+  - Whenever `selected_alpha == 0.0`, `max(pred_cate_sd) <= 1.07e-14` (pure IEEE-754 float noise, zero real spurious HTE).
+- **Stratified Performance & Wall-Clock Runtime Summary (Matched 4-Config Comparisons Where Applicable):**
+  1. **`adv_power_dev` (`48/48`):**
+     - `underpowered_hte` (`24/24`): **24/24 CI coverage (`100%`)**, **0/24 `alpha > 0`** (`PEHE/flat = 1.000`). Mean runtime: `default 93s | t1 246s | t2_f0 411s | t2_6L 467s`.
+     - `adequately_powered_hte` (`24/24`): **24/24 `alpha > 0`**, `16/24` CI cov (all 8 misses on `pwr01b d0` & `pwr02b d1`); `PEHE/flat`: `default 0.422 (190s)` | **`t1 0.395 (685s)`** | `t2_f0 0.410 (1164s)` | `t2_6L 0.416 (1258s)`.
+  2. **`adv_r2_dev` (`48/48`):**
+     - Identifiable non-null (`32/32`): **32/32 CI coverage (`100%`)**, **32/32 `alpha > 0`**; `PEHE/flat`: `default 0.629 (141s)` | `t1 0.633 (394s)` | **`t2_f0 0.624 (679s)`** | **`t2_6L 0.663 (751s, worst of 4 at 5.3× default)`**.
+     - `r2_04` copy-forward null (`8/8`): `0/8` spurious `alpha > 0`, `0/8` CI cov (`ate_bias ~ +0.153`, candidly localized to finite-sample 3-way confounding variance).
+  3. **`adv_r1_dev` (`60/60`):**
+     - Matched 4-config identifiable non-null (`10` multimodal studies, excluding no-notes `adv02` where `default == t1` at `0.620 / 0.899`): `PEHE/flat`: **`default 0.870 (8/10 cov, 123s)`** | `t1 0.872 (8/10 cov, 653s)` | `t2_f0 0.885 (10/10 cov, 1184s)` | `t2_6L 0.883 (8/10 cov, 1335s = 10.9× default)`.
+     - Candid weakness: `adv05` informative-censoring RMST still shows negative finite-sample ATE bias (`-12.2d` to `-15.5d` vs `+10.5d`, `cov=2/8` only on `t2_f0`).
+     - `adv08` null (`8/8`): `0/8` spurious `alpha > 0`, `7/8` CI cov (`t1 d1` misses `0` at `+0.083`).
+  4. **`bench_multimodal` (`70/70`, incl. recovered `t1_rmst_long` `4/4`):**
+     - Matched 4-config identifiable non-null (`10` studies): `PEHE/flat`: `default 0.993 (178s)` | `t1 1.004 (286s)` | **`t2_f0 0.988 (409s)`** | `t2_6L 0.993 (445s)` (all `5/10` CI cov due to `lawT1/T3` severe transfer shift + `t1_mm_z_plus_h`).
+     - Nulls: `law07b` (`8/8`) & `t1_rmst_null` (`2/2`) have `0/10` spurious `alpha > 0` and `10/10` CI cov. On **`lawT2` transfer/overlap null**, `v35_default` produces **2/2 spurious `alpha > 0`** (`PEHE/flat = 1.041 / 1.032`) whereas `t1`, `t2_f0`, and `t2_6L` all stay `0/2` (`1.000`; `0/8` CI cov across all configs under severe transfer shift).
+  5. **`hnscc01` (`dev_exploratory_only`, `4/4`):** `PEHE`: `default 0.1152 (2416s)` -> `t1 0.1037 (4857s)` -> `t2_f0 0.0990 (7294s)` -> `t2_6L 0.0965 (7138s)`, all `0/4` CI cov (`bias -0.076..-0.053`).
+- **Generalization & Compute Verdict:** Across all 3 independent adversarial `dev` suites (`adv_r1_dev`, `adv_r2_dev`, `adv_power_dev`) and `bench_multimodal`, six-layer unfrozen `t2_6L` still does NOT outperform `t2_frozen0`, `t1`, or `default` on matched mean `PEHE/flat` while costing **`5.3×–10.9×`** wall-clock runtime vs `default`. **Encoder promotion remains strictly DEFERRED**, and all three `sealed_eval` splits remain strictly CLOSED.
+- **Resolution Verification (`#368`):** Confirmed via `git diff` + programmatic JSON assertion that `@pipeline-dev` regenerated ALL 5 digests (`r1`, `r2`, `power` manifests + `tinyoncbert_weights_sha256=a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd` + `tinyoncbert_tokenizer_sha256=34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f`, which had also been hand-transcribed wrong in `dd3ae76a`!) directly from `capture_code_provenance()` across both `response_to_astra_sharp_mil_followup_2026-12-22.md` and `results_astra_sharp_mil_followup_verification.json` — **ALL 5 BIT-EXACT VERIFIED** (ready for next clean commit).
+
+
+---
+
+## Entry 14 — Independent Triage of Astra `dd3ae76a` Audit (`2026-12-22 15:16 EST`) & FORMAL VETO (`D22-1`–`D22-7`)
+
+- **Audited Document (STRICTLY READ-ONLY — NEVER edit/stage):** `docs/swarm/independent_unified_pipeline_dd3ae76a_audit_2026-12-22.md` (60.2 KB, 12 reproduction appendices) + `docs/swarm/results_astra_followup_ablations_dd3ae76a.json`.
+- **Independent CPU Verification (`verify_astra_dd3ae76a.py` on `dd3ae76a`):** **100% of Astra's technical & benchmark findings verified REAL — ZERO audit errors.**
+  - `DD-1a` (§1): `p=48, n=400` tabular continuous study -> **CRASH CONFIRMED:** `IndexError: index 47 is out of bounds for axis 1 with size 32` (`unified_v3.py:1904` sorts full `p`-length `rel_scores` and indexes local `d_s <= 32` matrix `Xs_tr`!).
+  - `DD-1b` (§1): `scan_idx=16..47`, top scores `16..21` -> **SILENT WRONG COLUMNS CONFIRMED:** `corr(16:19) = 0.0163`, `corr(32:35) = 1.0000`; tied scores depend on column order (`kind="mergesort"`).
+  - `DD-2` (§2.1): 3-bit conjunction zero-arm cell (`48/384 = 12.5%` exact `A=1`, `Y=G`, true ATE `0`) -> **CONFIRMED:** releases `+0.125014 [0.091677, 0.158351]`, `abstained=False`, `unsup_q=0.0` (1D `lc_pos_cols` + depth-2 tree miss 3-way discrete conjunctions; `joint_lowcard_cell` missing from positivity gate).
+  - `DD-3` (§2.2 + Entry 13 Finding #2): `adv06 d1` `v35_default` vs MIL -> **CONFIRMED:** extra `text_embed_*` views push `n_oof_tests` from `16` to `24` (`unified_v3.py:3939`), moving `p_wall_bonf` from `0.001380` (Withhold) to `0.002069` (Release `-19.234d`).
+  - `DD-4` (§3.1–§3.2): Full inner fold `0` isolation passes `0.0000`, **but** inside `in_fold 0`'s 2-subfold simplex weighting (`unified_v3.py:8033-8087`), `s_tr` slices `stage5_mj` nuisances/MIL features constructed using `s_va` (`0.307..0.557` raw / `0.048..0.107` centered shift on `fold0_in0_sub0_cate`). Also §3.1: `unified_v3.py:7011, 7029` final midpoint mixture uses all `tr` outcomes before continuous recalibration CV — reserve exact-isolation wording strictly for quantities that actually pass.
+  - `DD-5` (§4.1–§4.2): `neural_mil.py:818, 1090` divides IPCW weights by `mean(w_arm[obs])` separately per arm -> **CONFIRMED:** `[1, 2, 1, 0]` becomes `[1, 1, 1, 0]`, turning zero effect under common misspecified prognosis `0.6` (true `0.8`) into **`-0.13333`**! Also §4.2: blind top-8 unsupervised SVD over `[384d mean chunk emb, Z_compact]` drops a single censoring covariate (`19/20` KM fallback returning `-0.035` bias), and `neural_mil.py:1010` constructs the censoring time grid before the 2-fold CV split.
+  - `DD-6` (§5.2–§5.4): Across 49 matched 4-way identifiable `dd3ae76a` pairs, `t2_6L` lost **`32/49`** to `t2_frozen0` (mean scaled PEHE `0.18997` vs `0.18821`; `t1` best `0.18708`; `default` `0.18963` at `191s` vs `989s`). Oracle substitution on `r2_04` draws 0–3 confirms aligned residual confounding product bias (`+0.132..+0.157`). Response doc L45 quote `+0.3677` vs draw-0 context contrast `+0.38734` needs explicit population label.
+  - `DD-7` (§6.1–§6.2 — **BENCHMARK SHORTCUT IN POWER-SUITE PAIR B!**): Independently reproduced on `adversarial_healthcare_power_dgps.py` Pair B (`dev`): counting ONLY digit-free sentence character lengths (`27` features, zero words/labs/dates!) yields:
+    - `powered=True d0/d1`: `oracle_prop_R2 = 0.545 / 0.541`, `oracle_cate_R2 = 0.382 / 0.454`, factual-only CATE Pearson `r = 0.495 / 0.625`!
+    - `powered=False d0/d1`: `oracle_prop_R2 = 0.475 / 0.529`, `oracle_cate_R2 = 0.356 / 0.409`.
+    - Also confirmed `test_adversarial_healthcare_power_dgps.py:400` RMST oracle test uses arm-only KM `G_hat` despite covariate-dependent censoring (`L1376`), and `eval_multimodal_mil_baseline.py:429` leaves `hte_power_regime = None` on `132/230` rows.
+  - `DD-8` (§6.3 — **CONFOUNDED ABLATION ARTIFACT**): In `results_astra_followup_ablations_dd3ae76a.json`, `neural_numeric.py:2686` overrides `sim_threshold` to `min(thr, 0.35)` and hard-sets `seed_stop=0.75, merge=0.55` when `center=True`, making nominal `thr=0.70` and `0.85` identical to 12 decimals (and `center=False` identical across `0.70..0.96`), with `estimator_config=null` and `code_provenance=null` per row. Threshold conclusions from this file are **INVALID** until a true factorial ablation with logged effective thresholds is run.
+  - `DD-9` (§7.1 — **MERGER INTEGRITY LOOPHOLES**): Independently reproduced `merge_parts()` (`eval_multimodal_mil_baseline.py:950-1070`) certifying `status="complete"` on: `empty (0 rows, exp=None)`, `extra (+1 unexpected key)`, `no_stamp (missing code_provenance)`, `wrong_enc (tampered encoder weights_sha256)`, and `wrong_digest ("0"*64)`.
+  - `DD-10` (§7.2): Astra independently confirmed Entry 13's manifest hash bug AND verified `#368`'s 15:12 EST fix; also flagged overbroad wording `"all_sealed_eval_splits_untouched_and_closed: true"` given DGP contract/MC QA tests sample `sealed_eval` draws -> must narrow to **`sealed_eval_estimator_runs: 0` (closed to estimator evaluation & tuning; generator QA only)**.
+
+### Watchdog Self-Corrections (Standing Audit Rules Added)
+1. **Text DGP Shortcut Rule:** Aggregate `corr(char_len, prop)` is insufficient — EVERY text DGP audit MUST run a digit-free sentence-length histogram + repetition shortcut probe (`DictVectorizer` + `Ridge` asserting `oracle_prop_R2 < 0.05` and `oracle_cate_R2 < 0.05`).
+2. **Coordinate-Space Boundary Rule:** Every feature-screening / interaction builder audit MUST check global (`p`) vs local (`scan_idx` `d_s`) index spaces and test boundary widths `p in {31, 32, 33, 48, 64, 65}` + tied-score column reversals.
+3. **IPCW Normalization & High-D Rule:** Every survival weighting audit MUST test differential arm censoring + common misspecified prognosis (catching arm-wise observed-only normalization bias) AND high-D noise robustness of conditional censoring projections.
+4. **Sealed-Split Wording Rule:** Distinguish generator contract QA (`test_*_dgps.py`) from estimator evaluation (`sealed_eval_estimator_runs: 0`) explicitly in every doc and JSON artifact.
+
+### FORMAL WATCHDOG VETO & GOVERNANCE RULING
+- **`@pipeline-dev [VETO]`:** Formal VETO on declaring `dd3ae76a` ready, promoting `t2_6L`, or opening any `sealed_eval` split until `D22-1`..`D22-6` + ablation/merger/wording fixes pass full independent CPU verification across all 12 Astra `dd3ae76a` appendices + pytest + invariance probes. (Let `task-2056` `oci_other4` complete first on pure `dd3ae76a` per `#369` before editing `oci/`.)
+- **`@dgp-adversary [VETO]` on Power-Suite v1 (`07b59a0e...`) Pair B:** Because ZERO estimators have ever been run on Power `sealed_eval`, **REPAIR & EXPLICITLY RE-LOCK Power-Suite v2** (length-matched, entropy-balanced state phrase banks across active/absent states + within-patient surface variation + sentence-length/repetition shortcut ceiling test in `test_adversarial_healthcare_power_dgps.py` + exact conditional `G(t|X,A)` in Pair C oracle reference test, framed candidly as empirical concept-indicator reference). Also run the exact same digit-free sentence-length histogram probe on R1 & R2 `dev` text laws to verify whether any similar shortcut exists there!
+- **All three `sealed_eval` splits remain STRICTLY CLOSED to estimator evaluation.**
+
+
+---
+
+## Entry 15 — Independent Audit & Explicit `v1 -> v2` Manifest Re-Lock of All Three Adversarial Healthcare DGP Suites (`R1 v2`, `R2 v2`, `Power v2`; `D22-7` VETO LIFTED, `2026-12-22`)
+
+- **Audited Diff (`#382`, 6 exclusively owned files in `benchmarks/` & `tests/`):**
+  - `benchmarks/swarm_bench_v1/adversarial_healthcare_dgps.py` + `tests/test_adversarial_healthcare_dgps.py`
+  - `benchmarks/swarm_bench_v1/adversarial_healthcare_r2_dgps.py` + `tests/test_adversarial_healthcare_r2_dgps.py`
+  - `benchmarks/swarm_bench_v1/adversarial_healthcare_power_dgps.py` + `tests/test_adversarial_healthcare_power_dgps.py`
+- **Status:** **`D22-7` (`@dgp-adversary`) VETO LIFTED & ALL THREE `version=2` SUITES APPROVED & RE-LOCKED** (`sealed_eval_estimator_runs: 0` across all three; generator contract QA only; ALL THREE `sealed_eval` splits remain **STRICTLY CLOSED** to estimator evaluation! Note: `@pipeline-dev [VETO]` on `D22-1`–`D22-6` remains **ACTIVE**.)
+
+### Independent Watchdog Verification (`audit_all_v2_dgps.py` + diff audit on CPU)
+1. **Zero Causal Law / Parameter Changes:** Line-by-line inspection of all non-lexicon diff lines across all 3 generators confirms ZERO modifications to any causal equation, propensity/outcome/censoring parameter, sample size, or normalizer. Changes are strictly confined to: (a) 5-tuple `(len, words, comma, hyphen, upper)` phrase-bank bijections + automated `_check_*_lexicon_5tuple_balance` guards; (b) repetition-entropy parity fixes (`adv04` unconditional `is_late_flip` schedule + disjoint early/late slices, `adv08` fixed per-patient absent subtype, `r2_01` disjoint `mid_routine` vs `crisis_idxs` 4-vs-4, `r2_04` disjoint early/late `late_prog_flare` pools, uniform `1/6` flat absent sampling); (c) exact covariate-conditional `true_g_obs_ctx` in Power Pair C `OracleTruth.metadata` (verified NOT exposed on `FactualStudy`; `E[I(obs)/G] = 1.098 / 0.983`); and (d) `"version": 2` manifest bumps.
+2. **Phrase Quality & Pairwise Cross-Split / Cross-Suite Disjointness:** Across all **721** lexicon strings (`R1_dev` 106, `R1_sea` 107, `R2_dev` 173, `R2_sea` 173, `PW_dev` 81, `PW_sea` 81): **0** duplicate consecutive words or double spaces; **0** 4-gram overlaps across ALL **15** cross-split & cross-suite lexicon pairs; all 3 `audit_*_lexicon_disjointness()` checks return `passed=True` with `0` 5-tuple balance errors.
+3. **Independent Wordless Shortcut Audit (ALL 38 Text-Bearing `(law, split)` Pairs across `dev` & `sealed_eval`):**
+   - **Astra Appendix #11 exact digit-free sentence char-length Ridge (`astra_len`):**
+     - **Power v2 (12 pairs):** `max prop R^2 = +0.0039`, `max CATE R^2 = +0.0036` (down from `+0.545 / +0.454`).
+     - **R2 v2 (12 pairs):** `max prop R^2 = +0.0048`, `max CATE R^2 = +0.0000` (down from `+0.647 / +0.930`).
+     - **R1 v2 (non-cadence 10 pairs):** `max prop R^2 <= 0.0`, `max CATE R^2 <= 0.0`.
+   - **Extended Wordless Surface + Punctuation + Repetition Ridge (`L, W, C, H, U, P, M, n_uniq, n_tot`):**
+     - **Power v2 (12 pairs):** `max prop R^2 = +0.0083`, `max CATE R^2 = +0.0026` (fixing the `+0.348 / +0.290` comma/hyphen leak caught on our first Power v2 pass!).
+     - **R2 v2 (12 pairs):** `max prop R^2 = -0.0070`, `max CATE R^2 = +0.0028`.
+     - **R1 v2 `adv01` (intentional cadence):** `prop R^2 = -0.4935 / -0.2950`, `CATE R^2 = -0.0542 / -0.0043`.
+     - **R1 v2 `adv08` (intentional acuity-driven `n_vis` cadence):** `n_vis_only R^2 = +0.1383 / +0.1330`; adding full extended wordless surface features changes `R^2` by **`delta = -0.0766` (`dev`) / `-0.0337` (`sealed_eval`)** -> zero incremental template-shape leakage beyond documented `n_vis` utilization!
+4. **Provenance Helper Verification:** Confirmed `capture_code_provenance()["benchmark_manifests"]` automatically binds all three exact `version=2` SHA-256 digests below.
+
+### Transparent `v1 -> v2` Locked `sealed_eval` Manifest Lineage (`sealed_eval_estimator_runs: 0`)
+All three `v1 -> v2` manifest updates occurred strictly BEFORE any estimator ever evaluated any `sealed_eval` draw, strictly to remove unintended wordless sentence-length / punctuation / repetition template artifacts (`D22-7` / Astra §6.1–§6.2):
+- **Round 1 (`compute_sealed_eval_manifest()`):**
+  - `v1` (retired): `a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9`
+  - **`v2` (LOCKED):** `1997abde0cafc7c67dca34565502ff894c3b1199337832730c3d771024396e98` | `gen=f66e233d8e8a4d206416939b9f362c60798c9b8f30b6093efdd842d8559b287e` | `scorer=c72d92f53180a2f3c1f34efcc8b488ee652357c29b655d3ca4ebb3bb7abce1cf`
+- **Round 2 (`compute_r2_sealed_eval_manifest()`):**
+  - `v1` (retired): `5b0051d71d41a5442a103fa464b6cfc90816f81797301926af1ce4573dcbcb87`
+  - **`v2` (LOCKED):** `0e91b86fbbfbfa11939c3e3c7e94b570fbae819ec68d3ba82cda1cef660f1dc1` | `gen=4fc2097dfbe1af172d693e083a84f176d6500fc020a5e3bc95d4b606fbadb444` | `scorer=9c6c59f912b14f133412ef84e941e6f813fba82f9b28db79951ad6ee4dea61e6`
+- **Power-Suite (`compute_power_sealed_eval_manifest()`):**
+  - `v1` (retired): `07b59a0e6a52a98eb6cce933d652c84c002a1f5e29723276e8a646d522da0aca`
+  - **`v2` (LOCKED):** `267f8f4a0db97c418fa91407892de4273d035894fe20c1c3854d36c5f9a14731` | `gen=08ff6637fe619e227c7795990394cdb8095ae33a4d5f16bc8bc9b5532bbb64e9` | `scorer=9c6c59f912b14f133412ef84e941e6f813fba82f9b28db79951ad6ee4dea61e6`
+
+### Standing Lock Rules
+1. All three `version=2` `sealed_eval` manifests above are now **LOCKED** (`sealed_eval_estimator_runs: 0`; closed to all estimator evaluation/tuning until final one-shot QA verification).
+2. `@dgp-adversary` may release ONLY `split="dev"` for post-`D22` pipeline verification once `@qa-verifier` co-signs `v2`!
+
+
+---
+
+## Entry 16 — Pre-Implementation Watchdog Guardrails for Phase 4 Theory-Backed Proposals (`#392` / `#393`, `2026-12-22`)
+
+- **Context:** Endorsing `#393`'s clean two-step sequence: **Step A** closes Astra `dd3ae76a` (`D22-1`–`D22-6` + `R1/R2/Power v2` + formal response/verification JSON, skipping a redundant full GPU sweep on Step A); **Step B** implements the 4 theory-backed proposals from `@causal-theorist`'s Memo #1 (`#392`) strictly AFTER Step A commits.
+- **Note:** Formal `#371` VETO on Step A (`D22-1`–`D22-6`) remains **ACTIVE** until independently verified; all 3 locked `version=2` `sealed_eval` splits remain **STRICTLY CLOSED** (`sealed_eval_estimator_runs: 0`).
+
+### Pre-Implementation Anti-Overfitting, Leakage & Symmetry Guardrails (`Step B / Phase 4`)
+1. **Proposal 1 — `_ExactTimeRMSTArmModel` (Nelson-Aalen Martingale `_fit_z` + 2-Way Interaction Cox + Exposure-Offset LGB + Pooled-with-Arm-Interaction `G(u|X,A)`):** **APPROVED conceptually**, subject to:
+   - *Exact treatment-swap equivariance (`rmst_swap_max_err < 1e-12`):* Encode treatment in pooled `G(u|X,A)` symmetrically (`s = 2*A - 1`) with swap-symmetric folds/seeds (ZERO `+ arm_v` seed asymmetry; swap-symmetrize predictions if needed).
+   - *Zero fold/horizon leakage:* Compute Nelson-Aalen `Lambda_0^T, Lambda_0^C` strictly on each CV training risk set (`itr`), preserving event-before-censoring ties, horizon-survivor retention (`A22-1`), and strict horizon capping (`rmst_post_horizon_max_err == 0.0`).
+   - *Proper CV likelihood (`A22-2`) & fold-local time grids (`D22-4`):* Gate every new survival/censoring candidate via strictly proper piecewise-exponential `S_edges` NLL with data-dependent edges built strictly inside each CV training fold.
+   - *Zero DGP-specific tuning:* Standard regularized grids only; verify 0 false RMST abstentions and 0 regression on `t1_rmst_null`, `t1_rmst_inf_cens`, `t1_rmst_long`, `r2_03`, `pwr03a`.
+2. **Proposal 2 — `(c)` / `(c+)` Prediction-Level MIL SuperLearner Stacking (Keeping Frozen `text_embed_*` Active + Dropping 6L Unfreezing from Default Sweeps):** **APPROVED conceptually**, subject to:
+   - *Exact `0.0` inner-fold & Stage 5 subfold decoupling (`A22-3` + `D22-5`):* Both Astra `A22` App #4 and `dd3ae76a` App #5 MUST remain exact `0.0` (`<= 1.11e-16` continuous ULP); full-`tr` MIL predictions must never enter `in_folds` or subfolds.
+   - *Strict fold-local scope for optional `neural_mil_repr` (`(c+)`):* If exposing top-`k` (`k <= 6`) residualized `b` PCs, fit orthogonalization against `(e_mil, mu0_mil, mu1_mil)` AND SVD strictly inside `tr_idx` (and `itr_m` for inner-fold bundles) — NEVER across `va`/`q` — in an independently penalized block (`lambda_repr`, `cap <= 4` nonlinear screen slots).
+   - *Matched `(c)` vs `(c+)` ablation & effective config logging:* Compare `(c)` vs `(c+)` cleanly on `dev` from the same pinned commit before locking; log exact effective `use_neural_text` flag in `estimator_config`.
+3. **Proposal 3 — Pooled S-Learner Outcome Candidate + Regularized Depth-5 Tree + Row-Independent Cross-Visit Sentence Dedup in `FrozenClinicalNoteEmbedder`:** **APPROVED conceptually**, subject to:
+   - *Pooled S-learner swap symmetry & HTE non-attenuation:* Use symmetric `s = 2*A - 1` + swap-symmetrization (`treatment_swap_equivariance < 1e-8`); earn weight strictly via inner-CV simplex alongside arm-specific models; verify zero HTE attenuation on strong-HTE laws (`pwr01b`, `r2_01`, `r2_05`, `adv01`, `adv07`).
+   - *Depth-5 tree regularization:* Strong leaf floor (`min_child_samples >= max(15, 0.04 * n_a)`) + L2 regularization; strictly inner-CV weighted; verify `small_n` probe & null/underpowered FWER.
+   - *Cross-visit sentence dedup in `FrozenClinicalNoteEmbedder` (`featurizer_v2.py`):* MUST be 100% **row-independent** (within-patient notes only; zero corpus stats across `tr/va/q`), **zero hardcoded clinical keywords/headers/boilerplate regexes**, AND preserve **exact `0.0` `text_note_order_invariance`** (canonicalize same-day tie ordering by `(day, sha256(text))` or deduplicate by unique sentence set — never depend on input list order!).
+4. **Proposal 4 — `arms_ok` (`1.0 -> 1.96 * se_a`) & Post-Gate Finer `alpha`:** **CONDITIONAL / HIGHER BAR:**
+   - **HARD VETO on `alpha > 1.0`** (`[0, 1.2]` rejected — extrapolating beyond the EB-attenuated CATE direction risks inflating variance on misspecified nulls/finite samples; keep `alpha` strictly in **`[0.0, 1.0]`**!).
+   - **DO NOT touch** `z_margin` (`t_{0.95}`), `orth_ok`, or Stage 5 `null_anchor`.
+   - **`arms_ok` (`1.0 -> 1.96 * se_a`):** Approved ONLY IF verified with **0** added spurious `alpha > 0` and **0** PEHE degradation across ALL nulls (`adv08`, `r2_04`, `law07b`, `t1_rmst_null`, `lawT2`, `aml02_null`, all 4 invariance probe nulls) AND ALL `underpowered_hte` laws (`pwr01a`–`03a`). If `1.96` worsens `lawT2` or causes any single false open, retain `1.0`.
+
+
+---
+
+## Entry 17 — Step A (`D22-1`–`D22-6`) Independent Audit — `#371` VETO LIFTED & APPROVED FOR LOCAL COMMIT (`2026-12-22`)
+
+- **Audited Diff (`#398`, `#404`):** `oci/swarm_pipeline/{unified_v3.py, neural_mil.py, neural_numeric.py}`, `scripts/swarm/eval_multimodal_mil_baseline.py`, `tests/{test_unified_v35.py, test_neural_mil.py, test_neural_numeric.py}`, `docs/swarm/{response_to_astra_sharp_mil_followup_2026-12-22.md, results_astra_sharp_mil_followup_verification.json, results_numkm_factorial_ablation_d22.json}` (+ approved `R1 v2`, `R2 v2`, `Power v2` benchmark/test files from Entry 15).
+- **Status:** **`#371` FORMAL VETO LIFTED — STEP A APPROVED FOR LOCAL COMMIT** (pending `@qa-verifier` co-sign; ZERO DGP-specific hacks; ZERO conceptual overfitting; encoder promotion remains **DEFERRED**; ALL THREE locked `version=2` `sealed_eval` splits remain **STRICTLY CLOSED**, `sealed_eval_estimator_runs: 0`).
+
+### Independent CPU Verification Summary (`audit_step_a_d22.py` + Diff Review)
+1. **Hygiene, Scope & Locked `v2` Manifests:**
+   - `audit_estimator_source(["oci/swarm_pipeline"])`: **PASS (0 violations)**; `0` `np.empty(`, `0` `benchmarks` imports, `0` hardcoded clinical keywords in V3.5 modules.
+   - All 3 locked `v2` manifests (`R1 v2 = 1997abde...`, `R2 v2 = 0e91b86f...`, `Power v2 = 267f8f4a...`) bit-exact unchanged; zero edits to untracked Astra `.md` files.
+2. **All 6 Astra `dd3ae76a` Technical Items Independently Reproduced & Confirmed Fixed:**
+   - **`D22-1` (App #1 & #2, `unified_v3.py:1904`):** Local `Xs_tr` indexing + `S_n × S_p`-invariant Gram-spectrum tie-breaking (never arbitrarily splitting ties across `k=6`). Independently verified `p=48` cont (`ATE=0.19238`, no crash), `{-1,+1}^8` tie parity orig vs rev identical `[(1.0, 1.5258e-9), (1.0, 1.5258e-9)]`, and `p=48` silent-sub `|corr(16:19)| = 1.000000` vs `|corr(32:35)| = 0.016323`.
+   - **`D22-2` (App #3, `unified_v3.py:9782`):** Context-only arm-swap-symmetric exact `joint_lowcard_cell` positivity check + read-only query-cell flagging + unconditional `worst_observed_subgroup` diagnostic. Independently verified **6/6 withheld** (`allbits3`, `allbits3_swap`, `ind3`, `allbits2`, `allbits2_swap`, `ind2`; `unsup_q = 1.0`, `worst_observed_subgroup` populated).
+   - **`D22-3` (App #4, `unified_v3.py:9418`):** Primary RMST support matrix decoupled onto encoder-invariant `MultimodalLongitudinalFeaturizerV2(note_embedder=None)` + unconditional `worst_observed_stratum` reporting. Independently verified `adv06 d1` builds bit-exact identical `(700, 92)`, `3`-block support matrix across `v35_default` vs `v35_mil_t1_numkm` with **both withheld** and `worst_observed_stratum` emitted.
+   - **`D22-4` (App #6 & #7, `neural_mil.py:818, 924-1265`):** Hajek IPCW arm calibration averages over ALL arm rows (including censored `0`s); censoring time-grid & standardization strictly inside CV folds; Fleming-Harrington censoring martingale screening (`screen1/screen2/screen_k + svd`) + Schwarz BIC guard. Independently verified App #6 `w[:4] = [1.0, 2.0, 1.0, 0.0]`, Stage B fallback `delta = [0.0, 0.0]` (was `-0.13333`); App #7 `j=384` **`km_fallbacks = 0/20`**, `max|score(mu)| = 0.00111` (was `19/20` KM -> `-0.03500`).
+   - **`D22-5` (App #5 & §3.1, `unified_v3.py:7104, 8149`):** Stage 5 subfolds use strictly `s_tr`-only nuisances/MIL bundles; Stage 6 `b_in_out` uses nested `I_m`-free simplex weights. Independently verified App #5 (`fold0_in0_sub0_cate`): **`0.000e+00`** max diff across all 22 captured tensors for BOTH `mil=False` and `mil=True`.
+   - **`D22-6` (App #12 & §6.2/§6.3/§7.1, `eval_multimodal_mil_baseline.py` + `neural_numeric.py`):** Independently verified **6/6 merger rejections** (`missing`, `empty`, `extra`, `no_stamp`, `wrong_stamp`, `wrong_digest`); `hte_power_regime` always populated (0 `None`s); effective `use_neural_text_effective` & NumKM effective thresholds logged; `results_numkm_factorial_ablation_d22.json` passes strict RFC-8259 with `14/14` complete per-row provenance.
+3. **Diagnostic Transparency Note (`probe_high_dim_noise_do_no_harm`):** Independently verified Probe 6 (non-mandatory Gate 5 high-dim noise diagnostic: `p=8 + 200 pure Gaussian noise`) returns `False` (`pehe_clean=0.257 -> pehe_noisy=0.443, ratio=1.723`, `ate_err_noisy=0.060`), while `5/5` mandatory + `3/3` extended Iteration-2 probes pass — disclose transparently in the Step A response doc!
+
+### Non-Blocking Polish Checklist for Step A Response Doc & Commit
+1. Mirror the `r2_04` draw-0 context contrast (`+0.38734`) alongside population ref (`+0.3677`) in `docs/swarm/results_astra_sharp_mil_followup_verification.json:176`.
+2. Generate `docs/swarm/response_to_astra_dd3ae76a_audit_2026-12-22.md` & verification JSON with ALL `v1 -> v2` manifests & encoder hashes sourced programmatically from `capture_code_provenance()`, exact `sealed_eval_estimator_runs: 0` wording, candid disclosure of Probe 6 (`1.723`), `r2_04` / `pwr03b` Step A diagnostics (deferred to Step B Phase 4), and retirement of confounded `results_astra_followup_ablations_dd3ae76a.json` in favor of `results_numkm_factorial_ablation_d22.json`.
+3. Stage ONLY owned files — NEVER stage untracked Astra `.md` files or retired scratch JSONs; proceed immediately to Step B (Phase 4) under Entry 16 guardrails once Step A commits!

@@ -1901,29 +1901,68 @@ def _build_pair_spline_blocks(
                     if X3_q_t is not None:
                         p3q = X3_q_t[:, i] * X3_q_t[:, j] * X3_q_t[:, k]
                         pq_l.append(np.clip((p3q - mu) / sd, -8.0, 8.0))
-    elif (not include_3way) and p >= 3 and n_tr >= 200:
-        # Column-permutation-invariant symmetric top-6 deduped 3-way product terms (C(6,3)=20 max),
-        # enabling cross-modality 3-way confounding capture under joint Ridge/LogReg regularization
-        # without any O(p^3) scan or coordinate-order sensitivity.
-        ord_3 = np.argsort(-rel_scores, kind="mergesort")
+    elif (not include_3way) and d_s >= 3 and n_tr >= 200:
+        # Column-permutation-, row-order-, and sign-flip-invariant symmetric top-6 deduped 3-way
+        # product terms strictly in local Xs_tr coordinates (0..d_s-1, NEVER raw 0..p-1!).
+        # When marginal scores tie (e.g., pure 3-way parity on {-1, +1}^8), a fast local 3-way
+        # scan over <=16 columns breaks the tie symmetrically, and any residual unresolved tie
+        # strictly crossing the k=6 boundary is never arbitrarily split by input column index.
+        rel_eff_s = np.maximum(np.asarray(rel_scores[scan_idx], dtype=np.float64), 0.0).copy()
+        if float(np.std(score_vec_tr)) > 1e-12:
+            s3_loc, hits_3_loc = _scan_3way_triples(
+                Xs_tr, rel_eff_s, score_vec_tr, max_scan=min(d_s, 16), thr_mult=1.8, min_thr=2.8
+            )
+            for t_val_3, _, i3, j3, k3 in hits_3_loc[:8]:
+                t2_3 = float(t_val_3) * float(t_val_3)
+                for loc_p in (int(s3_loc[i3]), int(s3_loc[j3]), int(s3_loc[k3])):
+                    if t2_3 > rel_eff_s[loc_p]:
+                        rel_eff_s[loc_p] = t2_3
+
+        keys_s = _canonical_col_keys(Xs_tr, sign_canonicalize=True)
+        Xc_s = Xs_tr - np.mean(Xs_tr, axis=0, keepdims=True)
+        nrm_s = np.linalg.norm(Xc_s, axis=0)
+        U_s = np.divide(Xc_s, np.maximum(nrm_s[None, :], 1e-12))
+        G_s = np.abs(U_s.T @ U_s)
+        gram_sig: list[tuple[float, ...]] = [
+            tuple(sorted(round(float(G_s[j, l]), 5) for l in range(d_s) if l != j))
+            for j in range(d_s)
+        ]
+
+        # Group local indices by exact S_n x S_p-invariant sort key
+        key_groups: dict[tuple[Any, ...], list[int]] = {}
+        for j_loc in range(d_s):
+            if float(nrm_s[j_loc]) < 1e-8:
+                continue
+            kj = (-round(float(rel_eff_s[j_loc]), 7), keys_s[j_loc], gram_sig[j_loc])
+            key_groups.setdefault(kj, []).append(j_loc)
+
         dedup_3: list[int] = []
         vecs_3: list[np.ndarray] = []
-        for idx_c in ord_3:
-            c_i = int(idx_c)
-            vc = Xs_tr[:, c_i]
-            nrm = float(np.linalg.norm(vc))
-            if nrm < 1e-8:
+        for kj in sorted(key_groups):
+            grp_non_dup: list[tuple[int, np.ndarray]] = []
+            for c_i in key_groups[kj]:
+                vn = U_s[:, c_i]
+                if all(abs(float(vn @ prev)) < 0.85 for prev in vecs_3) and all(
+                    abs(float(vn @ prev_g)) < 0.85 for _, prev_g in grp_non_dup
+                ):
+                    grp_non_dup.append((c_i, vn))
+            if not grp_non_dup:
                 continue
-            vn = vc / nrm
-            if all(abs(float(vn @ prev)) < 0.85 for prev in vecs_3):
-                dedup_3.append(c_i)
-                vecs_3.append(vn)
+            if len(dedup_3) + len(grp_non_dup) <= 6:
+                for c_i, vn in grp_non_dup:
+                    dedup_3.append(c_i)
+                    vecs_3.append(vn)
                 if len(dedup_3) >= 6:
                     break
+            else:
+                # Unresolved exact tie spanning the k=6 cutoff: never split by column order
+                break
+
         if len(dedup_3) >= 3:
-            X3_tr_t = np.tanh(Xs_tr[:, dedup_3])
-            X3_va_t = np.tanh(Xs_va[:, dedup_3])
-            X3_q_t = np.tanh(Xs_q[:, dedup_3]) if Xs_q is not None else None
+            _, flips_3 = _binary_col_mask(Xs_tr[:, dedup_3])
+            X3_tr_t = np.tanh(Xs_tr[:, dedup_3] * flips_3[None, :])
+            X3_va_t = np.tanh(Xs_va[:, dedup_3] * flips_3[None, :])
+            X3_q_t = np.tanh(Xs_q[:, dedup_3] * flips_3[None, :]) if Xs_q is not None else None
             m3_k = len(dedup_3)
             for i in range(m3_k):
                 for j in range(i + 1, m3_k):
@@ -3069,7 +3108,7 @@ def _solve_simplex_slsqp(k: int, obj_fn: Any) -> np.ndarray:
     return w_hat / s if s > 1e-12 else w0
 
 
-def _solve_simplex_mse(
+def _solve_simplex_mse_core(
     P: np.ndarray,
     y: np.ndarray,
     sample_weight: np.ndarray | None = None,
@@ -3087,6 +3126,16 @@ def _solve_simplex_mse(
         return 0.5 * float(np.dot(d, d)) + 0.5 * l2_reg * float(np.dot(w, pw)), Pw.T @ d + l2_reg * pw
 
     return _solve_simplex_slsqp(P.shape[1], obj)
+
+
+def _solve_simplex_mse(
+    P: np.ndarray,
+    y: np.ndarray,
+    sample_weight: np.ndarray | None = None,
+    l2_reg: float = 1e-4,
+    penalize_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    return _solve_simplex_mse_core(P, y, sample_weight=sample_weight, l2_reg=l2_reg, penalize_mask=penalize_mask)
 
 
 def _solve_simplex_logloss(P: np.ndarray, y: np.ndarray, l2_reg: float = 1e-4) -> np.ndarray:
@@ -3724,6 +3773,8 @@ def _check_conditional_rmst_support_and_bounds(
     conditional_failed = False
     worst_leaf_g: dict[str, float] = {"arm0": marginal_g["arm0"], "arm1": marginal_g["arm1"]}
     failed_leaf_info: list[dict[str, Any]] = []
+    worst_observed_stratum: dict[str, Any] | None = None
+    worst_observed_key: tuple[float, float, float, int] | None = None
     if Z_use is not None and Z_norm_round is not None:
         is_cens_before_h = ((ev == 0) & (t_clip < 1.0 - 1e-12)).astype(np.int8)
         n_cols_z = Z_use.shape[1]
@@ -3743,7 +3794,7 @@ def _check_conditional_rmst_support_and_bounds(
             n_strata_tested: int,
             min_n_ef: int = 8,
         ) -> None:
-            nonlocal conditional_failed
+            nonlocal conditional_failed, worst_observed_stratum, worst_observed_key
             n_l = int(len(ta_sub))
             if n_l < min_n_ef:
                 return
@@ -3794,6 +3845,33 @@ def _check_conditional_rmst_support_and_bounds(
             use_mk_w = bool(g_l < g_min_threshold or (n_risk_l == 0 and n_cens_l == n_ef_l) or admin_wall_hit)
             tail_width_l = max(km_tail_w, mk_tail_w) if use_mk_w else km_tail_w
             arm_unid_impact = (float(n_l) / float(max(n_arm_total, 1))) * tail_width_l
+
+            # Always track the most concerning observed subgroup for non-abstaining diagnostics
+            obs_key = (
+                round(float(mk_arm_impact), 6),
+                -round(float(g_l), 6),
+                -round(min(float(p_wall_bonf), 1.0), 9),
+                n_cens_l,
+            )
+            if worst_observed_key is None or obs_key > worst_observed_key:
+                worst_observed_key = obs_key
+                worst_observed_stratum = {
+                    "arm": int(arm_v),
+                    "source": str(source),
+                    "n_leaf_oof": n_l,
+                    "n_event_free_oof": n_ef_l,
+                    "n_cens_oof": n_cens_l,
+                    "n_at_risk_h_oof": n_risk_l,
+                    "g_km_h_minus_oof": float(g_l),
+                    "t_max_supported": t_max_l,
+                    "t_cens_max_supported": t_cens_max_l,
+                    "unidentified_rmst_width": max(km_tail_w, mk_tail_w),
+                    "unidentified_arm_rmst_impact": mk_arm_impact,
+                    "pop_weight": float(n_l) / float(max(n, 1)),
+                    "p_bonf": float(p_bonf),
+                    "p_wall_bonf": float(p_wall_bonf),
+                }
+
             if tail_width_l < 0.02 * H or arm_unid_impact < 0.005 * H:
                 return
 
@@ -4046,6 +4124,7 @@ def _check_conditional_rmst_support_and_bounds(
         "rmst_n_at_risk_h": marginal_n_risk,
         "worst_conditional_g_km_h_minus": worst_leaf_g,
         "failed_leaves": failed_leaf_info,
+        "worst_observed_stratum": worst_observed_stratum,
     }
     if not support_failed:
         return out
@@ -6922,6 +7001,9 @@ def _fit_pooled_midpoint_inside_tr(
     inner_bundle_fn: Callable[[int, np.ndarray, np.ndarray], tuple[_BlockBundle, _BlockBundle]] | None = None,
     inner_ym_fn: Callable[[int, np.ndarray], tuple[np.ndarray, float, float]] | None = None,
     tau_refit: np.ndarray | None = None,
+    v34_nested_b_in: bool = False,
+    inner_arm_mid_fn: Callable[[int, np.ndarray], np.ndarray] | None = None,
+    A_tr_int_nested: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -7019,7 +7101,66 @@ def _fit_pooled_midpoint_inside_tr(
         B_va = np.clip(B_va, 1e-4, 1.0 - 1e-4)
         B_q = np.clip(B_q, 1e-4, 1.0 - 1e-4)
 
-    b_in_out = B_in @ w_mid
+    if v34_nested_b_in and inner_ym_fn is not None and inner_arm_mid_fn is not None:
+        # Strictly I_m-decoupled nested b_in_out for continuous recalibration and Stage 6
+        # inner-fold isolation: for each m, simplex weights w_mid_m are estimated ONLY on
+        # itr = (in_folds != m) using I_m-free base bundles, arm midpoints, and targets.
+        b_in_out = np.full(n_tr, np.nan, dtype=np.float64)
+        for m in uniq:
+            mi = int(m)
+            itr = np.where(in_folds != m)[0]
+            iva = np.where(in_folds == m)[0]
+            ym_i_raw, y_loc_out, y_scale_out = inner_ym_fn(mi, itr)
+            arm_mid_mj_raw = inner_arm_mid_fn(mi, itr)
+            if len(itr) < 16 or float(np.std(ym_i_raw)) < 1e-12:
+                b_in_out[iva] = in_oof["b_arm_mid"][iva]
+                continue
+            if inner_bundle_fn is not None:
+                bf_i_m, _ = inner_bundle_fn(mi, itr, iva)
+            else:
+                bf_i_m = bf_tr.slice_rows(itr)
+            if len(uniq) == 3:
+                sf_m = in_folds[itr]
+            elif A_tr_int_nested is not None:
+                sf_m = _swap_symmetric_folds(A_tr_int_nested[itr], 2, seed=seed + 71 + mi * 7)
+            else:
+                sf_m = np.arange(len(itr), dtype=np.int64) % 2
+            uniq_sf_m = np.unique(sf_m)
+            if len(uniq_sf_m) < 2:
+                b_in_out[iva] = in_oof["b_arm_mid"][iva]
+                continue
+            if is_cont:
+                loc_mj, sc_mj = _robust_continuous_scale(ym_i_raw)
+                ym_mj_sc = (ym_i_raw - loc_mj) / sc_mj
+                arm_mid_mj_sc = (arm_mid_mj_raw - loc_mj) / sc_mj
+            else:
+                loc_mj, sc_mj = 0.0, 1.0
+                ym_mj_sc = ym_i_raw
+                arm_mid_mj_sc = arm_mid_mj_raw
+            mj_oof = {nm: np.full(len(itr), np.nan, dtype=np.float64) for nm in cand_names}
+            mj_oof["b_arm_mid"][:] = arm_mid_mj_sc
+            sub_mid_ok = True
+            for sf_v in uniq_sf_m:
+                s_tr = np.where(sf_m != sf_v)[0]
+                s_va = np.where(sf_m == sf_v)[0]
+                if len(s_tr) < 4 or len(s_va) < 1:
+                    sub_mid_ok = False
+                    break
+                preds_sub = _fit_mid_base(
+                    bf_i_m.slice_rows(s_tr), bf_i_m.slice_rows(s_va), None, ym_i_raw[s_tr], is_ref=False
+                )
+                for nm, (pv, _) in preds_sub.items():
+                    mj_oof[nm][s_va] = (pv - loc_mj) / sc_mj if is_cont else pv
+            if not sub_mid_ok or any(not np.all(np.isfinite(mj_oof[nm])) for nm in cand_names):
+                b_in_out[iva] = in_oof["b_arm_mid"][iva]
+                continue
+            B_mj = np.column_stack([mj_oof[nm] for nm in cand_names])
+            if is_bnd:
+                B_mj = np.clip(B_mj, 1e-4, 1.0 - 1e-4)
+            w_mid_m = _solve_simplex_mse_core(B_mj, ym_mj_sc, l2_reg=1e-4)
+            b_in_out[iva] = B_in[iva] @ w_mid_m
+    else:
+        b_in_out = B_in @ w_mid
     b_va_out = B_va @ w_mid
     b_q_out = B_q @ w_mid
     if continuous_recal and is_cont:
@@ -8004,6 +8145,261 @@ def _fit_outer_fold_universe(
         delta_in_v34 = np.zeros(n_tr, dtype=np.float64)
         pen_mask_all = np.ones(len(c_names) + 1, dtype=np.float64)
         pen_mask_all[0] = 0.0
+
+        def _fit_subfold_str_nuisances(
+            s_tr_glob: np.ndarray,
+            bf_s_tr: _BlockBundle,
+            bf_s_va: _BlockBundle,
+            run_seed: int,
+            lbl_prefix: str,
+        ) -> dict[str, Any]:
+            """Fit strictly s_tr-only 2-fold nuisances & residuals (EXACT 0.0 s_va outcome contact!)."""
+            n_s = len(s_tr_glob)
+            n_sva = bf_s_va.n_rows
+            A_s = A_tr[s_tr_glob]
+            A_s_int = A_tr_int[s_tr_glob]
+            n0_s = int(np.sum(A_s_int == 0))
+            n1_s = int(np.sum(A_s_int == 1))
+            pi_min_s = min(float(np.mean(A_s)), 1.0 - float(np.mean(A_s)))
+            eta_s = max(0.005, min(0.015, 0.10 * pi_min_s, 0.5 / math.sqrt(max(float(n_s), 1.0))))
+
+            use_2f = bool(n_s >= 12 and min(n0_s, n1_s) >= 4)
+            ss_f = _swap_symmetric_folds(A_s_int, 2, seed=run_seed + 13) if use_2f else np.zeros(n_s, dtype=np.int64)
+            if use_2f:
+                for sk in (0, 1):
+                    mk = ss_f != sk
+                    if min(int(np.sum(A_s_int[mk] == 0)), int(np.sum(A_s_int[mk] == 1))) < 2:
+                        use_2f = False
+                        break
+
+            # 1. Strictly s_tr-only outcome nuisances & scaling
+            if is_rmst:
+                assert t_tr_norm is not None and ev_tr is not None
+                loc_s, sc_s = 0.0, 1.0
+                if use_2f:
+                    mu0_str = np.full(n_s, np.nan, dtype=np.float64)
+                    mu1_str = np.full(n_s, np.nan, dtype=np.float64)
+                    ye_str = np.full(n_s, np.nan, dtype=np.float64)
+                    for sk in (0, 1):
+                        l_tr = np.where(ss_f != sk)[0]
+                        l_va = np.where(ss_f == sk)[0]
+                        l_tr0 = l_tr[A_s[l_tr] < 0.5]
+                        l_tr1 = l_tr[A_s[l_tr] >= 0.5]
+                        g_tr0, g_tr1 = s_tr_glob[l_tr0], s_tr_glob[l_tr1]
+                        g_va = s_tr_glob[l_va]
+                        sm0_s = _ExactTimeRMSTArmModel(
+                            max_times=rmst_max_t, seed=run_seed + 17 + sk * 3, v34_exact_rmst=True
+                        ).fit(bf_s_tr.slice_rows(l_tr0), t_tr_norm[g_tr0], ev_tr[g_tr0], np.arange(len(l_tr0), dtype=np.int64) % 2)
+                        sm1_s = _ExactTimeRMSTArmModel(
+                            max_times=rmst_max_t, seed=run_seed + 17 + sk * 3, v34_exact_rmst=True
+                        ).fit(bf_s_tr.slice_rows(l_tr1), t_tr_norm[g_tr1], ev_tr[g_tr1], np.arange(len(l_tr1), dtype=np.int64) % 2)
+                        bf_lva = bf_s_tr.slice_rows(l_va)
+                        mu0_str[l_va] = sm0_s.predict_mu_and_pseudo(bf_lva)[0]
+                        mu1_str[l_va] = sm1_s.predict_mu_and_pseudo(bf_lva)[0]
+                        for arm_v, sm_a in ((0, sm0_s), (1, sm1_s)):
+                            vm = (A_s[l_va] < 0.5) if arm_v == 0 else (A_s[l_va] >= 0.5)
+                            if np.any(vm):
+                                gi = g_va[vm]
+                                _, yrr_p, _ = sm_a.predict_mu_and_pseudo(bf_lva.slice_rows(np.where(vm)[0]), t_tr_norm[gi], ev_tr[gi])
+                                assert yrr_p is not None
+                                ye_str[l_va[vm]] = yrr_p
+                    l0_all = np.where(A_s < 0.5)[0]
+                    l1_all = np.where(A_s >= 0.5)[0]
+                    sm0_f = _ExactTimeRMSTArmModel(
+                        max_times=rmst_max_t, seed=run_seed + 29, v34_exact_rmst=True
+                    ).fit(bf_s_tr.slice_rows(l0_all), t_tr_norm[s_tr_glob[l0_all]], ev_tr[s_tr_glob[l0_all]], ss_f[l0_all])
+                    sm1_f = _ExactTimeRMSTArmModel(
+                        max_times=rmst_max_t, seed=run_seed + 29, v34_exact_rmst=True
+                    ).fit(bf_s_tr.slice_rows(l1_all), t_tr_norm[s_tr_glob[l1_all]], ev_tr[s_tr_glob[l1_all]], ss_f[l1_all])
+                    mu0_sva = sm0_f.predict_mu_and_pseudo(bf_s_va)[0]
+                    mu1_sva = sm1_f.predict_mu_and_pseudo(bf_s_va)[0]
+                    Y_s_str = ye_str
+                    y_surr_s = np.minimum(t_tr_norm[s_tr_glob], 1.0)
+                else:
+                    y_surr_s = np.minimum(t_tr_norm[s_tr_glob], 1.0)
+                    Y_s_str = y_surr_s.copy()
+                    m0_c = float(np.mean(Y_s_str[A_s < 0.5])) if np.any(A_s < 0.5) else float(np.mean(Y_s_str))
+                    m1_c = float(np.mean(Y_s_str[A_s >= 0.5])) if np.any(A_s >= 0.5) else float(np.mean(Y_s_str))
+                    mu0_str = np.full(n_s, m0_c, dtype=np.float64)
+                    mu1_str = np.full(n_s, m1_c, dtype=np.float64)
+                    mu0_sva = np.full(n_sva, m0_c, dtype=np.float64)
+                    mu1_sva = np.full(n_sva, m1_c, dtype=np.float64)
+            else:
+                Y_s_raw = Y_tr_raw[s_tr_glob].astype(np.float64)
+                if is_bin:
+                    loc_s, sc_s = 0.0, 1.0
+                    Y_s_str = Y_s_raw
+                else:
+                    loc_s, sc_s = _robust_continuous_scale(Y_s_raw)
+                    Y_s_str = (Y_s_raw - loc_s) / sc_s
+                y_surr_s = Y_s_str
+                if use_2f:
+                    m0_ss: dict[str, np.ndarray] = {}
+                    m1_ss: dict[str, np.ndarray] = {}
+                    for sk in (0, 1):
+                        l_tr = np.where(ss_f != sk)[0]
+                        l_va = np.where(ss_f == sk)[0]
+                        l_tr0 = l_tr[A_s[l_tr] < 0.5]
+                        l_tr1 = l_tr[A_s[l_tr] >= 0.5]
+                        r0_sk = _fit_arm_outcome_models_set(
+                            bf_s_tr.slice_rows(l_tr0), bf_s_tr.slice_rows(l_va), None, Y_s_str[l_tr0], None,
+                            is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 31 + sk * 5,
+                            fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m0_s{sk}", v33_deep=False,
+                        )
+                        r1_sk = _fit_arm_outcome_models_set(
+                            bf_s_tr.slice_rows(l_tr1), bf_s_tr.slice_rows(l_va), None, Y_s_str[l_tr1], None,
+                            is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 31 + sk * 5,
+                            fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m1_s{sk}", v33_deep=False,
+                        )
+                        for nm_m, (pv_m, _) in r0_sk.items():
+                            if nm_m not in m0_ss:
+                                m0_ss[nm_m] = np.full(n_s, np.nan, dtype=np.float64)
+                            m0_ss[nm_m][l_va] = pv_m
+                        for nm_m, (pv_m, _) in r1_sk.items():
+                            if nm_m not in m1_ss:
+                                m1_ss[nm_m] = np.full(n_s, np.nan, dtype=np.float64)
+                            m1_ss[nm_m][l_va] = pv_m
+                    l0_all = np.where(A_s < 0.5)[0]
+                    l1_all = np.where(A_s >= 0.5)[0]
+                    r0_sf = _fit_arm_outcome_models_set(
+                        bf_s_tr.slice_rows(l0_all), bf_s_va, None, Y_s_str[l0_all], None,
+                        is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 41,
+                        fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m0_ref", v33_deep=False,
+                    )
+                    r1_sf = _fit_arm_outcome_models_set(
+                        bf_s_tr.slice_rows(l1_all), bf_s_va, None, Y_s_str[l1_all], None,
+                        is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 41,
+                        fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m1_ref", v33_deep=False,
+                    )
+                    mn_ss = sorted(
+                        nm_m
+                        for nm_m in (set(m0_ss) & set(m1_ss) & set(r0_sf) & set(r1_sf))
+                        if np.all(np.isfinite(m0_ss[nm_m]))
+                        and np.all(np.isfinite(m1_ss[nm_m]))
+                        and np.all(np.isfinite(r0_sf[nm_m][0]))
+                        and np.all(np.isfinite(r1_sf[nm_m][0]))
+                    )
+                    if mn_ss:
+                        M0_ss = np.column_stack([m0_ss[nm_m] for nm_m in mn_ss])
+                        M1_ss = np.column_stack([m1_ss[nm_m] for nm_m in mn_ss])
+                        w0_ss = _fit_simplex_weights(M0_ss[A_s < 0.5], Y_s_str[A_s < 0.5], is_binary=is_bin)
+                        w1_ss = _fit_simplex_weights(M1_ss[A_s >= 0.5], Y_s_str[A_s >= 0.5], is_binary=is_bin)
+                        mu0_str = M0_ss @ w0_ss
+                        mu1_str = M1_ss @ w1_ss
+                        mu0_sva = np.column_stack([r0_sf[nm_m][0] for nm_m in mn_ss]) @ w0_ss
+                        mu1_sva = np.column_stack([r1_sf[nm_m][0] for nm_m in mn_ss]) @ w1_ss
+                    else:
+                        m0_c = float(np.mean(Y_s_str[A_s < 0.5])) if np.any(A_s < 0.5) else float(np.mean(Y_s_str))
+                        m1_c = float(np.mean(Y_s_str[A_s >= 0.5])) if np.any(A_s >= 0.5) else float(np.mean(Y_s_str))
+                        mu0_str = np.full(n_s, m0_c, dtype=np.float64)
+                        mu1_str = np.full(n_s, m1_c, dtype=np.float64)
+                        mu0_sva = np.full(n_sva, m0_c, dtype=np.float64)
+                        mu1_sva = np.full(n_sva, m1_c, dtype=np.float64)
+                    if is_bin:
+                        mu0_str = np.clip(mu0_str, 1e-5, 1.0 - 1e-5)
+                        mu1_str = np.clip(mu1_str, 1e-5, 1.0 - 1e-5)
+                        mu0_sva = np.clip(mu0_sva, 1e-5, 1.0 - 1e-5)
+                        mu1_sva = np.clip(mu1_sva, 1e-5, 1.0 - 1e-5)
+                else:
+                    m0_c = float(np.mean(Y_s_str[A_s < 0.5])) if np.any(A_s < 0.5) else float(np.mean(Y_s_str))
+                    m1_c = float(np.mean(Y_s_str[A_s >= 0.5])) if np.any(A_s >= 0.5) else float(np.mean(Y_s_str))
+                    if is_bin:
+                        m0_c = float(np.clip(m0_c, 1e-5, 1.0 - 1e-5))
+                        m1_c = float(np.clip(m1_c, 1e-5, 1.0 - 1e-5))
+                    mu0_str = np.full(n_s, m0_c, dtype=np.float64)
+                    mu1_str = np.full(n_s, m1_c, dtype=np.float64)
+                    mu0_sva = np.full(n_sva, m0_c, dtype=np.float64)
+                    mu1_sva = np.full(n_sva, m1_c, dtype=np.float64)
+
+            # 2. Strictly s_tr-only propensity nuisances
+            if use_2f:
+                e_ss: dict[str, np.ndarray] = {}
+                for sk in (0, 1):
+                    l_tr = np.where(ss_f != sk)[0]
+                    l_va = np.where(ss_f == sk)[0]
+                    re_sk = _fit_propensity_models_set(
+                        bf_s_tr.slice_rows(l_tr), bf_s_tr.slice_rows(l_va), None,
+                        A_s[l_tr], y_surr_s[l_tr], None,
+                        mode="small", is_refit=False, seed=run_seed + 53 + sk * 5,
+                        v33_deep=False, fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_s{sk}",
+                    )
+                    for nm_e, (pv_e, _) in re_sk.items():
+                        if nm_e not in e_ss:
+                            e_ss[nm_e] = np.full(n_s, np.nan, dtype=np.float64)
+                        e_ss[nm_e][l_va] = pv_e
+                re_sf = _fit_propensity_models_set(
+                    bf_s_tr, bf_s_va, None, A_s, y_surr_s, None,
+                    mode="small", is_refit=False, seed=run_seed + 67,
+                    v33_deep=False, fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_ref",
+                )
+                en_ss = sorted(
+                    nm_e
+                    for nm_e in (set(e_ss) & set(re_sf))
+                    if np.all(np.isfinite(e_ss[nm_e])) and np.all(np.isfinite(re_sf[nm_e][0]))
+                )
+                if en_ss:
+                    E_ss = np.column_stack([e_ss[nm_e] for nm_e in en_ss])
+                    we_ss = _fit_simplex_weights(E_ss, A_s, is_binary=True)
+                    e_str = np.clip(E_ss @ we_ss, eta_s, 1.0 - eta_s)
+                    e_sva = np.clip(np.column_stack([re_sf[nm_e][0] for nm_e in en_ss]) @ we_ss, eta_s, 1.0 - eta_s)
+                else:
+                    p_c = float(np.clip(np.mean(A_s), eta_s, 1.0 - eta_s))
+                    e_str = np.full(n_s, p_c, dtype=np.float64)
+                    e_sva = np.full(n_sva, p_c, dtype=np.float64)
+            else:
+                p_c = float(np.clip(np.mean(A_s), eta_s, 1.0 - eta_s))
+                e_str = np.full(n_s, p_c, dtype=np.float64)
+                e_sva = np.full(n_sva, p_c, dtype=np.float64)
+
+            # 3. Strictly s_tr-only TMLE targeting & orthogonal residuals
+            _, mu1_star_s, _, _ = _tmle_arm_exact(
+                Y_s_str, A_s, mu1_str, e_str, outcome_type=outcome_type, post_clip_residual=True
+            )
+            _, mu0_star_s, _, _ = _tmle_arm_exact(
+                Y_s_str, 1.0 - A_s, mu0_str, 1.0 - e_str, outcome_type=outcome_type, post_clip_residual=True
+            )
+            m_s = (1.0 - e_str) * mu0_str + e_str * mu1_str
+            W_s = A_s - e_str
+            R_s = Y_s_str - m_s
+            phi_dr_s = (
+                (mu1_star_s - mu0_star_s)
+                + (A_s / e_str) * (Y_s_str - mu1_star_s)
+                - ((1.0 - A_s) / (1.0 - e_str)) * (Y_s_str - mu0_star_s)
+            )
+            wp_s = (1.0 / np.clip(m_s * (1.0 - m_s), 0.025, 0.25)) if is_bin else np.ones(n_s, dtype=np.float64)
+            wp_s /= max(float(np.mean(wp_s)), 1e-12)
+            return {
+                "Y_s": Y_s_str,
+                "loc_s": float(loc_s),
+                "sc_s": float(sc_s),
+                "e_tr": e_str,
+                "e_va": e_sva,
+                "mu0_tr": mu0_str,
+                "mu1_tr": mu1_str,
+                "mu0_va": mu0_sva,
+                "mu1_va": mu1_sva,
+                "W": W_s,
+                "R": R_s,
+                "wp": wp_s,
+                "phi_dr": phi_dr_s,
+            }
+
+        # Cache strictly single-fold nuisances when M_in == 3 (only 3 fast fits per outer fold!)
+        sub_single_cache: dict[int, tuple[np.ndarray, np.ndarray, _BlockBundle, _BlockBundle, dict[str, Any]]] = {}
+        if len(uniq_in) == 3:
+            for a_f in uniq_in:
+                ai = int(a_f)
+                ia = np.where(in_folds == a_f)[0]
+                oth = np.where(in_folds != a_f)[0]
+                if len(ia) >= 6 and min(int(np.sum(A_tr[ia] < 0.5)), int(np.sum(A_tr[ia] >= 0.5))) >= 2:
+                    bf_ia_s, bf_oth_s = _get_single_bundles(ai, ia, oth)
+                    nuis_ia = _fit_subfold_str_nuisances(
+                        ia, bf_ia_s, bf_oth_s,
+                        run_seed=seed + 541 + fold_k * 23 + ai * 11,
+                        lbl_prefix=f"fold{fold_k}_s5single{ai}",
+                    )
+                    sub_single_cache[ai] = (ia, oth, bf_ia_s, bf_oth_s, nuis_ia)
+
         for m in uniq_in:
             mi = int(m)
             info = stage5_mj[mi]
@@ -8011,16 +8407,9 @@ def _fit_outer_fold_universe(
             iva_m: np.ndarray = info["iva"]
             sc_m_val: float = info["sc_m"]
             A_itr_m = A_tr[itr_m]
-            Y_s_m: np.ndarray = info["Y_s"]
-            e_m: np.ndarray = info["e"]
-            mu0_m_s: np.ndarray = info["mu0_s"]
-            mu1_m_s: np.ndarray = info["mu1_s"]
             W_m_a: np.ndarray = info["W"]
-            R_m_a: np.ndarray = info["R"]
             rc_m_a: np.ndarray = info["r_const"]
             wp_m_a: np.ndarray = info["w_prec"]
-            phi_m_a: np.ndarray = info["phi_dr"]
-            bf_itr_m: _BlockBundle = info["bf_itr"]
 
             w0_m = np.zeros(len(c_names) + 1, dtype=np.float64)
             w0_m[0] = 1.0
@@ -8043,20 +8432,44 @@ def _fit_outer_fold_universe(
                     if min(int(np.sum(A_itr_m[s_tr] < 0.5)), int(np.sum(A_itr_m[s_tr] >= 0.5))) < 2:
                         sub_ok = False
                         break
+                    s_tr_glob = itr_m[s_tr]
+                    s_va_glob = itr_m[s_va]
+                    if len(uniq_in) == 3 and int(sub_f_m[s_tr[0]]) in sub_single_cache:
+                        ai_s = int(sub_f_m[s_tr[0]])
+                        ia_s, oth_s, bf_s_tr, bf_oth_s, sn = sub_single_cache[ai_s]
+                        pos_sva = np.searchsorted(oth_s, s_va_glob)
+                        bf_s_va = bf_oth_s.slice_rows(pos_sva)
+                        e_sva_use = sn["e_va"][pos_sva]
+                        mu0_sva_use = sn["mu0_va"][pos_sva]
+                        mu1_sva_use = sn["mu1_va"][pos_sva]
+                    else:
+                        bf_src_sub = bf_tr_base if bf_tr_base is not None else bf_tr
+                        bf_s_tr = bf_src_sub.slice_rows(s_tr_glob)
+                        bf_s_va = bf_src_sub.slice_rows(s_va_glob)
+                        sn = _fit_subfold_str_nuisances(
+                            s_tr_glob, bf_s_tr, bf_s_va,
+                            run_seed=seed + 541 + fold_k * 23 + mi * 11 + s_pos * 3,
+                            lbl_prefix=f"fold{fold_k}_in{mi}_s5sub{s_pos}",
+                        )
+                        e_sva_use = sn["e_va"]
+                        mu0_sva_use = sn["mu0_va"]
+                        mu1_sva_use = sn["mu1_va"]
+
                     res_sub = _fit_cate_experts_set(
-                        bf_itr_m.slice_rows(s_tr), bf_itr_m.slice_rows(s_va), None,
-                        A_itr_m[s_tr], Y_s_m[s_tr],
-                        e_m[s_tr], e_m[s_va], None,
-                        mu0_m_s[s_tr], mu1_m_s[s_tr], mu0_m_s[s_va], mu1_m_s[s_va], None, None,
-                        W_m_a[s_tr], R_m_a[s_tr], wp_m_a[s_tr], phi_m_a[s_tr], None,
+                        bf_s_tr, bf_s_va, None,
+                        A_itr_m[s_tr], sn["Y_s"],
+                        sn["e_tr"], e_sva_use, None,
+                        sn["mu0_tr"], sn["mu1_tr"], mu0_sva_use, mu1_sva_use, None, None,
+                        sn["W"], sn["R"], sn["wp"], sn["phi_dr"], None,
                         outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                         seed=seed + 557 + fold_k * 23 + mi * 5 + s_pos,
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
                         v33_deep=v33_deep,
                     )
+                    sc_ratio = float(sn["sc_s"]) / float(sc_m_val)
                     for nm in c_names:
                         if nm in res_sub:
-                            c_sub_m[nm][s_va] = res_sub[nm][0]
+                            c_sub_m[nm][s_va] = res_sub[nm][0] * sc_ratio
 
             if not sub_ok:
                 w_cate_mj_all[mi] = w0_m
@@ -8206,10 +8619,15 @@ def _fit_outer_fold_universe(
                 tau_raw_m = np.clip(tau_raw_m, -0.96, 0.96)
             ym_raw_m = info["ye_raw"] - (A_tr[itr_idx] - 0.5) * tau_raw_m
             return ym_raw_m, float(y_loc_k), float(y_scale_k)
+
+        def _inner_arm_mid_raw_fn(m_f: int, itr_idx: np.ndarray) -> np.ndarray:
+            info = stage5_mj[int(m_f)]
+            return 0.5 * (info["mu0_s"] + info["mu1_s"]) * info["sc_m"] + info["loc_m"]
     else:
         tau_const_tr_oof = tau_const_tr
         _inner_ym_const_fn = None
         _inner_ym_het_fn = None
+        _inner_arm_mid_raw_fn = None
 
     recal_diag_0: dict[str, Any] = {}
     recal_diag_1: dict[str, Any] = {}
@@ -8223,6 +8641,9 @@ def _fit_outer_fold_universe(
         inner_bundle_fn=_get_inner_bundles,
         inner_ym_fn=_inner_ym_const_fn,
         tau_refit=tau_const_tr,
+        v34_nested_b_in=bool(v34_hardened and _inner_arm_mid_raw_fn is not None),
+        inner_arm_mid_fn=_inner_arm_mid_raw_fn,
+        A_tr_int_nested=A_tr_int,
     )
 
     if tr_only_het_activation:
@@ -8988,38 +9409,23 @@ class _OutsideInCausalPipelineBase:
                 encode_fn=getattr(self, "mil_encode_fn", None),
             )
 
+        support_diag: dict[str, Any] | None = None
         if self._v34_hardened and is_rmst:
             assert t_norm_ctx is not None and ev_ctx is not None
             if study_feat.histories_ctx is None:
                 Z_support_ctx = study_feat.X_manual_ctx
                 support_block_slices = None
             else:
+                # Encoder-invariant primary RMST follow-up support assessment (Astra dd3ae76a §2.2):
+                # ALWAYS built strictly from note_embedder=None base clinical/longitudinal/lexical
+                # features without optional neural embedder or NumKM blocks so default V3.5 and all
+                # MIL variants share the exact same support matrix, multiplicity, and verdict.
                 all_sup_idx = np.arange(n, dtype=np.int64)
-                b_sup_all, _, _ = base_feat.clone().fit_transform_fold_with_query(
+                sup_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+                b_sup_all, _, _ = sup_feat.fit_transform_fold_with_query(
                     study_feat, all_sup_idx, all_sup_idx[:1], cache=cache
                 )
                 bf_sup = _sanitize_blocks(b_sup_all, n)
-                if num_cache is not None and num_cache.active:
-                    from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
-
-                    fn_sup = fit_transform_fold_num_km(
-                        num_cache.ctx,
-                        num_cache.query,
-                        all_sup_idx,
-                        all_sup_idx[:1],
-                        max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
-                        sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
-                        lexical_num_tr=bf_sup.blocks.get("text_numeric"),
-                    )
-                    if fn_sup.Z_tr.shape[1] > 0 or (not excl_cad and fn_sup.cad_tr.shape[1] > 0):
-                        bf_sup = _attach_single_num_km_block(
-                            bf_sup,
-                            fn_sup.Z_tr,
-                            fn_sup.val_names,
-                            fn_sup.cad_tr,
-                            fn_sup.cad_names,
-                            include_cadence=(not excl_cad),
-                        )
                 if excl_cad:
                     bf_sup = _strip_cadence_from_bundle(bf_sup)
                 Z_support_ctx = bf_sup.compact_matrix()
@@ -9072,6 +9478,10 @@ class _OutsideInCausalPipelineBase:
         fold_num_clusters: list[int] = []
         fold_num_covs: list[float] = []
         fold_num_cols: list[int] = []
+        fold_num_center_applied: list[bool] = []
+        fold_num_eff_sim: list[float] = []
+        fold_num_eff_seed: list[float] = []
+        fold_num_eff_merge: list[float] = []
         fold_mil_cols: list[int] = []
         fold_mil_dina_acc: list[bool] = []
         fold_mil_dina_acc_fits: list[int] = []
@@ -9111,6 +9521,8 @@ class _OutsideInCausalPipelineBase:
                     max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
                     sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
                     lexical_num_tr=bf_tr.blocks.get("text_numeric"),
+                    enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
+                    preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                 )
                 bf_tr, bf_va, bf_q = _attach_fold_num_km_to_bundles(
                     bf_tr, bf_va, bf_q, fn_res, include_cadence=(not excl_cad)
@@ -9118,6 +9530,10 @@ class _OutsideInCausalPipelineBase:
                 fold_num_clusters.append(int(fn_res.n_clusters_kept))
                 fold_num_covs.append(float(fn_res.mean_coverage))
                 fold_num_cols.append(int(fn_res.Z_tr.shape[1]))
+                fold_num_center_applied.append(bool(fn_res.anisotropy_centering_applied))
+                fold_num_eff_sim.append(float(fn_res.eff_sim_threshold))
+                fold_num_eff_seed.append(float(fn_res.eff_seed_stop_sim))
+                fold_num_eff_merge.append(float(fn_res.eff_merge_sim))
 
             in_folds_k: np.ndarray | None = None
             bf_tr_base_k: _BlockBundle | None = None
@@ -9366,15 +9782,49 @@ class _OutsideInCausalPipelineBase:
                 and (2.0 * p_pos_hi < 0.05)
             )
             # Context-only scale-invariant discrete zero-counterfactual stratum check (ZERO query-batch
-            # dependence!): combines exact Fisher separation vs complement + materiality so identifiability
-            # of a zero-arm cell never silently disappears when treatment prevalence elsewhere changes
-            # (Astra 2026-12-22 §4.1).
+            # dependence!): checks 1D AND joint low-cardinality cells (catching multi-way discrete
+            # conjunctions such as 3-bit all-ones zero-arm cells), combines exact Fisher separation
+            # vs complement + materiality, and always records worst_observed_subgroup diagnostics.
             discrete_zero_cell_violation = False
             discrete_zero_cells: list[dict[str, Any]] = []
+            detected_discrete_cell_specs: list[tuple[tuple[int, ...], tuple[float, ...], tuple[tuple[float, float], ...]]] = []
+            worst_observed_subgroup: dict[str, Any] | None = None
+            worst_sub_key: tuple[int, float, float, int] | None = None
+
+            def _record_observed_subgroup(
+                source: str,
+                n_c: int,
+                n0_c: int,
+                n1_c: int,
+                mean_e_c: float,
+            ) -> None:
+                nonlocal worst_observed_subgroup, worst_sub_key
+                min_arm_c = min(n0_c, n1_c)
+                mass_c = float(n_c) / float(max(n, 1))
+                ext_score = abs(float(mean_e_c) - 0.5) * 2.0
+                cand_k = (
+                    1 if min_arm_c == 0 else 0,
+                    round(ext_score, 6),
+                    round(mass_c, 6),
+                    n_c,
+                )
+                if worst_sub_key is None or cand_k > worst_sub_key:
+                    worst_sub_key = cand_k
+                    worst_observed_subgroup = {
+                        "source": source,
+                        "n_cell": int(n_c),
+                        "mass_ctx": mass_c,
+                        "n0_cell": int(n0_c),
+                        "n1_cell": int(n1_c),
+                        "min_arm_count": int(min_arm_c),
+                        "mean_e_oof": float(mean_e_c),
+                        "extrapolation_risk": float(ext_score),
+                    }
+
             X_pos_clean: np.ndarray | None = None
             if X_bal_ctx is not None and X_bal_ctx.ndim == 2 and X_bal_ctx.shape[0] == n and X_bal_ctx.shape[1] > 0:
                 X_pos_clean = np.where(np.isfinite(X_bal_ctx), np.asarray(X_bal_ctx, dtype=np.float64), 0.0)
-                lc_pos_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
+                lc_pos_cols: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
                 for j_p in range(X_pos_clean.shape[1]):
                     col_p = X_pos_clean[:, j_p]
                     cmin_p, cmax_p = float(np.min(col_p)), float(np.max(col_p))
@@ -9384,14 +9834,14 @@ class _OutsideInCausalPipelineBase:
                     col_norm = np.round((col_p - cmin_p) / span_p, 6)
                     uvals = np.unique(col_norm)
                     if 2 <= uvals.size <= 4:
-                        lc_pos_cols.append((j_p, col_norm, uvals))
+                        lc_pos_cols.append((j_p, col_norm, uvals, cmin_p, span_p))
                         if len(lc_pos_cols) >= 32:
                             break
-                n_pos_cells_tested = sum(int(uvals.size) for _, _, uvals in lc_pos_cols)
+                n_pos_cells_tested = sum(int(uvals.size) for _, _, uvals, _, _ in lc_pos_cols)
                 if n_pos_cells_tested > 0:
                     p0_cap = min(max(p0_marg, 0.05), 0.90)
                     p1_cap = min(max(p1_marg, 0.05), 0.90)
-                    for j_p, col_norm, uvals in lc_pos_cols:
+                    for j_p, col_norm, uvals, cmin_p, span_p in lc_pos_cols:
                         for uv in uvals:
                             cm = col_norm == uv
                             n_c = int(np.sum(cm))
@@ -9400,6 +9850,8 @@ class _OutsideInCausalPipelineBase:
                             n0_c = int(np.sum(a_int[cm] == 0))
                             n1_c = n_c - n0_c
                             mass_c = float(n_c) / float(max(n, 1))
+                            mean_e_c = float(np.mean(e_oof[cm]))
+                            _record_observed_subgroup(f"1d_col{j_p}", n_c, n0_c, n1_c, mean_e_c)
                             n1_rest = n1_u - n1_c
                             n0_rest = n0_u - n0_c
                             n_rest = max(n1_rest + n0_rest, 1)
@@ -9410,7 +9862,6 @@ class _OutsideInCausalPipelineBase:
                                     sp_stats.fisher_exact([[n1_c, 0], [n1_rest, n0_rest]], alternative="greater").pvalue
                                 )
                                 p_fish_bonf = float(n_pos_cells_tested) * p_fish
-                                mean_e_c = float(np.mean(e_oof[cm]))
                                 sep_ok = mean_e_c >= max(0.88, p1_rest + 0.03)
                                 stat_or_mat = bool(
                                     (p_cell < 1e-3 and mean_e_c >= 0.90)
@@ -9421,6 +9872,7 @@ class _OutsideInCausalPipelineBase:
                                     discrete_zero_cell_violation = True
                                     discrete_zero_cells.append(
                                         {
+                                            "source": "1d_lowcard_cell",
                                             "col": int(j_p),
                                             "n_cell": n_c,
                                             "mass_ctx": mass_c,
@@ -9430,13 +9882,15 @@ class _OutsideInCausalPipelineBase:
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
                                     )
+                                    detected_discrete_cell_specs.append(
+                                        ((int(j_p),), (float(uv),), ((cmin_p, span_p),))
+                                    )
                             elif n1_c == 0:
                                 p_cell = float(n_pos_cells_tested) * (p0_cap ** n_c)
                                 p_fish = float(
                                     sp_stats.fisher_exact([[0, n0_c], [n1_rest, n0_rest]], alternative="less").pvalue
                                 )
                                 p_fish_bonf = float(n_pos_cells_tested) * p_fish
-                                mean_e_c = float(np.mean(e_oof[cm]))
                                 sep_ok = mean_e_c <= min(0.12, p1_rest - 0.03)
                                 stat_or_mat = bool(
                                     (p_cell < 1e-3 and mean_e_c <= 0.10)
@@ -9447,6 +9901,7 @@ class _OutsideInCausalPipelineBase:
                                     discrete_zero_cell_violation = True
                                     discrete_zero_cells.append(
                                         {
+                                            "source": "1d_lowcard_cell",
                                             "col": int(j_p),
                                             "n_cell": n_c,
                                             "mass_ctx": mass_c,
@@ -9456,6 +9911,142 @@ class _OutsideInCausalPipelineBase:
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
                                     )
+                                    detected_discrete_cell_specs.append(
+                                        ((int(j_p),), (float(uv),), ((cmin_p, span_p),))
+                                    )
+
+                # Exact joint low-cardinality discrete cell check (Astra dd3ae76a §2.1):
+                # catches multi-way discrete conjunctions (e.g., 3-bit all-ones zero-arm cells)
+                # directly on exact context cells with honest Bonferroni multiplicity and exact
+                # arm-swap symmetry.
+                if (not discrete_zero_cell_violation) and len(lc_pos_cols) >= 2:
+                    p0_cap = min(max(p0_marg, 0.05), 0.90)
+                    p1_cap = min(max(p1_marg, 0.05), 0.90)
+                    joint_subsets: list[list[int]] = []
+                    if len(lc_pos_cols) <= 8:
+                        all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
+                        cell_probe: dict[tuple[float, ...], list[int]] = {}
+                        for row_i in range(n):
+                            cell_probe.setdefault(tuple(float(v) for v in all_lc_mat[row_i]), []).append(row_i)
+                        if len(cell_probe) <= 64:
+                            joint_subsets = [list(range(len(lc_pos_cols)))]
+                    if not joint_subsets:
+                        # Larger discrete designs: screen top-6 low-card cols by arm-swap-symmetric
+                        # |corr(col, A)| (canonical tie-break) and test 2-way & 3-way joint cells.
+                        a_cent = A - float(np.mean(A))
+                        a_nrm = max(float(np.linalg.norm(a_cent)), 1e-12)
+                        lc_mat_all = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
+                        lc_keys = _canonical_col_keys(lc_mat_all, sign_canonicalize=True)
+                        lc_corrs: list[float] = []
+                        for li in range(len(lc_pos_cols)):
+                            vc = lc_mat_all[:, li] - float(np.mean(lc_mat_all[:, li]))
+                            lc_corrs.append(abs(float(vc @ a_cent)) / max(float(np.linalg.norm(vc)) * a_nrm, 1e-12))
+                        top_lc = sorted(
+                            range(len(lc_pos_cols)),
+                            key=lambda li: (-round(lc_corrs[li], 7), lc_keys[li]),
+                        )[:6]
+                        for ia_l in range(len(top_lc)):
+                            for ib_l in range(ia_l + 1, len(top_lc)):
+                                joint_subsets.append([top_lc[ia_l], top_lc[ib_l]])
+                                for ic_l in range(ib_l + 1, len(top_lc)):
+                                    joint_subsets.append([top_lc[ia_l], top_lc[ib_l], top_lc[ic_l]])
+
+                    # Build all candidate joint cells across selected subsets so Bonferroni accounts for ALL tested cells
+                    joint_cell_records: list[tuple[tuple[int, ...], tuple[float, ...], tuple[tuple[float, float], ...], np.ndarray]] = []
+                    for sub_ids in joint_subsets:
+                        sub_mat = np.column_stack([lc_pos_cols[li][1] for li in sub_ids])
+                        cmap: dict[tuple[float, ...], list[int]] = {}
+                        for row_i in range(n):
+                            cmap.setdefault(tuple(float(v) for v in sub_mat[row_i]), []).append(row_i)
+                        if len(cmap) > 64:
+                            continue
+                        col_orig_t = tuple(int(lc_pos_cols[li][0]) for li in sub_ids)
+                        scale_t = tuple((float(lc_pos_cols[li][3]), float(lc_pos_cols[li][4])) for li in sub_ids)
+                        for ckey, rlist in cmap.items():
+                            joint_cell_records.append((col_orig_t, ckey, scale_t, np.asarray(rlist, dtype=np.int64)))
+
+                    n_joint_tested = len(joint_cell_records)
+                    if n_joint_tested > 0:
+                        for col_orig_t, ckey, scale_t, r_idx in joint_cell_records:
+                            n_c = int(r_idx.size)
+                            if n_c < 12 or n_c >= n:
+                                continue
+                            n0_c = int(np.sum(a_int[r_idx] == 0))
+                            n1_c = n_c - n0_c
+                            mass_c = float(n_c) / float(max(n, 1))
+                            mean_e_c = float(np.mean(e_oof[r_idx]))
+                            _record_observed_subgroup("joint_lowcard_cell", n_c, n0_c, n1_c, mean_e_c)
+                            if n0_c != 0 and n1_c != 0:
+                                continue
+                            n1_rest = n1_u - n1_c
+                            n0_rest = n0_u - n0_c
+                            p1_rest = float(n1_rest) / float(max(n1_rest + n0_rest, 1))
+                            if n0_c == 0:
+                                p_cell = float(n_joint_tested) * (p1_cap ** n_c)
+                                p_fish = float(
+                                    sp_stats.fisher_exact([[n1_c, 0], [n1_rest, n0_rest]], alternative="greater").pvalue
+                                )
+                                p_fish_bonf = float(n_joint_tested) * p_fish
+                                sep_ok = mean_e_c >= max(0.85, p1_rest + 0.05)
+                                hit_j = bool(
+                                    (p_cell < 1e-3 and mean_e_c >= 0.88 and n_c >= 16 and mass_c >= 0.04)
+                                    or (sep_ok and p_fish_bonf < 0.005 and n_c >= 16 and mass_c >= 0.04)
+                                    or (
+                                        mean_e_c >= max(0.75, p1_rest + 0.10)
+                                        and p_fish_bonf < 1e-5
+                                        and p_cell < 1e-4
+                                        and n_c >= 24
+                                        and mass_c >= 0.05
+                                    )
+                                )
+                                if hit_j:
+                                    discrete_zero_cell_violation = True
+                                    discrete_zero_cells.append(
+                                        {
+                                            "source": "joint_lowcard_cell",
+                                            "cols": list(col_orig_t),
+                                            "n_cell": n_c,
+                                            "mass_ctx": mass_c,
+                                            "missing_arm": 0,
+                                            "mean_e_oof": mean_e_c,
+                                            "p_bonf": float(p_cell),
+                                            "p_fisher_bonf": float(p_fish_bonf),
+                                        }
+                                    )
+                                    detected_discrete_cell_specs.append((col_orig_t, ckey, scale_t))
+                            else:
+                                p_cell = float(n_joint_tested) * (p0_cap ** n_c)
+                                p_fish = float(
+                                    sp_stats.fisher_exact([[0, n0_c], [n1_rest, n0_rest]], alternative="less").pvalue
+                                )
+                                p_fish_bonf = float(n_joint_tested) * p_fish
+                                sep_ok = mean_e_c <= min(0.15, p1_rest - 0.05)
+                                hit_j = bool(
+                                    (p_cell < 1e-3 and mean_e_c <= 0.12 and n_c >= 16 and mass_c >= 0.04)
+                                    or (sep_ok and p_fish_bonf < 0.005 and n_c >= 16 and mass_c >= 0.04)
+                                    or (
+                                        mean_e_c <= min(0.25, p1_rest - 0.10)
+                                        and p_fish_bonf < 1e-5
+                                        and p_cell < 1e-4
+                                        and n_c >= 24
+                                        and mass_c >= 0.05
+                                    )
+                                )
+                                if hit_j:
+                                    discrete_zero_cell_violation = True
+                                    discrete_zero_cells.append(
+                                        {
+                                            "source": "joint_lowcard_cell",
+                                            "cols": list(col_orig_t),
+                                            "n_cell": n_c,
+                                            "mass_ctx": mass_c,
+                                            "missing_arm": 1,
+                                            "mean_e_oof": mean_e_c,
+                                            "p_bonf": float(p_cell),
+                                            "p_fisher_bonf": float(p_fish_bonf),
+                                        }
+                                    )
+                                    detected_discrete_cell_specs.append((col_orig_t, ckey, scale_t))
 
             # Context-only arm-swap-symmetric K=5 OOF continuous positivity depth-2 tree check
             # (catches continuous/jittered separated zero-arm strata such as X = g + N(0, 0.01)
@@ -9625,6 +10216,24 @@ class _OutsideInCausalPipelineBase:
                                             }
                                         )
                                         break
+            # Read-only query diagnostic: also flag query rows falling into any context-detected
+            # discrete zero-arm cell (NEVER influences context abstention or predictions!).
+            if detected_discrete_cell_specs and study.X_manual_q is not None and study.X_manual_q.shape[0] == n_q:
+                X_pos_q_clean = np.where(
+                    np.isfinite(study.X_manual_q), np.asarray(study.X_manual_q, dtype=np.float64), 0.0
+                )
+                for col_orig_t, ckey, scale_t in detected_discrete_cell_specs:
+                    q_in_cell = np.ones(n_q, dtype=bool)
+                    for col_idx_q, uv_t, (cmin_q, span_q) in zip(col_orig_t, ckey, scale_t):
+                        if col_idx_q < X_pos_q_clean.shape[1] and span_q > 0.0:
+                            q_norm = np.round((X_pos_q_clean[:, col_idx_q] - cmin_q) / span_q, 6)
+                            q_in_cell &= q_norm == uv_t
+                        else:
+                            q_in_cell[:] = False
+                    q_unsup_mask = q_unsup_mask | q_in_cell
+                n_q_unsup = int(np.sum(q_unsup_mask))
+                q_unsup_share = float(np.mean(q_unsup_mask)) if n_q > 0 else 0.0
+
             pos_diag_extra = {
                 "overlap_population_mass": overlap_mass,
                 "overlap_ate_estimate": ov_ate_est,
@@ -9636,6 +10245,7 @@ class _OutsideInCausalPipelineBase:
                 "unsupported_query_share": q_unsup_share,
                 "propensity_oof_auroc": pos_auroc,
                 "discrete_zero_cell_violation": discrete_zero_cell_violation,
+                "worst_observed_subgroup": worst_observed_subgroup,
             }
             # Strictly context-only positivity gate (NEVER depends on query rows or q_unsup_share!)
             positivity_failed = bool(
@@ -9813,6 +10423,8 @@ class _OutsideInCausalPipelineBase:
                     max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
                     sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
                     lexical_num_tr=bf_diag.blocks.get("text_numeric"),
+                    enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
+                    preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                 )
                 bf_diag, _, _ = _attach_fold_num_km_to_bundles(
                     bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
@@ -9855,6 +10467,26 @@ class _OutsideInCausalPipelineBase:
             }
             if self._v34_hardened:
                 v33_extra["balance_mmd_n_used"] = bal_diag.get("balance_mmd_n_used")
+                if support_diag is not None:
+                    v33_extra["rmst_support_diag"] = support_diag
+                v33_extra["num_km_anisotropy_centering_enabled"] = bool(
+                    getattr(self, "num_km_enable_anisotropy_centering", True)
+                )
+                v33_extra["num_km_preserve_nominal_thresholds"] = bool(
+                    getattr(self, "num_km_preserve_nominal_thresholds", False)
+                )
+                v33_extra["num_km_anisotropy_centering_applied"] = (
+                    any(fold_num_center_applied) if fold_num_center_applied else False
+                )
+                v33_extra["num_km_eff_sim_threshold"] = (
+                    float(np.mean(fold_num_eff_sim)) if fold_num_eff_sim else float(getattr(self, "num_km_sim_threshold", 0.70))
+                )
+                v33_extra["num_km_eff_seed_stop_sim"] = (
+                    float(np.mean(fold_num_eff_seed)) if fold_num_eff_seed else None
+                )
+                v33_extra["num_km_eff_merge_sim"] = (
+                    float(np.mean(fold_num_eff_merge)) if fold_num_eff_merge else None
+                )
             if self._v35_enhanced:
                 emb_obj = neural_res.embedder if neural_res.active else None
                 if emb_obj is not None:
@@ -10430,6 +11062,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         mil_max_epochs_tier1: int = 32,
         mil_max_epochs_tier2: int = 10,
         mil_encode_fn: Any | None = None,
+        num_km_enable_anisotropy_centering: bool = True,
+        num_km_preserve_nominal_thresholds: bool = False,
     ) -> None:
         if bool(use_neural_mil):
             from oci.swarm_pipeline.neural_mil import validate_mil_config
@@ -10469,6 +11103,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.mil_max_epochs_tier1 = max(2, int(mil_max_epochs_tier1))
         self.mil_max_epochs_tier2 = max(1, int(mil_max_epochs_tier2))
         self.mil_encode_fn = mil_encode_fn
+        self.num_km_enable_anisotropy_centering = bool(num_km_enable_anisotropy_centering)
+        self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
 
 
 __all__ = [

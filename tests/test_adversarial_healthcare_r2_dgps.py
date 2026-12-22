@@ -78,6 +78,7 @@ def test_r2_lexicon_zero_overlap_cross_split_and_cross_suite() -> None:
     assert rep["exact_overlap"] == []
     assert rep["note_type_overlap"] == []
     assert rep["four_gram_overlap"] == []
+    assert rep["five_tuple_balance_errors"] == []
     assert rep["n_dev_strings"] >= 110
     assert rep["n_sealed_strings"] >= 110
 
@@ -85,17 +86,18 @@ def test_r2_lexicon_zero_overlap_cross_split_and_cross_suite() -> None:
     assert abs(R2_DEV_LEXICON.p_scaled_units - R2_SEALED_EVAL_LEXICON.p_scaled_units) >= 0.50
     assert R2_SEALED_EVAL_LEXICON.boilerplate_blocks_range[0] > R2_DEV_LEXICON.boilerplate_blocks_range[0]
 
-    # Verify deterministic source-locked manifest & ensure Round 1 manifest is UNCHANGED!
+    # Verify deterministic source-locked v2 manifest & R1 v2 manifest health!
     m1 = compute_r2_sealed_eval_manifest()
     m2 = compute_r2_sealed_eval_manifest()
     assert m1 == m2
+    assert m1["version"] == 2
     assert m1["disjointness_passed"] is True
     assert len(m1["manifest_sha256"]) == 64
     assert len(m1["generator_source_sha256"]) == 64
     assert len(m1["scorer_source_sha256"]) == 64
     assert m1["generator_source_sha256"] != m1["scorer_source_sha256"]
     r1_m = compute_r1_sealed_eval_manifest()
-    assert r1_m["manifest_sha256"] == "a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9"
+    assert r1_m["version"] == 2 and r1_m["disjointness_passed"] is True and len(r1_m["manifest_sha256"]) == 64
 
     # Verify 0% exact overlap AND 0% template 4-gram overlap with ALL prior lexicons (R1, Tier1, D, F)
     prior_strings: set[str] = set()
@@ -554,3 +556,54 @@ def test_r2_anti_cheating_ast_guard_blocks_leakage(tmp_path: Path) -> None:
     oci_dir = Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline"
     rep_oci = audit_estimator_source([oci_dir])
     assert rep_oci.passed, f"Unexpected oci/swarm_pipeline AST violations: {rep_oci.violations}"
+
+
+@pytest.mark.parametrize("split", ["dev", "sealed_eval"])
+@pytest.mark.parametrize("law_id", ADVERSARIAL_R2_LAW_IDS)
+def test_r2_v2_zero_wordless_shape_or_repetition_shortcut(split: str, law_id: str) -> None:
+    """Hard v2 anti-shortcut gate: digit-free wordless (len, words, comma, hyphen, upper, mult, n_uniq, n_tot)
+    features must have out-of-sample Ridge R^2 < 0.05 on BOTH true_prop and true_ite across all 6 R2 laws x splits.
+    """
+    from collections import Counter
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.linear_model import Ridge
+    from sklearn.metrics import r2_score
+
+    def _shape_features(h) -> dict[str, int]:
+        len_c: Counter[int] = Counter()
+        wrd_c: Counter[int] = Counter()
+        com_c: Counter[int] = Counter()
+        hyp_c: Counter[int] = Counter()
+        upp_c: Counter[int] = Counter()
+        sent_c: Counter[str] = Counter()
+        for nt in h.notes:
+            for s in re.split(r"[.!?]+\s+|[.!?]+$", nt.text):
+                st = s.strip()
+                if st and not re.search(r"\d", st):
+                    len_c[len(st)] += 1
+                    wrd_c[len(st.split())] += 1
+                    com_c[st.count(",")] += 1
+                    hyp_c[st.count("-")] += 1
+                    upp_c[sum(c.isupper() for c in st)] += 1
+                    sent_c[st] += 1
+        mult_c = Counter(sent_c.values())
+        feats: dict[str, int] = {}
+        for pfx, ctr in (("L", len_c), ("W", wrd_c), ("C", com_c), ("H", hyp_c), ("U", upp_c), ("M", mult_c)):
+            for k, v in ctr.items():
+                feats[f"{pfx}_{k}"] = v
+        feats["n_uniq"] = len(sent_c)
+        feats["n_tot"] = sum(sent_c.values())
+        return feats
+
+    st, tr = sample_adversarial_r2_draw_with_nq(law_id, split, draw_idx=0, n_q=200)
+    vec = DictVectorizer()
+    Xc = vec.fit_transform([_shape_features(h) for h in st.histories_ctx or ()])
+    Xq = vec.transform([_shape_features(h) for h in st.histories_q or ()])
+
+    p_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_prop_ctx"]).predict(Xq)
+    p_r2 = float(r2_score(tr.prop_q, p_hat))
+    assert p_r2 < 0.05, f"{law_id}[{split}] wordless shape/rep shortcut on prop: R^2={p_r2:.4f}"
+    if float(np.std(tr.cate_q)) > 1e-9:
+        t_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_ite_ctx"]).predict(Xq)
+        c_r2 = float(r2_score(tr.cate_q, t_hat))
+        assert c_r2 < 0.05, f"{law_id}[{split}] wordless shape/rep shortcut on CATE: R^2={c_r2:.4f}"

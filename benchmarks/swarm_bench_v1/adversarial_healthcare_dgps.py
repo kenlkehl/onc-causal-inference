@@ -45,6 +45,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
@@ -158,124 +159,108 @@ ADV_DEV_LEXICON = MessyClinicalLexicon(
         ),
     ),
     concept_phrases={
-        "cardiopulmonary_toxicity": {
-            "affirmed_active": (
-                "Acute bilateral ground-glass pneumonitis with exertional desaturation confirmed on chest CT.",
-                "Symptomatic immune-mediated myocarditis and declining left ventricular ejection fraction actively managed.",
-                "Progressive pericardial tamponade physiology with worsening orthopnea required urgent cardiology comanagement.",
-                "Active drug-induced interstitial lung infiltrates with new resting hypoxia necessitate systemic corticosteroids.",
-                "Confirmed acute decompensated cardiomyopathy and pulmonary venous congestion emerged on today's workup.",
+        'cardiopulmonary_toxicity': {
+            'affirmed_active': (
+                'Acute bilateral lung pneumonitis with exertional hypoxia confirmed on careful surveillance.',
+                'Symptomatic active myocarditis with falling pumping output managed closely on this clinic visit.',
+                'Progressive pericardial effusion with worsening orthopnea forced urgent care on this outpatient visit.',
+                'Active interstitial lung infiltrates with resting hypoxia require systemic steroid care on this encounter.',
             ),
-            "negated_absent": (
-                "Interstitial pneumonitis and acute cardiac dysfunction ruled out on interval cardiopulmonary review.",
-                "No evidence of drug-induced lung infiltrates, pericardial effusion, or active myocardial injury.",
-                "Chest imaging negative for pneumonitis; patient denies exertional dyspnea or orthopnea.",
-                "Cardiopulmonary toxicity absent with clear lung fields and preserved systolic contractility.",
-                "Neither interstitial alveolitis nor symptomatic heart failure was detected on current evaluation.",
+            'negated_absent': (
+                'Interstitial pneumonitis and acute cardiac failure excluded during careful oncology review.',
+                'No signs of pulmonary infiltrates or pericardial fluid or myocardial injury during surveillance.',
+                'Chest radiology negative for pneumonitis and patient denies orthopnea during careful outpatient visit.',
+                'Cardiopulmonary toxicity stays absent with clear lung fields and intact cardiac pumping during assessment.',
             ),
-            "uncertain_hedged": (
-                "Subtle basilar hazy opacity on chest scan remains indeterminate; cannot rule out early pneumonitis.",
-                "Mild nonspecific troponin fluctuation appears equivocal for possible subclinical cardiac irritation.",
-                "Borderline exertional breathlessness is uncertain and may represent deconditioning versus early alveolitis.",
-                "Suspected mild bronchial inflammation remains questionable pending pulmonary function testing.",
-                "Cannot exclude incipient cardiopulmonary toxicity given nonspecific interstitial markings.",
+            'uncertain_hedged': (
+                'Subtle basilar lung haziness stays indeterminate for early pneumonitis during surveillance.',
+                'Mild nonspecific troponin bump appears equivocal for faint cardiac irritation on this encounter.',
+                'Borderline exertional dyspnea stays unclear and may reflect deconditioning on careful oncology review.',
+                'Suspected faint bronchial airway irritation remains questionable pending lung function checks on new exam.',
             ),
-            "historical_resolved": (
-                "Remote history of mild radiation pneumonitis in 2019 completely resolved without residual dyspnea.",
-                "Prior episode of transient atrial arrhythmia five years ago resolved spontaneously with no active recurrence.",
-                "Resolved 2020 pericarditis fully cleared on subsequent echocardiograms; lungs and heart currently calm.",
-                "Historical steroid-responsive pneumonitis two years earlier healed completely without current infiltrates.",
-                "Past self-limited pleurisy in 2018 remains fully quiescent with normal cardiopulmonary status today.",
+            'historical_resolved': (
+                'Remote prior radiation pneumonitis years back resolved completely on oncology surveillance.',
+                'Prior brief atrial rhythm flutter five years earlier resolved without recurrence during staging.',
+                'Resolved prior pericarditis cleared fully with calm cardiac function during careful outpatient review.',
+                'Historical steroid responsive lung inflammation years back healed cleanly without fresh shadows on review.',
             ),
         },
-        "visceral_progression": {
-            "affirmed_active": (
-                "Restaging scan proves rapid multifocal hepatic metastasis enlargement and new malignant pleural fluid.",
-                "Confirmed visceral crisis with symptomatic biliary duct compression and accelerating peritoneal carcinomatosis.",
-                "Active leptomeningeal enhancement and new bulky retroperitoneal nodal masses signal aggressive progression.",
-                "Substantial radiographic enlargement of liver and lung parenchymal lesions with worsening visceral pain.",
-                "Confirmed new symptomatic adrenal and hepatic tumor implants indicate unmistakable visceral progression.",
+        'visceral_progression': {
+            'affirmed_active': (
+                'Restaging scan proves rapid multifocal hepatic growth and pleural fluid on careful assessment.',
+                'Confirmed visceral organ crisis with biliary narrowing and peritoneal tumor load on new encounter.',
+                'Active meningeal tumor spread and enlarged abdominal nodes mark progression on this outpatient review.',
+                'Substantial interval enlargement of liver and lung tumor lesions drives worsening visceral pain on review.',
             ),
-            "negated_absent": (
-                "Visceral progression ruled out; hepatic parenchyma and pleural spaces remain completely clear.",
-                "No evidence of liver metastases, malignant pleural effusion, or peritoneal tumor seeding.",
-                "Restaging cross-sectional imaging negative for visceral organ spread or bulky nodal growth.",
-                "Aggressive visceral tumor burden absent with quiescent target sites throughout abdomen and thorax.",
-                "Neither hepatic lesion growth nor leptomeningeal dissemination was observed on current scans.",
+            'negated_absent': (
+                'Visceral organ progression excluded as liver and pleura stay clear on outpatient surveillance.',
+                'No evidence of liver metastases or pleural effusion or peritoneal spread on oncology surveillance.',
+                'Restaging imaging negative for visceral spread or bulky nodal growth during careful outpatient biopsy.',
+                'Aggressive visceral tumor burden stays absent with quiet target sites across torso sites during encounter.',
             ),
-            "uncertain_hedged": (
-                "Tiny subcentimeter hepatic hypodensity is indeterminate; cannot rule out incipient visceral deposit.",
-                "Trace unilateral pleural fluid appears equivocal and could represent reactive effusion or early spread.",
-                "Borderline retroperitoneal lymph node prominence remains questionable pending follow-up PET scan.",
-                "Possible mild interval thickening along peritoneal surface is uncertain and warrants repeat imaging.",
-                "Cannot exclude early visceral progression given subtle nonspecific subcapsular liver attenuation.",
+            'uncertain_hedged': (
+                'Tiny subcentimeter hepatic lesion stays indeterminate for visceral seeding on new clinic exam.',
+                'Trace unilateral pleural fluid looks equivocal for benign exudate or spread on careful assessment.',
+                'Mild abdominal lymph node prominence stays uncertain pending repeat scans on careful outpatient panel.',
+                'Possible faint interval thickening along peritoneal lining stays unclear and merits close review on visit.',
             ),
-            "historical_resolved": (
-                "Prior solitary liver oligometastasis resected in 2019 shows clean surgical scar without active disease.",
-                "Remote 2020 malignant pleural effusion completely resolved after pleurodesis with no current reaccumulation.",
-                "Historical adrenal nodule ablated three years ago remains fibrotic and inactive on surveillance.",
-                "Past resected mesenteric implant in 2018 healed cleanly; no current visceral tumor recurrence.",
-                "Resolved prior portal lymphadenopathy from earlier regimen shows no active visceral progression today.",
+            'historical_resolved': (
+                'Prior solitary liver lesion excised years back shows clean scar during specialty surveillance.',
+                'Old malignant pleural fluid cleared fully after earlier drainage care on careful outpatient visit.',
+                'Prior adrenal focus ablated three years back stays completely quiet during oncology outpatient review.',
+                'Past localized solitary lung lesion removed years earlier shows zero recurrent visceral spread on staging.',
             ),
         },
-        "autoimmune_flare": {
-            "affirmed_active": (
-                "Active flare of ulcerative autoimmune colitis with bloody diarrhea requires high-dose methylprednisolone.",
-                "Severe active autoimmune hepatitis flare with tender hepatomegaly confirmed by rheumatology consult.",
-                "Worsening systemic lupus vasculitis and active inflammatory synovitis complicate planned immunotherapy.",
-                "Confirmed myasthenia gravis exacerbation with fatigable ptosis and bulbar weakness actively flaring.",
-                "Symptomatic rheumatoid polyarthritis flare with swollen metacarpophalangeal joints and morning rigidity.",
+        'autoimmune_flare': {
+            'affirmed_active': (
+                'Active severe inflammatory colitis with bloody stools needed steroid care on new surveillance.',
+                'Confirmed immune related lobular hepatitis flare with soaring liver enzymes noted on this staging.',
+                'Acute systemic vasculitic rash and swollen joints disrupted dosing on specialty surveillance.',
+                'Active neuromuscular autoimmune crisis with marked eyelid droop and dysphagia rapidly worsens on new exam.',
             ),
-            "negated_absent": (
-                "Active autoimmune flare and immune-mediated colitis ruled out during focused rheumatology assessment.",
-                "No evidence of inflammatory bowel flare, autoimmune hepatitis, or systemic connective-tissue activation.",
-                "Patient denies joint swelling, bloody stools, ptosis, or autoimmune disease symptoms.",
-                "Immune-mediated organ inflammation absent with quiescent rheumatologic history and calm mucosa.",
-                "Neither vasculitic rash nor neuromuscular autoimmune exacerbation was identified today.",
+            'negated_absent': (
+                'Inflammatory bowel colitis and active joint flare ruled out during oncology outpatient biopsy.',
+                'No evidence of autoimmune liver flare or synovitis or ocular weakness during careful surveillance.',
+                'Patient reports steady bowel habits and denies joint swelling during outpatient surveillance.',
+                'Immune mediated organ autoimmunity stays absent across focused mucosal hepatic and nerve checks on review.',
             ),
-            "uncertain_hedged": (
-                "Mild intermittent morning finger stiffness is equivocal; cannot rule out low-grade autoimmune flare.",
-                "Transient loose stools appear indeterminate for possible early immune colitis versus dietary upset.",
-                "Questionable low-titer antinuclear reactivity remains uncertain without overt clinical synovitis.",
-                "Borderline ocular fatigue is suspicious for possible mild myasthenic flare pending neurology review.",
-                "Cannot exclude smoldering connective-tissue flare given nonspecific diffuse arthralgias.",
+            'uncertain_hedged': (
+                'Mild brief wrist aching remains unclear for early immune synovitis on outpatient surveillance.',
+                'Occasional loose stool episodes appear equivocal for mild immune enteropathy on this clinic panel.',
+                'Borderline evening lid heaviness remains unclear awaiting antibody assays on this assessment.',
+                'Possible faint low grade skin erythema appears speculative without confirming tissue biopsy on this visit.',
             ),
-            "historical_resolved": (
-                "Remote history of childhood reactive arthritis resolved completely decades ago with no active flare.",
-                "Prior brief immune-mediated thyroiditis episode in 2020 fully resolved without ongoing inflammation.",
-                "Historical self-limited ulcerative proctitis flare five years earlier remains in durable clinical remission.",
-                "Resolved 2019 autoimmune cutaneous vasculitis left zero active rheumatologic manifestations today.",
-                "Past remote flare of psoriatic plaque arthritis fully quiescent for four years without synovitis.",
+            'historical_resolved': (
+                'Remote youthful reactive joint swelling cleared completely decades earlier on new clinic scan.',
+                'Prior mild immune thyroid flare years back remitted fully without treatment on careful assessment.',
+                'Historical proctocolitis episode healed fully and stays quiet during careful oncology biopsy.',
+                'Previous resolved dermal lupus rash five years back exhibits zero active skin inflammation during staging.',
             ),
         },
-        "targeted_resistance_clone": {
-            "affirmed_active": (
-                "Circulating tumor DNA detects emergent secondary kinase gatekeeper resistance mutation clone.",
-                "Repeat liquid biopsy confirms expanding MET amplification bypass clone driving targeted escape.",
-                "Active clonal selection of acquired ESR1 ligand-binding resistance variant confirmed at high allele fraction.",
-                "New somatic EGFR C797S resistance subclone emerged on molecular progression profiling.",
-                "Confirmed histologic neuroendocrine lineage transformation with acquired RB1 loss drives treatment escape.",
+        'targeted_resistance_clone': {
+            'affirmed_active': (
+                'Plasma genomic assay reveals secondary solvent front escape mutation on this outpatient panel.',
+                'New biopsy panel confirms dominant bypass gene gain driving drug resistance on this surveillance.',
+                'Active clonal outgrowth of acquired kinase escape variant verified during careful outpatient workup.',
+                'Confirmed emergent small cell histologic switch with dual tumor suppressor pathway loss during assessment.',
             ),
-            "negated_absent": (
-                "Acquired kinase gatekeeper resistance mutation and bypass amplification ruled out on liquid biopsy.",
-                "No evidence of emergent somatic resistance clone, MET bypass, or secondary escape variant.",
-                "Molecular circulating DNA panel negative for acquired resistance alterations or lineage switch.",
-                "Targetable clonal escape absent with pristine driver-only genomic profile on current assay.",
-                "Neither secondary gatekeeper mutations nor bypass resistance clones were detected today.",
+            'negated_absent': (
+                'Secondary solvent front resistance variant and bypass gain excluded on this outpatient biopsy.',
+                'No evidence of clonal escape variants or kinase resistance or lineage switch during surveillance.',
+                'Cell free sequencing reveals clean original driver without escape clones on outpatient surveillance.',
+                'Emergent molecular drug resistance stays undetected across deep somatic hybrid capture panels during exam.',
             ),
-            "uncertain_hedged": (
-                "Ultra-low-frequency variant of unknown significance is equivocal; cannot rule out nascent resistance clone.",
-                "Borderline copy-number gain on plasma sequencing appears indeterminate for possible early bypass escape.",
-                "Questionable trace subclonal read near assay detection floor remains uncertain pending tissue biopsy.",
-                "Possible early molecular resistance signature is suspicious but unconfirmed on low-shedding sample.",
-                "Cannot exclude emerging resistant subclone given faint subthreshold plasma sequencing reads.",
+            'uncertain_hedged': (
+                'Faint borderline plasma allele read stays ambiguous for escape clones on careful surveillance.',
+                'Low level equivocal gene copy gain remains unclear near assay noise during oncology surveillance.',
+                'Possible nascent escape subclone looks speculative awaiting tissue biopsy on full outpatient review.',
+                'Indeterminate trace variant near assay detection limit warrants repeat cell free checks during assessment.',
             ),
-            "historical_resolved": (
-                "Prior minor resistant subclone detected in 2019 was eradicated after surgical resection and is absent now.",
-                "Historical transient plasma variant noted three years ago completely cleared on serial molecular checks.",
-                "Remote 2020 clonal resistance signal resolved following local stereotactic ablation without current return.",
-                "Past eradicated escape mutation from earlier therapy line shows zero residual allele burden today.",
-                "Resolved 2018 bypass amplification disappeared after definitive locoregional salvage therapy.",
+            'historical_resolved': (
+                'Remote minor escape subclone noted years back vanished after surgery on oncology surveillance.',
+                'Prior transient plasma resistance read three years back cleared fully on careful oncology biopsy.',
+                'Historical bypass clone eradicated via radiation with zero burden during oncology outpatient workup.',
+                'Previously cleared secondary alteration after prior therapy shows zero residual molecular trace on review.',
             ),
         },
     },
@@ -383,124 +368,108 @@ ADV_SEALED_EVAL_LEXICON = MessyClinicalLexicon(
         ),
     ),
     concept_phrases={
-        "cardiopulmonary_toxicity": {
-            "affirmed_active": (
-                "Confirmed severe organizing alveolitis with acute oxygen requirement necessitated inpatient steroids.",
-                "Overt checkpoint-triggered ventricular failure with gallop rhythm and pulmonary edema is actively treated.",
-                "New symptomatic constrictive pericardial fluid accumulation causes marked dyspnea on minimal exertion.",
-                "Diffuse bilateral interstitial lung injury with dropping room-air saturation confirmed by pulmonology.",
-                "Active myocardial inflammation and decompensated systolic pump failure emerged this week.",
+        'cardiopulmonary_toxicity': {
+            'affirmed_active': (
+                'Worsening diffuse alveolar lung injury with oxygen drop proved per inpatient specialist audit.',
+                'Overt inflammatory heart muscle flare with steep pumping drop demanded care per fresh walkthrough.',
+                'Mounting pericardial sac fluid with lying dyspnea forced consult per specialist ambulatory readout.',
+                'Unmistakable therapy induced interstitial shadowing with low resting oxygen forced steroids per fresh lab.',
             ),
-            "negated_absent": (
-                "Organizing lung inflammation and overt ventricular failure excluded on comprehensive chest workup.",
-                "Absence of checkpoint-induced alveolitis, pericardial fluid, or myocardial pump compromise.",
-                "Pulmonary parenchyma appears unremarkable; patient reports zero breathlessness or chest tightness.",
-                "Significant thoracic or myocardial drug injury not observed on echocardiogram or spirometry.",
-                "Neither diffuse lung infiltrates nor decompensated heart dysfunction was found during assessment.",
+            'negated_absent': (
+                'Alveolar lung injury and acute cardiac muscle failure ruled out per comprehensive walkthrough.',
+                'Zero evidence of parenchymal shadowing or sac fluid or myocardial damage per formal documentation.',
+                'Thoracic scans clear of lung inflammation without resting dyspnea per inpatient specialist readout.',
+                'Cardiorespiratory tissue injury remains absent with clean breath sounds and steady pumping per inspection.',
             ),
-            "uncertain_hedged": (
-                "Faint peripheral reticular shadowing looks ambiguous; unable to exclude early alveolar irritation.",
-                "Slight asymptomatic natriuretic peptide uptick appears equivocal for potential subtle myocardial strain.",
-                "Mild episodic windedness on stairs remains unclear and might reflect anemia rather than lung toxicity.",
-                "Possible incipient bronchitic changes remain speculative pending high-resolution chest tomography.",
-                "Early cardiopulmonary drug reaction not ruled out given nonspecific bibasilar linear markings.",
+            'uncertain_hedged': (
+                'Faint lower lobe haziness remains unclear for incipient lung injury per inpatient walkthrough.',
+                'Slight unexplained cardiac enzyme wobble seems doubtful for heart muscle injury per fresh readout.',
+                'Equivocal stair breathlessness looks unclear from low aerobic tone per inpatient specialist record.',
+                'Possible trace airway wall thickening seems speculative pending dedicated spirometry studies per ward lab.',
             ),
-            "historical_resolved": (
-                "Old mild interstitial lung reaction from 2018 healed fully without ongoing oxygen need.",
-                "Previous self-resolving myopericarditis four years ago cleared completely with normal follow-up echo.",
-                "Distant 2019 episode of transient pleural irritation completely subsided; chest currently pristine.",
-                "Past resolved steroid-treated alveolitis years earlier left zero active pulmonary symptoms today.",
-                "Remote tachypnea episode dated 2017 subsided completely with normal exercise tolerance.",
+            'historical_resolved': (
+                'Old mild radiation lung soreness years back healed completely per inpatient specialist rounds.',
+                'Earlier brief supraventricular rhythm episode six years prior settled cleanly per fresh ward note.',
+                'Former cured pericardial sac rub disappeared cleanly years back upon specialist ambulatory readout.',
+                'Prior steroid responsive lung shadowing years back cleared cleanly without residual opacity per appraisal.',
             ),
         },
-        "visceral_progression": {
-            "affirmed_active": (
-                "Cross-sectional CT documents explosive new liver parenchymal deposits and malignant ascitic fluid.",
-                "Overt visceral organ compromise with obstructive cholestasis and rapidly enlarging pulmonary nodules.",
-                "Confirmed meningeal carcinomatosis and new confluent mediastinal soft-tissue bulk mark clear progression.",
-                "Dramatic interval expansion of intrahepatic and pleural tumor masses causes severe flank discomfort.",
-                "Active disseminated visceral involvement across liver dome and adrenal glands proven on biopsy.",
+        'visceral_progression': {
+            'affirmed_active': (
+                'Interval body scans confirm rapid multifocal liver growth and fresh pleural fluid per readout.',
+                'Unmistakable deep organ crisis with bile duct blockage and peritoneal nodules per fresh appraisal.',
+                'Active central meningeal spread and confluent abdominal nodes worsen per fresh specialist rounds.',
+                'Obvious radiographic growth across hepatic and chest deposits drives worsening visceral aching per rounds.',
             ),
-            "negated_absent": (
-                "Explosive visceral dissemination and malignant ascites excluded on thorough restaging imaging.",
-                "Absence of hepatic parenchymal deposits, pleural studding, or central meningeal spread.",
-                "Thoracoabdominal tomography shows quiescent organs without new visceral tumor burden.",
-                "Significant visceral organ advancement not seen across serial liver and lung evaluations.",
-                "Neither enlarging intrahepatic masses nor peritoneal fluid accumulation appeared on recent scans.",
+            'negated_absent': (
+                'Deep visceral spread excluded as hepatic and pleural cavities stay clean per fresh inspection.',
+                'Zero findings of liver enlargement or pleural fluid or peritoneal tumor spread upon documentation.',
+                'Body restaging studies clear of deep deposits or enlarged nodes upon comprehensive documentation.',
+                'Substantial visceral neoplastic load remains absent with quiet marker lesions across body per walkthrough.',
             ),
-            "uncertain_hedged": (
-                "Tiny indeterminate subcapsular liver focus remains ambiguous; unable to exclude early seeding.",
-                "Scant dependent peritoneal fluid looks equivocal and may reflect benign portal shifts or early spread.",
-                "Borderline hilar lymph node swelling appears speculative awaiting dedicated nuclear medicine scan.",
-                "Potential minor pleural nodularity remains unclear without definitive interval size growth.",
-                "Incipient visceral tumor progression not ruled out given subtle patchy hepatic perfusion changes.",
+            'uncertain_hedged': (
+                'Minute hepatic low density spot stays ambiguous for organ deposit per fresh inpatient readout.',
+                'Trace unilateral chest fluid appears uncertain for benign fluid or spread per fresh documentation.',
+                'Indeterminate abdominal node fullness stays questionable awaiting repeat scans per ward case lab.',
+                'Possible subtle peritoneal lining fullness stays inconclusive and merits repeat checks per ward appraisal.',
             ),
-            "historical_resolved": (
-                "Old solitary hepatic dome lesion ablated in 2018 remains calcified and completely dormant.",
-                "Previous malignant pleural pocket treated four years ago obliterated fully without fluid return.",
-                "Distant 2019 resected ovarian visceral implant shows clean bed with zero current activity.",
-                "Past resolved retroperitoneal mass from prior decade demonstrates no active visceral disease now.",
-                "Remote 2017 solitary pulmonary metastasis excised cleanly; visceral organs currently free of growth.",
+            'historical_resolved': (
+                'Distant solitary liver focus resected years back leaves inert scar per fresh inpatient rounds.',
+                'Old malignant chest fluid resolved permanently after past drainage lacking active relapse per lab.',
+                'Prior adrenal deposit ablated years earlier stays wholly dormant per inpatient specialist report.',
+                'Earlier resected single pulmonary tumor focus shows zero recurrent deep spread per inpatient reassessment.',
             ),
         },
-        "autoimmune_flare": {
-            "affirmed_active": (
-                "Overt flare of inflammatory pancolitis with nocturnal hematochezia requires intravenous steroids.",
-                "Active immune-driven lobular hepatitis exacerbation with marked transaminitis confirmed by hepatology.",
-                "Acute flare of systemic vasculitic neuropathy and inflamed wrist synovium disrupts therapy.",
-                "Confirmed neuromuscular junction autoimmune crisis with diplopia and dysphagia actively flaring.",
-                "Severe active seropositive inflammatory arthritis flare with warm effusions across multiple joints.",
+        'autoimmune_flare': {
+            'affirmed_active': (
+                'Overt severe immune bowel inflammation with diarrhea forced care per fresh specialist readout.',
+                'Overt autoimmune liver parenchymal injury with high liver enzymes verified per fresh ward audit.',
+                'Overt systemic vascular rash and painful swollen wrists halted dosing upon documentation.',
+                'Severe myasthenic junction crisis with marked double vision and chewing fatigue worsens per fresh readout.',
             ),
-            "negated_absent": (
-                "Inflammatory pancolitis and active systemic rheumatologic flare excluded on subspecialty exam.",
-                "Absence of autoimmune liver flare, synovitis, vasculitic lesions, or ocular neuromuscular weakness.",
-                "Patient reports completely normal bowel frequency and denies joint swelling or diplopia.",
-                "Immune-mediated organ autoimmunity not seen across focused mucosal and neurologic checks.",
-                "Neither inflammatory joint effusions nor autoimmune colitis activation was observed today.",
+            'negated_absent': (
+                'Active immune gut inflammation and systemic joint flare excluded per fresh ambulatory readout.',
+                'Zero evidence of immune hepatitis flare or joint swelling or ocular weakness upon documentation.',
+                'Patient describes regular bowel rhythm without joint swelling per fresh inpatient record.',
+                'Systemic tissue autoimmunity remains absent across thorough bowel liver and nerve exams per fresh readout.',
             ),
-            "uncertain_hedged": (
-                "Mild transient wrist aching looks ambiguous; unable to exclude early rheumatologic flare.",
-                "Occasional soft bowel movements appear equivocal for potential mild immune enteropathy.",
-                "Borderline eyelid heaviness at dusk remains unclear awaiting acetylcholine antibody assay.",
-                "Possible low-grade autoimmune skin erythema seems speculative without biopsy confirmation.",
-                "Smoldering inflammatory autoimmunity not ruled out given mild fluctuating nonspecific myalgias.",
+            'uncertain_hedged': (
+                'Brief mild knuckle soreness stays ambiguous for immune joint flare per inpatient reassessment.',
+                'Intermittent soft bowel habits seem doubtful for active gut inflammation per fresh ward readout.',
+                'Equivocal evening lid fatigue stays unresolved awaiting blood tests per fresh inspection.',
+                'Possible faint macular skin redness looks speculative lacking confirmatory punch biopsy per ward body lab.',
             ),
-            "historical_resolved": (
-                "Old childhood post-infectious joint swelling resolved permanently decades ago without relapse.",
-                "Previous mild immune thyroid inflammation in 2019 completely remitted without active flare.",
-                "Distant 2018 proctocolitis episode healed fully and remains in multi-year quiescent remission.",
-                "Past resolved cutaneous lupus rash five years earlier displays zero active inflammation now.",
-                "Remote self-limited autoimmune uveitis in 2017 stays completely silent on ophthalmologic review.",
+            'historical_resolved': (
+                'Distant childhood reactive joint swelling resolved cleanly decades back per fresh ward rounds.',
+                'Earlier mild thyroid autoimmunity years back subsided cleanly without drugs per fresh ward read.',
+                'Prior distal colitis episode healed completely and stays calm per inpatient reassessment.',
+                'Old resolved cutaneous lupus eruption six years back shows zero active redness per inpatient reassessment.',
             ),
         },
-        "targeted_resistance_clone": {
-            "affirmed_active": (
-                "Plasma genomic assay reveals emerging secondary solvent-front resistance mutation subclone.",
-                "New biopsy sequencing confirms dominant HER2 bypass amplification driving targeted refractoriness.",
-                "Active clonal outgrowth of acquired kinase-domain escape variant verified at rising allele frequency.",
-                "Confirmed emergent small-cell histologic switch with biallelic TP53 and RB1 inactivation.",
-                "Somatic progression panel establishes overt acquired drug-resistance clone dominating tumor DNA.",
+        'targeted_resistance_clone': {
+            'affirmed_active': (
+                'Circulating liquid biopsy detects secondary binding pocket escape variant per fresh ward test.',
+                'Fresh tumor panel proves dominant parallel receptor gain driving failure per fresh body readout.',
+                'Active clonal growth of acquired kinase resistance variant verified per fresh diagnostic readout.',
+                'Unmistakable emergent neuroendocrine lineage switch with paired tumor suppressor loss per fresh case note.',
             ),
-            "negated_absent": (
-                "Secondary solvent-front resistance variant and bypass amplification excluded on plasma genomics.",
-                "Absence of clonal escape mutations, kinase-domain resistance, or histologic lineage switch.",
-                "Cell-free DNA profiling shows clean original driver without acquired refractory clones.",
-                "Emergent molecular drug resistance not detected across deep hybrid-capture sequencing.",
-                "Neither acquired bypass amplifications nor secondary escape subclones appeared on testing.",
+            'negated_absent': (
+                'Secondary binding pocket resistance variant and receptor gain excluded per fresh case readout.',
+                'Zero findings of escape subclones or kinase drug resistance or lineage shift upon documentation.',
+                'Liquid genomic testing confirms pure driver lacking escape clones per inpatient specialist study.',
+                'Acquired molecular drug resistance remains undetected across ultra deep tumor panels per fresh inspection.',
             ),
-            "uncertain_hedged": (
-                "Faint borderline plasma allele read looks ambiguous; unable to exclude nascent escape clone.",
-                "Low-level equivocal copy amplification remains unclear near technical sequencing noise floor.",
-                "Potential early resistance subclone appears speculative pending confirmatory solid-tissue assay.",
-                "Indeterminate trace variant near sensitivity limit warrants repeat cell-free monitoring.",
-                "Developing clonal escape not ruled out given tiny unverified subthreshold sequencing signal.",
+            'uncertain_hedged': (
+                'Minute borderline blood allele read looks ambiguous for escape clone per formal documentation.',
+                'Minimal doubtful receptor copy wobble stays unresolved near assay detection noise floor per lab.',
+                'Possible nascent resistance clone seems speculative awaiting tissue work per fresh inpatient lab.',
+                'Indeterminate minute signal near assay floor warrants repeat liquid somatic checks per fresh reassessment.',
             ),
-            "historical_resolved": (
-                "Old minor escape subclone observed in 2018 vanished completely following surgical metastasectomy.",
-                "Previous transient plasma resistance read three years ago cleared permanently on follow-up panels.",
-                "Distant 2019 bypass clone eradicated via focal radiosurgery with zero detectable burden now.",
-                "Previously cleared secondary alteration after prior therapy exhibits zero residual molecular trace now.",
-                "Remote 2017 resistant focus excised cleanly; serial liquid biopsies remain free of escape clones.",
+            'historical_resolved': (
+                'Old minor escape clone seen years prior vanished after resection per specialist documentation.',
+                'Earlier transient blood resistance read four years prior cleared cleanly per fresh regional lab.',
+                'Prior parallel receptor clone cleared via beam with zero burden upon comprehensive documentation.',
+                'Formerly eradicated secondary mutation after older therapy shows zero lingering traces per ward appraisal.',
             ),
         },
     },
@@ -586,8 +555,38 @@ def _word_4grams(texts: Sequence[str]) -> set[tuple[str, str, str, str]]:
     return grams
 
 
+def _surface_5tuple(s: str) -> tuple[int, int, int, int, int]:
+    """Exact digit-free surface shape tuple ``(len, words, comma, hyphen, upper)`` after stripping terminal punctuation."""
+    st = s.strip().rstrip(".!?")
+    return (len(st), len(st.split()), st.count(","), st.count("-"), sum(c.isupper() for c in st))
+
+
+def _check_r1_lexicon_5tuple_balance(lex: MessyClinicalLexicon) -> list[str]:
+    """Verify exact 4-state x 4-slot 5-tuple bijection and 0-digit rule across all R1 concept banks."""
+    errs: list[str] = []
+    states = ("affirmed_active", "negated_absent", "uncertain_hedged", "historical_resolved")
+    for cn, st_map in lex.concept_phrases.items():
+        ref_sigs: list[tuple[int, int, int, int, int]] | None = None
+        for st_k in states:
+            bank = st_map.get(st_k, ())
+            if len(bank) != 4:
+                errs.append(f"{lex.split_tag}.{cn}.{st_k}: expected 4 phrases, got {len(bank)}")
+                continue
+            for idx, txt in enumerate(bank):
+                if re.search(r"\d", txt):
+                    errs.append(f"{lex.split_tag}.{cn}.{st_k}[{idx}] contains digit: {txt!r}")
+                if any(ch in txt for ch in ";:'"):
+                    errs.append(f"{lex.split_tag}.{cn}.{st_k}[{idx}] contains ;:' : {txt!r}")
+            sigs = [_surface_5tuple(txt) for txt in bank]
+            if ref_sigs is None:
+                ref_sigs = sigs
+            elif sigs != ref_sigs:
+                errs.append(f"{lex.split_tag}.{cn}.{st_k} 5-tuple mismatch: {sigs} != {ref_sigs}")
+    return errs
+
+
 def audit_dev_vs_sealed_lexicon_disjointness() -> dict[str, Any]:
-    """Verify exact 0% overlap between ADV_DEV_LEXICON and ADV_SEALED_EVAL_LEXICON."""
+    """Verify exact 0% overlap and exact 5-tuple active/absent balance for R1 v2 lexicons."""
     dev_s = set(_collect_lexicon_strings(ADV_DEV_LEXICON))
     sea_s = set(_collect_lexicon_strings(ADV_SEALED_EVAL_LEXICON))
     exact_overlap = sorted(dev_s & sea_s)
@@ -595,7 +594,15 @@ def audit_dev_vs_sealed_lexicon_disjointness() -> dict[str, Any]:
     dev_4g = _word_4grams(sorted(dev_s))
     sea_4g = _word_4grams(sorted(sea_s))
     ngram_overlap = sorted(dev_4g & sea_4g)
-    passed = (len(exact_overlap) == 0) and (len(note_type_overlap) == 0) and (len(ngram_overlap) == 0)
+    balance_errors = _check_r1_lexicon_5tuple_balance(ADV_DEV_LEXICON) + _check_r1_lexicon_5tuple_balance(
+        ADV_SEALED_EVAL_LEXICON
+    )
+    passed = (
+        (len(exact_overlap) == 0)
+        and (len(note_type_overlap) == 0)
+        and (len(ngram_overlap) == 0)
+        and (len(balance_errors) == 0)
+    )
     return {
         "passed": passed,
         "n_dev_strings": len(dev_s),
@@ -603,6 +610,7 @@ def audit_dev_vs_sealed_lexicon_disjointness() -> dict[str, Any]:
         "exact_overlap": exact_overlap,
         "note_type_overlap": note_type_overlap,
         "four_gram_overlap": [" ".join(g) for g in ngram_overlap],
+        "five_tuple_balance_errors": balance_errors,
     }
 
 
@@ -614,6 +622,7 @@ def compute_sealed_eval_manifest() -> dict[str, Any]:
     scorer_source_sha256 = hashlib.sha256(scorer_path.read_bytes()).hexdigest()
     disjointness = audit_dev_vs_sealed_lexicon_disjointness()
     payload = {
+        "version": 2,
         "law_ids": list(ADVERSARIAL_LAW_IDS),
         "lexicon_split_tag": ADV_SEALED_EVAL_LEXICON.split_tag,
         "lexicon_strings": _collect_lexicon_strings(ADV_SEALED_EVAL_LEXICON),
@@ -625,14 +634,15 @@ def compute_sealed_eval_manifest() -> dict[str, Any]:
     }
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
     return {
+        "version": 2,
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "generator_source_sha256": generator_source_sha256,
         "scorer_source_sha256": scorer_source_sha256,
         "law_ids": list(ADVERSARIAL_LAW_IDS),
         "disjointness_passed": bool(disjointness["passed"]),
         "scope_note": (
-            "Locks Round 1 adversarial generator, scorer, and sealed_eval lexicon/rendering config; "
-            "measures wording/unit/boilerplate/cadence/subgroup transfer within Round 1 mechanism families."
+            "Locks Round 1 v2 adversarial generator (exact 5-tuple + repetition balanced), scorer, and "
+            "sealed_eval lexicon/rendering config; measures wording/unit/boilerplate/cadence/subgroup transfer."
         ),
     }
 
@@ -1790,11 +1800,8 @@ def _build_adv04_copy_forward_late_onset_text_bin(
         is_late_flip: dict[str, bool] = {}
         for cn in _CONCEPT_NAMES:
             early_state[cn] = str(rng_i.choice(non_active_states, p=non_active_probs))
-            if act[cn] > 0.5:
-                flip_p = 0.70 if cn in ("targeted_resistance_clone", "visceral_progression") else 0.45
-                is_late_flip[cn] = bool(rng_i.random() < flip_p)
-            else:
-                is_late_flip[cn] = False
+            flip_p = 0.70 if cn in ("targeted_resistance_clone", "visceral_progression") else 0.45
+            is_late_flip[cn] = bool(rng_i.random() < flip_p)
 
         f_one = {
             **{f"act_{cn}": act[cn] for cn in _CONCEPT_NAMES},
@@ -1802,7 +1809,7 @@ def _build_adv04_copy_forward_late_onset_text_bin(
             "crp_last": lab_obs["crp"][c_idx[-1]],
             "tum_last": lab_obs["tumor_diam"][t_idx[-1]],
             "tum_delta": lab_obs["tumor_diam"][t_idx[-1]] - lab_obs["tumor_diam"][t_idx[0]],
-            "late_flip_res": float(is_late_flip["targeted_resistance_clone"]),
+            "late_flip_res": float(is_late_flip["targeted_resistance_clone"] and act["targeted_resistance_clone"] > 0.5),
         }
         if not render_history:
             return f_one, None
@@ -1825,15 +1832,15 @@ def _build_adv04_copy_forward_late_onset_text_bin(
                 segs.append(lex.copy_forward_blocks[int(bi)])
 
             for cn in _CONCEPT_NAMES:
-                if act[cn] > 0.5:
-                    if is_late_flip[cn]:
-                        st_use = "affirmed_active" if is_late_note else early_state[cn]
-                    else:
-                        st_use = "affirmed_active" if kv >= (n_vis // 2) else early_state[cn]
+                in_late = is_late_note if is_late_flip[cn] else (kv >= (n_vis // 2))
+                if in_late:
+                    st_use = "affirmed_active" if act[cn] > 0.5 else early_state[cn]
+                    slot_slice = slice(2, 4)
                 else:
                     st_use = early_state[cn]
+                    slot_slice = slice(0, 2)
                 if is_late_note or kv == 0 or rng_i.random() < 0.55:
-                    bank = lex.concept_phrases[cn][st_use]
+                    bank = lex.concept_phrases[cn][st_use][slot_slice]
                     segs.append(str(bank[int(rng_i.integers(0, len(bank)))]))
 
             for lname in ("platelets", "crp", "tumor_diam"):
@@ -2771,6 +2778,10 @@ def _build_adv08_messy_multimodal_true_null_bin(
             noisy_p = np.round(np.clip(50.0 + 10.0 * rng_i.standard_normal(n_vis), 15.0, 88.0), 1)
             pros[f"pro_noise_{p_k}"] = tuple((float(d), float(v)) for d, v in zip(days, noisy_p))
 
+        abs_state_adv08 = {
+            cn: str(rng_i.choice(("negated_absent", "uncertain_hedged", "historical_resolved")))
+            for cn in ("cardiopulmonary_toxicity", "visceral_progression", "autoimmune_flare", "targeted_resistance_clone")
+        }
         n_notes = min(n_vis, 8)
         notes: list[PatientNote] = []
         for kv, d in enumerate(days[-n_notes:]):
@@ -2784,10 +2795,7 @@ def _build_adv08_messy_multimodal_true_null_bin(
                 ("autoimmune_flare", c_ai),
                 ("targeted_resistance_clone", c_res),
             ):
-                if val > 0.5:
-                    st_k = "affirmed_active"
-                else:
-                    st_k = str(rng_i.choice(("negated_absent", "uncertain_hedged", "historical_resolved")))
+                st_k = "affirmed_active" if val > 0.5 else abs_state_adv08[cn]
                 bank = lex.concept_phrases[cn][st_k]
                 segs.append(str(bank[int(rng_i.integers(0, len(bank)))]))
             if kv == n_notes - 1:

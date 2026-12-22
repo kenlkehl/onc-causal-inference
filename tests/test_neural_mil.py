@@ -646,3 +646,70 @@ def test_neural_mil_astra_2026_12_22_stage_b_subfold_val_only_and_conditional_rm
     delta_est = m._predict_stage_b_effect_mil(mod, np.arange(2), cache8, np.zeros(8), device=torch.device("cpu"))
     assert ok is False and float(np.max(np.abs(delta_est))) < 0.002
 
+
+def test_neural_mil_astra_dd3ae76a_d22_4_arm_ipcw_normalization_and_highdim_censoring() -> None:
+    """Astra dd3ae76a §4.1–§4.2 (D22-4): All-row Hajek arm IPCW calibration + supervised high-d censoring."""
+    import torch
+    import oci.swarm_pipeline.neural_mil as m
+
+    # 1. Astra Appendix #6: 50% independent treated censoring + common misspecified prognosis mu=0.6
+    a = np.tile([0, 1, 0, 1], 100)
+    y = np.tile([0.8, 0.8, 0.8, 0.4], 100)
+    e = (y == 0.8).astype(np.int8)
+    x0 = np.zeros(len(a), dtype=np.float64)
+    mu = np.full(len(a), 0.6, dtype=np.float64)
+    tr, es = np.arange(320), np.arange(320, 400)
+
+    cm0 = m._fit_conditional_censoring_model(y[tr], e[tr], a[tr], x0[tr, None])
+    yt, w_ipcw = m._apply_conditional_censoring_model(y, e, a, x0[:, None], cm0)
+    np.testing.assert_allclose(w_ipcw[:4], [1.0, 2.0, 1.0, 0.0], atol=1e-12)
+
+    cache0 = m.MILStudyChunkCache(
+        True, "test", 400, 0, 8, False, "mock",
+        patient_chunk_ids=[[0] for _ in a],
+        patient_chunk_days=[[-1.0] for _ in a],
+        chunk_embs_f16=np.zeros((1, 8), dtype=np.float16),
+    )
+    mod0, ok0 = m._train_stage_b_effect_mil(
+        m._make_mil_modules()[1], tr, es, a, yt, np.full(len(a), 0.5), mu, mu, "rmst",
+        cache0, np.zeros(8), w_all=w_ipcw, device=torch.device("cpu"), init_seed=1907, shuffle_seed=1907,
+    )
+    delta0 = m._predict_stage_b_effect_mil(mod0, np.arange(2), cache0, np.zeros(8), device=torch.device("cpu"))
+    assert ok0 is False and float(np.max(np.abs(delta0))) < 1e-6
+
+    # 2. Astra Appendix #7: 1 informative censoring predictor + 32 & 384 Gaussian noise cols
+    x7, a7, u7, v7 = np.tile(np.indices((2, 2, 2, 2)).reshape(4, -1), (1, 25))
+    t7 = np.where((x7 == 1) & (u7 == 0), 0.25, 1.0)
+    mu7 = np.where(x7 == 1, 0.625, 1.0)
+    c7 = np.where((a7 == 1) & (x7 == 1) & (v7 == 0), 0.5, 1.0)
+    y7 = np.minimum(t7, c7)
+    e7 = (t7 == 0.25).astype(np.int8)
+    ids7 = np.arange(len(t7))
+
+    def _eval_highdim(z_mat: np.ndarray) -> tuple[list[str], float, float]:
+        w_out = np.zeros(len(a7), dtype=np.float64)
+        modes: list[str] = []
+        for split_i in (0, 1):
+            tr_m = (ids7 // 16) % 2 == split_i
+            mod = m._fit_conditional_censoring_model(y7[tr_m], e7[tr_m], a7[tr_m], z_mat[tr_m])
+            modes.append(str(mod[1]["mode"]))
+            _, w_out[~tr_m] = m._apply_conditional_censoring_model(y7[~tr_m], e7[~tr_m], a7[~tr_m], z_mat[~tr_m], mod)
+
+        def _score(w_v: np.ndarray, r_v: np.ndarray) -> float:
+            return float((w_v * (a7 - 0.5) * (y7 - r_v)).sum() / (w_v * (a7 - 0.5) ** 2).sum())
+
+        return modes, _score(w_out, mu7), _score(w_out, mu7 - 0.2)
+
+    for j_noise in (32, 384):
+        for sd in range(5):
+            z_d = np.column_stack((x7, np.random.default_rng(sd).normal(size=(len(x7), j_noise))))
+            modes_d, sc_true, sc_shift = _eval_highdim(z_d)
+            assert modes_d == ["cond", "cond"], f"Unexpected KM fallback at j={j_noise}, seed={sd}"
+            assert abs(sc_true) < 0.022 and abs(sc_shift) < 0.028
+
+    # 3. Pure noise covariates fall back cleanly to KM (no overfitting)
+    z_pure = np.random.default_rng(99).normal(size=(len(y), 64))
+    mod_pure = m._fit_conditional_censoring_model(y[tr], e[tr], a[tr], z_pure[tr])
+    assert mod_pure[1]["mode"] == "km"
+
+

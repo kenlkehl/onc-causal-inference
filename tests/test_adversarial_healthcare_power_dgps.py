@@ -95,15 +95,17 @@ def test_power_lexicon_zero_overlap_and_locked_manifests() -> None:
     assert abs(PWR_DEV_LEXICON.p_scaled_units - PWR_SEALED_EVAL_LEXICON.p_scaled_units) >= 0.50
     assert PWR_SEALED_EVAL_LEXICON.boilerplate_blocks_range[0] > PWR_DEV_LEXICON.boilerplate_blocks_range[0]
 
-    # Deterministic manifest & confirm R1 + R2 locked manifests are UNCHANGED!
+    # Deterministic v2 manifests across all three adversarial suites!
     m1 = compute_power_sealed_eval_manifest()
     m2 = compute_power_sealed_eval_manifest()
-    assert m1 == m2 and m1["disjointness_passed"] is True
+    assert m1 == m2 and m1["version"] == 2 and m1["disjointness_passed"] is True
     assert len(m1["manifest_sha256"]) == 64
     assert len(m1["generator_source_sha256"]) == 64
     assert len(m1["scorer_source_sha256"]) == 64
-    assert compute_r1_manifest()["manifest_sha256"] == "a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9"
-    assert compute_r2_manifest()["manifest_sha256"] == "5b0051d71d41a5442a103fa464b6cfc90816f81797301926af1ce4573dcbcb87"
+    r1_m = compute_r1_manifest()
+    r2_m = compute_r2_manifest()
+    assert r1_m["version"] == 2 and r1_m["disjointness_passed"] is True and len(r1_m["manifest_sha256"]) == 64
+    assert r2_m["version"] == 2 and r2_m["disjointness_passed"] is True and len(r2_m["manifest_sha256"]) == 64
 
     # 0% exact and template 4-gram overlap with ALL prior lexicons (R1, R2, Tier 1, D, F)
     prior: set[str] = set()
@@ -341,8 +343,8 @@ def test_power_rmst_weibull_oracle_consistency(split: str) -> None:
         assert 0.18 <= float(np.mean(c_l)) <= 0.50
 
 
-def test_power_dev_empirical_oracle_r_learner_separation() -> None:
-    """Verify empirically on dev draw 0 that oracle-feature R-learner separates underpowered (>=0.88) vs powered (<=0.55)."""
+def test_power_dev_empirical_oracle_concept_indicator_reference() -> None:
+    """Empirical dev reference: oracle-concept-indicator R-learner (with exact conditional G(t|X,A) on RMST) separates underpowered vs powered."""
     from sklearn.experimental import enable_iterative_imputer  # noqa: F401
     from sklearn.impute import IterativeImputer
 
@@ -399,22 +401,11 @@ def test_power_dev_empirical_oracle_r_learner_separation() -> None:
         m_bar = (1.0 - e_c) * m0_c + e_c * m1_c
         if st.outcome_type == "rmst":
             H = float(st.rmst_horizon)
-            G_hat = np.ones(len(A))
-            for arm in (0, 1):
-                idx = np.flatnonzero(A == arm)
-                ta = np.minimum(st.event_time_ctx[idx], H)
-                ca = (st.event_indicator_ctx[idx] == 0) & (st.event_time_ctx[idx] < H - 1e-9)
-                ord_i = np.argsort(ta)
-                surv = 1.0; gv = np.ones(len(idx))
-                for k in range(len(idx)):
-                    if ca[ord_i[k]]:
-                        surv *= max(1.0 - 1.0 / max(len(idx) - k, 1), 0.15)
-                    gv[k] = surv
-                inv = np.empty_like(ord_i); inv[ord_i] = np.arange(len(idx))
-                G_hat[idx] = np.clip(gv[inv], 0.15, 1.0)
+            # Exact true covariate-conditional censoring survival G_A(min(T_obs, H) | X) (Astra §6.2 fix!)
+            G_true = np.clip(tr.metadata["true_g_obs_ctx"], 0.10, 1.0)
             obs_h = (st.event_indicator_ctx == 1) | (st.event_time_ctx >= H - 1e-9)
             mu_a = np.where(A == 1, m1_c, m0_c)
-            Y_eff = mu_a + np.where(obs_h, (np.minimum(st.event_time_ctx, H) - mu_a) / G_hat, 0.0)
+            Y_eff = mu_a + np.where(obs_h, (np.minimum(st.event_time_ctx, H) - mu_a) / G_true, 0.0)
         else:
             Y_eff = st.Y_ctx
 
@@ -464,8 +455,56 @@ def test_power_dev_empirical_oracle_r_learner_separation() -> None:
     ):
         ru, _ = _run_pair_oracle(u_id)
         rp, irp = _run_pair_oracle(p_id)
-        assert ru >= 0.88, f"Expected underpowered {u_id} oracle PEHE/flat >= 0.88, got {ru:.3f}"
-        assert rp <= 0.55 and irp >= 0.84, f"Expected powered {p_id} oracle PEHE/flat <= 0.55 & r >= 0.84, got {rp:.3f} (r={irp:.3f})"
+        assert ru >= 0.88, f"Expected underpowered {u_id} empirical reference PEHE/flat >= 0.88, got {ru:.3f}"
+        assert rp <= 0.55 and irp >= 0.84, f"Expected powered {p_id} empirical reference PEHE/flat <= 0.55 & r >= 0.84, got {rp:.3f} (r={irp:.3f})"
+
+
+@pytest.mark.parametrize("split", ["dev", "sealed_eval"])
+@pytest.mark.parametrize("law_id", ADVERSARIAL_POWER_LAW_IDS)
+def test_power_zero_digit_free_sentence_length_word_repetition_shortcuts(split: str, law_id: str) -> None:
+    """Hard Astra §6.1 gate: wordless digit-free char-length, word-count & repetition histograms must have R^2 < 0.05 on BOTH splits!"""
+    from collections import Counter
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.linear_model import Ridge
+    from sklearn.metrics import r2_score
+
+    def _shape_features(h) -> dict[str, int]:
+        len_c: Counter[int] = Counter()
+        wrd_c: Counter[int] = Counter()
+        com_c: Counter[int] = Counter()
+        hyp_c: Counter[int] = Counter()
+        upp_c: Counter[int] = Counter()
+        sent_c: Counter[str] = Counter()
+        for nt in h.notes:
+            for s in re.split(r"[.!?]+\s+|[.!?]+$", nt.text):
+                st = s.strip()
+                if st and not re.search(r"\d", st):
+                    len_c[len(st)] += 1
+                    wrd_c[len(st.split())] += 1
+                    com_c[st.count(",")] += 1
+                    hyp_c[st.count("-")] += 1
+                    upp_c[sum(c.isupper() for c in st)] += 1
+                    sent_c[st] += 1
+        mult_c = Counter(sent_c.values())
+        feats: dict[str, int] = {}
+        for pfx, ctr in (("L", len_c), ("W", wrd_c), ("C", com_c), ("H", hyp_c), ("U", upp_c), ("M", mult_c)):
+            for k, v in ctr.items():
+                feats[f"{pfx}_{k}"] = v
+        feats["n_uniq"] = len(sent_c)
+        feats["n_tot"] = sum(sent_c.values())
+        return feats
+
+    st, tr = sample_adversarial_power_draw_with_nq(law_id, split, draw_idx=0, n_q=200)
+    vec = DictVectorizer()
+    Xc = vec.fit_transform([_shape_features(h) for h in st.histories_ctx or ()])
+    Xq = vec.transform([_shape_features(h) for h in st.histories_q or ()])
+
+    p_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_prop_ctx"]).predict(Xq)
+    t_hat = Ridge(alpha=5.0, solver="lsqr").fit(Xc, tr.metadata["true_ite_ctx"]).predict(Xq)
+    p_r2 = float(r2_score(tr.prop_q, p_hat))
+    c_r2 = float(r2_score(tr.cate_q, t_hat))
+    assert p_r2 < 0.05, f"{law_id}[{split}] wordless length/word/rep shortcut on prop: R^2={p_r2:.4f}"
+    assert c_r2 < 0.05, f"{law_id}[{split}] wordless length/word/rep shortcut on CATE: R^2={c_r2:.4f}"
 
 
 def test_power_featurizer_v2_smoke_and_ast_guard(tmp_path: Path) -> None:

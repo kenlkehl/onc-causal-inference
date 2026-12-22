@@ -766,3 +766,55 @@ def test_v35_astra_2026_12_22_si_katal_and_paired_slash_trailing_unit() -> None:
     assert _p("CT chest/abdomen/pelvis 03/20/2025") == []
 
 
+def test_neural_numeric_astra_dd3ae76a_d22_6_centering_and_threshold_provenance() -> None:
+    """Astra dd3ae76a §6.3 (D22-6): Explicit centering toggle, preserved nominal thresholds, and provenance."""
+    from oci.swarm_pipeline.neural_numeric import EncodedMentionSet, fit_transform_fold_num_km
+
+    rng = np.random.default_rng(11)
+    base_dir = rng.normal(size=(1, 64))
+    base_dir /= np.linalg.norm(base_dir)
+    raw_e = 0.88 * base_dir + 0.08 * rng.normal(size=(12, 64))
+    raw_e /= np.linalg.norm(raw_e, axis=1, keepdims=True)
+    n_p = 40
+    pids = np.repeat(np.arange(n_p, dtype=np.int64), 3)
+    aids = np.tile(np.arange(12, dtype=np.int64), 10)
+    vals = rng.normal(loc=10.0, scale=2.0, size=len(pids))
+    mset = EncodedMentionSet(
+        unique_anchors=[(f"tpl_{i}", 0, "mass_conc") for i in range(12)],
+        unique_embs=raw_e,
+        patient_ids=pids,
+        anchor_ids=aids,
+        values=vals,
+        note_days=np.full(len(pids), -5.0),
+        note_pos=np.zeros(len(pids), dtype=np.int64),
+        n_patients=n_p,
+        embed_dim=64,
+        n_unique_templates=12,
+    )
+    tr_idx, va_idx = np.arange(30), np.arange(30, 40)
+
+    r_def = fit_transform_fold_num_km(
+        mset, mset, tr_idx, va_idx, sim_threshold=0.85,
+        enable_anisotropy_centering=True, preserve_nominal_thresholds=False,
+    )
+    r_pres = fit_transform_fold_num_km(
+        mset, mset, tr_idx, va_idx, sim_threshold=0.85,
+        enable_anisotropy_centering=True, preserve_nominal_thresholds=True,
+    )
+    r_off = fit_transform_fold_num_km(
+        mset, mset, tr_idx, va_idx, sim_threshold=0.85,
+        enable_anisotropy_centering=False, preserve_nominal_thresholds=False,
+    )
+    assert r_def.anisotropy_centering_enabled is True and r_def.anisotropy_centering_applied is True
+    assert r_def.nominal_sim_threshold == 0.85 and r_def.eff_sim_threshold == 0.35
+    assert r_def.eff_seed_stop_sim == 0.75 and r_def.eff_merge_sim == 0.55
+
+    assert r_pres.anisotropy_centering_enabled is True and r_pres.anisotropy_centering_applied is True
+    assert r_pres.nominal_sim_threshold == 0.85 and r_pres.eff_sim_threshold == 0.85
+    assert r_pres.eff_seed_stop_sim == 0.85 and r_pres.eff_merge_sim == 0.85
+
+    assert r_off.anisotropy_centering_enabled is False and r_off.anisotropy_centering_applied is False
+    assert r_off.nominal_sim_threshold == 0.85 and r_off.eff_sim_threshold == 0.85
+
+
+

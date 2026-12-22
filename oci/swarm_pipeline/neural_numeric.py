@@ -2441,6 +2441,12 @@ class FoldNumKMResult:
     mean_coverage: float
     cluster_labels: list[str]
     cluster_unit_families: list[str] = field(default_factory=list)
+    anisotropy_centering_enabled: bool = True
+    anisotropy_centering_applied: bool = False
+    nominal_sim_threshold: float = 0.70
+    eff_sim_threshold: float = 0.70
+    eff_seed_stop_sim: float = 0.80
+    eff_merge_sim: float = 0.72
 
 
 def _transform_cluster_value(v: float, lo: float, hi: float, use_log1p: bool) -> float:
@@ -2538,6 +2544,10 @@ def fit_transform_fold_num_km(
     lexical_num_tr: np.ndarray | None = None,
     lexical_dedup_corr: float = 0.98,
     internal_dedup_corr: float = 0.995,
+    enable_anisotropy_centering: bool = True,
+    preserve_nominal_thresholds: bool = False,
+    seed_stop_sim: float | None = None,
+    merge_sim: float | None = None,
 ) -> FoldNumKMResult:
     """Fit typed NumKM STRICTLY on ``tr_idx`` and project ``tr``, ``va``, and ``q`` independently.
 
@@ -2548,6 +2558,10 @@ def fit_transform_fold_num_km(
     tr_set = ctx_mentions.subset_patients(tr_idx)
     va_set = ctx_mentions.subset_patients(va_idx)
     n_tr, n_va, n_q = tr_set.n_patients, va_set.n_patients, q_mentions.n_patients
+
+    nom_sim = float(sim_threshold)
+    base_seed_stop = float(seed_stop_sim) if seed_stop_sim is not None else max(nom_sim, 0.80)
+    base_merge_sim = float(merge_sim) if merge_sim is not None else max(nom_sim, 0.72)
 
     empty = FoldNumKMResult(
         Z_tr=np.zeros((n_tr, 0), dtype=np.float64),
@@ -2562,6 +2576,12 @@ def fit_transform_fold_num_km(
         mean_coverage=0.0,
         cluster_labels=[],
         cluster_unit_families=[],
+        anisotropy_centering_enabled=bool(enable_anisotropy_centering),
+        anisotropy_centering_applied=False,
+        nominal_sim_threshold=nom_sim,
+        eff_sim_threshold=nom_sim,
+        eff_seed_stop_sim=base_seed_stop,
+        eff_merge_sim=base_merge_sim,
     )
 
     if max_clusters <= 0 or n_tr < 4 or tr_set.anchor_ids.size == 0 or tr_set.unique_embs.shape[0] == 0:
@@ -2662,11 +2682,13 @@ def fit_transform_fold_num_km(
     # raw cosines between unrelated same-unit clauses above 0.70. Subtracting the tr-only weighted
     # mean restores isotropic cosine geometry while preserving exact 0.0 va/q/row-order isolation.
     center_mu: np.ndarray | None = None
-    eff_sim_threshold = float(sim_threshold)
-    eff_seed_stop_sim = max(float(sim_threshold), 0.80)
-    eff_merge_sim = max(float(sim_threshold), 0.72)
+    centering_applied = False
+    eff_sim_threshold = nom_sim
+    eff_seed_stop_sim = base_seed_stop
+    eff_merge_sim = base_merge_sim
     if (
-        (not sp_sparse.issparse(pool_embs))
+        bool(enable_anisotropy_centering)
+        and (not sp_sparse.issparse(pool_embs))
         and pool_embs.shape[0] >= 6
         and pool_embs.shape[1] >= 32
     ):
@@ -2679,13 +2701,15 @@ def fit_transform_fold_num_km(
             cos_to_mu = np.asarray(pool_dense @ mu_hat, dtype=np.float64).ravel()
             if float(np.percentile(cos_to_mu, 10.0)) < 0.96:
                 center_mu = mu_raw
+                centering_applied = True
                 pool_embs = _center_normalize_dense_embs(pool_dense, center_mu)
                 tr_set = _center_encoded_mention_set(tr_set, center_mu)
                 va_set = _center_encoded_mention_set(va_set, center_mu)
                 q_mentions_routed = _center_encoded_mention_set(q_mentions, center_mu)
-                eff_sim_threshold = min(float(sim_threshold), 0.35)
-                eff_seed_stop_sim = 0.75
-                eff_merge_sim = 0.55
+                if not bool(preserve_nominal_thresholds):
+                    eff_sim_threshold = min(nom_sim, 0.35)
+                    eff_seed_stop_sim = float(seed_stop_sim) if seed_stop_sim is not None else 0.75
+                    eff_merge_sim = float(merge_sim) if merge_sim is not None else 0.55
             else:
                 q_mentions_routed = q_mentions
         else:
@@ -2863,6 +2887,12 @@ def fit_transform_fold_num_km(
         mean_coverage=float(np.mean(cov_rates)) if cov_rates else 0.0,
         cluster_labels=kept_labels,
         cluster_unit_families=kept_fams,
+        anisotropy_centering_enabled=bool(enable_anisotropy_centering),
+        anisotropy_centering_applied=bool(centering_applied),
+        nominal_sim_threshold=nom_sim,
+        eff_sim_threshold=float(eff_sim_threshold),
+        eff_seed_stop_sim=float(eff_seed_stop_sim),
+        eff_merge_sim=float(eff_merge_sim),
     )
 
 

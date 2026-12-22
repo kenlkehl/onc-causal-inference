@@ -145,9 +145,12 @@ PWR_DEV_LEXICON = PowerClinicalLexicon(
     concept_phrases={
         "stromal_activation": {
             "affirmed_active": (
-                "Biopsy transcriptome confirms marked desmoplastic stromal remodeling alongside active TGF-beta pathway upregulation.",
-                "Fresh tissue profiling reveals dense cancer-associated fibroblast proliferation and heightened extracellular matrix stiffening.",
-                "Active fibrotic stromal signature established on core sample with elevated myofibroblast density and collagen deposition.",
+                "Biopsy transcriptome confirms marked desmoplastic stromal remodeling as collagen pathways fire strongly.",
+                "Fresh tissue profiling reveals dense cancer-associated fibroblasts with TGF-beta matrix stiffening now.",
+                "Active fibrotic stromal profile shows dense myofibroblast clusters and collagen deposition on biopsy.",
+                "Pronounced desmoplastic stromal remodeling drives heightened fibrotic microenvironment hyperactivation.",
+                "Recent core biopsy from active tumor bed showed dense stromal fibrosis and brisk active fibroblast signaling.",
+                "Current core sample from main tumor shows brisk active desmoplastic stromal activation now.",
             ),
             "negated_absent": (
                 "Pathology review shows sparse quiescent stroma without desmoplastic remodeling or fibroblast activation.",
@@ -164,9 +167,12 @@ PWR_DEV_LEXICON = PowerClinicalLexicon(
         },
         "metabolic_syndrome_flare": {
             "affirmed_active": (
-                "Persistent refractory glycemic instability with rising insulin requirements and hypertriglyceridemic stress continues.",
-                "Active severe metabolic dysregulation manifests through escalating corticosteroid-worsened hyperglycemia and lipotoxicity.",
-                "Ongoing marked cardiometabolic deterioration confirmed by poorly controlled fasting glucose and severe insulin resistance.",
+                "Metabolic panel confirms severe hyperglycemia with rising insulin requirements and lipid imbalance.",
+                "Documents refractory glycemic instability, severe hypertriglyceridemia, and escalating insulin need.",
+                "Marked persistent postprandial glucose surges with high fasting sugars clearly confirm active flare today.",
+                "Confirmed severe lipid surge directly reflecting active steroid-worsened glycemic instability in clinics.",
+                "Ongoing steroid-induced glucose surges require escalating insulin doses at scheduled visits.",
+                "Persistent refractory hyperglycemia drives severe metabolic derangement across all lab runs.",
             ),
             "negated_absent": (
                 "Metabolic panel remains tightly euglycemic without insulin resistance flare or lipid dysregulation.",
@@ -183,9 +189,12 @@ PWR_DEV_LEXICON = PowerClinicalLexicon(
         },
         "vascular_vulnerability": {
             "affirmed_active": (
-                "Documented advanced microvascular fragility with recurrent lower-limb claudication and hypertensive arteriopathy persists.",
-                "Confirmed active endothelial vulnerability marked by chronic peripheral arterial narrowing and elevated pulse pressure.",
-                "Significant systemic vascular compromise evidenced by symptomatic arterial stiffness and microangiopathic changes.",
+                "Confirmed advanced microvascular fragility, recurrent limb claudication, and hypertensive arteriopathy persist here.",
+                "Active symptomatic microvascular disease, stiff arteries, and clear peripheral perfusion losses.",
+                "Persistent exertional calf cramping after brief walks clearly proves active vascular claudication now.",
+                "Abnormal ankle-brachial reading confirms progressive arterial narrowing with endothelial fragility.",
+                "Active peripheral arterial disease across both legs limits walking with impaired duplex flows here.",
+                "Marked endothelial fragility with wide pulse pressures signals ongoing systemic vascular disease.",
             ),
             "negated_absent": (
                 "Intact peripheral arterial circulation without claudication, endothelial fragility, or advanced vascular compromise.",
@@ -202,9 +211,12 @@ PWR_DEV_LEXICON = PowerClinicalLexicon(
         },
         "cachexia_syndrome": {
             "affirmed_active": (
-                "Progressive skeletal sarcopenia with unintentional weight loss exceeding ten percent confirms active cancer cachexia.",
-                "Marked catabolic wasting syndrome evidenced by rapid temporal muscle depletion and refractory anorexia.",
-                "Active neoplastic cachexia established through steep lean-mass erosion and profound hypoanabolic fatigue.",
+                "Body composition reveals pronounced wasting with steep weight drop, sparse muscle bulk, and anorexia.",
+                "Severe catabolic wasting, rapid weight decline, and active neoplastic cachexia continues.",
+                "Severe brisk lean-mass muscle erosion and refractory anorexia confirm active cancer cachexia now.",
+                "Marked refractory appetite loss with rapid tissue erosion establishes active cachexia.",
+                "Ongoing severe weight drop with deep temporal muscle wasting confirms active malignant cachexia clearly.",
+                "Active refractory appetite loss with marked muscle depletion drives severe progressive wasting.",
             ),
             "negated_absent": (
                 "Body composition stays well nourished with steady weight, preserved muscle bulk, and hearty appetite.",
@@ -311,9 +323,12 @@ PWR_SEALED_EVAL_LEXICON = PowerClinicalLexicon(
     concept_phrases={
         "stromal_activation": {
             "affirmed_active": (
-                "Core histopathology displays robust myofibroblastic stromal activation with pronounced fibrotic matrix crosslinking.",
-                "Molecular biopsy supplement identifies exuberant cancer-associated fibroblast expansion and TGF-beta pathway signaling.",
-                "Dense desmoplastic stromal remodeling verified histologically with prominent reactive fibroblast bands.",
+                "Microscopic stroma looks dense and hypercellular with brisk desmoplastic expansion and fibroblast activity.",
+                "Active reactive myofibroblast profile and brisk TGF-beta fibrotic remodeling on core tissue now.",
+                "Dense coarse fibrous bands look widespread and clearly establish ongoing reactive stromal upregulation.",
+                "Pronounced dense matrix staining proves exuberant desmoplastic microenvironment activation.",
+                "Fresh biopsy of the active primary mass this week showed dense fibrotic stroma around all tumor clusters.",
+                "Fresh fibrotic stromal bands around solid tumor beds show active neoplastic microstroma.",
             ),
             "negated_absent": (
                 "Microscopic stroma looks quiet and paucicellular with zero desmoplastic expansion or fibroblast activation.",
@@ -330,9 +345,12 @@ PWR_SEALED_EVAL_LEXICON = PowerClinicalLexicon(
         },
         "metabolic_syndrome_flare": {
             "affirmed_active": (
-                "Severe uncontrolled dysglycemia with climbing basal insulin doses and pronounced hypertriglyceridemic strain persists.",
-                "Worsening cardiometabolic decompensation demonstrated via refractory steroid hyperglycemia and atherogenic dyslipidemia.",
-                "Active metabolic instability continues with persistently elevated fasting sugars and marked insulin resistance.",
+                "Glycemic homeostasis stays unstable with rising insulin dosing, dyslipidemic stress, plus dysglycemia.",
+                "Severe uncontrolled hyperglycemia, sharp lipid surge, and worsening diabetic instability now.",
+                "Repeated steeply raised random blood sugars with poor control clearly verify metabolic flare today.",
+                "Severe non-fasting lipid readout confirms ongoing cardiometabolic decompensation plus hyperglycemia.",
+                "Active steroid-related sugar surges require climbing basal insulin across clinic visits today.",
+                "Ongoing severe refractory glucose intolerance drives persistently high fasting blood sugar now.",
             ),
             "negated_absent": (
                 "Glycemic homeostasis stays steady without insulin escalation, dyslipidemic strain, or metabolic flare.",
@@ -349,9 +367,12 @@ PWR_SEALED_EVAL_LEXICON = PowerClinicalLexicon(
         },
         "vascular_vulnerability": {
             "affirmed_active": (
-                "Established diffuse arterial fragility featuring exertional leg claudication and advanced microangiopathy continues.",
-                "Ongoing endothelial compromise verified by progressive peripheral vascular narrowing and wide pulse pressure.",
-                "Prominent systemic vasculopathy reflected in overt arterial rigidity and fragile microvascular beds.",
+                "Impaired peripheral vascular perfusion with severe exertional claudication and arterial fragility here.",
+                "Active symptomatic vasculopathy, overt arterial rigidity, and limb perfusion insufficiency.",
+                "Frequent painful shin tightness on short walks confirms active arterial claudication on exam.",
+                "Abnormal damped pulse tracing yields convincing evidence of progressive arterial vasoconstriction.",
+                "Ongoing diffuse arterial vessel disease across lower limbs stays clearly seen on follow-up ultrasound.",
+                "Active systemic vascular disease with rigid vessels confirms marked vascular fragility today.",
             ),
             "negated_absent": (
                 "Healthy peripheral vascular perfusion with zero exertional claudication or systemic arterial fragility.",
@@ -368,9 +389,12 @@ PWR_SEALED_EVAL_LEXICON = PowerClinicalLexicon(
         },
         "cachexia_syndrome": {
             "affirmed_active": (
-                "Accelerating sarcopenic muscle loss paired with involuntary weight drop beyond one-tenth of baseline establishes active cachexia.",
-                "Severe hypercatabolic wasting syndrome marked by hollowing temporal musculature and persistent poor intake.",
-                "Confirmed active malignant cachexia driven by rapid skeletal lean-mass attrition and profound debility.",
+                "Nutritional reserves drop sharply with falling scale readings, hollowed muscle mass, and sparse appetite.",
+                "Marked involuntary weight decline, sarcopenic muscle erosion, and active malignant cachexia noted.",
+                "Steep rapid weight drop of severe clinical impact across recent weeks confirms overt cachexia.",
+                "Severe refractory early satiety accompanies marked lean-mass loss and active wasting.",
+                "Fast lean-mass drop with hollowed temporal muscles clearly verifies severe malignant cachexia now.",
+                "Severe ongoing appetite failure paired with hypercatabolic breakdown drives relentless skeletal wasting.",
             ),
             "negated_absent": (
                 "Nutritional reserves stay intact with stable scale readings, solid lean musculature, and strong appetite.",
@@ -460,8 +484,33 @@ def _extract_four_grams(texts: Sequence[str]) -> set[tuple[str, str, str, str]]:
     return grams
 
 
+def _surface_5tuple(s: str) -> tuple[int, int, int, int, int]:
+    st = s.strip()
+    return (len(st), len(st.split()), st.count(","), st.count("-"), sum(c.isupper() for c in st))
+
+
+def _check_lexicon_state_length_word_balance(lex: PowerClinicalLexicon) -> list[str]:
+    """Verify exact 6-vs-6 joint 5-tuple (len, words, comma, hyphen, upper) bijection per concept."""
+    issues: list[str] = []
+    for cname, states in lex.concept_phrases.items():
+        aff = list(states["affirmed_active"])
+        abs_pool = (
+            list(states["negated_absent"])
+            + list(states["uncertain_hedged"])
+            + list(states["historical_resolved"])
+        )
+        if len(aff) != len(abs_pool):
+            issues.append(f"{lex.split_tag}.{cname}: count mismatch {len(aff)} vs {len(abs_pool)}")
+            continue
+        aff_sig = sorted(_surface_5tuple(s) for s in aff)
+        abs_sig = sorted(_surface_5tuple(s) for s in abs_pool)
+        if aff_sig != abs_sig:
+            issues.append(f"{lex.split_tag}.{cname}: 5-tuple mismatch {aff_sig} vs {abs_sig}")
+    return issues
+
+
 def audit_power_lexicon_disjointness() -> dict[str, Any]:
-    """Verify 0% overlap between PWR_DEV_LEXICON and PWR_SEALED_EVAL_LEXICON (strings, note types, 4-grams)."""
+    """Verify 0% dev-vs-sealed overlap AND exact active-vs-absent (char_len, word_count, entropy) balance."""
     dev_s = set(_collect_pwr_lexicon_strings(PWR_DEV_LEXICON))
     sea_s = set(_collect_pwr_lexicon_strings(PWR_SEALED_EVAL_LEXICON))
     exact_overlap = sorted(dev_s & sea_s)
@@ -469,13 +518,23 @@ def audit_power_lexicon_disjointness() -> dict[str, Any]:
     dev_4g = _extract_four_grams(list(dev_s))
     sea_4g = _extract_four_grams(list(sea_s))
     four_gram_overlap = sorted(" ".join(g) for g in (dev_4g & sea_4g))
+    balance_issues = (
+        _check_lexicon_state_length_word_balance(PWR_DEV_LEXICON)
+        + _check_lexicon_state_length_word_balance(PWR_SEALED_EVAL_LEXICON)
+    )
     return {
-        "passed": (len(exact_overlap) == 0 and len(note_type_overlap) == 0 and len(four_gram_overlap) == 0),
+        "passed": (
+            len(exact_overlap) == 0
+            and len(note_type_overlap) == 0
+            and len(four_gram_overlap) == 0
+            and len(balance_issues) == 0
+        ),
         "n_dev_strings": len(dev_s),
         "n_sealed_strings": len(sea_s),
         "exact_overlap": exact_overlap,
         "note_type_overlap": note_type_overlap,
         "four_gram_overlap": four_gram_overlap,
+        "length_word_balance_issues": balance_issues,
     }
 
 
@@ -498,6 +557,7 @@ def compute_power_sealed_eval_manifest() -> dict[str, Any]:
 
     payload = {
         "suite": "adversarial_healthcare_power_sealed_eval",
+        "version": 2,
         "law_ids": list(ADVERSARIAL_POWER_LAW_IDS),
         "dev_seed_offset": _split_seed_offset("dev"),
         "sealed_eval_seed_offset": _split_seed_offset("sealed_eval"),
@@ -512,6 +572,7 @@ def compute_power_sealed_eval_manifest() -> dict[str, Any]:
     disj = audit_power_lexicon_disjointness()
     return {
         "suite": payload["suite"],
+        "version": 2,
         "n_laws": len(ADVERSARIAL_POWER_LAW_IDS),
         "law_ids": list(ADVERSARIAL_POWER_LAW_IDS),
         "disjointness_passed": bool(disj["passed"]),
@@ -710,12 +771,13 @@ def _sample_pwr_concept_sentence(
     active: float,
     rng_i: np.random.Generator,
 ) -> str:
+    """Sample uniformly from 6-element length/word-matched active vs absent pools (0 length/repetition leakage!)."""
+    states = lex.concept_phrases[concept]
     if active > 0.5:
-        st_k = "affirmed_active"
+        pool = states["affirmed_active"]
     else:
-        st_k = str(rng_i.choice(("negated_absent", "uncertain_hedged", "historical_resolved")))
-    bank = lex.concept_phrases[concept][st_k]
-    return str(bank[int(rng_i.integers(0, len(bank)))])
+        pool = states["negated_absent"] + states["uncertain_hedged"] + states["historical_resolved"]
+    return str(pool[int(rng_i.integers(0, len(pool)))])
 
 
 def _format_pwr_prose_lab(kind: str, val: float, *, use_scaled: bool) -> str:
@@ -1417,6 +1479,9 @@ def _build_pair_c_informative_rmst(
         t_obs = np.minimum(T, C).astype(np.float64)
         ev_ind = (T <= C).astype(np.int8)
         cens_rate = float(np.mean((C < T) & (C < H)))
+        # Exact true covariate-conditional censoring survival G_{A_i}(min(T_obs_i, H) | X_i) for oracle evals
+        t_eval = np.minimum(t_obs, H)
+        true_g_obs_ctx = np.exp(-np.clip((t_eval / sc) ** kc, 0.0, 50.0)).astype(np.float64)
 
         sid = _opaque_study_id(split, law_id, base_seed, draw_idx)
         study = FactualStudy(
@@ -1452,7 +1517,7 @@ def _build_pair_c_informative_rmst(
             horizon=H,
             censor_rate_ctx=cens_rate,
             active_manual_cols=(0, 1, 2),
-            extra_meta={"mod_scale": mod_scale},
+            extra_meta={"mod_scale": mod_scale, "true_g_obs_ctx": true_g_obs_ctx},
         )
         return study, truth
 

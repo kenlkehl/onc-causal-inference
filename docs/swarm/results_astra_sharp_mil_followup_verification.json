@@ -22,18 +22,34 @@
     }
   },
   "locked_sealed_eval_manifests": {
-    "all_sealed_eval_splits_untouched_and_closed": true,
+    "sealed_eval_estimator_runs": 0,
+    "sealed_eval_closed_to_estimator_eval_and_tuning": true,
+    "generator_contract_qa_disclosure": "Generator contract & oracle-consistency QA tests instantiate both dev and sealed_eval synthetic specs without running any estimator fits.",
     "r1_manifest_sha256": "a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9",
-    "r2_manifest_sha256": "5b0051d731086942a84b686cc0d2769e01097d7f4bc5dc49383610150144028d",
-    "power_manifest_sha256": "07b59a0e8cb592a17f8d380e481054a9d80e0a31c2c8c13b838dc99200e090c5"
+    "r2_manifest_sha256": "5b0051d71d41a5442a103fa464b6cfc90816f81797301926af1ce4573dcbcb87",
+    "power_manifest_sha256": "07b59a0e6a52a98eb6cce933d652c84c002a1f5e29723276e8a646d522da0aca",
+    "benchmark_manifests_from_capture_code_provenance": {
+      "r1_manifest_sha256": "a9615fb2cf36dab81ef410bdc4e7ab9b2f52f8d8094aed718aebe8da84f038c9",
+      "r1_generator_sha256": "34520eaafb8393e54de4e304c11e2237ef88ba8c62fecae6450d980a1e564f33",
+      "r2_manifest_sha256": "5b0051d71d41a5442a103fa464b6cfc90816f81797301926af1ce4573dcbcb87",
+      "r2_generator_sha256": "e5393b1692e00fe1ef7c9d1d8552e1261f4edf0460e41d86907bd3f8055f731f",
+      "r2_scorer_sha256": "9c6c59f912b14f133412ef84e941e6f813fba82f9b28db79951ad6ee4dea61e6",
+      "power_manifest_sha256": "07b59a0e6a52a98eb6cce933d652c84c002a1f5e29723276e8a646d522da0aca",
+      "power_generator_sha256": "014a4db729d8245a9782099e9f220c59890af2dd99fbc735165c1cbe3000770e"
+    }
   },
   "honesty_disclosures": {
     "outer_fold_unsupervised_scope": "MultimodalLongitudinalFeaturizerV2 (cross-channel MAR TS imputation) and NumKM (BERT anisotropy centering) are fitted per outer fold tr_idx (zero outer-va or query leakage; transductive across inner folds inside outer tr_idx, not refitted inside in_folds). All supervised MIL and downstream V3.5 stages are strictly I_m-decoupled (exact 0.0).",
     "dev_informed_si_parser_rules": "SI katal catalytic activity conversions (ukat/L -> 60 U/L) and paired slash trailing-unit propagation (BP 120/80 mmHg) are domain-general SI/syntactic rules motivated by audit and dev review.",
     "tinyoncbert_pretraining_overlap_pct": 67.4,
-    "tinyoncbert_weights_sha256": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
-    "tinyoncbert_tokenizer_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
-    "tier2_unfreezing_status": "exploratory_only_no_promotion"
+    "tinyoncbert_weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+    "tinyoncbert_tokenizer_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+    "tier2_unfreezing_status": "exploratory_only_no_promotion",
+    "clinical_encoder_provenance": {
+      "model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "tokenizer_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    }
   },
   "ast_hygiene": {
     "audit_estimator_source_passed": true,
@@ -69,7 +85,7 @@
   },
   "item_verifications": {
     "A22_1_lgb_censoring_admin_survivors": {
-      "section": "§3.1",
+      "section": "\u00a73.1",
       "status": "PASS",
       "final_bin_total_records": 170,
       "final_bin_positive_censoring": 10,
@@ -77,7 +93,7 @@
       "final_bin_admin_survivors_expected": 160
     },
     "A22_2_piecewise_exponential_proper_nll": {
-      "section": "§3.2",
+      "section": "\u00a73.2",
       "status": "PASS",
       "coarse_4bin_truth_nll": 0.040361,
       "coarse_4bin_delayed_same_bins_nll": 0.040361,
@@ -86,30 +102,47 @@
       "fine_6bin_delayed_nll": 2.39625
     },
     "A22_3_stages_5_6_inner_fold_isolation_real_tau": {
-      "section": "§2.1",
+      "section": "\u00a72.1",
       "status": "PASS",
       "grid_rows_tested": 9,
-      "modes_tested": ["off", "toy", "tier2_6L_real_tinyoncbert"],
-      "configs_tested": ["(96,3,binary)", "(150,5,binary)", "(150,3,continuous)"],
+      "modes_tested": [
+        "off",
+        "toy",
+        "tier2_6L_real_tinyoncbert"
+      ],
+      "configs_tested": [
+        "(96,3,binary)",
+        "(150,5,binary)",
+        "(150,3,continuous)"
+      ],
       "max_diff_binary_all_11_arrays": 0.0,
       "max_diff_continuous_ulp_bound": 1.11e-16
     },
     "A22_4_stage_b_subfold_preprocessing_isolation": {
-      "section": "§2.2",
+      "section": "\u00a72.2",
       "status": "PASS",
       "binary_max_diff": 0.0,
       "rmst_max_diff": 0.0,
       "continuous_max_diff_original_units": 1.11e-16
     },
     "A22_5_validation_only_notes_mil_gate": {
-      "section": "§2.3",
+      "section": "\u00a72.3",
       "status": "PASS",
-      "no_notes_z_tr_shape": [64, 0],
-      "query_only_notes_z_tr_shape": [64, 0],
-      "validation_only_notes_z_tr_shape": [64, 0]
+      "no_notes_z_tr_shape": [
+        64,
+        0
+      ],
+      "query_only_notes_z_tr_shape": [
+        64,
+        0
+      ],
+      "validation_only_notes_z_tr_shape": [
+        64,
+        0
+      ]
     },
     "A22_6_conditional_censoring_mil_rmst": {
-      "section": "§3.3",
+      "section": "\u00a73.3",
       "status": "PASS",
       "prior_arm_km_bias": -0.035,
       "post_fix_conditional_censoring_delta": -0.000311,
@@ -117,7 +150,7 @@
       "stage_b_null_accepted": false
     },
     "A22_7_and_QA_P2_1_positivity_and_rmst_support": {
-      "section": "§4.1-§4.2 + #301",
+      "section": "\u00a74.1-\u00a74.2 + #301",
       "status": "PASS",
       "astra_appendix9_abstained": 13,
       "astra_appendix9_total": 13,
@@ -136,29 +169,55 @@
       "identifiable_positivity_r2_02_false_abstentions": 0
     },
     "A22_8_r2_04_copyforward_null_localization": {
-      "section": "§1.2",
+      "section": "\u00a71.2",
       "status": "LOCALIZED_CANDIDLY_WITHOUT_OVERFITTING",
       "symmetric_3way_tanh_block_added": true,
       "r2_04_d0_oracle_aipw_ate": -0.0124,
       "r2_04_d0_oracle_aipw_se": 0.0309,
+      "r2_04_pop_ref_naive_contrast": 0.3677,
+      "r2_04_d0_sample_context_naive_contrast": 0.38734,
       "r2_04_d0_naive_contrast": 0.3677,
       "r2_04_d0_feature_recovery_r2_logit_e_and_m": {
-        "manual": [0.583, 0.609],
-        "longitudinal_ts": [0.567, 0.613],
-        "text_svd": [0.219, 0.226],
-        "frozen_tinyoncbert": [0.028, 0.029],
-        "linear_combined": [0.639, 0.679],
-        "lgb_nonlinear_with_bert": [0.700, 0.739]
+        "manual": [
+          0.583,
+          0.609
+        ],
+        "longitudinal_ts": [
+          0.567,
+          0.613
+        ],
+        "text_svd": [
+          0.219,
+          0.226
+        ],
+        "frozen_tinyoncbert": [
+          0.028,
+          0.029
+        ],
+        "linear_combined": [
+          0.639,
+          0.679
+        ],
+        "lgb_nonlinear_with_bert": [
+          0.7,
+          0.739
+        ]
       },
       "r2_04_cate_sd": 0.0,
-      "r2_04_remaining_finite_sample_ate_bias_range": [0.139, 0.171],
+      "r2_04_remaining_finite_sample_ate_bias_range": [
+        0.139,
+        0.171
+      ],
       "r2_04_cov0": false,
-      "adv08_d0_ate_range": [0.024, 0.030],
+      "adv08_d0_ate_range": [
+        0.024,
+        0.03
+      ],
       "adv08_d0_cov0": true,
       "adv08_d0_cate_sd": 0.0
     },
     "A22_9_provenance_and_roster_reconciliation": {
-      "section": "§5.1-§5.2",
+      "section": "\u00a75.1-\u00a75.2",
       "status": "PASS",
       "hashes_untracked_files": true,
       "binds_all_three_manifests": true,
@@ -169,12 +228,24 @@
       "emits_hte_power_regime": true
     },
     "A22_10_si_katal_and_paired_slash_trailing_unit": {
-      "section": "§5.3",
+      "section": "\u00a75.3",
       "status": "PASS",
       "astra_appendix11_passed": 14,
       "astra_appendix11_total": 14,
-      "alt_5_01_ukat_l_canonical": [300.6, "activity_per_vol"],
-      "bp_120_80_mmhg_canonical": [[120.0, "pressure"], [80.0, "pressure"]],
+      "alt_5_01_ukat_l_canonical": [
+        300.6,
+        "activity_per_vol"
+      ],
+      "bp_120_80_mmhg_canonical": [
+        [
+          120.0,
+          "pressure"
+        ],
+        [
+          80.0,
+          "pressure"
+        ]
+      ],
       "dates_extracted_count": 0
     },
     "power_suite_dev_smoke_d0": {
@@ -182,7 +253,11 @@
       "non_abstained": 6,
       "total": 6,
       "underpowered_hte_safe_shrinkage": "3/3 (alpha=0.0, PEHE/flat=1.000, 3/3 CI cov)",
-      "adequately_powered_hte_pehe_over_flat": [0.579, 0.648, 0.293]
+      "adequately_powered_hte_pehe_over_flat": [
+        0.579,
+        0.648,
+        0.293
+      ]
     }
   }
 }
