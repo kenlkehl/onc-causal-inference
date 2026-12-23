@@ -144,6 +144,15 @@ def capture_code_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         manifests["r3_scorer_sha256"] = m3.get("scorer_source_sha256")
     except Exception:
         manifests["r3_manifest_sha256"] = None
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import compute_r4_sealed_eval_manifest
+
+        m4 = compute_r4_sealed_eval_manifest()
+        manifests["r4_manifest_sha256"] = m4.get("manifest_sha256")
+        manifests["r4_generator_sha256"] = m4.get("generator_source_sha256")
+        manifests["r4_scorer_sha256"] = m4.get("scorer_source_sha256")
+    except Exception:
+        manifests["r4_manifest_sha256"] = None
 
     # Bind local clinical encoder weights & tokenizer digests
     encoder_prov: dict[str, Any] = {}
@@ -555,6 +564,11 @@ def _extract_record(
                 "r3_02": "null",
                 "r3_03": "adequately_powered_hte",
                 "r3_04": "adequately_powered_hte",
+                "r4_01": "null",
+                "r4_02": "partial_id_stress",
+                "r4_03": "adequately_powered_hte",
+                "r4_04": "partial_id_stress",
+                "r4_05": "adequately_powered_hte",
             }
             lid_probe = str((extra_meta or {}).get("law_id") or study.study_id).lower()
             for pfx, reg_lbl in _predeclared_prefixes.items():
@@ -563,6 +577,17 @@ def _extract_record(
                     break
             if hte_power_regime is None:
                 hte_power_regime = "unclassified"
+
+    query_cate_mean_pred: float | None = None
+    query_cate_mean_true: float | None = None
+    query_cate_mean_bias: float | None = None
+    if not abstained:
+        cp_arr = np.asarray(pred.cate, dtype=np.float64)
+        ct_arr = np.asarray(truth.cate_q, dtype=np.float64)
+        if cp_arr.size > 0 and ct_arr.size == cp_arr.size and np.all(np.isfinite(cp_arr)) and np.all(np.isfinite(ct_arr)):
+            query_cate_mean_pred = float(np.mean(cp_arr))
+            query_cate_mean_true = float(np.mean(ct_arr))
+            query_cate_mean_bias = float(query_cate_mean_pred - query_cate_mean_true)
 
     rec: dict[str, Any] = {
         "study_id": study.study_id,
@@ -607,6 +632,9 @@ def _extract_record(
         "pehe": pehe,
         "flat_pehe": flat_pehe,
         "centered_pehe": centered_pehe,
+        "query_cate_mean_pred": query_cate_mean_pred,
+        "query_cate_mean_true": query_cate_mean_true,
+        "query_cate_mean_bias": query_cate_mean_bias,
         "het_skill": het_skill,
         "cate_r2": cate_r2,
         "qini_ratio": qini_ratio,
@@ -697,6 +725,7 @@ _KNOWN_STANDARD_SUITES = (
     "adv_r2_dev",
     "adv_power_dev",
     "adv_r3_dev",
+    "adv_r4_dev",
 )
 
 
@@ -769,6 +798,7 @@ def run_hnscc01_t2_numkm(seed: int = 0, mil_inner_folds: int = 3) -> dict[str, A
         _log_row(rec)
     return {
         "suite": "hnscc01_t2_numkm",
+        "plan_version": _STANDARD_PLAN_VERSION,
         "code_provenance": prov,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "mil_inner_folds": int(mil_inner_folds),
@@ -837,6 +867,7 @@ def run_oci_other4(seed: int = 0, n_ctx_val: int = 800, mil_inner_folds: int = 3
 
     return {
         "suite": "oci_other4",
+        "plan_version": _STANDARD_PLAN_VERSION,
         "code_provenance": prov,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "n_ctx_val": int(n_ctx_val),
@@ -928,6 +959,7 @@ def run_bench_multimodal(seed: int = 0, mil_inner_folds: int = 3) -> dict[str, A
 
     return {
         "suite": "bench_multimodal",
+        "plan_version": _STANDARD_PLAN_VERSION,
         "code_provenance": prov,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "mil_inner_folds": int(mil_inner_folds),
@@ -1056,6 +1088,21 @@ def run_adv_r3_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) ->
     return _run_adv_dev_laws(
         "adv_r3_dev",
         get_adversarial_healthcare_r3_dev_laws(),
+        seed=seed,
+        mil_inner_folds=mil_inner_folds,
+        n_draws=n_draws,
+    )
+
+
+def run_adv_r4_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) -> dict[str, Any]:
+    """Evaluate strictly DEV split of Round 4 Generalization & Support-Stress Companion (NEVER sealed_eval!)."""
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import (
+        get_adversarial_healthcare_r4_dev_laws,
+    )
+
+    return _run_adv_dev_laws(
+        "adv_r4_dev",
+        get_adversarial_healthcare_r4_dev_laws(),
         seed=seed,
         mil_inner_folds=mil_inner_folds,
         n_draws=n_draws,
@@ -1218,6 +1265,19 @@ def build_expected_roster_and_digests_for_suite(
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
+    elif suite == "adv_r4_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import (
+            get_adversarial_healthcare_r4_dev_laws,
+        )
+
+        for law in get_adversarial_healthcare_r4_dev_laws():
+            for d in range(int(n_draws)):
+                st, _ = law.sample_draw(d)
+                if include_digests_compute:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
     if include_digests and digests:
         _CANONICAL_DIGEST_CACHE[cache_k] = dict(digests)
     return keys, digests
@@ -1269,17 +1329,116 @@ def _validate_and_sig_provenance(prov: Mapping[str, Any] | None, *, context: str
     )
 
 
+_HEX64_RE = __import__("re").compile(r"^[0-9a-f]{64}$")
+
+
+def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
+    """Return canonical estimator_config expectations bound to a named standard method (F49-5)."""
+    m = str(method or "").strip()
+    if m == "v35_default":
+        return {
+            "variant": "v35_default",
+            "use_neural_mil": False,
+            "mil_mode": None,
+            "mil_inner_folds": None,
+            "mil_replace_note_embedder": False,
+            "use_neural_text_effective": True,
+        }
+    if m.startswith("v35_mil_t1_sl_repr_m"):
+        try:
+            mf = int(m.rsplit("_m", 1)[1])
+        except ValueError:
+            return None
+        return {
+            "variant": "v35_mil_t1_sl_repr",
+            "use_neural_mil": True,
+            "mil_mode": "tier1_frozen",
+            "mil_integration_mode": "superlearner_repr",
+            "mil_inner_folds": mf,
+            "mil_replace_note_embedder": False,
+            "use_neural_text_effective": True,
+        }
+    if m.startswith("v35_mil_t1_sl_m"):
+        try:
+            mf = int(m.rsplit("_m", 1)[1])
+        except ValueError:
+            return None
+        return {
+            "variant": "v35_mil_t1_sl",
+            "use_neural_mil": True,
+            "mil_mode": "tier1_frozen",
+            "mil_integration_mode": "superlearner",
+            "mil_inner_folds": mf,
+            "mil_replace_note_embedder": False,
+            "use_neural_text_effective": True,
+        }
+    if m.startswith("v35_mil_t1_numkm_m"):
+        try:
+            mf = int(m.rsplit("_m", 1)[1])
+        except ValueError:
+            return None
+        return {
+            "variant": "v35_mil_t1_numkm",
+            "use_neural_mil": True,
+            "mil_mode": "tier1_frozen",
+            "mil_integration_mode": "concat_legacy",
+            "mil_inner_folds": mf,
+            "mil_replace_note_embedder": True,
+            "use_neural_text_effective": False,
+        }
+    if m.startswith("v35_mil_t2_frozen0_numkm_m"):
+        try:
+            mf = int(m.rsplit("_m", 1)[1])
+        except ValueError:
+            return None
+        return {
+            "variant": "v35_mil_t2_frozen0_numkm",
+            "use_neural_mil": True,
+            "mil_mode": "tier2_unfrozen",
+            "mil_integration_mode": "concat_legacy",
+            "mil_inner_folds": mf,
+            "mil_unfreeze_layers": 0,
+            "mil_replace_note_embedder": True,
+            "use_neural_text_effective": False,
+        }
+    if m.startswith("v35_mil_t2_numkm_m"):
+        try:
+            mf = int(m.rsplit("_m", 1)[1])
+        except ValueError:
+            return None
+        return {
+            "variant": "v35_mil_t2_numkm",
+            "use_neural_mil": True,
+            "mil_mode": "tier2_unfrozen",
+            "mil_integration_mode": "concat_legacy",
+            "mil_inner_folds": mf,
+            "mil_unfreeze_layers": 6,
+            "mil_replace_note_embedder": True,
+            "use_neural_text_effective": False,
+        }
+    return None
+
+
 def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[str]:
-    """Validate that a merged record carries a complete prediction or explicit abstention payload."""
+    """Validate that a merged record carries a complete, method-bound, numerically valid payload (F49-5)."""
     errs: list[str] = []
     if not isinstance(rec.get("abstained"), bool):
         errs.append(f"missing_bool_abstained:{context}")
         return errs
     pred_sha = rec.get("prediction_sha256")
-    if not isinstance(pred_sha, str) or len(pred_sha.strip()) < 16:
-        errs.append(f"missing_prediction_sha256:{context}")
-    if not isinstance(rec.get("estimator_config"), Mapping) or not rec["estimator_config"]:
+    if not isinstance(pred_sha, str) or not _HEX64_RE.match(pred_sha.strip().lower()):
+        errs.append(f"invalid_prediction_sha256:{context}")
+    cfg = rec.get("estimator_config")
+    if not isinstance(cfg, Mapping) or not cfg:
         errs.append(f"missing_estimator_config:{context}")
+    else:
+        exp_cfg = _expected_config_fields_for_method(str(rec.get("method", "")))
+        if exp_cfg is not None:
+            for ck, cv in exp_cfg.items():
+                if ck not in cfg:
+                    errs.append(f"missing_method_config_key_{ck}:{context}")
+                elif cfg.get(ck) != cv:
+                    errs.append(f"method_config_mismatch_{ck}={cfg.get(ck)!r}_expected_{cv!r}:{context}")
     if rec["abstained"]:
         reason = rec.get("abstention_reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -1289,13 +1448,24 @@ def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[st
             isinstance(mb, (list, tuple))
             and len(mb) == 2
             and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in mb)
+            and float(mb[0]) <= float(mb[1]) + 1e-9
         ):
             errs.append(f"missing_valid_manski_ate_bound:{context}")
     else:
+        nums: dict[str, float] = {}
         for req_num in ("ate_pred", "ate_se", "ate_ci_low", "ate_ci_high"):
             val = rec.get(req_num)
-            if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
                 errs.append(f"missing_finite_{req_num}:{context}")
+            else:
+                nums[req_num] = float(val)
+        if len(nums) == 4:
+            if nums["ate_se"] < 0.0:
+                errs.append(f"negative_ate_se:{context}")
+            if nums["ate_ci_low"] > nums["ate_ci_high"] + 1e-9:
+                errs.append(f"inverted_ate_ci:{context}")
+            if not (nums["ate_ci_low"] - 1e-9 <= nums["ate_pred"] <= nums["ate_ci_high"] + 1e-9):
+                errs.append(f"ate_pred_outside_ci:{context}")
     return errs
 
 
@@ -1320,6 +1490,7 @@ def merge_parts(
     suite_params: dict[str, dict[str, int]] = {}
     part_suites_declared: set[str] = set()
     payload_errors: list[str] = []
+    plan_errors: list[str] = []
 
     for p in part_paths:
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -1332,6 +1503,16 @@ def merge_parts(
                 seen_prov_sigs.add(sig)
                 run_provs.append(part_prov)
         st_name = str(data.get("suite") or "")
+        part_plan = data.get("plan_version")
+        if st_name in _KNOWN_STANDARD_SUITES:
+            if part_plan != _STANDARD_PLAN_VERSION:
+                plan_errors.append(
+                    f"plan_version_mismatch:{p.name}:got={part_plan!r},expected={_STANDARD_PLAN_VERSION!r}"
+                )
+        elif part_plan is not None and part_plan != _STANDARD_PLAN_VERSION:
+            plan_errors.append(
+                f"plan_version_mismatch:{p.name}:got={part_plan!r},expected={_STANDARD_PLAN_VERSION!r}"
+            )
         if st_name:
             part_suites_declared.add(st_name)
             sp_cur = suite_params.setdefault(st_name, {})
@@ -1391,6 +1572,12 @@ def merge_parts(
 
     if len(revisions) > 1 and not allow_mixed_revisions:
         raise ValueError(f"Refusing to merge mixed code/encoder/manifest provenance ({len(revisions)} distinct signatures)")
+
+    if plan_errors and not allow_incomplete:
+        raise ValueError(
+            f"Refusing to certify merge with {len(plan_errors)} plan_version mismatch(es), "
+            f"e.g. {plan_errors[:4]}"
+        )
 
     if payload_errors and not allow_incomplete:
         raise ValueError(
@@ -1454,8 +1641,19 @@ def merge_parts(
         )
 
     expected_digests: dict[tuple[str, int, str], str] = dict(reconstructed_digests)
+    custom_override_used = False
     if expected_digests_override is not None:
-        expected_digests.update({tuple(k): str(v) for k, v in expected_digests_override.items()})
+        for ok_k, ok_v in expected_digests_override.items():
+            tk = tuple(ok_k)
+            sv = str(ok_v)
+            if tk in reconstructed_digests and reconstructed_digests[tk] != sv:
+                raise ValueError(
+                    f"Conflicting expected_digests_override for canonical key {tk}: "
+                    f"override={sv}, canonical={reconstructed_digests[tk]}"
+                )
+            if tk not in reconstructed_digests:
+                custom_override_used = True
+            expected_digests[tk] = sv  # type: ignore[index]
 
     canonical_digest_mismatches: list[list[Any]] = []
     unverified_digest_keys: list[list[Any]] = []
@@ -1479,6 +1677,7 @@ def merge_parts(
             )
 
     provenance_verified = bool(len(revisions) == 1)
+    plan_verified = bool(len(plan_errors) == 0)
     digests_verified = bool(
         verify_canonical_digests
         and len(merged_records) > 0
@@ -1487,10 +1686,19 @@ def merge_parts(
     )
     payloads_verified = bool(len(merged_records) > 0 and len(payload_errors) == 0)
     roster_verified = bool(len(exp_set) > 0 and len(missing_keys) == 0 and len(unexpected_keys) == 0)
-    roster_complete = bool(roster_verified and provenance_verified and digests_verified and payloads_verified)
+    roster_complete = bool(
+        roster_verified
+        and provenance_verified
+        and plan_verified
+        and digests_verified
+        and payloads_verified
+        and (not custom_override_used)
+    )
 
     if roster_complete:
         status_str = "complete"
+    elif custom_override_used and roster_verified and provenance_verified and plan_verified and digests_verified and payloads_verified:
+        status_str = "custom_override"
     elif allow_incomplete:
         status_str = "incomplete_recovery"
     else:
@@ -1508,11 +1716,14 @@ def merge_parts(
             "roster_complete": bool(roster_complete),
             "roster_verified": bool(roster_verified),
             "provenance_verified": bool(provenance_verified),
+            "plan_verified": bool(plan_verified),
             "digests_verified": bool(digests_verified),
             "payloads_verified": bool(payloads_verified),
+            "custom_override_used": bool(custom_override_used),
             "checks_run": [
                 "provenance_consistency",
-                "record_payload_validity",
+                "plan_version_verification",
+                "record_payload_and_method_binding_validity",
                 "suite_and_roster_completeness",
                 "canonical_input_digest_verification" if verify_canonical_digests else "canonical_input_digest_skipped",
             ],
@@ -1521,6 +1732,7 @@ def merge_parts(
             "unexpected_keys": [list(x) for x in unexpected_keys],
             "canonical_digest_mismatches": canonical_digest_mismatches,
             "unverified_digest_keys": unverified_digest_keys,
+            "plan_errors": plan_errors,
             "payload_errors": payload_errors,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "run_provenance": run_provs[0] if len(run_provs) == 1 else run_provs,
@@ -1582,6 +1794,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_adv_power_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
     elif args.suite == "adv_r3_dev":
         res = run_adv_r3_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
+    elif args.suite == "adv_r4_dev":
+        res = run_adv_r4_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
     else:
         raise SystemExit("Must pass either --suite or --merge")
 

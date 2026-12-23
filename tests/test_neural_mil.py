@@ -995,7 +995,11 @@ def test_mil_astra_8cbc0ed6_a8c4_aligned_subsplits_all_4_stages_m2_m3_m5() -> No
                 assert stg in p0 and stg in p1
                 mil_keys = [k for k in p0[stg] if "mil" in k]
                 assert mil_keys, f"Expected MIL candidate in {stg}"
-                for k in (p0[stg] if stg != "stage6" else mil_keys):
+                # F49-3 (Astra 4915faa0 §5.1): assert exact 0.0 across ALL candidates in Stage 6 too (no exemption!)
+                if stg == "stage6":
+                    for req_k in ("b_arm_mid", "b_block", "b_sparse", "b_pair_spline", "b_lgb", "b_mil"):
+                        assert req_k in p0[stg], f"Missing Stage 6 candidate {req_k}"
+                for k in p0[stg]:
                     raw_d = float(np.max(np.abs(p0[stg][k] - p1[stg][k])))
                     cen_d = float(np.max(np.abs((p0[stg][k] - p0[stg][k].mean()) - (p1[stg][k] - p1[stg][k].mean()))))
                     assert raw_d == 0.0 and cen_d == 0.0, f"Leak in {int_mode} M_in={n_in} {stg}.{k}: raw={raw_d}, cen={cen_d}"
@@ -1080,6 +1084,89 @@ def test_mil_inner_sub_tr_means_binary_scale_parity_m5() -> None:
     c_syn = float(np.mean(z_syn[:, nm_syn.index("mil__eff_cate")]))
     d_syn = float(np.mean(z_syn[:, nm_syn.index("mil__eff_delta")]))
     assert d_syn == pytest.approx(4.0) and 0.5 < c_syn < 1.0
+
+
+def test_mil_astra_4915faa0_f49_3_stage6_all_candidates_continuous_rmst_and_het() -> None:
+    """Astra 4915faa0 §5.1 (F49-3): Exact 0.0 raw & centered s_va isolation across ALL 6 Stage 6 candidates
+    for continuous (both constant & het midpoint paths) and RMST outcomes (zero loc_mj/sc_mj or nuisance leak).
+    """
+    import dataclasses
+    import sys
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as uv
+
+    class _Stop(Exception):
+        pass
+
+    for out_type in ("continuous", "rmst"):
+        st = _make_synthetic_note_study(150, 8, out_type, 29 if out_type == "continuous" else 31)
+        tr = np.where(uv._swap_symmetric_folds(st.A_ctx, 3, seed=17) != 0)[0]
+        in_f = uv._swap_symmetric_folds(st.A_ctx[tr], 3, seed=101)
+        itr0 = np.where(in_f != 0)[0]
+        sf_expect = in_f[itr0]
+        idx = sf_expect == 1
+        sva_global = tr[itr0[idx]]
+
+        def _capture(alter: bool) -> dict[str, np.ndarray]:
+            st_use = st
+            if alter:
+                if out_type == "continuous":
+                    y_new = st.Y_ctx.copy()
+                    y_new[sva_global] = y_new[sva_global] + 3.5
+                    st_use = dataclasses.replace(st, Y_ctx=y_new)
+                else:
+                    t_new = st.event_time_ctx.copy()
+                    e_new = st.event_indicator_ctx.copy()
+                    t_new[sva_global] = np.clip(1.05 - t_new[sva_global], 0.05, 1.0)
+                    e_new[sva_global] = np.where(t_new[sva_global] >= 1.0 - 1e-12, 0, 1 - e_new[sva_global]).astype(np.int8)
+                    st_use = dataclasses.replace(st, Y_ctx=t_new, event_time_ctx=t_new, event_indicator_ctx=e_new)
+
+            caps: dict[str, np.ndarray] = {}
+            orig_smc = uv._solve_simplex_mse_core
+
+            def _hook_smc(*a, **kw):
+                d = sys._getframe(1).f_locals
+                if "mj_oof" in d and int(d.get("mi", -1)) == 0:
+                    assert np.array_equal(d["sf_m"], sf_expect)
+                    for k, v in d["mj_oof"].items():
+                        caps[k] = v[idx].copy()
+                    raise _Stop
+                return orig_smc(*a, **kw)
+
+            def _first(jobs, **kw):
+                uv._fit_outer_fold_universe(**jobs[0])
+
+            est = UnifiedCausalPipelineV35(
+                n_folds=3,
+                n_fold_jobs=1,
+                use_neural_text=False,
+                use_neural_numeric=False,
+                use_neural_mil=True,
+                mil_encode_fn=_toy_chunk_encoder,
+                mil_max_epochs_tier1=4,
+                neural_device="cpu",
+                mil_inner_folds=3,
+                mil_integration_mode="superlearner",
+            )
+            with (
+                patch.object(uv, "_solve_simplex_mse_core", _hook_smc),
+                patch.object(uv, "_execute_outer_fold_universes", _first),
+            ):
+                try:
+                    est.fit_predict(st_use, seed=0)
+                except _Stop:
+                    pass
+            return caps
+
+        p0, p1 = _capture(False), _capture(True)
+        assert p0 and set(p0.keys()) == set(p1.keys())
+        for req_k in ("b_arm_mid", "b_block", "b_sparse", "b_pair_spline", "b_lgb", "b_mil"):
+            assert req_k in p0, f"Missing Stage 6 candidate {req_k} for {out_type}"
+        for k in p0:
+            raw_d = float(np.max(np.abs(p0[k] - p1[k])))
+            cen_d = float(np.max(np.abs((p0[k] - p0[k].mean()) - (p1[k] - p1[k].mean()))))
+            assert raw_d == 0.0 and cen_d == 0.0, f"Stage 6 F49-3 leak ({out_type}.{k}): raw={raw_d}, cen={cen_d}"
+
 
 
 

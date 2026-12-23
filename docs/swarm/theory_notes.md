@@ -272,6 +272,39 @@ Distinguish **Regime I** ($h_r(X_t)$ also has nonzero marginal signal in $e$, $\
 4. **§3 (`r2_04` Shared Non-Neural Estimator):**
    - Notice why `m_lgb_d5` and `m_lgb_pool` (`unified_v3.py:7250, 7483`) didn't move `neural=False` `r2_04`: both STILL receive `max_cols=32` hard-screened by 1D+2-way scores (`include_3way=False` at `L7427`), dropping zero-marginal 3-way factor `X1` before depth-5 trees can split on it! Passing a wider compact matrix (e.g., all `manual` + top compact cols up to `96–128`, gated by inner-CV simplex against the 32-col models so high-dim pure noise stays protected!) directly addresses the screening bottleneck without any `r2_04`-specific hack.
 
+---
+
+## Memo #5 — Theory Triage & Formal Precision Correction After Astra `4915faa0` Audit (`2026-12-23`)
+
+### 1. Formal Precision Correction to Memo #4 §1.1 (Astra §6.2 — Accepted Immediately)
+- Memo #4 overstated that $w_{\text{mil}}(0) = 0$ matches the unrestricted stratified oracle **"if and only if"** the $M=0$ base library contains an explicit constant anchor.
+- **Astra's exact counterexample:** If the base candidate already equals $T = 0.5 + 0.2X$, then $w_{\text{mil}}^*(0) = 0$ (any $w > 0$ adds $0.04w^2$) with no constant in the base library.
+- **Exact Necessary vs Sufficient Conditions:**
+  - **Necessary & sufficient (for a fixed base ensemble $\hat f_{\text{base}}$ and target $T$):**
+    $$w_{\text{mil}}^*(0) = 0 \iff E\!\big[(\hat f_{\text{base}} - T)(c_\varnothing - \hat f_{\text{base}}) \mid M=0\big] \ge 0$$
+    (KKT boundary directional inequality — does NOT require equality to zero!).
+  - **Sufficient (distribution-free across arbitrary overfit base libraries):** The **actual sentinel prediction $c_\varnothing$** lies in the feasible convex hull of the $M=0$ base library (in which case $\hat f_{\text{base}}^*$ already satisfies the KKT directional inequality above against $c_\varnothing$). Even then, finite-sample stratified estimation incurs extra variance vs pooled weights and must be validated empirically rather than assumed dominant.
+
+### 2. Core Statistical Diagnosis of Astra `4915faa0` Findings
+1. **§1.1 Positivity (`jittered 3-bit`, `4-bit conjunction`, `4-bit parity + 3 bits`, `unified_v3.py:11551, 11644, 11737`):**
+   - Two distinct repairable bugs + one fundamental computational limit:
+     - *Bug A (Jittered 3-bit):* Continuous fallback tree has `max_depth=2` (cannot express a 3-way conjunction, which requires depth $\ge 3$!). Fix: honest OOF-confirmed `max_depth=3, 4` threshold trees.
+     - *Bug B (4-bit conjunction `32/512`):* `L11737` requires smoothed `mean_e_c >= 0.75/0.85/0.88`, allowing an underfit propensity model to veto an overwhelming empirical zero-arm cell (`32 vs 0`, exact Fisher $p \sim 10^{-11}$)! Fix: decouple **observed empirical support** from **modeled propensity support** (flag materially empty arms via honest OOF confirmation / empirical zero-arm tests against a positivity floor $e_{\min}$ even when smoothed `e_oof` disagrees), and allow caller-supplied prespecified clinical strata.
+     - *Fundamental limit (`4-bit parity + 3 nuisance bits`):* Hidden $k$-bit XOR among $d$ irrelevant bits is the $k$-junta/LPN problem (SQ lower bound $\Omega(d^k)$). Never treat non-detection as a positivity certificate; report `observed_support`, `modeled_support`, and `unassessed_fine_partition_warning` (e.g., when `excluded_small_cell_mass` is large) separately.
+2. **§1.2 RMST Follow-Up Support (`0.76 H` / `0.85 H` discarded by `0.75 H` cliff, `unified_v3.py:4083, 4161, 4357`):**
+   - Hardcoded `t_cens_max < 0.75 * H` (and tree collector `tc_max < 0.78`) discarded a discovered `39/39` zero-risk-set stratum whose unidentified tail shifts ATE by `-18.66d` (outside reported `[-10.37, +9.99]`) and query CATE by `-83.95d`!
+   - **Repair:** Make **unidentified-tail materiality** (`arm_unid_impact` AND query-stratum tail width under `n_risk == 0, G_KM == 0`) decisive across the entire horizon `< 1.0 * H` (remove the arbitrary `0.75 H` cliff), calibrate empirical vs smooth-censoring false-abstention tradeoffs across `(c_time, subgroup_size, event_rate)` directly using survival-curve $G_{\text{KM}}$ bounds (not event-free conditional fractions which conflate early deaths with $1 - G(H^-)$, and drop the uniform-time binomial fallback when `n_rest_tot < 10`), and remove the inaccurate "exact finite-sample valid" comment.
+3. **§5.1 Stage 6 Midpoint Internal Validation Contamination (`unified_v3.py:8628, 9455, 9654, 10265, 10281`):**
+   - `b_mil` passed `0.0`, while all 5 other candidates leaked `s_va` outcomes via two mechanisms: (i) `ym_raw_m` subtracted `ate_raw` estimated over `s_tr U s_va` (`b_block/b_sparse/b_pair_spline/b_lgb: 0.011–0.014 -> 0.0` when fixed), and (ii) `b_arm_mid` used Stage 3 `mu_mj_out` where half $A$'s weight $w_B$ saw models trained on $A$ (`0.0787`).
+   - **Exact repair:** Inside Stage 6's `(s_tr, s_va)` loop, compute `ym_s_tr` using `s_tr`-only `ate_s_tr` (and `s_tr`-only `tau_s_tr` on het path), and compute `mj_oof["b_arm_mid"][s_va]` strictly from `s_tr`-only arm models (`0.5*(sn["mu0_va"] + sn["mu1_va"])`, already cached in Stage 5!). Test ALL 6 candidates on both constant & het paths across `M_in in {2, 3, 5}`.
+4. **§4.1 & §4.2 Survival Precision & `adv05` Oracle Decomposition:**
+   - **Exact horizon endpoint convention (`t == H, ev == 1`):** For $\text{RMST}(H) = \int_0^H S(u)\,du$, any event at $t \ge H$ contributes full survival $H$ and does not affect $S(u)$ on $[0, H)$. Unify `t >= 1.0 - 1e-12 -> ev = 0` at `L11016`, `L5114`, `L5347`, and unify CV vs refit Poisson bin construction.
+   - **`adv05` oracle revelation (§4.2):** Exact continuous oracle AIPCW on `adv05` is `-1.04 ± 11.02d` (draw 0) and `-6.63 ± 11.68d` (draw 1) vs `+10.50d` truth (12-draw oracle mean `+7.25`, SD `13.19`), proving 2 draws conflated large negative sampling noise with estimation bias — multi-draw paired RMST evaluation (`>= 10` draws) is mandatory!
+5. **§2.1 & §2.2 MIL Opt-In Verdict & General Confounded-Null Mechanism (`r2_04`, `r3_02`, `lawT2`):**
+   - Across 46 matched released synthetic draws, `SL` (`4W/37T/5L`, median `+0.008%`, `m_mil` median weight `0.0000`) and `SL+repr` (`5W/31T/10L`, median `+0.186%`) confirm **MIL must remain opt-in** (and future MIL evaluations must separate fixed-gate vs gate-flipping PEHE effects, plus log signed query mean error per §3.2!).
+   - On `r2_04` / `r3_02` (true interaction: `manual × longitudinal pain slope × late text`, NOT `tab_01 * tab_03 * text`) and `lawT2`, **greedy 1D trees** + **64d kernels** + **top-16 1D/2-way pre-filtered 3-way scans** systematically miss pure zero-marginal 3-way factors. General, non-generator-specific candidates to test: (a) **asymmetric 3-way scan** inside `e_pair_spline`/`m_ps_pool` (`i` over all `d_s <= 32` compact cols × `(j, k)` over top-12 scored cols, ~2,100 triples with full Bonferroni!), and (b) **deeper randomized ExtraTrees (`max_depth=10, n_estimators=80`)** whose random thresholds split zero-marginal factors at depth 1 (unlike greedy LGB!).
+
+
 
 
 

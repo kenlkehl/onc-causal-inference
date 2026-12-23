@@ -3960,6 +3960,7 @@ def _check_conditional_rmst_support_and_bounds(
     min_at_risk_h: int = 5,
     seed: int = 0,
     block_slices: Sequence[tuple[str, int, int]] | None = None,
+    prespecified_strata: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """V3.4 marginal + covariate-conditional RMST follow-up support check and standardized bounds.
 
@@ -4049,6 +4050,8 @@ def _check_conditional_rmst_support_and_bounds(
             p_arm_cens_ef: float,
             t_cens_arm_sorted: np.ndarray,
             n_strata_tested: int,
+            ta_rest: np.ndarray | None = None,
+            eva_rest: np.ndarray | None = None,
             min_n_ef: int = 8,
         ) -> None:
             nonlocal conditional_failed, worst_observed_stratum, worst_observed_key
@@ -4058,9 +4061,11 @@ def _check_conditional_rmst_support_and_bounds(
             is_cens_l = (eva_sub == 0) & (ta_sub < 1.0 - 1e-12)
             n_cens_l = int(np.sum(is_cens_l))
             n_risk_l = int(np.sum(ta_sub >= 1.0 - 1e-12))
-            # Evaluate censoring support in the EVOLVING EVENT-FREE RISK SET (subjects who did
-            # not fail prior to H), distinguishing exhaustion by observed events from complete
-            # loss of remaining follow-up after early events.
+            # Event-free risk-set counts (subjects who did not fail prior to H). Note that
+            # conditioning on being event-free excludes earlier deaths, so n_cens_l / n_ef_l
+            # is an empirical event-free censoring ratio rather than 1 - G(H-); g_l below is
+            # the proper Kaplan-Meier censoring survival estimate G_KM(H-) treating events as
+            # competing censoring of C.
             n_ef_l = n_cens_l + n_risk_l
             if n_ef_l < min_n_ef or n_cens_l == 0:
                 return
@@ -4079,34 +4084,62 @@ def _check_conditional_rmst_support_and_bounds(
             p_null = min(max(float(p_arm_cens_ef), 1e-4), 0.85)
             p_bonf = float(max(1, n_strata_tested)) * float(sp_stats.binom.sf(n_cens_l - 1, n_ef_l, p_null))
 
-            # Nonparametric complement-Fisher test at the 95th-percentile censoring time of the
-            # subgroup (non-self-contaminated against arm \ stratum, immune to 1-2 boundary-jitter
-            # OOF outliers, exact finite-sample valid under smooth censoring without a wall).
-            is_fixed_stratum = source.startswith("1d_col") or source == "joint_lowcard_cell"
+            # Rest-of-arm censoring survival G_KM,rest(H-) and arm-relative censoring concentration
+            # Fisher diagnostic (non-parametric; zero Uniform-[0, H] time distribution assumption!).
+            if ta_rest is not None and eva_rest is not None and len(ta_rest) > 0:
+                _, _, g_rest, _ = _compute_sharp_rmst_bounds(ta_rest, eva_rest, horizon=H)
+                n_cens_rest = int(np.sum((eva_rest == 0) & (ta_rest < 1.0 - 1e-12)))
+                n_risk_rest = int(np.sum(ta_rest >= 1.0 - 1e-12))
+            else:
+                n_cens_rest = max(0, len(t_cens_arm_sorted) - n_cens_l)
+                n_ef_rest_est = max(0, int(round(float(len(t_cens_arm_sorted)) / max(float(p_arm_cens_ef), 1e-6))) - n_ef_l)
+                n_risk_rest = max(0, n_ef_rest_est - n_cens_rest)
+                g_rest = float(n_risk_rest) / float(max(n_cens_rest + n_risk_rest, 1))
+            if (n_cens_rest + n_risk_rest) > 0:
+                p_cens_fish_raw = float(
+                    sp_stats.fisher_exact([[n_cens_l, n_risk_l], [n_cens_rest, n_risk_rest]], alternative="greater").pvalue
+                )
+            else:
+                p_cens_fish_raw = 1.0
+            p_cens_fish_bonf = float(max(1, n_strata_tested)) * p_cens_fish_raw
+
+            # Heuristic complement-Fisher timing diagnostic at the subgroup's data-adaptive q95
+            # censoring time (NOT an exact finite-sample calibrated p-value; only computed when
+            # at least 10 outside-subgroup censoring times exist — no Uniform-[0, H] fallback!).
+            is_fixed_stratum = (
+                source.startswith("1d_col")
+                or source == "joint_lowcard_cell"
+                or source == "prespecified_stratum"
+            )
             n_arm_le = int(np.searchsorted(t_cens_arm_sorted, t_wall_norm + 1e-12, side="right"))
             n_in_le = int(np.sum(t_cens_l_sorted <= t_wall_norm + 1e-12))
             n_in_gt = n_cens_l - n_in_le
             n_rest_tot = max(0, len(t_cens_arm_sorted) - n_cens_l)
             n_rest_le = max(0, min(n_rest_tot, n_arm_le - n_in_le))
             n_rest_gt = max(0, n_rest_tot - n_rest_le)
-            if n_rest_tot >= 10:
+            has_wall_ref = n_rest_tot >= 10
+            if has_wall_ref:
                 p_wall_raw = float(
                     sp_stats.fisher_exact([[n_in_le, n_in_gt], [n_rest_le, n_rest_gt]], alternative="greater").pvalue
                 )
+                p_wall_bonf: float | None = float(max(1, n_strata_tested)) * p_wall_raw
             else:
-                p_wall_raw = float(
-                    sp_stats.binom.sf(n_in_le - 1, n_cens_l, min(max(t_wall_norm, 1e-4), 0.999))
-                )
-            p_wall_bonf = float(max(1, n_strata_tested)) * p_wall_raw
+                p_wall_bonf = None
+
             mk_arm_impact = (float(n_l) / float(max(n_arm_total, 1))) * mk_tail_w
+            # Administrative censoring wall across ALL (0, H) without an arbitrary 0.75*H cliff
+            # (Astra 4915faa0 §1.2 / F49-2): requires material unobserved tail impact >= 1.5% H.
             admin_wall_hit = bool(
                 (not is_fixed_stratum)
                 and n_ef_l >= 24
                 and n_cens_l >= int(math.ceil(0.90 * n_ef_l))
                 and g_l < 0.15
-                and t_wall_l < 0.75 * H
+                and t_wall_l < 0.96 * H
                 and p_bonf < 0.002
-                and p_wall_bonf < 0.002
+                and (
+                    (has_wall_ref and p_wall_bonf is not None and p_wall_bonf < 0.002)
+                    or ((not has_wall_ref) and p_cens_fish_bonf < 1e-5 and g_rest >= 0.50)
+                )
                 and mk_tail_w >= 0.02 * H
                 and mk_arm_impact >= 0.015 * H
             )
@@ -4122,7 +4155,7 @@ def _check_conditional_rmst_support_and_bounds(
             obs_key = (
                 round(float(mk_arm_impact), 6),
                 -round(float(g_l), 6),
-                -round(min(float(p_wall_bonf), 1.0), 9),
+                -round(min(float(p_wall_bonf) if p_wall_bonf is not None else float(p_cens_fish_bonf), 1.0), 9),
                 n_cens_l,
             )
             if worst_observed_key is None or obs_key > worst_observed_key:
@@ -4135,41 +4168,66 @@ def _check_conditional_rmst_support_and_bounds(
                     "n_cens_oof": n_cens_l,
                     "n_at_risk_h_oof": n_risk_l,
                     "g_km_h_minus_oof": float(g_l),
+                    "g_km_h_minus_rest": float(g_rest),
                     "t_max_supported": t_max_l,
                     "t_cens_max_supported": t_cens_max_l,
                     "unidentified_rmst_width": max(km_tail_w, mk_tail_w),
                     "unidentified_arm_rmst_impact": mk_arm_impact,
                     "pop_weight": float(n_l) / float(max(n, 1)),
-                    "p_bonf": float(p_bonf),
-                    "p_wall_bonf": float(p_wall_bonf),
+                    "p_bonf_diag": float(p_bonf),
+                    "p_wall_bonf_diag": None if p_wall_bonf is None else float(p_wall_bonf),
+                    "p_cens_fisher_bonf_diag": float(p_cens_fish_bonf),
                 }
 
             if tail_width_l < 0.02 * H or arm_unid_impact < 0.005 * H:
                 return
 
             if is_fixed_stratum:
-                # Prespecified materiality-backed exhaustion for exact discrete strata (Astra 2026-12-22 §4.2):
-                # complete withdrawal before 0.90*H whose unobserved-tail arm-RMST span alone is
-                # >= 1.5% of horizon (>= 6 event-free rows) invalidates point CI claims.
+                # Prespecified / fixed discrete strata: complete withdrawal prior to H whose
+                # unobserved-tail arm-RMST span alone is >= 1.5% of horizon (>= 6 event-free rows)
+                # invalidates point-identified CI claims regardless of cutoff fraction in (0, H).
                 direct_exhausted = bool(
                     n_risk_l == 0
                     and n_cens_l == n_ef_l
                     and n_ef_l >= 6
-                    and t_max_l < 0.90 * H
+                    and t_max_l < 0.98 * H
                     and arm_unid_impact >= 0.015 * H
                 )
             else:
+                # Learned OOF strata (Astra 4915faa0 §1.2 / F49-2): NO arbitrary 0.75*H cliff!
+                # Complete empirical risk-set exhaustion (n_risk_l == 0, g_l < 0.03) with material
+                # unidentified-tail impact on arm RMST is decisive across ALL (0, 0.98*H) whenever
+                # supported by timing separation (when outside censors >= 10), strong localized
+                # censoring concentration vs rest of arm (g_rest >= 0.50, impact >= 2.5% H), or
+                # large-stratum risk-set exhaustion.
                 p_g_floor_dir = float(max(1, n_strata_tested)) * float(
-                    sp_stats.binom.sf(n_cens_l - 1, n_ef_l, 0.92)
+                    sp_stats.binom.sf(n_cens_l - 1, n_ef_l, 0.88)
                 )
                 direct_exhausted = bool(
                     n_risk_l == 0
                     and n_cens_l == n_ef_l
                     and n_ef_l >= 16
                     and g_l < max(2.5 * g_min_threshold, 0.08)
-                    and t_cens_max_l < 0.75 * H
+                    and t_cens_max_l < 0.98 * H
                     and arm_unid_impact >= 0.015 * H
-                    and (p_wall_bonf < 0.01 or (p_bonf < 0.002 and p_g_floor_dir < 0.05))
+                    and (
+                        (has_wall_ref and p_wall_bonf is not None and p_wall_bonf < 0.01)
+                        or (
+                            (not has_wall_ref)
+                            and n_ef_l >= 20
+                            and arm_unid_impact >= 0.025 * H
+                            and p_cens_fish_bonf < 1e-4
+                            and g_rest >= 0.50
+                        )
+                        or (
+                            n_ef_l >= 28
+                            and arm_unid_impact >= 0.025 * H
+                            and p_cens_fish_bonf < 1e-5
+                            and g_rest >= 0.50
+                            and (p_wall_bonf is None or p_wall_bonf < 0.20)
+                        )
+                        or (p_bonf < 0.002 and p_g_floor_dir < 0.05)
+                    )
                 )
 
             if not (direct_exhausted or admin_wall_hit):
@@ -4178,16 +4236,14 @@ def _check_conditional_rmst_support_and_bounds(
                 if p_bonf >= 0.002:
                     return
                 if not is_fixed_stratum:
-                    # Reject smooth informative censoring with positive floor H0: G(H-|Z) >= 0.08
-                    # (prevents false abstentions on identifiable strong informative censoring
-                    # such as adv05 where marginal p_arm_ef << 0.92, while still catching large
-                    # learned strata with true G(H-|Z) = 0 even when t_cens_max >= 0.75*H).
                     p_g_floor_bonf = float(max(1, n_strata_tested)) * float(
-                        sp_stats.binom.sf(n_cens_l - 1, n_ef_l, 0.92)
+                        sp_stats.binom.sf(n_cens_l - 1, n_ef_l, 0.88)
                     )
                     if p_g_floor_bonf >= 0.05:
                         return
                     if g_l >= max(2.5 * g_min_threshold, 0.08):
+                        return
+                    if arm_unid_impact < 0.015 * H:
                         return
             worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_l))
             risk_exhausted = bool(n_risk_l == 0 and (is_fixed_stratum or g_l < max(2.5 * g_min_threshold, 0.08)))
@@ -4208,13 +4264,15 @@ def _check_conditional_rmst_support_and_bounds(
                         "n_cens_oof": n_cens_l,
                         "n_at_risk_h_oof": n_risk_l,
                         "g_km_h_minus_oof": float(g_l),
+                        "g_km_h_minus_rest": float(g_rest),
                         "t_max_supported": t_max_l,
                         "t_cens_max_supported": t_cens_max_l,
                         "unidentified_rmst_width": tail_width_l,
                         "unidentified_arm_rmst_impact": arm_unid_impact,
                         "pop_weight": float(n_l) / float(max(n, 1)),
-                        "p_bonf": float(p_bonf),
-                        "p_wall_bonf": float(p_wall_bonf),
+                        "p_bonf_diag": float(p_bonf),
+                        "p_wall_bonf_diag": None if p_wall_bonf is None else float(p_wall_bonf),
+                        "p_cens_fisher_bonf_diag": float(p_cens_fish_bonf),
                     }
                 )
 
@@ -4230,6 +4288,27 @@ def _check_conditional_rmst_support_and_bounds(
                 continue
             p_arm_ef = float(n_cens_arm) / float(n_ef_arm)
             t_cens_arm_sorted = np.sort(t_clip[idx_arm][y_cens_a == 1])
+
+            # 2.0 Optional caller-prespecified clinical strata (exact, no finite-search drop!)
+            if prespecified_strata is not None and len(prespecified_strata) == n:
+                ps_arm = np.asarray(prespecified_strata)[idx_arm]
+                u_ps = np.unique(ps_arm)
+                for ps_v in u_ps:
+                    sm_ps = ps_arm == ps_v
+                    if int(np.sum(sm_ps)) >= 6:
+                        _eval_stratum_support(
+                            arm_v,
+                            t_clip[idx_arm[sm_ps]],
+                            ev[idx_arm[sm_ps]],
+                            "prespecified_stratum",
+                            n_arm_total=n_a,
+                            p_arm_cens_ef=p_arm_ef,
+                            t_cens_arm_sorted=t_cens_arm_sorted,
+                            n_strata_tested=max(1, int(u_ps.size)),
+                            ta_rest=t_clip[idx_arm[~sm_ps]],
+                            eva_rest=ev[idx_arm[~sm_ps]],
+                            min_n_ef=6,
+                        )
 
             # 2a. Direct exact low-cardinality stratum checks (scale-invariant discrete levels!)
             lc_scan = low_card_cols[:64]
@@ -4247,6 +4326,8 @@ def _check_conditional_rmst_support_and_bounds(
                         p_arm_cens_ef=p_arm_ef,
                         t_cens_arm_sorted=t_cens_arm_sorted,
                         n_strata_tested=max(1, n_1d_cells),
+                        ta_rest=t_clip[idx_arm[~sm]],
+                        eva_rest=ev[idx_arm[~sm]],
                         min_n_ef=6,
                     )
 
@@ -4260,16 +4341,19 @@ def _check_conditional_rmst_support_and_bounds(
                     min_cell_ef = max(6, int(round(0.03 * n_ef_arm)))
                     for loc_list in cell_map.values():
                         if len(loc_list) >= min_cell_ef:
-                            loc_arr = np.asarray(loc_list, dtype=np.int64)
+                            sm_c = np.zeros(n_a, dtype=bool)
+                            sm_c[np.asarray(loc_list, dtype=np.int64)] = True
                             _eval_stratum_support(
                                 arm_v,
-                                t_clip[idx_arm[loc_arr]],
-                                ev[idx_arm[loc_arr]],
+                                t_clip[idx_arm[sm_c]],
+                                ev[idx_arm[sm_c]],
                                 "joint_lowcard_cell",
                                 n_arm_total=n_a,
                                 p_arm_cens_ef=p_arm_ef,
                                 t_cens_arm_sorted=t_cens_arm_sorted,
                                 n_strata_tested=max(1, len(cell_map)),
+                                ta_rest=t_clip[idx_arm[~sm_c]],
+                                eva_rest=ev[idx_arm[~sm_c]],
                                 min_n_ef=min_cell_ef,
                             )
 
@@ -4277,7 +4361,7 @@ def _check_conditional_rmst_support_and_bounds(
             #     across horizon checkpoints (H/2, 3H/4, H) on the EVENT-FREE RISK SET (ZERO + arm_v
             #     seed asymmetry; pooled + per compact modality block with honest Bonferroni
             #     multiplicity). Majority voting (>= 3/5 independent splits) eliminates single-split
-            #     boundary noise while stabilizing detection of genuine censoring walls (A8C-5).
+            #     boundary noise while stabilizing detection of genuine censoring walls across ALL (0, H).
             k_cf = 5 if n_a >= 60 else 2
             rep_offsets = (0, 1009, 2027, 3037, 4057)
             min_consensus_votes = 3
@@ -4369,7 +4453,8 @@ def _check_conditional_rmst_support_and_bounds(
                                     if best_key is None or key < best_key:
                                         best_key = key
                                         worst_lid = int(lid)
-                                if (nr == 0 or g_tr < 0.12) and pc >= 0.90 and tc_max < 0.78:
+                                # Collect exhausted leaves across ALL (0, 0.98) without 0.78 cliff (F49-2)!
+                                if (nr == 0 or g_tr < 0.12) and pc >= 0.90 and tc_max < 0.98:
                                     exh_lids.add(int(lid))
                             if t_i == 2 and worst_lid is not None:
                                 in_worst_rep[f_va_loc[va_lids == worst_lid]] = True
@@ -4395,6 +4480,8 @@ def _check_conditional_rmst_support_and_bounds(
                             p_arm_cens_ef=p_arm_ef,
                             t_cens_arm_sorted=t_cens_arm_sorted,
                             n_strata_tested=n_oof_tests,
+                            ta_rest=t_clip[idx_arm[~mask]],
+                            eva_rest=ev[idx_arm[~mask]],
                             min_n_ef=6,
                         )
 
@@ -4404,6 +4491,10 @@ def _check_conditional_rmst_support_and_bounds(
         if marginal_failed
         else ("insufficient_conditional_followup_support" if conditional_failed else None)
     )
+    supported_horizon_by_arm: dict[str, float] = {"arm0": float(H), "arm1": float(H)}
+    for fl in failed_leaf_info:
+        ak = f"arm{int(fl['arm'])}"
+        supported_horizon_by_arm[ak] = min(supported_horizon_by_arm[ak], float(fl["t_cens_max_supported"]))
     out: dict[str, Any] = {
         "support_failed": support_failed,
         "marginal_failed": marginal_failed,
@@ -4412,6 +4503,7 @@ def _check_conditional_rmst_support_and_bounds(
         "rmst_g_km_h_minus": marginal_g,
         "rmst_n_at_risk_h": marginal_n_risk,
         "worst_conditional_g_km_h_minus": worst_leaf_g,
+        "max_supported_horizon_by_arm": supported_horizon_by_arm,
         "failed_leaves": failed_leaf_info,
         "worst_observed_stratum": worst_observed_stratum,
     }
@@ -5062,6 +5154,33 @@ class _ExactTimeRMSTArmModel:
         return out
 
     @staticmethod
+    def _build_interval_eval_edges(
+        t_vec: np.ndarray,
+        ev_vec: np.ndarray,
+        *,
+        is_censor: bool,
+    ) -> np.ndarray:
+        """Unified quantile interval partition shared identically by CV scoring and final Poisson refit."""
+        is_hit = (
+            ((ev_vec == 0) & (t_vec >= 0.0) & (t_vec < 1.0 - 1e-12))
+            if is_censor
+            else ((ev_vec == 1) & (t_vec >= 0.0) & (t_vec < 1.0 - 1e-12))
+        )
+        n_hit = int(np.sum(is_hit))
+        b_cnt = min(16, max(4, n_hit // 6))
+        if n_hit >= 4:
+            q_ev = np.quantile(t_vec[is_hit], np.linspace(0.0, 1.0, b_cnt + 1)[1:-1])
+            raw_be = np.unique(np.concatenate([[0.0], np.clip(q_ev, 1e-4, 1.0 - 1e-4), [1.0]]))
+        else:
+            raw_be = np.linspace(0.0, 1.0, 5, dtype=np.float64)
+        be_list = [0.0]
+        for bv in raw_be[1:-1]:
+            if float(bv) - be_list[-1] >= 1e-4 and 1.0 - float(bv) >= 1e-4:
+                be_list.append(float(bv))
+        be_list.append(1.0)
+        return np.asarray(be_list, dtype=np.float64)
+
+    @staticmethod
     def _fit_lgb_discrete_hazard(
         Z: np.ndarray,
         t_a: np.ndarray,
@@ -5077,29 +5196,22 @@ class _ExactTimeRMSTArmModel:
         ``y_{ib} = hit_{ib} in {0, 1}`` and exact exposure offset
         ``init_score_{ib} = log(exposure_{ib}) + log(base_rate)`` where
         ``exposure_{ib} = max(min(t_i, hi_b) - lo_b, 1e-6)`` for EVERY at-risk observation in bin ``b``
-        (including partial competing-risk rows AND administrative horizon survivors ``t == 1.0``).
+        (including partial competing-risk rows AND administrative horizon completions ``t >= 1.0``).
+        Events at exact horizon ``t >= 1.0 - 1e-12`` are administratively complete (``ev=0``) for RMST(H).
         The Poisson log-likelihood equals the exact continuous-time piecewise-exponential survival
         log-likelihood up to an additive constant, matching ``_eval_interval_density_likelihood``.
         """
         n, d = Z.shape
         if n < 32 or d == 0:
             return None
-        is_hit = ((ev_a == 0) if is_censor else (ev_a == 1)) & (t_a >= 0.0) & (t_a < 1.0)
+        is_hit = ((ev_a == 0) if is_censor else (ev_a == 1)) & (t_a >= 0.0) & (t_a < 1.0 - 1e-12)
         n_hits = int(np.sum(is_hit))
         if n_hits < 16:
             return None
         if edges_override is not None and len(edges_override) >= 3:
             edges = np.asarray(edges_override, dtype=np.float64)
         else:
-            n_bins = min(12, max(4, n_hits // 10))
-            q_pts = np.quantile(t_a[is_hit], np.linspace(0.0, 1.0, n_bins + 1)[1:-1])
-            edges = np.unique(np.concatenate([[0.0], np.clip(q_pts, 1e-4, 1.0 - 1e-4), [1.0]]))
-            keep_e = [0.0]
-            for v in edges[1:-1]:
-                if float(v) - keep_e[-1] >= 1e-4 and 1.0 - float(v) >= 1e-4:
-                    keep_e.append(float(v))
-            keep_e.append(1.0)
-            edges = np.asarray(keep_e, dtype=np.float64)
+            edges = _ExactTimeRMSTArmModel._build_interval_eval_edges(t_a, ev_a, is_censor=is_censor)
         B = len(edges) - 1
         if B < 2:
             return None
@@ -5111,16 +5223,15 @@ class _ExactTimeRMSTArmModel:
             lo, hi = float(edges[b]), float(edges[b + 1])
             dt = max(hi - lo, 1e-6)
             at_b = (t_a >= 0.0) if b == 0 else (t_a > lo + 1e-15)
+            is_h_comp = (hi >= 1.0 - 1e-12) & (t_a >= 1.0 - 1e-12)
             if not is_censor:
-                hit_b = at_b & (ev_a == 1) & (t_a <= hi + 1e-15)
-                surv_b = at_b & ((t_a > hi + 1e-15) | ((np.abs(t_a - hi) <= 1e-15) & (ev_a == 0)))
+                hit_b = at_b & (ev_a == 1) & (t_a < 1.0 - 1e-12) & (t_a <= hi + 1e-15)
+                surv_b = at_b & ((t_a > hi + 1e-15) | is_h_comp | ((np.abs(t_a - hi) <= 1e-15) & (ev_a == 0)))
                 part_b = at_b & (ev_a == 0) & (t_a < hi - 1e-15)
             else:
                 hit_b = at_b & (ev_a == 0) & (t_a < 1.0 - 1e-12) & (t_a <= hi + 1e-15)
-                # Retain administrative horizon survivors (t == 1.0, ev == 0) in the final bin!
-                is_admin_surv_final = (hi >= 1.0 - 1e-12) & (t_a >= 1.0 - 1e-12) & (ev_a == 0)
-                surv_b = at_b & ((t_a > hi + 1e-15) | is_admin_surv_final)
-                part_b = at_b & (ev_a == 1) & (t_a <= hi + 1e-15)
+                surv_b = at_b & ((t_a > hi + 1e-15) | is_h_comp)
+                part_b = at_b & (ev_a == 1) & (t_a < 1.0 - 1e-12) & (t_a <= hi + 1e-15)
             m_b = hit_b | surv_b | part_b
             if not np.any(m_b):
                 continue
@@ -5327,13 +5438,18 @@ class _ExactTimeRMSTArmModel:
         *,
         is_censor: bool,
     ) -> np.ndarray:
-        """Strictly proper continuous-time piecewise-exponential survival likelihood (zero IPCW weights).
+        """Continuous-time piecewise-exponential survival likelihood (zero IPCW weights).
 
-        Constructs a single self-consistent continuous-time survival law strictly from ``S_edges``
-        on partition ``0 = b_0 < b_1 < ... < b_B = 1`` with piecewise-constant hazard
+        Constructs a common continuous-time piecewise-exponential survival law strictly from
+        ``S_edges`` on partition ``0 = b_0 < b_1 < ... < b_B = 1`` with piecewise-constant hazard
         ``h_m = -log(S_reg(b_m) / S_reg(b_{m-1})) / (b_m - b_{m-1})`` so that
         ``f_pe(t) = h_m * S_pe(t) == -d/dt S_pe(t)`` identically everywhere.
-        Unbiased & strictly proper under arbitrary covariate-dependent censoring C _|_ T | X.
+        Note (Astra 4915faa0 §4.1): For continuous piecewise-exponential Poisson-LGB models trained
+        on ``b_eval`` this is the exact model likelihood; for discrete step curves (KM / Cox / NPH /
+        Cox-inter) it is a deliberate piecewise-exponential approximation enabling head-to-head
+        stacking of mixed continuous and discrete survival curves (not exact discrete point-mass
+        scoring of the deployed step curve). Events at exact horizon ``t >= 1.0 - 1e-12`` are
+        treated as administratively complete at H (consistent with RMST(H) = int_0^H S(u) du).
         """
         del S_at_t  # Ignored by design: S_pe(t) and f_pe(t) MUST share one consistent law!
         t_arr = np.asarray(t_va, dtype=np.float64)
@@ -5347,7 +5463,7 @@ class _ExactTimeRMSTArmModel:
         is_hit = (
             ((e_arr == 0) & (t_arr >= 0.0) & (t_arr < 1.0 - 1e-12))
             if is_censor
-            else ((e_arr == 1) & (t_arr >= 0.0) & (t_arr <= 1.0 + 1e-12))
+            else ((e_arr == 1) & (t_arr >= 0.0) & (t_arr < 1.0 - 1e-12))
         )
         # Consistent valid survival curve with tiny exponential floor so f_pe = -dS_pe/dt > 0 everywhere
         S_clean = np.clip(np.asarray(S_edges, dtype=np.float64), 0.0, 1.0)
@@ -5479,24 +5595,7 @@ class _ExactTimeRMSTArmModel:
                     continue
                 valid_rows[iva] = True
                 # Build interval evaluation edges strictly from itr target event quantiles (zero iva contact!)
-                is_hit_tr = (
-                    ((ev_a[itr] == 0) & (t_a[itr] >= 0.0) & (t_a[itr] < 1.0 - 1e-12))
-                    if is_censor
-                    else ((ev_a[itr] == 1) & (t_a[itr] >= 0.0) & (t_a[itr] < 1.0))
-                )
-                n_hit_tr = int(np.sum(is_hit_tr))
-                b_cnt = min(16, max(4, n_hit_tr // 6))
-                if n_hit_tr >= 4:
-                    q_ev = np.quantile(t_a[itr][is_hit_tr], np.linspace(0.0, 1.0, b_cnt + 1)[1:-1])
-                    raw_be = np.unique(np.concatenate([[0.0], np.clip(q_ev, 1e-4, 1.0 - 1e-4), [1.0]]))
-                else:
-                    raw_be = np.linspace(0.0, 1.0, 5, dtype=np.float64)
-                be_list = [0.0]
-                for bv in raw_be[1:-1]:
-                    if float(bv) - be_list[-1] >= 1e-4 and 1.0 - float(bv) >= 1e-4:
-                        be_list.append(float(bv))
-                be_list.append(1.0)
-                b_eval = np.asarray(be_list, dtype=np.float64)
+                b_eval = self._build_interval_eval_edges(t_a[itr], ev_a[itr], is_censor=is_censor)
                 b_pos = b_eval[1:]
 
                 bf_itr, bf_iva = bf_a.slice_rows(itr), bf_a.slice_rows(iva)
@@ -5704,9 +5803,15 @@ class _ExactTimeRMSTArmModel:
             l0_nph_f, c_nph_f = self._fit_breslow_beta_compact(
                 Z_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, phi_g, best_nph_lam
             )
+            b_eval_full = self._build_interval_eval_edges(t_a, ev_a, is_censor=is_censor)
             lgb_full = (
                 self._fit_lgb_discrete_hazard(
-                    Z_full, t_a, ev_a, is_censor=is_censor, seed=self.seed + 751 + (17 if is_censor else 0)
+                    Z_full,
+                    t_a,
+                    ev_a,
+                    is_censor=is_censor,
+                    seed=self.seed + 751 + (17 if is_censor else 0),
+                    edges_override=b_eval_full,
                 )
                 if (len(w_stack) > 3 and float(w_stack[3]) > 1e-6)
                 else None
@@ -5849,6 +5954,10 @@ class _ExactTimeRMSTArmModel:
         *,
         pooled_ce_ctx: Mapping[str, Any] | None = None,
     ) -> _ExactTimeRMSTArmModel:
+        t_a = np.clip(np.asarray(t_a, dtype=np.float64), 0.0, 1.0)
+        at_h = t_a >= 1.0 - 1e-12
+        t_a = np.where(at_h, 1.0, t_a)
+        ev_a = np.where(at_h, 0, np.asarray(ev_a, dtype=np.int8)).astype(np.int8)
         self.jb_t, self.jb_ev, self.adapter = self._fit_z(bf_a, t_a, ev_a, is_censor=False)
         if self.v34_exact_rmst:
             self.ce_z_proj = self._fit_z(bf_a, t_a, ev_a, is_censor=True)
@@ -6234,6 +6343,11 @@ class _ExactTimeRMSTArmModel:
         self, bf: _BlockBundle, t_norm: np.ndarray | None = None, ev: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray | None, float]:
         assert self.jb_t is not None and self.jb_ev is not None
+        if t_norm is not None and ev is not None:
+            t_norm = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+            at_h_p = t_norm >= 1.0 - 1e-12
+            t_norm = np.where(at_h_p, 1.0, t_norm)
+            ev = np.where(at_h_p, 0, np.asarray(ev, dtype=np.int8)).astype(np.int8)
         Z_ev = self._apply_z(bf, self.jb_t, self.jb_ev, self.adapter)
         Z_ce = (
             self._apply_z(bf, *self.ce_z_proj)
@@ -6301,6 +6415,10 @@ class _PooledRMSTCensorModel:
         n = bf.n_rows
         if n < 36:
             return self
+        t_norm = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+        at_h_c = t_norm >= 1.0 - 1e-12
+        t_norm = np.where(at_h_c, 1.0, t_norm)
+        ev = np.where(at_h_c, 0, np.asarray(ev, dtype=np.int8)).astype(np.int8)
         helper = _ExactTimeRMSTArmModel(max_times=self.max_times, seed=self.seed, v34_exact_rmst=True)
         grid = helper._extract_exact_grid(t_norm, ev, is_censor=True)
         if len(grid) == 0:
@@ -8459,6 +8577,10 @@ def _fit_pooled_midpoint_inside_tr(
     single_bundle_fn: Callable[[int, np.ndarray, np.ndarray], tuple[_BlockBundle, _BlockBundle]] | None = None,
     base_bundle_tr: _BlockBundle | None = None,
     inner_sub_splits: Mapping[int, np.ndarray] | None = None,
+    inner_sub_ym_arm_fn: Callable[
+        [int, np.ndarray, int, np.ndarray, np.ndarray],
+        tuple[np.ndarray, np.ndarray] | None,
+    ] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -8594,18 +8716,19 @@ def _fit_pooled_midpoint_inside_tr(
             if is_cont:
                 loc_mj, sc_mj = _robust_continuous_scale(ym_i_raw)
                 ym_mj_sc = (ym_i_raw - loc_mj) / sc_mj
-                arm_mid_mj_sc = (arm_mid_mj_raw - loc_mj) / sc_mj
             else:
                 loc_mj, sc_mj = 0.0, 1.0
                 ym_mj_sc = ym_i_raw
-                arm_mid_mj_sc = arm_mid_mj_raw
+            # Keep ALL nested Stage 6 candidate predictions in RAW s_tr-only units inside mj_oof
+            # (Astra 4915faa0 §5.1 / F49-3 & #494 #1): zero s_va contamination via ate_raw,
+            # Stage 3 b_arm_mid cross-half weights, or continuous loc_mj/sc_mj rescaling!
             mj_oof = {nm: np.full(len(itr), np.nan, dtype=np.float64) for nm in cand_names}
-            mj_oof["b_arm_mid"][:] = arm_mid_mj_sc
+            if inner_sub_ym_arm_fn is None:
+                mj_oof["b_arm_mid"][:] = arm_mid_mj_raw
             if extra_mid_mj_raw:
                 for enm, fold_map in extra_mid_mj_raw.items():
                     if enm in mj_oof and mi in fold_map and len(fold_map[mi]) == len(itr):
-                        ev_mj = fold_map[mi]
-                        mj_oof[enm][:] = (ev_mj - loc_mj) / sc_mj if is_cont else ev_mj
+                        mj_oof[enm][:] = fold_map[mi]
             sub_mid_ok = True
             for sf_v in uniq_sf_m:
                 s_tr = np.where(sf_m != sf_v)[0]
@@ -8624,15 +8747,25 @@ def _fit_pooled_midpoint_inside_tr(
                     bf_src_m = base_bundle_tr if base_bundle_tr is not None else bf_tr
                     bf_s_tr_m = bf_src_m.slice_rows(itr[s_tr])
                     bf_s_va_m = bf_src_m.slice_rows(itr[s_va])
+                if inner_sub_ym_arm_fn is not None:
+                    sub_pair = inner_sub_ym_arm_fn(mi, itr, int(sf_v), s_tr, s_va)
+                    if sub_pair is None:
+                        sub_mid_ok = False
+                        break
+                    ym_s_tr_use, arm_mid_sva_raw = sub_pair
+                    mj_oof["b_arm_mid"][s_va] = arm_mid_sva_raw
+                else:
+                    ym_s_tr_use = ym_i_raw[s_tr]
                 preds_sub = _fit_mid_base(
-                    bf_s_tr_m, bf_s_va_m, None, ym_i_raw[s_tr], is_ref=False
+                    bf_s_tr_m, bf_s_va_m, None, ym_s_tr_use, is_ref=False
                 )
                 for nm, (pv, _) in preds_sub.items():
-                    mj_oof[nm][s_va] = (pv - loc_mj) / sc_mj if is_cont else pv
+                    mj_oof[nm][s_va] = pv
             if not sub_mid_ok or any(not np.all(np.isfinite(mj_oof[nm])) for nm in cand_names):
                 b_in_out[iva] = in_oof["b_arm_mid"][iva]
                 continue
-            B_mj = np.column_stack([mj_oof[nm] for nm in cand_names])
+            B_mj_raw = np.column_stack([mj_oof[nm] for nm in cand_names])
+            B_mj = (B_mj_raw - loc_mj) / sc_mj if is_cont else B_mj_raw
             if is_bnd:
                 B_mj = np.clip(B_mj, 1e-4, 1.0 - 1e-4)
             w_mid_m = _solve_simplex_mse_core(B_mj, ym_mj_sc, l2_reg=1e-4)
@@ -9777,12 +9910,11 @@ def _fit_outer_fold_universe(
     d_in_nested_v34: np.ndarray | None = None
     delta_in_v34: np.ndarray | None = None
     delta_itr_raw_by_fold: dict[int, np.ndarray] = {}
-    if v34_hardened and c_names:
-        d_in_nested_v34 = np.zeros(n_tr, dtype=np.float64)
-        delta_in_v34 = np.zeros(n_tr, dtype=np.float64)
-        pen_mask_all = np.ones(len(c_names) + 1, dtype=np.float64)
-        pen_mask_all[0] = 0.0
-
+    sub_single_cache: dict[int, tuple[np.ndarray, np.ndarray, _BlockBundle, _BlockBundle, dict[str, Any]]] = {}
+    sub_nuis_cache: dict[tuple[int, bytes, bytes], tuple[dict[str, Any], np.ndarray, np.ndarray]] = {}
+    stage5_sub_splits: dict[int, np.ndarray] = {}
+    _fit_subfold_str_nuisances_ref: Callable[..., dict[str, Any]] | None = None
+    if v34_hardened:
         def _fit_subfold_str_nuisances(
             s_tr_glob: np.ndarray,
             bf_s_tr: _BlockBundle,
@@ -10019,8 +10151,8 @@ def _fit_outer_fold_universe(
                 "phi_dr": phi_dr_s,
             }
 
+        _fit_subfold_str_nuisances_ref = _fit_subfold_str_nuisances
         # Cache strictly single-fold nuisances when M_in == 3 (only 3 fast fits per outer fold!)
-        sub_single_cache: dict[int, tuple[np.ndarray, np.ndarray, _BlockBundle, _BlockBundle, dict[str, Any]]] = {}
         if len(uniq_in) == 3:
             for a_f in uniq_in:
                 ai = int(a_f)
@@ -10035,6 +10167,12 @@ def _fit_outer_fold_universe(
                     )
                     sub_single_cache[ai] = (ia, oth, bf_ia_s, bf_oth_s, nuis_ia)
 
+    if v34_hardened and c_names:
+        d_in_nested_v34 = np.zeros(n_tr, dtype=np.float64)
+        delta_in_v34 = np.zeros(n_tr, dtype=np.float64)
+        pen_mask_all = np.ones(len(c_names) + 1, dtype=np.float64)
+        pen_mask_all[0] = 0.0
+        assert _fit_subfold_str_nuisances_ref is not None
         for m in uniq_in:
             mi = int(m)
             info = stage5_mj[mi]
@@ -10057,6 +10195,7 @@ def _fit_outer_fold_universe(
                 sub_f_m = in_folds[itr_m]
             else:
                 sub_f_m = _get_mj_subsplit(mi, itr_m, seed + 547 + fold_k * 23 + mi)
+                stage5_sub_splits[mi] = sub_f_m.copy()
             uniq_sub_m = np.unique(sub_f_m)
             c_sub_m: dict[str, np.ndarray] = {nm: np.full(len(itr_m), np.nan, dtype=np.float64) for nm in c_names}
             sub_ok = len(uniq_sub_m) >= 2
@@ -10081,7 +10220,7 @@ def _fit_outer_fold_universe(
                         bf_src_sub = bf_tr_base if bf_tr_base is not None else bf_tr
                         bf_s_tr = bf_src_sub.slice_rows(s_tr_glob)
                         bf_s_va = bf_src_sub.slice_rows(s_va_glob)
-                        sn = _fit_subfold_str_nuisances(
+                        sn = _fit_subfold_str_nuisances_ref(
                             s_tr_glob, bf_s_tr, bf_s_va,
                             run_seed=seed + 541 + fold_k * 23 + mi * 11 + s_pos * 3,
                             lbl_prefix=f"fold{fold_k}_in{mi}_s5sub{s_pos}",
@@ -10089,6 +10228,9 @@ def _fit_outer_fold_universe(
                         e_sva_use = sn["e_va"]
                         mu0_sva_use = sn["mu0_va"]
                         mu1_sva_use = sn["mu1_va"]
+                    sub_nuis_cache[
+                        (int(mi), np.asarray(s_tr_glob, dtype=np.int64).tobytes(), np.asarray(s_va_glob, dtype=np.int64).tobytes())
+                    ] = (sn, mu0_sva_use, mu1_sva_use)
 
                     res_sub = _fit_cate_experts_set(
                         bf_s_tr, bf_s_va, None,
@@ -10281,11 +10423,54 @@ def _fit_outer_fold_universe(
         def _inner_arm_mid_raw_fn(m_f: int, itr_idx: np.ndarray) -> np.ndarray:
             info = stage5_mj[int(m_f)]
             return 0.5 * (info["mu0_s"] + info["mu1_s"]) * info["sc_m"] + info["loc_m"]
+
+        def _inner_sub_ym_arm_fn(
+            m_f: int,
+            itr_idx: np.ndarray,
+            sf_v: int,
+            s_tr: np.ndarray,
+            s_va: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray] | None:
+            """Strictly s_tr-only transformed outcome & arm midpoint for Stage 6 (EXACT 0.0 s_va contact!)."""
+            s_tr_glob = np.asarray(itr_idx[s_tr], dtype=np.int64)
+            s_va_glob = np.asarray(itr_idx[s_va], dtype=np.int64)
+            key_c = (int(m_f), s_tr_glob.tobytes(), s_va_glob.tobytes())
+            if key_c in sub_nuis_cache:
+                sn_u, mu0_sva_u, mu1_sva_u = sub_nuis_cache[key_c]
+            elif len(uniq_in) == 3 and int(in_folds[s_tr_glob[0]]) in sub_single_cache:
+                ai_s = int(in_folds[s_tr_glob[0]])
+                _, oth_s, _, _, sn_u = sub_single_cache[ai_s]
+                pos_sva = np.searchsorted(oth_s, s_va_glob)
+                mu0_sva_u = sn_u["mu0_va"][pos_sva]
+                mu1_sva_u = sn_u["mu1_va"][pos_sva]
+            elif _fit_subfold_str_nuisances_ref is not None:
+                if min(int(np.sum(A_tr[s_tr_glob] < 0.5)), int(np.sum(A_tr[s_tr_glob] >= 0.5))) < 2:
+                    return None
+                bf_src_sub = bf_tr_base if bf_tr_base is not None else bf_tr
+                sn_u = _fit_subfold_str_nuisances_ref(
+                    s_tr_glob,
+                    bf_src_sub.slice_rows(s_tr_glob),
+                    bf_src_sub.slice_rows(s_va_glob),
+                    run_seed=seed + 541 + fold_k * 23 + int(m_f) * 11 + int(sf_v) * 3,
+                    lbl_prefix=f"fold{fold_k}_in{int(m_f)}_s6sub{int(sf_v)}",
+                )
+                mu0_sva_u = sn_u["mu0_va"]
+                mu1_sva_u = sn_u["mu1_va"]
+                sub_nuis_cache[key_c] = (sn_u, mu0_sva_u, mu1_sva_u)
+            else:
+                return None
+            ye_s_tr_raw = np.asarray(sn_u["Y_s"], dtype=np.float64) * float(sn_u["sc_s"]) + float(sn_u["loc_s"])
+            ate_s_tr_raw = float(np.mean(sn_u["phi_dr"])) * float(sn_u["sc_s"])
+            tau_s_tr_scalar = float(np.clip(ate_s_tr_raw, -0.96, 0.96)) if is_bnd else ate_s_tr_raw
+            ym_s_tr_raw = ye_s_tr_raw - (A_tr[s_tr_glob] - 0.5) * tau_s_tr_scalar
+            arm_mid_sva_raw = 0.5 * (mu0_sva_u + mu1_sva_u) * float(sn_u["sc_s"]) + float(sn_u["loc_s"])
+            return ym_s_tr_raw, arm_mid_sva_raw
     else:
         tau_const_tr_oof = tau_const_tr
         _inner_ym_const_fn = None
         _inner_ym_het_fn = None
         _inner_arm_mid_raw_fn = None
+        _inner_sub_ym_arm_fn = None
 
     extra_mid_cands: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
     extra_mid_mj_raw: dict[str, dict[int, np.ndarray]] | None = None
@@ -10299,6 +10484,7 @@ def _fit_outer_fold_universe(
     recal_diag_0: dict[str, Any] = {}
     recal_diag_1: dict[str, Any] = {}
     recal_maps: list[Callable[[np.ndarray], np.ndarray]] = []
+    stage6_sub_splits = mil_inner_sub_splits if mil_sl_active else (stage5_sub_splits if stage5_sub_splits else None)
     b0_in, b0_va, b0_q = _fit_pooled_midpoint_inside_tr(
         bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
         mu0_in, mu1_in, mu0_va_s, mu1_va_s, mu0_q_s, mu1_q_s,
@@ -10315,7 +10501,8 @@ def _fit_outer_fold_universe(
         extra_mid_mj_raw=extra_mid_mj_raw,
         single_bundle_fn=_get_single_bundles,
         base_bundle_tr=bf_tr_base,
-        inner_sub_splits=mil_inner_sub_splits if mil_sl_active else None,
+        inner_sub_splits=stage6_sub_splits,
+        inner_sub_ym_arm_fn=_inner_sub_ym_arm_fn,
     )
 
     if tr_only_het_activation:
@@ -10366,6 +10553,15 @@ def _fit_outer_fold_universe(
                 inner_bundle_fn=_get_inner_bundles,
                 inner_ym_fn=_inner_ym_het_fn,
                 tau_refit=ate_in + delta_in,
+                v34_nested_b_in=bool(v34_hardened and _inner_arm_mid_raw_fn is not None),
+                inner_arm_mid_fn=_inner_arm_mid_raw_fn,
+                A_tr_int_nested=A_tr_int,
+                extra_mid_cands=extra_mid_cands,
+                extra_mid_mj_raw=extra_mid_mj_raw,
+                single_bundle_fn=_get_single_bundles,
+                base_bundle_tr=bf_tr_base,
+                inner_sub_splits=stage6_sub_splits,
+                inner_sub_ym_arm_fn=_inner_sub_ym_arm_fn,
             )
         else:
             b1_in, b1_va, b1_q = b0_in, b0_va, b0_q
@@ -10962,8 +11158,10 @@ class _OutsideInCausalPipelineBase:
                     "rmst_g_km_h_minus": support_diag.get("rmst_g_km_h_minus"),
                     "rmst_n_at_risk_h": support_diag.get("rmst_n_at_risk_h"),
                     "worst_conditional_g_km_h_minus": support_diag.get("worst_conditional_g_km_h_minus"),
+                    "max_supported_horizon_by_arm": support_diag.get("max_supported_horizon_by_arm"),
                     "failed_leaves": support_diag.get("failed_leaves", []),
                 },
+                "max_supported_horizon_by_arm": support_diag.get("max_supported_horizon_by_arm"),
                 "ate_bound_low": id_bounds.get("ate_bound_low"),
                 "ate_bound_high": id_bounds.get("ate_bound_high"),
                 "manski_ate_bound": id_bounds.get("manski_ate_bound"),
@@ -11000,7 +11198,14 @@ class _OutsideInCausalPipelineBase:
             },
         )
 
-    def fit_predict(self, study: FactualStudy, *, seed: int = 0) -> CausalPrediction:
+    def fit_predict(
+        self,
+        study: FactualStudy,
+        *,
+        seed: int = 0,
+        prespecified_strata_ctx: np.ndarray | None = None,
+        prespecified_strata_q: np.ndarray | None = None,
+    ) -> CausalPrediction:
         a_int, y_raw = _validate_study_strict(study)
         neural_res = self._resolve_note_embedder_with_provenance(study)
         n, n_q, ot = study.n_ctx, study.n_q, study.outcome_type
@@ -11016,9 +11221,9 @@ class _OutsideInCausalPipelineBase:
         if is_rmst and study.event_time_ctx is not None and study.event_indicator_ctx is not None:
             t_raw_norm = np.asarray(study.event_time_ctx, dtype=np.float64) / rmst_H
             ev_raw = np.asarray(study.event_indicator_ctx, dtype=np.int8)
-            # Exact post-horizon RMST(H) invariance: survival strictly beyond H is administratively
-            # complete at H (ev=0, time=H), independent of post-horizon events or censoring.
-            ev_ctx: np.ndarray | None = np.where(t_raw_norm > 1.0 + 1e-12, np.int8(0), ev_raw).astype(np.int8)
+            # Exact horizon RMST(H) convention (F49-6): survival to or beyond H (t >= H) has
+            # restricted survival time H identically regardless of event status at/after H.
+            ev_ctx: np.ndarray | None = np.where(t_raw_norm >= 1.0 - 1e-12, np.int8(0), ev_raw).astype(np.int8)
             t_norm_ctx: np.ndarray | None = np.clip(t_raw_norm, 0.0, 1.0)
             y_raw = t_norm_ctx * rmst_H
         else:
@@ -11123,6 +11328,7 @@ class _OutsideInCausalPipelineBase:
                 min_at_risk_h=5,
                 seed=seed,
                 block_slices=support_block_slices,
+                prespecified_strata=prespecified_strata_ctx,
             )
             if support_diag["support_failed"]:
                 return self._abstain_insufficient_followup_v34(
@@ -11547,6 +11753,52 @@ class _OutsideInCausalPipelineBase:
             X_pos_clean: np.ndarray | None = None
             excluded_small_cell_mass = 0.0
             n_joint_cells_tested = 0
+            n_1d_cells_tested = 0
+            n_prespecified_strata_tested = 0
+            detected_prespecified_vals: list[Any] = []
+            detected_oof_tree_rules: list[tuple[list[tuple[Any, np.ndarray | None, np.ndarray | None, set[int], set[int]]], int, np.ndarray]] = []
+            oof_tree_depths_tested: list[int] = []
+            p0_cap = min(max(p0_marg, 0.05), 0.90)
+            p1_cap = min(max(p1_marg, 0.05), 0.90)
+
+            # 0. Optional caller-prespecified clinical strata (Astra 4915faa0 §1.1 / F49-1):
+            #    exact empirical check with ZERO modeled-propensity veto and ZERO finite-search drop!
+            if prespecified_strata_ctx is not None and len(prespecified_strata_ctx) == n:
+                ps_ctx_arr = np.asarray(prespecified_strata_ctx)
+                u_ps_pos = np.unique(ps_ctx_arr)
+                n_prespecified_strata_tested = int(u_ps_pos.size)
+                for ps_val in u_ps_pos:
+                    cm_ps = ps_ctx_arr == ps_val
+                    n_c = int(np.sum(cm_ps))
+                    if n_c < 10 or n_c >= n:
+                        continue
+                    n0_c = int(np.sum(a_int[cm_ps] == 0))
+                    n1_c = n_c - n0_c
+                    mass_c = float(n_c) / float(max(n, 1))
+                    mean_e_c = float(np.mean(e_oof[cm_ps]))
+                    _record_observed_subgroup("prespecified_stratum", n_c, n0_c, n1_c, mean_e_c)
+                    if (n0_c == 0 or n1_c == 0) and mass_c >= 0.02:
+                        n1_rest = n1_u - n1_c
+                        n0_rest = n0_u - n0_c
+                        alt_ps = "greater" if n0_c == 0 else "less"
+                        tbl_ps = [[n1_c, 0], [n1_rest, n0_rest]] if n0_c == 0 else [[0, n0_c], [n1_rest, n0_rest]]
+                        p_fish = float(sp_stats.fisher_exact(tbl_ps, alternative=alt_ps).pvalue)
+                        p_fish_bonf = float(max(1, n_prespecified_strata_tested)) * p_fish
+                        if p_fish_bonf < 0.005:
+                            discrete_zero_cell_violation = True
+                            detected_prespecified_vals.append(ps_val)
+                            discrete_zero_cells.append(
+                                {
+                                    "source": "prespecified_stratum",
+                                    "stratum": str(ps_val),
+                                    "n_cell": n_c,
+                                    "mass_ctx": mass_c,
+                                    "missing_arm": 0 if n0_c == 0 else 1,
+                                    "mean_e_oof": mean_e_c,
+                                    "p_fisher_bonf": float(p_fish_bonf),
+                                }
+                            )
+
             if X_bal_ctx is not None and X_bal_ctx.ndim == 2 and X_bal_ctx.shape[0] == n and X_bal_ctx.shape[1] > 0:
                 X_pos_clean = np.where(np.isfinite(X_bal_ctx), np.asarray(X_bal_ctx, dtype=np.float64), 0.0)
                 lc_pos_cols: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
@@ -11563,9 +11815,8 @@ class _OutsideInCausalPipelineBase:
                         if len(lc_pos_cols) >= 32:
                             break
                 n_pos_cells_tested = sum(int(uvals.size) for _, _, uvals, _, _ in lc_pos_cols)
+                n_1d_cells_tested = int(n_pos_cells_tested)
                 if n_pos_cells_tested > 0:
-                    p0_cap = min(max(p0_marg, 0.05), 0.90)
-                    p1_cap = min(max(p1_marg, 0.05), 0.90)
                     for j_p, col_norm, uvals, cmin_p, span_p in lc_pos_cols:
                         for uv in uvals:
                             cm = col_norm == uv
@@ -11588,8 +11839,11 @@ class _OutsideInCausalPipelineBase:
                                 )
                                 p_fish_bonf = float(n_pos_cells_tested) * p_fish
                                 sep_ok = mean_e_c >= max(0.88, p1_rest + 0.03)
+                                # Empirical zero-arm detection decoupled from modeled-propensity veto (F49-1)
+                                emp_hit = bool(n_c >= 24 and mass_c >= 0.04 and p_fish_bonf < 1e-5 and p_cell < 1e-4)
                                 stat_or_mat = bool(
-                                    (p_cell < 1e-3 and mean_e_c >= 0.90)
+                                    emp_hit
+                                    or (p_cell < 1e-3 and mean_e_c >= 0.90)
                                     or (sep_ok and p_fish_bonf < 0.01 and n_c >= 14)
                                     or (sep_ok and p_fish_bonf < 0.05 and n_c >= 25 and mass_c >= 0.05)
                                 )
@@ -11603,6 +11857,7 @@ class _OutsideInCausalPipelineBase:
                                             "mass_ctx": mass_c,
                                             "missing_arm": 0,
                                             "mean_e_oof": mean_e_c,
+                                            "empirical_without_model_veto": emp_hit,
                                             "p_bonf": float(p_cell),
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
@@ -11617,8 +11872,10 @@ class _OutsideInCausalPipelineBase:
                                 )
                                 p_fish_bonf = float(n_pos_cells_tested) * p_fish
                                 sep_ok = mean_e_c <= min(0.12, p1_rest - 0.03)
+                                emp_hit = bool(n_c >= 24 and mass_c >= 0.04 and p_fish_bonf < 1e-5 and p_cell < 1e-4)
                                 stat_or_mat = bool(
-                                    (p_cell < 1e-3 and mean_e_c <= 0.10)
+                                    emp_hit
+                                    or (p_cell < 1e-3 and mean_e_c <= 0.10)
                                     or (sep_ok and p_fish_bonf < 0.01 and n_c >= 14)
                                     or (sep_ok and p_fish_bonf < 0.05 and n_c >= 25 and mass_c >= 0.05)
                                 )
@@ -11632,6 +11889,7 @@ class _OutsideInCausalPipelineBase:
                                             "mass_ctx": mass_c,
                                             "missing_arm": 1,
                                             "mean_e_oof": mean_e_c,
+                                            "empirical_without_model_veto": emp_hit,
                                             "p_bonf": float(p_cell),
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
@@ -11640,15 +11898,12 @@ class _OutsideInCausalPipelineBase:
                                         ((int(j_p),), (float(uv),), ((cmin_p, span_p),))
                                     )
 
-                # Exact hierarchical low-cardinality discrete cell check (Astra 8cbc0ed6 §1.1 / A8C-1):
-                # ALWAYS includes lower-order 2-way & 3-way parents alongside the full joint table
-                # (never skipping parents when the full table has <= 64 cells!), deduplicates
-                # identical row masks in increasing-arity order so minimal-order parent rules are
-                # retained for query mapping, accounts honestly for every unique cell tested, and
-                # reports the context mass sitting in excluded small cells (n_c < 12).
+                # Exact hierarchical low-cardinality discrete cell check (Astra 8cbc0ed6 §1.1 / A8C-1
+                # + Astra 4915faa0 §1.1 / F49-1): ALWAYS includes 2-way & 3-way parents alongside
+                # the full joint table (<= 64 cells) AND decouples empirical zero-arm confirmation
+                # from modeled-propensity veto so oversmoothed propensity models cannot suppress
+                # a materially empty discrete stratum (e.g. 32/512 treated-only 4-bit conjunction).
                 if (not discrete_zero_cell_violation) and len(lc_pos_cols) >= 2:
-                    p0_cap = min(max(p0_marg, 0.05), 0.90)
-                    p1_cap = min(max(p1_marg, 0.05), 0.90)
                     joint_subsets: list[list[int]] = []
                     if len(lc_pos_cols) <= 8:
                         sub_pool = list(range(len(lc_pos_cols)))
@@ -11666,7 +11921,6 @@ class _OutsideInCausalPipelineBase:
                             key=lambda li: (-round(lc_corrs[li], 7), lc_keys[li]),
                         )[:8]
 
-                    # Strictly increasing arity: 2-way parents -> 3-way parents -> full joint table (<= 64 cells)
                     for ia_l in range(len(sub_pool)):
                         for ib_l in range(ia_l + 1, len(sub_pool)):
                             joint_subsets.append([sub_pool[ia_l], sub_pool[ib_l]])
@@ -11676,7 +11930,6 @@ class _OutsideInCausalPipelineBase:
                                 for ic_l in range(ib_l + 1, len(sub_pool)):
                                     joint_subsets.append([sub_pool[ia_l], sub_pool[ib_l], sub_pool[ic_l]])
 
-                    # Measure excluded small-cell mass on the finest joint partition across all lc_pos_cols
                     all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
                     full_cell_probe: dict[tuple[float, ...], list[int]] = {}
                     for row_i in range(n):
@@ -11687,8 +11940,6 @@ class _OutsideInCausalPipelineBase:
                     if 4 <= len(lc_pos_cols) <= 8 and len(full_cell_probe) <= 64:
                         joint_subsets.append(list(range(len(lc_pos_cols))))
 
-                    # Build deduplicated candidate joint cells in increasing-arity order so minimal parent
-                    # rules are retained whenever a higher-order cell has the identical row mask.
                     joint_cell_records: list[
                         tuple[tuple[int, ...], tuple[float, ...], tuple[tuple[float, float], ...], np.ndarray]
                     ] = []
@@ -11737,8 +11988,15 @@ class _OutsideInCausalPipelineBase:
                                 )
                                 p_fish_bonf = float(n_joint_tested) * p_fish
                                 sep_ok = mean_e_c >= max(0.85, p1_rest + 0.05)
+                                emp_hit_j = bool(
+                                    n_c >= 24
+                                    and mass_c >= 0.04
+                                    and p_fish_bonf < 1e-5
+                                    and p_cell < 1e-4
+                                )
                                 hit_j = bool(
-                                    (p_cell < 1e-3 and mean_e_c >= 0.88 and n_c >= 16 and mass_c >= 0.04)
+                                    emp_hit_j
+                                    or (p_cell < 1e-3 and mean_e_c >= 0.88 and n_c >= 16 and mass_c >= 0.04)
                                     or (sep_ok and p_fish_bonf < 0.005 and n_c >= 16 and mass_c >= 0.04)
                                     or (
                                         mean_e_c >= max(0.75, p1_rest + 0.10)
@@ -11759,6 +12017,7 @@ class _OutsideInCausalPipelineBase:
                                             "mass_ctx": mass_c,
                                             "missing_arm": 0,
                                             "mean_e_oof": mean_e_c,
+                                            "empirical_without_model_veto": emp_hit_j,
                                             "p_bonf": float(p_cell),
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
@@ -11771,8 +12030,15 @@ class _OutsideInCausalPipelineBase:
                                 )
                                 p_fish_bonf = float(n_joint_tested) * p_fish
                                 sep_ok = mean_e_c <= min(0.15, p1_rest - 0.05)
+                                emp_hit_j = bool(
+                                    n_c >= 24
+                                    and mass_c >= 0.04
+                                    and p_fish_bonf < 1e-5
+                                    and p_cell < 1e-4
+                                )
                                 hit_j = bool(
-                                    (p_cell < 1e-3 and mean_e_c <= 0.12 and n_c >= 16 and mass_c >= 0.04)
+                                    emp_hit_j
+                                    or (p_cell < 1e-3 and mean_e_c <= 0.12 and n_c >= 16 and mass_c >= 0.04)
                                     or (sep_ok and p_fish_bonf < 0.005 and n_c >= 16 and mass_c >= 0.04)
                                     or (
                                         mean_e_c <= min(0.25, p1_rest - 0.10)
@@ -11793,104 +12059,163 @@ class _OutsideInCausalPipelineBase:
                                             "mass_ctx": mass_c,
                                             "missing_arm": 1,
                                             "mean_e_oof": mean_e_c,
+                                            "empirical_without_model_veto": emp_hit_j,
                                             "p_bonf": float(p_cell),
                                             "p_fisher_bonf": float(p_fish_bonf),
                                         }
                                     )
                                     detected_discrete_cell_specs.append((col_orig_t, ckey, scale_t))
 
-            # Context-only arm-swap-symmetric K=5 OOF continuous positivity depth-2 tree check
-            # (catches continuous/jittered separated zero-arm strata such as X = g + N(0, 0.01)
-            # without tripping on smooth weak overlap e in [0.04, 0.96] or query batches!).
+            # Context-only arm-swap-symmetric K=5 OOF continuous/mixed stable threshold positivity
+            # trees at depths {2, 3, 4} on BOTH raw features and unsupervised training-fold 1D
+            # Otsu (2-means variance-reduction) threshold partitions (Astra 4915faa0 §1.1 / F49-1):
+            # catches continuous cutoffs AND jittered/monotone-recoded multi-way conjunctions
+            # without rounding heuristics, modeled-propensity veto, or query-batch dependence!
+            def _otsu_threshold_1d_pos(col_v: np.ndarray) -> float:
+                s_c = np.sort(col_v)
+                n_s = int(s_c.size)
+                if n_s < 4 or float(s_c[-1]) <= float(s_c[0]):
+                    return float(np.median(s_c)) if n_s > 0 else 0.0
+                cs_c = np.cumsum(s_c, dtype=np.float64)
+                tot_c = float(cs_c[-1])
+                k_c = np.arange(1, n_s, dtype=np.float64)
+                valid_c = s_c[:-1] < s_c[1:]
+                if not np.any(valid_c):
+                    return float(np.median(s_c))
+                m1_c = cs_c[:-1] / k_c
+                m2_c = (tot_c - cs_c[:-1]) / (float(n_s) - k_c)
+                vb_c = np.where(valid_c, k_c * (float(n_s) - k_c) * ((m1_c - m2_c) ** 2), -1.0)
+                best_i = int(np.argmax(vb_c))
+                return 0.5 * (float(s_c[best_i]) + float(s_c[best_i + 1]))
+
             if (not discrete_zero_cell_violation) and X_pos_clean is not None and n >= 60 and min(n0_u, n1_u) >= 10:
                 keep_pos_c = np.ptp(X_pos_clean, axis=0) > 0.0
                 if np.any(keep_pos_c):
                     X_pos_u = X_pos_clean[:, keep_pos_c]
                     pos_folds = _swap_symmetric_folds(a_int, 5, seed=seed + 733)
-                    in_zero0_oof = np.zeros(n, dtype=bool)
-                    in_zero1_oof = np.zeros(n, dtype=bool)
-                    for k_p in range(5):
-                        tr_p = np.where(pos_folds != k_p)[0]
-                        va_p = np.where(pos_folds == k_p)[0]
-                        if len(tr_p) < 24 or np.unique(a_int[tr_p]).size < 2:
-                            continue
-                        msl_p = max(10, int(round(0.03 * len(tr_p))))
-                        if 2 * msl_p > len(tr_p):
-                            continue
-                        X_tr_p = X_pos_u[tr_p]
-                        X_va_p = X_pos_u[va_p]
-                        if X_tr_p.shape[1] > 24:
-                            sc_p = _marginal_relevance_scores(X_tr_p, a_int[tr_p].astype(np.float64))
-                            sel_p = _universal_screen_cols(X_tr_p, sc_p, mult=1.2, min_k=8, max_k=24)
-                            X_tr_p = X_tr_p[:, sel_p]
-                            X_va_p = X_va_p[:, sel_p]
-                        clf_p = DecisionTreeClassifier(
-                            max_depth=2, min_samples_leaf=msl_p, random_state=seed + 739 + 19 * k_p
-                        )
-                        clf_p.fit(X_tr_p, a_int[tr_p])
-                        tr_lids_p = clf_p.apply(X_tr_p)
-                        va_lids_p = clf_p.apply(X_va_p)
-                        z0_lids: set[int] = set()
-                        z1_lids: set[int] = set()
-                        for lid_p in np.unique(tr_lids_p):
-                            ml_p = tr_lids_p == lid_p
-                            n_lp = int(np.sum(ml_p))
-                            if n_lp < msl_p:
-                                continue
-                            n0_lp = int(np.sum(a_int[tr_p[ml_p]] == 0))
-                            if n0_lp == 0:
-                                z0_lids.add(int(lid_p))
-                            elif n0_lp == n_lp:
-                                z1_lids.add(int(lid_p))
-                        if z0_lids:
-                            in_zero0_oof[va_p[np.isin(va_lids_p, list(z0_lids))]] = True
-                        if z1_lids:
-                            in_zero1_oof[va_p[np.isin(va_lids_p, list(z1_lids))]] = True
+                    pos_tree_depths = (2, 3, 4)
+                    oof_tree_depths_tested = list(pos_tree_depths)
+                    tree_views = (("otsu", True), ("raw", False))
+                    n_tree_tests = 2 * len(pos_tree_depths) * len(tree_views)
+                    for d_pos in pos_tree_depths:
+                        for view_nm, use_otsu_v in tree_views:
+                            in_zero0_oof = np.zeros(n, dtype=bool)
+                            in_zero1_oof = np.zeros(n, dtype=bool)
+                            fold_trees_d: list[tuple[Any, np.ndarray | None, np.ndarray | None, set[int], set[int]]] = []
+                            for k_p in range(5):
+                                tr_p = np.where(pos_folds != k_p)[0]
+                                va_p = np.where(pos_folds == k_p)[0]
+                                if len(tr_p) < 24 or np.unique(a_int[tr_p]).size < 2:
+                                    continue
+                                msl_p = max(12 if use_otsu_v else 16, int(round((0.03 if use_otsu_v else 0.04) * len(tr_p))))
+                                if 2 * msl_p > len(tr_p):
+                                    continue
+                                X_tr_p = X_pos_u[tr_p]
+                                X_va_p = X_pos_u[va_p]
+                                sel_p: np.ndarray | None = None
+                                if X_tr_p.shape[1] > 24:
+                                    sc_p = _marginal_relevance_scores(X_tr_p, a_int[tr_p].astype(np.float64))
+                                    sel_p = _universal_screen_cols(X_tr_p, sc_p, mult=1.2, min_k=8, max_k=24)
+                                    X_tr_p = X_tr_p[:, sel_p]
+                                    X_va_p = X_va_p[:, sel_p]
+                                otsu_thrs: np.ndarray | None = None
+                                if use_otsu_v:
+                                    otsu_thrs = np.array(
+                                        [_otsu_threshold_1d_pos(X_tr_p[:, jj]) for jj in range(X_tr_p.shape[1])],
+                                        dtype=np.float64,
+                                    )
+                                    X_tr_p = (X_tr_p > otsu_thrs[None, :]).astype(np.float64)
+                                    X_va_p = (X_va_p > otsu_thrs[None, :]).astype(np.float64)
+                                clf_p = DecisionTreeClassifier(
+                                    max_depth=int(d_pos),
+                                    min_samples_leaf=msl_p,
+                                    random_state=seed + 739 + 19 * k_p + 7 * int(d_pos) + (101 if use_otsu_v else 0),
+                                )
+                                clf_p.fit(X_tr_p, a_int[tr_p])
+                                tr_lids_p = clf_p.apply(X_tr_p)
+                                va_lids_p = clf_p.apply(X_va_p)
+                                z0_lids: set[int] = set()
+                                z1_lids: set[int] = set()
+                                for lid_p in np.unique(tr_lids_p):
+                                    ml_p = tr_lids_p == lid_p
+                                    n_lp = int(np.sum(ml_p))
+                                    if n_lp < msl_p:
+                                        continue
+                                    n0_lp = int(np.sum(a_int[tr_p[ml_p]] == 0))
+                                    if n0_lp == 0:
+                                        z0_lids.add(int(lid_p))
+                                    elif n0_lp == n_lp:
+                                        z1_lids.add(int(lid_p))
+                                if z0_lids:
+                                    in_zero0_oof[va_p[np.isin(va_lids_p, list(z0_lids))]] = True
+                                if z1_lids:
+                                    in_zero1_oof[va_p[np.isin(va_lids_p, list(z1_lids))]] = True
+                                fold_trees_d.append((clf_p, sel_p, otsu_thrs, z0_lids, z1_lids))
 
-                    for miss_arm, oof_m in ((0, in_zero0_oof), (1, in_zero1_oof)):
-                        n_m = int(np.sum(oof_m))
-                        mass_m = float(n_m) / float(max(n, 1))
-                        if n_m >= 10 and n_m < n:
-                            n0_obs_m = int(np.sum(a_int[oof_m] == 0))
-                            _record_observed_subgroup(
-                                "oof_continuous_positivity_tree",
-                                n_m,
-                                n0_obs_m,
-                                n_m - n0_obs_m,
-                                float(np.mean(e_oof[oof_m])),
-                            )
-                        if n_m < 25 or n_m >= n or mass_m < 0.05:
-                            continue
-                        n0_m = int(np.sum(a_int[oof_m] == 0))
-                        n1_m = n_m - n0_m
-                        if (miss_arm == 0 and n0_m != 0) or (miss_arm == 1 and n1_m != 0):
-                            continue
-                        n1_rest = n1_u - n1_m
-                        n0_rest = n0_u - n0_m
-                        p1_rest = float(n1_rest) / float(max(n1_rest + n0_rest, 1))
-                        mean_e_m = float(np.mean(e_oof[oof_m]))
-                        if miss_arm == 0:
-                            p_f = float(sp_stats.fisher_exact([[n1_m, 0], [n1_rest, n0_rest]], alternative="greater").pvalue)
-                            e_ok = mean_e_m >= max(0.88, p1_rest + 0.05)
-                            e_hi_ok = mean_e_m >= 0.94
-                        else:
-                            p_f = float(sp_stats.fisher_exact([[0, n0_m], [n1_rest, n0_rest]], alternative="less").pvalue)
-                            e_ok = mean_e_m <= min(0.12, p1_rest - 0.05)
-                            e_hi_ok = mean_e_m <= 0.06
-                        p_floor_m = (1.0 - 0.05) ** n_m
-                        if e_ok and (2.0 * p_f < 1e-4) and ((2.0 * p_floor_m < 0.15) or (n_m >= 35 and e_hi_ok)):
-                            discrete_zero_cell_violation = True
-                            discrete_zero_cells.append(
-                                {
-                                    "source": "oof_continuous_positivity_tree",
-                                    "n_cell": n_m,
-                                    "mass_ctx": mass_m,
-                                    "missing_arm": int(miss_arm),
-                                    "mean_e_oof": mean_e_m,
-                                    "p_fisher": float(p_f),
-                                    "p_pos_floor_005": float(p_floor_m),
-                                }
-                            )
+                            for miss_arm, oof_m in ((0, in_zero0_oof), (1, in_zero1_oof)):
+                                n_m = int(np.sum(oof_m))
+                                mass_m = float(n_m) / float(max(n, 1))
+                                if n_m >= 10 and n_m < n:
+                                    n0_obs_m = int(np.sum(a_int[oof_m] == 0))
+                                    _record_observed_subgroup(
+                                        f"oof_positivity_tree_{view_nm}_d{d_pos}",
+                                        n_m,
+                                        n0_obs_m,
+                                        n_m - n0_obs_m,
+                                        float(np.mean(e_oof[oof_m])),
+                                    )
+                                if n_m < 24 or n_m >= n or mass_m < 0.04:
+                                    continue
+                                n0_m = int(np.sum(a_int[oof_m] == 0))
+                                n1_m = n_m - n0_m
+                                if (miss_arm == 0 and n0_m != 0) or (miss_arm == 1 and n1_m != 0):
+                                    continue
+                                n1_rest = n1_u - n1_m
+                                n0_rest = n0_u - n0_m
+                                p1_rest = float(n1_rest) / float(max(n1_rest + n0_rest, 1))
+                                mean_e_m = float(np.mean(e_oof[oof_m]))
+                                if miss_arm == 0:
+                                    p_f = float(sp_stats.fisher_exact([[n1_m, 0], [n1_rest, n0_rest]], alternative="greater").pvalue)
+                                    p_cell_t = float(n_tree_tests) * (p1_cap ** n_m)
+                                    e_ok = mean_e_m >= max(0.85, p1_rest + 0.05)
+                                    e_hi_ok = mean_e_m >= 0.94
+                                else:
+                                    p_f = float(sp_stats.fisher_exact([[0, n0_m], [n1_rest, n0_rest]], alternative="less").pvalue)
+                                    p_cell_t = float(n_tree_tests) * (p0_cap ** n_m)
+                                    e_ok = mean_e_m <= min(0.15, p1_rest - 0.05)
+                                    e_hi_ok = mean_e_m <= 0.06
+                                p_f_bonf = float(n_tree_tests) * p_f
+                                p_floor_m = (1.0 - 0.05) ** n_m
+                                emp_tree_hit = bool(
+                                    n_m >= 24
+                                    and mass_m >= 0.04
+                                    and p_f_bonf < 1e-5
+                                    and p_cell_t < 1e-4
+                                )
+                                mod_tree_hit = bool(
+                                    e_ok
+                                    and p_f_bonf < 1e-4
+                                    and ((float(n_tree_tests) * p_floor_m < 0.25) or (n_m >= 32 and e_hi_ok))
+                                )
+                                if emp_tree_hit or mod_tree_hit:
+                                    discrete_zero_cell_violation = True
+                                    detected_oof_tree_rules.append((fold_trees_d, int(miss_arm), keep_pos_c))
+                                    discrete_zero_cells.append(
+                                        {
+                                            "source": f"oof_positivity_tree_{view_nm}_d{d_pos}",
+                                            "depth": int(d_pos),
+                                            "view": view_nm,
+                                            "n_cell": n_m,
+                                            "mass_ctx": mass_m,
+                                            "missing_arm": int(miss_arm),
+                                            "mean_e_oof": mean_e_m,
+                                            "empirical_without_model_veto": emp_tree_hit,
+                                            "p_fisher_bonf": float(p_f_bonf),
+                                            "p_cell_bonf": float(p_cell_t),
+                                            "p_pos_floor_005": float(p_floor_m),
+                                        }
+                                    )
+                        if discrete_zero_cell_violation:
                             break
 
             # Context-only domain-agnostic discrete binary lexical indicator check (ZERO keywords,
@@ -11976,9 +12301,14 @@ class _OutsideInCausalPipelineBase:
                                             }
                                         )
                                         break
-            # Read-only query diagnostic: also flag query rows falling into any context-detected
-            # discrete zero-arm cell (NEVER influences context abstention or predictions!).
-            if detected_discrete_cell_specs and study.X_manual_q is not None and study.X_manual_q.shape[0] == n_q:
+            # Read-only query diagnostic: flag query rows falling into any context-detected
+            # prespecified, discrete, or continuous-OOF-tree zero-arm stratum (NEVER influences
+            # context abstention or predictions; strictly row-independent!).
+            if detected_prespecified_vals and prespecified_strata_q is not None and len(prespecified_strata_q) == n_q:
+                ps_q_arr = np.asarray(prespecified_strata_q)
+                for ps_val in detected_prespecified_vals:
+                    q_unsup_mask = q_unsup_mask | (ps_q_arr == ps_val)
+            if (detected_discrete_cell_specs or detected_oof_tree_rules) and study.X_manual_q is not None and study.X_manual_q.shape[0] == n_q:
                 X_pos_q_clean = np.where(
                     np.isfinite(study.X_manual_q), np.asarray(study.X_manual_q, dtype=np.float64), 0.0
                 )
@@ -11991,8 +12321,23 @@ class _OutsideInCausalPipelineBase:
                         else:
                             q_in_cell[:] = False
                     q_unsup_mask = q_unsup_mask | q_in_cell
-                n_q_unsup = int(np.sum(q_unsup_mask))
-                q_unsup_share = float(np.mean(q_unsup_mask)) if n_q > 0 else 0.0
+                for fold_trees_d, miss_arm_d, keep_pos_d in detected_oof_tree_rules:
+                    if X_pos_q_clean.shape[1] == len(keep_pos_d) and fold_trees_d:
+                        Xq_u = X_pos_q_clean[:, keep_pos_d]
+                        votes_q = np.zeros(n_q, dtype=np.int64)
+                        for clf_p, sel_p, otsu_thrs, z0_lids, z1_lids in fold_trees_d:
+                            target_lids = z0_lids if miss_arm_d == 0 else z1_lids
+                            if not target_lids:
+                                continue
+                            Xq_in = Xq_u[:, sel_p] if sel_p is not None else Xq_u
+                            if otsu_thrs is not None:
+                                Xq_in = (Xq_in > otsu_thrs[None, :]).astype(np.float64)
+                            q_lids = clf_p.apply(Xq_in)
+                            votes_q += np.isin(q_lids, list(target_lids)).astype(np.int64)
+                        min_v_q = max(1, (len(fold_trees_d) + 1) // 2)
+                        q_unsup_mask = q_unsup_mask | (votes_q >= min_v_q)
+            n_q_unsup = int(np.sum(q_unsup_mask))
+            q_unsup_share = float(np.mean(q_unsup_mask)) if n_q > 0 else 0.0
 
             if worst_observed_subgroup is None and n >= 20:
                 # Continuous/pure-embedding designs without discrete cells: record swap-symmetric
@@ -12008,6 +12353,25 @@ class _OutsideInCausalPipelineBase:
                         n0_t = int(np.sum(a_int[t_idx] == 0))
                         _record_observed_subgroup(tail_lbl, n_t, n0_t, n_t - n0_t, float(np.mean(e_oof[t_idx])))
 
+            unassessed_small_cell_warning = bool(excluded_small_cell_mass > 0.25)
+            observed_support_diag = {
+                "empirical_zero_arm_detected": bool(discrete_zero_cell_violation),
+                "n_prespecified_strata_tested": int(n_prespecified_strata_tested),
+                "n_1d_cells_tested": int(n_1d_cells_tested),
+                "n_joint_cells_tested": int(n_joint_cells_tested),
+                "oof_tree_depths_tested": list(oof_tree_depths_tested),
+                "worst_observed_subgroup": worst_observed_subgroup,
+                "discrete_zero_cells": discrete_zero_cells,
+            }
+            modeled_support_diag = {
+                "overlap_population_mass": overlap_mass,
+                "overlap_ate_estimate": ov_ate_est,
+                "overlap_ate_se": ov_ate_se,
+                "unsupported_mass_ctx": clip_rate_pos,
+                "n_clipped_low_ctx": n_lo_clip,
+                "n_clipped_high_ctx": n_hi_clip,
+                "propensity_oof_auroc": pos_auroc,
+            }
             pos_diag_extra = {
                 "overlap_population_mass": overlap_mass,
                 "overlap_ate_estimate": ov_ate_est,
@@ -12021,6 +12385,13 @@ class _OutsideInCausalPipelineBase:
                 "discrete_zero_cell_violation": discrete_zero_cell_violation,
                 "excluded_small_cell_mass": float(excluded_small_cell_mass),
                 "n_joint_cells_tested": int(n_joint_cells_tested),
+                "unassessed_small_cell_warning": unassessed_small_cell_warning,
+                "unassessed_support_note": (
+                    "Finite search (prespecified, <=3-way discrete, depth<=4 OOF trees) cannot certify "
+                    "positivity when excluded_small_cell_mass is high or for hidden high-order parity."
+                ),
+                "observed_support": observed_support_diag,
+                "modeled_support": modeled_support_diag,
                 "worst_observed_subgroup": worst_observed_subgroup,
             }
             # Strictly context-only positivity gate (NEVER depends on query rows or q_unsup_share!)
@@ -12046,6 +12417,9 @@ class _OutsideInCausalPipelineBase:
                     "unsupported_query_share": q_unsup_share,
                     "excluded_small_cell_mass": float(excluded_small_cell_mass),
                     "n_joint_cells_tested": int(n_joint_cells_tested),
+                    "unassessed_small_cell_warning": unassessed_small_cell_warning,
+                    "observed_support": observed_support_diag,
+                    "modeled_support": modeled_support_diag,
                     "discrete_zero_cells": discrete_zero_cells,
                 }
                 if is_bnd:

@@ -912,8 +912,9 @@ def test_v35_astra_2026_12_22_lgb_censoring_survivors_and_proper_likelihood() ->
             fit = H._fit_lgb_discrete_hazard(Z, t, ev, is_censor=is_c, seed=7)
         assert fit is not None and fit.get("is_poisson") is True
     # Both censoring and event final bins MUST retain ALL 160 administrative horizon survivors with exact exposure init_score!
-    assert captured[0] == (170, 10, 160, True), f"Censoring final bin dropped survivors: {captured[0]}"
-    assert captured[1] == (170, 10, 160, True), f"Event final bin mismatch: {captured[1]}"
+    assert captured[0] == captured[1], f"Censoring vs event final bin asymmetry: {captured}"
+    assert captured[0][2] == 160 and captured[0][3] is True, f"Censoring final bin dropped survivors: {captured[0]}"
+    assert captured[0][1] > 0 and captured[0][0] == captured[0][1] + 160, f"Unexpected final bin counts: {captured[0]}"
 
     # §3.2 exact 8-point population counterexample: delayed first event MUST NOT beat truth!
     T = np.repeat([0.05, 0.2, 0.5, 0.85], 2)
@@ -1085,6 +1086,7 @@ def test_eval_harness_astra_2026_12_22_roster_completeness_and_provenance(tmp_pa
         json.dumps(
             {
                 "suite": "oci_other4",
+                "plan_version": ev._STANDARD_PLAN_VERSION,
                 "mil_inner_folds": 3,
                 "code_provenance": prov,
                 "records": [
@@ -1101,7 +1103,7 @@ def test_eval_harness_astra_2026_12_22_roster_completeness_and_provenance(tmp_pa
                         "ate_se": 0.05,
                         "ate_ci_low": 0.00,
                         "ate_ci_high": 0.20,
-                        "estimator_config": {"method": "v35_default"},
+                        "estimator_config": ev._expected_config_fields_for_method("v35_default"),
                     }
                 ],
             }
@@ -1376,7 +1378,7 @@ def test_eval_harness_astra_dd3ae76a_d22_6_strict_merge_and_effective_config(tmp
             "ate_ci_low": -0.03,
             "ate_ci_high": 0.05,
             "prediction_sha256": "a" * 64,
-            "estimator_config": {"variant": meth},
+            "estimator_config": ev._expected_config_fields_for_method(meth),
             "code_provenance": json.loads(json.dumps(prov)),
         }
         for (sid, meth, sd, st) in keys
@@ -1384,7 +1386,10 @@ def test_eval_harness_astra_dd3ae76a_d22_6_strict_merge_and_effective_config(tmp
 
     part_f = tmp_path / "part.json"
     out_f = tmp_path / "merged.json"
-    part_f.write_text(json.dumps({"records": base_rows, "suite": "adv_r2_dev", "n_draws": 1}), encoding="utf-8")
+    part_f.write_text(
+        json.dumps({"records": base_rows, "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+        encoding="utf-8",
+    )
     ev.merge_parts([part_f], out_f)
     z_ok = json.loads(out_f.read_text(encoding="utf-8"))
     assert z_ok["status"] == "complete" and z_ok["roster_complete"] is True and z_ok["digests_verified"] is True
@@ -1410,24 +1415,36 @@ def test_eval_harness_astra_dd3ae76a_d22_6_strict_merge_and_effective_config(tmp
             for r in d:
                 for k_drop in ("abstained", "ate_pred", "ate_se", "ate_ci_low", "ate_ci_high", "prediction_sha256", "estimator_config"):
                     r.pop(k_drop, None)
-        part_f.write_text(json.dumps({"records": d, "suite": "adv_r2_dev", "n_draws": 1}), encoding="utf-8")
+        part_f.write_text(
+            json.dumps({"records": d, "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+            encoding="utf-8",
+        )
         with pytest.raises(ValueError):
             ev.merge_parts([part_f], out_f)
 
     # Probe 11 extra bypasses: explicit expected_keys with bad digest, unknown suite, n_draws=0, recovery bad digest
     bad_dig = [dict(r, input_digest="0" * 64) for r in json.loads(json.dumps(base_rows))]
-    part_f.write_text(json.dumps({"records": bad_dig, "suite": "adv_r2_dev", "n_draws": 1}), encoding="utf-8")
+    part_f.write_text(
+        json.dumps({"records": bad_dig, "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError):
         ev.merge_parts([part_f], out_f, expected_keys=keys)
     ev.merge_parts([part_f], out_f, allow_incomplete=True)
     z_rec = json.loads(out_f.read_text(encoding="utf-8"))
     assert z_rec["status"] == "incomplete_recovery" and z_rec["roster_complete"] is False and z_rec["digests_verified"] is False
 
-    part_f.write_text(json.dumps({"records": [dict(base_rows[0], suite="adv_r2_deev")], "suite": "adv_r2_deev", "n_draws": 1}), encoding="utf-8")
+    part_f.write_text(
+        json.dumps({"records": [dict(base_rows[0], suite="adv_r2_deev")], "suite": "adv_r2_deev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError):
         ev.merge_parts([part_f], out_f)
 
-    part_f.write_text(json.dumps({"records": base_rows[:1], "suite": "adv_r2_dev", "n_draws": 0}), encoding="utf-8")
+    part_f.write_text(
+        json.dumps({"records": base_rows[:1], "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 0}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError):
         ev.merge_parts([part_f], out_f)
 
@@ -1750,6 +1767,343 @@ def test_v35_astra_8cbc0ed6_a8c5_rmst_multisplit_support_stability_and_no_fp() -
     for sd in range(8):
         d_sm = u._check_conditional_rmst_support_and_bounds(X, A, t_obs_sm, ev_obs_sm, horizon=365.0, seed=sd)
         assert d_sm["support_failed"] is False, f"False positive on smooth censoring at seed {sd}"
+
+
+def test_v35_astra_4915faa0_f49_1_positivity_jitter_conj_parity_and_prespecified_strata() -> None:
+    """Astra 4915faa0 §1.1 (F49-1): Jittered/conj4/parity4 positivity detection, prespecified_strata,
+    observed vs modeled support separation, unassessed_small_cell_warning, and benign sparse-positive 0 FP.
+    """
+    from dataclasses import replace
+
+    rng = np.random.default_rng(491)
+    # 1. jitter3 (+ N(0, 0.01)), conj4 (4-way conjunction), parity4 (4-bit parity), orig & swap
+    x3 = np.tile(np.indices((2,) * 3).reshape(3, -1).T, (48, 1)).astype(np.float64)
+    ix3 = np.arange(len(x3))
+    g3 = x3.sum(1) == 3
+    a3 = np.where(g3, 1, (ix3 // 8) % 2).astype(np.int8)
+    ord3 = np.argsort(-g3.astype(int), kind="stable")
+    xj3 = x3[ord3] + rng.normal(0.0, 0.01, size=x3.shape)
+
+    x4 = np.tile(np.indices((2,) * 4).reshape(4, -1).T, (32, 1)).astype(np.float64)
+    ix4 = np.arange(len(x4))
+    g_conj4 = x4.sum(1) == 4
+    a_conj4 = np.where(g_conj4, 1, (ix4 // 16) % 2).astype(np.int8)
+    ord_c4 = np.argsort(-g_conj4.astype(int), kind="stable")
+
+    g_par4 = (x4.sum(1).astype(int) % 2) == 1
+    a_par4 = np.where(g_par4, 1, (ix4 // 16) % 2).astype(np.int8)
+    ord_p4 = np.argsort(-g_par4.astype(int), kind="stable")
+
+    cases = [
+        ("jitter3", xj3, a3[ord3], g3[ord3].astype(np.float64)),
+        ("conj4", x4[ord_c4], a_conj4[ord_c4], g_conj4[ord_c4].astype(np.float64)),
+        ("parity4", x4[ord_p4], a_par4[ord_p4], g_par4[ord_p4].astype(np.float64)),
+    ]
+    for tag, X_in, A_in, Y_in in cases:
+        for orient, A_use in (("orig", A_in), ("swap", (1 - A_in).astype(np.int8))):
+            st = FactualStudy(f"f49_1_{tag}_{orient}", "continuous", "tabular_only", A_use, Y_in, 16, X_in, X_in[:16])
+            p = UnifiedCausalPipelineV35(
+                n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+            ).fit_predict(st, seed=0)
+            p.validate(16, "continuous")
+            assert p.extra.get("abstained") is True, f"Missed {tag} ({orient})"
+            assert p.extra.get("abstention_reason") == "treatment_positivity_violation"
+            assert int(p.extra.get("n_unsupported_queries", 0)) == 16
+            assert isinstance(p.extra.get("observed_support"), dict)
+            assert isinstance(p.extra.get("modeled_support"), dict)
+
+    # 2. parity3 with 3 nuisance bits -> unassessed_small_cell_warning, and prespecified_strata catches it!
+    z_p3 = np.column_stack([x3] + [(ix3 // (16 * (2 ** l))) % 2 for l in range(3)])
+    g_p3 = (x3.sum(1).astype(int) % 2) == 1
+    a_p3 = np.where(g_p3, 1, (ix3 // 8) % 2).astype(np.int8)
+    ord_p3 = np.argsort(-g_p3.astype(int), kind="stable")
+    st_p3 = FactualStudy("f49_1_parity3", "continuous", "tabular_only", a_p3[ord_p3], g_p3[ord_p3].astype(np.float64), 16, z_p3[ord_p3], z_p3[ord_p3][:16])
+    est_p3 = UnifiedCausalPipelineV35(n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    p_un = est_p3.fit_predict(st_p3, seed=0)
+    assert p_un.extra.get("unassessed_small_cell_warning") is True or p_un.extra.get("abstained") is True
+    strata_ctx = np.where(g_p3[ord_p3], "odd_parity", "even_parity")
+    strata_q = strata_ctx[:16]
+    p_pre = est_p3.fit_predict(st_p3, seed=0, prespecified_strata_ctx=strata_ctx, prespecified_strata_q=strata_q)
+    assert p_pre.extra.get("abstained") is True
+    assert int(p_pre.extra.get("n_unsupported_queries", 0)) == 16
+
+    # 3. Sparse genuinely positive continuous control (e in [0.10, 0.90]) -> 0 FP!
+    rng_c = np.random.default_rng(4910)
+    Xc = rng_c.normal(size=(420, 6))
+    ec = np.clip(expit(0.9 * Xc[:400, 0] - 0.7 * Xc[:400, 1]), 0.10, 0.90)
+    Ac = (rng_c.random(400) < ec).astype(np.int8)
+    Yc = 0.6 * Xc[:400, 0] + 0.5 * Ac + rng_c.normal(0.0, 0.4, size=400)
+    st_c = FactualStudy("f49_1_sparse_pos_ctrl", "continuous", "tabular_only", Ac, Yc, 20, Xc[:400], Xc[400:])
+    p_c = UnifiedCausalPipelineV35(
+        n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    ).fit_predict(st_c, seed=0)
+    assert p_c.extra.get("abstained") is False
+
+
+def test_v35_astra_4915faa0_f49_2_rmst_late_horizon_materiality_and_r4_controls() -> None:
+    """Astra 4915faa0 §1.2 (F49-2): Materiality-driven (0, H) RMST follow-up support (no 0.75 H cliff,
+    no <10 parametric Uniform fallback), catching c in {0.76, 0.85} & R4 r4_04 while passing R4 r4_05.
+    """
+    import oci.swarm_pipeline.unified_v3 as u
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import get_adversarial_healthcare_r4_dev_laws
+
+    # 1. Astra Check 2: late administrative censoring walls at c in {0.76, 0.85} (survive & few), orig & swap
+    for c_cut in (0.76, 0.85):
+        for kind in ("survive", "few"):
+            rng = np.random.default_rng(4920 + int(c_cut * 100) + (0 if kind == "survive" else 1))
+            n = 600
+            X = rng.normal(size=(n, 6))
+            A = (rng.random(n) < 0.5).astype(np.int8)
+            trap = (A == 1) & (X[:, 0] > 0.25)
+            t_ev = rng.exponential(scale=(2.2 if kind == "survive" else 0.75), size=n)
+            t_ce = np.where(trap, rng.uniform(0.15, c_cut, n), np.where(rng.random(n) < 0.25, rng.uniform(0.15, 0.98, n), 2.0))
+            t_obs = np.minimum(np.minimum(t_ev, t_ce), 1.0)
+            ev_obs = ((t_ev <= t_ce) & (t_ev < 1.0)).astype(np.int8)
+            for orient, a_use in (("orig", A), ("swap", (1 - A).astype(np.int8))):
+                d = u._check_conditional_rmst_support_and_bounds(X, a_use, t_obs, ev_obs, horizon=365.0, seed=0)
+                assert d["support_failed"] is True, f"Missed Check 2 c={c_cut} {kind} ({orient})"
+                assert isinstance(d.get("max_supported_horizon_by_arm"), dict)
+
+    # 2. Small rest-of-arm cohort (<10) uses non-parametric fallback (p_wall_bonf_diag is None, no Uniform fallback)
+    rng_s = np.random.default_rng(4929)
+    ns = 120
+    Xs = rng_s.normal(size=(ns, 4))
+    As = (np.arange(ns) % 2).astype(np.int8)
+    ts = np.where(As == 1, np.where(Xs[:, 0] > -0.8, 0.5, 0.99), 0.99)
+    es = np.zeros(ns, dtype=np.int8)
+    ds = u._check_conditional_rmst_support_and_bounds(Xs, As, ts, es, horizon=365.0, seed=0)
+    assert isinstance(ds, dict) and "max_supported_horizon_by_arm" in ds
+
+    # 3. Locked R4 v1 dev controls: r4_04 (0.76-0.82 H trap -> withhold) vs r4_05 (late-censoring positive control -> estimate)
+    r4_map = {l.law_id: l for l in get_adversarial_healthcare_r4_dev_laws()}
+    r4_04 = next(v for k, v in r4_map.items() if k.startswith("r4_04"))
+    r4_05 = next(v for k, v in r4_map.items() if k.startswith("r4_05"))
+    s04, _ = r4_04.sample_draw(0)
+    s05, _ = r4_05.sample_draw(0)
+    est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    p04 = est.fit_predict(s04, seed=0)
+    p05 = est.fit_predict(s05, seed=0)
+    assert p04.extra.get("abstained") is True and p04.extra.get("abstention_reason") == "insufficient_conditional_followup_support"
+    assert p05.extra.get("abstained") is False
+
+
+def test_v35_astra_4915faa0_f49_6_rmst_exact_horizon_boundary_and_poisson_bin_parity() -> None:
+    """Astra 4915faa0 §4.1 (F49-6): Unified exact horizon t >= H - 1e-12 -> ev=0 boundary convention
+    and identical CV / full-refit Poisson bin edges via _build_interval_eval_edges.
+    """
+    import oci.swarm_pipeline.unified_v3 as u
+
+    H = u._ExactTimeRMSTArmModel
+    rng = np.random.default_rng(496)
+    n = 260
+    X = rng.normal(size=(n, 4))
+    t_base = np.concatenate([rng.uniform(0.05, 0.92, size=200), np.full(60, 1.0)])
+    e_base = np.concatenate([rng.integers(0, 2, size=200), np.zeros(60, dtype=np.int8)]).astype(np.int8)
+    bf = u._BlockBundle({"m": X}, {"m": [f"x{j}" for j in range(4)]}, ("m",))
+    f_in = np.arange(n) % 2
+
+    # 1. Exact horizon boundary equivalence across H - 5e-13, H, H + 5e-13 with ev in {0, 1}
+    m_ref = H(seed=5, v34_exact_rmst=True).fit(bf, t_base, e_base, f_in)
+    mu_ref, ps_ref, _ = m_ref.predict_mu_and_pseudo(bf, t_base, e_base)
+    for dt_eps in (-5e-13, 0.0, 5e-13):
+        t_p = np.where(t_base >= 1.0 - 1e-12, np.clip(1.0 + dt_eps, 0.0, 1.0), t_base)
+        e_p = np.where(t_base >= 1.0 - 1e-12, 1, e_base).astype(np.int8)
+        m_p = H(seed=5, v34_exact_rmst=True).fit(bf, t_p, e_p, f_in)
+        mu_p, ps_p, _ = m_p.predict_mu_and_pseudo(bf, t_p, e_p)
+        assert float(np.max(np.abs(mu_ref - mu_p))) < 1e-12, f"Boundary drift at dt={dt_eps}"
+        assert float(np.max(np.abs(ps_ref - ps_p))) < 1e-12, f"Pseudo drift at dt={dt_eps}"
+
+    # 2. CV vs final lgb_full refit use identical _build_interval_eval_edges
+    for is_c in (False, True):
+        bnd = m_ref.ce_bundle if is_c else m_ref.ev_bundle
+        lgb_m = bnd.get("lgb_model")
+        if lgb_m is not None:
+            exp_edges = H._build_interval_eval_edges(t_base, e_base, is_censor=is_c)
+            assert np.array_equal(lgb_m["edges"], exp_edges), f"Poisson bin edge mismatch is_censor={is_c}"
+
+
+def test_eval_harness_astra_4915faa0_f49_5_check14_bypasses_and_r4_provenance(tmp_path) -> None:
+    """Astra 4915faa0 §6.1 & §3.2 (F49-5): Reject all 4 Check 14 merge_parts bypasses, bind R4 provenance,
+    and log signed query_cate_mean_bias.
+    """
+    import json
+    import scripts.swarm.eval_multimodal_mil_baseline as ev
+
+    # 1. R4 manifest/generator/scorer provenance bound + adv_r4_dev canonical roster
+    prov = ev.capture_code_provenance()
+    bm = prov["benchmark_manifests"]
+    assert bm.get("r4_manifest_sha256") and bm.get("r4_generator_sha256") and bm.get("r4_scorer_sha256")
+    r4_keys, r4_digests = ev.build_expected_roster_and_digests_for_suite("adv_r4_dev", seed=0, mil_inner_folds=3, n_draws=1)
+    # 3 text-bearing laws (r4_01, r4_04, r4_05) x 3 methods + 2 non-text laws (r4_02, r4_03) x 1 method = 11
+    assert len(r4_keys) == 11 and len(r4_digests) == 5
+
+    # 2. All 4 Check 14 bypasses rejected on canonical suite adv_r2_dev
+    keys, digests = ev.build_expected_roster_and_digests_for_suite("adv_r2_dev", seed=0, mil_inner_folds=3, n_draws=1)
+    base_rows = [
+        {
+            "study_id": sid,
+            "method": meth,
+            "seed": sd,
+            "suite": st,
+            "input_digest": digests[(sid, sd, st)],
+            "identification_stratum": "identifiable",
+            "abstained": False,
+            "ate_pred": 0.01,
+            "ate_se": 0.02,
+            "ate_ci_low": -0.03,
+            "ate_ci_high": 0.05,
+            "prediction_sha256": "b" * 64,
+            "estimator_config": ev._expected_config_fields_for_method(meth),
+            "code_provenance": json.loads(json.dumps(prov)),
+        }
+        for (sid, meth, sd, st) in keys
+    ]
+    part_f = tmp_path / "p14.json"
+    out_f = tmp_path / "m14.json"
+
+    for bypass in ("bad_hex", "neg_se", "ci_excludes_ate", "method_cfg_mismatch", "missing_cfg_key", "missing_plan"):
+        rows = json.loads(json.dumps(base_rows))
+        payload: dict[str, Any] = {"records": rows, "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}
+        if bypass == "bad_hex":
+            rows[0]["prediction_sha256"] = "not-a-valid-sha256"
+        elif bypass == "neg_se":
+            rows[0]["ate_se"] = -0.01
+        elif bypass == "ci_excludes_ate":
+            rows[0]["ate_ci_low"] = 0.02
+        elif bypass == "method_cfg_mismatch":
+            sl_row = next(r for r in rows if r["method"].startswith("v35_mil_t1_sl_m"))
+            sl_row["estimator_config"]["use_neural_mil"] = False
+        elif bypass == "missing_cfg_key":
+            rows[0]["estimator_config"] = {"dummy": True}
+        elif bypass == "missing_plan":
+            payload.pop("plan_version")
+        part_f.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ev.merge_parts([part_f], out_f)
+
+    # Bypass 4: conflicting expected_digests_override on canonical suite rejected; custom non-canonical labeled custom_override
+    part_f.write_text(
+        json.dumps({"records": base_rows, "suite": "adv_r2_dev", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+        encoding="utf-8",
+    )
+    bad_override = {k: ("f" * 64) for k in digests}
+    with pytest.raises(ValueError, match="Conflicting expected_digests_override"):
+        ev.merge_parts([part_f], out_f, expected_digests_override=bad_override)
+
+    custom_rows = [dict(base_rows[0], suite="custom_exp_suite", input_digest="c" * 64)]
+    custom_key = [(custom_rows[0]["study_id"], custom_rows[0]["method"], custom_rows[0]["seed"], "custom_exp_suite")]
+    custom_dig = {(custom_rows[0]["study_id"], custom_rows[0]["seed"], "custom_exp_suite"): "c" * 64}
+    part_f.write_text(
+        json.dumps({"records": custom_rows, "suite": "custom_exp_suite", "plan_version": ev._STANDARD_PLAN_VERSION, "n_draws": 1}),
+        encoding="utf-8",
+    )
+    ev.merge_parts([part_f], out_f, expected_keys=custom_key, expected_digests_override=custom_dig)
+    z_cust = json.loads(out_f.read_text(encoding="utf-8"))
+    assert z_cust["status"] == "custom_override" and z_cust["custom_override_used"] is True
+
+    # 3. Signed query_cate_mean_pred / query_cate_mean_true / query_cate_mean_bias logged cleanly
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import get_adversarial_healthcare_r4_dev_laws
+    from oci.swarm_pipeline.schema import CausalPrediction
+
+    r4_03 = next(l for l in get_adversarial_healthcare_r4_dev_laws() if l.law_id.startswith("r4_03"))
+    st_m, truth_m = r4_03.sample_draw(0)
+    nq_m = st_m.n_q
+    pred_m = CausalPrediction(
+        mu0=np.zeros(nq_m),
+        mu1=np.full(nq_m, 0.6),
+        cate=np.full(nq_m, 0.6),
+        ate=0.5,
+        ate_se=0.1,
+        ate_ci_low=0.3,
+        ate_ci_high=0.7,
+        propensity_q=np.full(nq_m, 0.5),
+        extra={"abstained": False},
+    )
+    rec = ev._extract_record(
+        st_m, pred_m, truth_m, method_name="v35_default", runtime_sec=0.1, peak_vram_gib=None,
+        estimator_config=ev._expected_config_fields_for_method("v35_default"),
+    )
+    exp_true_mean = float(np.mean(truth_m.cate_q))
+    assert abs(float(rec["query_cate_mean_pred"]) - 0.6) < 1e-12
+    assert abs(float(rec["query_cate_mean_true"]) - exp_true_mean) < 1e-12
+    assert abs(float(rec["query_cate_mean_bias"]) - (0.6 - exp_true_mean)) < 1e-12
+
+
+def test_v35_astra_4915faa0_f49_3_non_mil_small_n_m2_stage6_isolation_and_rmst_extra() -> None:
+    """#516 honesty-guard catch: non-MIL small-n (M_in=2) Stage 6 sub_nuis_cache exact 0.0 s_va isolation
+    + max_supported_horizon_by_arm forwarded on abstained RMST CausalPredictions.
+    """
+    import sys
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as uv
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import get_adversarial_healthcare_r4_dev_laws
+
+    # 1. Exact #516 reproduction: n_ctx=64, n_folds=5, use_neural_mil=False -> n_tr=51 < 60 -> M_in=2!
+    rng = np.random.default_rng(516)
+    n_ctx, n_q = 64, 8
+    X = rng.normal(size=(n_ctx + n_q, 6))
+    A = (np.arange(n_ctx) % 2).astype(np.int8)
+    Y = (rng.uniform(size=n_ctx) < expit(0.5 * X[:n_ctx, 0] + 0.3 * A)).astype(np.float64)
+    st0 = FactualStudy("f49_3_small_m2", "binary", "tabular_only", A, Y, n_q, X[:n_ctx], X[n_ctx:])
+
+    tr = np.where(uv._swap_symmetric_folds(A, 5, seed=17) != 0)[0]
+    in_f = uv._swap_symmetric_folds(A[tr], 2, seed=101)
+    itr0 = np.where(in_f != 0)[0]
+    sf0 = uv._swap_symmetric_folds(A[tr[itr0]], 2, seed=547)
+    idx_sva = sf0 == 0
+    sva_global = tr[itr0[idx_sva]]
+
+    class _Stop(Exception):
+        pass
+
+    def _cap(alter: bool) -> dict[str, np.ndarray]:
+        y_use = Y.copy()
+        if alter:
+            y_use[sva_global] = 1.0 - y_use[sva_global]
+        st_u = FactualStudy("f49_3_small_m2", "binary", "tabular_only", A, y_use, n_q, X[:n_ctx], X[n_ctx:])
+        caps: dict[str, np.ndarray] = {}
+        orig_smc = uv._solve_simplex_mse_core
+
+        def _hook(*a, **kw):
+            d = sys._getframe(1).f_locals
+            if "mj_oof" in d and int(d.get("mi", -1)) == 0:
+                assert np.array_equal(d["sf_m"], sf0)
+                for k, v in d["mj_oof"].items():
+                    caps[k] = v[idx_sva].copy()
+                raise _Stop
+            return orig_smc(*a, **kw)
+
+        def _first(jobs, **kw):
+            uv._fit_outer_fold_universe(**jobs[0])
+
+        est = UnifiedCausalPipelineV35(
+            n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, use_neural_mil=False
+        )
+        with patch.object(uv, "_solve_simplex_mse_core", _hook), patch.object(uv, "_execute_outer_fold_universes", _first):
+            try:
+                est.fit_predict(st_u, seed=0)
+            except _Stop:
+                pass
+        return caps
+
+    p0, p1 = _cap(False), _cap(True)
+    assert p0 and set(p0.keys()) == set(p1.keys())
+    for k in p0:
+        raw_d = float(np.max(np.abs(p0[k] - p1[k])))
+        cen_d = float(np.max(np.abs((p0[k] - p0[k].mean()) - (p1[k] - p1[k].mean()))))
+        assert raw_d == 0.0 and cen_d == 0.0, f"Non-MIL M_in=2 Stage 6 leak in {k}: raw={raw_d}, cen={cen_d}"
+
+    # 2. Abstained RMST CausalPrediction forwards max_supported_horizon_by_arm at top-level & conditional_support_diag
+    r4_04 = next(l for l in get_adversarial_healthcare_r4_dev_laws() if l.law_id.startswith("r4_04"))
+    s04, _ = r4_04.sample_draw(0)
+    p04 = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
+    ).fit_predict(s04, seed=0)
+    assert p04.extra.get("abstained") is True
+    assert isinstance(p04.extra.get("max_supported_horizon_by_arm"), dict)
+    assert isinstance(p04.extra["conditional_support_diag"].get("max_supported_horizon_by_arm"), dict)
+
+
 
 
 

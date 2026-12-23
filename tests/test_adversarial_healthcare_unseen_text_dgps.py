@@ -70,8 +70,11 @@ from benchmarks.swarm_bench_v1.adversarial_healthcare_unseen_text_dgps import (
 from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
 from benchmarks.swarm_bench_v1.content_free_text_controls import (
     CONTENT_FREE_CONTROL_FAMILIES,
+    build_r3_dev_paired_wording_studies,
     evaluate_content_free_surface_controls,
+    summarize_paired_wording_shift,
 )
+from oci.swarm_pipeline.schema import FactualStudy, PatientHistory, PatientNote
 from benchmarks.swarm_bench_v1.numeric_notes_transfer_eval import (
     _LEXICON_F_BOILERPLATE,
     _LEXICON_F_COUNT_DISTRACTORS,
@@ -114,7 +117,7 @@ def test_r3_four_site_disjointness_cross_suite_and_locked_v2_manifests() -> None
     m2 = compute_r3_sealed_eval_manifest()
     assert m1 == m2 and m1["version"] == 1 and m1["round"] == 3 and m1["disjointness_passed"] is True
     assert len(m1["manifest_sha256"]) == 64
-    assert len(m1["generator_source_sha256"]) == 64
+    assert m1["generator_source_sha256"] == "b18673c98bf66847db2035a143bc54f0fb65402bfcaef1d31bf6a715a0d0488b"
     assert len(m1["scorer_source_sha256"]) == 64
 
     assert compute_r1_manifest()["manifest_sha256"] == "1997abde0cafc7c67dca34565502ff894c3b1199337832730c3d771024396e98"
@@ -486,3 +489,137 @@ def test_r3_featurizer_v2_smoke_and_ast_guard(tmp_path: Path) -> None:
     oci_dir = Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline"
     rep_oci = audit_estimator_source([oci_dir])
     assert rep_oci.passed, f"Unexpected oci AST violations: {rep_oci.violations}"
+
+
+# ---------------------------------------------------------------------------
+# 7. F49-4 Regression Tests: Censored RMST Suppression, KM-IPCW, Within-Ctx OOF & Paired Wording
+# ---------------------------------------------------------------------------
+
+
+def test_f49_4_censored_rmst_factual_suppression_km_ipcw_and_oracle_g_optin() -> None:
+    """Astra 4915faa0 §3.3 / Check 8: unequal censoring with 100% survival must suppress naive
+    min(T, C, H) factual_ate_pred and yield exact 0.000d under arm-marginal KM-IPCW!
+    """
+    from types import SimpleNamespace
+
+    a = np.tile([0, 1, 0, 1], 25).astype("int8")
+    y = np.tile([365.0, 365.0, 365.0, 91.25], 25)
+    notes = PatientHistory(notes=(PatientNote(-1.0, "clinic", "No change."),))
+    s_cens = FactualStudy(
+        "f49_4_const_cens",
+        "rmst",
+        "longitudinal_text_only",
+        a,
+        y,
+        20,
+        None,
+        None,
+        histories_ctx=(notes,) * 100,
+        histories_q=(notes,) * 20,
+        event_time_ctx=y,
+        event_indicator_ctx=np.zeros(100, dtype="int8"),
+        rmst_horizon=365.0,
+    )
+    s_cens.validate()
+    t_zero = SimpleNamespace(
+        metadata={"true_prop_ctx": np.full(100, 0.5), "true_ite_ctx": np.zeros(100)},
+        prop_q=np.full(20, 0.5),
+        cate_q=np.zeros(20),
+    )
+
+    rep = evaluate_content_free_surface_controls(s_cens, t_zero)
+    assert len(json.dumps(rep, allow_nan=False)) > 20
+    assert rep["factual_control_status"] == "suppressed_censored_rmst"
+    assert abs(rep["censor_rate_ctx"] - 0.25) < 1e-12
+    for fam in CONTENT_FREE_CONTROL_FAMILIES:
+        ent = rep["families"][fam]
+        assert ent["factual_control_status"] == "suppressed_censored_rmst"
+        assert ent["factual_ate_pred"] is None
+        assert ent["factual_cate_r2"] is None
+        assert ent["factual_cate_pearson"] is None
+        assert ent["ipcw_arm_km_assumption"] == "arm_marginal_km_ipcw_oof"
+        assert abs(ent["ipcw_arm_km_factual_ate_pred"]) < 1e-9, (
+            f"Expected 0.000d KM-IPCW on constant-notes null, got {ent['ipcw_arm_km_factual_ate_pred']}"
+        )
+        assert "oracle_g_ipcw_diagnostic" not in ent
+
+    # Uncensored RMST study retains exact factual_ate_pred
+    s_uncens = FactualStudy(
+        "f49_4_const_uncens",
+        "rmst",
+        "longitudinal_text_only",
+        a,
+        np.where(a == 1, 300.0, 260.0),
+        20,
+        None,
+        None,
+        histories_ctx=(notes,) * 100,
+        histories_q=(notes,) * 20,
+        event_time_ctx=np.where(a == 1, 300.0, 260.0),
+        event_indicator_ctx=np.ones(100, dtype="int8"),
+        rmst_horizon=365.0,
+    )
+    rep_unc = evaluate_content_free_surface_controls(s_uncens, t_zero)
+    assert rep_unc["factual_control_status"] == "uncensored_rmst_exact"
+    assert abs(rep_unc["families"]["sentence_len"]["factual_ate_pred"] - 40.0) < 1e-6
+
+    # r3_04 dev: suppressed by default (no silent oracle G use); opt-in oracle_g_ipcw_diagnostic works when supplied
+    st4, tr4 = sample_adversarial_r3_draw_with_nq("r3_04_unseen_site_informative_rmst_multimodal", "dev", 0, n_q=64)
+    rep4_def = evaluate_content_free_surface_controls(st4, tr4, families=("sentence_len", "sorted_word_lens"))
+    assert rep4_def["factual_control_status"] == "suppressed_censored_rmst"
+    for fam in ("sentence_len", "sorted_word_lens"):
+        ent = rep4_def["families"][fam]
+        assert ent["factual_ate_pred"] is None
+        assert ent["ipcw_arm_km_factual_ate_pred"] is not None
+        assert "oracle_g_ipcw_diagnostic" not in ent
+
+    rep4_og = evaluate_content_free_surface_controls(
+        st4,
+        tr4,
+        families=("sorted_word_lens",),
+        oracle_g_obs_ctx=tr4.metadata["true_g_obs_ctx"],
+    )
+    og = rep4_og["families"]["sorted_word_lens"]["oracle_g_ipcw_diagnostic"]
+    assert og["note"] == "oracle_censoring_survival_diagnostic_only_not_factual_control"
+    assert math.isfinite(og["factual_ate_pred"])
+    assert len(json.dumps(rep4_og, allow_nan=False)) > 20
+
+
+def test_f49_4_within_ctx_oof_and_r3_dev_paired_wording_helper() -> None:
+    """Astra 4915faa0 §3.1–§3.2: verify within-ctx OOF readout and strictly dev-only paired Site A vs Site B helper."""
+    st2, tr2 = sample_adversarial_r3_draw_with_nq("r3_02_unseen_site_copyforward_late_null_bin", "dev", 0, n_q=100)
+    rep = evaluate_content_free_surface_controls(
+        st2,
+        tr2,
+        families=("sorted_word_lens",),
+        concept_labels_ctx={"c_prog": tr2.metadata["c_prog_ctx"]},
+        concept_labels_q={"c_prog": tr2.metadata["c_prog_q"]},
+        include_within_ctx_oof=True,
+    )
+    ent = rep["families"]["sorted_word_lens"]
+    # Within-site fixed Site A bank exposes high within_ctx AUROC while cross-site collapses to chance
+    assert ent["within_ctx_concept_auroc"]["c_prog"] >= 0.90
+    assert 0.35 <= ent["concept_auroc"]["c_prog"] <= 0.65
+
+    # Paired wording helper across all 4 R3 dev laws
+    for lid in ADVERSARIAL_R3_LAW_IDS:
+        pair = build_r3_dev_paired_wording_studies(lid, draw_idx=0, n_q=24)
+        assert pair["split"] == "dev"
+        assert pair["site_q_familiar"] == pair["site_ctx"]
+        assert pair["site_q_unseen"] != pair["site_ctx"]
+        sf, su, tr = pair["study_familiar"], pair["study_unseen"], pair["truth"]
+        assert sf.histories_ctx == su.histories_ctx
+        # Same patients, different rendered query wording (except empty-note patients on r3_03)
+        n_diff_q = sum(1 for hf, hu in zip(sf.histories_q, su.histories_q) if hf != hu)
+        assert n_diff_q >= 8
+
+    # Summarize paired wording shift check
+    ct = np.array([-0.2, 0.1, 0.3, -0.1])
+    cf = ct + 0.02
+    cu = ct + 0.12
+    summ = summarize_paired_wording_shift(cf, cu, ct, ate_familiar=0.05, ate_unseen=0.05)
+    assert abs(summ["query_cate_mean_bias_familiar"] - 0.02) < 1e-12
+    assert abs(summ["query_cate_mean_bias_unseen"] - 0.12) < 1e-12
+    assert abs(summ["mean_cate_shift_unseen_minus_familiar"] - 0.10) < 1e-12
+    assert abs(summ["centered_pehe_unseen"]) < 1e-12
+    assert len(json.dumps(summ, allow_nan=False)) > 20
