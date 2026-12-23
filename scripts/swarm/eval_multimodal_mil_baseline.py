@@ -1444,10 +1444,13 @@ def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[st
         if not isinstance(reason, str) or not reason.strip():
             errs.append(f"missing_abstention_reason:{context}")
         mb = rec.get("manski_ate_bound")
-        if not (
+        is_unbounded_cont = str(rec.get("outcome_type", "")).strip().lower() == "continuous"
+        if mb is None and is_unbounded_cont:
+            pass  # Unbounded continuous outcomes have no finite assumption-free Manski bound
+        elif not (
             isinstance(mb, (list, tuple))
             and len(mb) == 2
-            and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in mb)
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in mb)
             and float(mb[0]) <= float(mb[1]) + 1e-9
         ):
             errs.append(f"missing_valid_manski_ate_bound:{context}")

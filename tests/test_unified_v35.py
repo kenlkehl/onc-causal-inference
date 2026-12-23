@@ -2001,6 +2001,18 @@ def test_eval_harness_astra_4915faa0_f49_5_check14_bypasses_and_r4_provenance(tm
     z_cust = json.loads(out_f.read_text(encoding="utf-8"))
     assert z_cust["status"] == "custom_override" and z_cust["custom_override_used"] is True
 
+    # Abstained unbounded continuous record allows manski_ate_bound=None; bounded RMST still requires finite [lo, hi]
+    abst_cont = dict(
+        base_rows[0],
+        outcome_type="continuous",
+        abstained=True,
+        abstention_reason="treatment_positivity_violation",
+        manski_ate_bound=None,
+    )
+    assert ev._validate_record_payload(abst_cont, context="abst_cont") == []
+    abst_rmst_none = dict(abst_cont, outcome_type="rmst", abstention_reason="insufficient_conditional_followup_support")
+    assert any("missing_valid_manski_ate_bound" in e for e in ev._validate_record_payload(abst_rmst_none, context="abst_rmst"))
+
     # 3. Signed query_cate_mean_pred / query_cate_mean_true / query_cate_mean_bias logged cleanly
     from benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps import get_adversarial_healthcare_r4_dev_laws
     from oci.swarm_pipeline.schema import CausalPrediction
