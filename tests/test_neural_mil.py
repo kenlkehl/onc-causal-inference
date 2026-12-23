@@ -1087,8 +1087,9 @@ def test_mil_inner_sub_tr_means_binary_scale_parity_m5() -> None:
 
 
 def test_mil_astra_4915faa0_f49_3_stage6_all_candidates_continuous_rmst_and_het() -> None:
-    """Astra 4915faa0 §5.1 (F49-3): Exact 0.0 raw & centered s_va isolation across ALL 6 Stage 6 candidates
-    for continuous (both constant & het midpoint paths) and RMST outcomes (zero loc_mj/sc_mj or nuisance leak).
+    """Astra 4915faa0 §5.1 (F49-3): Exact 0.0 raw & centered s_va isolation across ALL Stage 6 midpoint
+    candidates on V3.5's single active midpoint call per outer fold for continuous and RMST outcomes
+    (zero loc_mj/sc_mj or nuisance leak).
     """
     import dataclasses
     import sys

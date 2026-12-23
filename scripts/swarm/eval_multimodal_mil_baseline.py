@@ -1110,6 +1110,23 @@ def run_adv_r4_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) ->
 
 
 _CANONICAL_DIGEST_CACHE: dict[tuple[str, int, int, int, int], dict[tuple[str, int, str], str]] = {}
+_CANONICAL_TRUTH_CACHE: dict[tuple[str, int, int, int, int], dict[tuple[str, int, str], dict[str, Any]]] = {}
+
+
+def _truth_check_entry(study: FactualStudy, truth: Any | None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "outcome_type": str(study.outcome_type),
+        "n_ctx": int(study.n_ctx),
+        "n_q": int(study.n_q),
+        "has_notes": bool(_study_has_ctx_notes(study)),
+    }
+    if truth is not None:
+        out["ate_true_pop"] = float(truth.ate_pop)
+        out["ate_true_query"] = float(truth.ate_query)
+        out["outcome_scale"] = float(truth.outcome_scale)
+        out["true_cate_sd"] = float(np.std(truth.cate_q))
+        out["is_null_cate"] = bool(truth.is_null_cate)
+    return out
 
 
 def build_expected_roster_and_digests_for_suite(
@@ -1136,8 +1153,10 @@ def build_expected_roster_and_digests_for_suite(
     keys: list[tuple[str, str, int, str]] = []
     cache_k = (str(suite), int(seed), int(n_ctx_val), int(mil_inner_folds), int(n_draws))
     digests: dict[tuple[str, int, str], str] = {}
-    if include_digests and cache_k in _CANONICAL_DIGEST_CACHE:
+    truth_map: dict[tuple[str, int, str], dict[str, Any]] = {}
+    if include_digests and cache_k in _CANONICAL_DIGEST_CACHE and cache_k in _CANONICAL_TRUTH_CACHE:
         digests = dict(_CANONICAL_DIGEST_CACHE[cache_k])
+        truth_map = dict(_CANONICAL_TRUTH_CACHE[cache_k])
         include_digests_compute = False
     else:
         include_digests_compute = bool(include_digests)
@@ -1153,6 +1172,7 @@ def build_expected_roster_and_digests_for_suite(
             if specs:
                 st = load_factual_study(specs[0])
                 digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, None)
     elif suite == "oci_other4":
         target_ids = (
             "oci_val_long_dlbcl01_pos",
@@ -1166,6 +1186,7 @@ def build_expected_roster_and_digests_for_suite(
             st = load_factual_study(spec_map[sid])
             if include_digests_compute:
                 digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, None)
             ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
             for m in ms:
                 keys.append((sid, m, int(seed), suite))
@@ -1182,9 +1203,10 @@ def build_expected_roster_and_digests_for_suite(
             t1_rmst["t1_rmst_null"],
         ]
         for sp in t1_picks:
-            st, _ = build_tier1_study(sp)
+            st, tr = build_tier1_study(sp)
             if include_digests_compute:
                 digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
             ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
             for m in ms:
                 keys.append((st.study_id, m, int(seed), suite))
@@ -1197,9 +1219,10 @@ def build_expected_roster_and_digests_for_suite(
         ]:
             law = rd_map[lid]
             for d in range(nd):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1211,9 +1234,10 @@ def build_expected_roster_and_digests_for_suite(
         ):
             law = tr_map[lid]
             for d in range(2):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1222,9 +1246,10 @@ def build_expected_roster_and_digests_for_suite(
 
         for law in get_adversarial_healthcare_dev_laws():
             for d in range(int(n_draws)):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1233,9 +1258,10 @@ def build_expected_roster_and_digests_for_suite(
 
         for law in get_adversarial_healthcare_r2_dev_laws():
             for d in range(int(n_draws)):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1246,9 +1272,10 @@ def build_expected_roster_and_digests_for_suite(
 
         for law in get_adversarial_healthcare_power_dev_laws():
             for d in range(int(n_draws)):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1259,9 +1286,10 @@ def build_expected_roster_and_digests_for_suite(
 
         for law in get_adversarial_healthcare_r3_dev_laws():
             for d in range(int(n_draws)):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
@@ -1272,14 +1300,16 @@ def build_expected_roster_and_digests_for_suite(
 
         for law in get_adversarial_healthcare_r4_dev_laws():
             for d in range(int(n_draws)):
-                st, _ = law.sample_draw(d)
+                st, tr = law.sample_draw(d)
                 if include_digests_compute:
                     digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
                 ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
                 for m in ms:
                     keys.append((st.study_id, m, int(seed), suite))
     if include_digests and digests:
         _CANONICAL_DIGEST_CACHE[cache_k] = dict(digests)
+        _CANONICAL_TRUTH_CACHE[cache_k] = dict(truth_map)
     return keys, digests
 
 
@@ -1333,16 +1363,21 @@ _HEX64_RE = __import__("re").compile(r"^[0-9a-f]{64}$")
 
 
 def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
-    """Return canonical estimator_config expectations bound to a named standard method (F49-5)."""
+    """Return full canonical estimator_config expectations bound to a standard method (F49-5 + A0B-4)."""
     m = str(method or "").strip()
     if m == "v35_default":
         return {
             "variant": "v35_default",
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": True,
+            "use_neural_numeric": True,
             "use_neural_mil": False,
             "mil_mode": None,
             "mil_inner_folds": None,
+            "mil_unfreeze_layers": None,
             "mil_replace_note_embedder": False,
-            "use_neural_text_effective": True,
         }
     if m.startswith("v35_mil_t1_sl_repr_m"):
         try:
@@ -1351,12 +1386,19 @@ def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
             return None
         return {
             "variant": "v35_mil_t1_sl_repr",
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": True,
+            "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier1_frozen",
             "mil_integration_mode": "superlearner_repr",
+            "mil_repr_dim": 6,
             "mil_inner_folds": mf,
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 0,
             "mil_replace_note_embedder": False,
-            "use_neural_text_effective": True,
         }
     if m.startswith("v35_mil_t1_sl_m"):
         try:
@@ -1365,12 +1407,18 @@ def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
             return None
         return {
             "variant": "v35_mil_t1_sl",
+            "n_folds": 5,
+            "use_neural_text": True,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": True,
+            "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier1_frozen",
             "mil_integration_mode": "superlearner",
             "mil_inner_folds": mf,
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 0,
             "mil_replace_note_embedder": False,
-            "use_neural_text_effective": True,
         }
     if m.startswith("v35_mil_t1_numkm_m"):
         try:
@@ -1379,12 +1427,18 @@ def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
             return None
         return {
             "variant": "v35_mil_t1_numkm",
+            "n_folds": 5,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier1_frozen",
             "mil_integration_mode": "concat_legacy",
             "mil_inner_folds": mf,
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 0,
             "mil_replace_note_embedder": True,
-            "use_neural_text_effective": False,
         }
     if m.startswith("v35_mil_t2_frozen0_numkm_m"):
         try:
@@ -1393,13 +1447,18 @@ def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
             return None
         return {
             "variant": "v35_mil_t2_frozen0_numkm",
+            "n_folds": 5,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier2_unfrozen",
             "mil_integration_mode": "concat_legacy",
             "mil_inner_folds": mf,
+            "mil_top_k_chunks": 32,
             "mil_unfreeze_layers": 0,
             "mil_replace_note_embedder": True,
-            "use_neural_text_effective": False,
         }
     if m.startswith("v35_mil_t2_numkm_m"):
         try:
@@ -1408,19 +1467,33 @@ def _expected_config_fields_for_method(method: str) -> dict[str, Any] | None:
             return None
         return {
             "variant": "v35_mil_t2_numkm",
+            "n_folds": 5,
+            "use_neural_text": False,
+            "use_neural_text_requested": True,
+            "use_neural_text_effective": False,
+            "use_neural_numeric": True,
             "use_neural_mil": True,
             "mil_mode": "tier2_unfrozen",
             "mil_integration_mode": "concat_legacy",
             "mil_inner_folds": mf,
+            "mil_top_k_chunks": 32,
             "mil_unfreeze_layers": 6,
             "mil_replace_note_embedder": True,
-            "use_neural_text_effective": False,
         }
     return None
 
 
-def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[str]:
-    """Validate that a merged record carries a complete, method-bound, numerically valid payload (F49-5)."""
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _validate_record_payload(
+    rec: Mapping[str, Any],
+    *,
+    context: str,
+    canonical_truth: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Validate record completeness, method config binding, bounds, and score identities (F49-5 + A0B-4)."""
     errs: list[str] = []
     if not isinstance(rec.get("abstained"), bool):
         errs.append(f"missing_bool_abstained:{context}")
@@ -1439,26 +1512,84 @@ def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[st
                     errs.append(f"missing_method_config_key_{ck}:{context}")
                 elif cfg.get(ck) != cv:
                     errs.append(f"method_config_mismatch_{ck}={cfg.get(ck)!r}_expected_{cv!r}:{context}")
+
+    otype = str(rec.get("outcome_type", "")).strip().lower()
+    if otype and otype not in ("binary", "continuous", "rmst"):
+        errs.append(f"invalid_outcome_type={otype!r}:{context}")
+
+    oscale = rec.get("outcome_scale")
+    if oscale is not None:
+        if not _is_finite_num(oscale) or float(oscale) <= 0.0:
+            errs.append(f"invalid_outcome_scale={oscale!r}:{context}")
+            oscale = None
+        else:
+            oscale = float(oscale)
+
+    sel_alpha = rec.get("selected_alpha")
+    if sel_alpha is not None:
+        if not _is_finite_num(sel_alpha) or not (0.0 - 1e-9 <= float(sel_alpha) <= 1.0 + 1e-9):
+            errs.append(f"invalid_selected_alpha={sel_alpha!r}:{context}")
+
+    for tk in ("ate_true_pop", "ate_true_query"):
+        tv = rec.get(tk)
+        if tv is not None:
+            if not _is_finite_num(tv):
+                errs.append(f"non_finite_{tk}:{context}")
+            elif otype == "binary" and abs(float(tv)) > 1.0 + 1e-9:
+                errs.append(f"binary_{tk}_out_of_range={tv!r}:{context}")
+            elif otype == "rmst" and oscale is not None and abs(float(tv)) > oscale + 1e-9:
+                errs.append(f"rmst_{tk}_out_of_range={tv!r}:{context}")
+
+    # Cross-check against reconstructed canonical simulator truth when available (Astra 0b017be1 Check 11)
+    if canonical_truth is not None:
+        if otype and canonical_truth.get("outcome_type") and otype != canonical_truth["outcome_type"]:
+            errs.append(f"canonical_outcome_type_mismatch:{context}")
+        for ck in ("ate_true_pop", "ate_true_query", "outcome_scale", "true_cate_sd"):
+            if ck in canonical_truth:
+                rv = rec.get(ck)
+                if not _is_finite_num(rv):
+                    errs.append(f"missing_or_non_finite_canonical_{ck}:{context}")
+                else:
+                    tol = 1e-6 * max(1.0, abs(float(canonical_truth[ck])))
+                    if abs(float(rv) - float(canonical_truth[ck])) > tol:
+                        errs.append(
+                            f"canonical_{ck}_mismatch={rv!r}_expected_{canonical_truth[ck]!r}:{context}"
+                        )
+        # For non-abstained synthetic records with known canonical truth, forbid null-deletion of key scores (#581)
+        if "ate_true_pop" in canonical_truth and not rec["abstained"]:
+            for req_syn_num in ("pehe", "flat_pehe", "centered_pehe", "selected_alpha", "ate_bias_pop", "ate_abs_err_pop"):
+                if not _is_finite_num(rec.get(req_syn_num)):
+                    errs.append(f"missing_or_non_finite_synthetic_{req_syn_num}:{context}")
+            for req_syn_cov in ("ate_cov_pop", "ate_cov_query"):
+                if rec.get(req_syn_cov) is None or not isinstance(rec.get(req_syn_cov), (bool, int, float)):
+                    errs.append(f"missing_or_invalid_synthetic_{req_syn_cov}:{context}")
+
     if rec["abstained"]:
         reason = rec.get("abstention_reason")
         if not isinstance(reason, str) or not reason.strip():
             errs.append(f"missing_abstention_reason:{context}")
         mb = rec.get("manski_ate_bound")
-        is_unbounded_cont = str(rec.get("outcome_type", "")).strip().lower() == "continuous"
-        if mb is None and is_unbounded_cont:
-            pass  # Unbounded continuous outcomes have no finite assumption-free Manski bound
+        is_cont_no_domain = otype == "continuous"
+        if mb is None and is_cont_no_domain:
+            # Continuous outcomes without estimator-supplied domain bounds have no assumption-free Manski bound
+            # (distinct from claiming the simulator DGP itself is unbounded).
+            pass
         elif not (
             isinstance(mb, (list, tuple))
             and len(mb) == 2
-            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in mb)
+            and all(_is_finite_num(v) for v in mb)
             and float(mb[0]) <= float(mb[1]) + 1e-9
         ):
             errs.append(f"missing_valid_manski_ate_bound:{context}")
+        elif rec.get("manski_covers_ate_pop") is not None and _is_finite_num(rec.get("ate_true_pop")):
+            exp_mcov = bool(float(mb[0]) - 1e-9 <= float(rec["ate_true_pop"]) <= float(mb[1]) + 1e-9)
+            if bool(rec["manski_covers_ate_pop"]) != exp_mcov:
+                errs.append(f"manski_covers_ate_pop_mismatch:{context}")
     else:
         nums: dict[str, float] = {}
         for req_num in ("ate_pred", "ate_se", "ate_ci_low", "ate_ci_high"):
             val = rec.get(req_num)
-            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+            if not _is_finite_num(val):
                 errs.append(f"missing_finite_{req_num}:{context}")
             else:
                 nums[req_num] = float(val)
@@ -1469,6 +1600,66 @@ def _validate_record_payload(rec: Mapping[str, Any], *, context: str) -> list[st
                 errs.append(f"inverted_ate_ci:{context}")
             if not (nums["ate_ci_low"] - 1e-9 <= nums["ate_pred"] <= nums["ate_ci_high"] + 1e-9):
                 errs.append(f"ate_pred_outside_ci:{context}")
+            # Verify coverage & bias arithmetic whenever target truths are present
+            if _is_finite_num(rec.get("ate_true_pop")):
+                tp = float(rec["ate_true_pop"])
+                exp_bias = nums["ate_pred"] - tp
+                if rec.get("ate_bias_pop") is not None:
+                    if not _is_finite_num(rec["ate_bias_pop"]) or abs(float(rec["ate_bias_pop"]) - exp_bias) > 1e-5 * max(1.0, abs(exp_bias)):
+                        errs.append(f"ate_bias_pop_mismatch:{context}")
+                if rec.get("ate_abs_err_pop") is not None:
+                    if not _is_finite_num(rec["ate_abs_err_pop"]) or abs(float(rec["ate_abs_err_pop"]) - abs(exp_bias)) > 1e-5 * max(1.0, abs(exp_bias)):
+                        errs.append(f"ate_abs_err_pop_mismatch:{context}")
+                if rec.get("ate_cov_pop") is not None:
+                    cov_lo = nums["ate_ci_low"] - 1e-9 <= tp <= nums["ate_ci_high"] + 1e-9
+                    cov_strict = nums["ate_ci_low"] <= tp <= nums["ate_ci_high"]
+                    if not isinstance(rec["ate_cov_pop"], (bool, int, float)):
+                        errs.append(f"invalid_ate_cov_pop_type:{context}")
+                    elif bool(rec["ate_cov_pop"]) not in (cov_lo, cov_strict):
+                        errs.append(f"ate_cov_pop_inconsistent:{context}")
+            if _is_finite_num(rec.get("ate_true_query")) and rec.get("ate_cov_query") is not None:
+                tq = float(rec["ate_true_query"])
+                cov_q_lo = nums["ate_ci_low"] - 1e-9 <= tq <= nums["ate_ci_high"] + 1e-9
+                cov_q_strict = nums["ate_ci_low"] <= tq <= nums["ate_ci_high"]
+                if not isinstance(rec["ate_cov_query"], (bool, int, float)):
+                    errs.append(f"invalid_ate_cov_query_type:{context}")
+                elif bool(rec["ate_cov_query"]) not in (cov_q_lo, cov_q_strict):
+                    errs.append(f"ate_cov_query_inconsistent:{context}")
+
+        # Non-negativity of error / SD quantities & correlation bounds
+        for nn_k in ("pehe", "flat_pehe", "centered_pehe", "pred_cate_sd", "true_cate_sd"):
+            nv = rec.get(nn_k)
+            if nv is not None and (not _is_finite_num(nv) or float(nv) < -1e-12):
+                errs.append(f"negative_or_invalid_{nn_k}={nv!r}:{context}")
+        for corr_k in ("ite_r", "ite_spearman", "prop_r", "mu0_r", "mu1_r"):
+            cv = rec.get(corr_k)
+            if cv is not None and (not _is_finite_num(cv) or abs(float(cv)) > 1.0 + 1e-9):
+                errs.append(f"out_of_range_{corr_k}={cv!r}:{context}")
+
+        # Algebraic PEHE & query-mean decompositions
+        if all(_is_finite_num(rec.get(k)) for k in ("query_cate_mean_pred", "query_cate_mean_true", "query_cate_mean_bias")):
+            q_diff = float(rec["query_cate_mean_pred"]) - float(rec["query_cate_mean_true"])
+            if abs(float(rec["query_cate_mean_bias"]) - q_diff) > 1e-5 * max(1.0, abs(q_diff), abs(float(rec["query_cate_mean_true"]))):
+                errs.append(f"query_cate_mean_bias_mismatch:{context}")
+        if all(_is_finite_num(rec.get(k)) for k in ("pehe", "centered_pehe", "query_cate_mean_bias")):
+            lhs = float(rec["pehe"]) ** 2
+            rhs = float(rec["centered_pehe"]) ** 2 + float(rec["query_cate_mean_bias"]) ** 2
+            if abs(lhs - rhs) > 1e-4 * max(1.0, lhs, rhs):
+                errs.append(f"pehe_pythagorean_identity_mismatch:{context}")
+        if (
+            "ate_pred" in nums
+            and all(_is_finite_num(rec.get(k)) for k in ("flat_pehe", "true_cate_sd", "ate_true_query"))
+        ):
+            lhs_f = float(rec["flat_pehe"]) ** 2
+            rhs_f = float(rec["true_cate_sd"]) ** 2 + (nums["ate_pred"] - float(rec["ate_true_query"])) ** 2
+            if abs(lhs_f - rhs_f) > 1e-4 * max(1.0, lhs_f, rhs_f):
+                errs.append(f"flat_pehe_identity_mismatch:{context}")
+        if all(_is_finite_num(rec.get(k)) for k in ("centered_pehe", "pred_cate_sd", "true_cate_sd", "ite_r")):
+            sd_p, sd_t, rr = float(rec["pred_cate_sd"]), float(rec["true_cate_sd"]), float(rec["ite_r"])
+            lhs_c = float(rec["centered_pehe"]) ** 2
+            rhs_c = sd_p * sd_p + sd_t * sd_t - 2.0 * rr * sd_p * sd_t
+            if abs(lhs_c - rhs_c) > 1e-3 * max(1.0, lhs_c, abs(rhs_c)):
+                errs.append(f"centered_pehe_corr_identity_mismatch:{context}")
     return errs
 
 
@@ -1606,9 +1797,10 @@ def merge_parts(
         | ({int(x[2]) for x in expected_keys} if expected_keys is not None else set())
     ) or [0]
 
-    # Always reconstruct expected rosters & canonical digests for every standard suite present!
+    # Always reconstruct expected rosters, canonical digests, and canonical truth targets for every standard suite!
     reconstructed_digests: dict[tuple[str, int, str], str] = {}
-    exp_set: set[tuple[str, str, int, str]] = set()
+    reconstructed_truth: dict[tuple[str, int, str], dict[str, Any]] = {}
+    canonical_exp_set: set[tuple[str, str, int, str]] = set()
     for s_nm in suites_present:
         sp = suite_params.get(s_nm, {})
         for sd_v in seeds_seen:
@@ -1620,18 +1812,41 @@ def merge_parts(
                 n_draws=sp.get("n_draws", 2),
                 include_digests=bool(verify_canonical_digests),
             )
-            if expected_keys is None:
-                exp_set.update(sk_list)
+            canonical_exp_set.update(sk_list)
             if verify_canonical_digests:
                 reconstructed_digests.update(sd_map)
+                ck_t = (str(s_nm), int(sd_v), int(sp.get("n_ctx_val", 800)), int(sp.get("mil_inner_folds", 3)), int(sp.get("n_draws", 2)))
+                if ck_t in _CANONICAL_TRUTH_CACHE:
+                    reconstructed_truth.update(_CANONICAL_TRUTH_CACHE[ck_t])
 
+    # Cross-verify record target truths against reconstructed canonical suite targets (Check 11)
+    if verify_canonical_digests and reconstructed_truth:
+        for r in merged_records:
+            dk = (str(r["study_id"]), int(r.get("seed", 0)), str(r.get("suite", "")))
+            ct = reconstructed_truth.get(dk)
+            if ct is not None:
+                payload_errors.extend(
+                    _validate_record_payload(r, context=f"canonical_truth:{dk}", canonical_truth=ct)
+                )
+        if payload_errors and not allow_incomplete:
+            raise ValueError(
+                f"Refusing to certify merge with {len(payload_errors)} invalid/inconsistent record payload(s), "
+                f"e.g. {payload_errors[:4]}"
+            )
+
+    custom_expected_keys_subset = False
     if expected_keys is not None:
         exp_set = {tuple(x) for x in expected_keys}  # type: ignore[misc]
+        if canonical_exp_set and exp_set != canonical_exp_set:
+            custom_expected_keys_subset = True
+    else:
+        exp_set = set(canonical_exp_set)
     if len(exp_set) == 0:
         raise ValueError("Refusing to certify merge with empty expected roster (no valid suite or expected_keys).")
 
     missing_keys = sorted(exp_set - seen_keys)
     unexpected_keys = sorted(seen_keys - exp_set)
+    canonical_missing_keys = sorted(canonical_exp_set - seen_keys) if canonical_exp_set else []
     if missing_keys and not allow_incomplete:
         raise ValueError(
             f"Refusing to certify incomplete merge ({len(seen_keys)}/{len(exp_set)} expected records; "
@@ -1688,9 +1903,15 @@ def merge_parts(
         and len(unverified_digest_keys) == 0
     )
     payloads_verified = bool(len(merged_records) > 0 and len(payload_errors) == 0)
-    roster_verified = bool(len(exp_set) > 0 and len(missing_keys) == 0 and len(unexpected_keys) == 0)
+    custom_subset_verified = bool(len(exp_set) > 0 and len(missing_keys) == 0 and len(unexpected_keys) == 0)
+    full_suite_roster_verified = bool(
+        custom_subset_verified
+        and (not custom_expected_keys_subset)
+        and (len(canonical_missing_keys) == 0)
+    )
+    roster_verified = bool(full_suite_roster_verified)
     roster_complete = bool(
-        roster_verified
+        full_suite_roster_verified
         and provenance_verified
         and plan_verified
         and digests_verified
@@ -1700,7 +1921,9 @@ def merge_parts(
 
     if roster_complete:
         status_str = "complete"
-    elif custom_override_used and roster_verified and provenance_verified and plan_verified and digests_verified and payloads_verified:
+    elif custom_expected_keys_subset and custom_subset_verified and provenance_verified and plan_verified and digests_verified and payloads_verified:
+        status_str = "custom_subset"
+    elif custom_override_used and custom_subset_verified and provenance_verified and plan_verified and digests_verified and payloads_verified:
         status_str = "custom_override"
     elif allow_incomplete:
         status_str = "incomplete_recovery"
@@ -1718,6 +1941,9 @@ def merge_parts(
             "status": status_str,
             "roster_complete": bool(roster_complete),
             "roster_verified": bool(roster_verified),
+            "full_suite_roster_verified": bool(full_suite_roster_verified),
+            "custom_subset_verified": bool(custom_subset_verified),
+            "custom_expected_keys_subset": bool(custom_expected_keys_subset),
             "provenance_verified": bool(provenance_verified),
             "plan_verified": bool(plan_verified),
             "digests_verified": bool(digests_verified),
@@ -1727,11 +1953,14 @@ def merge_parts(
                 "provenance_consistency",
                 "plan_version_verification",
                 "record_payload_and_method_binding_validity",
+                "canonical_truth_and_score_identity_verification",
                 "suite_and_roster_completeness",
                 "canonical_input_digest_verification" if verify_canonical_digests else "canonical_input_digest_skipped",
             ],
             "n_expected": int(len(exp_set)),
+            "n_canonical_suite_expected": int(len(canonical_exp_set)),
             "missing_expected_keys": [list(x) for x in missing_keys],
+            "canonical_missing_keys_count": int(len(canonical_missing_keys)),
             "unexpected_keys": [list(x) for x in unexpected_keys],
             "canonical_digest_mismatches": canonical_digest_mismatches,
             "unverified_digest_keys": unverified_digest_keys,
