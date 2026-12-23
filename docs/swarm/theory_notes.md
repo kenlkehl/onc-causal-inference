@@ -178,4 +178,100 @@ For Proposal 3's row-independent cross-visit sentence deduplication inside `Froz
    - Inside `D22-5`'s `_fit_subfold_str_nuisances` (`unified_v3.py:8200-8365`), calling `_fit_propensity_models_set` / `_fit_arm_outcome_models_set` with `mode="small", v33_deep=False` bypasses `_modality_balanced_screen_cols` (which only runs when `v33_deep=True and p > 64`) and omits `e_l1`/`m_sparse`, sending all `p = 208` noise columns into unscreened `iso_rbf` / `et` / `lgb` on `n_tr/6` rows! The resulting noisy `R_s` / `phi_dr_s` attenuates `d_in_nested_v34` -> `t_het_in`/`gamma_eb_in`.
    - **Clean fix in Phase 4:** Inside `_fit_subfold_str_nuisances`, whenever `p_compact > 64`, pass screened `hd_cols` (or enable `v33_deep` screening on `Xc`) so `mode="small"` subfold nuisances stay fast AND noise-immune.
 
+---
+
+## Memo #3 — Informative Modality Presence ($M \in \{0,1\}$) & Cross-Modal Interactions under MIL SuperLearner Stacking (`#425`, `2026-12-22`)
+
+Let $X = (X_s, M, X_t)$, where $X_s$ is structured/longitudinal/PRO covariates (plus their missingness flags), $M = \mathbb{I}(\text{has\_notes}) \in \{0, 1\}$ with $q = P(M=1) \in (0, 1)$, and $X_t = \varnothing$ when $M=0$.
+
+### 1. Global Scalar $w_{\text{MIL}}$ vs Modality-Presence-Gated Stacking
+
+#### 1.1 Exact Mechanism in Current Code (`neural_mil.py:297, 369`; `unified_v3.py:8439, 8831, 9191`)
+- On $M=0$, `neural_mil.py` feeds every note-absent patient the identical empty sentinel chunk `(cls, sep)` / `""` at `day=0.0`. Thus text-only MIL outputs a **single constant scalar** $\hat f_{\text{mil}}|_{M=0} \equiv c_\varnothing$ blind to all $X_s$, whereas the structured+multimodal base ensemble $\hat f_{\text{base}}(X_s, M, X_t)$ predicts $f^*(X_s, 0)$ with variance $V_{s|0} = \text{Var}(\hat f_{\text{base}} \mid M=0)$ and residual error $\sigma_{\text{base},0}^2$.
+- Under a **single global scalar** $w \in [0, 1]$ blending $\hat f_w = (1-w)\hat f_{\text{base}} + w\hat f_{\text{mil}}$ across pooled $M \in \{0, 1\}$, let $D_1 = E[(\hat f_{\text{base}} - \hat f_{\text{mil}})^2 \mid M=1]$, $w_1^* \in [0, 1]$ be the optimal weight on $M=1$, and $D_0 = E[(\hat f_{\text{base}} - c_\varnothing)^2 \mid M=0] = V_{s|0} + \delta_\varnothing^2$. Then:
+  $$
+  \mathcal{R}(w) = q\big[\mathcal{R}_1(w_1^*) + D_1(w - w_1^*)^2\big] + (1-q)\big[\mathcal{R}_0(0) + D_0 w^2\big].
+  $$
+- **Closed-form "Lose-Lose Tax":**
+  $$
+  w_{\text{global}}^* = \frac{q\,D_1}{q\,D_1 + (1-q)\,D_0}\, w_1^* < w_1^*, \qquad
+  \mathcal{R}(w_{\text{global}}^*) - \mathcal{R}_{\text{gated}}^* = \frac{q(1-q)\,D_1 D_0}{q\,D_1 + (1-q)\,D_0}\,(w_1^*)^2 > 0.
+  $$
+  1. **Simultaneous $M=1$ starvation:** At $q = 0.5$, $D_0 = 0.50$, $D_1 = 0.15$, $w_1^* = 0.60$, global stacking collapses $w_{\text{global}}^* = 0.138$ (losing **77%** of optimal MIL weight on patients who *have* notes!).
+  2. **Non-canceling DR confounding bias on $M=0$:** Because global $w_e, w_m > 0$ shrink **both** $\hat e$ and $\hat\mu_a$ toward constants on $M=0$ ($e - \hat e_w \approx +w_e(e - \bar e_0)$, $\mu_a - \hat\mu_{a,w} \approx +w_m(\mu_a - \bar\mu_{a,0})$), their errors have the **same sign** and fail to cancel in AIPW/TMLE:
+     $$
+     \text{Bias}(\hat\psi_{\text{ATE}} \mid M=0) \approx +w_e w_m\, E\!\left[\frac{(e - \bar e_0)(m - \bar m_0)}{\hat e(1-\hat e)} \,\Big|\, M=0\right] \propto w_e w_m\,\text{Cov}(e, m \mid M=0).
+     $$
+  3. **Critical simplex trap (do NOT zero-fill `mil` inside one global simplex!):** Setting `mil_eff = 0` on $M=0$ inside a single global simplex $\sum_{j \in \mathcal{B}} w_j + w_{\text{mil}} = 1$ STILL shrinks structured CATE predictions on $M=0$ by $(1 - w_{\text{mil}})$!
+
+#### 1.2 Exact Bayes-Optimal Presence-Gated Stacking Design
+By iterated expectations, $E[T \mid X_s, M, X_t] = \mathbb{I}(M=1)\,E[T \mid X_s, X_t, M=1] + \mathbb{I}(M=0)\,E[T \mid X_s, M=0]$ even under strongly **informative presence** ($P(M=1\mid X_s)$ varying or $E[Y\mid X_s, M=1] \ne E[Y\mid X_s, M=0]$):
+1. **Stratum-gated simplex (zero extra DOF when $n_{M=0}$ is small):**
+   - On $M=0$: deploy **non-MIL base simplex** $w_0 \in \Delta^J$ (EB-shrunk toward full-$n$ non-MIL $w_{\text{base}}$ via $\frac{n_{M=0} w_{0,\text{strat}} + 30 w_{\text{base}}}{n_{M=0} + 30}$, or simply $w_{\text{base}}$ when $n_{M=0} < 40$) $\implies$ **$w_{\text{mil}}(M=0) \equiv 0$, $\sum_{j=1}^J w_{0,j} = 1$, zero attenuation!**
+   - On $M=1$: fit simplex $(w_1, w_{1,\text{mil}}) \in \Delta^{J+1}$ **strictly on $M=1$ rows** (when $n_{M=1} \ge 40$, with EB shrinkage toward $(w_{\text{base}}, 0)$ when $n_{M=1} < 120$).
+   - **Exact equivalence / special cases:** Reduces **bit-for-bit identically** to `(c)` when $q=1$; eliminates the entire $D_0$ penalty when $q \in (0, 1)$.
+2. **Same $M=1$ scoping inside MIL & `(c+)` projector:**
+   - In `_fit_mil_repr_projector` (`unified_v3.py:484`), fit orthogonalization + centering + SVD **strictly on $M=1$ rows** and set **`neural_mil_repr[M == 0] = 0.0`**. Then (i) all `<= 6` PCs capture pure within-note content (zero PC wasted on the sentinel point mass), and (ii) $\text{Cov}(\text{neural\_mil\_repr}, M) = 0$ identically!
+   - When $n_{M=1}$ is large enough per arm inside `_fit_one_mil_unit`, restricting MIL training/ES loss to $M=1$ also avoids sentinel pollution of `mean_vec` and Stage B early stopping (and saves $(1-q)$ compute).
+3. **`exclude_cadence=True` invariance check:** Gating on $M = \mathbb{I}(\ge 1 \text{ pre-index note})$ is a missing-modality support mask, NOT a visit-count/recency/burst feature — it preserves exact `0.0` duplicate-note burst invariance, timestamp-shift invariance, note-order invariance, and arm-swap symmetry.
+
+---
+
+### 2. Cross-Modal Interactions: Residualized MIL vs Context-Conditioned MIL vs `(c+)` (`neural_mil_repr`)
+
+Decompose any target on $M=1$ via functional ANOVA:
+$$
+f^*(X_s, X_t) = f_0 + f_s(X_s) + f_t(X_t) + f_{st}(X_s, X_t), \qquad f_{st}(X_s, X_t) = \sum_{r=1}^R g_r(X_s)\, h_r(X_t).
+$$
+Distinguish **Regime I** ($h_r(X_t)$ also has nonzero marginal signal in $e$, $\mu_0$, or $\mu_1$ — e.g., ECOG/biomarker/flare interacting with labs/PRO/missingness) from **Regime II** (pure zero-marginal XOR interaction: $E[g_r(X_s) \mid X_t] = 0$ AND $h_r(X_t)$ has zero marginal effect on $A, Y_0, Y_1$).
+
+| Architecture | Additive $f_t$ | Regime I Cross-Modal ($g(X_s)h(X_t)$, marginal $h \ne 0$) | Regime II Pure XOR Cross-Modal (zero-marginal $h$) | Small-$n$ Variance / Crowding ($n = 600\text{--}1600$) |
+|---|---|---|---|---|
+| **Pure `(c)` + frozen `text_embed_*`** | Near-optimal ($O(\frac{\log M}{n})$) | Only via frozen `text_embed_*`/`text_svd` $\times X_s$ (misses buried multi-chunk needles) | Only via unsupervised `text_embed_*`/`text_svd` $\times X_s$ | **Lowest variance** (zero crowding, zero R-loss DOF inflation) |
+| **Additive Residualized MIL** ($Y - \hat m_s(X_s) \sim X_t$) | Sharper SNR when $\text{Var}(f_s) \gg \text{Var}(f_t)$, **but** suffers $(1-\rho^2)$ collinear attenuation in 1-step backfitting | **Provably FAILS:** $E[Y - m_s(X_s) \mid X_t]$ projects onto $X_t$ alone $\implies$ irreducible error $\ge \|f_{st}\|_{L^2}^2$! | **Provably FAILS** (identically 0) | Heavy: requires 3rd-level nested OOF $\hat m_s$ + logit/hazard offset for binary/RMST |
+| **Context-Conditioned MIL** (`[b, Z_s]` or FiLM head) | Risk of **shortcut / modality starvation** ($Z_s$ fits $Y$ before text attention converges!) | Expressive in theory | **Only MIL-internal mechanism** that can capture buried Regime II needles | **Highest variance** at $n \le 1200$ (`n_grad = 0.213n = 130..250`, `n_es = 19..35`) |
+| **Presence-Gated `(c+)`** (`superlearner_repr` + frozen `text_embed_*`) | Near-optimal via SuperLearner `(c)` | **Strong:** multimodal trees/splines trained on full $n_{\text{tr}} = 0.8n$ form `mil_repr × X_s / PRO / missingness`! | Falls back on unsupervised frozen `text_embed_*`/`text_svd` (misses only buried multi-chunk Regime II needles) | **Low:** own $\lambda_{\text{repr}}$ in ridge, `cap <= 4` screen slots; only minor risk from `<= 6` supervised cols in trees on pure nulls |
+
+### 3. Pre-Registered Falsifiable Predictions (Before Inspecting Full `part2` Scoreboard)
+- **Prediction 5A (`aml02_null`, `dlbcl01`, `t1_rmst_long`):** Both `(c)` and `(c+)` eliminate `concat_legacy`'s crowding regressions; `(c)` is tied or slightly tighter (`~0.005–0.015`) than `(c+)` on pure weak/null-text cohorts due to zero supervised cols entering trees.
+- **Prediction 5B (`r2_01`, `pwr02b`, `hnscc01`):** On cross-modal `r2_01`, `(c+)` beats `(c)` (`~0.01–0.03` lower PEHE / tighter ATE) via `mil_repr × X_struct` interactions; on notes-only `pwr02b`, both reach `PEHE ~ 0.47–0.50, ite_r ~ 0.94+` with `(c+)` matching or edging `(c)`.
+- **Prediction 5C (Partial-note cohorts, e.g., `t1_partial_mar` or $q \in [0.25, 0.80]$ with structured signal):** Presence-gated `(c)`/`(c+)` strictly dominates global scalar `(c)`/`(c+)` (recovering full $w_1^*$ on $M=1$ and eliminating $w_e w_m \text{Cov}(e, m \mid M=0)$ DR product bias on $M=0$), with `0.0` regression when $q = 1$.
+- **Prediction 5D (Residualized MIL):** Additive residualized MIL will underperform `(c+)` on cross-modal cohorts (`r2_01`, `r2_04`). The ONLY justified MIL-internal structured conditioning to explore later (post-Phase 4, if ever needed) is a **detached non-trainable offset** $\hat\eta_{\text{struct}}$ (for extreme $\text{Var}(f_s) \gg \text{Var}(f_t)$ additive regimes) or **no-skip FiLM-only modulation** strictly at $n \ge 1500+$.
+
+---
+
+## Memo #4 — Theory Triage & Formal Self-Corrections After Astra `8cbc0ed6` + Phase 4 Audit (`2026-12-22`)
+
+### 1. Formal Corrections to Memos #1 & #3 (Thanking Astra §2.2, §3, §6.4)
+1. **Correction to Memo #3 §1.1 & Prediction 5C (Astra §6.4 — Exact Counterexample Accepted):**
+   - On $M=0$, the exact squared-risk expansion is
+     $$\mathcal{R}_0(w) = \mathcal{R}_0(0) + 2w\, E\!\big[(\hat f_{\text{base}} - T)(c_\varnothing - \hat f_{\text{base}}) \mid M=0\big] + w^2\, E\!\big[(c_\varnothing - \hat f_{\text{base}})^2 \mid M=0\big].$$
+   - Memo #3 dropped the linear cross-term by assuming $\hat f_{\text{base}}$ is well-calibrated on $M=0$, then overclaimed strict dominance for forcing $w_{\text{mil}}(0) = 0$. As Astra's 2-line counterexample proves ($T = 0.5 + 0.2X$, overfit $\hat f_{\text{base}} = 0.5 + 0.4X$, constant $c_\varnothing = 0.5$), a constant sentinel can act as an unintended shrinkage anchor on an overfit base model, giving $w_0^* = 0.5$ and making forced $w(0) = 0$ worse by `0.02` Brier risk.
+   - **Corrected Theorem:**
+     - An **unrestricted** stratified oracle $(w_0^*, w_1^*)$ always weakly dominates a common weight $w_{\text{global}}^*$.
+     - Setting $w_{\text{mil}}(0) = 0$ achieves the unrestricted stratified oracle **if and only if** the base candidate library on $M=0$ explicitly contains a **calibrated constant / shrinkage anchor** (so any James-Stein shrinkage benefit on $M=0$ is captured without coupling it to $w_1$, making the cross-term vanish by KKT optimality of the base simplex!).
+     - Even then, in **finite samples**, stratified fitting pays extra estimation variance $O(\frac{\log J}{n_{M=0}} + \frac{\log J}{n_{M=1}})$ vs pooled $O(\frac{\log J}{n})$, so **no distribution-free finite-sample strict dominance holds**; the principled procedure is CV/EB selection across global, stratified, and partially-pooled weights with an explicit constant/shrinkage anchor in the base library.
+2. **Correction to Memo #1 Scoreboard Row `1C` (Astra §2.2):**
+   - `#398`'s `pwr03b` draw 0 comparison switched from fitted-$G$ **augmented** AIPCW (`-1.50d`) to oracle-$G$ **plain** IPCW (`+15.78d`), changing both $G$ and the censoring compensator simultaneously (Astra Probe 4 shows varying just a mean-zero constant $c$ in the augmentation moves `d0` from `+22.55d` to `+1.24d`). Thus `1C` is **downgraded from "CONFIRMED" to "INDICATIVE ONLY"**; isolating Term (II) requires a full $2 \times 2$ crossing (`fitted G` vs full-curve `oracle G`) $\times$ (`plain IPCW` vs `augmented AIPCW`) with fixed folds, $\hat e$, $\hat S$, and targeting.
+3. **Correction to Memo #1 Scoreboard Row `3A` & §3.2 Floor Claim (Astra §3):**
+   - Row `3A` is **downgraded from "CONFIRMED" to "INCONCLUSIVE / UNMATCHED"** (draw 0 moved `-0.025 > 0.02` AND compared 5-fold v2 against earlier 3-fold v1).
+   - §3.2's phrase "irreducible representation-limited product-bias floor of `~+0.05..+0.08`" is **retracted as a general bound**: DR product bias vanishes whenever *either* $\hat e \to e$ *or* $\hat m \to m$ (or their errors are orthogonal), as Astra Probe 5 confirms (`True e -> +0.030/-0.042/-0.056`, `True m -> -0.007/+0.020/-0.038`). Residual variance of one representation only describes bias conditional on *both* nuisances missing the same $h_3(X)$ with aligned signs.
+
+### 2. Exact Mathematical Repairs for Confirmed Astra Priority-1 & Priority-2 Findings
+1. **§2.1 (Priority 1 — Phase 4 RMST Time-Law Mismatch + Inherited `L==0` Bug, `unified_v3.py:5199, 5649, 5738, 5820`):**
+   - **Exact linear-mixture unification:** Because $S_{\text{mix}}(t\mid x) = \sum_c w_c S_c(t\mid x)$, both survival AND tail integrals are exact convex combinations of each component's **own exact law**:
+     $$S_{\text{mix}}(u^+\mid x) = \sum_c w_c S_c(u^+\mid x), \qquad \int_u^1 S_{\text{mix}}(v\mid x)\,dv = \sum_c w_c \int_u^1 S_c(v\mid x)\,dv,$$
+     using exact step integrals for discrete-jump components (`KM`, `Breslow PH/NPH/Inter`, `Pooled Cox` on its **full pooled grid**!) and exact analytical exponential segment integrals $\Delta b\, S_c(a\mid x)\,\frac{1 - e^{-\lambda_b \Delta b}}{\lambda_b \Delta b}$ for continuous piecewise-exponential components (`Poisson LGB`, `Pooled Poisson LGB`).
+   - Align `b_eval` in `_eval_interval_density_likelihood` to contain `lgb_model["edges"]` (so Poisson-LGB scoring and deployment match to `~1e-4` regularization floor; and with `w_lgb = 1`, deployed RMST equals `0.125779` identically!).
+   - For the censoring martingale compensator $\int_0^{\tilde T} \hat m(u^+\mid x)\, d(1/G_{\text{eff}}(u\mid x))$, evaluate on the **union** of discrete censoring jump grids (arm + pooled) plus continuous-segment quadrature nodes whenever a Poisson-LGB censoring component has weight $> 0$.
+   - Fix `L == 0` (`unified_v3.py:5820`) to return `np.where(delta_H > 0.5, t_til, m_row)` (conditional residual life $\hat m(\tilde T^+\mid X)$, NOT unconditional `rmst`!).
+2. **§1.1 (Priority 1 — Lower-Order Positivity Strata Skipped when Joint Table `<= 64` Cells, `unified_v3.py:11067`):**
+   - Always test `2-way` and `3-way` subsets **alongside** (never mutually exclusive with) the full joint table (all $\binom{d}{2} + \binom{d}{3}$ when $d \le 8$; top-8 screened when $d > 8$), deduplicating identical row masks by keeping the minimal-order parent rule, adjusting Bonferroni honestly over all distinct tested cells, and reporting `excluded_small_cell_mass`.
+3. **§4.1 (Priority 2 — Non-3-Fold MIL Internal Split Mismatch, `neural_mil.py:3206` vs `unified_v3.py:8529, 8942, 9511, 9572`):**
+   - Share ONE deterministic sub-split `sf_m` across `fit_transform_fold_mil` and `unified_v3.py`'s `M_in != 3` propensity, outcome, and Stage 5 branches, and center `mil_eff`/`mil_t` strictly on the training half `sf_m != s_k`.
+4. **§3 (`r2_04` Shared Non-Neural Estimator):**
+   - Notice why `m_lgb_d5` and `m_lgb_pool` (`unified_v3.py:7250, 7483`) didn't move `neural=False` `r2_04`: both STILL receive `max_cols=32` hard-screened by 1D+2-way scores (`include_3way=False` at `L7427`), dropping zero-marginal 3-way factor `X1` before depth-5 trees can split on it! Passing a wider compact matrix (e.g., all `manual` + top compact cols up to `96–128`, gated by inner-CV simplex against the 32-col models so high-dim pure noise stays protected!) directly addresses the screening bottleneck without any `r2_04`-specific hack.
+
+
+
 

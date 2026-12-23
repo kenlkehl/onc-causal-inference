@@ -212,25 +212,49 @@ def test_neural_mil_exact_duplicate_burst_invariance_and_tabular_noop() -> None:
 @pytest.mark.parametrize("outcome_type", ["binary", "continuous", "rmst"])
 def test_v35_end_to_end_fold_honest_mil_integration(outcome_type: str) -> None:
     st = _make_synthetic_note_study(n_ctx=100, n_q=16, outcome_type=outcome_type, seed=31)
-    est = UnifiedCausalPipelineV35(
+    # Default SuperLearner MIL integration keeps frozen text_embed_* active (when enabled)
+    est_sl = UnifiedCausalPipelineV35(
         n_folds=3,
         n_fold_jobs=1,
-        use_neural_text=True,
+        use_neural_text=False,
         use_neural_numeric=False,
         use_neural_mil=True,
         mil_mode="tier1_frozen",
+        mil_integration_mode="superlearner",
         mil_inner_folds=3,
         mil_max_epochs_tier1=3,
         mil_encode_fn=_toy_chunk_encoder,
         neural_device="cpu",
     )
-    pred = est.fit_predict(st, seed=0)
+    pred = est_sl.fit_predict(st, seed=0)
     pred.validate(16, outcome_type, horizon=1.0 if outcome_type == "rmst" else None)
     exp_cols = 30 if outcome_type == "binary" else 29
     assert pred.extra["neural_mil_active"] is True
     assert pred.extra["neural_mil_mode"] == "tier1_frozen"
+    assert pred.extra["neural_mil_integration_mode"] == "superlearner"
     assert pred.extra["neural_mil_n_features"] == exp_cols
-    assert pred.extra["neural_text_active"] is False  # Cleanly replaced by MIL!
+    assert est_sl.mil_replace_note_embedder is False
+
+    # Legacy concat mode still replaces frozen text_embed_* when requested
+    if outcome_type == "binary":
+        est_leg = UnifiedCausalPipelineV35(
+            n_folds=3,
+            n_fold_jobs=1,
+            use_neural_text=True,
+            use_neural_numeric=False,
+            use_neural_mil=True,
+            mil_mode="tier1_frozen",
+            mil_integration_mode="concat_legacy",
+            mil_inner_folds=3,
+            mil_max_epochs_tier1=3,
+            mil_encode_fn=_toy_chunk_encoder,
+            neural_device="cpu",
+        )
+        p_leg = est_leg.fit_predict(st, seed=0)
+        p_leg.validate(16, outcome_type)
+        assert p_leg.extra["neural_mil_active"] is True
+        assert p_leg.extra["neural_mil_integration_mode"] == "concat_legacy"
+        assert p_leg.extra["neural_text_active"] is False
 
 
 @pytest.mark.skipif(
@@ -711,5 +735,353 @@ def test_neural_mil_astra_dd3ae76a_d22_4_arm_ipcw_normalization_and_highdim_cens
     z_pure = np.random.default_rng(99).normal(size=(len(y), 64))
     mod_pure = m._fit_conditional_censoring_model(y[tr], e[tr], a[tr], z_pure[tr])
     assert mod_pure[1]["mode"] == "km"
+
+
+def test_v35_phase4_mil_superlearner_and_repr_modes_isolation_and_swap() -> None:
+    """Phase 4 Proposal 2: MIL SuperLearner (c) & (c+) keep frozen text active, swap-equivariant, & 0.0 App #4 leak."""
+    import dataclasses
+    import sys
+    from unittest.mock import patch
+    import oci.swarm_pipeline.neural_mil as nm
+    import oci.swarm_pipeline.unified_v3 as uv
+    from oci.swarm_pipeline.neural_text import FrozenClinicalNoteEmbedder
+
+    # 1. Projector swap invariance + modality screen cap <= 4 with NO Pass-1 diversity floor
+    rng = np.random.default_rng(2026)
+    n_p = 80
+    b_raw = rng.normal(size=(n_p, 24))
+    feat_names = (
+        ["mil__logit_e", "mil__prob_e", "mil__mu0", "mil__mu1", "mil__eff_cate"]
+        + [f"mil__b{j:02d}" for j in range(24)]
+    )
+    le_a = rng.normal(size=n_p)
+    pe_a = 1.0 / (1.0 + np.exp(-le_a))
+    Z_a = np.column_stack(
+        [
+            le_a,
+            pe_a,
+            rng.uniform(0.2, 0.8, size=n_p),
+            rng.uniform(0.2, 0.8, size=n_p),
+            rng.normal(size=n_p),
+            b_raw,
+        ]
+    )
+    # Treatment swap negates logit_e & eff_cate, flips prob_e -> 1 - prob_e, swaps (mu0, mu1)
+    Z_b = Z_a.copy()
+    Z_b[:, 0] = -Z_a[:, 0]
+    Z_b[:, 1] = 1.0 - Z_a[:, 1]
+    Z_b[:, 2], Z_b[:, 3] = Z_a[:, 3].copy(), Z_a[:, 2].copy()
+    Z_b[:, 4] = -Z_a[:, 4]
+    proj_a = uv._fit_mil_repr_projector(Z_a, feat_names, "binary", max_dim=6)
+    proj_b = uv._fit_mil_repr_projector(Z_b, feat_names, "binary", max_dim=6)
+    assert proj_a is not None and proj_b is not None
+    R_a, r_names = uv._apply_mil_repr_projector(Z_a, proj_a)
+    R_b, _ = uv._apply_mil_repr_projector(Z_b, proj_b)
+    assert R_a.shape == (n_p, 6) and len(r_names) == 6
+    # Column-wise up-to-sign invariance -> exact Gram matrix match!
+    assert float(np.max(np.abs(R_a @ R_a.T - R_b @ R_b.T))) < 1e-10
+
+    # Verify <= 4 cap and zero Pass-1 floor for neural_mil_repr inside _modality_balanced_screen_cols
+    X_man = rng.normal(size=(n_p, 40))
+    bf_cap = uv._BlockBundle(
+        {"manual": X_man, "neural_mil_repr": R_a},
+        {"manual": [f"m_{j}" for j in range(40)], "neural_mil_repr": r_names},
+        ("manual", "neural_mil_repr"),
+    )
+    Xc_cap = bf_cap.compact_matrix()
+    # Case A: huge scores on neural_mil_repr -> strictly capped at <= 4 slots
+    sc_hi = np.concatenate([np.full(40, 1.0), np.full(6, 100.0)])
+    sel_hi = uv._modality_balanced_screen_cols(bf_cap, Xc_cap, sc_hi, min_k=4, max_k=20)
+    assert int(np.sum(sel_hi >= 40)) <= 4
+    # Case B: zero scores on neural_mil_repr -> NO Pass-1 diversity floor forces it in
+    sc_lo = np.concatenate([np.full(40, 50.0), np.zeros(6)])
+    sel_lo = uv._modality_balanced_screen_cols(bf_cap, Xc_cap, sc_lo, min_k=4, max_k=20)
+    assert int(np.sum(sel_lo >= 40)) == 0
+
+    # 2. Both superlearner (c) and superlearner_repr (c+) keep frozen text active AND preserve swap equivariance!
+    def _toy_note_enc(texts):
+        out = np.zeros((len(texts), 12), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            out[i, 0] = 1.0 if "severe" in txt.lower() else -1.0
+            out[i, 1] = 1.0 if "benefit" in txt.lower() else -1.0
+            out[i, 2] = float(len(txt) % 13) / 13.0
+        return out
+
+    note_emb = FrozenClinicalNoteEmbedder(
+        encode_fn=_toy_note_enc, encode_fn_id="toy_p4_sl_txt", use_global_cache=False, novel_svd_dim=4
+    )
+    for mode_m in ("superlearner", "superlearner_repr"):
+        for ot in ("binary", "continuous"):
+            st = _make_synthetic_note_study(n_ctx=96, n_q=12, outcome_type=ot, seed=51)
+            st_sw = dataclasses.replace(st, A_ctx=(1 - st.A_ctx).astype(np.int8))
+            est = UnifiedCausalPipelineV35(
+                n_folds=3,
+                n_fold_jobs=1,
+                use_neural_text=True,
+                note_embedder=note_emb,
+                use_neural_numeric=False,
+                use_neural_mil=True,
+                mil_mode="tier1_frozen",
+                mil_integration_mode=mode_m,
+                mil_repr_dim=6,
+                mil_inner_folds=3,
+                mil_max_epochs_tier1=3,
+                mil_encode_fn=_toy_chunk_encoder,
+                neural_device="cpu",
+            )
+            p1 = est.fit_predict(st, seed=0)
+            p2 = est.fit_predict(st_sw, seed=0)
+            p1.validate(12, ot)
+            assert p1.extra["neural_mil_active"] is True
+            assert p1.extra["neural_text_active"] is True  # Frozen text NEVER dropped in SL modes!
+            assert p1.extra["neural_mil_integration_mode"] == mode_m
+            scale = max(float(np.std(st.Y_ctx)), 1.0)
+            assert abs(p1.ate + p2.ate) / scale < 1e-6
+            assert float(np.max(np.abs(p1.cate + p2.cate))) / scale < 1e-6
+            assert float(np.max(np.abs(p1.mu0 - p2.mu1))) / scale < 1e-6
+            assert float(np.max(np.abs(p1.propensity_q + p2.propensity_q - 1.0))) < 1e-6
+
+    # 3. Exact 0.0 Astra App #4 isolation for superlearner_repr mode (Y_tr[in_folds==0] perturbation)
+    st_iso = _make_synthetic_note_study(n_ctx=96, n_q=8, outcome_type="binary", seed=13)
+    outer = uv._swap_symmetric_folds(st_iso.A_ctx, 3, seed=17)
+    tr = np.flatnonzero(outer != 0)
+    inner = uv._swap_symmetric_folds(st_iso.A_ctx[tr], 3, seed=101)
+    h = inner == 0
+
+    class _Done(Exception):
+        pass
+
+    def _cap_repr(alter: bool) -> dict[str, np.ndarray]:
+        y = st_iso.Y_ctx.copy()
+        if alter:
+            y[tr[h]] = 1.0 - y[tr[h]]
+        out: dict[str, np.ndarray] = {}
+        orig_cate = uv._fit_cate_experts_set
+
+        def _dispatch(jobs, **kw):
+            jobs[0]["in_folds_override"] = inner
+            uv._fit_outer_fold_universe(**jobs[0])
+            raise _Done
+
+        def _grab(bf_tr, bf_va, bf_q, *args, **kw):
+            if kw.get("is_refit"):
+                f = sys._getframe(1).f_locals
+                out["e_in"] = f["e_in"][h].copy()
+                out["mu0_in"] = f["mu0_in_raw"][h].copy()
+                out["mu1_in"] = f["mu1_in_raw"][h].copy()
+                for cnm, carr in f["c_in_base"].items():
+                    out[f"c_{cnm}"] = carr[h].copy()
+                raise _Done
+            return orig_cate(bf_tr, bf_va, bf_q, *args, **kw)
+
+        est_r = UnifiedCausalPipelineV35(
+            n_folds=3,
+            n_fold_jobs=1,
+            use_neural_text=False,
+            use_neural_numeric=False,
+            use_neural_mil=True,
+            mil_mode="tier1_frozen",
+            mil_integration_mode="superlearner_repr",
+            mil_repr_dim=6,
+            mil_inner_folds=3,
+            mil_max_epochs_tier1=3,
+            mil_encode_fn=_toy_chunk_encoder,
+            neural_device="cpu",
+        )
+        with patch.object(uv, "_execute_outer_fold_universes", _dispatch), patch.object(uv, "_fit_cate_experts_set", _grab):
+            try:
+                est_r.fit_predict(dataclasses.replace(st_iso, Y_ctx=y), seed=0)
+            except _Done:
+                pass
+        return out
+
+    ra, rb = _cap_repr(False), _cap_repr(True)
+    assert ra and set(ra) == set(rb)
+    for k in ra:
+        assert float(np.max(np.abs(ra[k] - rb[k]))) == 0.0, f"superlearner_repr App #4 leak on {k}"
+
+
+def test_mil_astra_8cbc0ed6_a8c4_aligned_subsplits_all_4_stages_m2_m3_m5() -> None:
+    """Astra 8cbc0ed6 §4.1 (Probe 6 / A8C-4): exact 0.0 s_va outcome-flip invariance across M_in in {2,3,5}."""
+    import dataclasses
+    import sys
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as uv
+    from oci.swarm_pipeline.neural_mil import _swap_symmetric_2fold
+
+    st = _make_synthetic_note_study(150, 8, "binary", 13)
+    tr = np.where(uv._swap_symmetric_folds(st.A_ctx, 3, seed=17) != 0)[0]
+
+    class _Stop(Exception):
+        pass
+
+    for int_mode in ("superlearner", "superlearner_repr"):
+        for n_in in (3, 5, 2):
+            in_f = uv._swap_symmetric_folds(st.A_ctx[tr], n_in, seed=101)
+            itr = tr[in_f != 0]
+            sf_expect = in_f[in_f != 0] if n_in == 3 else _swap_symmetric_2fold(st.A_ctx[itr], seed=701 + 1511)
+            idx = sf_expect == sf_expect.min()
+
+            def _capture(flip: bool) -> dict[str, dict[str, np.ndarray]]:
+                y = st.Y_ctx.copy()
+                if flip:
+                    y[itr[idx]] = 1.0 - y[itr[idx]]
+                caps: dict[str, dict[str, np.ndarray]] = {}
+                orig_sw = uv._fit_simplex_weights
+                orig_sm = uv._solve_simplex_mse
+                orig_smc = uv._solve_simplex_mse_core
+
+                def _hook_sw(*a, **kw):
+                    f1 = sys._getframe(1).f_locals
+                    f2 = sys._getframe(2).f_locals
+                    if "E_mj_mat" in f1 and "E_sub" in f1 and "stage2" not in caps and int(f1.get("j_f", -1)) == 0:
+                        assert np.array_equal(f1["sf"], sf_expect)
+                        caps["stage2"] = {k: v[idx].copy() for k, v in f1["E_sub"].items()}
+                    elif "E_mj" in f1 and "e_single" in f1 and "stage2" not in caps and int(f1.get("j_f", -1)) == 0:
+                        caps["stage2"] = {nm: f1["E_a_from_b"][:, j].copy() for j, nm in enumerate(f1["e_names"])}
+                    if "M0_s" in f2 and "stage3_m0" not in caps and int(f2.get("j_f", -1)) == 0:
+                        assert np.array_equal(f2["sf"], sf_expect)
+                        caps["stage3_m0"] = {k: v[idx].copy() for k, v in f2["M0_s"].items()}
+                        caps["stage3_m1"] = {k: v[idx].copy() for k, v in f2["M1_s"].items()}
+                    elif "M0_a_from_b" in f2 and "stage3_m0" not in caps and int(f2.get("j_f", -1)) == 0:
+                        caps["stage3_m0"] = {nm: f2["M0_a_from_b"][:, j].copy() for j, nm in enumerate(f2["m_names"])}
+                        caps["stage3_m1"] = {nm: f2["M1_a_from_b"][:, j].copy() for j, nm in enumerate(f2["m_names"])}
+                    return orig_sw(*a, **kw)
+
+                def _hook_sm(*a, **kw):
+                    d = sys._getframe(1).f_locals
+                    if "C_itr_m" in d and "c_sub_m" in d and "stage5" not in caps and int(d.get("mi", -1)) == 0:
+                        assert np.array_equal(d["sub_f_m"], sf_expect) and d["mil_sl_active"]
+                        caps["stage5"] = {k: v[idx].copy() for k, v in d["c_sub_m"].items()}
+                    return orig_sm(*a, **kw)
+
+                def _hook_smc(*a, **kw):
+                    d = sys._getframe(1).f_locals
+                    if "mj_oof" in d and "stage6" not in caps and int(d.get("mi", -1)) == 0:
+                        assert np.array_equal(d["sf_m"], sf_expect)
+                        caps["stage6"] = {k: v[idx].copy() for k, v in d["mj_oof"].items()}
+                        raise _Stop
+                    return orig_smc(*a, **kw)
+
+                def _first(jobs, **kw):
+                    uv._fit_outer_fold_universe(**jobs[0])
+
+                est = UnifiedCausalPipelineV35(
+                    n_folds=3,
+                    n_fold_jobs=1,
+                    use_neural_text=False,
+                    use_neural_numeric=False,
+                    use_neural_mil=True,
+                    mil_encode_fn=_toy_chunk_encoder,
+                    mil_max_epochs_tier1=4,
+                    neural_device="cpu",
+                    mil_inner_folds=n_in,
+                    mil_integration_mode=int_mode,
+                )
+                with (
+                    patch.object(uv, "_fit_simplex_weights", _hook_sw),
+                    patch.object(uv, "_solve_simplex_mse", _hook_sm),
+                    patch.object(uv, "_solve_simplex_mse_core", _hook_smc),
+                    patch.object(uv, "_execute_outer_fold_universes", _first),
+                ):
+                    try:
+                        est.fit_predict(dataclasses.replace(st, Y_ctx=y), seed=0)
+                    except _Stop:
+                        pass
+                return caps
+
+            p0, p1 = _capture(False), _capture(True)
+            for stg in ("stage2", "stage3_m0", "stage3_m1", "stage5", "stage6"):
+                assert stg in p0 and stg in p1
+                mil_keys = [k for k in p0[stg] if "mil" in k]
+                assert mil_keys, f"Expected MIL candidate in {stg}"
+                for k in (p0[stg] if stg != "stage6" else mil_keys):
+                    raw_d = float(np.max(np.abs(p0[stg][k] - p1[stg][k])))
+                    cen_d = float(np.max(np.abs((p0[stg][k] - p0[stg][k].mean()) - (p1[stg][k] - p1[stg][k].mean()))))
+                    assert raw_d == 0.0 and cen_d == 0.0, f"Leak in {int_mode} M_in={n_in} {stg}.{k}: raw={raw_d}, cen={cen_d}"
+
+
+def test_mil_inner_sub_tr_means_binary_scale_parity_m5() -> None:
+    """#450/#451: Binary inner_sub_tr_means['eff'] must match probability-difference mil__eff_cate (not raw log-OR)."""
+    import oci.swarm_pipeline.unified_v3 as uv
+    from oci.swarm_pipeline.neural_mil import (
+        _assemble_mil_feature_matrix,
+        fit_transform_fold_mil,
+        prepare_mil_chunk_cache,
+    )
+
+    # Strong binary treatment effect so raw DINA log-OR (mil__eff_delta) >> probability difference (mil__eff_cate)
+    rng = np.random.default_rng(77)
+    st = _make_synthetic_note_study(240, 8, "binary", 77)
+    # Amplify binary effect cleanly on strong signal
+    a_ctx = st.A_ctx.astype(np.int8)
+    y_strong = (rng.uniform(size=len(a_ctx)) < np.where(a_ctx == 1, 0.85, 0.15)).astype(np.float64)
+    cache = prepare_mil_chunk_cache(st, device="cpu", encode_fn=_toy_chunk_encoder)
+    outer_f = uv._swap_symmetric_folds(a_ctx, 3, seed=17)
+    tr = np.where(outer_f != 0)[0]
+    va = np.where(outer_f == 0)[0]
+    in_f = uv._swap_symmetric_folds(a_ctx[tr], 5, seed=101)
+    res = fit_transform_fold_mil(
+        cache,
+        tr,
+        va,
+        a_ctx[tr],
+        y_strong[tr],
+        "binary",
+        in_f,
+        mode="tier1_frozen",
+        device="cpu",
+        max_epochs_tier1=8,
+        seed=0,
+        fold_k=0,
+        build_inner_bundles=True,
+    )
+    idx_cate = res.feature_names.index("mil__eff_cate")
+    idx_delta = res.feature_names.index("mil__eff_delta")
+    idx_td = res.feature_names.index("mil__t_diff")
+    # Confirm raw log-OR scale genuinely diverges from probability-difference scale on this strong-signal study
+    max_abs_delta = float(np.max(np.abs(res.Z_tr[:, idx_delta])))
+    assert max_abs_delta > 0.5, f"Expected non-trivial binary DINA log-OR, got max_abs_delta={max_abs_delta}"
+
+    # Verify every inner_sub_tr_means[mi][sk] is strictly on probability-difference scale [-1, 1]
+    # and closely aligned with the assembled s_va mil__eff_cate / mil__t_diff means (no ~4x log-OR mismatch)
+    assert len(res.inner_sub_tr_means) == 5
+    for mi, sk_map in res.inner_sub_tr_means.items():
+        z_itr_m, _ = res.inner_fold_bundles[mi]
+        sf_m = res.inner_sub_splits[mi]
+        assert set(sk_map.keys()) == {0, 1}
+        for sk in (0, 1):
+            m_eff = float(sk_map[sk]["eff"])
+            m_td = float(sk_map[sk]["t_diff"])
+            assert np.isfinite(m_eff) and -1.0 <= m_eff <= 1.0
+            assert np.isfinite(m_td) and -1.0 <= m_td <= 1.0
+            sva_mask = sf_m == sk
+            sva_eff_mean = float(np.mean(z_itr_m[sva_mask, idx_cate]))
+            sva_td_mean = float(np.mean(z_itr_m[sva_mask, idx_td]))
+            # Same probability-difference scale: difference must be small (never ~4x log-OR inflation!)
+            assert abs(m_eff - sva_eff_mean) < 0.35, (
+                f"mi={mi} sk={sk}: tr_mean_eff={m_eff:.4f} vs sva_eff_cate_mean={sva_eff_mean:.4f}"
+            )
+            assert abs(m_td - sva_td_mean) < 0.35, (
+                f"mi={mi} sk={sk}: tr_mean_td={m_td:.4f} vs sva_td_mean={sva_td_mean:.4f}"
+            )
+
+    # Also check exact analytical parity on a huge synthetic log-OR (+4.0)
+    n_syn = 16
+    sa_syn = {
+        "le": np.zeros(n_syn),
+        "ly0": np.full(n_syn, -1.5),
+        "ly1": np.full(n_syn, 1.5),
+        "br_max": np.zeros((n_syn, 3)),
+        "br_att": np.zeros((n_syn, 3)),
+        "b": np.zeros((n_syn, 16)),
+    }
+    z_syn, nm_syn = _assemble_mil_feature_matrix(sa_syn, np.full(n_syn, 4.0), "binary")
+    c_syn = float(np.mean(z_syn[:, nm_syn.index("mil__eff_cate")]))
+    d_syn = float(np.mean(z_syn[:, nm_syn.index("mil__eff_delta")]))
+    assert d_syn == pytest.approx(4.0) and 0.5 < c_syn < 1.0
+
+
+
 
 

@@ -104,6 +104,8 @@ _MD_BULLET_RE = re.compile(r"^\s*[-*\u2022]\s+", flags=re.MULTILINE)
 _MD_BACKTICK_RE = re.compile(r"`+")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
 
 # Process-wide pure content-hash memoization cache:
 # key = sha256(encoder_fingerprint + "\x00" + canonical_text) -> (unit_emb_fp32, raw_norm_float)
@@ -222,7 +224,7 @@ def _rowwise_project(Xc: np.ndarray, proj: np.ndarray) -> np.ndarray:
     k = int(proj.shape[1])
     if n == 0 or k == 0:
         return np.zeros((n, k), dtype=np.float64)
-    out = np.empty((n, k), dtype=np.float64)
+    out = np.zeros((n, k), dtype=np.float64)
     for i in range(n):
         out[i] = Xc[i] @ proj
     return out
@@ -355,12 +357,12 @@ class _FoldRobustScalarScaler:
     def __init__(self, clip_value: float = 10.0) -> None:
         self.clip_value = float(clip_value)
         self.n_features: int = 0
-        self.medians: np.ndarray = np.empty(0, dtype=np.float64)
-        self.loc1: np.ndarray = np.empty(0, dtype=np.float64)
-        self.scale1: np.ndarray = np.empty(0, dtype=np.float64)
-        self.loc2: np.ndarray = np.empty(0, dtype=np.float64)
-        self.scale2: np.ndarray = np.empty(0, dtype=np.float64)
-        self.keep_mask: np.ndarray = np.empty(0, dtype=bool)
+        self.medians: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.loc1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale1: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.loc2: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale2: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.keep_mask: np.ndarray = np.zeros(0, dtype=bool)
 
     def fit_transform(self, X: np.ndarray) -> np.ndarray:
         X = np.asarray(X, dtype=np.float64)
@@ -444,6 +446,8 @@ class PatientNeuralBatch:
     encoder_fingerprint: str = ""
     encode_stats: dict[str, float] = field(default_factory=dict)
     max_embeds: np.ndarray | None = None  # shape (n, D), float64, optional patient-level max pool
+    novel_embeds: np.ndarray | None = None  # shape (n, D), float64, optional cross-visit novel-sentence pool
+    has_novel: np.ndarray | None = None  # shape (n,), bool
 
     @property
     def n_samples(self) -> int:
@@ -467,6 +471,16 @@ class PatientNeuralBatch:
             max_embeds=(
                 np.ascontiguousarray(self.max_embeds[idx], dtype=np.float64)
                 if self.max_embeds is not None
+                else None
+            ),
+            novel_embeds=(
+                np.ascontiguousarray(self.novel_embeds[idx], dtype=np.float64)
+                if self.novel_embeds is not None
+                else None
+            ),
+            has_novel=(
+                np.ascontiguousarray(self.has_novel[idx], dtype=bool)
+                if self.has_novel is not None
                 else None
             ),
         )
@@ -576,6 +590,7 @@ class FrozenClinicalNoteEmbedder:
         semantic_max_dim: int = 24,
         semantic_recency_dim: int = 16,
         drift_svd_dim: int = 16,
+        novel_svd_dim: int = 0,
         clip_value: float = 10.0,
         semantic_block_name: str = DEFAULT_SEMANTIC_BLOCK_NAME,
         drift_block_name: str = DEFAULT_DRIFT_BLOCK_NAME,
@@ -610,6 +625,7 @@ class FrozenClinicalNoteEmbedder:
         self.semantic_max_dim = max(0, int(semantic_max_dim))
         self.semantic_recency_dim = max(0, int(semantic_recency_dim))
         self.drift_svd_dim = max(0, int(drift_svd_dim))
+        self.novel_svd_dim = max(0, int(novel_svd_dim))
         self.clip_value = float(clip_value)
         self.semantic_block_name = str(semantic_block_name)
         self.drift_block_name = str(drift_block_name)
@@ -651,6 +667,12 @@ class FrozenClinicalNoteEmbedder:
         self._drift_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
         self._drift_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
         self._drift_s_rms: float = 1.0
+
+        self._has_novel: bool = False
+        self._novel_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._novel_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
+        self._novel_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._novel_s_rms: float = 1.0
 
         self._traj_scaler: _FoldRobustScalarScaler = _FoldRobustScalarScaler(clip_value=self.clip_value)
         self._sem_feat_names: list[str] = []
@@ -705,6 +727,7 @@ class FrozenClinicalNoteEmbedder:
             semantic_max_dim=self.semantic_max_dim,
             semantic_recency_dim=self.semantic_recency_dim,
             drift_svd_dim=self.drift_svd_dim,
+            novel_svd_dim=self.novel_svd_dim,
             clip_value=self.clip_value,
             semantic_block_name=self.semantic_block_name,
             drift_block_name=self.drift_block_name,
@@ -1119,8 +1142,8 @@ class FrozenClinicalNoteEmbedder:
         if self._embed_dim == 0:
             self._embed_dim = d
 
-        out_embs = np.empty((n, d), dtype=np.float64)
-        out_norms = np.empty(n, dtype=np.float64)
+        out_embs = np.zeros((n, d), dtype=np.float64)
+        out_norms = np.zeros(n, dtype=np.float64)
         for i, key in enumerate(keys):
             v, nm = cached_map[key]
             out_embs[i] = v.astype(np.float64)
@@ -1157,8 +1180,10 @@ class FrozenClinicalNoteEmbedder:
         n = len(histories)
         n_scalars = len(SEMANTIC_TRAJ_SCALAR_NAMES)
         per_pat_notes: list[list[tuple[float, str, str]]] = []
+        per_pat_novel: list[list[tuple[float, str]]] = []
         unique_texts: list[str] = []
         text_to_uid: dict[str, int] = {}
+        collect_novel = self.novel_svd_dim > 0
 
         for h in histories:
             raw_notes = getattr(h, "notes", ()) or ()
@@ -1177,6 +1202,41 @@ class FrozenClinicalNoteEmbedder:
                     text_to_uid[txt] = len(unique_texts)
                     unique_texts.append(txt)
 
+            # Same-day-invariant & duplicate-burst-invariant cross-visit sentence deduplication:
+            # group strictly by distinct days d_1 < ... < d_L <= 0 and define N(d_l) = S(d_l) \ U_{r<l} S(d_r).
+            pat_novel: list[tuple[float, str]] = []
+            if collect_novel and valid:
+                by_day: dict[float, list[str]] = {}
+                for day_f, _, txt in valid:
+                    by_day.setdefault(day_f, []).append(txt)
+                uniq_days = sorted(by_day.keys())
+                if len(uniq_days) >= 2:
+                    seen_keys: set[str] = set()
+                    for d_pos, day_f in enumerate(uniq_days):
+                        day_sents: dict[str, str] = {}
+                        for raw_t in by_day[day_f]:
+                            cleaned = _clean_markdown_text(raw_t) if self.strip_markdown else raw_t
+                            for seg in _SENT_SPLIT_RE.split(cleaned):
+                                cs = _WS_COLLAPSE_RE.sub(" ", seg).strip()
+                                if not cs:
+                                    continue
+                                nk = cs.lower()
+                                prev_cs = day_sents.get(nk)
+                                if prev_cs is None or cs < prev_cs:
+                                    day_sents[nk] = cs
+                        if d_pos == 0:
+                            seen_keys.update(day_sents.keys())
+                        else:
+                            nov_list = sorted(day_sents[nk] for nk in day_sents if nk not in seen_keys)
+                            seen_keys.update(day_sents.keys())
+                            if nov_list:
+                                nov_doc = " ".join(nov_list)
+                                pat_novel.append((day_f, nov_doc))
+                                if nov_doc not in text_to_uid:
+                                    text_to_uid[nov_doc] = len(unique_texts)
+                                    unique_texts.append(nov_doc)
+            per_pat_novel.append(pat_novel)
+
         if not unique_texts:
             return PatientNeuralBatch(
                 mean_embeds=np.zeros((n, 0), dtype=np.float64),
@@ -1188,6 +1248,8 @@ class FrozenClinicalNoteEmbedder:
                 has_temporal_span=np.zeros(n, dtype=bool),
                 encoder_fingerprint=self.encoder_fingerprint,
                 encode_stats=dict(self._last_encode_stats),
+                novel_embeds=(np.zeros((n, 0), dtype=np.float64) if collect_novel else None),
+                has_novel=(np.zeros(n, dtype=bool) if collect_novel else None),
             )
 
         uniq_embs, uniq_norms = self.encode_texts(unique_texts)
@@ -1197,10 +1259,12 @@ class FrozenClinicalNoteEmbedder:
         max_embeds = np.zeros((n, d), dtype=np.float64)
         recency_embeds = np.zeros((n, d), dtype=np.float64)
         drift_embeds = np.zeros((n, d), dtype=np.float64)
+        novel_embeds = np.zeros((n, d), dtype=np.float64) if collect_novel else None
         traj_scalars = np.zeros((n, n_scalars), dtype=np.float64)
         has_notes = np.zeros(n, dtype=bool)
         has_multi_notes = np.zeros(n, dtype=bool)
         has_temporal_span = np.zeros(n, dtype=bool)
+        has_novel = np.zeros(n, dtype=bool) if collect_novel else None
 
         inv_tau = 1.0 / self.recency_tau_days
 
@@ -1297,6 +1361,22 @@ class FrozenClinicalNoteEmbedder:
                 rec_vs_mean_dist,
             )
 
+            # 5. Cross-visit deduplicated novel-sentence recency pool (day d_l, l >= 2)
+            if collect_novel and novel_embeds is not None and has_novel is not None:
+                pat_nov = per_pat_novel[i]
+                if pat_nov:
+                    nov_days = np.array([item[0] for item in pat_nov], dtype=np.float64)
+                    nov_uids = [text_to_uid[item[1]] for item in pat_nov]
+                    E_nov = uniq_embs[nov_uids]
+                    w_nov = np.exp(np.maximum((nov_days - float(nov_days[-1])) * inv_tau, -50.0))
+                    w_nov /= max(float(np.sum(w_nov)), 1e-12)
+                    nv = w_nov @ E_nov
+                    nv_norm = float(np.linalg.norm(nv))
+                    if nv_norm > 1e-12:
+                        nv = nv / nv_norm
+                    novel_embeds[i] = nv
+                    has_novel[i] = True
+
         return PatientNeuralBatch(
             mean_embeds=np.ascontiguousarray(mean_embeds, dtype=np.float64),
             recency_embeds=np.ascontiguousarray(recency_embeds, dtype=np.float64),
@@ -1308,6 +1388,10 @@ class FrozenClinicalNoteEmbedder:
             encoder_fingerprint=self.encoder_fingerprint,
             encode_stats=dict(self._last_encode_stats),
             max_embeds=np.ascontiguousarray(max_embeds, dtype=np.float64),
+            novel_embeds=(
+                np.ascontiguousarray(novel_embeds, dtype=np.float64) if novel_embeds is not None else None
+            ),
+            has_novel=(np.ascontiguousarray(has_novel, dtype=bool) if has_novel is not None else None),
         )
 
     def prepare_cache(self, study: Any) -> NeuralStudyCache:
@@ -1431,6 +1515,11 @@ class FrozenClinicalNoteEmbedder:
             self._drift_proj = np.zeros((d, 0), dtype=np.float64)
             self._drift_s_mu = np.zeros(0, dtype=np.float64)
             self._drift_s_rms = 1.0
+            self._has_novel = False
+            self._novel_mu = np.zeros(d, dtype=np.float64)
+            self._novel_proj = np.zeros((d, 0), dtype=np.float64)
+            self._novel_s_mu = np.zeros(0, dtype=np.float64)
+            self._novel_s_rms = 1.0
             self._sem_feat_names = []
             self._drift_feat_names = []
             self._fitted = True
@@ -1443,6 +1532,12 @@ class FrozenClinicalNoteEmbedder:
         min_temporal = max(2, int(0.02 * n_with_notes))
         self._has_temporal = int(np.sum(batch.has_temporal_span)) >= min_temporal
         self._has_multi = int(np.sum(batch.has_multi_notes)) >= min_temporal
+        self._has_novel = bool(
+            self.novel_svd_dim > 0
+            and batch.novel_embeds is not None
+            and batch.has_novel is not None
+            and int(np.sum(batch.has_novel)) >= min_temporal
+        )
 
         # --- Block 1: neural_semantic_svd (mean/max SVD + recency-shift SVD, block-RMS scaled) ---
         sem_parts: list[np.ndarray] = []
@@ -1539,6 +1634,25 @@ class FrozenClinicalNoteEmbedder:
             self._drift_s_mu = np.zeros(0, dtype=np.float64)
             self._drift_s_rms = 1.0
 
+        if self._has_novel and batch.novel_embeds is not None and batch.has_novel is not None:
+            self._novel_mu, self._novel_proj, S_nov = _fit_dense_centered_svd(
+                batch.novel_embeds, batch.has_novel, self.novel_svd_dim
+            )
+            if S_nov.shape[1] > 0:
+                Z_n_svd, self._novel_s_mu, self._novel_s_rms = _rms_standardize_fit(
+                    S_nov, clip_value=self.clip_value
+                )
+                drift_parts.append(Z_n_svd)
+                drift_names.extend(f"ndrift__novel_{j:02d}" for j in range(Z_n_svd.shape[1]))
+            else:
+                self._novel_s_mu = np.zeros(0, dtype=np.float64)
+                self._novel_s_rms = 1.0
+        else:
+            self._novel_mu = np.zeros(d, dtype=np.float64)
+            self._novel_proj = np.zeros((d, 0), dtype=np.float64)
+            self._novel_s_mu = np.zeros(0, dtype=np.float64)
+            self._novel_s_rms = 1.0
+
         if self._has_multi:
             Z_traj = self._traj_scaler.fit_transform(batch.traj_scalars)
             if Z_traj.shape[1] > 0:
@@ -1592,8 +1706,10 @@ class FrozenClinicalNoteEmbedder:
             max_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             rec_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             drift_e = np.zeros((n, self._embed_dim), dtype=np.float64)
+            novel_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             has_notes = np.zeros(n, dtype=bool)
             has_span = np.zeros(n, dtype=bool)
+            has_nov = np.zeros(n, dtype=bool)
             traj_sc = np.zeros((n, len(SEMANTIC_TRAJ_SCALAR_NAMES)), dtype=np.float64)
         else:
             if batch.embed_dim != self._embed_dim:
@@ -1604,8 +1720,18 @@ class FrozenClinicalNoteEmbedder:
             max_e = batch.max_embeds if batch.max_embeds is not None else batch.mean_embeds
             rec_e = batch.recency_embeds
             drift_e = batch.drift_embeds
+            novel_e = (
+                batch.novel_embeds
+                if batch.novel_embeds is not None
+                else np.zeros((n, self._embed_dim), dtype=np.float64)
+            )
             has_notes = batch.has_notes
             has_span = batch.has_temporal_span
+            has_nov = (
+                batch.has_novel
+                if batch.has_novel is not None
+                else np.zeros(n, dtype=bool)
+            )
             traj_sc = batch.traj_scalars
 
         primary_e = max_e if self.patient_pooling == "max" else mean_e
@@ -1633,6 +1759,11 @@ class FrozenClinicalNoteEmbedder:
             drift_parts.append(
                 _rms_standardize_transform(S_drift, self._drift_s_mu, self._drift_s_rms, clip_value=self.clip_value)
             )
+        if self._has_novel and self._novel_proj.shape[1] > 0:
+            S_nov = _transform_dense_centered_svd(novel_e, has_nov, self._novel_mu, self._novel_proj)
+            drift_parts.append(
+                _rms_standardize_transform(S_nov, self._novel_s_mu, self._novel_s_rms, clip_value=self.clip_value)
+            )
         if self._has_multi and np.any(self._traj_scaler.keep_mask):
             drift_parts.append(self._traj_scaler.transform(traj_sc))
         Z_drift = np.hstack(drift_parts) if drift_parts else np.zeros((n, 0), dtype=np.float64)
@@ -1649,6 +1780,8 @@ class FrozenClinicalNoteEmbedder:
             encoder_fingerprint=self.encoder_fingerprint,
             recency_tau_days=self.recency_tau_days,
         ):
+            if self.novel_svd_dim > 0 and cache.ctx_embeds is not None and cache.ctx_embeds.novel_embeds is None:
+                return None
             return cache
         return None
 

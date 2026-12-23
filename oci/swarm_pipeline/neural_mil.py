@@ -146,6 +146,8 @@ class FoldMILResult:
     feature_names: list[str]
     inner_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     single_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    inner_sub_splits: dict[int, np.ndarray] = field(default_factory=dict)
+    inner_sub_tr_means: dict[int, dict[int, dict[str, float]]] = field(default_factory=dict)
     effective_mode: str | None = None
     effective_unfreeze_layers: int | None = None
     dina_accepted: bool = False
@@ -164,6 +166,8 @@ def _empty_fold_mil(n_tr: int, n_va: int, n_q: int) -> FoldMILResult:
         feature_names=[],
         inner_fold_bundles={},
         single_fold_bundles={},
+        inner_sub_splits={},
+        inner_sub_tr_means={},
         effective_mode=None,
         effective_unfreeze_layers=None,
         dina_accepted=False,
@@ -3077,6 +3081,8 @@ def fit_transform_fold_mil(
     # 2. Strictly I_m-free inner-fold MIL bundles for downstream V3.5 inner CV (EXACT 0.0 decoupling!)
     inner_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     single_fold_bundles: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    inner_sub_splits: dict[int, np.ndarray] = {}
+    inner_sub_tr_means: dict[int, dict[int, dict[str, float]]] = {}
     if build_inner_bundles:
         if n_in == 3:
             # Fast exact 3-fold reuse: train 3 single-fold models f_0 (on I_0), f_1 (on I_1), f_2 (on I_2)
@@ -3216,6 +3222,8 @@ def fit_transform_fold_mil(
                 ) < 4:
                     continue
                 sf_m = _swap_symmetric_2fold(a_tr_int[itr_loc], seed=init_seed_nuis + 1511 + 43 * mi)
+                inner_sub_splits[mi] = sf_m.copy()
+                inner_sub_tr_means[mi] = {}
                 itr_p = _zero_pred_accum(len(itr_loc))
                 iva_p = _zero_pred_accum(len(iva_loc))
                 itr_e = np.zeros(len(itr_loc), dtype=np.float64)
@@ -3225,7 +3233,7 @@ def fit_transform_fold_mil(
                     s_va_l = np.where(sf_m == sk)[0]
                     sa_s, eff_s, _, _, _ = _fit_one_mil_unit(
                         itr_glob[s_tr_l],
-                        {"sva": itr_glob[s_va_l], "iva": iva_glob},
+                        {"str": itr_glob[s_tr_l], "sva": itr_glob[s_va_l], "iva": iva_glob},
                         a_full,
                         y_raw_full,
                         t_norm_full,
@@ -3252,6 +3260,17 @@ def fit_transform_fold_mil(
                         iva_p[kp] += 0.5 * sa_s["iva"][kp]
                     itr_e[s_va_l] = eff_s["sva"]
                     iva_e += 0.5 * eff_s["iva"]
+                    # Strictly s_tr-only centering moments on the canonical assembled scale
+                    # (`mil__eff_cate` / `mil__t_diff`, bit-exact parity with `_extract_mil_sl_preds`
+                    # across binary/rmst/continuous; ZERO contact with s_va outcomes or predictions!).
+                    z_str_sk, nm_str_sk = _assemble_mil_feature_matrix(
+                        sa_s["str"], eff_s["str"], outcome_type
+                    )
+                    idx_str_sk = {nm: j for j, nm in enumerate(nm_str_sk)}
+                    inner_sub_tr_means[mi][int(sk)] = {
+                        "eff": float(np.mean(z_str_sk[:, idx_str_sk["mil__eff_cate"]])),
+                        "t_diff": float(np.mean(z_str_sk[:, idx_str_sk["mil__t_diff"]])),
+                    }
                 z_itr_m, _ = _assemble_mil_feature_matrix(itr_p, itr_e, outcome_type)
                 z_iva_m, _ = _assemble_mil_feature_matrix(iva_p, iva_e, outcome_type)
                 inner_fold_bundles[mi] = (z_itr_m, z_iva_m)
@@ -3267,6 +3286,8 @@ def fit_transform_fold_mil(
         feature_names=names,
         inner_fold_bundles=inner_fold_bundles,
         single_fold_bundles=single_fold_bundles,
+        inner_sub_splits=inner_sub_splits,
+        inner_sub_tr_means=inner_sub_tr_means,
         effective_mode=validated_mode,
         effective_unfreeze_layers=eff_unfreeze,
         dina_accepted=bool(dina_acc_fits > 0),
