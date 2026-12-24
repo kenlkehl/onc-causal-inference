@@ -1,0 +1,199 @@
+{
+  "panel": "development",
+  "roster": [
+    {
+      "draw": 0,
+      "family": "r4_01",
+      "group": "development",
+      "key": "dc59afaeb056da3a9248c13ce7f5aae8450837b78d8adba6f972d54e3406a928",
+      "law": "r4_01",
+      "payload": "598fd220cbe1609baa6bf5f464915ad9e8b1043bc176051bf263fceef50f3ed0",
+      "target": "e393eb8251558c04c356ab48f0a1173307fee839ff03970cb0ef7a1f47953dca"
+    },
+    {
+      "draw": 1,
+      "family": "r4_01",
+      "group": "development",
+      "key": "8c91ed59c38fecec76f6377f1409ca95b0495e2597b2054b2956926d4032898b",
+      "law": "r4_01",
+      "payload": "02b599cefe0f97f624b6b83c73ad596db6e9987b56944ac59eff7edb0bd1493b",
+      "target": "cffd60c93ee63be65b0a68ae34433d43b1a01a28d40f527a1fa865fcad955ef5"
+    },
+    {
+      "draw": 0,
+      "family": "r5_01",
+      "group": "development",
+      "key": "2a81a2c917cb199f01fbd52753c23b5e1a0e4e6ef8bbdd16a6d9ef4ca940d3c7",
+      "law": "r5_01",
+      "payload": "d0eb18eab1a5aaa98b09ccf23c8cd78354e059cc70a88b69b2aa9ba404876d2a",
+      "target": "53413972f63935e2b72f1546ab8a422e728241294eab10361e54affc16cd09a0"
+    },
+    {
+      "draw": 1,
+      "family": "r5_01",
+      "group": "development",
+      "key": "6c426fe817f71e9357ca88d5a7e7c279591dcccb5bcb078ab4937d1c940f7a9c",
+      "law": "r5_01",
+      "payload": "e5236c35860c445d04c987f26228367e84c736599f5e4e2405fbdec292025fa7",
+      "target": "1545979f0b2e25311c18e2416b341a7c20532236e3fcf9cf50834fbe6a624462"
+    },
+    {
+      "draw": 0,
+      "family": "r5_02",
+      "group": "development",
+      "key": "940f9e0cc9e3f9b7b7e99e730be13aac0006910f808653e0940de484c1cf041c",
+      "law": "r5_02",
+      "payload": "7b3178836802a240c32ce381ac09bd23e96cb4fdb2cad8df88c82eb6fcf9a095",
+      "target": "d67aaca270aff854b529f1ce0e800ef5da712a8eb2832eafe5b95b4fbc638aa8"
+    },
+    {
+      "draw": 1,
+      "family": "r5_02",
+      "group": "development",
+      "key": "f67a3628d506d7eae7c26feb187ef685cae908429951f62dbb555311b1255bd9",
+      "law": "r5_02",
+      "payload": "e5083169212c32e8be48c6bc7909aff566340421ba8306e11e58cc72ef912090",
+      "target": "5d619b8f16541c8906f5547c818fc3d9fdd022b1e1672b70f32c13c1bf784c7f"
+    },
+    {
+      "draw": 0,
+      "family": "r5_03",
+      "group": "structural",
+      "key": "1ef43eafc8be505831e96d991da2764ae7ba1987f45242e6b015dd44799b55aa",
+      "law": "r5_03",
+      "payload": "f1f05328daf3df9e9d052b60ebf69f7b06154745bc6c6a3101c11093db13c08b",
+      "target": "1fb76ddcf9edb6a10bad3e96e6b3ba90d3af0cd6f49a99d277cf95f7da7cb349"
+    },
+    {
+      "draw": 1,
+      "family": "r5_03",
+      "group": "structural",
+      "key": "6b2c0d2c0588d4b9abd343959f46b52d9292a9709d690f226cd42cf01cf8123b",
+      "law": "r5_03",
+      "payload": "d1867265a308a792b760c115dc2e78b6014e9f982d24d6be77eebfc3893abd89",
+      "target": "a889631143ce128b332a0fa4114dc8bac436bcf7d5387e3dfeb5ab7007d3cda5"
+    },
+    {
+      "draw": 0,
+      "family": "r5_04",
+      "group": "development",
+      "key": "8291b36d3790240762db36452beed142319137e95439906b01983880f2906b8b",
+      "law": "r5_04",
+      "payload": "b01fe97dbd8e1cc1498e1acf4cbe745dcd1897ef1ea1a1dae6211cc81106d7d9",
+      "target": "61e774bbef07d01a4892af51c318a539940459fe7ac6d4a7628f40dec4a4b204"
+    },
+    {
+      "draw": 1,
+      "family": "r5_04",
+      "group": "development",
+      "key": "6b4d59d5a73d6e8736953368f5453c75924c8e72c34f2f9ae800311b299b0880",
+      "law": "r5_04",
+      "payload": "ff45cd2f8b47a2207656e41d06dd59ce65dabf78d71fa2b5e1af9a2be5576f37",
+      "target": "51a76161947986313d3d69eb623e6142733617ba628a0b0e5a2decccd6f1b7f4"
+    },
+    {
+      "draw": 0,
+      "family": "r5_05",
+      "group": "structural",
+      "key": "49a95b8dc0d2aae885a0b876d15ae5d51ae4441e8d03818663a893a3b9dc6b00",
+      "law": "r5_05",
+      "payload": "73fa549304304dd800c3cda12c8384b178493e43acffffdce1e09d4aeecea2d3",
+      "target": "a6eb095871653a6c0ea85530db85a249c333e052a602499b4115f1f1c92bed38"
+    },
+    {
+      "draw": 1,
+      "family": "r5_05",
+      "group": "structural",
+      "key": "c6476ac6e77b3c5d0e75a5757e33f9af2280b80c873219bb0c587291d319cefc",
+      "law": "r5_05",
+      "payload": "8f79e4bcc9c1d3f461fd00dba5bfda1d943707260472bb9969734ebee069749b",
+      "target": "f5f05b76da366ad3bbed254dc9b427a15c43ec6fd92f74ce9daa7e97b0db0d81"
+    },
+    {
+      "draw": 0,
+      "family": "r5_06",
+      "group": "development",
+      "key": "3c079394414674f8b01e317a606e224c7621104540238f39f6a1758f79cd23a6",
+      "law": "r5_06",
+      "payload": "58a1965250c7cc29924ab1054ea7b21722ad9409ae49729adf313adbd2cc89a5",
+      "target": "197608baadd13354f22bfee99489f3aad81e833218670cd570bfd0322d0f70c7"
+    },
+    {
+      "draw": 1,
+      "family": "r5_06",
+      "group": "development",
+      "key": "277725efd2b9a953ab35026248b5da7d66f595fbc574d7439efff01e31597942",
+      "law": "r5_06",
+      "payload": "0024e89cc07fb96942be53b152386e3c55859b168b218902652a040961632b1c",
+      "target": "6d03ad64219bfba813e6ecd024c6252b8eecc684a0acd825e215fa6812ba67b4"
+    },
+    {
+      "draw": 0,
+      "family": "r5_07",
+      "group": "development",
+      "key": "56ac1389f60167df85048b1a31f7c916d0c3721be28466450cded420c84421d9",
+      "law": "r5_07",
+      "payload": "426f5444884b5bf5976bdbfb8dd7a975bd61c289e8ede52d6b00c5fd59b4cfbb",
+      "target": "0ad013323dd16db5f0909f1f66c3543c48d913b11068e4ca220a63257e64b875"
+    },
+    {
+      "draw": 1,
+      "family": "r5_07",
+      "group": "development",
+      "key": "069429515c3f68af2aec38f4dcf89111fe9b51e250e4a2afed255073815bf25e",
+      "law": "r5_07",
+      "payload": "d852e4d2a7b139ccfd0bb5b0c2aa8e3f80a301625722b4ee2fd300d68da5e8fc",
+      "target": "fc9af9ddec4b7952524dc2be0741391c12681d31636a4d30ac44de469e204b9f"
+    },
+    {
+      "draw": 0,
+      "family": "r5_08",
+      "group": "development",
+      "key": "1bdabe20789467ff8d0678227f545e5908ea31271a65d00d2ecf457ed95f7b08",
+      "law": "r5_08",
+      "payload": "960473c372c81804a95fadaa60d54b609934368bb4e2358494cba491410fdea9",
+      "target": "fcba03510a5ef21c53a00dd3b8497b7d8d14de518f387ea9fb7d3104a28ae303"
+    },
+    {
+      "draw": 1,
+      "family": "r5_08",
+      "group": "development",
+      "key": "056fda46f87476e78c6c3ee5f5ba19fa31cb47f4ac2d1f3f70dd36f17e37a59a",
+      "law": "r5_08",
+      "payload": "96cf0ef9f158965659b82a1b243e5811b036b06f9f62b862ea24f83bc495a3b0",
+      "target": "3d0e633aa26f9366468a13546b7119a6fe1a140cec4f40e7cf2d37c21fdb161f"
+    }
+  ],
+  "settings": {
+    "candidate": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_centered_tensor": false,
+      "use_followup_support": true,
+      "use_joint_support": true,
+      "use_mkl_signed_interactions": false,
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_phrase_adjustment": true,
+      "use_phrase_balance": false,
+      "use_phrase_transport": true,
+      "use_residual_midpoint": false,
+      "use_sparse_effect": false,
+      "use_sparse_prior": true,
+      "use_sparse_propensity": true
+    },
+    "reference": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_centered_tensor": false,
+      "use_mkl_signed_interactions": false,
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true
+    }
+  },
+  "source": "083c8e784a8c81984f4421c584269d242c62ad5fb4e55de3d9dd1f1122c8710a"
+}
