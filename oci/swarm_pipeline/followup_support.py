@@ -45,7 +45,17 @@ class _Fold:
     x_valid: np.ndarray
     x_query: np.ndarray
     n_factors: int
-    unfamiliar: np.ndarray
+    missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...]
+
+
+def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
+    """Group queries with identical missing axes once for all landmarks."""
+    patterns, inverse = np.unique(missing, axis=0, return_inverse=True)
+    return tuple(
+        (mask, np.flatnonzero(inverse == j))
+        for j, mask in enumerate(patterns)
+        if mask.any()
+    )
 
 
 def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
@@ -80,21 +90,25 @@ def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
         valid = np.flatnonzero(folds == k)
         z = _structured(x, train)
         zt, zv, zq = z[train], z[valid], z[n:]
-        unfamiliar = np.zeros(m, dtype=bool)
+        missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         p = 0
         if ctx:
             ft, fe, _, known = fit_sentence_factors(
                 [ctx[i] for i in train],
                 [ctx[i] for i in valid] + query,
                 return_known=True,
+                axis_known=True,
             )
             p = ft.shape[1]
             if p:
                 zt = np.column_stack((zt, ft))
                 zv = np.column_stack((zv, fe[: len(valid)]))
-                zq = np.column_stack((zq, fe[len(valid) :]))
-                unfamiliar = ~known[len(valid) :]
-        result.append(_Fold(train, valid, zt, zv, zq, p, unfamiliar))
+                # Presence of a different topic cannot establish a value on
+                # this axis. Exclude centered placeholders only for queries.
+                missing = ~known[len(valid) :]
+                zq = np.column_stack((zq, np.where(missing, 0.0, fe[len(valid) :])))
+                missing_groups = _missing_groups(missing)
+        result.append(_Fold(train, valid, zt, zv, zq, p, missing_groups))
     return result
 
 
@@ -129,9 +143,9 @@ def _scores(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Learn from coarse status only. Deaths are neither class.
 
-    For unfamiliar query histories, bracket the text contribution by its
-    empirical range on that fold's training rows, also allowing no contribution.
-    These are sensitivity scores, not confidence limits.
+    Keep the observed query contributions fixed. Bracket the sum over missing
+    text axes by its empirical range on that fold's training rows, including
+    zero. The resulting scores measure sensitivity to the missing topics.
     """
     p = np.zeros(len(withdrawn))
     lower = np.zeros(len(data[0].x_query))
@@ -144,10 +158,10 @@ def _scores(
         # Fixed summation order makes the singleton and batched query equal.
         q = np.einsum("ij,j->i", f.x_query, b[1:], optimize=False) + b[0]
         lo, hi = q.copy(), q.copy()
-        if f.n_factors:
-            contributions = f.x_train[:, -f.n_factors :] @ b[-f.n_factors :]
-            lo[f.unfamiliar] += min(0.0, float(contributions.min()))
-            hi[f.unfamiliar] += max(0.0, float(contributions.max()))
+        for missing, rows in f.missing_groups:
+            contributions = f.x_train[:, -f.n_factors :] @ (b[-f.n_factors :] * missing)
+            lo[rows] += min(0.0, float(contributions.min()))
+            hi[rows] += max(0.0, float(contributions.max()))
         lower += expit(lo) / len(data)
         upper += expit(hi) / len(data)
     # Avoid splitting ties on round-off in the fitted linear predictors.
@@ -239,9 +253,16 @@ def screen_followup_support(
     if not any(f.x_train.shape[1] for f in data):
         diag["fallback_reason"] = "no_varying_manual_or_phrase_features"
         return result
-    diag["n_queries_unfamiliar_any_fold"] = int(
-        np.logical_or.reduce([f.unfamiliar for f in data]).sum()
-    )
+    unfamiliar = np.zeros_like(warning)
+    partial = np.zeros_like(warning)
+    for f in data:
+        for missing, rows in f.missing_groups:
+            if missing.all():
+                unfamiliar[rows] = True
+            else:
+                partial[rows] = True
+    diag["n_queries_unfamiliar_any_fold"] = int(unfamiliar.sum())
+    diag["n_queries_partial_axes_any_fold"] = int(partial.sum())
 
     for arm in (0, 1):
         ma = a == arm

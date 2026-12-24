@@ -308,3 +308,99 @@ def test_column_permutation_and_missingness_are_training_only():
     np.testing.assert_allclose(fs._structured(x[:, ::-1], tr), z)
     x[-1] = [-2e6, np.nan]
     np.testing.assert_array_equal(fs._structured(x, tr)[tr], z[tr])
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_unrelated_topic_cannot_resolve_missing_followup_axis(swap):
+    s = _joint_fixture()
+    side = ("blue. cyan.", "red. pink.")
+    ctx = tuple(
+        _history(h.notes[0].text + " " + side[(j // 8) % 2])
+        for j, h in enumerate(s.histories_ctx)
+    )
+    s = replace(s, histories_ctx=ctx, A_ctx=1 - s.A_ctx if swap else s.A_ctx)
+    original = _screen(s)
+    # Missing the topic associated with withdrawal, but recording either
+    # value of an unrelated topic. Include an unaffected manual stratum.
+    extra = tuple(_history("unfamiliar. " + side[i]) for i in (0, 1, 0))
+    mixed = replace(
+        s,
+        histories_q=s.histories_q + extra,
+        n_q=s.n_q + len(extra),
+        X_manual_q=np.vstack((s.X_manual_q, [[1.0], [1.0], [0.0]])),
+    )
+    r = _screen(mixed)
+    assert r.diagnostics["phrase_axes_per_fold"] == [2] * 5
+    assert r.warning[-3:].tolist() == [True, True, False]
+    assert r.diagnostics["query_ambiguous"][-3:] == [True, True, False]
+    assert r.diagnostics["n_queries_unfamiliar_any_fold"] == 2
+    assert r.diagnostics["n_queries_partial_axes_any_fold"] == 7
+    np.testing.assert_array_equal(r.warning[: s.n_q], original.warning)
+    assert (
+        r.diagnostics["query_ambiguous"][: s.n_q]
+        == original.diagnostics["query_ambiguous"]
+    )
+    # Query-only uncertainty cannot alter a training decision or the bound.
+    assert len(r.hits) == len(original.hits) == 1
+    assert r.hits[0][0] == original.hits[0][0]
+    assert r.hits[0][0]["arm"] == int(not swap)
+    np.testing.assert_array_equal(r.hits[0][1], original.hits[0][1])
+    for name in ("best_by_arm", "strongest_warning_by_arm", "n_timing_tests"):
+        assert r.diagnostics[name] == original.diagnostics[name]
+    check = uv._check_conditional_rmst_support_and_bounds(
+        None,
+        mixed.A_ctx,
+        mixed.Y_ctx,
+        mixed.event_indicator_ctx,
+        horizon=1.0,
+        Z_q=np.zeros((mixed.n_q, 0)),
+        followup_screen=r,
+    )
+    assert check["followup_unsupported_query_mask"] == r.warning.tolist()
+    bounds = [-0.5, 0.5625] if swap else [-0.5625, 0.5]
+    assert check["identification_bounds"]["manski_ate_bound"] == pytest.approx(bounds)
+    for indices in ([6], [8, 7, 7, 6, 0]):
+        sub = _screen(
+            replace(
+                mixed,
+                n_q=len(indices),
+                histories_q=tuple(mixed.histories_q[i] for i in indices),
+                X_manual_q=mixed.X_manual_q[indices],
+            )
+        )
+        np.testing.assert_array_equal(sub.warning, r.warning[indices])
+        np.testing.assert_array_equal(
+            sub.diagnostics["query_ambiguous"],
+            np.asarray(r.diagnostics["query_ambiguous"])[indices],
+        )
+
+
+def test_partial_query_holds_observed_axes_and_ranges_missing_sum(monkeypatch):
+    s = _joint_fixture()
+    s = replace(s, n_q=3, histories_q=s.histories_q[:3], X_manual_q=np.ones((3, 1)))
+
+    def factors(train, evaluation, *, return_known, axis_known):
+        assert return_known and axis_known
+        # Two missing contributions cancel on every training row. Summing
+        # their marginal extrema would produce an artificial spread.
+        tr = np.tile([[3.0, 1.0, -1.0], [-3.0, -1.0, 1.0]], (len(train) // 2, 1))
+        ev = np.tile([0.5, 1.0, -1.0], (len(evaluation), 1))
+        known = np.ones_like(ev, dtype=bool)
+        known[: -s.n_q, 1] = False
+        known[-3, 1:] = False
+        known[-2, 2] = False
+        # A nonzero score from centering on an unobserved axis must not
+        # contribute to a query. Keep the existing context representation.
+        ev[~known] = 2.0
+        return tr, ev, np.ones_like(tr, dtype=bool), known
+
+    monkeypatch.setattr(fs, "fit_sentence_factors", factors)
+    b = np.array([0.25, 2.0, 1.0, 1.0, 1.0])
+    monkeypatch.setattr(fs, "_ridge", lambda x, y: b)
+    data = fs._make_folds(s, np.arange(s.n_ctx) % 2)
+    for fold in data:
+        np.testing.assert_array_equal(fold.x_valid[:, -2], 2.0)
+    withdrawn = s.Y_ctx < 1.0
+    _, lo, hi = fs._scores(data, withdrawn, ~withdrawn)
+    np.testing.assert_allclose(lo, expit([2.75, 2.75, 2.75]), rtol=0, atol=1e-10)
+    np.testing.assert_allclose(hi, expit([2.75, 4.75, 2.75]), rtol=0, atol=1e-10)
