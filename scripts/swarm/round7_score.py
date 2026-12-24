@@ -138,6 +138,78 @@ def _oof(p, t):
     return result
 
 
+def _drift(s, p, t):
+    """Descriptive algebra on fitted, pre-targeting out-of-fold predictions.
+
+    Do not substitute an observed follow-up time for a censoring-adjusted
+    outcome. A structural failure or unavailable context truth has no entry.
+    """
+    md = t.metadata
+    arrays = p.extra.get("_oof_audit_arrays") or {}
+    if (
+        not arrays
+        or s.outcome_type == "rmst"
+        or not md.get("identifiable", True)
+        or not all(k in md for k in ("true_prop_ctx", "true_y0_ctx", "true_y1_ctx"))
+    ):
+        return {}
+    e, q = np.asarray(md["true_prop_ctx"]), np.asarray(arrays["e_oof"])
+    require(
+        np.all((e >= 0) & (e <= 1)) and np.all((q > 0) & (q < 1)),
+        "Invalid reference probability",
+    )
+    z = np.zeros(s.n_ctx)
+    terms = {
+        k: z.copy()
+        for k in (
+            "plugin",
+            "aipw",
+            "product",
+            "assignment",
+            "outcome",
+            "inverse_product",
+        )
+    }
+    errors = []
+    for arm in (0, 1):
+        sign = 2 * arm - 1
+        true = np.asarray(md[f"true_y{arm}_ctx"])
+        m = np.asarray(arrays[f"mu{arm}_oof"])
+        error = m - true
+        errors.append(error)
+        ind = np.asarray(s.A_ctx == arm, dtype=float)
+        prob = e if arm else (1 - e)
+        estimated = q if arm else (1 - q)
+        w = np.clip(np.asarray(arrays[f"alpha{arm}_oof"]), 1.0, 50.0)
+        terms["plugin"] += sign * m
+        terms["aipw"] += sign * (m + ind * w * (s.Y_ctx - m))
+        terms["product"] += sign * (1.0 - prob * w) * error
+        terms["assignment"] += sign * (prob - ind) * w * error
+        terms["outcome"] += sign * ind * w * (s.Y_ctx - true)
+        terms["inverse_product"] += sign * (1.0 - prob / estimated) * error
+    true_effect = np.asarray(md["true_y1_ctx"]) - np.asarray(md["true_y0_ctx"])
+    np.testing.assert_allclose(
+        terms["aipw"] - true_effect,
+        terms["product"] + terms["assignment"] + terms["outcome"],
+        rtol=1e-9,
+        atol=1e-9 * max(1.0, float(t.outcome_scale)),
+    )
+    den = e * (1.0 - e) + (e - q) ** 2
+    local = (q - e) * ((1.0 - q) * errors[0] + q * errors[1]) / den
+    return {
+        "context_mix": float(true_effect.mean() - t.ate_pop),
+        "pre_plugin": float(terms["plugin"].mean()),
+        "pre_aipw": float(terms["aipw"].mean()),
+        "weight_product": float(terms["product"].mean()),
+        "inverse_product": float(terms["inverse_product"].mean()),
+        "assignment_residual": float(terms["assignment"].mean()),
+        "outcome_residual": float(terms["outcome"].mean()),
+        "targeting_difference": float(p.ate - terms["aipw"].mean()),
+        "r_loss_drift": float(local.mean()),
+        "r_loss_drift_sd": float(local.std()),
+    }
+
+
 def cell(info, s, t, method, p):
     """Original unit metrics include every returned point, including advisories."""
     e = p.extra
@@ -216,6 +288,7 @@ def cell(info, s, t, method, p):
         "ambiguous_fp": int((~missing & ambiguous).sum()),
         **_components(p),
         **_oof(p, t),
+        **(_drift(s, p, t) if ident else {}),
     }
     if held:
         return row
@@ -482,6 +555,16 @@ def law_summaries(rows):
             "arm_rmse",
             "oof_prop_rmse",
             "oof_arm_rmse",
+            "context_mix",
+            "pre_plugin",
+            "pre_aipw",
+            "weight_product",
+            "inverse_product",
+            "assignment_residual",
+            "outcome_residual",
+            "targeting_difference",
+            "r_loss_drift",
+            "r_loss_drift_sd",
             "pearson",
             "spearman",
             "phrase_assignment",

@@ -540,3 +540,56 @@ def test_receipt_checks_effective_components_even_before_postfit_suppression():
     p.extra["neural_note_pooling"] = "max"
     with pytest.raises(ValueError, match="pooling"):
         ev.check_fitted_components(s, p, opts)
+
+
+@pytest.mark.parametrize("outcome", ["binary", "continuous"])
+def test_score_error_decomposition_is_algebra_and_uses_the_recorded_weights(outcome):
+    s = replace(study(), outcome_type=outcome)
+    t = truth(s)
+    p = prediction(s)
+    a = p.extra["_oof_audit_arrays"]
+    x = np.arange(s.n_ctx)
+    e = 0.25 + 0.5 * (x % 4 == 0)
+    m0 = 0.15 + 0.1 * (x % 3 == 0)
+    m1 = 0.2 + 0.5 * (x % 2 == 0)
+    t.metadata.update(true_prop_ctx=e, true_y0_ctx=m0, true_y1_ctx=m1)
+    a.update(alpha0_oof=1 / (1 - e), alpha1_oof=1 / e)
+    audit = sc._drift(s, p, t)
+    assert abs(audit["weight_product"]) < 1.0e-14
+    assert abs(audit["inverse_product"]) > 0.001
+
+    def reconstructed(d):
+        return sum(
+            d[k]
+            for k in (
+                "context_mix",
+                "weight_product",
+                "assignment_residual",
+                "outcome_residual",
+                "targeting_difference",
+            )
+        )
+
+    assert reconstructed(audit) == pytest.approx(p.ate - t.ate_pop)
+    a.update(alpha0_oof=1 / (1 - a["e_oof"]), alpha1_oof=1 / a["e_oof"])
+    audit = sc._drift(s, p, t)
+    assert audit["weight_product"] == pytest.approx(audit["inverse_product"])
+    assert reconstructed(audit) == pytest.approx(p.ate - t.ate_pop)
+    q = a["e_oof"]
+    prediction0 = (1 - q) * a["mu0_oof"] + q * a["mu1_oof"]
+    minimizer = (
+        e * (1 - q) * (m1 - prediction0) - (1 - e) * q * (m0 - prediction0)
+    ) / (e * (1 - q) ** 2 + (1 - e) * q**2)
+    assert audit["r_loss_drift_sd"] == pytest.approx(np.std(minimizer - (m1 - m0)))
+    a.update(mu0_oof=m0, mu1_oof=m1)
+    audit = sc._drift(s, p, t)
+    assert (
+        audit["r_loss_drift_sd"]
+        == audit["weight_product"]
+        == audit["assignment_residual"]
+        == 0
+    )
+    assert reconstructed(audit) == pytest.approx(p.ate - t.ate_pop)
+    assert sc._drift(study(True), p, t) == {}
+    t.metadata["identifiable"] = False
+    assert sc._drift(s, p, t) == {}
