@@ -4189,6 +4189,46 @@ def _validate_prespecified_strata(
     return arr
 
 
+def _direct_support_codes(
+    col: np.ndarray, query: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """V3.5 categorical support uses observed levels, with a separate missing group.
+
+    Never let a query invent a context cell. Code unobserved query levels
+    outside the fitted range, including query-only missingness. The original
+    numeric design remains available to the separate continuous tree screen.
+    """
+    if np.isinf(col).any():
+        raise ValueError("Infinite value in context support design")
+    levels, codes = np.unique(col, return_inverse=True, equal_nan=True)
+    if levels.size < 2 or np.isfinite(levels).sum() > 4:
+        return None
+    q_codes: np.ndarray | None = None
+    if query is not None:
+        q_codes = np.full(query.size, -1, dtype=np.int8)
+        for i, val in enumerate(levels):
+            q_codes[np.isnan(query) if np.isnan(val) else (query == val)] = i
+    return codes.astype(np.int8), q_codes
+
+
+def _support_partition_rank(codes: np.ndarray, treatment: np.ndarray) -> tuple[float, bytes]:
+    """Order candidate partitions without imposing distances on category codes.
+
+    Rank by the absolute correlation with the within-cell treatment rate
+    (correlation ratio). For two levels this equals the absolute point-biserial
+    correlation. The tie-break uses only membership in context row order.
+    """
+    _, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
+    labels = np.argsort(np.argsort(first)).astype(np.int8)
+    sizes = np.bincount(inverse)
+    treated = np.bincount(inverse, weights=treatment)
+    n = len(codes)
+    n1 = int(np.sum(treatment))
+    between = math.fsum((n * int(k) - n1 * int(m)) ** 2 / int(m) for k, m in zip(treated, sizes))
+    score = math.sqrt(between / max(n * n1 * (n - n1), 1))
+    return -round(score, 7), bytes(labels[inverse])
+
+
 def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
     """Code the supplied support design exactly, including a distinct missing level."""
     ids: np.ndarray = np.zeros(n, dtype=np.int64)
@@ -4245,8 +4285,8 @@ def _check_conditional_rmst_support_and_bounds(
          prevalence ``pop_weight = P_n(X in G)`` (NOT arm-conditional share ``P_n(X in G | A = a)``),
          bounds the union of exhausted strata without double-counting via per-row max tail width,
          and separately flags read-only query-level follow-up support without affecting context ATE.
-      3. Identification bounds: ALWAYS emits valid assumption-free Manski (1990) RMST bounds and
-         quarantines exact-cell standardized sensitivity bounds strictly to exact discrete cells.
+      3. After withholding, report empirical RMST completion bounds for the observed cohort.
+         The separate exact-cell sensitivity calculation makes additional assumptions.
     """
     n = len(a_int)
     H = float(horizon)
@@ -4326,19 +4366,21 @@ def _check_conditional_rmst_support_and_bounds(
         keep_cols = np.ptp(Z_clean, axis=0) > 0.0
         if np.any(keep_cols):
             Z_use = Z_clean[:, keep_cols]
-            fit_cols = [_scale_invariant_round_fit(Z_use[:, j]) for j in range(Z_use.shape[1])]
-            Z_norm_round = np.column_stack([fc[0] for fc in fit_cols])
+            if not v35_enhanced:
+                fit_cols = [_scale_invariant_round_fit(Z_use[:, j]) for j in range(Z_use.shape[1])]
+                Z_norm_round = np.column_stack([fc[0] for fc in fit_cols])
             if Z_q is not None and Z_q.ndim == 2 and Z_q.shape[1] == Z_clean.shape[1] and Z_q.shape[0] > 0:
                 Zq_clean = np.where(np.isfinite(Z_q), np.asarray(Z_q, dtype=np.float64), 0.0)
                 Z_q_use = Zq_clean[:, keep_cols]
-                Z_q_norm_round = np.column_stack(
-                    [
-                        np.round((Z_q_use[:, j] - cmin_j) / span_j, 6)
-                        if span_j > 0.0
-                        else np.zeros(Z_q_use.shape[0], dtype=np.float64)
-                        for j, (_cn_j, cmin_j, span_j) in enumerate(fit_cols)
-                    ]
-                )
+                if not v35_enhanced:
+                    Z_q_norm_round = np.column_stack(
+                        [
+                            np.round((Z_q_use[:, j] - cmin_j) / span_j, 6)
+                            if span_j > 0.0
+                            else np.zeros(Z_q_use.shape[0], dtype=np.float64)
+                            for j, (_cn_j, cmin_j, span_j) in enumerate(fit_cols)
+                        ]
+                    )
             if block_slices is not None and len(block_slices) >= 2:
                 orig_to_new = np.full(Z_clean.shape[1], -1, dtype=np.int64)
                 orig_to_new[keep_cols] = np.arange(Z_use.shape[1], dtype=np.int64)
@@ -4368,14 +4410,28 @@ def _check_conditional_rmst_support_and_bounds(
         q_followup_unsup_mask[:] = True
 
     rmst_lrt_diag: dict[str, Any] | None = None
-    if (Z_use is not None and Z_norm_round is not None) or ps_ctx_arr is not None:
+    # Direct strata use the supplied levels in V3.5. Tree proposals retain
+    # their own imputed covariates and block indices. A constant observed zero
+    # with missing values may define a stratum even when there is no tree view.
+    low_card_cols: list[int] = []
+    if v35_enhanced and Z_ctx is not None and Z_ctx.ndim == 2 and Z_ctx.shape[0] == n:
+        if Z_q is not None and Z_q.shape[1] != Z_ctx.shape[1]:
+            raise ValueError("Mismatched context and query support columns")
+        Z_norm_round = np.zeros(Z_ctx.shape, dtype=np.int8)
+        if Z_q is not None and n_q_sup:
+            Z_q_norm_round = np.full(Z_q.shape, -1, dtype=np.int8)
+        for j, col in enumerate(Z_ctx.T):
+            cell_codes = _direct_support_codes(col, Z_q[:, j] if Z_q is not None else None)
+            if cell_codes is not None:
+                cc, qc = cell_codes
+                low_card_cols.append(j)
+                Z_norm_round[:, j] = cc
+                if Z_q_norm_round is not None and qc is not None:
+                    Z_q_norm_round[:, j] = qc
+    elif Z_norm_round is not None:
+        low_card_cols = [j for j in range(Z_norm_round.shape[1]) if 2 <= np.unique(Z_norm_round[:, j]).size <= 4]
+    if Z_use is not None or low_card_cols or ps_ctx_arr is not None:
         is_cens_before_h = ((ev == 0) & (t_clip < 1.0 - 1e-12)).astype(np.int8)
-        n_cols_z = Z_use.shape[1] if Z_use is not None else 0
-        low_card_cols = (
-            [j for j in range(n_cols_z) if 2 <= np.unique(Z_norm_round[:, j]).size <= 4]
-            if Z_norm_round is not None
-            else []
-        )
 
         def _eval_stratum_support(
             arm_v: int,
@@ -4944,11 +5000,13 @@ def _check_conditional_rmst_support_and_bounds(
             p_arm_ef = float(n_cens_arm) / float(n_ef_arm)
             t_cens_arm_sorted = np.sort(t_clip[idx_arm][y_cens_a == 1])
 
-            if Z_use is None or Z_norm_round is None:
+            if Z_norm_round is None:
                 continue
 
             # 2a. Direct exact low-cardinality stratum checks (scale-invariant discrete levels!)
-            lc_scan = low_card_cols[:64]
+            # V3.5 counts the full family below. Taking an input prefix could
+            # hide an exhausted stratum after a column permutation.
+            lc_scan = low_card_cols if v35_enhanced else low_card_cols[:64]
             n_1d_cells = sum(int(np.unique(Z_norm_round[:, j]).size) for j in lc_scan)
             for j in lc_scan:
                 vals_j_all = Z_norm_round[:, j]
@@ -5020,6 +5078,8 @@ def _check_conditional_rmst_support_and_bounds(
                                 min_n_ef=min_cell_ef,
                             )
 
+            if Z_use is None:
+                continue
             # 2b. Arm-label-invariant 5-split majority-consensus K=5 stratified OOF depth-2 trees
             #     across horizon checkpoints (H/2, 3H/4, H) on the EVENT-FREE RISK SET. Held-out
             #     fold trees are evaluated BOTH OOF on arm a AND out-of-sample on arm (1 - a) to
@@ -5333,8 +5393,8 @@ def _check_conditional_rmst_support_and_bounds(
     if not support_failed:
         return out
 
-    # 1. TRUE population assumption-free Manski (1990) RMST bounds (ALWAYS mathematically valid
-    #    under ZERO exchangeability or censoring-model assumptions).
+    # Empirical Manski completion bounds for the observed context cohort.
+    # These are not confidence bounds for a superpopulation identified set.
     known_ev_or_h = (ev == 1) | (t_clip >= 1.0 - 1e-12)
     y_obs_lo = t_clip * H
     y_obs_hi = np.where(known_ev_or_h, t_clip * H, H)
@@ -5344,8 +5404,8 @@ def _check_conditional_rmst_support_and_bounds(
     m1_hi = float(np.mean(np.where(a_int == 1, y_obs_hi, H)))
     true_manski_ate = [float(m1_lo - m0_hi), float(m1_hi - m0_lo)]
 
-    # 2. V3.5 sensitivity cells use the original support design. Rounding
-    # and replacing missing values by zero remain confined to screening.
+    # V3.5 sensitivity cells use the original support design, with their
+    # own limits on the numbers of categories, cells and variables.
     # Preserve V3.4's historical cells and the existing cardinality limits.
     exact_strata = _rmst_sensitivity_cells(Z_ctx if v35_enhanced else Z_norm_round, n)
 
@@ -13969,6 +14029,8 @@ class _OutsideInCausalPipelineBase:
                         break
 
             X_pos_clean: np.ndarray | None = None
+            discrete_q: dict[int, np.ndarray] = {}
+            joint_pool_truncated = False
             excluded_small_cell_mass = 0.0
             n_joint_cells_tested = 0
             n_1d_cells_tested = 0
@@ -14028,6 +14090,16 @@ class _OutsideInCausalPipelineBase:
                 X_pos_clean = np.where(np.isfinite(X_bal_ctx), np.asarray(X_bal_ctx, dtype=np.float64), 0.0)
                 lc_pos_cols: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
                 for j_p in range(X_pos_clean.shape[1]):
+                    if self._v35_enhanced:
+                        code_pair = _direct_support_codes(
+                            X_bal_ctx[:, j_p], study.X_manual_q[:, j_p] if study.X_manual_q is not None else None
+                        )
+                        if code_pair is not None:
+                            ctx_codes, q_codes = code_pair
+                            lc_pos_cols.append((j_p, ctx_codes, np.unique(ctx_codes), 0.0, 1.0))
+                            if q_codes is not None:
+                                discrete_q[j_p] = q_codes
+                        continue
                     col_p = X_pos_clean[:, j_p]
                     cmin_p, cmax_p = float(np.min(col_p)), float(np.max(col_p))
                     span_p = cmax_p - cmin_p
@@ -14130,12 +14202,19 @@ class _OutsideInCausalPipelineBase:
                 # a materially empty discrete stratum (e.g. 32/512 treated-only 4-bit conjunction).
                 if len(lc_pos_cols) >= 2:
                     joint_subsets: list[list[int]] = []
+                    all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
                     if len(lc_pos_cols) <= 8:
                         sub_pool = list(range(len(lc_pos_cols)))
+                    elif self._v35_enhanced:
+                        joint_pool_truncated = True
+                        sub_pool = sorted(
+                            range(len(lc_pos_cols)),
+                            key=lambda li: _support_partition_rank(lc_pos_cols[li][1], a_int),
+                        )[:8]
                     else:
                         a_cent = A - float(np.mean(A))
                         a_nrm = max(float(np.linalg.norm(a_cent)), 1e-12)
-                        lc_mat_all = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
+                        lc_mat_all = all_lc_mat
                         lc_keys = _canonical_col_keys(lc_mat_all, sign_canonicalize=True)
                         lc_corrs: list[float] = []
                         for li in range(len(lc_pos_cols)):
@@ -14155,10 +14234,11 @@ class _OutsideInCausalPipelineBase:
                                 for ic_l in range(ib_l + 1, len(sub_pool)):
                                     joint_subsets.append([sub_pool[ia_l], sub_pool[ib_l], sub_pool[ic_l]])
 
-                    all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
-                    full_cell_probe: dict[tuple[float, ...], list[int]] = {}
+                    full_cell_probe: dict[bytes | tuple[float, ...], list[int]] = {}
                     for row_i in range(n):
-                        full_cell_probe.setdefault(tuple(float(v) for v in all_lc_mat[row_i]), []).append(row_i)
+                        row_key = (all_lc_mat[row_i].tobytes() if self._v35_enhanced
+                                   else tuple(float(v) for v in all_lc_mat[row_i]))
+                        full_cell_probe.setdefault(row_key, []).append(row_i)
                     excluded_small_cell_mass = float(
                         sum(len(rlist) for rlist in full_cell_probe.values() if len(rlist) < 12)
                     ) / float(max(n, 1))
@@ -14576,7 +14656,9 @@ class _OutsideInCausalPipelineBase:
                 for col_orig_t, ckey, scale_t in detected_discrete_cell_specs:
                     q_in_cell = np.ones(n_q, dtype=bool)
                     for col_idx_q, uv_t, (cmin_q, span_q) in zip(col_orig_t, ckey, scale_t):
-                        if col_idx_q < X_pos_q_clean.shape[1] and span_q > 0.0:
+                        if self._v35_enhanced:
+                            q_in_cell &= discrete_q[col_idx_q] == uv_t
+                        elif col_idx_q < X_pos_q_clean.shape[1] and span_q > 0.0:
                             q_norm = np.round((X_pos_q_clean[:, col_idx_q] - cmin_q) / span_q, 6)
                             q_in_cell &= q_norm == uv_t
                         else:
@@ -14637,6 +14719,7 @@ class _OutsideInCausalPipelineBase:
                 "prespecified_empty_arm_mass_ctx": prespec_empty_mass,
                 "prespecified_small_cell_mass_ctx": prespec_small_mass,
                 "n_1d_cells_tested": int(n_1d_cells_tested),
+                **({"joint_screen_truncated": joint_pool_truncated} if self._v35_enhanced else {}),
                 "n_joint_cells_tested": int(n_joint_cells_tested),
                 "oof_tree_depths_tested": list(oof_tree_depths_tested),
                 "worst_observed_subgroup": worst_observed_subgroup,
