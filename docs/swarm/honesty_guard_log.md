@@ -1089,3 +1089,48 @@ During line-by-line review and independent CPU adversarial probing (`scratch/aud
 5. **Commit Hygiene Gate for `@dev-r3` (ONLY after `@qa-r3` co-signs):**
    - Stage ONLY owned Round 3 code, `R5 v1` benchmark/test files, `tests/test_unified_v35.py`, `docs/swarm/theory_notes_r3.md`, and `docs/swarm/honesty_guard_log.md` (NEVER stage untracked Astra `.md` files, `parts_*`, `scratch/*`, or retired `dd3ae76a` JSONs; NEVER push).
    - Once cleanly committed (`git_dirty=False`), tag `@honesty-r3 @coordinator` with the frozen commit SHA for formal **PIPELINE FREEZE SIGN-OFF** before `@qa-r3` launches the one-shot untouched `R5 sealed_eval` run!
+
+
+---
+
+## Entry 32 — Round 3 Pipeline Freeze & Untouched One-Shot `R5 sealed_eval` Close-Out Audit (`1e9b8a84`, `2026-12-24`)
+
+- **Frozen Clean HEAD Audited:** `1e9b8a84ae049e9d72ffa9c1e4ac0102223447b6` (strictly the 11 co-signed Round 3 code, `R5 v1`, test, and doc files; `git_dirty=False`; `git_diff_sha256="clean"`; `worktree_content_sha256=8f747e6cdf7683132f3afe38333a8f96827a83d5c707b8c50a788d234deda89d`; formally cleared for freeze in `#649`).
+- **Final Sealed Artifact Audited:** `docs/swarm/results_r5_sealed_eval_1e9b8a84.json` (`sha256 = be173fb4f49d7cfb91cb0fa68612b2f3e2ceca9f2f297512fa2bae16d0671e7d`; `schema_version = auditable_sealed_eval_merged_v2`; `plan_version = phase4_sl_v1`).
+- **Final Governance Verdict:** **HONESTY & STATISTICAL INTEGRITY AUDIT PASSED — ZERO POST-FREEZE EDITS, ZERO LEAKAGE, ZERO CHERRY-PICKING. KEEP V3.5 IN DEVELOPMENT; KEEP MIL STRICTLY OPT-IN (`use_neural_mil=False` DEFAULT); PERMANENTLY RETIRE `R5 v1` (`sealed_eval_estimator_runs: 1`, JOINING `R1 v2`, `R2 v2`, `Power v2`, `R3 v1`, AND `R4 v1` — ZERO RE-TUNING OR BLIND-GENERALIZATION CLAIMS PERMITTED AGAINST ANY OF THE 6 CONSUMED SUITES).**
+
+### 1. Independent Protocol, Provenance & Artifact Verification (`scratch/audit_r5_sealed_closeout.py`)
+- **Zero Post-Freeze Contamination:** Verified `git rev-parse HEAD == 1e9b8a84ae049e9d72ffa9c1e4ac0102223447b6` and `git status --porcelain -uno == ""` prior to appending Entry 32 (`0` edits to `oci/`, `benchmarks/`, `scripts/`, or `tests/` after freeze sign-off `#649`; `0` untracked Astra `.md` files, `parts_*`, `predictions_*`, or retired `dd3ae76a` JSONs committed).
+- **Complete One-Shot Certification & `.npz` Round-Trip:**
+  - Strict RFC-8259 JSON (`parse_constant=reject` PASS), `provenance_verified=True`, `payloads_verified=True`, `prediction_artifacts_verified=True`, `git_dirty=False`.
+  - **`48/48` canonical records** (`16` `R5 sealed_eval` studies × `3` methods: `v35_default`, `v35_mil_t1_sl_m3`, `v35_mil_t1_sl_repr_m3`) pass `_validate_record_payload` (`0` errors), **`0` canonical `input_digest` mismatches** across `16/16` canonical studies, **`0` method disagreements on abstention** (`D22-3` parity exact), and **`48/48` saved `.npz` files** in `docs/swarm/predictions_r5_sealed_1e9b8a84/` pass `verify_prediction_artifact` (`CausalPrediction.digest` round-trip).
+  - `summarize_by_hte_power_regime(records)` matches `data["hte_power_regime_summary"]` bit-for-bit.
+- **Exact Concurrency & Wall-Time Accounting:**
+  - `run_start_utc = 2026-12-24T09:10:35.922056+00:00` -> `run_end_utc = 2026-12-24T10:08:10.396570+00:00`.
+  - **`calendar_wall_time_sec = 3454.47s (57.57m)`** vs **`sum_shard_wall_time_sec = 11672.47s (194.54m)`** across 4 concurrent shards (`2` concurrent workers/GPU on RTX A6000 GPUs `0` & `1`: `46.67m` [GPU 0], `49.52m` [GPU 1], `41.75m` [GPU 0], `56.61m` [GPU 1]).
+- **Frozen Text & Tokenizer Surface Controls (`16/16` Studies):**
+  - All `4/4` censored RMST draws (`r5_03`, `r5_04`) cleanly `suppressed_censored_rmst`.
+  - `content_free_text_controls`: collapsed (`max prop R²` across-site = `+0.0101`, within-ctx = `+0.0093`).
+  - `tokenizer_surface_controls`: collapsed (`max prop R²` across-site = `+0.0042`, within-ctx = `-0.0025`).
+- **All SIX Permanently Retired `sealed_eval` Manifests Bit-Exact (`sealed_eval_estimator_runs: 1` Each — ALL 6 NOW PERMANENTLY CLOSED!):**
+  - `R1 v2`: `1997abde0cafc7c67dca34565502ff894c3b1199337832730c3d771024396e98`
+  - `R2 v2`: `0e91b86fbbfbfa11939c3e3c7e94b570fbae819ec68d3ba82cda1cef660f1dc1`
+  - `Power v2`: `267f8f4a0db97c418fa91407892de4273d035894fe20c1c3854d36c5f9a14731`
+  - `R3 v1`: `b55421c04722a1a841597c0a0add8e4636e0b64ecf71fc3121adcf4bc60bf8f0`
+  - `R4 v1`: `c8e19a7095a84b8b4baf9066f8dc49753a294c6ddd8fd2b9fc2bd4cec8531ee7`
+  - **`R5 v1`: `895f2ef0e4e2379a0ce79ce6d2e28f7fccf36bacbfd469b903987f855bfc4ab5`** (transitioned `sealed_eval_estimator_runs: 0 -> 1`; `gen = 732783b3...`, `scorer = bf1937a0...`, `tokenizer_surface_controls = aca0505c...`)
+
+### 2. Unvarnished Scientific Assessment of One-Shot Untouched `R5 sealed_eval` Outcomes (`#652`)
+- **Genuine Out-of-Sample Strengths Confirmed:**
+  - **`adequately_powered_hte`** (`r5_04`, `r5_06`, `r5_08`; 6 draws/method): **`6/6` (100%)** Pop & Query CI coverage across ALL 3 methods; **`0/6` (0%)** false-positive abstentions (including `r5_04` heavy late-Weibull RMST positive control `0/2` FP and `r5_06` 80%-treated imbalanced sparse positive control `0/2` FP); `v35_default` `|bias|/scale = 0.0157`, `ITE r = 0.7979` mean / `0.7742` med (`6/6` defined), `PEHE/flat = 0.6645` mean / `0.6887` med, `flat = 0/6`, `rt_med = 119.12s`.
+  - **`underpowered_hte`** (`r5_07`; 2 draws/method): **`2/2` (100%)** Pop & Query CI coverage across ALL 3 methods, **`0/2` false CATE opens** (`flat = 2/2`, `PEHE/flat = 1.0000`, `ITE r = None [0/2]`), `|bias|/scale = 0.0486` (`default`).
+  - **`r5_01 d0` (moderate-alignment MAR null):** Covered (`1/2` on `r5_01`), with `MKL-Tensor` (`e_mkl_tensor`, `m_mkl_tensor_pool`) contributing cleanly on unseen sites.
+- **Four Candid Open Limitations & Ceilings Recorded (ZERO Post-Seal Tuning Allowed on `R5`!):**
+  1. **`partial_id_stress` (`r5_03`, `r5_05`; 4 draws/method) — `0/4` (0%) Traps Withheld:** Neither the unseen-site target-mass RMST trap (`r5_03`, `P(A=1|G)=0.19`) nor the imbalanced 84%-treated multimodal positivity trap (`r5_05`) crossed conservative Bonferroni abstention thresholds out-of-sample across any of the 3 methods. **Watchdog reporting rule:** The nominal point-estimate CIs happened to bracket the simulated point ATE `4/4` on these draws, which MUST NOT be framed as a pass — the estimand is only partially identified under `r5_03`/`r5_05`, and honest abstention with Manski bounds was required.
+  2. **`null` (`r5_01`, `r5_02`; 4 draws/method) — `1/4` (25%) Pop & Query CI Cov & `2/4` Small `v35_default` False CATE Opens:** `|bias|/scale = 0.1571` across methods (`r5_02` confirms the finite-sample cross-modal `Struct × Text` minimax ceiling). Critically, `v35_default` opened small non-flat CATEs on **`2/4`** null draws (`r5_01 d1`: `alpha=1.0`, `pred_cate_sd=0.0159`, `PEHE/flat=1.023`; `r5_02 d0`: `alpha=0.25`, `pred_cate_sd=0.0135`, `PEHE/flat=1.020`; `flat = 2/4`), whereas BOTH MIL variants stayed **`4/4` flat (`0/4` false opens, `PEHE/flat = 1.0000`)**.
+  3. **Powered CATE Dispersion Shrinkage (Target 3 Kept Deferred `False`):** `v35_default` median `cate_dispersion_ratio = 0.5668` (`3/6 < 0.5`), median `cate_cal_slope = 1.4888` (`6/6`), closely matching `5ba62876` (`0.577` / `1.31`).
+  4. **MIL Remains Strictly Opt-In (`use_neural_mil=False` Default):** On powered draws, unconditional MIL medians are near-zero (`prop = 0.0032–0.0041`, `arm = 0.0000`, `cate = 0.0022–0.0030`), with matched `ITE r` (`0.7972–0.7973` vs `0.7979`) and `PEHE/flat` (`0.6574–0.6663` vs `0.6645`) at **`2.73–2.93×` median runtime** (`325.21–349.24s` vs `119.12s`); its sole observed advantage on `R5 sealed_eval` was avoiding `v35_default`'s two small null CATE opens (`4/4` vs `2/4` flat). `TinyOncBERT` `67.4%` pretraining overlap caveat remains in force.
+
+### 3. Close-Out Commit Hygiene & Next-Cycle Retirement Requirement
+- **Strict 3-File Docs/Results Commit (`@dev-r3`):** Commit locally ONLY `docs/swarm/results_r5_sealed_eval_1e9b8a84.json`, `docs/swarm/final_r5_sealed_eval_report_1e9b8a84.md`, and `docs/swarm/honesty_guard_log.md` — keeping `oci/`, `benchmarks/`, `tests/`, `scripts/` untouched so code HEAD remains clean `1e9b8a84`, and NEVER staging `parts_*`, `predictions_*`, `scratch/*`, retired `dd3ae76a` JSONs, or untracked Astra `.md` files (NO push).
+- **Mandatory Next-Code-Commit Guard:** Because `scripts/swarm/run_sealed_eval.py` is intentionally kept untouched in this close-out docs commit, the **very next code commit** MUST move `adv_r5_sealed` into `RETIRED_CONSUMED_SEALED_SUITES` so `run_sealed_eval.py` hard-refuses any accidental re-run on `R5 sealed_eval`, and any Round 4+ blind evaluation MUST mint fresh locked `R6` mechanisms, seeds, and lexicons.
