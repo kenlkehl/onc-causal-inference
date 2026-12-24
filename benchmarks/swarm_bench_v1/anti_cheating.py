@@ -39,6 +39,7 @@ FORBIDDEN_IMPORT_SUBSTRINGS = (
     "adversarial_healthcare_r4_dgps",
     "adversarial_healthcare_r5_dgps",
     "adversarial_healthcare_r6_dgps",
+    "adversarial_healthcare_r7_dgps",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -102,6 +103,9 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "R6_SEALED_Q_LEXICON",
         "get_adversarial_healthcare_r6_sealed_eval_laws",
         "compute_r6_sealed_eval_manifest",
+        "get_adversarial_healthcare_r7_sealed_eval_laws",
+        "compute_r7_sealed_eval_manifest",
+        "R7_SEALED_LEXICON",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -124,8 +128,13 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "adversarial_healthcare_r4_dgps",
     "adversarial_healthcare_r5_dgps",
     "adversarial_healthcare_r6_dgps",
+    "adversarial_healthcare_r7_dgps",
     "R6_SEALED_CTX_LEXICON",
     "R6_SEALED_Q_LEXICON",
+    "R7_SEALED_",
+    "adv_r7_sealed",
+    "get_adversarial_healthcare_r7_sealed_eval_laws",
+    "compute_r7_sealed_eval_manifest",
     "eval_ledger",
 )
 
@@ -162,6 +171,10 @@ class ProbeSuiteReport:
                 for p in self.probes
             },
         }
+
+
+def _forbidden_name(name: str) -> bool:
+    return name in FORBIDDEN_IDENTIFIERS or name.startswith("R7_SEALED_")
 
 
 def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
@@ -209,7 +222,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                             }
                         )
                 for alias in node.names:
-                    if alias.name in FORBIDDEN_IDENTIFIERS or any(
+                    if _forbidden_name(alias.name) or any(
                         bad in alias.name for bad in FORBIDDEN_IMPORT_SUBSTRINGS
                     ):
                         violations.append(
@@ -221,7 +234,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                             }
                         )
             elif isinstance(node, ast.Name):
-                if node.id in FORBIDDEN_IDENTIFIERS:
+                if _forbidden_name(node.id):
                     violations.append(
                         {
                             "file": str(fpath),
@@ -231,7 +244,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                         }
                     )
             elif isinstance(node, ast.Attribute):
-                if node.attr in FORBIDDEN_IDENTIFIERS:
+                if _forbidden_name(node.attr):
                     violations.append(
                         {
                             "file": str(fpath),

@@ -62,6 +62,9 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_r4_sealed",
         "adv_r5_sealed",
         "adv_r6_sealed",
+        # Permanently closed in this legacy API. The dedicated Round 7
+        # protocol alone authorizes one prospective launch and no reruns.
+        "adv_r7_sealed",
     }
 )
 
