@@ -1,0 +1,93 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "median_pehe_degradation_ratio": 1.6643047361426881,
+    "n_seeds": 1,
+    "n_seeds_passed": 0,
+    "p_noise_added": 200,
+    "p_signal": 8,
+    "per_seed": [
+      {
+        "ate_err_clean": 0.1703157077279611,
+        "ate_err_delta": 0.07045088130912436,
+        "ate_err_noisy": 0.24076658903708545,
+        "eif_se_n": 0.09417390088927607,
+        "passed": false,
+        "pehe_clean": 0.3704241053856234,
+        "pehe_degradation_ratio": 1.6643047361426881,
+        "pehe_delta": 0.2460744875890879,
+        "pehe_noisy": 0.6164985929747113,
+        "seed": 1,
+        "study_seed": 62
+      }
+    ],
+    "seeds": [
+      1
+    ],
+    "summary": {
+      "ate_err_clean": {
+        "max": 0.1703157077279611,
+        "mean": 0.1703157077279611,
+        "median": 0.1703157077279611,
+        "min": 0.1703157077279611,
+        "sd": 0.0
+      },
+      "ate_err_delta": {
+        "max": 0.07045088130912436,
+        "mean": 0.07045088130912436,
+        "median": 0.07045088130912436,
+        "min": 0.07045088130912436,
+        "sd": 0.0
+      },
+      "ate_err_noisy": {
+        "max": 0.24076658903708545,
+        "mean": 0.24076658903708545,
+        "median": 0.24076658903708545,
+        "min": 0.24076658903708545,
+        "sd": 0.0
+      },
+      "pehe_clean": {
+        "max": 0.3704241053856234,
+        "mean": 0.3704241053856234,
+        "median": 0.3704241053856234,
+        "min": 0.3704241053856234,
+        "sd": 0.0
+      },
+      "pehe_degradation_ratio": {
+        "max": 1.6643047361426881,
+        "mean": 1.6643047361426881,
+        "median": 1.6643047361426881,
+        "min": 1.6643047361426881,
+        "sd": 0.0
+      },
+      "pehe_delta": {
+        "max": 0.2460744875890879,
+        "mean": 0.2460744875890879,
+        "median": 0.2460744875890879,
+        "min": 0.2460744875890879,
+        "sd": 0.0
+      },
+      "pehe_noisy": {
+        "max": 0.6164985929747113,
+        "mean": 0.6164985929747113,
+        "median": 0.6164985929747113,
+        "min": 0.6164985929747113,
+        "sd": 0.0
+      }
+    },
+    "vary_study_seed": true
+  },
+  "job": "noise_1",
+  "mandatory": false,
+  "name": "high_dim_noise_do_no_harm_multiseed",
+  "passed": false
+}

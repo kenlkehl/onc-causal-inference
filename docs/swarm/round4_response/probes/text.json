@@ -1,0 +1,21 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "boilerplate_shift": 0.0029131715973746974,
+    "note_order_max_err": 0.0,
+    "tol": 0.05
+  },
+  "job": "text",
+  "mandatory": false,
+  "name": "text_note_order_and_boilerplate_invariance",
+  "passed": true
+}

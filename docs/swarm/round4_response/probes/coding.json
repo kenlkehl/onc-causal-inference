@@ -1,0 +1,26 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "components": {
+      "ate": 0.000527186617207076,
+      "cate": 0.000527186617207076,
+      "mu0": 0.0011149388855019593,
+      "mu1": 0.0005877522682948833
+    },
+    "max_err": 0.0011149388855019593,
+    "tol": 0.002
+  },
+  "job": "coding",
+  "mandatory": true,
+  "name": "column_permutation_and_coding_invariance",
+  "passed": true
+}

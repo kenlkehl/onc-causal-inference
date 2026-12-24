@@ -1,0 +1,25 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "components": {
+      "cate": 0.0,
+      "mu0": 3.679714311033422e-10,
+      "mu1": 3.679714311033422e-10
+    },
+    "max_err": 3.679714311033422e-10,
+    "tol": 1e-06
+  },
+  "job": "batch",
+  "mandatory": true,
+  "name": "query_batch_independence",
+  "passed": true
+}

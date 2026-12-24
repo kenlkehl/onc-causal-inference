@@ -1224,3 +1224,17 @@ During line-by-line review and independent CPU adversarial probing (`scratch/aud
 6. **Commit Hygiene Gate for `@dev-r3` (ONLY after `@qa-r3` co-signs):**
    - Stage ONLY the 12 approved remediation files (`oci/swarm_pipeline/{unified_v3.py, round3_components.py}`, `scripts/swarm/run_sealed_eval.py`, `benchmarks/swarm_bench_v1/{anti_cheating.py, assertion_lexical_controls.py}`, `tests/{test_unified_v35.py, test_assertion_lexical_controls.py}`, `docs/swarm/{final_r5_sealed_eval_report_1e9b8a84.md, response_to_astra_6012fbcd_audit_2026-12-24.md, results_astra_6012fbcd_audit_verification.json, theory_notes_r3.md, honesty_guard_log.md}`) — NEVER stage `docs/swarm/independent_unified_pipeline_*.md`, `parts_*`, `predictions_*`, `scratch/*`, or retired `dd3ae76a` JSONs; NO push!
    - **Post-Commit Provenance Refresh Note:** Because `results_astra_6012fbcd_audit_verification.json` was generated pre-commit (`git_dirty=True`), if `@dev-r3` notes the committed SHA cleanly in a commit message or follow-up check, ensure ZERO post-commit untracked artifacts remain staged. Keep V3.5 in development and ALL 6 retired `sealed_eval` suites permanently closed!
+
+## Entry 35 — Round 4 and permanent retirement of R6 (2026-12-24)
+
+This entry records the Round 4 coordinator's closeout after Gemini's independent review of `10552928`. The comparable methods and decision plan were locked at `cbcd2495` before opening the new generator. The trial archive is `82949bab`, the launch commitment is `5f2712e6`, the frozen predictions are at `94cf4ca1`, and the scores are at `b20d364a`. The trial used one launch for eight laws, two draws and two methods. All 32 fits completed. See the [plan](round4/plan.md), [preflight](round4/honesty.md), [post-run review](round4/post.md) and [audit response](round4_response/report.md).
+
+| Artifact | SHA-256 |
+|---|---|
+| R6 generator source | `2d4b32cc72ea60c79171fab9a399375396d72b53de61dd9eb003a0c6cf600327` |
+| R6 manifest | `cecda21df953b6653d65295a63c227f431463bf4f51850893dfa1429bdd8ba0f` |
+| Seal | `6429003a5c17ade88e9c097b9118dc3166c68f9aec4fdb137d8734a35fc1f3c5` |
+| Frozen prediction index | `f90423aeb44173169136f7d4fad9375e21e656593d4036625dbfb0cdb2f69435` |
+| Scores | `9ba3d0e1a7e01c3b765e997c0564031bacf4ccab074e77d7099578493816975c` |
+
+**R6 is consumed.** The current trial driver allows verification only. The shared retirement registry includes `adv_r6_sealed` and both R6 lexicon identifiers are forbidden in estimator source. Historical checks regenerate truth and read frozen predictions. Subsequent estimator fits used public probes, synthetic controls and prior development splits only. The support changes follow disclosure of failure patterns, so any claim of improvement needs fresh independent evidence. The shared user account and retroactive hash checks cannot prove access isolation. All earlier retirements stand.

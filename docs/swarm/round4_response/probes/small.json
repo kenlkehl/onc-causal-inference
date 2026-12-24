@@ -1,0 +1,30 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "binary": {
+      "ate_err": 0.04779769253412697,
+      "coh": 5.551115123125783e-17,
+      "eif_se_n": 0.0720208870352128,
+      "passed": true
+    },
+    "continuous": {
+      "ate_err": 0.009910853424074023,
+      "coh": 8.326672684688674e-17,
+      "eif_se_n": 0.17286896826158213,
+      "passed": true
+    }
+  },
+  "job": "small",
+  "mandatory": false,
+  "name": "small_n_stability",
+  "passed": true
+}

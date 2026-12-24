@@ -1,0 +1,21 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": false,
+    "use_mkl_signed_interactions": false,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "horizon_scale_norm_err": 1.9778395055678406e-14,
+    "swap_norm_err": 7.786769706960002e-16,
+    "tol": 0.002
+  },
+  "job": "rmst",
+  "mandatory": false,
+  "name": "rmst_swap_and_horizon_equivariance",
+  "passed": true
+}
