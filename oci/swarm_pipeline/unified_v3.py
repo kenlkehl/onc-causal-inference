@@ -7510,6 +7510,45 @@ def _newcombe_wilson_se_floor(
     return float(max(d_lo, d_hi) / z)
 
 
+def _target_linearization(
+    a: np.ndarray,
+    y: np.ndarray,
+    weight0: np.ndarray,
+    weight1: np.ndarray,
+    mu0: np.ndarray,
+    mu1: np.ndarray,
+    *,
+    bounded: bool,
+    boundary: bool,
+) -> dict[str, float | None]:
+    """Sensitivity of an interior pooled update, freezing fitted functions.
+
+    This empirical-law derivative re-solves the two final scalar scores
+    only. It omits first-stage uncertainty and bias, and is not substituted
+    for the population influence function in the reported interval.
+    """
+    unavailable = {"se_fixed_target": None, "target_factor0": None, "target_factor1": None}
+    if boundary or len(y) < 2:
+        return unavailable
+    factors = []
+    values = mu1 - mu0
+    for arm, mu, weight in ((0, mu0, weight0), (1, mu1, weight1)):
+        h = weight * (a == arm)
+        d = mu * (1.0 - mu) if bounded else np.ones_like(mu)
+        denom = float(np.sum(h * d))
+        if not denom > 0.0 or not np.isfinite(denom):
+            return unavailable
+        factor = float(np.sum(d)) / denom
+        if not np.isfinite(factor):
+            return unavailable
+        factors.append(factor)
+        values = values + (2 * arm - 1) * factor * h * (y - mu)
+    se = float(np.std(values - values[0], ddof=1)) / math.sqrt(len(values))
+    if not np.isfinite(se):
+        return unavailable
+    return {"se_fixed_target": se, "target_factor0": factors[0], "target_factor1": factors[1]}
+
+
 def _honest_tmle_ate_and_ci(
     A: np.ndarray,
     Y: np.ndarray,
@@ -7528,6 +7567,7 @@ def _honest_tmle_ate_and_ci(
     alpha0_oof: np.ndarray | None = None,
     alpha1_oof: np.ndarray | None = None,
     relative_continuous: bool = False,
+    report_target_sensitivity: bool = False,
 ) -> dict[str, Any]:
     """Cross-fitted exact TMLE ATE + separate raw SE / t_crit + binary rare-event floor."""
     n = len(A)
@@ -7706,6 +7746,13 @@ def _honest_tmle_ate_and_ci(
     inv_sum_dev = np.abs(1.0 / np.maximum(al0, 1e-6) + 1.0 / np.maximum(al1, 1e-6) - 1.0)
     riesz_sum_inv_med_dev = float(np.median(inv_sum_dev)) if inv_sum_dev.size > 0 else 0.0
     riesz_sum_inv_max_dev = float(np.max(inv_sum_dev)) if inv_sum_dev.size > 0 else 0.0
+    sensitivity = (
+        _target_linearization(
+            A, Y, al0, al1, mu0_s, mu1_s,
+            bounded=outcome_type != "continuous", boundary=bhit0 or bhit1,
+        )
+        if report_target_sensitivity else {}
+    )
     z2s = float(np.sum(z_i * z_i))
     if z2s > 1e-14:
         nu_if = 3.0 * (z2s * z2s) / max(float(np.sum(z_i**4)), 1e-18) - 1.0
@@ -7739,6 +7786,7 @@ def _honest_tmle_ate_and_ci(
         "se_eif_raw": unit * math.sqrt(max(v_eif, 0.0)),
         "se_fold_raw": unit * math.sqrt(max(v_fold, 0.0)),
         "zero_influence_warning": zero_influence,
+        **sensitivity,
         "se_boundary_floor_raw": math.sqrt(max(v_floor_total, 0.0)),
         "sparse_outcome_warning": sparse_warning,
         "tmle_score_residual": max(res0, res1),
@@ -7817,8 +7865,9 @@ def _compute_full_adjustment_balance_diagnostics(
     e_oof: np.ndarray,
     *,
     max_mmd_n: int | None = None,
+    symmetric_cap: bool = False,
 ) -> dict[str, Any]:
-    """V3.3/V3.4 permutation- & rotation-invariant full-adjustment-set balance & overlap diagnostics.
+    """Full-adjustment-set balance and overlap using inverse propensities.
 
     Returns explicit ``"unavailable"`` (never ``0.0``) when ``Z_adj`` has 0 columns.
     When ``max_mmd_n`` is set and ``n > max_mmd_n`` (V3.4), computes RBF MMD^2 on a
@@ -7900,16 +7949,27 @@ def _compute_full_adjustment_balance_diagnostics(
     else:
         miss_max_smd = "unavailable"
 
-    # Rotation- & permutation-invariant Mahalanobis-whitened multi-scale RBF MMD^2!
-    # Center Z -> SVD on Z_c: if Z' = Z Q (orthogonal Q), U and S are invariant (up to sign),
-    # so pairwise distances on whitened/eigen-scaled U are 100% invariant to Q and permutations!
+    # Regularized, truncated whitening for a multiscale RBF diagnostic.
+    # A tied subspace at the truncation boundary or dropping near-constant
+    # columns can change the result under a feature rotation.
     if max_mmd_n is not None and n > int(max_mmd_n):
         m_cap = max(32, int(max_mmd_n))
         rng_mmd = np.random.default_rng(20261220)
         i0_all = np.where(m0)[0]
         i1_all = np.where(m1)[0]
-        n0_sub = max(2, min(len(i0_all), int(round(m_cap * len(i0_all) / float(n)))))
-        n1_sub = max(2, min(len(i1_all), m_cap - n0_sub))
+        if symmetric_cap:
+            # Fix which *rows* receive the first random draw, even when
+            # treatment labels are reversed or an odd cap creates a tie.
+            if i1_all[0] < i0_all[0]:
+                i0_all, i1_all = i1_all, i0_all
+            m_cap = min(n, max(2, int(max_mmd_n)))
+            lo = max(min(2, len(i0_all), m_cap // 2), m_cap - len(i1_all))
+            hi = min(len(i0_all), m_cap - min(2, len(i1_all), m_cap // 2))
+            n0_sub = min(hi, max(lo, int(round(m_cap * len(i0_all) / n))))
+            n1_sub = m_cap - n0_sub
+        else:
+            n0_sub = max(2, min(len(i0_all), int(round(m_cap * len(i0_all) / float(n)))))
+            n1_sub = max(2, min(len(i1_all), m_cap - n0_sub))
         sub_idx = np.sort(
             np.concatenate(
                 [
@@ -7938,7 +7998,7 @@ def _compute_full_adjustment_balance_diagnostics(
     k_use = min(len(s_svd), 128)
     s_top = s_svd[:k_use]
     U_top = U_svd[:, :k_use]
-    # Ridge-regularized whitening: singular values > 1e-4 * s_max get whitened -> exact affine/rotation invariance
+    # Regularize small singular values before whitening.
     s_reg = np.sqrt(s_top * s_top + (1e-3 * max(float(s_top[0]), 1e-8)) ** 2)
     Z_wh = (U_top * (s_top / s_reg)[None, :]) * math.sqrt(float(n_mmd))
 
@@ -14690,6 +14750,7 @@ class _OutsideInCausalPipelineBase:
             alpha0_oof=alpha0_oof if has_riesz_oof else None,
             alpha1_oof=alpha1_oof if has_riesz_oof else None,
             relative_continuous=self._v35_enhanced,
+            report_target_sensitivity=self._v35_enhanced,
         )
         psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
 
@@ -14797,6 +14858,7 @@ class _OutsideInCausalPipelineBase:
                 A,
                 e_oof,
                 max_mmd_n=(1500 if self._v34_hardened else None),
+                symmetric_cap=self._v35_enhanced,
             )
             se_floor_method: str | None = None
             if ot == "binary":
@@ -14844,6 +14906,11 @@ class _OutsideInCausalPipelineBase:
                     float(np.mean(fold_num_eff_merge)) if fold_num_eff_merge else None
                 )
             if self._v35_enhanced:
+                v33_extra["balance_weight_source"] = "inverse_propensity"
+                v33_extra["target_factor0"] = ate_res["target_factor0"]
+                v33_extra["target_factor1"] = ate_res["target_factor1"]
+                se_fixed = ate_res["se_fixed_target"]
+                v33_extra["se_fixed_target"] = None if se_fixed is None else se_fixed * out_scale
                 v33_extra["riesz_weights_arm0"] = mean_riesz_w0
                 if ot == "continuous":
                     v33_extra["zero_influence_warning"] = ate_res["zero_influence_warning"]
