@@ -447,3 +447,34 @@ def test_midpoint_map_selection_uses_comparable_units():
     assert diag["cv_mse"]["linear"] < 1e-26
     assert diag["cv_mse"]["identity"] == pytest.approx(np.mean((y - x) ** 2))
     np.testing.assert_allclose(model(x), 3.0 * x + 1.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_wide_auxiliary_propensity_screen_ignores_constant_treatment_shift(k):
+    # The high-dimensional screen reserves prognostic slots for multiple
+    # blocks. Use real small propensity heads and isolate their Riesz inputs.
+    job, splits = _job(k), {}
+    rng = np.random.default_rng(347)
+    for key in ("bf_tr", "bf_va", "bf_q"):
+        x = job[key].blocks["manual"]
+        wide = np.column_stack((x, rng.normal(size=(len(x), 87))))
+        blocks = {"manual": wide[:, :45], "text_num_neural": wide[:, 45:]}
+        names = {b: [f"{b}_{j}" for j in range(45)] for b in blocks}
+        job[key] = u._BlockBundle(blocks, names, tuple(blocks))
+
+    real_propensity = u._fit_propensity_models_set
+
+    def propensity(*args, **kwargs):
+        if kwargs["mode"] == "small":
+            return real_propensity(*args, **kwargs)
+        return _bases(*args, **kwargs)
+
+    shifted = dict(job, Y_tr_raw=job["Y_tr_raw"] + 2.25 * job["A_tr_int"])
+    before = _trace(job, splits, propensity=propensity)
+    after = _trace(shifted, splits, propensity=propensity)
+    for m, calibration in before["riesz"][0][0].items():
+        other = after["riesz"][0][0][m]
+        for s, p in calibration.training.items():
+            np.testing.assert_array_equal(p, other.training[s])
+        key = f"fold0_in{m}_cate"
+        np.testing.assert_array_equal(before[key][2][:, 0], after[key][2][:, 0])

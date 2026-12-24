@@ -10328,8 +10328,13 @@ def _fit_outer_fold_universe(
         def _fit_small(rows: np.ndarray, ev: np.ndarray, offset: int, suffix: str) -> dict[str, np.ndarray]:
             y = y_surr_tr[rows]
             if not is_bnd:
-                loc, sc = _robust_continuous_scale(y)
-                y = (y - loc) / sc
+                # Match the full V3.5 propensity screen. A constant treatment
+                # shift must leave the within-arm prognostic signal unchanged.
+                treated = A_tr[rows] >= 0.5
+                y0 = float(np.mean(y[~treated])) if np.any(~treated) else 0.0
+                y1 = float(np.mean(y[treated])) if np.any(treated) else 0.0
+                y = y - np.where(treated, y1, y0)
+                y = y / _robust_continuous_scale(y)[1]
             fitted = _fit_propensity_models_set(
                 bf_base.slice_rows(rows), bf_base.slice_rows(ev), None, A_tr[rows], y, None,
                 mode="small", is_refit=False, seed=run_seed + offset, screen_highdim=True,
