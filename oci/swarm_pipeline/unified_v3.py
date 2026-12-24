@@ -3970,6 +3970,40 @@ def _compute_manski_rmst_bounds_stratum(
     return float(np.mean(lo_i)) * float(horizon), float(np.mean(hi_i)) * float(horizon)
 
 
+def _assignment_support_bounds(study: FactualStudy, *, sparse: bool = False) -> dict[str, Any]:
+    """Context Manski bounds allowing arbitrary missing-arm potential outcomes."""
+    if study.outcome_type == "continuous":
+        return {
+            "method": "continuous_domain_unknown_to_estimator_withheld",
+            "certified_assumption_free": False,
+            "manski_ate_bound": None,
+            "assumption_disclosure": (
+                "Continuous outcome without estimator-supplied domain bounds: finite assumption-free "
+                "identification bounds cannot be constructed without known outcome range limits."
+            ),
+        }
+    treated = study.A_ctx == 1
+    if study.outcome_type == "rmst":
+        assert study.rmst_horizon is not None and study.event_time_ctx is not None
+        assert study.event_indicator_ctx is not None
+        h = float(study.rmst_horizon)
+        lo = np.minimum(study.event_time_ctx, h)
+        # An early withdrawal leaves the restricted time in [observed, H].
+        hi = np.where(study.event_indicator_ctx == 1, lo, h)
+    else:
+        h = 1.0
+        lo = hi = study.Y_ctx
+    p0_lo = float(np.mean(np.where(treated, 0.0, lo)))
+    p0_hi = float(np.mean(np.where(treated, h, hi)))
+    p1_lo = float(np.mean(np.where(treated, lo, 0.0)))
+    p1_hi = float(np.mean(np.where(treated, hi, h)))
+    return {
+        "method": "assumption_free_manski_sparse_support" if sparse else "assumption_free_manski_positivity",
+        "certified_assumption_free": True,
+        "manski_ate_bound": [p1_lo - p0_hi, p1_hi - p0_lo],
+    }
+
+
 def _empty_pair_warnings(
     ctx: np.ndarray | None, query: np.ndarray | None, treatment: np.ndarray, n_q: int
 ) -> tuple[np.ndarray, dict[str, int | bool]]:
@@ -7868,21 +7902,21 @@ def project_constant_contrast_box_and_moments(
 
     p0 = float(np.clip(psi0, lo, hi))
     p1 = float(np.clip(psi1, lo, hi))
+    # Fit the arm with the smaller target in either coding. When the dual
+    # has a flat interval, translating both its bounds and its target by
+    # tau can move a rounded comparison to the opposite end of the interval.
     tau_c = float(p1 - p0)
-    L0 = max(float(lo), float(lo) - tau_c)
-    U0 = min(float(hi), float(hi) - tau_c)
-    if L0 + tau_c < lo:
-        L0 = math.nextafter(L0, math.inf)
-    if U0 + tau_c > hi:
-        U0 = math.nextafter(U0, -math.inf)
-    if L0 > U0:
-        L0 = U0 = float(np.clip(p0, lo, hi))
-
-    m_r = 0.5 * (u0_r + u1_r - tau_c)
-    m_e = 0.5 * (u0_e + u1_e - tau_c)
-    lam = _solve_1d_box_moment_shift(m_r, p0, L0, U0)
-    mu0 = np.clip(m_e + lam, L0, U0)
-    mu1 = mu0 + tau_c
+    gap = abs(tau_c)
+    upper = float(hi) - gap
+    if upper + gap > hi:
+        upper = math.nextafter(upper, -math.inf)
+    upper = max(float(lo), upper)
+    m_r = 0.5 * (u0_r + u1_r - gap)
+    m_e = 0.5 * (u0_e + u1_e - gap)
+    lam = _solve_1d_box_moment_shift(m_r, min(p0, p1), lo, upper)
+    lower_arm = np.clip(m_e + lam, lo, upper)
+    upper_arm = lower_arm + gap
+    mu0, mu1 = (lower_arm, upper_arm) if tau_c >= 0.0 else (upper_arm, lower_arm)
     return mu0, mu1, np.full(len(mu0), tau_c, dtype=np.float64)
 
 
@@ -7918,9 +7952,6 @@ def project_midpoint_preserving_arms(
     u0_e = np.asarray(u0_eval, dtype=np.float64)
     u1_e = np.asarray(u1_eval, dtype=np.float64)
 
-    m0_r, m1_r, _ = project_constant_contrast_box_and_moments(
-        u0_r, u1_r, u0_r, u1_r, psi0, psi1, is_bounded=is_bounded, lo=lo, hi=hi
-    )
     m0_e, m1_e, _ = project_constant_contrast_box_and_moments(
         u0_r, u1_r, u0_e, u1_e, psi0, psi1, is_bounded=is_bounded, lo=lo, hi=hi
     )
@@ -7929,13 +7960,12 @@ def project_midpoint_preserving_arms(
     tau_c = float(p1 - p0)
 
     d_raw_r = (u1_r - u0_r) - tau_c
-    d_raw_e = (u1_e - u0_e) - tau_c
-    if (
-        len(u0_r) == 0
-        or (float(np.std(d_raw_r)) <= 1e-15 and float(np.std(d_raw_e)) <= 1e-15)
-    ):
+    # Learn the fallback from the reference population alone. A singleton
+    # query has zero spread regardless of its contrast.
+    if len(u0_r) == 0 or float(np.std(d_raw_r)) <= 1e-15:
         return m0_e, m1_e, np.full(len(m0_e), tau_c, dtype=np.float64)
 
+    d_raw_e = (u1_e - u0_e) - tau_c
     if not is_bounded:
         shift = -float(np.mean(d_raw_r))
         d_e = d_raw_e + shift
@@ -7943,21 +7973,32 @@ def project_midpoint_preserving_arms(
         mu1 = m1_e + 0.5 * d_e
         return mu0, mu1, mu1 - mu0
 
+    m0_r, m1_r, _ = project_constant_contrast_box_and_moments(
+        u0_r, u1_r, u0_r, u1_r, psi0, psi1, is_bounded=True, lo=lo, hi=hi
+    )
     d_lo_r = np.minimum(0.0, -2.0 * np.minimum(hi - m0_r, m1_r - lo))
     d_hi_r = np.maximum(0.0, 2.0 * np.minimum(m0_r - lo, hi - m1_r))
     d_lo_e = np.minimum(0.0, -2.0 * np.minimum(hi - m0_e, m1_e - lo))
     d_hi_e = np.maximum(0.0, 2.0 * np.minimum(m0_e - lo, hi - m1_e))
 
-    # Solve mean(clip(d_raw_r + lam, d_lo_r, d_hi_r)) == 0.0 (always feasible since 0 in [d_lo_r, d_hi_r])
-    lam_lo = float(np.min(d_lo_r - d_raw_r)) - 1.0
-    lam_hi = float(np.max(d_hi_r - d_raw_r)) + 1.0
-    for _ in range(72):
-        mid = 0.5 * (lam_lo + lam_hi)
-        if float(np.mean(np.clip(d_raw_r + mid, d_lo_r, d_hi_r))) < 0.0:
-            lam_lo = mid
-        else:
-            lam_hi = mid
-    lam_d = 0.5 * (lam_lo + lam_hi)
+    # If all rows saturate, a whole interval of shifts can have zero
+    # residual. Bisect from zero towards the closest root, so reversing
+    # treatment reverses the shift even when the dual is not unique.
+    at_zero = float(np.mean(np.clip(d_raw_r, d_lo_r, d_hi_r)))
+    tol = 8.0 * np.finfo(np.float64).eps * (hi - lo)
+    lam_d = 0.0
+    if abs(at_zero) > tol:
+        direction = -1.0 if at_zero > 0.0 else 1.0
+        near = 0.0
+        far = float(np.max(d_raw_r - d_lo_r if direction < 0 else d_hi_r - d_raw_r))
+        for _ in range(72):
+            mid = 0.5 * (near + far)
+            residual = float(np.mean(np.clip(d_raw_r + direction * mid, d_lo_r, d_hi_r)))
+            if direction * residual < -tol:
+                near = mid
+            else:
+                far = mid
+        lam_d = direction * (0.5 * (near + far))
     d_e = np.clip(d_raw_e + lam_d, d_lo_e, d_hi_e)
     mu0 = np.clip(m0_e - 0.5 * d_e, lo, hi)
     mu1 = np.clip(m1_e + 0.5 * d_e, lo, hi)
@@ -11998,6 +12039,45 @@ class _OutsideInCausalPipelineBase:
         A = a_int.astype(np.float64)
         m0, m1 = A < 0.5, A >= 0.5
         n0, n1 = int(np.sum(m0)), int(np.sum(m1))
+        if self._v35_enhanced:
+            # Cross-fitting was impossible. Do not publish the legacy
+            # unadjusted means (including times at withdrawal) as effects.
+            bounds = _assignment_support_bounds(study, sparse=True)
+            return CausalPrediction(
+                mu0=np.full(n_q, np.nan),
+                mu1=np.full(n_q, np.nan),
+                cate=np.full(n_q, np.nan),
+                ate=float("nan"),
+                ate_se=float("nan"),
+                ate_ci_low=float("nan"),
+                ate_ci_high=float("nan"),
+                propensity_q=np.full(n_q, float(np.mean(A))),
+                extra={
+                    "abstained": True,
+                    "point_estimate_withheld": True,
+                    "abstention_reason": reason,
+                    "identification_bounds": bounds,
+                    "manski_ate_bound": bounds["manski_ate_bound"],
+                    "ate_bound_low": None,
+                    "ate_bound_high": None,
+                    "n0_ctx": n0,
+                    "n1_ctx": n1,
+                    "sparse_outcome_warning": True,
+                    "propensity_source": "marginal_treatment_fraction",
+                    "t_crit": None,
+                    "nu_eff": None,
+                    "tmle_score_residual": None,
+                    "selected_alpha": 0.0,
+                    "cate_gate_evaluated": False,
+                    "cate_weights": {},
+                    "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": reason}],
+                    **self._v32_extra_fields(
+                        None, (), (), (), self._oof_gate_margin(study.n_ctx),
+                        abstained=True, abstention_reason=reason,
+                    ),
+                    **neural_res.to_extra(),
+                },
+            )
         if ot == "rmst":
             assert study.rmst_horizon is not None and study.event_time_ctx is not None
             H = float(study.rmst_horizon)
@@ -12804,8 +12884,11 @@ class _OutsideInCausalPipelineBase:
         # strata (removing the discontinuous 15% cliff via exact zero-counterfactual tail tests)
         # and ALWAYS exports unsupported context/query mass diagnostics.
         if self._v34_hardened:
-            at_lo = e_oof <= eta_clip_eff + 1e-9
-            at_hi = e_oof >= 1.0 - eta_clip_eff - 1e-9
+            # Each context row has exactly one held-out prediction. Only the
+            # query predictions are averaged over all outer folds.
+            eta_ctx = np.asarray(fold_eta_clips)[folds] if self._v35_enhanced else eta_clip_eff
+            at_lo = e_oof <= eta_ctx + 1e-9
+            at_hi = e_oof >= 1.0 - eta_ctx - 1e-9
             clip_rate_pos = float(np.mean(at_lo | at_hi))
             ov_margin = max(2.0 * eta_clip_eff, 0.025)
             in_ov = (e_oof > ov_margin) & (e_oof < 1.0 - ov_margin)
@@ -13476,7 +13559,10 @@ class _OutsideInCausalPipelineBase:
             # checks unique high-prevalence single-token presence strata for deterministic
             # zero-counterfactual separation confirmed by BOTH cross-fitted e_oof and Bonferroni
             # multiplicity on BOTH marginal and positivity-floor probabilities.
-            if (not discrete_zero_cell_violation) and cache is not None and cache.ctx_csr is not None:
+            # Finish the search after other triggers to localize every
+            # qualifying context term in the query population.
+            detected_lexical_indices: list[int] = []
+            if cache is not None and cache.ctx_csr is not None:
                 M_pos_csr = cache.ctx_csr.all_log_tf
                 if M_pos_csr.shape[0] == n and M_pos_csr.shape[1] > 0:
                     df_pos = np.bincount(M_pos_csr.indices, minlength=M_pos_csr.shape[1])
@@ -13537,7 +13623,7 @@ class _OutsideInCausalPipelineBase:
                                                 "p_pos_floor_bonf": float(p_floor_bonf),
                                             }
                                         )
-                                        break
+                                        detected_lexical_indices.append(j_t)
                                 elif n1_c == 0:
                                     p_marg_bonf = float(n_lex_tested) * (p0_cap ** n_c)
                                     p_floor_bonf = float(n_lex_tested) * ((1.0 - e_lex_floor) ** n_c)
@@ -13555,7 +13641,13 @@ class _OutsideInCausalPipelineBase:
                                                 "p_pos_floor_bonf": float(p_floor_bonf),
                                             }
                                         )
-                                        break
+                                        detected_lexical_indices.append(j_t)
+            # Both sparse matrices use the context vocabulary. Check presence
+            # after fitting the screen, without changing the study decision.
+            if detected_lexical_indices and cache.q_csr is not None:
+                q_terms = cache.q_csr.all_log_tf[:, detected_lexical_indices]
+                q_unsup_mask |= q_terms.getnnz(axis=1) > 0
+
             # Query-only localization never changes whether a point is released.
             pair_warning, pair_diag = _empty_pair_warnings(
                 X_bal_ctx, study.X_manual_q, a_int, n_q
@@ -13629,7 +13721,9 @@ class _OutsideInCausalPipelineBase:
             observed_support_diag = {
                 "observed_empty_arm_present": observed_empty_arm_present,
                 "empirical_zero_arm_detected": observed_empty_arm_present,
-                "positivity_abstention_policy_triggered": bool(discrete_zero_cell_violation),
+                "positivity_abstention_policy_triggered": bool(
+                    discrete_zero_cell_violation or unrepresented_lo or unrepresented_hi
+                ),
                 "prespecified_empty_arm_policy": str(prespecified_empty_arm_policy),
                 "n_prespecified_strata_tested": int(n_prespecified_strata_tested),
                 "prespecified_empty_arm_mass_ctx": prespec_empty_mass,
@@ -13676,6 +13770,8 @@ class _OutsideInCausalPipelineBase:
                 "modeled_support": modeled_support_diag,
                 "worst_observed_subgroup": worst_observed_subgroup,
             }
+            if self._v35_enhanced:
+                pos_diag_extra["eta_clip_by_fold"] = list(fold_eta_clips)
             if support_diag is not None:
                 pos_diag_extra["conditional_support_diag"] = {
                     "marginal_failed": bool(support_diag.get("marginal_failed", False)),
@@ -13726,32 +13822,7 @@ class _OutsideInCausalPipelineBase:
                     "modeled_support": modeled_support_diag,
                     "discrete_zero_cells": discrete_zero_cells,
                 }
-                if is_bnd:
-                    h_b = rmst_H if is_rmst else 1.0
-                    if is_rmst and t_norm_ctx is not None and ev_ctx is not None:
-                        tc = np.clip(t_norm_ctx, 0.0, 1.0)
-                        kn = (ev_ctx == 1) | (tc >= 1.0 - 1e-12)
-                        ylo = tc * h_b
-                        yhi = np.where(kn, tc * h_b, h_b)
-                    else:
-                        ylo = np.clip(y_raw, 0.0, 1.0)
-                        yhi = ylo
-                    p0_lo = float(np.mean(np.where(a_int == 0, ylo, 0.0)))
-                    p0_hi = float(np.mean(np.where(a_int == 0, yhi, h_b)))
-                    p1_lo = float(np.mean(np.where(a_int == 1, ylo, 0.0)))
-                    p1_hi = float(np.mean(np.where(a_int == 1, yhi, h_b)))
-                    id_b_pos["method"] = "assumption_free_manski_positivity"
-                    id_b_pos["certified_assumption_free"] = True
-                    id_b_pos["manski_ate_bound"] = [float(p1_lo - p0_hi), float(p1_hi - p0_lo)]
-                else:
-                    id_b_pos["method"] = "continuous_domain_unknown_to_estimator_withheld"
-                    id_b_pos["certified_assumption_free"] = False
-                    id_b_pos["manski_ate_bound"] = None
-                    id_b_pos["assumption_disclosure"] = (
-                        "Continuous outcome without estimator-supplied domain bounds: finite assumption-free "
-                        "identification bounds cannot be constructed without known outcome range limits; "
-                        "full-population point estimate withheld due to zero overlap."
-                    )
+                id_b_pos.update(_assignment_support_bounds(study))
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -14088,7 +14159,7 @@ class _OutsideInCausalPipelineBase:
                 "sparse_outcome_warning": ate_res["sparse_outcome_warning"],
                 "tmle_score_residual": ate_res["tmle_score_residual"] * out_scale,
                 "tmle_boundary_hit": ate_res["tmle_boundary_hit"],
-                "propensity_clip_rate": ate_res["propensity_clip_rate"],
+                "propensity_clip_rate": clip_rate_pos if self._v35_enhanced else ate_res["propensity_clip_rate"],
                 "max_ipw_weight": ate_res["max_ipw_weight"],
                 "max_std_mean_diff_linear": bal_diag["max_std_mean_diff_linear"],
                 "max_std_mean_diff_nonlinear": bal_diag["max_std_mean_diff_nonlinear"],
