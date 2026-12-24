@@ -37,3 +37,11 @@ Reproduce the tables from the lab root in the test environment. This command onl
 ~/thisenv/bin/python -m scripts.swarm.round7_support_checks /tmp/round7-prefix.json \
     --contexts /tmp/round7-contexts.json
 ```
+
+## Independent topics and roundoff
+
+A final component review found a warning that depended on the order of the training rows. In an exact Cartesian product of 392 histories, two independent topics entered the same principal component calculation. Loadings of about 10⁻¹⁶ incorrectly counted as evidence on the unrelated topic. In one constructed example rotating the paired rows by one position changed the hard assignment decision from a 200-patient hit to no hit. In another, the same 112-patient hit could generate different query warnings.
+
+The implementation computes correlations from binary occurrence counts so that exactly independent pairs have zero cross-product numerator. Within each retained direction, entries no larger than machine epsilon times the larger matrix dimension times its peak absolute loading are zeroed. Training and evaluation use the same directions for projection, record-level availability and per-axis masks. This change applies to the phrase, assignment and follow-up options. It does not imply that every small nonzero loading is clinically informative.
+
+The [regressions](../../../tests/test_round7_diffuse.py) recover the 168 patients with direct evidence of the first gap in both treatment codings and all three checked context orders. All six queries in the second example receive warnings, five marked ambiguous. The two published support tables reproduced byte for byte with the corrected factor function.

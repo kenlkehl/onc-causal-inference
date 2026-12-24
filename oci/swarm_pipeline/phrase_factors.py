@@ -113,7 +113,7 @@ def fit_sentence_factors(
 ) -> tuple[np.ndarray, ...]:
     """Fit to cached sentence sets. Optionally return two additional masks.
 
-    A known row contains a statement with a nonzero loading on at least one
+    A known row has a loading above numerical roundoff on at least one
     retained axis. With axis_known=True return row-by-axis masks instead,
     so an unrelated topic cannot imply a known value of another factor.
     These masks do not depend on how the scores are thresholded.
@@ -159,7 +159,22 @@ def fit_sentence_factors(
     sd = np.sqrt(mean * (1.0 - mean))
     z = (tr[:, varying] - mean) / sd
     z[~present] = 0.0
-    weights = _pca_directions((z.T @ z) / n_obs, n_obs)
+    # Compute binary correlations from integer-valued occurrence counts.
+    # Independent terms then have an exact zero numerator, unaffected by
+    # the summation order of centered floating-point incidence columns.
+    raw = tr[:, varying]
+    counts = raw.sum(axis=0)
+    denom = np.sqrt(counts * (n_obs - counts))
+    cross = n_obs * (raw.T @ raw) - np.outer(counts, counts)
+    weights = _pca_directions(cross / np.outer(denom, denom), n_obs)
+    # A diffuse block can contain several independent topics. Numerical
+    # leakage in an eigenvector must not count as an observed topic.
+    tol = (
+        np.finfo(weights.dtype).eps
+        * max(n_obs, len(weights))
+        * np.max(np.abs(weights), axis=0)
+    )
+    weights[np.abs(weights) <= tol] = 0.0
 
     def project(a: np.ndarray) -> np.ndarray:
         # Fixed per-row summation order also for a single query row.
