@@ -62,7 +62,7 @@ import lightgbm as lgb
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.optimize import brentq, minimize
-from scipy.special import expit, logit
+from scipy.special import expit, logit, logsumexp
 from scipy import stats as sp_stats
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.exceptions import ConvergenceWarning
@@ -7412,6 +7412,51 @@ def _fit_rmst_arm_pair_v34(
 # ---------------------------------------------------------------------------
 
 
+def _rmst_target_masses(y: np.ndarray, w: np.ndarray) -> tuple[float, float]:
+    """Weighted distances to the two endpoints, retaining small deficits from one."""
+    return math.fsum(w * y), math.fsum(w * (1.0 - y))
+
+
+def _target_rmst_arm_v35(
+    eta: np.ndarray, mask: np.ndarray, y: np.ndarray, w: np.ndarray, eps_bound: float,
+) -> tuple[float, np.ndarray, float, bool]:
+    """Solve an interior logit-intercept score or take the appropriate endpoint limit."""
+    n = len(eta)
+    low, high = _rmst_target_masses(y, w)
+    if min(low, high) <= 0.0:
+        # For an impossible score the nearest achievable weighted mean is
+        # the endpoint. Keep the actual score discrepancy visible.
+        value = 0.0 if low <= 0.0 else 1.0
+        return value, np.full_like(eta, value), abs(min(low, high)) / n, True
+
+    # Solve for the smaller of the weighted mean and its complement. This
+    # preserves deficits that would vanish on subtracting a rounded mean
+    # from one. The log scale also covers very small positive time ratios.
+    flip = high < low
+    offset = -eta[mask] if flip else eta[mask]
+    log_target = math.log(min(low, high))
+    target_logit = log_target - math.log(max(low, high))
+    log_w = np.log(w)
+
+    def score(shift: float) -> float:
+        return float(logsumexp(log_w - np.logaddexp(0.0, -offset - shift))) - log_target
+
+    # All fitted probabilities lie below the target at the left endpoint
+    # and above it at the right. The one-logit padding avoids rounded ties.
+    lo = target_logit - float(np.max(offset)) - 1.0
+    hi = target_logit - float(np.min(offset)) + 1.0
+    shift = float(brentq(score, lo, hi, xtol=1e-13, rtol=1e-15))
+    linear = eta - shift if flip else eta + shift
+    tail = np.exp(-np.logaddexp(0.0, np.abs(linear)))
+    mu_star = np.where(linear > 0.0, 1.0 - tail, tail)
+    psi = math.fsum(mu_star) / n
+    if psi > 0.5:
+        psi = 1.0 - math.fsum(1.0 - mu_star) / n
+    score_res = abs(math.fsum(w * (y - mu_star[mask]))) / n
+    boundary = abs(shift) >= float(eps_bound) - 1e-9 or score_res > 1e-6
+    return psi, mu_star, score_res, boundary
+
+
 def _tmle_arm_exact(
     y: np.ndarray,
     a_ind: np.ndarray,
@@ -7421,8 +7466,9 @@ def _tmle_arm_exact(
     outcome_type: str,
     eps_bound: float = 20.0,
     post_clip_residual: bool = False,
+    v35_enhanced: bool = False,
 ) -> tuple[float, np.ndarray, float, bool]:
-    """Exact TMLE arm update over [-20, 20] with score residual & boundary check."""
+    """TMLE arm update. V3.5 RMST retains eps_bound as a diagnostic threshold."""
     n = len(y)
     mask = a_ind > 0.5
     if not np.any(mask):
@@ -7438,6 +7484,8 @@ def _tmle_arm_exact(
     mu_c = np.clip(mu_init, 1e-6, 1.0 - 1e-6)
     eta = logit(mu_c)
     eta_m, y_m = eta[mask], y[mask]
+    if v35_enhanced and outcome_type == "rmst":
+        return _target_rmst_arm_v35(eta, mask, y_m, w, eps_bound)
     y_bar_w = float(np.sum(w * y_m) / np.sum(w))
 
     # For unclipped RMST pseudo-outcomes, weighted arm mean could rarely exit (0, 1)
@@ -7568,6 +7616,7 @@ def _honest_tmle_ate_and_ci(
     alpha1_oof: np.ndarray | None = None,
     relative_continuous: bool = False,
     report_target_sensitivity: bool = False,
+    v35_enhanced: bool = False,
 ) -> dict[str, Any]:
     """Cross-fitted exact TMLE ATE + separate raw SE / t_crit + binary rare-event floor."""
     n = len(A)
@@ -7593,12 +7642,23 @@ def _honest_tmle_ate_and_ci(
         al0 = 1.0 / np.clip(e0_tmle, 1e-4, 1.0)
 
     psi1, mu1_s, res1, bhit1 = _tmle_arm_exact(
-        Y, A, mu1_oof, e1_tmle, outcome_type=outcome_type, post_clip_residual=post_clip_residual
+        Y, A, mu1_oof, e1_tmle, outcome_type=outcome_type, post_clip_residual=post_clip_residual,
+        v35_enhanced=v35_enhanced,
     )
     psi0, mu0_s, res0, bhit0 = _tmle_arm_exact(
-        Y, 1.0 - A, mu0_oof, e0_tmle, outcome_type=outcome_type, post_clip_residual=post_clip_residual
+        Y, 1.0 - A, mu0_oof, e0_tmle, outcome_type=outcome_type, post_clip_residual=post_clip_residual,
+        v35_enhanced=v35_enhanced,
     )
     ate = psi1 - psi0
+    infeasible = bool((bhit0 or bhit1) and max(res0, res1) > 1e-6)
+    if v35_enhanced and outcome_type == "rmst" and (bhit0 or bhit1):
+        # Distinguish an impossible target from an exact endpoint or a
+        # finite root beyond the former shift limit, even for small excesses.
+        for hit, mask, arm_e in ((bhit0, A < 0.5, e0_tmle), (bhit1, A > 0.5, e1_tmle)):
+            if hit:
+                w = 1.0 / np.clip(arm_e[mask], 1e-4, 1.0)
+                if min(_rmst_target_masses(Y[mask], w)) < 0.0:
+                    infeasible = True
 
     phi_i = (mu1_s - mu0_s) + (A * al1) * (Y - mu1_s) - ((1.0 - A) * al0) * (Y - mu0_s)
     # For continuous V3.5 outcomes the influence function is in the
@@ -7791,7 +7851,7 @@ def _honest_tmle_ate_and_ci(
         "sparse_outcome_warning": sparse_warning,
         "tmle_score_residual": max(res0, res1),
         "tmle_boundary_hit": bool(bhit0 or bhit1),
-        "tmle_boundary_infeasible": bool((bhit0 or bhit1) and max(res0, res1) > 1e-6),
+        "tmle_boundary_infeasible": infeasible,
         "propensity_clip_rate": clip_rate,
         "max_ipw_weight": max_ipw,
         "phi_i": phi_i,
@@ -11455,10 +11515,12 @@ def _fit_outer_fold_universe(
     mu0_in_raw = mu0_in.copy()
     mu1_in_raw = mu1_in.copy()
     psi1_in, mu1_in_s, _, _ = _tmle_arm_exact(
-        Y_in_eff, A_tr, mu1_in, e_in, outcome_type=outcome_type, post_clip_residual=v33_deep
+        Y_in_eff, A_tr, mu1_in, e_in, outcome_type=outcome_type, post_clip_residual=v33_deep,
+        v35_enhanced=v35_enhanced,
     )
     psi0_in, mu0_in_s, _, _ = _tmle_arm_exact(
-        Y_in_eff, 1.0 - A_tr, mu0_in, 1.0 - e_in, outcome_type=outcome_type, post_clip_residual=v33_deep
+        Y_in_eff, 1.0 - A_tr, mu0_in, 1.0 - e_in, outcome_type=outcome_type, post_clip_residual=v33_deep,
+        v35_enhanced=v35_enhanced,
     )
 
     # On V3.3/V3.4 continuous outcomes, standardize strictly AFTER the inner-OOF TMLE calls
@@ -11520,10 +11582,12 @@ def _fit_outer_fold_universe(
                 mu0_va_m_s = mu0_in_raw[iva]
                 mu1_va_m_s = mu1_in_raw[iva]
             psi1_m_s, mu1_m_star, _, _ = _tmle_arm_exact(
-                Y_m_s, A_tr[itr], mu1_m_s, e_tr_m, outcome_type=outcome_type, post_clip_residual=True
+                Y_m_s, A_tr[itr], mu1_m_s, e_tr_m, outcome_type=outcome_type, post_clip_residual=True,
+                v35_enhanced=v35_enhanced,
             )
             psi0_m_s, mu0_m_star, _, _ = _tmle_arm_exact(
-                Y_m_s, 1.0 - A_tr[itr], mu0_m_s, 1.0 - e_tr_m, outcome_type=outcome_type, post_clip_residual=True
+                Y_m_s, 1.0 - A_tr[itr], mu0_m_s, 1.0 - e_tr_m, outcome_type=outcome_type, post_clip_residual=True,
+                v35_enhanced=v35_enhanced,
             )
             ate_m_s = float(psi1_m_s - psi0_m_s)
             m_m = (1.0 - e_tr_m) * mu0_m_s + e_tr_m * mu1_m_s
@@ -11903,10 +11967,12 @@ def _fit_outer_fold_universe(
 
             # 3. Strictly s_tr-only TMLE targeting & orthogonal residuals
             _, mu1_star_s, _, _ = _tmle_arm_exact(
-                Y_s_str, A_s, mu1_str, e_str, outcome_type=outcome_type, post_clip_residual=True
+                Y_s_str, A_s, mu1_str, e_str, outcome_type=outcome_type, post_clip_residual=True,
+                v35_enhanced=v35_enhanced,
             )
             _, mu0_star_s, _, _ = _tmle_arm_exact(
-                Y_s_str, 1.0 - A_s, mu0_str, 1.0 - e_str, outcome_type=outcome_type, post_clip_residual=True
+                Y_s_str, 1.0 - A_s, mu0_str, 1.0 - e_str, outcome_type=outcome_type, post_clip_residual=True,
+                v35_enhanced=v35_enhanced,
             )
             m_s = (1.0 - e_str) * mu0_str + e_str * mu1_str
             W_s = A_s - e_str
@@ -14751,6 +14817,7 @@ class _OutsideInCausalPipelineBase:
             alpha1_oof=alpha1_oof if has_riesz_oof else None,
             relative_continuous=self._v35_enhanced,
             report_target_sensitivity=self._v35_enhanced,
+            v35_enhanced=self._v35_enhanced,
         )
         psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
 
