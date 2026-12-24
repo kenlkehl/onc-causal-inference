@@ -126,8 +126,13 @@ def validate_case(s, t, law, draw):
                 "Malformed context reference",
             )
             if k == "true_prop_ctx":
+                e = np.asarray(md[k])
                 require(
-                    np.all(np.asarray(md[k]) >= 0) and np.all(np.asarray(md[k]) <= 1),
+                    np.all((e >= 0) & (e <= 1))
+                    and (
+                        md.get("structural_positivity_violation", False)
+                        or np.all((e > 0) & (e < 1))
+                    ),
                     "Invalid context probability",
                 )
             elif limit is not None:
@@ -157,6 +162,13 @@ def validate_case(s, t, law, draw):
     )
     u = np.asarray(md["unsupported_q_mask"])
     require(u.shape == (s.n_q,) and u.dtype == bool, "Bad support flags")
+    expected = (
+        u if md.get("structural_positivity_violation", False) else np.zeros_like(u)
+    )
+    require(
+        np.array_equal((t.prop_q == 0) | (t.prop_q == 1), expected),
+        "Assignment support differs from query probabilities",
+    )
     if ident:
         require(
             not u.any()

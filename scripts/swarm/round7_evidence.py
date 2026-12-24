@@ -250,8 +250,48 @@ def locked(repo, revision, *, check_runtime):
     return {"source": revision, "estimator": estimator, "files": files, "lock": lock}
 
 
+# Keep the full repository inventory in the lock. The executable tree
+# contains only the runner and the V3.5 import closure, never other local
+# evaluation modules, cached data, optional workflows or reference code.
+WORKER_PATHS = frozenset(
+    {
+        WORKER,
+        "oci/__init__.py",
+        "oci/models/__init__.py",
+        "oci/models/dina.py",
+        "oci/longitudinal/__init__.py",
+        "oci/longitudinal/clinical_splade.py",
+        "oci/longitudinal/tinyoncbert.py",
+        *(
+            f"oci/swarm_pipeline/{module}.py"
+            for module in (
+                "__init__",
+                "featurizer",
+                "featurizer_v2",
+                "followup_support",
+                "joint_support",
+                "neural_mil",
+                "neural_numeric",
+                "neural_text",
+                "observed_variation",
+                "phrase_adjustment",
+                "phrase_balance",
+                "phrase_factors",
+                "phrase_transport",
+                "round3_components",
+                "schema",
+                "sparse_prior",
+                "sparse_propensity",
+                "sparse_score",
+                "unified_v3",
+            )
+        ),
+    }
+)
+
+
 def worker_files(files):
-    return {k: v for k, v in files.items() if k.startswith("oci/") or k == WORKER}
+    return {k: v for k, v in files.items() if k in WORKER_PATHS}
 
 
 def activation_check(s, p, model):

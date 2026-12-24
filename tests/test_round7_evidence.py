@@ -161,8 +161,17 @@ def test_import_origin_and_stripped_export(tmp_path, monkeypatch):
     import sys
 
     assert ev.worker_files(
-        {"oci/a": "a", ev.WORKER: "b", "benchmarks/law": "c", "tests/exp": "d"}
-    ) == {"oci/a": "a", ev.WORKER: "b"}
+        {
+            "oci/models/dina.py": "a",
+            ev.WORKER: "b",
+            "benchmarks/law": "c",
+            "tests/exp": "d",
+            "oci/evaluation/sealed.py": "e",
+            "oci/swarm_pipeline/data.npz": "f",
+            "oci/swarm_pipeline/unknown.py": "g",
+        }
+    ) == {"oci/models/dina.py": "a", ev.WORKER: "b"}
+    assert all((f.ROOT / x).is_file() for x in ev.WORKER_PATHS)
     monkeypatch.setitem(
         sys.modules, "oci.stale", SimpleNamespace(__file__=str(tmp_path / "stale.py"))
     )

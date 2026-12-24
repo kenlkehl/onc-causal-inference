@@ -10,6 +10,7 @@ import csv
 import dataclasses
 import json
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,13 @@ def _rmse(d):
     return float(np.sqrt(np.mean(np.asarray(d) ** 2)))
 
 
+def _centered(x):
+    # Preserve exact constancy even for large decimal offsets.
+    x = np.asarray(x, dtype=float)
+    shifted = x - x[0]
+    return shifted - shifted.mean()
+
+
 def _mask(x, n, default=False):
     if x is None:
         return np.full(n, default, dtype=bool)
@@ -52,21 +60,26 @@ def _warnings(p, n):
     treatment = ~_mask(extra.get("query_positivity_supported"), n, True)
     follow = _mask(extra.get("followup_unsupported_query_mask"), n)
     require(
-        not np.any(_mask(extra.get("query_joint_warning"), n) & ~treatment),
+        not np.any(
+            (
+                _mask(extra.get("query_joint_warning"), n)
+                | _mask(extra.get("query_empty_pair_warning"), n)
+            )
+            & ~treatment
+        ),
         "Assignment warning missing from combined treatment mask",
     )
     ambiguous = np.zeros(n, dtype=bool)
     joint = extra.get("support_screen") or {}
     sources = [
-        extra.get("followup_support") or {},
-        joint.get("factors", {}),
-        joint.get("lexical", {}),
+        (extra.get("followup_support") or {}, follow),
+        (joint.get("factors", {}), treatment),
+        (joint.get("lexical", {}), treatment),
     ]
-    for source in sources:
-        ambiguous |= _mask(source.get("query_ambiguous"), n)
-    require(
-        not np.any(ambiguous & ~(treatment | follow)), "Inconsistent uncertain warning"
-    )
+    for source, flag in sources:
+        possible = _mask(source.get("query_ambiguous"), n)
+        require(not np.any(possible & ~flag), "Inconsistent uncertain warning")
+        ambiguous |= possible
     return treatment, follow, ambiguous
 
 
@@ -233,6 +246,7 @@ def cell(info, s, t, method, p):
     held = bool(e["point_estimate_withheld"])
     advisory = bool(e["abstained"] and not held)
     ident = info["group"] != "structural"
+    centered_truth = _centered(t.cate_q)
     null = bool(t.is_exact_zero_effect and ident)
     scale = float(t.outcome_scale)
     tr, follow, ambiguous = _warnings(p, s.n_q)
@@ -274,7 +288,7 @@ def cell(info, s, t, method, p):
         "identifiable": ident,
         "ate_target": float(t.ate_pop),
         "query_ate_target": float(t.ate_query),
-        "true_sd": float(np.std(t.cate_q)),
+        "true_sd": float(np.sqrt(np.mean(centered_truth**2))),
         "reference_sd": t.metadata.get("true_cate_sd_ref"),
         "oracle_signal": t.metadata.get("z_robinson_1d_ref"),
         "naive_bias": t.metadata.get("naive_bias_pop"),
@@ -309,11 +323,17 @@ def cell(info, s, t, method, p):
     }
     if held:
         return row
-    alpha = float(e.get("selected_alpha", 0))
+    alpha = e.get("selected_alpha")
+    require(
+        type(alpha) in (int, float) and np.isfinite(alpha) and alpha >= 0,
+        "Invalid released gate coefficient",
+    )
+    alpha = float(alpha)
     drift = p.ate - t.ate_pop
     pehe = _rmse(p.cate - t.cate_q)
     flat = _rmse(p.ate - t.cate_q)
-    pred_sd = float(np.std(p.cate))
+    centered = _centered(p.cate)
+    pred_sd = float(np.sqrt(np.mean(centered**2)))
     variable = min(row["true_sd"], pred_sd) > EPS
     arms = _rmse([p.mu0 - t.mu0_q, p.mu1 - t.mu1_q])
     row.update(
@@ -339,6 +359,7 @@ def cell(info, s, t, method, p):
         high=p.ate_ci_high,
         interval_width=p.ate_ci_high - p.ate_ci_low,
         hit=bool(p.ate_ci_low <= t.ate_pop <= p.ate_ci_high),
+        zero_in_interval=bool(p.ate_ci_low <= 0 <= p.ate_ci_high),
         abs_ate=abs(drift),
         scaled_abs_ate=abs(drift) / scale,
         scaled_signed=drift / scale,
@@ -346,20 +367,21 @@ def cell(info, s, t, method, p):
         query_mean_error=float(np.mean(p.cate) - t.ate_query),
         alpha=alpha,
         gate_open=alpha > 0,
+        opened=bool(alpha > 0 or pred_sd > EPS),
         nonflat=pred_sd > EPS,
         pred_sd=pred_sd,
         sd_ratio=pred_sd / row["true_sd"] if row["true_sd"] > EPS else None,
-        calibration_slope=float(
-            np.mean((p.cate - np.mean(p.cate)) * (t.cate_q - t.ate_query)) / pred_sd**2
-        )
+        calibration_slope=float(np.mean(centered * centered_truth) / pred_sd**2)
         if variable
         else None,
         pehe=pehe,
         scaled_pehe=pehe / scale,
-        centered_pehe=float(np.std(p.cate - t.cate_q)),
+        centered_pehe=_rmse(_centered(p.cate - t.cate_q)),
         flat_pehe=flat,
         scaled_gain_vs_flat=(flat - pehe) / scale,
-        pearson=float(np.corrcoef(p.cate, t.cate_q)[0, 1]) if variable else None,
+        pearson=float(np.corrcoef(centered, centered_truth)[0, 1])
+        if variable
+        else None,
         spearman=float(spearmanr(p.cate, t.cate_q).statistic) if variable else None,
         arm0_rmse=_rmse(p.mu0 - t.mu0_q),
         arm1_rmse=_rmse(p.mu1 - t.mu1_q),
@@ -412,13 +434,12 @@ def paired(info, s, t, predictions):
     wa, wb = ta | fa, tb | fb
     ca, cb = (fa, fb) if a["gap"] == "followup" else (ta, tb)
 
-    def opened(x):
-        return bool(x.get("gate_open") or x.get("nonflat"))
-
     pair.update(
-        new_null_open=bool(b["null"] and opened(b) and not opened(a)),
+        new_null_open=bool(b["null"] and b.get("opened") and not a.get("opened")),
         new_null_miss=bool(
-            b["null"] and b.get("hit") is False and a.get("hit") is not False
+            b["null"]
+            and b.get("zero_in_interval") is False
+            and a.get("zero_in_interval") is not False
         ),
         lost_hit=bool(not structural and a.get("hit") and b.get("hit") is False),
         new_suppression=bool(not structural and b["withheld"] and not a["withheld"]),
@@ -441,18 +462,25 @@ def endpoint(pairs, groups, col):
             bylaw[row["law"]].append(row)
     require(bylaw, "Missing endpoint group")
     laws = []
+    # Sum original binary floating-point losses exactly. Rounding each
+    # difference before averaging can manufacture a win on a permutation.
+    sums = {m: Fraction() for m in METHODS}
     paired_total = 0
     for law, entries in sorted(bylaw.items()):
         both = [p for p in entries if p["comparable"]]
         paired_total += len(both)
         d = np.array([p["delta_" + col] for p in both], dtype=float)
         lawrow = {"law": law, "eligible": len(entries), "paired": len(d)}
+        exact = {}
         for m in METHODS:
             v = np.array([p[f"{m}_{col}"] for p in both], dtype=float)
-            lawrow[m] = float(v.mean()) if len(v) else None
+            if len(v):
+                exact[m] = sum(Fraction(float(x)) for x in v) / len(v)
+                sums[m] += exact[m]
+            lawrow[m] = float(exact[m]) if len(v) else None
             lawrow[m + "_sd"] = float(v.std(ddof=1)) if len(v) > 1 else None
         lawrow.update(
-            delta=float(d.mean()) if len(d) else None,
+            delta=float(exact["candidate"] - exact["reference"]) if len(d) else None,
             sd=float(d.std(ddof=1)) if len(d) > 1 else None,
             better=int((d < 0).sum()),
             worse=int((d > 0).sum()),
@@ -469,10 +497,10 @@ def endpoint(pairs, groups, col):
         "laws": laws,
         "represented_laws": len(present),
     }
-    for field in ("reference", "candidate", "delta"):
-        summary[field] = (
-            float(np.mean([r[field] for r in present])) if present else None
-        )
+    difference = sums["candidate"] - sums["reference"]
+    for field, total in {**sums, "delta": difference}.items():
+        summary[field] = float(total / len(present)) if present else None
+    summary["strictly_lower"] = bool(present and difference < 0)
     # The draws are independent within and across these fixed laws.
     summary["conditional_mcse"] = (
         float(np.sqrt(sum(r["sd"] ** 2 / r["paired"] for r in present)) / len(present))
@@ -521,8 +549,9 @@ def summarize(rows):
         "compatible_hits": n(structural, "contains_range"),
         "nulls": len(nulls),
         "null_advisories": n(nulls, "advisory"),
-        "null_hits": n(nulls, "hit"),
-        "null_opens": n(nulls, "gate_open"),
+        "null_hits": n(nulls, "zero_in_interval"),
+        "null_opens": n(nulls, "opened"),
+        "null_gate_opens": n(nulls, "gate_open"),
         "null_nonflat": n(nulls, "nonflat"),
         "powered": len(powered),
         "powered_nonflat": n(powered, "nonflat"),
@@ -643,7 +672,7 @@ def decision(rows, pairs, public):
     # Eligible comparisons need all draws. The display means for smaller
     # intersections remain descriptive and can never approve a switch.
     gates = {
-        key: bool(endpoints[key]["complete"] and endpoints[key]["delta"] < 0)
+        key: bool(endpoints[key]["complete"] and endpoints[key]["strictly_lower"])
         for key in ("adjustment", "heterogeneity")
     }
     cand = summary["candidate"]
@@ -703,9 +732,33 @@ def _validate_pairs(pairs):
         )
 
 
-def render(pairs, folder: Path, *, prediction_commit, freeze, source):
+def checked_probes(data):
+    """Check completeness as well as the original per-probe decisions."""
     from scripts.swarm.round7_probes import validate_public
 
+    panels = {
+        "swap": ("by_outcome", {"binary", "continuous"}),
+        "affine": ("components", {"mu0", "mu1", "ate", "cate", "ate_se"}),
+        "coding": ("components", {"mu0", "mu1", "ate", "cate"}),
+        "batch": ("components", {"mu0", "mu1", "cate"}),
+    }
+    for record in data["results"]:
+        k = record["job"].split(".")[-1]
+        if k in panels:
+            label, keys = panels[k]
+            parts = record["details"][label]
+            require(
+                set(parts) == keys
+                and all(
+                    type(v) in (float, int) and np.isfinite(v) and v >= 0
+                    for v in parts.values()
+                ),
+                "Incomplete or invalid public components",
+            )
+    return validate_public(data)
+
+
+def render(pairs, folder: Path, *, prediction_commit, freeze, source):
     _validate_pairs(pairs)
     public = ROOT / DOC / "public" / "probes.json"
     data = json.loads(public.read_bytes())
@@ -713,7 +766,7 @@ def render(pairs, folder: Path, *, prediction_commit, freeze, source):
         canonical(data["settings"]) == canonical(SETTINGS),
         "Different public estimator options",
     )
-    checks = validate_public(data)
+    checks = checked_probes(data)
     rows = []
     comparisons = []
     for info, s, t, predictions in pairs:

@@ -63,7 +63,7 @@ def truth(s, group="powered"):
         mu0,
         mu1,
         mu1 - mu0,
-        z + 0.5,
+        np.where(u, 0.0, 0.5),
         z + 0.2,
         z + 0.2,
         0 if null else 0.25,
@@ -682,3 +682,118 @@ def test_aipw_identity_does_not_lose_residual_on_large_location(offset):
     assert audit["pre_aipw"] == pytest.approx(20.0 / 21.0, rel=1e-14)
     assert audit["pre_plugin"] == 0.0
     assert audit["outcome_residual"] == pytest.approx(20.0 / 21.0, rel=1e-14)
+
+
+def test_primary_improvement_respects_permuted_tie_and_one_ulp_gain():
+    before = [0.01, 0.02, 0.03, 0.04, 0.05]
+    after = [0.03, 0.01, 0.02, 0.04, 0.05]
+    for movement in (0, -1, 1):
+        changed = list(after)
+        if movement:
+            changed[0] = np.nextafter(after[0], movement)
+        pairs = [
+            {
+                "law": law,
+                "group": "powered",
+                "comparable": True,
+                "reference_test": x,
+                "candidate_test": y,
+                "delta_test": y - x,
+            }
+            for law in "abc"
+            for x, y in zip(before, changed, strict=True)
+        ]
+        result = sc.endpoint(pairs, {"powered"}, "test")
+        assert result["complete"] and result["paired"] == 15
+        assert np.sign(result["delta"]) == movement
+        assert result["strictly_lower"] is (movement < 0)
+        assert all(np.sign(r["delta"]) == movement for r in result["laws"])
+
+
+def test_null_safety_tests_zero_and_the_union_of_gate_and_variation():
+    s = study()
+    t = replace(truth(s, "null"), ate_pop=1e-12)
+    info = tr.validate_case(s, t, "fiction", 0)
+    a = prediction(s, ate=0)
+    d = np.linspace(-0.02, 0.02, s.n_q)
+    b = replace(a, ate=1e-12, ate_ci_low=5e-13, mu1=a.mu1 + d, cate=d)
+    rows, pair = sc.paired(info, s, t, {"reference": a, "candidate": b})
+    assert rows[1]["hit"] and not rows[1]["zero_in_interval"]
+    assert pair["new_null_miss"] and pair["new_null_open"]
+    assert not pair["lost_hit"]
+    summary = sc.summarize([rows[1]])
+    assert summary["null_opens"] == summary["null_nonflat"] == 1
+    assert summary["null_hits"] == summary["null_gate_opens"] == 0
+
+
+def test_sd_of_constant_is_zero_even_with_large_offset():
+    s = replace(study(), outcome_type="continuous")
+    t = truth(s, "null")
+    info = tr.validate_case(s, t, "fiction", 0)
+    p = prediction(s, ate=1_000_000.1)
+    r = sc.cell(info, s, t, "reference", p)
+    assert not r["opened"] and r["pred_sd"] == r["centered_pehe"] == 0
+    assert r["pearson"] is r["spearman"] is r["calibration_slope"] is None
+    for value in (None, -1, float("nan"), float("inf"), False):
+        p.extra["selected_alpha"] = value
+        with pytest.raises(ValueError, match="gate coefficient"):
+            sc.cell(info, s, t, "reference", p)
+
+
+def test_support_truth_must_agree_with_assignment_chances():
+    s = study()
+    t = truth(s, "structural")
+    tr.validate_case(s, t, "fiction", 0)
+    with pytest.raises(ValueError, match="Assignment support"):
+        tr.validate_case(s, replace(t, prop_q=np.full(s.n_q, 0.25)), "fiction", 0)
+    s = study(True)
+    t = replace(truth(s, "structural"), horizon=s.rmst_horizon)
+    t.metadata.update(
+        structural_positivity_violation=False, structural_followup_violation=True
+    )
+    with pytest.raises(ValueError, match="Assignment support"):
+        tr.validate_case(s, t, "fiction", 0)
+    t = replace(t, prop_q=np.full(s.n_q, 0.25))
+    tr.validate_case(s, t, "fiction", 0)
+    t.metadata["true_prop_ctx"] = np.zeros(s.n_ctx)
+    with pytest.raises(ValueError, match="context probability"):
+        tr.validate_case(s, t, "fiction", 0)
+
+
+def test_individual_warning_cannot_disappear_into_another_mechanism():
+    s = study()
+    p = prediction(s)
+    flag = [True] * s.n_q
+    p.extra.update(query_empty_pair_warning=flag, followup_unsupported_query_mask=flag)
+    with pytest.raises(ValueError, match="combined treatment"):
+        sc._warnings(p, s.n_q)
+    del p.extra["query_empty_pair_warning"]
+    p.extra.update(support_screen={"lexical": {"query_ambiguous": flag}})
+    with pytest.raises(ValueError, match="uncertain"):
+        sc._warnings(p, s.n_q)
+    p.extra.update(
+        query_positivity_supported=[False] * s.n_q,
+        followup_unsupported_query_mask=[False] * s.n_q,
+        followup_support={"query_ambiguous": flag},
+    )
+    with pytest.raises(ValueError, match="uncertain"):
+        sc._warnings(p, s.n_q)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"binary": 0.0},
+        {"binary": 0.0, "continuous": -0.1},
+        {"binary": 0.0, "continuous": np.nan},
+        {"binary": 0.0, "continuous": True},
+        {"binary": 0.0, "continuous": 0.0, "other": 0.0},
+    ],
+)
+def test_reject_truncated_or_invalid_swap_record_even_if_maximum_passes(values):
+    record = {
+        "job": "reference.swap",
+        "details": {"tol": 0.001, "max_norm_err": 0.0, "by_outcome": values},
+    }
+    with pytest.raises(ValueError, match="public components"):
+        sc.checked_probes({"results": [record]})

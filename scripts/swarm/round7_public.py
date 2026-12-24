@@ -17,7 +17,14 @@ import numpy as np
 
 from scripts.swarm import round7_trial as trial
 from scripts.swarm.round7_development import ROSTER, WIDE, _public_draw, width_truth
-from scripts.swarm.round7_evidence import WORKER, dump, encoder, inventory, match
+from scripts.swarm.round7_evidence import (
+    WORKER,
+    dump,
+    encoder,
+    inventory,
+    match,
+    worker_files,
+)
 from scripts.swarm.round7_factual import (
     METHODS,
     ROOT,
@@ -104,6 +111,7 @@ def _prepare(work, panel):
         "panel": panel,
         "roster": roster,
         "files": files,
+        "worker_files": worker_files(files),
         "settings": SETTINGS,
         "lock": {"encoder": encoder()},
         "source": source_id(),
@@ -129,7 +137,15 @@ def _launch(work, manifest, workers):
 
 def collect(work, out, panel):
     manifest = json.loads((work / "public.json").read_bytes())
-    match(inventory(work / "worker"), _sources(), "public worker files")
+    # The public launch at 1dca87c2 used all OCI files. Recollection checks
+    # those exact bytes and still restricts observed imports to the new list.
+    # New launches always record and use only the narrower tree.
+    if "worker_files" in manifest:
+        expected = worker_files(manifest["files"])
+        match(manifest["worker_files"], expected, "public worker manifest")
+    else:
+        expected = manifest["files"]
+    match(inventory(work / "worker"), expected, "public worker files")
     require(
         manifest["panel"] == panel
         and manifest["files"] == _sources()
