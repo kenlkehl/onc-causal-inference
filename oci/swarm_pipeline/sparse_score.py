@@ -111,11 +111,14 @@ def sparse_effect(
     u = u - v * ((u @ v) / norm2)
     if float(u @ u) < 1e-18:
         return tuple(zero(a) for a in matrices)
-    center = np.mean(x_train, axis=0)
-    scale = np.maximum(np.std(x_train, axis=0), 1e-10)
+    keep = np.ptp(x_train, axis=0) > 0
+    if not np.any(keep):
+        return tuple(zero(a) for a in matrices)
+    center = np.mean(x_train[:, keep], axis=0)
+    scale = np.maximum(np.std(x_train[:, keep], axis=0), 1e-10)
 
     def standardize(a):
-        return np.clip((a - center) / scale, -6.0, 6.0)
+        return np.clip((a[:, keep] - center) / scale, -6.0, 6.0)
 
     x = standardize(x_train)
     main, i, j, prior = _score_dictionary(x, v, u)

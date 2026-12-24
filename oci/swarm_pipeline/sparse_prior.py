@@ -171,7 +171,7 @@ def sparse_prior_effect(
         return zeros()
     center = np.mean(x_train, axis=0)
     scale = np.std(x_train, axis=0)
-    keep = scale > 1e-10
+    keep = (np.ptp(x_train, axis=0) > 0) & (scale > 1e-10)
     if not np.any(keep):
         return zeros()
 

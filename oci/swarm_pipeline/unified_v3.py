@@ -8055,7 +8055,7 @@ def _compute_full_adjustment_balance_diagnostics(
         n_mmd = n
 
     Zc = Z_mmd_in - np.mean(Z_mmd_in, axis=0, keepdims=True)
-    # Cap dimensionality smoothly via exact SVD if p_ok > 128 (still 100% rotation-invariant!)
+    # Cap the dimension at 128 with the leading singular vectors.
     U_svd, s_svd, _ = np.linalg.svd(Zc, full_matrices=False)
     k_use = min(len(s_svd), 128)
     s_top = s_svd[:k_use]
@@ -9494,6 +9494,7 @@ def _fit_cate_experts_set(
     use_sparse_prior: bool = False,
     sparse_view: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None,
     v33_deep: bool = False,
+    v35_enhanced: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit CATE expert library strictly on bf_tr, returning fold-centered predictions (complete keys)."""
     is_bin = outcome_type == "binary"
@@ -9720,13 +9721,16 @@ def _fit_cate_experts_set(
         try:
             msl = min(max(5, int(round(2.5 + 0.5 * math.sqrt(n_tr)))), max(5, n_tr // 6))
             half_trees = max(20, (cf_trees if is_refit else max(40, cf_trees // 2)) // 2)
+            # The pipeline consumes point predictions only. EconML's
+            # covariance estimator requires groups of four trees and
+            # rejects the default inner/refit counts of 25 and 50.
             cf_pos = CausalForest(
                 n_estimators=half_trees, max_depth=5, min_samples_leaf=msl, honest=True,
-                max_features=1.0, n_jobs=1, random_state=seed + 150,
+                max_features=1.0, n_jobs=1, random_state=seed + 150, inference=not v35_enhanced,
             ).fit(Xt_tr, W_tr[:, None], R_tr)
             cf_neg = CausalForest(
                 n_estimators=half_trees, max_depth=5, min_samples_leaf=msl, honest=True,
-                max_features=1.0, n_jobs=1, random_state=seed + 150,
+                max_features=1.0, n_jobs=1, random_state=seed + 150, inference=not v35_enhanced,
             ).fit(Xt_tr, (-W_tr)[:, None], R_tr)
             cft = 0.5 * (np.asarray(cf_pos.predict(Xt_tr), float).ravel() - np.asarray(cf_neg.predict(Xt_tr), float).ravel())
             cfv = 0.5 * (np.asarray(cf_pos.predict(Xt_va), float).ravel() - np.asarray(cf_neg.predict(Xt_va), float).ravel())
@@ -11634,7 +11638,7 @@ def _fit_outer_fold_universe(
                 outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
-                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 sparse_view=_sparse_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
@@ -11663,7 +11667,7 @@ def _fit_outer_fold_universe(
                 outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
-                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 sparse_view=_sparse_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
@@ -11688,7 +11692,7 @@ def _fit_outer_fold_universe(
         outcome_type=outcome_type, mode=mode, is_refit=True, cf_trees=cf_trees,
         seed=seed + 577 + fold_k * 23,
         fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
-        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+        v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
         sparse_view=_sparse_view(np.arange(n_tr, dtype=np.int64), None),
     )
     if mil_sl_active and mil_tr_p is not None and mil_va_p is not None and mil_q_p is not None:
@@ -12097,7 +12101,7 @@ def _fit_outer_fold_universe(
                         outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                         seed=seed + 557 + fold_k * 23 + mi * 5 + s_pos,
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
-                        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                        v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                         sparse_view=_sparse_view(s_tr_glob, s_va_glob),
                     )
                     sc_ratio = float(sn["sc_s"]) / float(sc_m_val)

@@ -16,6 +16,7 @@ from scipy.optimize import minimize
 from scipy.special import expit
 from scipy.stats import ksone
 
+from .observed_variation import observed_variation
 from .phrase_factors import fit_sentence_factors, sentence_set
 from .round3_components import effective_supported_horizon, km_censor_survival_at
 from .schema import FactualStudy
@@ -65,6 +66,7 @@ def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
     count = present.sum(axis=0)
     mean = np.where(present, x[train], 0.0).sum(axis=0) / np.maximum(count, 1)
     centered = np.where(obs, x - mean, 0.0)
+    centered = centered[:, observed_variation(x[train])]
     missing = (count > 0) & (count < len(train))
     if np.any(missing):
         centered = np.column_stack(

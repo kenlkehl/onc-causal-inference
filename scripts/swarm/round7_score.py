@@ -80,6 +80,11 @@ def _components(p):
     activity = d.get("fold_activity") or []
     phrase = d.get("phrase_adjustment") or []
     followup = d.get("followup_support") or {}
+    forest_reasons = [
+        x["reason"]
+        for x in d.get("fallbacks", [])
+        if x.get("candidate") == "causal_forest"
+    ]
     return {
         "outer_fits": len(activity),
         "postfit_numeric_folds": sum(r["numeric_columns"] > 0 for r in activity),
@@ -110,6 +115,11 @@ def _components(p):
         "phrase_arm1": weight("outcome_arm1_weights", "m_phrase"),
         "sparse_effect": weight("cate_weights", "sparse_score_r"),
         "sparse_prior": weight("cate_weights", "sparse_prior_r"),
+        "causal_forest": weight("cate_weights", "causal_forest"),
+        "forest_fallbacks": len(forest_reasons),
+        "forest_errors": sum(
+            str(reason).startswith("exception:") for reason in forest_reasons
+        ),
         "assignment_screen": bool((d.get("support_screen") or {}).get("active")),
         "assignment_trigger": bool((d.get("support_screen") or {}).get("hard")),
         "followup_screen": bool(followup.get("active")),
@@ -595,6 +605,9 @@ def law_summaries(rows):
             "phrase_arm1",
             "sparse_effect",
             "sparse_prior",
+            "causal_forest",
+            "forest_fallbacks",
+            "forest_errors",
             "sd_ratio",
             "calibration_slope",
         ):

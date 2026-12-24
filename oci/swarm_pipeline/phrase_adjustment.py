@@ -19,6 +19,7 @@ from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit
 
+from oci.swarm_pipeline.observed_variation import observed_variation
 from oci.swarm_pipeline.phrase_balance import assignment_curvature, bounded_products
 from oci.swarm_pipeline.phrase_factors import (
     _SENTENCE,
@@ -46,7 +47,11 @@ def _series_summary(values: Sequence[tuple[float, float]]) -> tuple[float, ...]:
     by_day: dict[float, list[float]] = defaultdict(list)
     for day, value in sorted(values):
         by_day[day].append(value)
-    vals = np.array([np.mean(v) for v in by_day.values()])
+    # Constant readings should not vary because of repeated same-day
+    # copies or floating-point error from averaging different visit counts.
+    vals = np.array([v[0] if v[0] == v[-1] else np.mean(v) for v in by_day.values()])
+    if np.ptp(vals) == 0.0:
+        return float(vals[0]), float(vals[0]), 0.0, 0.0
     return (
         float(vals.mean()),
         float(vals[-1]),
@@ -140,7 +145,7 @@ def _standardize(x: np.ndarray, n: int) -> np.ndarray:
     mean = np.where(good[:n], x[:n], 0.0).sum(axis=0) / counts
     centered = np.where(good, x - mean, 0.0)
     sd = np.sqrt(np.mean(centered[:n] ** 2, axis=0))
-    keep = sd > 0.0
+    keep = observed_variation(x[:n]) & np.isfinite(sd) & (sd > 0.0)
     scaled: np.ndarray = np.clip(centered[:, keep] / sd[keep], -5.0, 5.0)
     return scaled
 
@@ -193,7 +198,9 @@ def _base_matrix(
     groups: dict[bytes, list[int]] = defaultdict(list)
     for j, col in enumerate(a[:n].T):
         groups[np.ascontiguousarray(col).tobytes()].append(j)
-    indices = list(groups.values())
+    # All later top-score ties follow this order. It depends on training
+    # values alone, never the caller's column order or an evaluation row.
+    indices = [groups[key] for key in sorted(groups)]
     if len(indices) > 96:
         # Spend a finite budget by training association, never by caller
         # column order. Tied blocks at the cutoff are dropped together.
@@ -480,7 +487,7 @@ def _outcome(
     """Pooled prognosis with assignment-selected terms and signed modifiers."""
     n = len(a)
     loc, scale = (0.0, 1.0) if binary else (float(target.mean()), float(target.std()))
-    if scale == 0.0 or (binary and np.ptp(target) == 0.0):
+    if scale == 0.0 or np.ptp(target) == 0.0:
         const = np.full(len(base) - n, target[0])
         return const, const.copy()
     y = (target - loc) / scale

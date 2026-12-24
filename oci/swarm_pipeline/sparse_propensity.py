@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.special import expit, logit
 
+from oci.swarm_pipeline.observed_variation import observed_variation
 from oci.swarm_pipeline.sparse_prior import _fit_adaptive
 from oci.swarm_pipeline.sparse_score import _score_dictionary
 
@@ -27,7 +28,7 @@ def sparse_propensity(
     mean = np.where(good[:n], raw[:n], 0.0).sum(axis=0) / np.maximum(count, 1)
     centered = np.where(good, raw - mean, 0.0)
     scale = np.sqrt((centered[:n] ** 2).mean(axis=0))
-    keep = scale > 1e-10
+    keep = observed_variation(raw[:n]) & np.isfinite(scale) & (scale > 0.0)
     z = np.clip(centered[:, keep] / scale[keep], -6.0, 6.0)
     missing = (~good[:, (count > 0) & (count < n)]).astype(float)
     missing -= missing[:n].mean(axis=0)
