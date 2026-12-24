@@ -1,0 +1,23 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": true,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "by_outcome": {
+      "binary": 1.1878671525578088e-08,
+      "continuous": 6.241669632650424e-13
+    },
+    "max_norm_err": 1.1878671525578088e-08,
+    "tol": 0.001
+  },
+  "mandatory": true,
+  "name": "treatment_swap_equivariance",
+  "passed": true,
+  "seed": 0
+}

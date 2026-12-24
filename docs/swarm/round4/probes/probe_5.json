@@ -1,0 +1,46 @@
+{
+  "config": {
+    "n_fold_jobs": 5,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": true,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "conf_null_pos": {
+      "ate": -0.024969826796926775,
+      "ate_limit": 0.09443882540690274,
+      "eif_se_n": 0.029512132939657106,
+      "false_het_sd": 3.469446951953614e-18,
+      "passed": true
+    },
+    "conf_null_rev": {
+      "ate": -0.021519147401719618,
+      "ate_limit": 0.09554013125291183,
+      "eif_se_n": 0.029856291016534944,
+      "false_het_sd": 3.469446951953614e-18,
+      "passed": true
+    },
+    "conf_reversal_gap": 0.003450679395207157,
+    "prog_pair_null": {
+      "ate": -0.0007863052692964612,
+      "ate_limit": 0.09460891047558703,
+      "eif_se_n": 0.029565284523620946,
+      "false_het_sd": 0.0,
+      "passed": true
+    },
+    "rct_null": {
+      "ate": 0.03980577520454909,
+      "ate_limit": 0.08188428207693516,
+      "eif_se_n": 0.025588838149042233,
+      "false_het_sd": 0.0,
+      "passed": true
+    }
+  },
+  "mandatory": true,
+  "name": "confounded_null_and_prognostic_pair_falsification",
+  "passed": true,
+  "seed": 0
+}

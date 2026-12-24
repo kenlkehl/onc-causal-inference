@@ -1,0 +1,26 @@
+{
+  "config": {
+    "n_fold_jobs": 1,
+    "n_folds": 5,
+    "neural_device": "cpu",
+    "use_centered_tensor": true,
+    "use_neural_mil": false,
+    "use_neural_numeric": true,
+    "use_neural_text": true
+  },
+  "details": {
+    "components": {
+      "ate": 5.774540132361881e-11,
+      "ate_se": 3.2096680641505216e-11,
+      "cate": 1.92384717574379e-08,
+      "mu0": 9.660125066381622e-09,
+      "mu1": 9.578346845722211e-09
+    },
+    "max_norm_err": 1.92384717574379e-08,
+    "tol": 0.002
+  },
+  "mandatory": true,
+  "name": "continuous_affine_equivariance",
+  "passed": true,
+  "seed": 0
+}
