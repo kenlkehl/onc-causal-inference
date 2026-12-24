@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -163,7 +163,12 @@ def _manual_columns(x: np.ndarray, n: int) -> list[np.ndarray]:
     return columns
 
 
-def _base_matrix(data: PhraseInputs, n: int, assignment: np.ndarray) -> np.ndarray:
+def _base_matrix(
+    data: PhraseInputs,
+    n: int,
+    assignment: np.ndarray,
+    encode: Callable[[str], np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     rows = data.rows
     manual = _manual_columns(data.manual, n) if data.manual is not None else []
     coverage = Counter(k for row in rows[:n] for k in row.series)
@@ -208,9 +213,15 @@ def _base_matrix(data: PhraseInputs, n: int, assignment: np.ndarray) -> np.ndarr
             # trusting the first indicator or using evaluation agreement.
             columns[n:, j] = np.sort(a[n:, group], axis=1).mean(axis=1)
     axes = [row.statements for row in rows]
-    tr, va = fit_sentence_factors(axes[:n], axes[n:])
+    tr, va, known, seen = fit_sentence_factors(axes[:n], axes[n:], return_known=True)
+    if encode is not None:
+        from .phrase_transport import project_unseen_factors
+
+        va = project_unseen_factors(
+            axes[:n], axes[n:], tr, va, known, seen, encode=encode
+        )
     base: np.ndarray = np.column_stack((columns, np.vstack((tr, va))))
-    return base
+    return base, ~seen & np.any(va != 0, axis=1)
 
 
 def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:
@@ -510,6 +521,8 @@ class PhrasePredictions:
     propensity: np.ndarray
     mu0: np.ndarray | None
     mu1: np.ndarray | None
+    basis: np.ndarray | None = None
+    transported: np.ndarray | None = None
 
 
 def fit_phrase_candidates(
@@ -519,6 +532,7 @@ def fit_phrase_candidates(
     y: np.ndarray | None,
     *,
     binary: bool,
+    encode: Callable[[str], np.ndarray] | None = None,
 ) -> PhrasePredictions:
     """Fit one training complement. Pass y=None for assignment alone (RMST)."""
     n = len(train.rows)
@@ -529,6 +543,7 @@ def fit_phrase_candidates(
     swap = bool(a[0] == 1)
     a = (1.0 - a if swap else a).astype(float)
     count = int(a.sum())
+    base = transported = None
     if n < 30 or min(count, n - count) < 4 or not train.active:
         # Preserve the same candidate set even on tiny nested complements.
         size = len(evaluation.rows)
@@ -544,7 +559,7 @@ def fit_phrase_candidates(
             ]
     else:
         data = train.append(evaluation)
-        base = _base_matrix(data, n, a)
+        base, transported = _base_matrix(data, n, a, encode)
         text = _lexical_matrix(data.rows, n)
         assn = _assignment(base, text, a)
         e = assn.predicted
@@ -552,5 +567,5 @@ def fit_phrase_candidates(
         if y is not None:
             m0, m1 = _outcome(base, text, a, y, binary, assn)
     if swap:
-        return PhrasePredictions(1.0 - e, m1, m0)
-    return PhrasePredictions(e, m0, m1)
+        return PhrasePredictions(1.0 - e, m1, m0, base, transported)
+    return PhrasePredictions(e, m0, m1, base, transported)

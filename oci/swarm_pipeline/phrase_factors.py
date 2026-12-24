@@ -109,15 +109,26 @@ def fit_sentence_factors(
     evaluation: Sequence[frozenset[str]],
     *,
     return_known: bool = False,
+    axis_known: bool = False,
 ) -> tuple[np.ndarray, ...]:
-    """Fit to cached sentence sets. Optionally return two additional row masks.
+    """Fit to cached sentence sets. Optionally return two additional masks.
 
     A known row contains a statement with a nonzero loading on at least one
-    retained axis. The masks don't depend on how the scores are thresholded.
+    retained axis. With axis_known=True return row-by-axis masks instead,
+    so an unrelated topic cannot imply a known value of another factor.
+    These masks do not depend on how the scores are thresholded.
     """
+    if axis_known and not return_known:
+        raise ValueError("axis_known requires return_known")
 
     def inactive() -> tuple[np.ndarray, ...]:
         result = (np.zeros((len(train), 0)), np.zeros((len(evaluation), 0)))
+        if axis_known:
+            return (
+                *result,
+                np.zeros_like(result[0], bool),
+                np.zeros_like(result[1], bool),
+            )
         if return_known:
             return (
                 *result,
@@ -167,6 +178,16 @@ def fit_sentence_factors(
     eval_known = np.asarray(ev[:, varying][:, used].any(axis=1))
     z[~train_known] = 0.0
     ze[~eval_known] = 0.0
+    if axis_known:
+        # Membership is based on exact occurrence and a nonzero loading.
+        # A zero score from opposing statements can be informative.
+        used_by_axis = weights != 0.0
+        return (
+            project(z),
+            project(ze),
+            (tr[:, varying] > 0) @ used_by_axis,
+            (ev[:, varying] > 0) @ used_by_axis,
+        )
     if return_known:
         return project(z), project(ze), train_known, eval_known
     return project(z), project(ze)

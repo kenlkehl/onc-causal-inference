@@ -53,7 +53,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 import warnings
 
 from econml.grf import CausalForest
@@ -96,6 +96,9 @@ from oci.swarm_pipeline.round3_components import (
     run_oof_rmst_censor_support_proposals,
 )
 from oci.swarm_pipeline.schema import CausalEstimator, CausalPrediction, FactualStudy, PatientHistory, PatientNote
+
+if TYPE_CHECKING:
+    from oci.swarm_pipeline.followup_support import FollowupScreen
 
 _EPS = 1e-6
 _Z_975 = 1.959963984540054
@@ -3976,6 +3979,21 @@ def _compute_manski_rmst_bounds_stratum(
     return float(np.mean(lo_i)) * float(horizon), float(np.mean(hi_i)) * float(horizon)
 
 
+def _numeric_cache_record(num_cache: Any | None) -> dict[str, Any]:
+    """Record actual preparation even if a later gate suppresses the point."""
+    if num_cache is None:
+        return {}
+    return {
+        "numeric_preparation": {
+            "active": bool(num_cache.active),
+            "weights": num_cache.weights_sha256,
+            "device": num_cache.device_used,
+            "path": num_cache.model_path,
+            "reason": num_cache.fallback_reason,
+        }
+    }
+
+
 def _assignment_support_bounds(study: FactualStudy, *, sparse: bool = False) -> dict[str, Any]:
     """Context Manski bounds allowing arbitrary missing-arm potential outcomes."""
     if study.outcome_type == "continuous":
@@ -4116,6 +4134,7 @@ def _check_conditional_rmst_support_and_bounds(
     bf_sup_q: _BlockBundle | None = None,
     sent_ctx: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
+    followup_screen: FollowupScreen | None = None,
 ) -> dict[str, Any]:
     """V3.4+ marginal + covariate-conditional RMST follow-up support check and standardized bounds.
 
@@ -5158,6 +5177,22 @@ def _check_conditional_rmst_support_and_bounds(
                         }
                     )
 
+    if followup_screen is not None:
+        # Each passing group independently meets the existing population
+        # materiality threshold. Combine overlapping widths once per row.
+        if followup_screen.warning.shape != q_followup_unsup_mask.shape:
+            raise ValueError("Follow-up query mask has the wrong shape")
+        q_followup_unsup_mask |= followup_screen.warning
+        for hit, group in followup_screen.hits:
+            arm_v = hit["arm"]
+            ak = f"arm{arm_v}"
+            conditional_failed = True
+            failed_leaf_info.append(hit)
+            worst_leaf_g[ak] = min(worst_leaf_g[ak], hit["g_km_h_minus_oof"])
+            union_tail_by_row[arm_v][group] = np.maximum(
+                union_tail_by_row[arm_v][group], hit["unidentified_rmst_width"]
+            )
+
     union_pop_impact_by_arm = {
         "arm0": float(np.mean(union_tail_by_row[0])),
         "arm1": float(np.mean(union_tail_by_row[1])),
@@ -5195,6 +5230,8 @@ def _check_conditional_rmst_support_and_bounds(
         "unassessed_small_cell_warning": bool(rmst_unassessed_small_cell_warning),
         "prespecified_rmst_strata": prespecified_rmst_strata_diag,
     }
+    if followup_screen is not None:
+        out["followup_support"] = followup_screen.diagnostics
     if not support_failed:
         return out
 
@@ -5235,12 +5272,18 @@ def _check_conditional_rmst_support_and_bounds(
         if not too_many:
             exact_strata = ids_arr
 
-    if exact_strata is None:
+    # A detected score-defined group may rely on phrase factors absent from
+    # the exact cells and need not capture every affected row. Retain only the
+    # full-sample bounded-outcome range in that case.
+    learned_group = followup_screen is not None and bool(followup_screen.hits)
+    if exact_strata is None or learned_group:
         out["identification_bounds"] = {
             "method": "assumption_free_manski_rmst",
             "n_strata": 1,
             "certified_assumption_free": True,
-            "standardized_bounds_withheld_reason": "no_exact_discrete_design_cells",
+            "standardized_bounds_withheld_reason": (
+                "learned_followup_group_not_certified_exact" if learned_group else "no_exact_discrete_design_cells"
+            ),
             "rmst0_bound": [m0_lo, m0_hi],
             "rmst1_bound": [m1_lo, m1_hi],
             "ate_bound_low": None,
@@ -8011,6 +8054,26 @@ def project_midpoint_preserving_arms(
     return mu0, mu1, mu1 - mu0
 
 
+def _residual_midpoints(
+    baseline: tuple[np.ndarray, np.ndarray, np.ndarray],
+    directions: tuple[np.ndarray, np.ndarray, np.ndarray],
+    propensity: tuple[np.ndarray, np.ndarray, np.ndarray],
+    alpha: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Use a training-centered direction in the observational-mean parametrization.
+
+    The arm increments before any support or moment projection are
+    (a - e(x)) times the centered change in contrast. No evaluation-set
+    means enter this calculation.
+    """
+    center = float(np.mean(directions[0]))
+    tr, va, query = (
+        mid + (0.5 - e) * alpha * (d - center)
+        for mid, d, e in zip(baseline, directions, propensity, strict=True)
+    )
+    return tr, va, query
+
+
 def _reconstruct_deployed_arms_fold(
     b_tr: np.ndarray,
     b_va: np.ndarray,
@@ -8254,6 +8317,7 @@ class _OuterFoldResult:
     riesz_weights_arm1: dict[str, float] = field(default_factory=dict)
     riesz_ess_arm0: float = 0.0
     riesz_ess_arm1: float = 0.0
+    phrase_basis: dict[str, Any] = field(default_factory=dict)
 
 
 def _attach_text_embed_set_if_active(
@@ -9105,6 +9169,9 @@ def _fit_cate_experts_set(
     seed: int,
     fallbacks: list[dict[str, Any]],
     stage_label: str,
+    use_sparse_effect: bool = False,
+    use_sparse_prior: bool = False,
+    sparse_view: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None,
     v33_deep: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit CATE expert library strictly on bf_tr, returning fold-centered predictions (complete keys)."""
@@ -9147,6 +9214,10 @@ def _fit_cate_experts_set(
             "t_plug_stack",
         )
 
+    if use_sparse_effect and mode == "full":
+        expected = (*expected, "sparse_score_r")
+    if use_sparse_prior and mode == "full":
+        expected = (*expected, "sparse_prior_r")
     zeros_pair = (np.zeros(n_va, dtype=np.float64), np.zeros(n_q, dtype=np.float64) if bf_q is not None else None)
     if n_tr < 12 or float(np.sum(W_tr * W_tr)) < 1e-8 or float(np.std(R_tr)) < 1e-12:
         fallbacks.append({"stage": stage_label, "candidate": "all_cate_experts", "reason": "insufficient_signal_or_n"})
@@ -9234,6 +9305,26 @@ def _fit_cate_experts_set(
 
     if mode == "small":
         return out
+
+    if (use_sparse_effect or use_sparse_prior) and sparse_view is None:
+        sparse_view = (Xc_tr, Xc_va, Xc_q)
+    if use_sparse_effect:
+        assert sparse_view is not None
+        # Fold-specific residuals and training-only dictionary. The returned
+        # contrasts are already centered using these same training rows.
+        from oci.swarm_pipeline.sparse_score import sparse_effect
+
+        _, sv, sq = sparse_effect(*sparse_view, W_tr, R_tr, w_prec_tr)
+        out["sparse_score_r"] = (sv, sq)
+    if use_sparse_prior:
+        from oci.swarm_pipeline.sparse_prior import sparse_prior_effect
+
+        assert sparse_view is not None
+        _, pv, pq = sparse_prior_effect(
+            *sparse_view, W_tr, R_tr, w_prec_tr,
+            treatment=A_tr, outcome=Y_tr,
+        )
+        out["sparse_prior_r"] = (pv, pq)
 
     # Full V3 CATE library
     m1_tr = A_tr > 0.5
@@ -9793,7 +9884,11 @@ def _fit_outer_fold_universe(
     sent_q: SentenceSetSplit | None = None,
     use_centered_tensor: bool = False,
     use_mkl_signed_interactions: bool | None = None,
+    use_sparse_effect: bool = False,
+    use_sparse_prior: bool = False,
+    use_residual_midpoint: bool = False,
     phrase_data: tuple[PhraseInputs, PhraseInputs, PhraseInputs] | None = None,
+    phrase_encoder: Callable[[str], np.ndarray] | None = None,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -10040,8 +10135,23 @@ def _fit_outer_fold_universe(
                 A_tr[sub],
                 None if is_rmst else Y_tr_raw[sub],
                 binary=is_bin,
+                encode=phrase_encoder,
             )
         return phrase_cache[key]
+
+    def _sparse_view(
+        sub: np.ndarray, hold: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
+        # Use the same fold-local structured and factor basis in the two
+        # experimental sparse regressions. No outcome columns or fitted
+        # predictions from the phrase models enter this design.
+        if phrase_data is None or not (use_sparse_effect or use_sparse_prior):
+            return None
+        basis = _phrase_fit(sub, hold).basis
+        if basis is None or not basis.shape[1]:
+            return None
+        va_end = len(sub) + (len(hold) if hold is not None else n_va)
+        return basis[:len(sub)], basis[len(sub):va_end], basis[va_end:] if hold is None else None
 
     prop_fb = fallbacks if v34_hardened else None
     e_in_base: dict[str, np.ndarray] = {}
@@ -10213,8 +10323,17 @@ def _fit_outer_fold_universe(
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
+    phrase_basis: dict[str, Any] = {}
     if phrase_data is not None:
-        e_phrase = _phrase_fit(np.arange(n_tr, dtype=np.int64), None).propensity
+        ph_ref = _phrase_fit(np.arange(n_tr, dtype=np.int64), None)
+        e_phrase = ph_ref.propensity
+        transported = ph_ref.transported
+        phrase_basis = {
+            "transfer_enabled": phrase_encoder is not None,
+            "width": 0 if ph_ref.basis is None else int(ph_ref.basis.shape[1]),
+            "transported_validation": 0 if transported is None else int(transported[:n_va].sum()),
+            "transported_query": 0 if transported is None else int(transported[n_va:].sum()),
+        }
         e_ref["e_phrase"] = (e_phrase[:n_va], e_phrase[n_va:])
     if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
         e_ref["e_mil"] = (mil_va_p["e"], mil_q_p["e"])
@@ -10924,7 +11043,8 @@ def _fit_outer_fold_universe(
                 outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
-                v33_deep=v33_deep,
+                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                sparse_view=_sparse_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
                 if nm not in c_in_base:
@@ -10952,7 +11072,8 @@ def _fit_outer_fold_universe(
                 outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
-                v33_deep=v33_deep,
+                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                sparse_view=_sparse_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
                 if nm not in c_in_base:
@@ -10976,7 +11097,8 @@ def _fit_outer_fold_universe(
         outcome_type=outcome_type, mode=mode, is_refit=True, cf_trees=cf_trees,
         seed=seed + 577 + fold_k * 23,
         fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
-        v33_deep=v33_deep,
+        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+        sparse_view=_sparse_view(np.arange(n_tr, dtype=np.int64), None),
     )
     if mil_sl_active and mil_tr_p is not None and mil_va_p is not None and mil_q_p is not None:
         c_div = y_scale_k if ((not is_bin) and (not is_rmst)) else 1.0
@@ -11335,7 +11457,8 @@ def _fit_outer_fold_universe(
                         outcome_type=outcome_type, mode=mode, is_refit=False, cf_trees=cf_trees,
                         seed=seed + 557 + fold_k * 23 + mi * 5 + s_pos,
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
-                        v33_deep=v33_deep,
+                        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                        sparse_view=_sparse_view(s_tr_glob, s_va_glob),
                     )
                     sc_ratio = float(sn["sc_s"]) / float(sc_m_val)
                     for nm in c_names:
@@ -11626,8 +11749,15 @@ def _fit_outer_fold_universe(
                     force_constant_contrast=True, skip_binary_recal=True,
                 )
             else:
+                mid = (bc0_in, bc0_va, bc0_q)
+                if use_residual_midpoint and not is_rmst:
+                    # Vary the contrast holding the predicted observational
+                    # mean fixed before standardizing marginal arm means.
+                    mid = _residual_midpoints(
+                        mid, (delta_in, delta_va_s, delta_q_s), (e_in, e_va, e_q), alpha
+                    )
                 m0v, m1v, m0q, m1q = _reconstruct_deployed_arms_fold(
-                    bc0_in, bc0_va, bc0_q,
+                    *mid,
                     ate_in + alpha * delta_in,
                     ate_in + alpha * delta_va_s,
                     ate_in + alpha * delta_q_s,
@@ -11725,6 +11855,7 @@ def _fit_outer_fold_universe(
         riesz_weights_arm1=riesz_w1_k,
         riesz_ess_arm0=riesz_ess0_k,
         riesz_ess_arm1=riesz_ess1_k,
+        phrase_basis=phrase_basis,
     )
 
 
@@ -12321,6 +12452,7 @@ class _OutsideInCausalPipelineBase:
         a_int: np.ndarray,
         support_diag: Mapping[str, Any],
         neural_res: _NeuralResolution,
+        num_cache: Any | None = None,
     ) -> CausalPrediction:
         """V3.4 honest RMST abstention: withholds point estimates as NaN & quarantines standardized bounds."""
         n_q = study.n_q
@@ -12367,6 +12499,7 @@ class _OutsideInCausalPipelineBase:
                 "n_followup_unsupported_queries": support_diag.get("n_followup_unsupported_queries"),
                 "followup_unsupported_query_share": support_diag.get("followup_unsupported_query_share"),
                 "followup_unsupported_query_mask": support_diag.get("followup_unsupported_query_mask"),
+                **({"followup_support": support_diag["followup_support"]} if "followup_support" in support_diag else {}),
                 "ate_bound_low": id_bounds.get("ate_bound_low"),
                 "ate_bound_high": id_bounds.get("ate_bound_high"),
                 "manski_ate_bound": id_bounds.get("manski_ate_bound"),
@@ -12399,6 +12532,7 @@ class _OutsideInCausalPipelineBase:
                     abstained=True,
                     abstention_reason=reason,
                 ),
+                **_numeric_cache_record(num_cache),
                 **neural_res.to_extra(),
             },
         )
@@ -12577,6 +12711,13 @@ class _OutsideInCausalPipelineBase:
                             sup_sent_cache = fold_sent_cache
                         else:
                             sup_sent_cache = prepare_sentence_set_cache(study_feat, sup_embedder)
+            followup_screen = None
+            if self._v35_enhanced and getattr(self, "use_followup_support", False):
+                from oci.swarm_pipeline.followup_support import screen_followup_support
+
+                followup_screen = screen_followup_support(
+                    study_feat, a_int, t_norm_ctx, ev_ctx, folds=folds
+                )
             support_diag = _check_conditional_rmst_support_and_bounds(
                 Z_support_ctx,
                 a_int,
@@ -12594,10 +12735,11 @@ class _OutsideInCausalPipelineBase:
                 bf_sup_q=bf_sup_q if self._v35_enhanced else None,
                 sent_ctx=sup_sent_cache.ctx if (self._v35_enhanced and sup_sent_cache.active) else None,
                 sent_q=sup_sent_cache.q if (self._v35_enhanced and sup_sent_cache.active) else None,
+                followup_screen=followup_screen,
             )
             if support_diag["support_failed"]:
                 return self._abstain_insufficient_followup_v34(
-                    study, a_int, support_diag, neural_res
+                    study, a_int, support_diag, neural_res, num_cache
                 )
 
         # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
@@ -12658,7 +12800,7 @@ class _OutsideInCausalPipelineBase:
         fold_mil_splits: list[dict[str, int]] = []
         X_bal_ctx = study.X_manual_ctx
 
-        phrase_ctx = phrase_query = None
+        phrase_ctx = phrase_query = phrase_encoder = None
         if (
             getattr(self, "use_phrase_adjustment", False)
             and study_feat.histories_ctx is not None
@@ -12671,6 +12813,10 @@ class _OutsideInCausalPipelineBase:
                 phrase_query = prepare_phrase_inputs(
                     study_feat.histories_q, study_feat.X_manual_q, exclude_cadence=excl_cad
                 )
+                if getattr(self, "use_phrase_transport", False) and neural_res.active:
+                    from .phrase_transport import SentenceEncoder
+
+                    phrase_encoder = SentenceEncoder()
 
         fold_meta: list[tuple[int, np.ndarray, _BlockBundle]] = []
         fold_kwargs_list: list[dict[str, Any]] = []
@@ -12837,7 +12983,11 @@ class _OutsideInCausalPipelineBase:
                     "v35_enhanced": self._v35_enhanced,
                     "use_centered_tensor": getattr(self, "use_centered_tensor", False),
                     "use_mkl_signed_interactions": getattr(self, "use_mkl_signed_interactions", False),
+                    "use_sparse_effect": getattr(self, "use_sparse_effect", False),
+                    "use_sparse_prior": getattr(self, "use_sparse_prior", False),
+                    "use_residual_midpoint": getattr(self, "use_residual_midpoint", False),
                     "phrase_data": phrase_data,
+                    "phrase_encoder": phrase_encoder,
                     "in_folds_override": in_folds_k,
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
@@ -12947,6 +13097,7 @@ class _OutsideInCausalPipelineBase:
         _assert_complete_fold_dict(cate_experts_oof, sorted(cate_experts_oof), n, stage="outer_cate_experts")
 
         eta_clip_eff = float(np.mean(fold_eta_clips))
+        phrase_diagnostics = [r.phrase_basis for r in fold_results if r.phrase_basis]
         pos_diag_extra: dict[str, Any] = {}
         # Stage 1.5 (V3.4+): Treatment positivity / complete & partial separation support gate!
         # Withholds full-population ATE/CATE point estimates under demonstrable zero-overlap
@@ -13717,6 +13868,23 @@ class _OutsideInCausalPipelineBase:
                 q_terms = cache.q_csr.all_log_tf[:, detected_lexical_indices]
                 q_unsup_mask |= q_terms.getnnz(axis=1) > 0
 
+            joint_diag = None
+            if getattr(self, "use_joint_support", False):
+                from .joint_support import joint_assignment_screen
+
+                joint_diag, joint_warning = joint_assignment_screen(study_feat, cache, e_oof=e_oof)
+                q_unsup_mask |= joint_warning
+                discrete_zero_cell_violation |= joint_diag["hard"]
+                for family in ("lexical", "factors"):
+                    hit = joint_diag[family].get("strongest")
+                    if hit is None:
+                        continue
+                    n_group = hit["n_cell"]
+                    n0_group = n_group if hit["missing_arm"] == 1 else 0
+                    _record_observed_subgroup(
+                        "joint_" + family, n_group, n0_group, n_group - n0_group, hit["mean_e_oof"]
+                    )
+                    discrete_zero_cells.append({"source": "joint_" + family, **hit})
             # Query-only localization never changes whether a point is released.
             pair_warning, pair_diag = _empty_pair_warnings(
                 X_bal_ctx, study.X_manual_q, a_int, n_q
@@ -13841,6 +14009,11 @@ class _OutsideInCausalPipelineBase:
             }
             if self._v35_enhanced:
                 pos_diag_extra["eta_clip_by_fold"] = list(fold_eta_clips)
+            if phrase_diagnostics:
+                pos_diag_extra["phrase_adjustment"] = phrase_diagnostics
+            if joint_diag is not None:
+                pos_diag_extra["support_screen"] = joint_diag
+                pos_diag_extra["query_joint_warning"] = joint_warning.tolist()
             if support_diag is not None:
                 pos_diag_extra["conditional_support_diag"] = {
                     "marginal_failed": bool(support_diag.get("marginal_failed", False)),
@@ -13859,6 +14032,8 @@ class _OutsideInCausalPipelineBase:
                 pos_diag_extra["n_followup_unsupported_queries"] = support_diag.get("n_followup_unsupported_queries")
                 pos_diag_extra["followup_unsupported_query_share"] = support_diag.get("followup_unsupported_query_share")
                 pos_diag_extra["followup_unsupported_query_mask"] = support_diag.get("followup_unsupported_query_mask")
+                if "followup_support" in support_diag:
+                    pos_diag_extra["followup_support"] = support_diag["followup_support"]
                 pos_diag_extra["rmst_support_lrt_diag"] = support_diag.get("rmst_support_lrt_diag")
                 pos_diag_extra["prespecified_rmst_strata"] = support_diag.get("prespecified_rmst_strata", [])
                 if bool(support_diag.get("unassessed_small_cell_warning", False)):
@@ -13927,6 +14102,7 @@ class _OutsideInCausalPipelineBase:
                             abstained=True,
                             abstention_reason="treatment_positivity_violation",
                         ),
+                        **_numeric_cache_record(num_cache),
                         **neural_res.to_extra(),
                     },
                 )
@@ -14256,6 +14432,7 @@ class _OutsideInCausalPipelineBase:
                     cate_nonflat_after_proj=bool(float(np.std(tau_q_out)) > 1e-8),
                     tmle_boundary_infeasible=bool(ate_res["tmle_boundary_infeasible"]),
                 ),
+                **_numeric_cache_record(num_cache),
                 **neural_res.to_extra(),
             },
         )
@@ -14683,10 +14860,24 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     censoring, calibration or final CATE learners. Changes to nuisances can
     propagate to downstream estimates and propensity-based support warnings.
 
+    use_sparse_effect adds a residual-regression candidate with a
+    fold-local dictionary of linear terms and products. use_sparse_prior
+    adds a separate expert with a common prognostic adjustment and
+    variable inclusion weights from training data. The experimental
+    use_residual_midpoint option holds the observational mean fixed before
+    the arm moment projection for binary and continuous outcomes.
+    use_joint_support checks for large empty treatment cells in text
+    subgroups ordered by baseline measurements. All are off by default.
     Set use_phrase_adjustment=True to include a training-local phrase incidence
     and product learner in the assignment and binary/continuous pooled outcome
     stacks. For RMST only the assignment model is affected directly. The
     e_phrase and m_phrase weights report the contribution of these candidates.
+    When this option is paired with sparse experts they use the same compact
+    fold-local inputs. use_phrase_transport adds a soft frozen-encoder
+    projection for unfamiliar sentences to that basis. It never supplies
+    observed support groups. It requires the default neural text pathway.
+    Set use_followup_support to supplement RMST screening with a conditional
+    withdrawal-timing test and flag possible matches under unfamiliar text.
     """
 
     name: str = "unified_causal_pipeline_v3_5"
@@ -14739,7 +14930,13 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         arms_ok_z: float = 1.0,
         use_centered_tensor: bool = False,
         use_mkl_signed_interactions: bool | None = None,
+        use_sparse_effect: bool = False,
+        use_sparse_prior: bool = False,
+        use_residual_midpoint: bool = False,
+        use_joint_support: bool = False,
         use_phrase_adjustment: bool = False,
+        use_phrase_transport: bool = False,
+        use_followup_support: bool = False,
     ) -> None:
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
@@ -14793,7 +14990,15 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
         self.arms_ok_z = max(0.0, float(arms_ok_z))
         self.use_phrase_adjustment = bool(use_phrase_adjustment)
+        self.use_phrase_transport = bool(use_phrase_transport)
+        if self.use_phrase_transport and not (self.use_phrase_adjustment and use_neural_text and note_embedder is None):
+            raise ValueError("Phrase transport requires phrase adjustment and the built-in neural text encoder")
         self.use_centered_tensor = bool(use_centered_tensor)
+        self.use_sparse_effect = bool(use_sparse_effect)
+        self.use_sparse_prior = bool(use_sparse_prior)
+        self.use_residual_midpoint = bool(use_residual_midpoint)
+        self.use_joint_support = bool(use_joint_support)
+        self.use_followup_support = bool(use_followup_support)
         self.use_mkl_signed_interactions = (
             self.use_centered_tensor if use_mkl_signed_interactions is None else bool(use_mkl_signed_interactions)
         )
