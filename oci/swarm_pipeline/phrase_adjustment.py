@@ -423,6 +423,7 @@ class _Assignment:
     selected: np.ndarray
     pairs: np.ndarray
     curved: np.ndarray | None = None
+    extra_columns: int = 0
 
 
 def _assignment(
@@ -462,7 +463,10 @@ def _assignment(
             penalty = np.r_[penalty, np.full(bends.shape[1], 64.0)]
             b, _, _ = _fit_ridge(x[:n], a, penalty, True)
     e = expit(_linear(x[n:], b))
-    return _Assignment(e, r, h, bank.values[:, selected], bank.pairs[selected], curved)
+    added = x.shape[1] - (1 + base.shape[1] + len(selected))
+    return _Assignment(
+        e, r, h, bank.values[:, selected], bank.pairs[selected], curved, added
+    )
 
 
 def _outcome(
@@ -594,6 +598,7 @@ class PhrasePredictions:
     mu1: np.ndarray | None
     basis: np.ndarray | None = None
     transported: np.ndarray | None = None
+    assignment_extra_columns: int = 0
 
 
 def fit_phrase_candidates(
@@ -616,6 +621,7 @@ def fit_phrase_candidates(
     a = (1.0 - a if swap else a).astype(float)
     count = int(a.sum())
     base = transported = None
+    added = 0
     if n < 30 or min(count, n - count) < 4 or not train.active:
         # Preserve the same candidate set even on tiny nested complements.
         size = len(evaluation.rows)
@@ -635,9 +641,10 @@ def fit_phrase_candidates(
         text = _lexical_matrix(data.rows, n)
         assn = _assignment(base, text, a, balance=balance)
         e = assn.predicted
+        added = assn.extra_columns
         m0 = m1 = None
         if y is not None:
             m0, m1 = _outcome(base, text, a, y, binary, assn)
     if swap:
-        return PhrasePredictions(1.0 - e, m1, m0, base, transported)
-    return PhrasePredictions(e, m0, m1, base, transported)
+        return PhrasePredictions(1.0 - e, m1, m0, base, transported, added)
+    return PhrasePredictions(e, m0, m1, base, transported, added)

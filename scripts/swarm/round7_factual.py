@@ -363,18 +363,36 @@ def read_prediction(path, s, method):
     return p, meta["seconds"]
 
 
+def check_module_path(name, module, root):
+    expected = root / name.replace(".", "/")
+    path = getattr(module, "__file__", None)
+    if path:
+        resolved = Path(path).resolve()
+        require(
+            resolved in (expected.with_suffix(".py"), expected / "__init__.py")
+            and resolved.is_file(),
+            f"Foreign import {name}",
+        )
+    else:
+        locations = getattr(module, "__path__", ())
+        require(
+            bool(locations) and all(Path(q).resolve() == expected for q in locations),
+            f"Foreign import {name}",
+        )
+
+
 def _imports():
     local = {}
     for name, module in tuple(sys.modules.items()):
         require(
             name.split(".")[0] != "benchmarks", "Evaluation module in factual worker"
         )
+        if name.split(".")[0] == "oci":
+            check_module_path(name, module, ROOT)
         source = getattr(module, "__file__", None)
         if not source:
             continue
         path = Path(source).resolve()
-        if name.split(".")[0] == "oci":
-            require(path.is_relative_to(ROOT / "oci"), "Stale estimator import")
         if path.is_relative_to(ROOT):
             label = path.relative_to(ROOT).as_posix()
             require(
@@ -404,7 +422,13 @@ def activity(p):
             "neural_numeric_fallback_reason",
             "n_folds_using_neural_numeric",
             "neural_mil_active",
-            "neural_pooling",
+            "neural_embedder_class",
+            "neural_note_pooling",
+            "neural_max_length",
+            "neural_max_chunks_per_note",
+            "neural_chunk_overlap",
+            "fold_activity",
+            "phrase_adjustment",
             "neural_chunk_pooling",
             "neural_patient_pooling",
         )

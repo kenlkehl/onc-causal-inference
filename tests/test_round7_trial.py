@@ -1,0 +1,542 @@
+"""Small public negative tests for the one-use driver and scoring contract."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from benchmarks.swarm_bench_v1.schema import OracleTruth
+from oci.swarm_pipeline.schema import (
+    CausalPrediction,
+    FactualStudy,
+    PatientHistory,
+    PatientNote,
+)
+from scripts.swarm import round7_evidence as ev
+from scripts.swarm import round7_factual as f
+from scripts.swarm import round7_score as sc
+from scripts.swarm import round7_trial as tr
+
+
+def study(survival=False):
+    h = PatientHistory(
+        notes=(PatientNote(-1.0, "memo", "Three observations."),),
+        labs={"sodium": ((-2.0, 2.5),)},
+    )
+    s = FactualStudy(
+        "private",
+        "rmst" if survival else "binary",
+        "multimodal",
+        np.arange(800) % 2,
+        (np.arange(800) % 3 == 0).astype(float),
+        200,
+        np.arange(800)[:, None].astype(float),
+        np.arange(200)[:, None].astype(float),
+        ("private_column",),
+        (h,) * 800,
+        (h,) * 200,
+    )
+    if survival:
+        s = replace(s, event_ctx=1 - s.A_ctx, horizon=2.0)
+    return s
+
+
+def truth(s, group="powered"):
+    u = np.zeros(s.n_q, dtype=bool)
+    if group == "structural":
+        u[:20] = True
+    z = np.zeros(s.n_q)
+    null = group == "null"
+    mu0 = z + 0.25
+    mu1 = mu0 if null else 0.5 + 0.2 * (np.arange(s.n_q) % 2)
+    return OracleTruth(
+        s.study_id,
+        "fixture",
+        group,
+        s.outcome_type,
+        s.modality,
+        s.n_ctx,
+        s.n_q,
+        mu0,
+        mu1,
+        mu1 - mu0,
+        z + 0.5,
+        z + 0.2,
+        z + 0.2,
+        0 if null else 0.25,
+        float(np.mean(mu1 - mu0)),
+        1.0,
+        1 / np.sqrt(s.n_ctx),
+        1.0,
+        s.n_ctx,
+        outcome_scale=2.0,
+        is_null_cate=null,
+        is_exact_zero_effect=null,
+        metadata={
+            "law_id": "fiction",
+            "family_id": "shared",
+            "split": "sealed_eval",
+            "identifiable": group != "structural",
+            "evaluation_group": group,
+            "z_robinson_1d_ref": 5.0,
+            "unsupported_q_mask": u,
+            "manski_ate_bounds": [-0.25, 0.6],
+            "structural_positivity_violation": bool(u.any()),
+            "structural_followup_violation": False,
+        },
+    )
+
+
+def prediction(s, ate=0.3, *, held=False):
+    extra = {
+        "abstained": held,
+        "point_estimate_withheld": held,
+        "selected_alpha": 0.0,
+        "query_positivity_supported": [True] * s.n_q,
+        "neural_text_active": True,
+        "neural_device_used": "cpu",
+        "neural_weights_sha256": "frozen",
+        "neural_model_path": "model",
+        "neural_fallback_reason": None,
+        "neural_numeric_active": False,
+        "neural_numeric_fallback_reason": "no_numeric_mentions_in_notes",
+        "numeric_preparation": {
+            "active": False,
+            "device": None,
+            "path": None,
+            "weights": None,
+            "reason": "no_numeric_mentions_in_notes",
+        },
+    }
+    if held:
+        extra.update(
+            abstention_reason="gap",
+            manski_ate_bound=[-0.1, 0.5],
+            identification_bounds={"manski_ate_bound": [-0.1, 0.5]},
+            neural_numeric_fallback_reason="abstained_gap",
+        )
+        nan = float("nan")
+        return CausalPrediction(
+            *[np.full(s.n_q, nan) for _ in range(3)], nan, nan, nan, nan, extra=extra
+        )
+    extra["_oof_audit_arrays"] = {k: np.full(s.n_ctx, 0.5) for k in f.OOF}
+    b = np.full(s.n_q, 0.28)
+    return CausalPrediction(
+        b,
+        b + ate,
+        np.full(s.n_q, ate),
+        ate,
+        0.066,
+        ate - 0.1,
+        ate + 0.1,
+        propensity_q=np.full(s.n_q, 0.53),
+        extra=extra,
+    )
+
+
+def _change(path, fn):
+    with np.load(path, allow_pickle=False) as z:
+        arrays = {k: z[k] for k in z.files}
+    fn(arrays)
+    np.savez_compressed(path, **arrays)
+
+
+@pytest.mark.parametrize("survival", [False, True])
+def test_worker_payload_roundtrip_and_anonymity(tmp_path, survival):
+    s = study(survival)
+    a, b = tmp_path / "a.npz", tmp_path / "b.npz"
+    key = f.export_input(s, a)
+    assert key != s.input_digest()
+    loaded = f.load_input(a)
+    assert loaded.input_digest() == key
+    assert loaded.study_id == "study" and loaded.manual_feature_names == ("column_0",)
+    with pytest.raises(FileExistsError):
+        f.export_input(s, a)
+    assert f.export_input(s, b) == key and f.sha(a) == f.sha(b)
+    _change(a, lambda z: z.update(hidden=np.array([1])))
+    with pytest.raises(ValueError, match="factual fields"):
+        f.load_input(a)
+
+
+@pytest.mark.parametrize(
+    "field", ["event_ctx", "horizon", "Y_ctx", "nested", "id", "post", "manual"]
+)
+def test_disallow_shadow_or_post_index_data(tmp_path, field):
+    s = study(True)
+    path = tmp_path / "x.npz"
+    f.export_input(s, path)
+
+    def edit(z):
+        d = json.loads(z["description"].item())
+        if field == "event_ctx":
+            z["event_ctx"] = 1 - z["event_ctx"]
+        elif field == "Y_ctx":
+            z["Y_ctx"] = 1 + z["Y_ctx"]
+        elif field == "horizon":
+            d["horizon"] = 123.0
+        elif field == "nested":
+            d["histories_q"][0]["truth"] = 1
+        elif field == "post":
+            d["histories_q"][0]["labs"]["sodium"][0][0] = 2
+        elif field == "id":
+            d["study_id"] = "case"
+        elif field == "manual":
+            d["manual_feature_names"] = ["unmasked"]
+        z["description"] = f.canonical(d)
+
+    _change(path, edit)
+    with pytest.raises(ValueError):
+        f.load_input(path)
+
+
+def test_strict_target_and_denominator_binding():
+    s = study()
+    t = truth(s)
+    info = tr.validate_case(s, t, "fiction", 0)
+    assert info["key"] == f.stripped(s).input_digest()
+    for wrong in [
+        replace(t, cate_q=t.cate_q + 0.1),
+        replace(t, ate_query=0),
+        replace(t, outcome_scale=0),
+        replace(t, prop_q=t.prop_q + 2),
+        replace(t, n_q=7),
+        replace(t, metadata={**t.metadata, "z_robinson_1d_ref": 3.95}),
+    ]:
+        with pytest.raises(ValueError):
+            tr.validate_case(s, wrong, "fiction", 0)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_whole_byte_prediction_lock_and_activations(tmp_path, held):
+    s = f.stripped(study())
+    path = tmp_path / "p.npz"
+    p = prediction(s, held=held)
+    f.write_prediction(path, s, "candidate", p, 10.0)
+    q, t = f.read_prediction(path, s, "candidate")
+    assert t == 10 and p.digest("study", "candidate") == q.digest("study", "candidate")
+    model = {"text": "frozen", "path": "model"}
+    ev.activation_check(s, p, model)
+    with pytest.raises(ValueError):
+        ev.activation_check(s, p, {**model, "text": "changed"})
+    with pytest.raises(ValueError):
+        f.read_prediction(path, s, "reference")
+    with pytest.raises(ValueError):
+        f.read_prediction(path, replace(s, A_ctx=1 - s.A_ctx), "candidate")
+    with pytest.raises(FileExistsError):
+        f.write_prediction(path, s, "candidate", p, 10.0)
+    original = f.sha(path)
+
+    def edit(z):
+        if held:
+            md = json.loads(z["meta"].item())
+            md["extra"]["selected_alpha"] = 1.0
+            z["meta"] = f.canonical(md)
+        else:
+            z["mu1_oof"][0] += 0.01
+
+    _change(path, edit)
+    q2, _ = f.read_prediction(path, s, "candidate")
+    assert q2.digest("study", "candidate") == q.digest("study", "candidate")
+    assert f.sha(path) != original
+
+
+def test_no_finite_abstention_counted_as_withheld():
+    s = study()
+    p = prediction(s)
+    p.extra.update(abstained=True)
+    t = truth(s, "structural")
+    info = tr.validate_case(s, t, "fiction", 0)
+    row = sc.cell(info, s, t, "reference", p)
+    assert row["advisory"] and row["released"] and row["fn"] == 20
+    p.extra["point_estimate_withheld"] = True
+    with pytest.raises(ValueError):
+        f.validate_prediction(s, p)
+    p = prediction(s, held=True)
+    h = sc.cell(info, s, t, "candidate", p)
+    assert (
+        h["withheld"]
+        and h["bound_covers_truth"]
+        and not h["contains_range"]
+        and "hit" not in h
+    )
+
+
+def test_correct_population_and_conditional_targets():
+    s = study()
+    t = truth(s)
+    info = tr.validate_case(s, t, "fiction", 0)
+    r = sc.cell(info, s, t, "reference", prediction(s))
+    assert r["abs_ate"] == pytest.approx(0.05)
+    assert r["scaled_abs_ate"] == pytest.approx(0.025)
+    assert r["query_mean_error"] == pytest.approx(-0.05)
+    assert r["centered_pehe"] == pytest.approx(0.1)
+    assert r["scaled_pehe"] == pytest.approx(np.hypot(0.1, 0.05) / 2)
+    assert r["spearman"] is r["pearson"] is None
+    assert r["scaled_gain_vs_flat"] == 0
+    assert r["hit"]
+
+
+def test_comparison_cannot_gain_from_nonrelease_or_new_false_claims():
+    s = study()
+    rows = []
+    pairs = []
+    for group in ("powered", "null", "structural", "control"):
+        if group == "control":
+            s = replace(
+                s, modality="tabular_only", histories_ctx=None, histories_q=None
+            )
+        t = truth(s, group)
+        info = {**tr.validate_case(s, t, "fiction", 0), "law": group}
+        a = prediction(
+            s, ate=(0 if group == "null" else 0.15), held=(group == "structural")
+        )
+        b = prediction(
+            s, ate=(0.2 if group == "null" else 0.25), held=(group == "powered")
+        )
+        if group == "null":
+            b.extra["selected_alpha"] = 1.0
+        if group == "structural":
+            a.extra["query_positivity_supported"][:15] = [False] * 15
+            b.extra["followup_unsupported_query_mask"] = [True] * 10 + [False] * 190
+        row, d = sc.paired(info, s, t, {"reference": a, "candidate": b})
+        rows.extend(row)
+        pairs.append(d)
+    dec = sc.decision(rows, pairs, {"candidate": {"all_passed": True}})
+    assert dec["changes"]["new_null_open"] == dec["changes"]["lost_hit"] == 1
+    assert (
+        dec["changes"]["new_support_release"] == dec["changes"]["new_suppression"] == 1
+    )
+    assert dec["changes"]["new_misses"] == 5
+    assert dec["endpoints"]["adjustment"]["paired"] == 1
+    assert not dec["endpoints"]["adjustment"]["complete"]
+    assert dec["endpoints"]["heterogeneity"]["delta"] is None
+    assert not dec["provisional_switch"]
+
+
+def test_mcse_equal_law_means_and_partial_denominators():
+    pairs = []
+    for law, changes in (("a", [-1, 0, 1]), ("b", [1, 3])):
+        for d in changes:
+            pairs.append(
+                {
+                    "law": law,
+                    "group": "powered",
+                    "comparable": True,
+                    "reference_test": 1,
+                    "candidate_test": 1 + d,
+                    "delta_test": d,
+                }
+            )
+    pairs.append({"law": "b", "group": "powered", "comparable": False})
+    m = sc.endpoint(pairs, {"powered"}, "test")
+    assert m["reference"] == 1 and m["candidate"] == 2 and m["delta"] == 1
+    assert m["conditional_mcse"] == pytest.approx(np.sqrt(1 / 3 + 1) / 2)
+    assert m["paired"] == 5 and m["eligible"] == 6 and not m["complete"]
+
+
+def test_warnings_need_the_correct_mechanism_and_count_projections_per_fold():
+    s = study()
+    t = truth(s, "structural")
+    info = tr.validate_case(s, t, "fiction", 0)
+    p = prediction(s)
+    p.extra.update(
+        followup_unsupported_query_mask=[True] * 15 + [False] * 185,
+        followup_support={"active": False, "fallback_reason": "too_few_withdrawals"},
+        phrase_adjustment=[
+            {
+                "transfer_enabled": True,
+                "transported_validation": n,
+                "transported_query": 11,
+            }
+            for n in [5, 7]
+        ],
+        cate_weights={"sparse_prior_r": 0.4},
+    )
+    p.extra["query_positivity_supported"][:8] = [False] * 8
+    r = sc.cell(info, s, t, "candidate", p)
+    assert r["gap"] == "assignment"
+    assert r["tp"] == 15 and r["fn"] == 5
+    assert r["correct_cause_tp"] == 8 and r["wrong_cause_only"] == 7
+    assert r["transport_validation"] == 12 and r["transport_query"] == 22
+    assert r["sparse_prior"] == 0.4
+    assert not r["followup_screen"]
+    assert r["followup_fallback"] == "too_few_withdrawals"
+    t.metadata.update(
+        structural_positivity_violation=False, structural_followup_violation=True
+    )
+    r = sc.cell(info, s, t, "candidate", p)
+    assert r["gap"] == "followup"
+    assert r["correct_cause_tp"] == 15 and r["wrong_cause_only"] == 0
+
+
+def test_rmst_payload_permits_restricted_or_full_observations_without_mixing(tmp_path):
+    s = study(True)
+    times = np.linspace(0.1, 4.0, s.n_ctx)
+    restricted = np.minimum(times, s.rmst_horizon)
+    for j, y in enumerate((times, restricted)):
+        original = replace(s, Y_ctx=y, event_time_ctx=times)
+        path = tmp_path / f"{j}.npz"
+        f.export_input(original, path)
+        loaded = f.load_input(path)
+        np.testing.assert_array_equal(loaded.Y_ctx, y)
+        np.testing.assert_array_equal(loaded.event_time_ctx, times)
+    mixed = restricted.copy()
+    mixed[-1] = times[-1]
+    with pytest.raises(ValueError, match="survival aliases"):
+        f.stripped(replace(s, Y_ctx=mixed, event_time_ctx=times))
+
+
+def test_reject_heterogeneous_zero_bad_reference_and_missing_modalities():
+    s = study()
+    t = truth(s)
+    with pytest.raises(ValueError, match="heterogeneous target"):
+        tr.validate_case(s, replace(t, is_exact_zero_effect=True), "fiction", 0)
+    with pytest.raises(ValueError, match="multimodal inputs"):
+        tr.validate_case(
+            replace(s, histories_ctx=None, histories_q=None), t, "fiction", 0
+        )
+    for k in ("true_prop_ctx", "true_y0_ctx", "true_y1_ctx"):
+        t.metadata[k] = np.ones((s.n_ctx, 1))
+    p = prediction(s)
+    with pytest.raises(ValueError, match="context reference"):
+        tr.validate_case(s, t, "fiction", 0)
+    with pytest.raises(ValueError, match="OOF reference"):
+        sc._oof(p, t)
+
+
+def test_reject_within_law_target_changes_despite_balanced_aggregate_counts():
+    s = study()
+    t = truth(s, "structural")
+    h = study(True)
+    p = truth(h, "structural")
+    p.metadata.update(
+        structural_followup_violation=True, structural_positivity_violation=False
+    )
+    c = truth(s, "null")
+    v = truth(s)
+    population = [
+        ({"law": "X", "group": "structural"}, s, t),
+        ({"law": "C", "group": "structural"}, h, p),
+        ({"law": "T", "group": "control"}, s, c),
+        ({"law": "S", "group": "control"}, replace(s, outcome_type="continuous"), v),
+    ]
+    tr.validate_population(population)
+    for other in (replace(c, outcome_scale=3.0), replace(c, ate_pop=0.4), v):
+        with pytest.raises(ValueError, match="between draws"):
+            tr.validate_population([*population, (population[2][0], s, other)])
+    with pytest.raises(ValueError, match="between draws"):
+        tr.validate_population([*population, (population[0][0], h, p)])
+
+
+def test_truth_fingerprint_rechecked_in_final_scorer(monkeypatch):
+    s = study()
+    t = truth(s)
+    info = tr.validate_case(s, t, "fiction", 0)
+    p = dict.fromkeys(f.METHODS, prediction(s))
+    monkeypatch.setattr(tr, "validate_roster", lambda _: None)
+    items = [(info, f.stripped(s), t, p)]
+    sc._validate_pairs(items)
+    t.metadata["unsupported_q_mask"][0] = True
+    with pytest.raises(ValueError, match="Truth pairing"):
+        sc._validate_pairs(items)
+
+
+@pytest.mark.parametrize("bad", ["lost_cause", "new_false_flags", "both", "none"])
+def test_correct_scope_of_support_gate_even_if_both_primary_losses_improve(bad):
+    rows, pairs = [], []
+    for g in ("powered", "structural", "control"):
+        s = study()
+        if g == "control":
+            s = replace(
+                s, modality="tabular_only", histories_ctx=None, histories_q=None
+            )
+        t = truth(s, g)
+        info = {**tr.validate_case(s, t, "fiction", 0), "law": g}
+        a = prediction(s, ate=0.05, held=g == "structural")
+        b = prediction(s, ate=0.25, held=g == "structural")
+        if g == "structural":
+            for p in (a, b):
+                p.extra["identification_bounds"]["manski_ate_bound"] = [-0.6, 0.65]
+                p.extra["query_positivity_supported"][:20] = [False] * 20
+            if bad in ("lost_cause", "both"):
+                b.extra["query_positivity_supported"] = [True] * 200
+                b.extra["followup_unsupported_query_mask"] = [True] * 20 + [False] * 180
+        if bad in ("new_false_flags", "both"):
+            b.extra["followup_unsupported_query_mask"] = [True] * 200
+        rr, pair = sc.paired(info, s, t, {"reference": a, "candidate": b})
+        rows.extend(rr)
+        pairs.append(pair)
+    d = sc.decision(rows, pairs, {"candidate": {"all_passed": True}})
+    assert d["switch_under_combined_warning_rule"]
+    assert d["provisional_switch"] is (bad == "none")
+    assert d["gates"]["no_lost_correct_cause"] is (bad not in ("lost_cause", "both"))
+    assert d["gates"]["no_new_false_flags"] is (bad not in ("new_false_flags", "both"))
+
+
+def test_finite_null_advisory_counts_and_missing_joint_warning_rejected():
+    s = study()
+    t = truth(s, "null")
+    p = prediction(s)
+    p.extra.update(abstained=True, selected_alpha=1.0)
+    r = sc.cell(tr.validate_case(s, t, "fiction", 0), s, t, "reference", p)
+    d = sc.summarize([r])
+    assert d["eligible_releases"] == 0
+    assert d["null_advisories"] == d["nulls"] == d["null_opens"] == 1
+    assert d["null_hits"] == 0
+    p.extra["query_joint_warning"] = [True] * s.n_q
+    with pytest.raises(ValueError, match="combined treatment"):
+        sc._warnings(p, s.n_q)
+
+
+def test_receipt_checks_effective_components_even_before_postfit_suppression():
+    s = study()
+    opts = {
+        **f.BASE,
+        "use_joint_support": True,
+        "use_sparse_prior": True,
+        "use_phrase_adjustment": True,
+    }
+    p = prediction(s, held=True)
+    p.extra.update(
+        abstention_reason="treatment_positivity_violation",
+        support_screen={},
+        neural_embedder_class="FrozenClinicalNoteEmbedder",
+        neural_note_pooling="mean",
+        neural_chunk_pooling="max",
+        neural_patient_pooling="mean_max",
+        neural_max_length=256,
+        neural_max_chunks_per_note=16,
+        neural_chunk_overlap=24,
+        phrase_adjustment=[
+            {
+                "balance_enabled": False,
+                "transfer_enabled": False,
+                "transported_query": 0,
+                "transported_validation": 0,
+                "assignment_extra_columns": 0,
+            }
+            for _ in range(5)
+        ],
+        fold_activity=[
+            {
+                "numeric_columns": 0,
+                "e_phrase": 0.5,
+                "m_phrase0": 0.7,
+                "m_phrase1": 0.6,
+                "sparse_score_r": None,
+                "sparse_prior_r": 0.0,
+            }
+            for _ in range(5)
+        ],
+    )
+    ev.check_fitted_components(s, p, opts)
+    p.extra["fold_activity"][3]["sparse_prior_r"] = None
+    with pytest.raises(ValueError, match="weights"):
+        ev.check_fitted_components(s, p, opts)
+    p.extra["fold_activity"][3]["sparse_prior_r"] = 0.5
+    p.extra["neural_note_pooling"] = "max"
+    with pytest.raises(ValueError, match="pooling"):
+        ev.check_fitted_components(s, p, opts)

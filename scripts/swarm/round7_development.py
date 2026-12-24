@@ -49,7 +49,7 @@ ARMS = {
 }
 
 
-def width_draw(key, draw, extra):
+def _width_world(key, draw, extra):
     """Add independent nuisance columns and permute. Keep patient variables fixed."""
     if key not in WIDE or draw < 0 or extra < 0:
         raise ValueError("Bad public stress case")
@@ -84,7 +84,73 @@ def width_draw(key, draw, extra):
     z = np.column_stack((x, rng.normal(size=(n + nq, extra))))
     z = z[:, rng.permutation(z.shape[1])]
     s = FactualStudy("study", "continuous", "tabular_only", a, y, nq, z[:n], z[n:])
-    return stripped(s), target, tau[n:], propensity[n:], 1.0, None
+    return stripped(s), target, tau, propensity, base
+
+
+def width_draw(key, draw, extra):
+    s, target, tau, propensity, _ = _width_world(key, draw, extra)
+    return s, target, tau[s.n_ctx :], propensity[s.n_ctx :], 1.0, None
+
+
+def _overlap(order=96):
+    # Given X2, the logit before mixing is a scalar zero-mean normal.
+    # Integrate over that normal and X2, independently of all study draws.
+    x, w = np.polynomial.hermite_e.hermegauss(order)
+    prob = w / math.sqrt(2 * np.pi)
+    sd = np.sqrt(0.84**2 + 0.58**2 + (0.63 + 0.38 * x) ** 2)
+    e = 0.06 + 0.88 * expit(np.outer(sd, x))
+    return float(prob @ (1 / (e * (1 - e))) @ prob)
+
+
+def width_truth(key, draw, extra):
+    """Population and conditional targets for paired, selected-model checks."""
+    from benchmarks.swarm_bench_v1.schema import OracleTruth
+
+    s, target, tau, propensity, base = _width_world(key, draw, extra)
+    n = s.n_ctx
+    query = slice(n, None)
+    variance = (
+        0.84**2
+        * {
+            "sparse": 0.72**2 + 0.6**2 + 0.35**2,
+            "dense": 1.0,
+            "product": 0.8**2 + 0.6**2,
+            "zero": 0.0,
+        }[key]
+    )
+    overlap = _overlap()
+    mu0, mu1 = base - tau / 2, base + tau / 2
+    truth = OracleTruth(
+        study_id=s.study_id,
+        tier="public",
+        regime=key,
+        outcome_type=s.outcome_type,
+        modality=s.modality,
+        n_ctx=n,
+        n_q=s.n_q,
+        mu0_q=mu0[query],
+        mu1_q=mu1[query],
+        cate_q=tau[query],
+        prop_q=propensity[query],
+        sigma0_sq_q=np.ones(s.n_q),
+        sigma1_sq_q=np.ones(s.n_q),
+        ate_pop=target,
+        ate_query=float(np.mean(tau[query])),
+        eif_var_pop=overlap + variance,
+        eif_se_n=math.sqrt((overlap + variance) / n),
+        kappa_ess=overlap / 4,
+        ess_n=4 * n / overlap,
+        is_null_cate=key == "zero",
+        is_exact_zero_effect=key == "zero",
+        metadata={
+            "true_prop_ctx": propensity[:n],
+            "true_y0_ctx": mu0[:n],
+            "true_y1_ctx": mu1[:n],
+            "true_cate_sd_ref": math.sqrt(variance),
+            "unsupported_q_mask": np.zeros(s.n_q, bool),
+        },
+    )
+    return s, truth
 
 
 def _public_draw(key, draw, extra=0):

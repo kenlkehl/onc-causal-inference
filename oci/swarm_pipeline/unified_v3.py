@@ -269,7 +269,7 @@ class _NeuralResolution:
     encoder_fingerprint: str | None = None
 
     def to_extra(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "neural_text_active": bool(self.active),
             "neural_model_path": self.model_path,
             "neural_weights_sha256": self.weights_sha256,
@@ -277,6 +277,26 @@ class _NeuralResolution:
             "neural_fallback_reason": self.fallback_reason,
             "neural_encoder_fingerprint": self.encoder_fingerprint,
         }
+        emb_obj = self.embedder if self.active else None
+        if emb_obj is not None:
+            result["neural_embedder_class"] = type(emb_obj).__name__
+            result["neural_note_pooling"] = getattr(emb_obj, "pooling", "splade_dual_max")
+            result["neural_chunk_pooling"] = getattr(emb_obj, "chunk_pooling", "max")
+            result["neural_patient_pooling"] = getattr(emb_obj, "patient_pooling", "max_rec_delta")
+            result["neural_max_length"] = getattr(emb_obj, "max_length", None)
+            result["neural_max_chunks_per_note"] = getattr(emb_obj, "max_chunks_per_note", None)
+            result["neural_chunk_overlap"] = getattr(emb_obj, "chunk_overlap", None)
+            if hasattr(emb_obj, "include_sparse_block"):
+                result["neural_include_sparse_block"] = bool(emb_obj.include_sparse_block)
+        else:
+            result["neural_embedder_class"] = None
+            result["neural_note_pooling"] = None
+            result["neural_chunk_pooling"] = None
+            result["neural_patient_pooling"] = None
+            result["neural_max_length"] = None
+            result["neural_max_chunks_per_note"] = None
+            result["neural_chunk_overlap"] = None
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -10368,6 +10388,9 @@ def _fit_outer_fold_universe(
         transported = ph_ref.transported
         phrase_basis = {
             "transfer_enabled": phrase_encoder is not None,
+            "balance_enabled": bool(use_phrase_balance),
+            "fitted": ph_ref.basis is not None,
+            "assignment_extra_columns": int(ph_ref.assignment_extra_columns),
             "width": 0 if ph_ref.basis is None else int(ph_ref.basis.shape[1]),
             "transported_validation": 0 if transported is None else int(transported[:n_va].sum()),
             "transported_query": 0 if transported is None else int(transported[n_va:].sum()),
@@ -14050,6 +14073,30 @@ class _OutsideInCausalPipelineBase:
             }
             if self._v35_enhanced:
                 pos_diag_extra["eta_clip_by_fold"] = list(fold_eta_clips)
+            if self._v35_enhanced:
+                # Preserve fitted activity even on a post-fit withholding.
+                # A missing candidate is distinct from an eligible one given
+                # zero ensemble weight. The terminal withheld rule is flat.
+                numeric_widths = fold_num_cols or [0] * K
+                pos_diag_extra["fold_activity"] = [
+                    {
+                        "numeric_columns": int(width),
+                        "e_phrase": r.prop_weights.get("e_phrase"),
+                        "m_phrase0": r.outcome_arm0_weights.get("m_phrase"),
+                        "m_phrase1": r.outcome_arm1_weights.get("m_phrase"),
+                        "sparse_score_r": (
+                            r.cate_weights.get("sparse_score_r", 0.0)
+                            if "sparse_score_r" in r.cate_experts_va else None
+                        ),
+                        "sparse_prior_r": (
+                            r.cate_weights.get("sparse_prior_r", 0.0)
+                            if "sparse_prior_r" in r.cate_experts_va else None
+                        ),
+                        "effect_attenuation": float(r.gamma_eb_in),
+                        "fallbacks": len(r.fallbacks),
+                    }
+                    for r, width in zip(fold_results, numeric_widths, strict=True)
+                ]
             if phrase_diagnostics:
                 pos_diag_extra["phrase_adjustment"] = phrase_diagnostics
             if joint_diag is not None:
@@ -14133,7 +14180,10 @@ class _OutsideInCausalPipelineBase:
                         "eta_clip": eta_clip_eff,
                         "selected_alpha": 0.0,
                         "cate_weights": {"null_anchor": 1.0},
-                        "fallbacks": [{"stage": "root", "candidate": "positivity", "reason": "treatment_positivity_violation"}],
+                        "fallbacks": [
+                            *all_fallbacks,
+                            {"stage": "root", "candidate": "positivity", "reason": "treatment_positivity_violation"},
+                        ],
                         **self._v32_extra_fields(
                             num_cache,
                             (),
@@ -14357,25 +14407,6 @@ class _OutsideInCausalPipelineBase:
                     "mu0_oof": (np.asarray(mu0_oof, dtype=np.float64) * out_scale).tolist(),
                     "mu1_oof": (np.asarray(mu1_oof, dtype=np.float64) * out_scale).tolist(),
                 }
-                emb_obj = neural_res.embedder if neural_res.active else None
-                if emb_obj is not None:
-                    v33_extra["neural_embedder_class"] = type(emb_obj).__name__
-                    v33_extra["neural_note_pooling"] = getattr(emb_obj, "pooling", "splade_dual_max")
-                    v33_extra["neural_chunk_pooling"] = getattr(emb_obj, "chunk_pooling", "max")
-                    v33_extra["neural_patient_pooling"] = getattr(emb_obj, "patient_pooling", "max_rec_delta")
-                    v33_extra["neural_max_length"] = getattr(emb_obj, "max_length", None)
-                    v33_extra["neural_max_chunks_per_note"] = getattr(emb_obj, "max_chunks_per_note", None)
-                    v33_extra["neural_chunk_overlap"] = getattr(emb_obj, "chunk_overlap", None)
-                    if hasattr(emb_obj, "include_sparse_block"):
-                        v33_extra["neural_include_sparse_block"] = bool(emb_obj.include_sparse_block)
-                else:
-                    v33_extra["neural_embedder_class"] = None
-                    v33_extra["neural_note_pooling"] = None
-                    v33_extra["neural_chunk_pooling"] = None
-                    v33_extra["neural_patient_pooling"] = None
-                    v33_extra["neural_max_length"] = None
-                    v33_extra["neural_max_chunks_per_note"] = None
-                    v33_extra["neural_chunk_overlap"] = None
                 if mil_cache is not None:
                     mil_actually_active = bool(mil_cache.active and any(c > 0 for c in fold_mil_cols))
                     mil_fb_reason = mil_cache.fallback_reason
