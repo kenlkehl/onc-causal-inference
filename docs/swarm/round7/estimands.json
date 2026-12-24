@@ -1,0 +1,101 @@
+{
+  "target_checks": {
+    "continuous": {
+      "swap_error": 0.0,
+      "score": 7.913627625764149e-16
+    },
+    "binary": {
+      "swap_error": 0.0,
+      "score": 2.104688198341529e-16
+    },
+    "rmst": {
+      "swap_error": 0.0,
+      "score": 3.667320528350817e-15
+    },
+    "infeasible_rmst": {
+      "score": 0.17965452939083335,
+      "psi1": 1.0
+    }
+  },
+  "continuous_units": {
+    "1.0": {
+      "ate": 0.5,
+      "ate_se_raw": 0.20100756305184242,
+      "se_eif_raw": 0.20100756305184242,
+      "ci_low": 0.10110703302999746,
+      "ci_high": 0.8988929669700025,
+      "df": 98.0
+    },
+    "1e-06": {
+      "ate": 0.5000000000000002,
+      "ate_se_raw": 1.0,
+      "se_eif_raw": 0.2010075630518424,
+      "ci_low": -2.2764451051977983,
+      "ci_high": 3.276445105197799,
+      "df": 4.0
+    }
+  },
+  "weight_mass": {
+    "5": {
+      "se": 0.05597170785495562,
+      "imbalance": -0.75
+    },
+    "10": {
+      "se": 0.11194341570991125,
+      "imbalance": -0.5
+    },
+    "20": {
+      "se": 0.2238868314198225,
+      "imbalance": 0.0
+    },
+    "40": {
+      "se": 0.447773662839645,
+      "imbalance": 1.0
+    }
+  },
+  "rare_outcome": {
+    "binary_1": {
+      "se": 0.011807775927441236,
+      "warning": true
+    },
+    "rmst_1": {
+      "se": 0.007062201265667243,
+      "warning": false
+    },
+    "binary_199": {
+      "se": 0.011807775927441288,
+      "warning": true
+    },
+    "rmst_199": {
+      "se": 0.011807775927441288,
+      "warning": true
+    }
+  },
+  "tied_rmst": {
+    "both": 0.7,
+    "event_only": 0.7000000000000004,
+    "censor_only": 0.7,
+    "neither": 0.8662500000000004
+  },
+  "empirical_bounds": "verified",
+  "diagnostic_checks": {
+    "pre_aipw": 0.9523809523809524,
+    "after_offset": 0.9523809523809524,
+    "previous_mmd_z": [
+      -0.8509241502894658,
+      -0.9759274680069212
+    ],
+    "mmd_z": [
+      -0.8509241502894658,
+      -0.8509241502894658
+    ]
+  },
+  "aggregation": "verified",
+  "rmst_fit_check": {
+    "ate": 0.001973662090966277,
+    "se": 0.05321149495121825,
+    "selected_alpha": 0.0,
+    "max_ate_interval_error": 2.3592239273284576e-16,
+    "max_query_error": 4.440892098500626e-16
+  }
+}
