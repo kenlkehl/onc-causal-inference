@@ -1,0 +1,17 @@
+manifest 6f4d18da4de3129fe0349d0b844c3fe273dc08a296c1c45cb72356dff18321c8
+matched sentence slots 144
+r7_dexterity {"ate_pop": 0.0, "eif_se_n": 0.02511244, "link_interactions": [1.23, 0.8, 0.0], "naive_bias_pop": 0.30572608, "scale": 1.0, "structured_only_bias_se": 10.33666598, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 0.0}
+r7_repletion {"ate_pop": 0.0, "eif_se_n": 0.09959862, "link_interactions": [0.0, 0.0, 0.0], "missing_fraction": 0.37765487, "naive_bias_pop": 1.52202705, "scale": 2.34490312, "structured_only_bias_se": 12.70583668, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 0.0}
+r7_endurance {"ate_pop": 8.9744427, "eif_se_n": 2.47690271, "link_interactions": [1.25, 12.0, 29.0], "naive_bias_pop": -35.89241592, "scale": 59.92700287, "structured_only_bias_se": -13.23741827, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 13.18032244}
+r7_jaw {"ate_pop": -0.00877088, "eif_se_n": 0.02802435, "link_interactions": [0.0, 0.0, 0.02683572], "naive_bias_pop": 0.13519767, "scale": 1.0, "structured_only_bias_se": 3.2386553, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 0.96443296}
+r7_transfers_shared {"ate_pop": -0.01054305, "eif_se_n": 0.02884078, "link_interactions": [0.2, 0.0, 0.92], "naive_bias_pop": 0.06723328, "scale": 1.0, "structured_only_bias_se": 1.43452695, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 8.23167955}
+r7_transfers_policy {"alternative_ates": [-0.11532652, 0.10278542], "ate_pop": -0.01054305, "bounds": [-0.11532652, 0.10278542], "eif_se_n": null, "link_interactions": [0.2, 0.0, 0.92], "naive_bias_pop": 0.06903066, "scale": 1.0, "target_unsupported_mass": 0.21811194, "z_robinson_1d_ref": null}
+r7_swallow_extended {"ate_pop": 0.97773395, "eif_se_n": 6.03405349, "link_interactions": [0.0, 0.0, 0.55], "naive_bias_pop": -18.50112322, "scale": 270.0, "structured_only_bias_se": -2.21672592, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 12.98230492}
+r7_swallow_limited {"alternative_ates": [-1.82432768, 3.98828441], "ate_pop": 0.97773395, "bounds": [-11.58889715, 15.34431597], "eif_se_n": null, "link_interactions": [0.0, 0.0, 0.55], "naive_bias_pop": -18.50112322, "scale": 270.0, "target_unsupported_mass": 0.24959404, "z_robinson_1d_ref": null}
+r7_panel_burden {"ate_pop": 0.0, "eif_se_n": 0.42357515, "naive_bias_pop": 4.04035292, "scale": 9.31043967, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 0.0}
+r7_panel_pattern {"ate_pop": -0.03882049, "eif_se_n": 0.02857328, "naive_bias_pop": 0.07514152, "scale": 1.0, "target_unsupported_mass": 0.0, "z_robinson_1d_ref": 10.19645173}
+R7 studies, development studies, reserved RNG states 50 18 450
+original 237f14f1d1d175a52c178547fbefe3afc6f371b645046fdb9d98228f96b4d5d0
+anonymous d6633f9be68fa223b8dcf1fcd5eb4e145646e5eb9be1b217c38891fd3aba05b0
+truth 7019a6784d385e4a654574e9d7dcbd03df8e9f010ea74a95f85e0791fbd8e441
+ordered anonymous bytes 54116b6aff8d76e804175083f1b81a7e87f69e472641ebf3c2066943727ab7b5
