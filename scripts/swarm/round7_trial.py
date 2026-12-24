@@ -332,13 +332,13 @@ def authorization(seal):
 
 
 def prepare(repo, work):
-    from scripts.swarm.round7_probes import validate_public
+    from scripts.swarm.round7_score import checked_probes
 
     revision = live_head(repo)
     sources = locked(repo, revision, check_runtime=True)
     # A public failure blocks promotion, never recording of the comparison.
     # Missing, corrupt or inapplicable public evidence must stop launch.
-    validate_public(json.loads((ROOT / DOC / "public/probes.json").read_bytes()))
+    checked_probes(json.loads((ROOT / DOC / "public/probes.json").read_bytes()))
     out = repo / EVIDENCE
     require(
         not out.exists() and not work.exists(),
