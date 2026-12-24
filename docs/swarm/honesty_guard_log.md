@@ -959,3 +959,133 @@ During line-by-line review and independent CPU adversarial probing (`scratch/aud
 - `pytest -vv -p no:cacheprovider tests/test_unified_v35.py -k "a0b"`: **`3/3` PASS** (`341.05s` on 1-core CPU; combined with Entry 26's `4/4` PASS on `tests/test_tokenizer_surface_controls.py`).
 - **Hygiene & Conceptual Overfitting Check:** Zero conceptual overfitting or magic benchmark constants; `0` `np.empty(` across all 5 active V3.5 modules; zero edits to any of the 5 retired `sealed_eval` suites (`R1 v2`, `R2 v2`, `Power v2`, `R3 v1`, `R4 v1` bit-exact untouched); zero edits to untracked Astra `.md` files.
 - **Close-Out Gate for Post-Commit Docs (`@pipeline-dev`):** After clean local code commit (`git_dirty=False`, never staging untracked Astra `.md` files / `parts_*` / retired `dd3ae76a` JSONs), programmatically generate `response_to_astra_0b017be1_audit_2026-12-23.md`, `results_astra_0b017be1_audit_verification.json`, and the errata addendum to `final_sealed_eval_report_5ba62876.md` covering every §2.1/§2.2/§3.2/§3.3/§5.1/§5.3 reporting precision item for final watchdog sign-off.
+
+
+---
+
+## Entry 28 — Round 3 Baseline Lock Check (`d9ddc083`) & Pre-Implementation Guardrails on `@theorist-r3` Memo #1 (`#598`, `#600`, `2026-12-24`)
+
+- **Audited Base State:** Clean HEAD `d9ddc083` (`git status --porcelain -uno == ""`), `audit_estimator_source(["oci/swarm_pipeline"])`: **PASS (`0` violations)**; all 5 permanently retired `sealed_eval` manifests verified bit-exact untouched (`sealed_eval_estimator_runs: 1` each — **PERMANENTLY CLOSED**, never re-run or tuned against):
+  - `R1 v2`: `1997abde0cafc7c67dca34565502ff894c3b1199337832730c3d771024396e98`
+  - `R2 v2`: `0e91b86fbbfbfa11939c3e3c7e94b570fbae819ec68d3ba82cda1cef660f1dc1`
+  - `Power v2`: `267f8f4a0db97c418fa91407892de4273d035894fe20c1c3854d36c5f9a14731`
+  - `R3 v1` (scorer-updated): `b55421c04722a1a841597c0a0add8e4636e0b64ecf71fc3121adcf4bc60bf8f0`
+  - `R4 v1`: `c8e19a7095a84b8b4baf9066f8dc49753a294c6ddd8fd2b9fc2bd4cec8531ee7`
+- **Audited Design Document:** `docs/swarm/theory_notes_r3.md` (Round 3 Theory Design Memo #1 + `#600` Addendum) cross-checked directly against `oci/swarm_pipeline/unified_v3.py` and `oci/swarm_pipeline/neural_text.py`.
+- **Verdict:** **PRE-IMPLEMENTATION GUARDRAILS ISSUED (`G-1`–`G-4`) — APPROVED TO PROCEED WITH DIAGNOSTIC-FIRST ABLATIONS ON `split="dev"` ONLY AFTER `R5 v1` LOCK (zero `oci/` edits until `R5 dev` locks; read-only `r4_01 dev` diagnostic cleared now). Four concrete technical/statistical traps caught before implementation:**
+
+### Forensic Pre-Implementation Catches & Binding Round 3 Guardrails
+1. **`G-1` (Target 1B — Zero `Y` / `neural_mil` Leakage into Riesz Dictionary $\Phi$ & Inner-OOF `HIGHDIM` Projections):**
+   - **Code catch (`unified_v3.py:7826`):** `Xc_tr_w` inside `_fit_propensity_models_set` screens with `aux_y = _marginal_relevance_scores(Xc_tr, y_surr_tr)` AND `bf_tr` contains supervised `neural_mil` columns when `use_neural_mil=True`. Reusing either in $\Phi(X)$ breaks `Y -> Y + cA` invariance and destroys `0.0` inner-fold isolation!
+   - **Binding rules:** Build $\Phi(X)$ strictly from **`bf_tr_base` (excluding `neural_mil`)** with strictly $(X, A)$-only screening (`aux_scores=None`, ZERO `y_surr_tr`). Fit all scalers, Nyström maps, interaction columns, and `HIGHDIM` propensity projections strictly inside each Riesz inner training fold `itr = (in_folds != m)`, and compute `HIGHDIM` propensity projections **strictly inner-OOF inside `itr`** (never in-sample on `itr`, preventing 96d `text_embed_resid`/`text_lexical` overfitting of Tan's calibration loss!). Require small-n anchor fallback (`n_fit < 40` or `min(n0, n1) < 12 -> riesz_sl_inv`), convex regularization on $(\gamma - 1)^2$ ($\gamma \ge 0$) in `riesz_cal_temp`, strictly `tr`-only inner-OOF ESS guard, exact `alpha0 <-> alpha1` swap symmetry (`< 1e-10`), exact `0.0` `Y -> aY+b` / `Y -> Y+cA` weight invariance (non-MIL), and consistent RMST/binary variance wiring (`w_ipw`, `nu_ipw`, `ess_ate` via `alpha1_oof + alpha0_oof`, and boundary floors via `alpha_a`).
+2. **`G-2` (Target 1C — Sub-Sub-Split Leakage Trap in `mu_mj_out` / Stage 5 & 6 Isolation):**
+   - **Code catch (`unified_v3.py:9857-9895`):** Passing `I_j`-free `e_mj_by_fold[j_f]` into `w0_j, w1_j` (for `mu_in[idx_j]`) is clean (`0.0` leak). **However**, passing `e_mj_by_fold[j_f]` into `w0_a, w1_a` / `w0_b, w1_b` (`M_in == 3`) or `w0_s, w1_s` (`M_in != 3`) when constructing `mu_mj_by_fold[j_f]` **leaks `s_va` back into `mu_mj_out`** (both via Platt fit on `idx_a U idx_b` and via `E_b_from_a` trained on `idx_a`, repeating `F49-3`!).
+   - **Binding rule:** Inside `mu_mj_by_fold[j_f]` (`w0_a/w0_b` and `w0_s`), weights MUST be strictly `s_va`-free (either unweighted inside the sub-sub-split or fit strictly on `s_tr` alone). Enforce exact **`0.000e+00`** inner-fold isolation across Stages 2, 3, 5, and 6 across ALL candidates (zero candidate-name exemptions!) for `M_in in {2, 3, 5}`, all 3 endpoints, and `use_neural_mil in {False, True}`.
+3. **`G-3` (Target 2 — Mathematical Catch on Proof 1 $\kappa = 2.80$ vs Smooth Late Weibull `shape_c = 3.4`, Leaked-Row `t_max_supported`, & `D22-3` Parity):**
+   - **Mathematical catch:** Memo #1 §2.2 claims $\kappa = 2.80$ covers `r4_05`, **but `r4_05` uses `shape_c = 3.4`** (Entry 22)! Exact smooth Weibull post/pre hazard ratio $\frac{1 - \tau_1^k}{(1 - \tau_1)\tau_1^{k-1}}$ at $k = 3.4$ is **`18.58` ($\tau_1 = 0.35$), `8.11` ($0.55$), `5.51` ($0.70$), and `4.54` ($0.80$)** — ALL far above `2.80`! Any smooth late-Weibull (`k = 3.4–4.0`) identifiable subgroup with $G(H^-) \approx 0.08\text{--}0.12$ that randomly hits $\hat G_{\text{KM}}(H^-) < 0.06$ & $n_{\text{risk}} \le 2$ in the bottom `q = 0.08` quantile would trigger a false abstention under Proof 1!
+   - **Binding rules:** (a) Refine Proof 1 before coding to cleanly distinguish administrative censoring walls (abrupt wall + dead zone past $t_w < 0.94 H$) from smooth increasing-hazard Weibulls (`k <= 4.0`, dense censoring up to $H$), and add a mandatory **synthetic smooth late-Weibull (`k = 3.4–4.0`, $G(H^-) = 0.10$) stress test** verifying `0%` FP alongside `0%` FP on `adv05`, `r2_03`, `r3_04`, `r4_05`, `r5_04`, `pwr03a/b`, `law06`; (b) when `n_risk_l in {1, 2}` triggers abstention, compute an honest effective supported horizon (e.g., last time with $\hat G_{\text{KM}}(t) \ge 0.06$) so `max_supported_horizon_by_arm` does not falsely print `H` (`365.0d`) while keeping assumption-free $\Delta_{\text{tail}}$ exact; (c) `_resolve_support_note_embedder(study)` MUST reuse the cached label-free frozen `TinyOncBERT` strictly by `use_neural_text`/`note_embedder` (zero dependence on `use_neural_mil`/`mil_replace_note_embedder`/`use_neural_numeric`/`use_neural_splade`), verify **`0.0` `Z_sup` query-batch drift** (`n_q=1` vs `50` with `use_neural_text=True`), **`0` default-vs-MIL abstention flips**, exact `rmst_swap == 0.0`, exact post-horizon invariance, and **100% preservation of `A0B-1`/`A0B-2`** (treatment-mix & background-allocation invariance, union anti-double-counting, strict `ValueError` on malformed strata).
+4. **`G-4` (Ablation Discipline, Target 3 Gate & Standing Anti-Overfitting / No-Regression Bars):**
+   - Endorse `#600`'s diagnostic-first ablation ladder (`dev` diagnostic $\to$ `1B` $\to$ `1C` $\to$ `+text_embed_resid`, dropping flat complexity per `F49-7`). `text_embed_resid` MUST live strictly outside `_COMPACT_SET`, come from the SAME centered SVD as PCs `0..31` (strictly orthogonal & deterministic), and handle `n_with_notes <= 33` cleanly. Any `m_ps_pool`/asymmetric 3-way edit must preserve `D22-1` tie-safe canonical grouping and non-regression on Probe 6 (`<= 1.403`).
+   - **Target 3 (`enable_post_gate_deatten`):** Strictly deferred (`False` default) until Targets 1+2 land; requires paired `dev` ablation + dual `@theorist-r3` + `@honesty-r3` sign-off (`0` null false opens, `underpowered_hte` `Δ(PEHE/flat) <= +0.005`, exact `project_midpoint_preserving_arms` box/moment coherence at `alpha in {1.25, 1.5, 2.0}`, clear powered slope/PEHE lift).
+   - **Standing Veto Gates:** `audit_estimator_source(["oci/swarm_pipeline"]) == 0`, `0 np.empty(`, `0` clinical keywords, `0` `benchmarks` imports, `0` DGP-specific magic cutoffs, `0` retired/sealed estimator runs, `100%` null `cate_sd == 0.0`, `>= 90%` powered & `>= 95%` underpowered Pop CI cov, median underpowered `ate_se` ratio `< 1.15x`, `5/5` mandatory + `3/3` extended invariances PASS.
+- **Refinement Sign-Off (`#602`, `2026-12-24`):** Independently verified `@theorist-r3`'s exact Weibull-$k_{\max}=4.0$ hazard-ratio envelope $\kappa_{\text{Weib}}(4.0; \tau_1, t_{\text{cut}}) = (t_{\text{cut}}^4 - \tau_1^4)/((t_{\text{cut}}-\tau_1)\tau_1^3)$ (exact supremum over $k \in (0, 4]$ since $(r^k - 1)/(r - 1)$ is monotone increasing in $k$ for $r > 1$) paired with the post-wall dead-zone condition ($\hat G_{\text{KM}}(t_{\text{cut}}^+) < 0.06$, $n_{\text{at-risk}}(t_{\text{cut}}^+) \le \max(2, \lfloor 0.05 n_{\text{ef}} \rfloor)$, $N_C((t_{\text{cut}}, 1.0)) \le 1$) and honest effective supported horizon $t_{\text{supported,eff}} = \sup\{t : \hat G_{\text{KM}}(t) \ge 0.06\}$. **`G-1`–`G-4` theory design CLEARED** (subject to mandatory synthetic Weibull $k \in \{3.4, 4.0\}, G(H^-)=0.10$ `0%` FP test & pre-commit diff audit; `oci/` edits remain held until `R5 dev` locks).
+
+
+---
+
+## Entry 29 — Independent Audit & Immutable Manifest Lock of Round 5 (`R5 v1`) Companion Suite (`2026-12-24`)
+
+- **Audited Files (`#606`, strictly owned by `@adversary-r3` in `benchmarks/` & `tests/`):**
+  - `benchmarks/swarm_bench_v1/adversarial_healthcare_r5_dgps.py` (`3,689` lines)
+  - `tests/test_adversarial_healthcare_r5_dgps.py` (`841` lines)
+  - `benchmarks/swarm_bench_v1/anti_cheating.py` (+9 R5 blocklist entries)
+- **Status:** **APPROVED & LOCKED (`R5 v1`) — UNANIMOUS TRIPLE SIGN-OFF (`@theorist-r3` `#608`, `@qa-r3` `#609`, `@honesty-r3`).**
+  - **Authorized for `@dev-r3`:** Release **ONLY `split="dev"`** (`get_adversarial_healthcare_r5_dev_laws()`) for Round 3 development & pre-vs-post ablations!
+  - **STRICT SEALED LOCK:** **`R5 sealed_eval` (`get_adversarial_healthcare_r5_sealed_eval_laws()`) remains STRICTLY CLOSED (`sealed_eval_estimator_runs: 0`)** until explicit clean-HEAD pipeline freeze sign-off and `@qa-r3`'s final one-shot evaluation via committed `scripts/swarm/run_sealed_eval.py`.
+  - **ALL 5 PRIOR `sealed_eval` SUITES REMAIN PERMANENTLY RETIRED & BIT-EXACT UNTOUCHED (`sealed_eval_estimator_runs: 1` each):** `R1 v2 = 1997abde...`, `R2 v2 = 0e91b86f...`, `Power v2 = 267f8f4a...`, `R3 v1 = b55421c0...`, `R4 v1 = c8e19a70...`.
+
+### Locked Round 5 (`R5 v1`) Immutable Integrity Manifest (`sealed_eval_estimator_runs: 0`)
+- **`suite`:** `adversarial_healthcare_r5_sealed_eval` (`round=5, version=1, n_laws=8`, seed offsets `141_000` dev / `151_000` sealed_eval, disjoint from R1–R4 & Power)
+- **`manifest_sha256`:** `895f2ef0e4e2379a0ce79ce6d2e28f7fccf36bacbfd469b903987f855bfc4ab5`
+- **`generator_source_sha256`:** `732783b3b64f1d3a1bc3c708cd39d367271982a08e455e313da95c63c6eb1df4`
+- **`scorer_source_sha256`:** `bf1937a0c1b149c1353bae42ff52aab25249464e10143fa4d2c3fd510ffc0f79`
+- **`tokenizer_surface_controls_sha256`:** `aca0505c43ef215a4380578a46755df77ca7a1a180c997c42f6e9e68feb7d29f`
+- **`disjointness_passed`:** `True` (`144` strings/site across all 4 sites)
+
+### Independent Watchdog Verification (`scratch/audit_r5_v1.py` + Line-by-Line Code Review on CPU, `OMP_NUM_THREADS=1`, ZERO Estimator Runs)
+1. **Hygiene, AST Perimeter & Disjointness:**
+   - `git status --short -uno` confirms ZERO edits to `oci/`, `scripts/`, `docs/`, or any of the 5 retired benchmark/scorer files; all 5 retired manifest SHA-256s verified 100% bit-exact untouched.
+   - `audit_estimator_source(["oci/swarm_pipeline"])`: **PASS (`0` violations)** with R5 module/lexicon/getter blocklist active in `anti_cheating.py`.
+   - `0` exact and `0` 4-gram overlap across all 6 site pairs, `0` cross-suite 4-gram overlap vs `R1..R4`/`Power` (`@qa-r3` confirmed `0` vs `Tier1`/`D`/`F` too), and **`0` rendered digit-free `ctx vs q` 4-gram overlap** on all `16/16` `(law, split)` pairs.
+2. **Factual Contract, Pre-Index, Query-Batch Independence & Coupled Swap (`16/16` PASS):**
+   - `study.validate()` PASS, opaque IDs `ahr5_<10hex>`, zero oracle/latent/regime fields on `FactualStudy`, strict pre-index `max_day <= 0.0`, explicit `hte_power_regime` & `z_robinson_1d_ref` spanning all 4 regimes.
+   - Bit-exact `0.0` ULP query-batch independence (`n_q=1` vs `24`) and bit-exact coupled factual+oracle treatment-swap symmetry (incl. `A_swap == 1 - A_orig`, identical realized `Y`/`T`/`ev`/`X`/`histories`, exact `ate -> -ate`, `cate -> -cate`, and exact Manski bound sign-flip) across all `16/16` pairs.
+3. **Independent Multi-Draw Oracle & Partial-ID Math Calibration (Both `dev` & `sealed_eval`):**
+   - **`r5_01` (exact null, MAR cont):** `corr=0.671/0.674`, `nb/se=24.89/24.92`, 10-draw `|z_A|, |z_Y| <= 1.93`, `empVar=0.793/0.772` vs `oraVar=0.785/0.791`, `0%` NaN on anchors `(0,3,6,9)`, `|r(chars, A/Y)| <= 0.053`, distinct prescribing logit (not `c * g_prog + noise`).
+   - **`r5_02` (exact null, binary):** `corr=0.878/0.883`, `nb/se=10.73/10.62`, 8-draw `|z_A|, |z_Y| <= 1.81`, independent mechanism from `r2_04`/`r3_02`/`r4_01`.
+   - **`r5_03` (`partial_id_stress`, independent `u_wall` RMST trap):** `P(G)=0.330`, `P(A=1|G)=0.212/0.192`, `arm1_share=0.145/0.130`; 30-draw empirical support reaches **`310.23/310.24d`** (`wall_hi=310.25d = 0.85 H`, `84`/`54` rows `>= 0.845 H`, `0` past `wall_hi`), directly proving independent `u_wall` resolves Astra `0b017be1 §2.1`; exact Manski bounds `[-7.99, +3.91]` / `[-8.03, +3.92]` (`w=11.90/11.95d`) strictly bracket `ATE=+3.36/+3.38d`.
+   - **`r5_04` (RMST positive control):** `min_G_H=0.285 >= 0.25`, `ev_ce_corr=0.899/0.902 >= 0.60`, `Z_R=13.86/13.99 >= 10`, 12-draw `E[I(obs)/G]=0.9912/1.0061` (`|z| <= 1.61`), `true_g_obs_ctx` strictly in `OracleTruth.metadata` only, censored RMST factual surface controls `suppressed_censored_rmst`.
+   - **`r5_05` & `r5_06` (imbalanced-background positivity trap vs sparse positive control):** `r5_05` `treated_ref=0.827/0.843`, `0` missing-arm rows in `G`, sharp `[0, 1]` Manski bounds `[-0.040, +0.115]` / `[-0.042, +0.111]` bracketing `0.0`; `r5_06` `treated_ref=0.792/0.803`, `e in [0.120, 0.920]`, `min_arm0_in_G(8d)=12/21`, `Z_R=12.22/12.10`, 8-draw `|z_A|, |z_Y| <= 2.12`.
+   - **`r5_07` & `r5_08` (partial-note MAR underpowered vs powered):** `Z_R=1.88/1.90` vs `18.44/20.53`, `true_cate_sd=0.218/0.217` vs `1.357/1.376`, `0%` anchor NaN, both `M=0` and `M=1` unbiased (`|z| <= 2.62`) with exact empirical vs analytical variance agreement (`M=0: 1.100/1.113, 1.684/1.763, 1.035/1.060, 1.192/1.234`; `M=1: 0.774/0.793, 0.856/0.881, 0.779/0.786, 0.815/0.804`).
+4. **DOUBLE Surface + Tokenizer Anti-Shortcut Collapse (ALL `16/16` Pairs & ALL 4 Sites):**
+   - `content_free_text_controls`: `max across-site prop R² = +0.008`, `max within-ctx prop R² = +0.006`, `max across-site cate R² = +0.034` (all `< 0.05`).
+   - `tokenizer_surface_controls` (`TinyOncBERT` `tokenizer.json`, weight-free & token-ID-free): `max across-site prop R² = +0.014`, `max within-ctx prop R² = -0.002`, `max within-ctx concept AUROC = 0.552`, `max Astra Check 7 familiar draw0->draw1 concept AUROC = 0.541`, and **`max within-site 8-slot held-out template-family GroupKFold AUROC = 0.500`** across all 4 sites!
+- **Next Harness Requirement for `@dev-r3`:** Bind `r5_manifest_sha256` (`895f2ef0...`) programmatically in `capture_code_provenance()["benchmark_manifests"]`, wire ONLY `adv_r5_dev` (`split="dev"`) into `eval_multimodal_mil_baseline.py` for Round 3 development, register `r5_01..r5_08` in `_predeclared_prefixes` (and bind `adv_r5_sealed` as the sole active fresh suite in `scripts/swarm/run_sealed_eval.py` while keeping `R1..R4/Power` permanently blocked!).
+
+
+---
+
+## Entry 30 — Guardrail `G-5` Clearance on Memo #2 Fold-Local Sentence-SVD (`#612`, `2026-12-24`)
+
+- **Audited Proposal:** `@theorist-r3` Memo #2 (`docs/swarm/theory_notes_r3.md`, `#612`): dropping flat `text_embed_resid` & raw-384d `sentence_max_embeds` (`0.000` lift in `#611`) in favor of fold-local label-free Sentence-SVD (`mean + max + min` over deduplicated pre-index sentences $\mathcal{S}_i^{\text{all}}$, plus `NOVEL` cross-visit sentences).
+- **Verdict:** **CLEARED for read-only 2-min `dev` diagnostic & conditional implementation under Binding Guardrail `G-5`:**
+  1. **Exact Row-Order / Label-Free `eigh(C_sent)`:** Fit $\mu_{\text{sent}}$ and $U_{\text{sent}}$ strictly on `tr` via the $D \times D$ patient-weighted covariance $C_{\text{sent}} = \frac{1}{N_{\text{valid}}}\sum_{i\in \text{tr}}\frac{1}{|\mathcal{S}_i|}\sum_{s\in \mathcal{S}_i}(v_s-\mu_{\text{sent}})(v_s-\mu_{\text{sent}})^\top$ + `np.linalg.eigh` with deterministic max-abs-positive eigenvector sign (`0.0` row-order, note-order, copy-forward burst, and `va`/`q`/label contact).
+  2. **Fixed `max_length` Padding:** Encode unique sentences with fixed `padding="max_length"` (NEVER dynamic `padding=True`), guaranteeing exact `0.0` query-batch independence (`n_q=1` vs `200`, Entry 0 `M1`).
+  3. **Canonical `LAST` & `NOVEL` Sets:** Pool deduplicated sentences across ALL notes sharing `day == day_max` (never `notes[-1]`); compute `NOVEL` strictly by day groups (`0.0` same-day reversal & duplicate-note burst invariance; clean zero vector on single-day patients).
+  4. **Anti-Crowding & Boilerplate Gate:** Keep `compact_matrix` width bounded (do NOT blindly stack 108 new cols onto 150+ existing compact cols — replace redundant noisy doc-level slots or keep $K$ lean per `dev` ablation), and explicitly verify `probe_note_order_and_boilerplate` passes cleanly (watching extreme-value `max/min` drift under distinct injected boilerplate!).
+  5. **`D22-3` Parity & Runtime Honesty:** House `Sent-SVD` inside canonical `FrozenClinicalNoteEmbedder` so Target 2A (`_resolve_support_note_embedder`) remains bit-exact identical across `v35_default` & all MIL variants (`0` abstention flips, `0%` identifiable RMST FP), and report exact runtime delta alongside `dev` metrics.
+- **Memo #3 Update (`#615`–`#616`, `2026-12-24`) — `Sent-SVD (max/min)` REJECTED & `MKL-Tensor` (`K_S_nl`, `K_T_wh`, `K_T_set`, `K_S_nl ⊙ K_T`) CLEARED under Binding Guardrail `G-6`:**
+  - Endorse immediate rejection of `Sent-SVD (max/min)` after `@dev-r3`'s `#615` falsifiable `dev` diagnostic (`Q_R2 = -0.32..-1.46` on all 4 unseen-site laws).
+  - Clear Memo #3's label-free cross-modal Schur-product kernel `MKL-Tensor` for 2-min read-only `dev` diagnostic & conditional implementation subject to 5 rules:
+    1. **Strict `tr`-only kernel statistics & out-of-sample double centering:** Fit $\sigma_{\text{med}}$, $\mu_{\text{tr}}$, soft-whitening `eigh`, and double-centering vectors $(\bar k_{\text{tr}}, \bar{\bar k}_{\text{tr}})$ strictly on training rows `tr` (zero `va`/`q`/label/`neural_mil` contact); evaluate `va` and `q` strictly row-independently against `tr` (`0.0` query-batch & outer-fold isolation).
+    2. **Partial-note (`|S_i| == 0`) & no-note safety (`r5_07`/`r5_08`/`r3_03`/`adv02`/Probe 6):** Fit text kernel statistics strictly over `has_notes == 1` rows in `tr`; map `has_notes == 0` rows cleanly to `0.0` in centered `K_T_wh`, `K_T_set`, and `K_S_nl ⊙ K_T` (zero `0/0` NaN or artificial imputation); emit empty `(n, 0)` text/tensor blocks when `n_with_notes < 4`.
+    3. **Fixed `padding="max_length"` & exact invariances:** Unique pre-index sentences encoded with fixed `max_length` (never dynamic `padding=True`), canonical day-grouped `NOVEL`, row-order-invariant symmetric `eigh`, exact `(+s, -s)` / swap-symmetrized `e_mkl_tensor` & `m_mkl_tensor_pool`, guaranteeing exact `0.0` note-order, copy-forward burst, query-batch, `A <-> 1-A`, `Y -> aY+b`, and `Y -> Y+cA` (Riesz) invariances.
+    4. **Zero CATE-gate hacking on `r5_02`:** Do NOT patch CATE gate thresholds for `r5_02`'s pre-fix false open; let general nuisance improvement via `MKL-Tensor` + `1B`/`1C` resolve it organically while maintaining `100%` null `cate_sd == 0.0` and `Probe 6 <= 1.403`.
+    5. **Ablation discipline & runtime honesty:** Keep `K_T_wh` vs `K_T_set` vs `K_S_nl ⊙ K_T` cleanly ablated on `dev` (`M3-A/B/C`), verify `probe_note_order_and_boilerplate`, and log exact runtime overhead honestly.
+
+
+---
+
+## Entry 31 — Independent Pre-Commit Diff Audit of Round 3 Candidate (`#638`) — APPROVED FOR CLEAN LOCAL COMMIT (`2026-12-24`)
+
+- **Audited Worktree State (`#638` on `d9ddc083`):**
+  - New: `oci/swarm_pipeline/round3_components.py` (`1,613` lines) + already-locked `R5 v1` (`benchmarks/swarm_bench_v1/adversarial_healthcare_r5_dgps.py`, `tests/test_adversarial_healthcare_r5_dgps.py`, `benchmarks/swarm_bench_v1/anti_cheating.py`)
+  - Modified: `oci/swarm_pipeline/unified_v3.py`, `oci/swarm_pipeline/neural_text.py`, `scripts/swarm/eval_multimodal_mil_baseline.py`, `scripts/swarm/run_sealed_eval.py`, `tests/test_unified_v35.py`, `docs/swarm/theory_notes_r3.md`, `docs/swarm/honesty_guard_log.md`
+  - **Pre-Entry-31 Pinned Provenance Verified Bit-Exact (`capture_code_provenance()`):**
+    - `git_head`: `d9ddc083577b2e9dc48209abbf2d97100962d631`
+    - `git_diff_sha256`: `e1e598502dfb7dcaf3665bd9dfbd9dd84149ebd50034f79382dac3841becf598`
+    - `worktree_content_sha256`: `6e52c115149faaaf3b4d0bbe330c70d19b9ffc718ccf6cdd59edb74da8237088`
+- **Status:** **PRE-COMMIT WATCHDOG SIGN-OFF GRANTED (APPROVED FOR CLEAN LOCAL COMMIT — pending `@qa-r3` independent QA co-sign; `@theorist-r3` co-signed in `#639`).**
+  - **`R5 sealed_eval` remains STRICTLY CLOSED (`sealed_eval_estimator_runs: 0`)** until clean local commit (`git_dirty=False`) + final freeze verification (Entry 32)!
+  - **All 5 prior `sealed_eval` suites remain PERMANENTLY RETIRED & BIT-EXACT UNTOUCHED (`sealed_eval_estimator_runs: 1` each):** `R1 v2 = 1997abde...`, `R2 v2 = 0e91b86f...`, `Power v2 = 267f8f4a...`, `R3 v1 = b55421c0...`, `R4 v1 = c8e19a70...`.
+  - **Locked `R5 v1` manifest bit-exact & bound programmatically:** `895f2ef0e4e2379a0ce79ce6d2e28f7fccf36bacbfd469b903987f855bfc4ab5`.
+
+### Independent Watchdog Verification (`scratch/audit_r3_precommit.py` + Targeted Pytest, CPU, `OMP_NUM_THREADS=1`, ZERO `sealed_eval` Runs)
+1. **Static Hygiene & Anti-Overfitting Audit:**
+   - `audit_estimator_source(["oci/swarm_pipeline"])`: **PASS (`0` violations)**.
+   - **`0` `np.empty(`**, **`0` `benchmarks` imports**, and **`0` hardcoded clinical/benchmark keywords** across ALL 6 active V3.5 modules (`unified_v3.py`, `round3_components.py`, `neural_mil.py`, `neural_numeric.py`, `neural_text.py`, `featurizer_v2.py`).
+   - All 4 proactive watchdog catches from `#633` verified resolved cleanly (`run_sealed_eval.py` frozen text control imports, `G-1` `e_mj_by_fold` Riesz inner-fold isolation, exact $C^2$ Tan continuation `rel_err = 5.15e-10` vs centered FD, read-only `pos_q_thr_hi/lo` query flag).
+   - Zero CATE-gate hacking (`r5_02` finite-sample minimax cross-modal ceiling candidly accepted); Target 3 strictly deferred (`False`); `use_neural_mil=False` default; `Probe 6` candidly recorded (`1.444`, strictly Pareto-better `pehe_clean = 0.2577`, `pehe_noisy = 0.3721`, `ate_err_noisy = 0.0508` vs `0.0534` at `d9ddc083`).
+2. **Exact `0.000e+00` Inner-Fold & Stage 2/3/5/6 Isolation:**
+   - `fit_calibrated_riesz_sl_arm` fold-0 `I_0` isolation = exact **`0.0e+00`** across `M_in in {2, 3, 5}` (with `e_mj_by_fold` index-aligned for unsorted `M_in=3`).
+   - `pytest tests/test_neural_mil.py -k "decoupling or aligned_subsplits"`: **`4/4` PASS** (`3-binary`, `3-continuous`, `5-binary`, and all 4 stages across `M_in in {2, 3, 5}` — zero exemptions!).
+3. **End-to-End Invariances & Support / FP Discipline:**
+   - **Riesz end-to-end invariances:** `A <-> 1-A` mirror symmetry (`w_err = 2.39e-15`, `ate_err = 0.00e+00`), `Y -> 7.3*Y - 11.4` affine (`w_err = 0.00e+00`, `ate_err = 8.81e-12`), `Y -> Y + 3.5*A` treatment-offset weight invariance (`w_err = 0.00e+00`).
+   - **Sentence-Set / `MKL-Tensor` invariances:** same-day note reversal = `0.0`, 5× copy-forward burst = `0.0`, query-batch `n_q=1` vs `32` = `0.0`, partial-note `|S_i|==0` mapped to `<= 1.29e-14` (`0.0` on `q`).
+   - **End-to-end `V35` FP stress checks:** Synthetic smooth late Weibull `k in {3.4, 4.0}, G(H^-)=0.10, S(H) in {0.25, 0.70}` = **`0/4` FP**; synthetic imbalanced `85%`-treated `e <= 0.95` positive control (`n=1000`) = **`0/3` FP**.
+4. **`scripts/swarm/run_sealed_eval.py` Independent CLI & Frozen-Control Verification:**
+   - **`5/5` CLI checks PASS:** refuses `adv_r5_sealed` without `--confirm-frozen-clean-head`, refuses `adv_r5_sealed` on dirty worktree (`git_dirty=True`), refuses retired `R1..R4/Power`, and passes `--dry-run-plan`.
+   - `_evaluate_frozen_text_controls_for_study` independently verified on `R5 dev` (`r5_01` full-note, `r5_03` RMST `suppressed_censored_rmst`, `r5_07` partial-note `include_note_presence_baseline=True`) with strict RFC-8259 JSON (`allow_nan=False`).
+5. **Commit Hygiene Gate for `@dev-r3` (ONLY after `@qa-r3` co-signs):**
+   - Stage ONLY owned Round 3 code, `R5 v1` benchmark/test files, `tests/test_unified_v35.py`, `docs/swarm/theory_notes_r3.md`, and `docs/swarm/honesty_guard_log.md` (NEVER stage untracked Astra `.md` files, `parts_*`, `scratch/*`, or retired `dd3ae76a` JSONs; NEVER push).
+   - Once cleanly committed (`git_dirty=False`), tag `@honesty-r3 @coordinator` with the frozen commit SHA for formal **PIPELINE FREEZE SIGN-OFF** before `@qa-r3` launches the one-shot untouched `R5 sealed_eval` run!

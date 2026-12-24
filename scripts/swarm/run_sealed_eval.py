@@ -62,6 +62,53 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
     }
 )
 
+# Sole active untouched fresh sealed suite for Round 3 one-shot post-freeze evaluation (R5 v1)
+ACTIVE_FRESH_SEALED_SUITES: frozenset[str] = frozenset({"adv_r5_sealed"})
+
+
+def _load_active_sealed_suite_laws(suite_name: str) -> list[Any]:
+    if suite_name == "adv_r5_sealed":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
+            get_adversarial_healthcare_r5_sealed_eval_laws,
+        )
+
+        return list(get_adversarial_healthcare_r5_sealed_eval_laws())
+    raise ValueError(
+        f"Unknown active sealed suite {suite_name!r}; expected one of {sorted(ACTIVE_FRESH_SEALED_SUITES)}"
+    )
+
+
+def _evaluate_frozen_text_controls_for_study(study: FactualStudy, truth: Any, *, law_id: str, draw_idx: int) -> dict[str, Any]:
+    """Run BOTH content_free_text_controls and tokenizer_surface_controls on a note-bearing study."""
+    from benchmarks.swarm_bench_v1.content_free_text_controls import evaluate_content_free_surface_controls
+    from benchmarks.swarm_bench_v1.tokenizer_surface_controls import evaluate_tokenizer_surface_controls
+
+    has_partial_notes = bool(
+        study.histories_ctx is not None
+        and any(len(h.notes) == 0 for h in study.histories_ctx)
+    )
+    cf = evaluate_content_free_surface_controls(
+        study,
+        truth,
+        include_note_presence_baseline=has_partial_notes,
+        include_within_ctx_oof=True,
+    )
+    ts = evaluate_tokenizer_surface_controls(
+        study,
+        truth,
+        include_note_presence_baseline=has_partial_notes,
+        include_within_ctx_oof=True,
+    )
+    return _sanitize_json(
+        {
+            "study_id": study.study_id,
+            "law_id": str(law_id),
+            "draw_idx": int(draw_idx),
+            "content_free_text_controls": cf,
+            "tokenizer_surface_controls": ts,
+        }
+    )
+
 
 def compute_unconditional_mil_weight_summary(rec: Mapping[str, Any]) -> dict[str, Any]:
     """Compute MIL weight summary preserving explicit 0.0 for eligible MIL stacks and None for non-MIL/ineligible stacks."""
@@ -287,6 +334,8 @@ def run_laws_shard(
     worker_concurrency_slot: int = 0,
     total_concurrent_workers_on_device: int = 1,
     allow_retired_regression_only: bool = False,
+    include_text_controls: bool = False,
+    variants_override: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute one auditable shard with UTC start/stop timing, concurrency metadata, and optional `.npz` export."""
     if suite_name in RETIRED_CONSUMED_SEALED_SUITES and not allow_retired_regression_only:
@@ -300,12 +349,23 @@ def run_laws_shard(
     t_shard0 = time.perf_counter()
     records: list[dict[str, Any]] = []
     pred_artifacts: list[dict[str, Any]] = []
+    text_controls: list[dict[str, Any]] = []
 
     for law in laws:
         for d in range(int(n_draws)):
             study, truth = law.sample_draw(d)
             has_notes = _study_has_ctx_notes(study)
-            variants = _planned_variants_for_study(has_notes)
+            if include_text_controls and has_notes:
+                text_controls.append(
+                    _evaluate_frozen_text_controls_for_study(
+                        study, truth, law_id=getattr(law, "law_id", study.study_id), draw_idx=int(d)
+                    )
+                )
+            variants = (
+                tuple(variants_override)
+                if variants_override is not None
+                else _planned_variants_for_study(has_notes)
+            )
             for v in variants:
                 est, cfg = _build_estimator(v, mil_inner_folds=mil_inner_folds, n_fold_jobs=5)
                 mname = _method_name_for_variant(v, mil_inner_folds=mil_inner_folds)
@@ -365,6 +425,7 @@ def run_laws_shard(
             "wall_time_sec": shard_wall_sec,
             "code_provenance": prov,
             "prediction_artifacts": pred_artifacts,
+            "frozen_text_controls": text_controls,
             "hte_power_regime_summary": summarize_by_hte_power_regime(records),
             "records": records,
         }
@@ -379,6 +440,7 @@ def merge_sealed_shards(
 ) -> dict[str, Any]:
     """Strictly validate provenance, keys, digests, payloads, and optional `.npz` predictions before merging shards."""
     all_records: list[dict[str, Any]] = []
+    all_text_controls: list[dict[str, Any]] = []
     shards_meta: list[dict[str, Any]] = []
     starts: list[datetime] = []
     ends: list[datetime] = []
@@ -421,6 +483,7 @@ def merge_sealed_shards(
             study_digests[sk] = dig
             payload_errors.extend(_validate_record_payload(r, context=f"{rk} in {sp.name}"))
             all_records.append(r)
+        all_text_controls.extend(d.get("frozen_text_controls", []))
 
         if predictions_dir is not None:
             for art in d.get("prediction_artifacts", []):
@@ -482,6 +545,7 @@ def merge_sealed_shards(
             ),
             "code_provenance": provs[0],
             "shards": shards_meta,
+            "frozen_text_controls": all_text_controls,
             "hte_power_regime_summary": summarize_by_hte_power_regime(all_records),
             "n_records": len(all_records),
             "records": all_records,
@@ -493,11 +557,26 @@ def merge_sealed_shards(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Auditable Sealed Evaluation Driver & Plan Verifier (A0B-6).")
+    parser = argparse.ArgumentParser(description="Auditable Sealed Evaluation Driver & Plan Verifier (A0B-6 / R5).")
     parser.add_argument("--dry-run-plan", action="store_true", help="Print provenance & retired-suite guard without running.")
     parser.add_argument("--suite", type=str, default=None)
     parser.add_argument("--allow-retired-regression-only", action="store_true")
+    parser.add_argument(
+        "--confirm-frozen-clean-head",
+        action="store_true",
+        help="Required explicit confirmation to execute an active untouched sealed_eval suite on clean frozen HEAD.",
+    )
+    parser.add_argument("--shard-idx", type=int, default=0)
+    parser.add_argument("--n-shards", type=int, default=1)
+    parser.add_argument("--n-draws", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--mil-inner-folds", type=int, default=3)
+    parser.add_argument("--save-predictions-dir", type=Path, default=None)
+    parser.add_argument("--worker-concurrency-slot", type=int, default=0)
+    parser.add_argument("--total-concurrent-workers-on-device", type=int, default=1)
+    parser.add_argument("--include-text-controls", action="store_true")
     parser.add_argument("--merge", nargs="+", type=Path, default=None)
+    parser.add_argument("--predictions-dir", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -506,6 +585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "schema_version": "auditable_sealed_eval_plan_v2",
                 "plan_version": _STANDARD_PLAN_VERSION,
+                "active_fresh_sealed_suites": sorted(ACTIVE_FRESH_SEALED_SUITES),
                 "retired_consumed_sealed_suites": sorted(RETIRED_CONSUMED_SEALED_SUITES),
                 "code_provenance": capture_code_provenance(),
             }
@@ -516,7 +596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.merge:
         if args.json_out is None:
             raise SystemExit("--json-out is required with --merge")
-        merge_sealed_shards(args.merge, args.json_out)
+        merge_sealed_shards(args.merge, args.json_out, predictions_dir=args.predictions_dir)
         return 0
 
     if args.suite in RETIRED_CONSUMED_SEALED_SUITES and not args.allow_retired_regression_only:
@@ -524,7 +604,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"ERROR: Suite {args.suite!r} is permanently retired from blind evaluation. "
             "Do not re-run on consumed sealed_eval splits."
         )
-    raise SystemExit("Pass --dry-run-plan or --merge <shards...> --json-out <path>.")
+    if args.suite in ACTIVE_FRESH_SEALED_SUITES:
+        if not args.confirm_frozen_clean_head:
+            raise SystemExit(
+                f"ERROR: Refusing to run active untouched sealed suite {args.suite!r} without "
+                "--confirm-frozen-clean-head (one-shot post-freeze execution only)."
+            )
+        prov_now = capture_code_provenance()
+        if bool(prov_now.get("git_dirty", True)):
+            raise SystemExit(
+                f"ERROR: Refusing to run active untouched sealed suite {args.suite!r} on dirty worktree "
+                f"(git_dirty=True, modified={prov_now.get('git_modified_count')}). Commit cleanly first."
+            )
+        if args.json_out is None:
+            raise SystemExit("--json-out is required when running a sealed shard")
+        all_laws = _load_active_sealed_suite_laws(args.suite)
+        shard_laws = [
+            law for idx, law in enumerate(all_laws) if idx % max(1, int(args.n_shards)) == int(args.shard_idx)
+        ]
+        res = run_laws_shard(
+            args.suite,
+            shard_laws,
+            seed=int(args.seed),
+            mil_inner_folds=int(args.mil_inner_folds),
+            n_draws=int(args.n_draws),
+            save_predictions_dir=args.save_predictions_dir,
+            worker_concurrency_slot=int(args.worker_concurrency_slot),
+            total_concurrent_workers_on_device=int(args.total_concurrent_workers_on_device),
+            include_text_controls=bool(args.include_text_controls),
+        )
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        return 0
+    raise SystemExit("Pass --dry-run-plan, --suite adv_r5_sealed --confirm-frozen-clean-head, or --merge <shards...> --json-out <path>.")
 
 
 if __name__ == "__main__":

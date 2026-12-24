@@ -153,6 +153,16 @@ def capture_code_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         manifests["r4_scorer_sha256"] = m4.get("scorer_source_sha256")
     except Exception:
         manifests["r4_manifest_sha256"] = None
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import compute_r5_sealed_eval_manifest
+
+        m5 = compute_r5_sealed_eval_manifest()
+        manifests["r5_manifest_sha256"] = m5.get("manifest_sha256")
+        manifests["r5_generator_sha256"] = m5.get("generator_source_sha256")
+        manifests["r5_scorer_sha256"] = m5.get("scorer_source_sha256")
+        manifests["r5_tokenizer_surface_controls_sha256"] = m5.get("tokenizer_surface_controls_sha256")
+    except Exception:
+        manifests["r5_manifest_sha256"] = None
 
     # Bind local clinical encoder weights & tokenizer digests
     encoder_prov: dict[str, Any] = {}
@@ -569,6 +579,14 @@ def _extract_record(
                 "r4_03": "adequately_powered_hte",
                 "r4_04": "partial_id_stress",
                 "r4_05": "adequately_powered_hte",
+                "r5_01": "null",
+                "r5_02": "null",
+                "r5_03": "partial_id_stress",
+                "r5_04": "adequately_powered_hte",
+                "r5_05": "partial_id_stress",
+                "r5_06": "adequately_powered_hte",
+                "r5_07": "underpowered_hte",
+                "r5_08": "adequately_powered_hte",
             }
             lid_probe = str((extra_meta or {}).get("law_id") or study.study_id).lower()
             for pfx, reg_lbl in _predeclared_prefixes.items():
@@ -637,6 +655,7 @@ def _extract_record(
         "query_cate_mean_bias": query_cate_mean_bias,
         "het_skill": het_skill,
         "cate_r2": cate_r2,
+        "cate_cal_slope": None if abstained else scored.get("cate_cal_slope"),
         "qini_ratio": qini_ratio,
         "autoc_ratio": autoc_ratio,
         "pred_cate_sd": pred_cate_sd,
@@ -726,6 +745,7 @@ _KNOWN_STANDARD_SUITES = (
     "adv_power_dev",
     "adv_r3_dev",
     "adv_r4_dev",
+    "adv_r5_dev",
 )
 
 
@@ -1109,6 +1129,21 @@ def run_adv_r4_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) ->
     )
 
 
+def run_adv_r5_dev(seed: int = 0, mil_inner_folds: int = 3, n_draws: int = 2) -> dict[str, Any]:
+    """Evaluate strictly DEV split of Round 5 Fresh Locked Suite (NEVER sealed_eval!)."""
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
+        get_adversarial_healthcare_r5_dev_laws,
+    )
+
+    return _run_adv_dev_laws(
+        "adv_r5_dev",
+        get_adversarial_healthcare_r5_dev_laws(),
+        seed=seed,
+        mil_inner_folds=mil_inner_folds,
+        n_draws=n_draws,
+    )
+
+
 _CANONICAL_DIGEST_CACHE: dict[tuple[str, int, int, int, int], dict[tuple[str, int, str], str]] = {}
 _CANONICAL_TRUTH_CACHE: dict[tuple[str, int, int, int, int], dict[tuple[str, int, str], dict[str, Any]]] = {}
 
@@ -1299,6 +1334,20 @@ def build_expected_roster_and_digests_for_suite(
         )
 
         for law in get_adversarial_healthcare_r4_dev_laws():
+            for d in range(int(n_draws)):
+                st, tr = law.sample_draw(d)
+                if include_digests_compute:
+                    digests[(st.study_id, int(seed), suite)] = st.input_digest()
+                    truth_map[(st.study_id, int(seed), suite)] = _truth_check_entry(st, tr)
+                ms = note_methods if _study_has_ctx_notes(st) else nonote_methods
+                for m in ms:
+                    keys.append((st.study_id, m, int(seed), suite))
+    elif suite == "adv_r5_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
+            get_adversarial_healthcare_r5_dev_laws,
+        )
+
+        for law in get_adversarial_healthcare_r5_dev_laws():
             for d in range(int(n_draws)):
                 st, tr = law.sample_draw(d)
                 if include_digests_compute:
@@ -2028,6 +2077,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_adv_r3_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
     elif args.suite == "adv_r4_dev":
         res = run_adv_r4_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
+    elif args.suite == "adv_r5_dev":
+        res = run_adv_r5_dev(seed=args.seed, mil_inner_folds=args.mil_inner_folds, n_draws=args.n_draws)
     else:
         raise SystemExit("Must pass either --suite or --merge")
 

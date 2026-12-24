@@ -111,6 +111,7 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 # key = sha256(encoder_fingerprint + "\x00" + canonical_text) -> (unit_emb_fp32, raw_norm_float)
 _GLOBAL_CACHE_LOCK = threading.Lock()
 _GLOBAL_NOTE_CACHE: OrderedDict[str, tuple[np.ndarray, float]] = OrderedDict()
+_HF_FROZEN_MODEL_CACHE: dict[tuple[str, str, str], tuple[Any, Any]] = {}
 _GLOBAL_CACHE_HITS = 0
 _GLOBAL_CACHE_MISSES = 0
 
@@ -120,6 +121,7 @@ def clear_global_note_cache() -> None:
     global _GLOBAL_CACHE_HITS, _GLOBAL_CACHE_MISSES
     with _GLOBAL_CACHE_LOCK:
         _GLOBAL_NOTE_CACHE.clear()
+        _HF_FROZEN_MODEL_CACHE.clear()
         _GLOBAL_CACHE_HITS = 0
         _GLOBAL_CACHE_MISSES = 0
 
@@ -823,24 +825,39 @@ class FrozenClinicalNoteEmbedder:
         dev, amp_dtype, use_cuda = self._resolve_torch_device_and_dtype(torch)
 
         t_load0 = time.perf_counter()
-        tok = AutoTokenizer.from_pretrained(self.model_name_or_path, local_files_only=True)
-        load_kwargs: dict[str, Any] = {"local_files_only": True}
-        if use_cuda and amp_dtype != torch.float32:
-            load_kwargs["dtype"] = amp_dtype
-        try:
-            model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
-        except TypeError:
-            if "dtype" in load_kwargs:
-                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
-            model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
-        model.eval()
+        cache_mkey = (str(self.model_name_or_path), str(dev), str(amp_dtype))
+        cached_mt = None
+        if not self.release_model_after_encode:
+            with _GLOBAL_CACHE_LOCK:
+                cached_mt = _HF_FROZEN_MODEL_CACHE.get(cache_mkey)
+        if cached_mt is not None:
+            tok, model = cached_mt
+            if use_cuda:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(dev)
+                model.to(dev)
+        else:
+            tok = AutoTokenizer.from_pretrained(self.model_name_or_path, local_files_only=True)
+            load_kwargs: dict[str, Any] = {"local_files_only": True}
+            if use_cuda and amp_dtype != torch.float32:
+                load_kwargs["dtype"] = amp_dtype
+            try:
+                model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
+            except TypeError:
+                if "dtype" in load_kwargs:
+                    load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+                model = AutoModel.from_pretrained(self.model_name_or_path, **load_kwargs)
+            model.eval()
 
-        if use_cuda:
-            torch.cuda.init()
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(dev)
+            if use_cuda:
+                torch.cuda.init()
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(dev)
 
-        model.to(dev)
+            model.to(dev)
+            if not self.release_model_after_encode:
+                with _GLOBAL_CACHE_LOCK:
+                    _HF_FROZEN_MODEL_CACHE[cache_mkey] = (tok, model)
         t_load = time.perf_counter() - t_load0
 
         max_pos = int(getattr(model.config, "max_position_embeddings", 512) or 512)
@@ -999,6 +1016,9 @@ class FrozenClinicalNoteEmbedder:
                 gc.collect()
                 if use_cuda:
                     torch.cuda.empty_cache()
+            elif use_cuda:
+                model.to("cpu")
+                torch.cuda.empty_cache()
 
         # Chunk pooling back to per-note unit embeddings + mean raw norm
         n_notes = len(missing_texts)

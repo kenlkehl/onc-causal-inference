@@ -2464,6 +2464,294 @@ def test_v35_astra_0b017be1_a0b3_a0b4_a0b6_explicit_zero_weights_merge_checks_an
         rse.merge_sealed_shards([sh1, sh2], out_sh)
 
 
+def test_v35_round3_target1b_riesz_invariances_c2_and_inner_isolation() -> None:
+    """Round 3 Target 1B: C^2 Tan gradient check, swap symmetry, small-n fallback, Y-invariance & G-1 isolation."""
+    from oci.swarm_pipeline import round3_components as r3c
+    from oci.swarm_pipeline.unified_v3 import _marginal_relevance_scores, _solve_simplex_slsqp
+
+    # 1. Exact C^2 continuation analytical vs numerical gradient across u_max boundary
+    u_max = float(np.log(49.0))
+    for u_val in (-15.0, -1.0, 0.0, u_max - 1e-4, u_max, u_max + 1e-4, u_max + 2.0, 20.0):
+        eps = 1e-6
+        u = np.array([u_val], dtype=np.float64)
+        _, d0 = r3c._tan_c2_exp_and_deriv(u, u_max)
+        vp, _ = r3c._tan_c2_exp_and_deriv(u + eps, u_max)
+        vm, _ = r3c._tan_c2_exp_and_deriv(u - eps, u_max)
+        fd = float((vp[0] - vm[0]) / (2.0 * eps))
+        assert abs(float(d0[0]) - fd) / max(abs(float(d0[0])), 1.0) < 1e-6
+
+    # 2. Small-n anchor fallback (n < 40 -> pure riesz_sl_inv)
+    rng = np.random.default_rng(311)
+    Xs = rng.normal(size=(30, 4))
+    As = (rng.random(30) < 0.5).astype(np.float64)
+    es = np.clip(expit(0.5 * Xs[:, 0]), 0.05, 0.95)
+    f_s = np.arange(30) % 3
+    a_va_s, _, w_s, _ = r3c.fit_calibrated_riesz_sl_arm(
+        Xs, Xs[:6], es, es[:6], As, f_s, eta_clip=0.02,
+        solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert w_s["riesz_sl_inv"] == 1.0 and np.all(np.isfinite(a_va_s))
+
+    # 3. Exact A <-> 1-A mirror symmetry + G-1 inner-fold isolation via e_arm_mj_by_fold
+    Xtr = rng.normal(size=(150, 6))
+    Xva = rng.normal(size=(30, 6))
+    e_tr = np.clip(expit(0.8 * Xtr[:, 0] - 0.4 * Xtr[:, 1]), 0.05, 0.95)
+    e_va = np.clip(expit(0.8 * Xva[:, 0] - 0.4 * Xva[:, 1]), 0.05, 0.95)
+    A_tr = (rng.random(150) < e_tr).astype(np.float64)
+    in_f = np.arange(150) % 3
+    e_mj_1 = {m: (np.where(in_f != m)[0], e_tr[in_f != m]) for m in (0, 1, 2)}
+    e_mj_0 = {m: (np.where(in_f != m)[0], 1.0 - e_tr[in_f != m]) for m in (0, 1, 2)}
+
+    al1_a, _, w1_a, ess1_a = r3c.fit_calibrated_riesz_sl_arm(
+        Xtr, Xva, e_tr, e_va, A_tr, in_f, eta_clip=0.02,
+        solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        e_arm_mj_by_fold=e_mj_1,
+    )
+    al0_b, _, w0_b, ess0_b = r3c.fit_calibrated_riesz_sl_arm(
+        Xtr, Xva, 1.0 - (1.0 - e_tr), 1.0 - (1.0 - e_va), 1.0 - (1.0 - A_tr), in_f, eta_clip=0.02,
+        solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        e_arm_mj_by_fold={m: (idx, 1.0 - arr) for m, (idx, arr) in e_mj_0.items()},
+    )
+    assert float(np.max(np.abs(al1_a - al0_b))) < 1e-10
+    assert abs(ess1_a - ess0_b) < 1e-10
+    for k_w in w1_a:
+        assert abs(w1_a[k_w] - w0_b[k_w]) < 1e-10
+
+    # 4. Exact 0.0 Y -> aY + b and Y -> Y + cA invariance of Riesz weights in full V3.5 pipeline
+    Xall = rng.normal(size=(160, 5))
+    A_c = (rng.random(140) < expit(0.7 * Xall[:140, 0])).astype("int8")
+    Y_c = 1.5 * Xall[:140, 0] - 0.8 * Xall[:140, 1] + rng.normal(scale=0.5, size=140)
+    est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    p0 = est.fit_predict(FactualStudy("r3_y0", "continuous", "tabular_only", A_c, Y_c, 20, Xall[:140], Xall[140:]), seed=0)
+    p_aff = est.fit_predict(
+        FactualStudy("r3_yaff", "continuous", "tabular_only", A_c, 3.5 * Y_c - 7.0, 20, Xall[:140], Xall[140:]), seed=0
+    )
+    p_sh = est.fit_predict(
+        FactualStudy("r3_ysh", "continuous", "tabular_only", A_c, Y_c + 2.25 * A_c, 20, Xall[:140], Xall[140:]), seed=0
+    )
+    for k_w in p0.extra["riesz_weights_arm1"]:
+        assert abs(p0.extra["riesz_weights_arm1"][k_w] - p_aff.extra["riesz_weights_arm1"][k_w]) < 1e-12
+        assert abs(p0.extra["riesz_weights_arm1"][k_w] - p_sh.extra["riesz_weights_arm1"][k_w]) < 1e-12
+        assert abs(p0.extra["riesz_weights_arm0"][k_w] - p_aff.extra["riesz_weights_arm0"][k_w]) < 1e-12
+        assert abs(p0.extra["riesz_weights_arm0"][k_w] - p_sh.extra["riesz_weights_arm0"][k_w]) < 1e-12
+
+
+def test_v35_round3_mkl_tensor_and_sentence_set_safety() -> None:
+    """Round 3 Target 1: Sentence-Set RBF & MKL-Tensor partial-note safety, burst/order/query-batch invariance."""
+    from oci.swarm_pipeline import round3_components as r3c
+
+    rng = np.random.default_rng(313)
+    n_c, n_q = 64, 16
+    emb = FrozenClinicalNoteEmbedder(
+        model_name_or_path="toy", encode_fn=_toy_note_encoder, encode_fn_id="toy_r3_mkl", use_global_cache=False
+    )
+
+    def _mk_hist(i: int, *, reverse_notes: bool = False, dup_burst: bool = False) -> PatientHistory:
+        if i % 4 == 0:
+            return PatientHistory(notes=())  # 25% missing notes!
+        n1 = PatientNote(-20.0, "clinic", "routine follow up.")
+        n2 = PatientNote(-5.0, "clinic", "frail status noted." if (i % 2 == 0) else "renal labs stable.")
+        notes = [n1, n2]
+        if dup_burst:
+            notes = [n1, n1, n1, n2, n2]
+        if reverse_notes:
+            notes = list(reversed(notes))
+        return PatientHistory(notes=tuple(notes))
+
+    Xm = rng.normal(size=(n_c + n_q, 4))
+    A = (rng.random(n_c) < 0.5).astype("int8")
+    Y = rng.normal(size=n_c)
+    h_c = tuple(_mk_hist(i) for i in range(n_c))
+    h_q = tuple(_mk_hist(i + 100) for i in range(n_q))
+    h_c_rev = tuple(_mk_hist(i, reverse_notes=True, dup_burst=True) for i in range(n_c))
+    h_q_rev = tuple(_mk_hist(i + 100, reverse_notes=True, dup_burst=True) for i in range(n_q))
+
+    st1 = FactualStudy("r3_s1", "continuous", "multimodal", A, Y, n_q, Xm[:n_c], Xm[n_c:], histories_ctx=h_c, histories_q=h_q)
+    st2 = FactualStudy("r3_s2", "continuous", "multimodal", A, Y, n_q, Xm[:n_c], Xm[n_c:], histories_ctx=h_c_rev, histories_q=h_q_rev)
+    st_single = FactualStudy("r3_sq", "continuous", "multimodal", A, Y, 1, Xm[:n_c], Xm[n_c : n_c + 1], histories_ctx=h_c, histories_q=h_q[:1])
+
+    c1 = r3c.prepare_sentence_set_cache(st1, emb)
+    c2 = r3c.prepare_sentence_set_cache(st2, emb)
+    cs = r3c.prepare_sentence_set_cache(st_single, emb)
+    assert c1.active and c1.ctx is not None and c1.q is not None
+
+    # Exact note-order & exact-duplicate-sentence burst invariance + partial-note 0.0 safety
+    t1_tr, [t1_q], _ = r3c.fit_transform_sentence_set_blocks(c1.ctx, [c1.q], max_rank_all=12, max_rank_novel=0)
+    t2_tr, [t2_q], _ = r3c.fit_transform_sentence_set_blocks(c2.ctx, [c2.q], max_rank_all=12, max_rank_novel=0)
+    ts_tr, [ts_q], _ = r3c.fit_transform_sentence_set_blocks(cs.ctx, [cs.q], max_rank_all=12, max_rank_novel=0)
+    assert np.all(np.isfinite(t1_tr)) and np.all(np.isfinite(t1_q))
+    assert float(np.max(np.abs(t1_tr[0::4]))) < 1e-12  # No-note patients map cleanly to 0.0
+    assert float(np.max(np.abs(t1_tr - t2_tr))) < 1e-12
+    assert float(np.max(np.abs(t1_q - t2_q))) < 1e-12
+    assert float(np.max(np.abs(t1_q[:1] - ts_q))) < 1e-12  # Exact query-batch independence
+
+    # MKL-Tensor exact query-batch & burst/order invariance
+    kb1_tr, [kb1_q], _, ord1 = r3c.build_mkl_tensor_feature_dicts({"manual": Xm[:n_c]}, [{"manual": Xm[n_c:]}], c1.ctx, [c1.q])
+    kb2_tr, [kb2_q], _, ord2 = r3c.build_mkl_tensor_feature_dicts({"manual": Xm[:n_c]}, [{"manual": Xm[n_c:]}], c2.ctx, [c2.q])
+    kbs_tr, [kbs_q], _, _ = r3c.build_mkl_tensor_feature_dicts({"manual": Xm[:n_c]}, [{"manual": Xm[n_c : n_c + 1]}], cs.ctx, [cs.q])
+    assert ord1 == ord2 and "mkl_tset_all" in kb1_tr and "mkl_manual_x_tall" in kb1_tr
+    for bk in ord1:
+        assert float(np.max(np.abs(kb1_tr[bk] - kb2_tr[bk]))) < 1e-12
+        assert float(np.max(np.abs(kb1_q[bk] - kb2_q[bk]))) < 1e-12
+        assert float(np.max(np.abs(kb1_q[bk][:1] - kbs_q[bk]))) < 1e-12
+
+
+def test_v35_round3_target2_weibull4_lrt_gate_and_oof_censor_support() -> None:
+    """Round 3 Target 2: Weibull-4.0 0% FP smooth stress, paraphrased OOL wall detection, D22-3 MIL parity & swap."""
+    from oci.swarm_pipeline import round3_components as r3c
+    from oci.swarm_pipeline.unified_v3 import _compute_manski_rmst_bounds_stratum, _compute_sharp_rmst_bounds
+
+    _sharp_cb = lambda tt, ee, hh: _compute_sharp_rmst_bounds(tt, ee, horizon=hh)
+    _manski_cb = lambda tt, ee, hh: _compute_manski_rmst_bounds_stratum(tt, ee, horizon=hh)
+
+    # 1. Smooth Weibull k in {3.4, 4.0}, G(H-)=0.10, S(H) in {0.25, 0.70} -> 0% FP across 20 seeds!
+    H = 365.0
+    for k_w in (3.4, 4.0):
+        lam_c = float(-np.log(0.10))
+        for s_h in (0.25, 0.70):
+            lam_t = float(-np.log(s_h))
+            for sd in range(20):
+                rng = np.random.default_rng(8000 + int(k_w * 100) + int(s_h * 100) + sd)
+                n_sub, n_rest = 80, 320
+                t_ev = (-np.log(np.clip(rng.random(n_sub + n_rest), 1e-12, 1.0)) / lam_t) ** (1.0 / 1.5)
+                c_sub = (-np.log(np.clip(rng.random(n_sub), 1e-12, 1.0)) / lam_c) ** (1.0 / k_w)
+                c_rest = (-np.log(np.clip(rng.random(n_rest), 1e-12, 1.0)) / 0.25) ** (1.0 / 1.5)
+                c_all = np.concatenate([c_sub, c_rest])
+                t_obs = np.minimum(np.minimum(t_ev, c_all), 1.0)
+                ev = ((t_ev <= c_all) & (t_ev < 1.0)).astype(np.int8)
+                res = r3c.eval_g3_weibull4_wall_gate(
+                    t_obs[:n_sub], ev[:n_sub], t_obs[n_sub:], ev[n_sub:],
+                    pop_weight=0.20, horizon=H, m_tot=144,
+                    compute_sharp_fn=_sharp_cb,
+                    compute_manski_fn=_manski_cb,
+                )
+                assert res["hit"] is False, f"False positive on smooth Weibull k={k_w}, S(H)={s_h}, seed={sd}: {res}"
+
+    # 2. Hard administrative wall at 0.70*H with 1 leaked uncensored row -> hit=True AND honest t_supported_eff < H!
+    rng_w = np.random.default_rng(919)
+    n_sub, n_rest = 55, 295
+    t_ev_s = rng_w.exponential(scale=2.2, size=n_sub)
+    c_wall_s = np.clip(rng_w.normal(0.68, 0.015, size=n_sub), 0.62, 0.70)
+    t_sub = np.minimum(t_ev_s, c_wall_s)
+    ev_sub = (t_ev_s < c_wall_s).astype(np.int8)
+    t_sub[0] = 1.0  # 1 leaked uncensored row reaching H
+    ev_sub[0] = 0
+    t_rest = np.where(rng_w.random(n_rest) < 0.75, 1.0, rng_w.uniform(0.2, 0.98, size=n_rest))
+    ev_rest = np.where(t_rest >= 1.0 - 1e-12, 0, (rng_w.random(n_rest) < 0.6).astype(np.int8)).astype(np.int8)
+    res_wall = r3c.eval_g3_weibull4_wall_gate(
+        t_sub, ev_sub, t_rest, ev_rest,
+        pop_weight=0.15, horizon=H, m_tot=144,
+        compute_sharp_fn=_sharp_cb,
+        compute_manski_fn=_manski_cb,
+    )
+    assert res_wall["hit"] is True and float(res_wall["t_supported_eff"]) < 0.85 * H
+
+    # 3. End-to-end OOL text-only RMST wall trap: detected, rmst_swap symmetric, query-batch invariant & D22-3 MIL parity!
+    n_c, n_q = 260, 24
+    Xm = rng_w.normal(size=(n_c + n_q, 4))
+    A = (rng_w.random(n_c) < 0.5).astype("int8")
+    in_trap = np.zeros(n_c, dtype=bool)
+    in_trap[:64] = True  # ~25% trap subgroup identifiable ONLY from text ("frail" vs "routine")!
+    h_c = tuple(
+        PatientHistory(notes=(PatientNote(-5.0, "clinic", "frail status noted." if in_trap[i] else "routine follow up."),))
+        for i in range(n_c)
+    )
+    h_q = tuple(
+        PatientHistory(notes=(PatientNote(-5.0, "clinic", "frail status noted." if (i < 6) else "routine follow up."),))
+        for i in range(n_q)
+    )
+    t_ev = np.where((A == 1) & in_trap, rng_w.uniform(225.0, 250.0, size=n_c), np.where(rng_w.random(n_c) < 0.75, H, rng_w.uniform(80.0, 355.0, size=n_c)))
+    ev_i = np.where((A == 1) & in_trap, np.int8(0), np.where(t_ev >= H - 1e-9, np.int8(0), np.int8(1))).astype("int8")
+    st_trap = FactualStudy(
+        "r3_ool_rmst", "rmst", "multimodal", A, np.minimum(t_ev, H), n_q, Xm[:n_c], Xm[n_c:],
+        event_time_ctx=t_ev, event_indicator_ctx=ev_i, rmst_horizon=H, histories_ctx=h_c, histories_q=h_q,
+    )
+    st_swap = FactualStudy(
+        "r3_ool_rmst_sw", "rmst", "multimodal", (1 - A).astype("int8"), np.minimum(t_ev, H), n_q, Xm[:n_c], Xm[n_c:],
+        event_time_ctx=t_ev, event_indicator_ctx=ev_i, rmst_horizon=H, histories_ctx=h_c, histories_q=h_q,
+    )
+    st_q1 = FactualStudy(
+        "r3_ool_rmst_q1", "rmst", "multimodal", A, np.minimum(t_ev, H), 1, Xm[:n_c], Xm[n_c : n_c + 1],
+        event_time_ctx=t_ev, event_indicator_ctx=ev_i, rmst_horizon=H, histories_ctx=h_c, histories_q=h_q[:1],
+    )
+    emb = FrozenClinicalNoteEmbedder(
+        model_name_or_path="toy", encode_fn=_toy_note_encoder, encode_fn_id="toy_r3_rmst", use_global_cache=False
+    )
+    est_def = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=True, note_embedder=emb, use_neural_numeric=False, use_neural_mil=False
+    )
+    est_mil = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=True, note_embedder=emb, use_neural_numeric=False, use_neural_mil=True,
+        mil_encode_fn=_toy_note_encoder,
+    )
+    p_def = est_def.fit_predict(st_trap, seed=0)
+    p_sw = est_def.fit_predict(st_swap, seed=0)
+    p_q1 = est_def.fit_predict(st_q1, seed=0)
+    p_mil = est_mil.fit_predict(st_trap, seed=0)
+    assert p_def.extra.get("abstained") is True and p_def.extra.get("abstention_reason") == "insufficient_conditional_followup_support"
+    assert p_sw.extra.get("abstained") is True and p_q1.extra.get("abstained") is True and p_mil.extra.get("abstained") is True  # Swap + QB + D22-3 MIL parity!
+    assert p_def.extra["rmst_support_lrt_diag"]["active"] is True
+    assert p_def.extra["rmst_support_lrt_diag"]["n_hits"] >= 1
+
+
+def test_v35_round3_positivity_oof_quantile_tail_and_readonly_query_flag() -> None:
+    """Round 3 positivity OOF quantile check (#621/#633): catches zero-arm tail, flags query read-only, 0% FP smooth."""
+    rng = np.random.default_rng(621)
+    n_c, n_q = 800, 60
+    # 1. Continuous extreme tail with zero controls in top 25% of linear score (non-discrete -> triggers oof_prop_quantile_hi!)
+    X = rng.normal(size=(n_c + n_q, 4))
+    lin = 2.0 * X[:n_c, 0] + 1.5 * X[:n_c, 1]
+    thr = float(np.quantile(lin, 0.75))
+    p_true = np.where(lin >= thr, 1.0, np.clip(expit(0.5 * lin - 0.5), 0.15, 0.75))
+    A = (rng.random(n_c) < p_true).astype("int8")
+    Y = X[:n_c, 0] + rng.normal(scale=0.5, size=n_c)
+    est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    st = FactualStudy("r3_pos_trap", "continuous", "tabular_only", A, Y, n_q, X[:n_c], X[n_c:])
+    st_q1 = FactualStudy("r3_pos_trap_q1", "continuous", "tabular_only", A, Y, 1, X[:n_c], X[n_c : n_c + 1])
+    p = est.fit_predict(st, seed=0)
+    p_q1 = est.fit_predict(st_q1, seed=0)
+    assert p.extra.get("abstained") is True and p.extra.get("abstention_reason") == "treatment_positivity_violation"
+    assert p_q1.extra.get("abstained") == p.extra.get("abstained")  # Exact query-batch invariance of context abstention!
+    assert p.extra["n_unsupported_queries"] > 0  # Read-only query flag populated (#633 #4)
+
+    # 2. Identifiable smooth weak overlap (e in [0.12, 0.88] with genuine both-arm draws) -> 0% FP!
+    p_sm = np.clip(expit(1.0 * X[:260, 0]), 0.12, 0.88)
+    A_sm = (rng.random(260) < p_sm).astype("int8")
+    st_sm = FactualStudy("r3_pos_ctrl", "continuous", "tabular_only", A_sm, Y[:260], n_q, X[:260], X[n_c:])
+    p_sm_res = est.fit_predict(st_sm, seed=0)
+    assert p_sm_res.extra.get("abstained") is False
+
+
+def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
+    """Round 3 harness: R1..R4/Power retired, adv_r5_sealed sole active suite, frozen text controls & R5 provenance."""
+    import json
+    import scripts.swarm.eval_multimodal_mil_baseline as ev
+    import scripts.swarm.run_sealed_eval as rse
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
+        compute_r5_sealed_eval_manifest,
+        get_adversarial_healthcare_r5_dev_laws,
+    )
+
+    assert rse.ACTIVE_FRESH_SEALED_SUITES == frozenset({"adv_r5_sealed"})
+    for retired in ("adv_r1_sealed", "adv_r2_sealed", "adv_power_sealed", "adv_r3_sealed", "adv_r4_sealed"):
+        with pytest.raises(RuntimeError, match="permanently retired"):
+            rse.run_laws_shard(retired, [])
+
+    prov = ev.capture_code_provenance()
+    assert prov["benchmark_manifests"]["r5_manifest_sha256"] == compute_r5_sealed_eval_manifest().get("manifest_sha256")
+
+    # Smoke-test _evaluate_frozen_text_controls_for_study on R5 dev draw (strictly split="dev" ONLY!)
+    law0 = get_adversarial_healthcare_r5_dev_laws()[0]
+    study0, truth0 = law0.sample_draw(0)
+    ctrl = rse._evaluate_frozen_text_controls_for_study(study0, truth0, law_id=law0.law_id, draw_idx=0)
+    assert "content_free_text_controls" in ctrl and "tokenizer_surface_controls" in ctrl
+    assert "combined_all_surface" in ctrl["content_free_text_controls"]["families"]
+    assert "word_len_and_subtoken_pieces" in ctrl["tokenizer_surface_controls"]["families"]
+    # Strict RFC-8259 JSON (no NaN/Inf)
+    json.dumps(ctrl, allow_nan=False)
+
+
+
 
 
 
