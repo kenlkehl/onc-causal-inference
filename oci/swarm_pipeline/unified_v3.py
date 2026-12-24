@@ -3563,7 +3563,7 @@ def _fit_inner_platt_gate(
     if len(uniq) < 2:
         return False, 0.0, 1.0, np.clip(p_in, eta_clip, 1.0 - eta_clip)
     cal_in = np.full(len(y_tr), np.nan, dtype=np.float64)
-    trim = np.full(len(y_tr), eta_clip, dtype=np.float64)
+    trim: np.ndarray = np.full(len(y_tr), eta_clip, dtype=np.float64)
     if calibration is not None and not np.array_equal(calibration.folds, in_folds):
         raise ValueError("Mismatched Platt calibration partition")
     for m in uniq:
@@ -4189,12 +4189,12 @@ def _validate_prespecified_strata(
 
 def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
     """Code the supplied support design exactly, including a distinct missing level."""
-    ids = np.zeros(n, dtype=np.int64)
+    ids: np.ndarray = np.zeros(n, dtype=np.int64)
     if z is None:
         return ids
     if z.ndim != 2 or z.shape[0] != n:
         return None
-    columns = []
+    columns: list[np.ndarray] = []
     for col in z.T:
         levels, code = np.unique(col, return_inverse=True, equal_nan=True)
         if len(levels) <= 1:
@@ -5439,10 +5439,12 @@ class _ClippedBreslowCoefficients:
 
     @staticmethod
     def transform(z: np.ndarray, center: np.ndarray, scale: np.ndarray) -> np.ndarray:
-        return np.clip((z - center) / scale, -8.0, 8.0)
+        clipped: np.ndarray = np.clip((z - center) / scale, -8.0, 8.0)
+        return clipped
 
     def predict_linear(self, z: np.ndarray) -> np.ndarray:
-        return self.transform(z, self.center, self.scale) @ self.beta.T
+        eta: np.ndarray = self.transform(z, self.center, self.scale) @ self.beta.T
+        return eta
 
 
 class _ExactTimeRMSTArmModel:
@@ -7575,7 +7577,7 @@ def _target_linearization(
     only. It omits first-stage uncertainty and bias, and is not substituted
     for the population influence function in the reported interval.
     """
-    unavailable = {"se_fixed_target": None, "target_factor0": None, "target_factor1": None}
+    unavailable: dict[str, float | None] = {"se_fixed_target": None, "target_factor0": None, "target_factor1": None}
     if boundary or len(y) < 2:
         return unavailable
     factors = []
@@ -8474,7 +8476,8 @@ def _select_deployed_rule_oof(
         if is_bin:
             pc = np.clip(pf, 1e-5, 1.0 - 1e-5)
             return -(Y_eval * np.log(pc) + (1.0 - Y_eval) * np.log1p(-pc))
-        return ((Y_eval - pf) / unit) ** 2
+        squared: np.ndarray = ((Y_eval - pf) / unit) ** 2
+        return squared
 
     groups = []
     if oof_folds is not None:
@@ -9816,7 +9819,8 @@ class _MidpointCalibrationFold:
             predict = fit((self.train_x - loc) / scale, (self.train_y - loc) / scale)
             pred = predict(xv)
         # All candidates and folds are scored in the same working units.
-        return (yv - pred) * (scale / self.output_scale)
+        residuals: np.ndarray = (yv - pred) * (scale / self.output_scale)
+        return residuals
 
 
 def _fit_inner_cv_monotone_recalibrator(
@@ -9875,7 +9879,7 @@ def _fit_inner_cv_monotone_recalibrator(
     }
     sq_err: dict[str, np.ndarray] = {}
     for nm, fit_fn in fitters.items():
-        residual = np.full(len(x), np.nan, dtype=np.float64)
+        residual: np.ndarray = np.full(len(x), np.nan, dtype=np.float64)
         for m in uniq:
             itr, iva = in_folds != m, in_folds == m
             if calibration_folds is None:
@@ -10546,7 +10550,8 @@ def _fit_outer_fold_universe(
         y0 = float(np.mean(y[~treated])) if np.any(~treated) else 0.0
         y1 = float(np.mean(y[treated])) if np.any(treated) else 0.0
         centered = y - np.where(treated, y1, y0)
-        return centered / _robust_continuous_scale(centered, relative=True)[1]
+        scaled: np.ndarray = centered / _robust_continuous_scale(centered, relative=True)[1]
+        return scaled
 
     def _auxiliary_propensities(
         src: np.ndarray, hold: np.ndarray, run_seed: int, label: str,
@@ -10681,7 +10686,7 @@ def _fit_outer_fold_universe(
     if v33_deep:
         # V3.3/V3.4 exact 0.0 inner-fold outcome & assignment decoupling via pairwise nested sub-split
         e_in = np.full(n_tr, np.nan, dtype=np.float64)
-        e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
+        e_in_raw: np.ndarray = np.full(n_tr, np.nan, dtype=np.float64)
         if len(uniq_in) == 3:
             e_single: dict[int, tuple[np.ndarray, dict[str, np.ndarray]]] = {}
             for a_f in uniq_in:
@@ -12338,7 +12343,7 @@ def _fit_outer_fold_universe(
     recal_diag_0: dict[str, Any] = {}
     recal_diag_1: dict[str, Any] = {}
     recal_maps: list[Callable[[np.ndarray], np.ndarray]] = []
-    calibration_target_raw = None
+    calibration_target_raw: np.ndarray | None = None
     initial_midpoints_raw = None
     if crossfit_aux and continuous_midpoint_recal and not is_bnd:
         # Keep the full-training transformed response for the final refit.

@@ -72,7 +72,8 @@ def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
         )
     scale = np.sqrt(np.mean(np.square(centered[train]), axis=0))
     varying = np.isfinite(scale) & (scale > 0)
-    return np.clip(centered[:, varying] / scale[varying], -5.0, 5.0)
+    result: np.ndarray = np.clip(centered[:, varying] / scale[varying], -5.0, 5.0)
+    return result
 
 
 def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
@@ -118,7 +119,7 @@ class _Nonconvergence(RuntimeError):
 
 def _ridge(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Unit L2 penalty on standardized predictors. Unpenalized intercept."""
-    b0 = np.zeros(x.shape[1] + 1)
+    b0: np.ndarray = np.zeros(x.shape[1] + 1)
     total = int(y.sum())
     b0[0] = np.log((total + 0.5) / (len(y) - total + 0.5))
     if total == 0 or total == len(y) or not x.shape[1]:
@@ -133,7 +134,8 @@ def _ridge(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     fit = minimize(loss, b0, method="L-BFGS-B", jac=True, options={"ftol": 1e-11})
     if not fit.success or not np.isfinite(fit.x).all():
         raise _Nonconvergence("Follow-up subgroup regression failed to converge")
-    return fit.x
+    beta: np.ndarray = fit.x
+    return beta
 
 
 def _scores(
@@ -165,7 +167,7 @@ def _scores(
         lower += expit(lo) / len(data)
         upper += expit(hi) / len(data)
     # Avoid splitting ties on round-off in the fitted linear predictors.
-    return np.round(p, 10), np.round(lower, 10), np.round(upper, 10)
+    return p.round(10), lower.round(10), upper.round(10)
 
 
 def _core(
@@ -207,7 +209,7 @@ def _timing_p(times: np.ndarray, landmark: float) -> float:
     if not len(times):
         return 1.0
     z = np.sort(times / landmark) ** 4
-    d = np.max(z - np.arange(len(z)) / len(z))
+    d = float(np.max(z - np.arange(len(z)) / len(z)))
     return float(ksone.sf(d, len(z)))
 
 

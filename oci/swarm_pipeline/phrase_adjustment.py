@@ -376,7 +376,7 @@ def _bank(
     # Do not let the same unordered pair use a second slot or silently
     # split its ridge penalty across two coefficients. Keep the original
     # multiplicity when setting the threshold for the remaining terms.
-    available = np.ones(len(i), dtype=bool)
+    available: np.ndarray = np.ones(len(i), dtype=bool)
     if included is not None:
         for left, right in included:
             available &= (i != left + 1) | (j != right + 1)

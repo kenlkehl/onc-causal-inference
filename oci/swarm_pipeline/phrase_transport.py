@@ -42,12 +42,14 @@ class SentenceEncoder:
         # Lazy initialization of a fixed transformer can advance torch's
         # global CPU stream. Novel query wording must not change later fits.
         with torch.random.fork_rng(devices=[]):
-            return self._encoder.encode_texts((statement,))[0][0]
+            vector: np.ndarray = self._encoder.encode_texts((statement,))[0][0]
+            return vector
 
 
 def _unit(a: np.ndarray) -> np.ndarray:
     """Row normalization, mapping exactly zero vectors to zero."""
-    return a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
+    scaled: np.ndarray = a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
+    return scaled
 
 
 def _labels(x: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -113,7 +115,7 @@ def project_unseen_factors(
     for reporting, support rules and any decision requiring exact evidence.
     """
     z = np.asarray(z, dtype=float)
-    out = np.array(zq, dtype=float, copy=True)
+    out: np.ndarray = np.array(zq, dtype=float, copy=True)
     train_known = np.asarray(train_known, dtype=bool)
     eval_known = np.asarray(eval_known, dtype=bool)
     if (
@@ -173,7 +175,7 @@ def project_unseen_factors(
     temperature = max(0.5 * np.std(h @ h.T - np.eye(len(h))), 1e-8)
     prior = linked.mean(axis=0)
     common = prior == 1.0
-    indicators = linked.astype(float)
+    indicators: np.ndarray = linked.astype(float)
     memo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     def vote(s: str) -> tuple[np.ndarray, np.ndarray]:

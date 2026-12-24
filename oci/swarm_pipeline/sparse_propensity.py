@@ -50,7 +50,8 @@ def sparse_propensity(
     # simplex and Platt gate still run on held-out nuisance predictions.
     deviation = fitted[n:] - fitted[:n].mean()
     probability: np.ndarray = expit(logit(p) + deviation / (p * (1.0 - p)))
-    return np.clip(probability, 1e-6, 1.0 - 1e-6)
+    clipped: np.ndarray = np.clip(probability, 1e-6, 1.0 - 1e-6)
+    return clipped
 
 
 def sparse_propensity_fold(
