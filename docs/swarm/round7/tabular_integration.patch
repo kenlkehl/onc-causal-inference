@@ -1,0 +1,36 @@
+--- a/oci/swarm_pipeline/unified_v3.py
++++ b/oci/swarm_pipeline/unified_v3.py
+@@ -9926,0 +9927 @@
++    sparse_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+@@ -10193,0 +10195,3 @@
++    if sparse_data is not None:
++        from oci.swarm_pipeline.sparse_propensity import sparse_propensity_fold
++
+@@ -10211,0 +10216,2 @@
++        if sparse_data is not None:
++            res_em["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, itr, iva)
+@@ -10247,0 +10254,2 @@
++                if sparse_data is not None:
++                    res_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, ia, oth)
+@@ -10316,0 +10325,2 @@
++                        if sparse_data is not None:
++                            r_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, s_tr, idx_mj[loc_va])
+@@ -10375,0 +10386,2 @@
++    if sparse_data is not None:
++        e_ref["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, np.arange(n_tr), None)
+@@ -12999,0 +13012,4 @@
++            sparse_data = None
++            if getattr(self, "use_sparse_propensity", False) and study_feat.d_manual:
++                assert study_feat.X_manual_ctx is not None and study_feat.X_manual_q is not None
++                sparse_data = (study_feat.X_manual_ctx[tr], study_feat.X_manual_ctx[va], study_feat.X_manual_q)
+@@ -13029,0 +13046 @@
++                    "sparse_data": sparse_data,
+@@ -14904,0 +14922,4 @@
++    use_sparse_propensity adds a training-only assignment candidate
++    using baseline measurements and their products. Its weight is recorded
++    under e_sparse_propensity. It is disabled by default.
++
+@@ -14978,0 +15000 @@
++        use_sparse_propensity: bool = False,
+@@ -15046,0 +15069 @@
++        self.use_sparse_propensity = bool(use_sparse_propensity)
