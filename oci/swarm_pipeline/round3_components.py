@@ -648,12 +648,17 @@ def spectral_features_from_centered_gram(
     has_tr: np.ndarray | None = None,
     max_rank: int = 48,
     max_nystrom: int = 1024,
+    eigenvalues_out: list[float] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Deterministic spectral feature map Phi from a double-centered PSD Gram matrix.
 
-    Guarantees exact row-order invariance (canonical permutation-invariant landmarking +
-    tie-safe cubic-moment eigenvector sign) and exact row-independent out-of-sample projection.
+    Evaluation rows project independently. Eigenvector signs are canonicalized,
+    but a repeated eigenvalue can admit rotations. A max_rank cutoff through
+    such a group can still make the retained subspace depend on row order.
+    Optionally report the retained eigenvalues before projection and clipping.
     """
+    if eigenvalues_out is not None:
+        eigenvalues_out.clear()
     n_t = int(Kc_tt.shape[0])
     if n_t < 4:
         return np.zeros((n_t, 0), dtype=np.float64), [
@@ -720,6 +725,8 @@ def spectral_features_from_centered_gram(
         ]
 
     ev_r = evals[:r]
+    if eigenvalues_out is not None:
+        eigenvalues_out.extend(ev_r.tolist())
     U_r = evecs[:, :r].copy()
     diag_ke = np.diag(K_eig)
     for j in range(r):
@@ -901,6 +908,8 @@ def build_mkl_tensor_feature_dicts(
     max_rank_struct: int = 32,
     max_rank_text: int = 48,
     max_rank_tensor: int = 32,
+    use_centered_tensor: bool = False,
+    sentence_spectra_out: dict[str, list[float]] | None = None,
     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
 ) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray]], dict[str, list[str]], tuple[str, ...]]:
     """Build per-modality clean structured + bounded K_T_set + Schur-product tensor blocks.
@@ -908,7 +917,13 @@ def build_mkl_tensor_feature_dicts(
     Strictly fits all scales, bandwidths, double-centering stats, and spectral axes on tr.
     Explicitly excludes text_numeric from cross-modal tensor products (preserving unseen-site
     stability while capturing manual x text and longitudinal_ts x text interactions).
+    With use_centered_tensor, center both factors over the same training patients
+    with notes before multiplying. This removes the mean structured feature times
+    text component, without assuming independence of the two modalities.
+    Optionally return the training spectra of sentence and product blocks.
     """
+    if sentence_spectra_out is not None:
+        sentence_spectra_out.clear()
     b_tr: dict[str, np.ndarray] = {}
     b_evs: list[dict[str, np.ndarray]] = [{} for _ in blocks_evs]
 
@@ -919,13 +934,22 @@ def build_mkl_tensor_feature_dicts(
         rk: int,
         h_tr: np.ndarray | None = None,
         h_evs: Sequence[np.ndarray | None] | None = None,
-    ) -> None:
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
         Kc_tt, Kc_evs = double_center_masked_kernel(Ktt, Kevs, h_tr, h_evs)
-        ft, fe_l = spectral_features_from_centered_gram(Kc_tt, Kc_evs, has_tr=h_tr, max_rank=rk)
+        spectrum = [] if sentence_spectra_out is not None and h_tr is not None else None
+        ft, fe_l = spectral_features_from_centered_gram(
+            Kc_tt, Kc_evs, has_tr=h_tr, max_rank=rk, eigenvalues_out=spectrum
+        )
         if ft.shape[1] > 0:
+            if spectrum is not None and sentence_spectra_out is not None:
+                sentence_spectra_out[nm] = spectrum
+            if use_centered_tensor and h_tr is not None:
+                # Eigensolver roundoff can give masked rows tiny nonzero loadings.
+                ft[~h_tr] = 0.0
             b_tr[nm] = ft
             for idx_e, fe in enumerate(fe_l):
                 b_evs[idx_e][nm] = fe
+        return Kc_tt, Kc_evs
 
     struct_grams: dict[str, tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]]] = {}
     for mnm in ("manual", "longitudinal_ts"):
@@ -941,26 +965,26 @@ def build_mkl_tensor_feature_dicts(
                 _add_gram(f"mkl_{mnm}_nl", res_k[2], res_k[3], max_rank_struct)
 
     if sent_tr is not None and sent_tr.active:
-        res_tall = compute_set_rbf_gram_cross(sent_tr, sent_evs, use_novel=False, gammas=gammas, min_tr_with_notes=4)
-        if res_tall is not None:
-            Kta_tt, Kta_evs, hta_tr, hta_evs = res_tall
-            _add_gram("mkl_tset_all", Kta_tt, Kta_evs, max_rank_text, hta_tr, hta_evs)
-            # Double-center K_T first (with has_notes==0 mapped to 0.0) -> pure orthogonal Schur product K_S_nl ⊙ Kc_T
-            Kta_c_tt, Kta_c_evs = double_center_masked_kernel(Kta_tt, Kta_evs, hta_tr, hta_evs)
-            for mnm, rk_s in struct_grams.items():
-                Kt_prod_tt = rk_s[2] * Kta_c_tt
-                Kt_prod_evs = [ke_s * ke_t for ke_s, ke_t in zip(rk_s[3], Kta_c_evs, strict=True)]
-                _add_gram(f"mkl_{mnm}_x_tall", Kt_prod_tt, Kt_prod_evs, max_rank_tensor, hta_tr, hta_evs)
-
-        res_tnov = compute_set_rbf_gram_cross(sent_tr, sent_evs, use_novel=True, gammas=gammas, min_tr_with_notes=10)
-        if res_tnov is not None:
-            Ktn_tt, Ktn_evs, htn_tr, htn_evs = res_tnov
-            _add_gram("mkl_tset_nov", Ktn_tt, Ktn_evs, min(32, max_rank_text), htn_tr, htn_evs)
-            Ktn_c_tt, Ktn_c_evs = double_center_masked_kernel(Ktn_tt, Ktn_evs, htn_tr, htn_evs)
-            for mnm, rk_s in struct_grams.items():
-                Kn_prod_tt = rk_s[2] * Ktn_c_tt
-                Kn_prod_evs = [ke_s * ke_t for ke_s, ke_t in zip(rk_s[3], Ktn_c_evs, strict=True)]
-                _add_gram(f"mkl_{mnm}_x_tnov", Kn_prod_tt, Kn_prod_evs, min(24, max_rank_tensor), htn_tr, htn_evs)
+        for kind, min_notes, text_rank, tensor_rank in (
+            ("all", 4, max_rank_text, max_rank_tensor),
+            ("nov", 10, min(32, max_rank_text), min(24, max_rank_tensor)),
+        ):
+            text_gram = compute_set_rbf_gram_cross(
+                sent_tr, sent_evs, use_novel=(kind == "nov"), gammas=gammas, min_tr_with_notes=min_notes
+            )
+            if text_gram is None:
+                continue
+            Kt, Kt_evs, has_tr, has_evs = text_gram
+            Ktc, Ktc_evs = _add_gram(f"mkl_tset_{kind}", Kt, Kt_evs, text_rank, has_tr, has_evs)
+            for mnm, (_, _, Ks, Ks_evs) in struct_grams.items():
+                if use_centered_tensor:
+                    Ks, Ks_evs = double_center_masked_kernel(Ks, Ks_evs, has_tr, has_evs)
+                # Center the product too, since the two factors can be correlated.
+                _add_gram(
+                    f"mkl_{mnm}_x_t{kind}", Ks * Ktc,
+                    [s * t for s, t in zip(Ks_evs, Ktc_evs, strict=True)],
+                    tensor_rank, has_tr, has_evs,
+                )
 
     order = tuple(b_tr.keys())
     fnames = {k: [f"{k}__{j:02d}" for j in range(b_tr[k].shape[1])] for k in order}
@@ -1204,6 +1228,7 @@ def fit_calibrated_riesz_sl_arm(
     sent_tr: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     e_arm_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    eta_clip_by_fold: Mapping[int, float] | None = None,
     ind_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
     """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
@@ -1219,7 +1244,8 @@ def fit_calibrated_riesz_sl_arm(
       validation fold ``m`` ``(Y_iva, A_iva)``: every entry of ``alpha_tr_in[in_folds == m]``
       is fitted via a self-contained nested ``itr``-only sub-fit (penalty selection, base
       models, Tan simplex stack, ESS guard, and refit strictly on ``itr = in_folds != m``
-      anchored to strictly ``I_m``-free ``e_arm_mj_by_fold[m]``).
+      anchored to strictly ``I_m``-free ``e_arm_mj_by_fold[m]``). For data-adaptive
+      clipping, supply ``eta_clip_by_fold[m]`` fitted on that same complement.
     - Exact A <-> 1-A mirror symmetry when called identically for arm 0 and arm 1.
     - Small-n anchor fallback (n < 40 or min(n0, n1) < 12 -> pure riesz_sl_inv).
     - Zero g < 1.0 shrinkage; Tan C^2 convex calibration stacking + tr-only ESS guard.
@@ -1228,13 +1254,7 @@ def fit_calibrated_riesz_sl_arm(
     """
     cands = ("riesz_sl_inv", "riesz_cal_temp", "riesz_cal_lin", "riesz_cal_rkhs")
     n_tr = int(len(ind_tr))
-    n_va = int(len(e_arm_va))
-    a_lo = 1.0 + max(float(eta_clip), 1e-4)
-    a_max = min(1.0 / max(float(eta_clip), 1e-4), 50.0)
-    e_tr_c = np.clip(np.asarray(e_arm_tr_in, dtype=np.float64), eta_clip, 1.0 - eta_clip)
-    e_va_c = np.clip(np.asarray(e_arm_va, dtype=np.float64), eta_clip, 1.0 - eta_clip)
-    anc_tr = np.clip(1.0 / e_tr_c, a_lo, a_max)
-    anc_va = np.clip(1.0 / e_va_c, a_lo, a_max)
+    e_tr = np.asarray(e_arm_tr_in, dtype=np.float64)
 
     def _within_arm_kish_ess(al_arr: np.ndarray, ind_arr: np.ndarray | None) -> float:
         if len(al_arr) == 0:
@@ -1249,13 +1269,7 @@ def fit_calibrated_riesz_sl_arm(
         return float((np.sum(sub) ** 2) / max(float(np.sum(sub * sub)), 1e-12))
 
     t_f = np.asarray(ind_tr, dtype=np.float64)
-    n1 = int(np.sum(t_f > 0.5))
-    n0 = n_tr - n1
     uniq = np.unique(in_folds)
-    if n_tr < 40 or min(n0, n1) < 12 or len(uniq) < 2:
-        w_d = {nm: (1.0 if i == 0 else 0.0) for i, nm in enumerate(cands)}
-        return anc_va, anc_tr, w_d, _within_arm_kish_ess(anc_va, ind_va)
-
     lam_lin_grid = (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
 
@@ -1269,8 +1283,12 @@ def fit_calibrated_riesz_sl_arm(
         s_sent_tr: SentenceSetSplit | None,
         s_sent_ev: SentenceSetSplit | None,
         e_sub_mj: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
+        *,
+        eta_clip: float,
     ) -> tuple[np.ndarray, np.ndarray]:
         ns = int(len(t_s))
+        a_lo = 1.0 + max(float(eta_clip), 1e-4)
+        a_max = min(1.0 / max(float(eta_clip), 1e-4), 50.0)
         e_sc = np.clip(np.asarray(e_s, dtype=np.float64), eta_clip, 1.0 - eta_clip)
         e_evc = np.clip(np.asarray(e_ev, dtype=np.float64), eta_clip, 1.0 - eta_clip)
         anc_s = np.clip(1.0 / e_sc, a_lo, a_max)
@@ -1360,11 +1378,13 @@ def fit_calibrated_riesz_sl_arm(
         )
         ev_mat_s = np.column_stack([anc_ev, ev_temp_s, ev_lin_s, ev_rkhs_s])
         ev_mat_s = np.where(np.isfinite(ev_mat_s), ev_mat_s, anc_ev[:, None])
-        return np.clip(ev_mat_s @ w_s, a_lo, a_max), w_s
+        alpha_ev = np.clip(ev_mat_s @ w_s, a_lo, a_max)
+        return np.where(np.isfinite(alpha_ev), alpha_ev, anc_ev), w_s
 
     # 1. Outer validation weights alpha_va (fit on full tr -> predict va)
     alpha_va, w_sl = _fit_and_predict_split(
-        X_tr_xa, X_va_xa, e_tr_c, e_va_c, t_f, in_folds, sent_tr, sent_va, e_arm_mj_by_fold
+        X_tr_xa, X_va_xa, e_tr, e_arm_va, t_f, in_folds, sent_tr, sent_va, e_arm_mj_by_fold,
+        eta_clip=eta_clip,
     )
 
     # 2. Strictly I_m-free nested itr-only inner-OOF weights alpha_tr_in (Astra 6012fbcd §3.2 / A60-2):
@@ -1376,16 +1396,18 @@ def fit_calibrated_riesz_sl_arm(
     for m in uniq:
         itr = np.where(in_folds != m)[0]
         iva = np.where(in_folds == m)[0]
-        e_itr_m = _align_e_mj_to_indices(e_arm_mj_by_fold, int(m), itr, e_tr_c[itr])
-        e_iva_m = e_tr_c[iva]
+        # Do not pre-clip these anchors using treatment prevalence from fold m.
+        eta_m = eta_clip if eta_clip_by_fold is None else eta_clip_by_fold[int(m)]
+        e_itr_m = _align_e_mj_to_indices(e_arm_mj_by_fold, int(m), itr, e_tr[itr])
+        e_iva_m = e_tr[iva]
         sub_f_m = in_folds[itr] if len(uniq) >= 3 else _swap_symmetric_two_fold_split(t_f[itr])
         s_tr_m = sent_tr.slice_rows(itr) if (has_sent and sent_tr is not None) else None
         s_va_m = sent_tr.slice_rows(iva) if (has_sent and sent_tr is not None) else None
         al_iva_m, _ = _fit_and_predict_split(
-            X_tr_xa[itr], X_tr_xa[iva], e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None
+            X_tr_xa[itr], X_tr_xa[iva], e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
+            eta_clip=eta_m,
         )
         alpha_tr_in[iva] = al_iva_m
-    alpha_tr_in = np.where(np.isfinite(alpha_tr_in), alpha_tr_in, anc_tr)
 
     w_dict = {nm: float(w_sl[i]) for i, nm in enumerate(cands)}
     return alpha_va, alpha_tr_in, w_dict, _within_arm_kish_ess(alpha_va, ind_va)
@@ -1396,19 +1418,24 @@ def fit_calibrated_riesz_sl_arm(
 # ---------------------------------------------------------------------------
 
 
-def km_censor_survival_at(t_norm: np.ndarray, ev: np.ndarray, t_eval: float) -> float:
-    """Kaplan-Meier censoring survival G_KM(t_eval) treating events as competing censoring of C."""
-    if len(t_norm) == 0:
-        return 1.0
+def _km_censor_curve(t_norm: np.ndarray, ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return times and right limits of reverse KM before the RMST horizon.
+
+    Failures precede withdrawals at a tie. At each censoring time the remaining
+    risk set is everyone observed later plus those withdrawing at that time.
+    Group exact ties once, including withdrawals at time zero.
+    """
     is_c = (ev == 0) & (t_norm < 1.0 - 1e-12)
-    u_times = np.unique(t_norm[is_c & (t_norm <= t_eval + 1e-12)])
-    g = 1.0
-    for u in u_times:
-        nr = int(np.sum(t_norm >= u - 1e-12))
-        dc = int(np.sum(is_c & (np.abs(t_norm - u) <= 1e-12)))
-        if nr > 0:
-            g *= max(0.0, 1.0 - float(dc) / float(nr))
-    return float(g)
+    times, counts = np.unique(t_norm[is_c], return_counts=True)
+    later = len(t_norm) - np.searchsorted(np.sort(t_norm), times, side="right")
+    return times, np.cumprod(1.0 - counts / (later + counts))
+
+
+def km_censor_survival_at(t_norm: np.ndarray, ev: np.ndarray, t_eval: float) -> float:
+    """Kaplan-Meier censoring survival at a checkpoint, excluding censoring at H."""
+    times, g = _km_censor_curve(t_norm, ev)
+    end = int(np.searchsorted(times, t_eval + 1e-12, side="right"))
+    return float(g[end - 1]) if end else 1.0
 
 
 def effective_supported_horizon(
@@ -1418,31 +1445,18 @@ def effective_supported_horizon(
     horizon: float,
     g_thr: float = 0.06,
 ) -> float:
-    """Honest effective supported horizon sup{t in [0, H] : G_KM(t) >= g_thr} (Guardrail G-3)."""
+    """First drop below the censoring survival floor, capped by observed follow-up."""
     if len(t_norm) == 0:
         return 0.0
-    is_c = (ev == 0) & (t_norm < 1.0 - 1e-12)
-    u_times = np.unique(t_norm[is_c])
-    g = 1.0
-    for u in u_times:
-        nr = int(np.sum(t_norm >= u - 1e-12))
-        dc = int(np.sum(is_c & (np.abs(t_norm - u) <= 1e-12)))
-        g_next = g * max(0.0, 1.0 - float(dc) / float(nr)) if nr > 0 else 0.0
-        if g >= g_thr and g_next < g_thr:
-            return float(u) * float(horizon)
-        g = g_next
-    if g < g_thr:
-        return float(u_times[-1]) * float(horizon) if u_times.size > 0 else 0.0
-    return float(np.max(t_norm)) * float(horizon)
+    times, g = _km_censor_curve(t_norm, ev)
+    low = np.flatnonzero(g < g_thr)
+    cutoff = times[low[0]] if low.size else np.max(t_norm)
+    return float(cutoff) * float(horizon)
 
 
 def _poisson_upper_tail_p(n_c: int, e_max: float) -> float:
     """Exact one-sided Poisson survival tail P(Pois(e_max) >= n_c) (Astra 6012fbcd §2.2 / A60-5)."""
     if n_c <= 0:
-        return 1.0
-    if e_max <= 1e-12:
-        return 0.0
-    if float(n_c) <= float(e_max):
         return 1.0
     return float(sp_stats.poisson.sf(int(n_c) - 1, float(e_max)))
 

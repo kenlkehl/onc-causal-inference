@@ -84,6 +84,7 @@ from oci.swarm_pipeline.round3_components import (
     eval_g3_weibull4_wall_gate,
     fit_calibrated_riesz_sl_arm,
     fit_transform_sentence_set_blocks,
+    km_censor_survival_at,
     prepare_sentence_set_cache,
     run_oof_rmst_censor_support_proposals,
 )
@@ -3927,7 +3928,7 @@ def _compute_sharp_rmst_bounds(
     t_clip = np.clip(t, 0.0, 1.0)
     t_max = float(np.max(t_clip))
     # Exact nonparametric KM survival S_KM(u) on [0, t_max]
-    u_ev = np.unique(t_clip[(e == 1) & (t_clip > 0.0) & (t_clip <= t_max)])
+    u_ev = np.unique(t_clip[e == 1])
     s_cur = 1.0
     prev_t = 0.0
     area = 0.0
@@ -3943,14 +3944,8 @@ def _compute_sharp_rmst_bounds(
     r_min = float(area) * float(horizon)
     r_max = float(area + s_cur * max(1.0 - t_max, 0.0)) * float(horizon)
 
-    # Exact KM censoring survival G_KM(1.0-) strictly before horizon 1.0
-    u_ce = np.unique(t_clip[(e == 0) & (t_clip > 0.0) & (t_clip < 1.0)])
-    g_cur = 1.0
-    for cl in u_ce:
-        at_rc = int(np.sum((t_clip > cl) | ((t_clip == cl) & (e == 0))))
-        d_ce = int(np.sum((t_clip == cl) & (e == 0)))
-        if at_rc > 0:
-            g_cur *= max(0.0, 1.0 - float(d_ce) / float(at_rc))
+    # Use the same event-before-withdrawal tie convention as the wall screen.
+    g_cur = km_censor_survival_at(t_clip, e, 1.0)
     n_at_risk_h = int(np.sum(t >= 1.0 - 1e-12))
     has_cens = bool(np.any((e == 0) & (t < 1.0 - 1e-12)))
     support_failed = bool(
@@ -4066,6 +4061,7 @@ def _check_conditional_rmst_support_and_bounds(
     marginal_failed = False
     marginal_g: dict[str, float] = {}
     marginal_n_risk: dict[str, int] = {}
+    supported_horizon_by_arm = {"arm0": H, "arm1": H}
     for arm_v in (0, 1):
         ma = a_int == arm_v
         _, _, g_a, km_fail = _compute_sharp_rmst_bounds(t_clip[ma], ev[ma], horizon=H)
@@ -4075,6 +4071,19 @@ def _check_conditional_rmst_support_and_bounds(
         marginal_n_risk[f"arm{arm_v}"] = n_risk_a
         if km_fail or (has_cens_a and (g_a < g_min_threshold or n_risk_a < min_at_risk_h)):
             marginal_failed = True
+            t_arm = t_clip[ma]
+            ev_arm = ev[ma]
+            h_arm = effective_supported_horizon(t_arm, ev_arm, horizon=H, g_thr=g_min_threshold)
+            if has_cens_a and n_risk_a < min_at_risk_h:
+                # The count rule starts only after the first withdrawal. Before
+                # that time every restricted outcome is observed, even in tiny arms.
+                first_censor = float(np.min(t_arm[ev_arm == 0]))
+                kth_last = (
+                    float(np.partition(t_arm, -min_at_risk_h)[-min_at_risk_h])
+                    if len(t_arm) >= min_at_risk_h else 0.0
+                )
+                h_arm = min(h_arm, H * max(first_censor, kth_last))
+            supported_horizon_by_arm[f"arm{arm_v}"] = h_arm
 
     def _scale_invariant_round_fit(col: np.ndarray) -> tuple[np.ndarray, float, float]:
         c = np.asarray(col, dtype=np.float64)
@@ -4467,6 +4476,9 @@ def _check_conditional_rmst_support_and_bounds(
         #     and disjoint target-population union tail bounds (A0B-1).
         if ps_ctx_arr is not None:
             u_ps = np.unique(ps_ctx_arr)
+            if ps_q_arr is not None:
+                # Query-only strata have no follow-up data in either arm.
+                q_followup_unsup_mask |= ~np.isin(ps_q_arr, u_ps)
             n_u_ps = max(1, int(u_ps.size))
             for arm_v in (0, 1):
                 ma_ps = a_int == arm_v
@@ -5053,7 +5065,6 @@ def _check_conditional_rmst_support_and_bounds(
         if marginal_failed
         else ("insufficient_conditional_followup_support" if conditional_failed else None)
     )
-    supported_horizon_by_arm: dict[str, float] = {"arm0": float(H), "arm1": float(H)}
     for fl in failed_leaf_info:
         ak = f"arm{int(fl['arm'])}"
         supported_horizon_by_arm[ak] = min(supported_horizon_by_arm[ak], float(fl["t_cens_max_supported"]))
@@ -8192,6 +8203,7 @@ def _fit_propensity_models_set(
     sent_tr: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
+    use_centered_tensor: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
@@ -8314,6 +8326,7 @@ def _fit_propensity_models_set(
         kb_tr_e, kb_evs_e, kfn_e, kord_e = build_mkl_tensor_feature_dicts(
             bf_tr.blocks, ev_b_mkl, sent_tr, ev_s_mkl,
             max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
+            use_centered_tensor=use_centered_tensor,
         )
         if kord_e:
             bf_mkl_tr = _BlockBundle(kb_tr_e, kfn_e, kord_e)
@@ -8628,6 +8641,7 @@ def _fit_pooled_s_outcome_candidates(
     sent_sub: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
+    use_centered_tensor: bool = False,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray | None]], dict[str, tuple[np.ndarray, np.ndarray | None]]]:
     """Swap-symmetric pooled S-learner outcome candidates (m_block_pool, m_lgb_pool, m_mkl_tensor_pool) on full n_sub.
 
@@ -8877,19 +8891,45 @@ def _fit_pooled_s_outcome_candidates(
     if bf_q is not None:
         ev_b_mp.append(bf_q.blocks)
         ev_s_mp.append(sent_q)
+    sentence_spectra: dict[str, list[float]] = {}
     kb_tr_m, kb_evs_m, kfn_m, kord_m = build_mkl_tensor_feature_dicts(
         bf_sub.blocks, ev_b_mp, sent_sub, ev_s_mp,
         max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
+        use_centered_tensor=use_centered_tensor,
+        sentence_spectra_out=sentence_spectra if use_centered_tensor else None,
     )
     if kord_m:
         bf_mkl_sub = _BlockBundle(kb_tr_m, kfn_m, kord_m)
         bf_mkl_va = _BlockBundle(kb_evs_m[0], kfn_m, kord_m)
         bf_mkl_q = _BlockBundle(kb_evs_m[1], kfn_m, kord_m) if bf_q is not None else None
-        bf_ms_tr = _with_s(bf_mkl_sub, Zi_sub, s_sub)
-        bf_ms_v0 = _with_s(bf_mkl_va, Zi_va, s_va_neg)
-        bf_ms_v1 = _with_s(bf_mkl_va, Zi_va, s_va_pos)
-        bf_ms_q0 = _with_s(bf_mkl_q, Zi_q, s_q_neg) if (bf_mkl_q is not None and Zi_q is not None) else None
-        bf_ms_q1 = _with_s(bf_mkl_q, Zi_q, s_q_pos) if (bf_mkl_q is not None and Zi_q is not None) else None
+
+        # Two leading training axes per sentence or product block (at most 12).
+        # Keep the training spectral scaling and let block ridge penalize or drop
+        # the entire signed block independently of the main and raw interactions.
+        signed_axes: list[tuple[str, int]] = []
+        for key, spectrum in sentence_spectra.items():
+            stop = min(2, len(spectrum))
+            # A partial eigenspace would depend on the arbitrary eigenbasis.
+            # Use the same relative resolution as the spectral feature map.
+            while 0 < stop < len(spectrum) and spectrum[stop - 1] - spectrum[stop] <= 1e-6 * spectrum[0]:
+                stop -= 1
+            signed_axes.extend((key, j) for j in range(stop))
+
+        def _with_mkl_s(bf: _BlockBundle, Zi: np.ndarray, s: np.ndarray) -> _BlockBundle:
+            out = _with_s(bf, Zi, s)
+            if not signed_axes:
+                return out
+            Z = np.column_stack([bf.blocks[key][:, j] for key, j in signed_axes])
+            return _attach_single_mil_block(
+                out, s[:, None] * Z, [f"s_arm_{kfn_m[key][j]}" for key, j in signed_axes],
+                block_name="s_arm_mkl",
+            )
+
+        bf_ms_tr = _with_mkl_s(bf_mkl_sub, Zi_sub, s_sub)
+        bf_ms_v0 = _with_mkl_s(bf_mkl_va, Zi_va, s_va_neg)
+        bf_ms_v1 = _with_mkl_s(bf_mkl_va, Zi_va, s_va_pos)
+        bf_ms_q0 = _with_mkl_s(bf_mkl_q, Zi_q, s_q_neg) if (bf_mkl_q is not None and Zi_q is not None) else None
+        bf_ms_q1 = _with_mkl_s(bf_mkl_q, Zi_q, s_q_pos) if (bf_mkl_q is not None and Zi_q is not None) else None
         jb_ms = _fit_joint_block_ridge(bf_ms_tr, y_sub, allow_null_primary=True)
         if is_binary:
             X_tr_ms, lam_ref_ms = jb_ms.build_scaled_matrix(bf_ms_tr)
@@ -9634,6 +9674,7 @@ def _fit_outer_fold_universe(
     sent_tr: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
+    use_centered_tensor: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -9876,6 +9917,7 @@ def _fit_outer_fold_universe(
             A_tr[itr], y_surr_tr[itr], None,
             mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
+            use_centered_tensor=use_centered_tensor,
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
@@ -9894,6 +9936,7 @@ def _fit_outer_fold_universe(
     E_in_mat = np.column_stack([e_in_base[nm] for nm in e_names])
 
     e_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    eta_mj_by_fold: dict[int, float] = {}
     if v33_deep:
         # V3.3/V3.4 exact 0.0 inner-fold outcome & assignment decoupling via pairwise nested sub-split
         e_in = np.full(n_tr, np.nan, dtype=np.float64)
@@ -9908,6 +9951,7 @@ def _fit_outer_fold_universe(
                     A_tr[ia], y_surr_tr[ia], None,
                     mode=mode, is_refit=False, seed=seed + 311 + fold_k * 17 + int(a_f),
                     v33_deep=True, enable_d5_lgb=v35_enhanced,
+                    use_centered_tensor=use_centered_tensor,
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
@@ -9941,6 +9985,7 @@ def _fit_outer_fold_universe(
                 )
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
                 eta_mj = max(0.005, min(0.015, 0.10 * pi_min_mj, 0.5 / math.sqrt(max(float(len(A_mj)), 1.0))))
+                eta_mj_by_fold[int(j_f)] = eta_mj
                 use_pj, paj, pbj, e_mj_cal = _fit_inner_platt_gate(e_mj_raw, A_mj, f_mj, eta_mj)
                 if v34_hardened:
                     e_mj_by_fold[int(j_f)] = (idx_mj, e_mj_cal)
@@ -9956,6 +10001,7 @@ def _fit_outer_fold_universe(
                 A_mj = A_tr[idx_mj]
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
                 eta_mj = max(0.005, min(0.015, 0.10 * pi_min_mj, 0.5 / math.sqrt(max(float(len(A_mj)), 1.0))))
+                eta_mj_by_fold[int(j_f)] = eta_mj
                 n0_mj, n1_mj = int(np.sum(A_mj < 0.5)), int(np.sum(A_mj >= 0.5))
                 if min(n0_mj, n1_mj) >= 4 and len(idx_mj) >= 16:
                     # Strictly sub-split-clean base bundle + canonical MIL-aligned 2-fold partition (A8C-4)
@@ -9971,6 +10017,7 @@ def _fit_outer_fold_universe(
                             A_tr[s_tr], y_surr_tr[s_tr], None,
                             mode=mode, is_refit=False, seed=seed + 317 + fold_k * 17 + int(j_f) * 3 + s_k,
                             v33_deep=True, enable_d5_lgb=v35_enhanced,
+                            use_centered_tensor=use_centered_tensor,
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
                         )
@@ -10017,6 +10064,7 @@ def _fit_outer_fold_universe(
         bf_tr, bf_va, bf_q, A_tr, y_surr_tr, ref_cv,
         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
+        use_centered_tensor=use_centered_tensor,
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
@@ -10074,6 +10122,7 @@ def _fit_outer_fold_universe(
             sent_tr=sent_tr,
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm1,
+            eta_clip_by_fold=eta_mj_by_fold or None,
         )
         alpha0_va_k, alpha0_in_k, riesz_w0_k, riesz_ess0_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
@@ -10089,6 +10138,7 @@ def _fit_outer_fold_universe(
             sent_tr=sent_tr,
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm0,
+            eta_clip_by_fold=eta_mj_by_fold or None,
         )
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
@@ -10299,6 +10349,7 @@ def _fit_outer_fold_universe(
                     bf_src_all, bf_eval, bf_q_eval, a_sub, y_sub, cv_override,
                     is_binary=is_bin, is_refit=is_ref, seed=run_seed,
                     sent_sub=sent_sub_all, sent_va=sent_eval, sent_q=sent_q_eval,
+                    use_centered_tensor=use_centered_tensor,
                 )
                 r0.update(rp0)
                 r1.update(rp1)
@@ -12558,6 +12609,7 @@ class _OutsideInCausalPipelineBase:
                     "v33_deep": self._v33_deep,
                     "v34_hardened": self._v34_hardened,
                     "v35_enhanced": self._v35_enhanced,
+                    "use_centered_tensor": getattr(self, "use_centered_tensor", False),
                     "in_folds_override": in_folds_k,
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
@@ -12868,8 +12920,6 @@ class _OutsideInCausalPipelineBase:
             n_joint_cells_tested = 0
             n_1d_cells_tested = 0
             n_prespecified_strata_tested = 0
-            detected_prespecified_vals: list[Any] = []
-            empty_prespecified_vals: list[Any] = []
             detected_oof_tree_rules: list[tuple[list[tuple[Any, np.ndarray | None, np.ndarray | None, set[int], set[int]]], int, np.ndarray]] = []
             oof_tree_depths_tested: list[int] = []
             p0_cap = min(max(p0_marg, 0.05), 0.90)
@@ -12900,10 +12950,8 @@ class _OutsideInCausalPipelineBase:
                         tbl_ps = [[n1_c, 0], [n1_rest, n0_rest]] if n0_c == 0 else [[0, n0_c], [n1_rest, n0_rest]]
                         p_fish = float(sp_stats.fisher_exact(tbl_ps, alternative=alt_ps).pvalue)
                         p_fish_bonf = float(max(1, n_prespecified_strata_tested)) * p_fish
-                        empty_prespecified_vals.append(ps_val)
                         if is_declared_excl or prespecified_empty_arm_policy == "abstain":
                             discrete_zero_cell_violation = True
-                            detected_prespecified_vals.append(ps_val)
                             discrete_zero_cells.append(
                                 {
                                     "source": "prespecified_stratum",
@@ -13424,10 +13472,11 @@ class _OutsideInCausalPipelineBase:
             # Read-only query diagnostic: flag query rows falling into any context-detected
             # prespecified (observed empty OR abstention-triggering), discrete, or continuous-OOF-tree
             # zero-arm stratum (NEVER influences context abstention or predictions; strictly row-independent!).
-            ps_q_flag_vals = list(dict.fromkeys(empty_prespecified_vals + detected_prespecified_vals))
-            if ps_q_flag_vals and ps_q_valid is not None:
-                for ps_val in ps_q_flag_vals:
-                    q_unsup_mask = q_unsup_mask | (ps_q_valid == ps_val)
+            if ps_q_valid is not None and ps_ctx_valid is not None:
+                # A query needs observed rows in both arms of its declared stratum,
+                # even for cells below the population-level materiality thresholds.
+                for arm in (0, 1):
+                    q_unsup_mask |= ~np.isin(ps_q_valid, ps_ctx_valid[a_int == arm])
             if (detected_discrete_cell_specs or detected_oof_tree_rules) and study.X_manual_q is not None and study.X_manual_q.shape[0] == n_q:
                 X_pos_q_clean = np.where(
                     np.isfinite(study.X_manual_q), np.asarray(study.X_manual_q, dtype=np.float64), 0.0
@@ -14388,6 +14437,11 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     3. **Exact ``alpha == 0`` flatness at Stage 4**: Routes ``alpha_star <= 0.0`` directly to
        ``project_constant_contrast_box_and_moments``, eliminating ``1e-4`` cross-fold ATE
        jitter and guaranteeing exact ``std(cate) == 0.0`` whenever the gate stays closed.
+
+    Opt in with ``use_centered_tensor=True`` to center the structured and sentence
+    kernel factors on training rows with notes in the propensity and pooled outcome
+    candidates. The pooled outcome model can also select treatment interactions
+    with the leading sentence and tensor axes. Support checks are unchanged.
     """
 
     name: str = "unified_causal_pipeline_v3_5"
@@ -14438,6 +14492,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         num_km_enable_anisotropy_centering: bool = True,
         num_km_preserve_nominal_thresholds: bool = False,
         arms_ok_z: float = 1.0,
+        use_centered_tensor: bool = False,
     ) -> None:
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
@@ -14490,6 +14545,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.num_km_enable_anisotropy_centering = bool(num_km_enable_anisotropy_centering)
         self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
         self.arms_ok_z = max(0.0, float(arms_ok_z))
+        self.use_centered_tensor = bool(use_centered_tensor)
 
 
 __all__ = [

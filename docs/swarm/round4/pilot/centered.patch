@@ -1,0 +1,240 @@
+--- a/oci/swarm_pipeline/unified_v3.py
++++ b/oci/swarm_pipeline/unified_v3.py
+@@ -8192,6 +8192,7 @@
+     sent_tr: SentenceSetSplit | None = None,
+     sent_va: SentenceSetSplit | None = None,
+     sent_q: SentenceSetSplit | None = None,
++    use_centered_tensor: bool = False,
+ ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
+     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
+@@ -8314,6 +8315,7 @@
+         kb_tr_e, kb_evs_e, kfn_e, kord_e = build_mkl_tensor_feature_dicts(
+             bf_tr.blocks, ev_b_mkl, sent_tr, ev_s_mkl,
+             max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
++            use_centered_tensor=use_centered_tensor,
+         )
+         if kord_e:
+             bf_mkl_tr = _BlockBundle(kb_tr_e, kfn_e, kord_e)
+@@ -8628,6 +8630,7 @@
+     sent_sub: SentenceSetSplit | None = None,
+     sent_va: SentenceSetSplit | None = None,
+     sent_q: SentenceSetSplit | None = None,
++    use_centered_tensor: bool = False,
+ ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray | None]], dict[str, tuple[np.ndarray, np.ndarray | None]]]:
+     """Swap-symmetric pooled S-learner outcome candidates (m_block_pool, m_lgb_pool, m_mkl_tensor_pool) on full n_sub.
+
+@@ -8880,16 +8883,38 @@
+     kb_tr_m, kb_evs_m, kfn_m, kord_m = build_mkl_tensor_feature_dicts(
+         bf_sub.blocks, ev_b_mp, sent_sub, ev_s_mp,
+         max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
++        use_centered_tensor=use_centered_tensor,
+     )
+     if kord_m:
+         bf_mkl_sub = _BlockBundle(kb_tr_m, kfn_m, kord_m)
+         bf_mkl_va = _BlockBundle(kb_evs_m[0], kfn_m, kord_m)
+         bf_mkl_q = _BlockBundle(kb_evs_m[1], kfn_m, kord_m) if bf_q is not None else None
+-        bf_ms_tr = _with_s(bf_mkl_sub, Zi_sub, s_sub)
+-        bf_ms_v0 = _with_s(bf_mkl_va, Zi_va, s_va_neg)
+-        bf_ms_v1 = _with_s(bf_mkl_va, Zi_va, s_va_pos)
+-        bf_ms_q0 = _with_s(bf_mkl_q, Zi_q, s_q_neg) if (bf_mkl_q is not None and Zi_q is not None) else None
+-        bf_ms_q1 = _with_s(bf_mkl_q, Zi_q, s_q_pos) if (bf_mkl_q is not None and Zi_q is not None) else None
++
++        # Two leading training axes per sentence or product block (at most 12).
++        # Keep the training spectral scaling and let block ridge penalize or drop
++        # the entire signed block independently of the main and raw interactions.
++        signed_axes = [
++            (key, j)
++            for key in kord_m
++            if use_centered_tensor and (key.startswith("mkl_tset_") or "_x_t" in key)
++            for j in range(min(2, kb_tr_m[key].shape[1]))
++        ]
++
++        def _with_mkl_s(bf: _BlockBundle, Zi: np.ndarray, s: np.ndarray) -> _BlockBundle:
++            out = _with_s(bf, Zi, s)
++            if not signed_axes:
++                return out
++            Z = np.column_stack([bf.blocks[key][:, j] for key, j in signed_axes])
++            return _attach_single_mil_block(
++                out, s[:, None] * Z, [f"s_arm_{kfn_m[key][j]}" for key, j in signed_axes],
++                block_name="s_arm_mkl",
++            )
++
++        bf_ms_tr = _with_mkl_s(bf_mkl_sub, Zi_sub, s_sub)
++        bf_ms_v0 = _with_mkl_s(bf_mkl_va, Zi_va, s_va_neg)
++        bf_ms_v1 = _with_mkl_s(bf_mkl_va, Zi_va, s_va_pos)
++        bf_ms_q0 = _with_mkl_s(bf_mkl_q, Zi_q, s_q_neg) if (bf_mkl_q is not None and Zi_q is not None) else None
++        bf_ms_q1 = _with_mkl_s(bf_mkl_q, Zi_q, s_q_pos) if (bf_mkl_q is not None and Zi_q is not None) else None
+         jb_ms = _fit_joint_block_ridge(bf_ms_tr, y_sub, allow_null_primary=True)
+         if is_binary:
+             X_tr_ms, lam_ref_ms = jb_ms.build_scaled_matrix(bf_ms_tr)
+@@ -9634,6 +9659,7 @@
+     sent_tr: SentenceSetSplit | None = None,
+     sent_va: SentenceSetSplit | None = None,
+     sent_q: SentenceSetSplit | None = None,
++    use_centered_tensor: bool = False,
+ ) -> _OuterFoldResult:
+     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
+
+@@ -9876,6 +9902,7 @@
+             A_tr[itr], y_surr_tr[itr], None,
+             mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
+             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
++            use_centered_tensor=use_centered_tensor,
+             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
+             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
+         )
+@@ -9908,6 +9935,7 @@
+                     A_tr[ia], y_surr_tr[ia], None,
+                     mode=mode, is_refit=False, seed=seed + 311 + fold_k * 17 + int(a_f),
+                     v33_deep=True, enable_d5_lgb=v35_enhanced,
++                    use_centered_tensor=use_centered_tensor,
+                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
+                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
+                 )
+@@ -9971,6 +9999,7 @@
+                             A_tr[s_tr], y_surr_tr[s_tr], None,
+                             mode=mode, is_refit=False, seed=seed + 317 + fold_k * 17 + int(j_f) * 3 + s_k,
+                             v33_deep=True, enable_d5_lgb=v35_enhanced,
++                            use_centered_tensor=use_centered_tensor,
+                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
+                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
+                         )
+@@ -10017,6 +10046,7 @@
+         bf_tr, bf_va, bf_q, A_tr, y_surr_tr, ref_cv,
+         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
+         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
++        use_centered_tensor=use_centered_tensor,
+         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
+         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
+     )
+@@ -10299,6 +10329,7 @@
+                     bf_src_all, bf_eval, bf_q_eval, a_sub, y_sub, cv_override,
+                     is_binary=is_bin, is_refit=is_ref, seed=run_seed,
+                     sent_sub=sent_sub_all, sent_va=sent_eval, sent_q=sent_q_eval,
++                    use_centered_tensor=use_centered_tensor,
+                 )
+                 r0.update(rp0)
+                 r1.update(rp1)
+@@ -12558,6 +12589,7 @@
+                     "v33_deep": self._v33_deep,
+                     "v34_hardened": self._v34_hardened,
+                     "v35_enhanced": self._v35_enhanced,
++                    "use_centered_tensor": getattr(self, "use_centered_tensor", False),
+                     "in_folds_override": in_folds_k,
+                     "bf_tr_base": bf_tr_base_k,
+                     "mil_feature_names": mil_fnames_k,
+@@ -14388,6 +14420,11 @@
+     3. **Exact ``alpha == 0`` flatness at Stage 4**: Routes ``alpha_star <= 0.0`` directly to
+        ``project_constant_contrast_box_and_moments``, eliminating ``1e-4`` cross-fold ATE
+        jitter and guaranteeing exact ``std(cate) == 0.0`` whenever the gate stays closed.
++
++    Opt in with ``use_centered_tensor=True`` to center the structured and sentence
++    kernel factors on training rows with notes in the propensity and pooled outcome
++    candidates. The pooled outcome model can also select treatment interactions
++    with the leading sentence and tensor axes. Support checks are unchanged.
+     """
+
+     name: str = "unified_causal_pipeline_v3_5"
+@@ -14438,6 +14475,7 @@
+         num_km_enable_anisotropy_centering: bool = True,
+         num_km_preserve_nominal_thresholds: bool = False,
+         arms_ok_z: float = 1.0,
++        use_centered_tensor: bool = False,
+     ) -> None:
+         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
+             raise ValueError(
+@@ -14490,6 +14528,7 @@
+         self.num_km_enable_anisotropy_centering = bool(num_km_enable_anisotropy_centering)
+         self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
+         self.arms_ok_z = max(0.0, float(arms_ok_z))
++        self.use_centered_tensor = bool(use_centered_tensor)
+
+
+ __all__ = [
+--- a/oci/swarm_pipeline/round3_components.py
++++ b/oci/swarm_pipeline/round3_components.py
+@@ -901,6 +901,7 @@
+     max_rank_struct: int = 32,
+     max_rank_text: int = 48,
+     max_rank_tensor: int = 32,
++    use_centered_tensor: bool = False,
+     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
+ ) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray]], dict[str, list[str]], tuple[str, ...]]:
+     """Build per-modality clean structured + bounded K_T_set + Schur-product tensor blocks.
+@@ -908,6 +909,9 @@
+     Strictly fits all scales, bandwidths, double-centering stats, and spectral axes on tr.
+     Explicitly excludes text_numeric from cross-modal tensor products (preserving unseen-site
+     stability while capturing manual x text and longitudinal_ts x text interactions).
++    With use_centered_tensor, center both factors over the same training patients
++    with notes before multiplying. This removes the mean structured feature times
++    text component, without assuming independence of the two modalities.
+     """
+     b_tr: dict[str, np.ndarray] = {}
+     b_evs: list[dict[str, np.ndarray]] = [{} for _ in blocks_evs]
+@@ -919,13 +923,17 @@
+         rk: int,
+         h_tr: np.ndarray | None = None,
+         h_evs: Sequence[np.ndarray | None] | None = None,
+-    ) -> None:
++    ) -> tuple[np.ndarray, list[np.ndarray]]:
+         Kc_tt, Kc_evs = double_center_masked_kernel(Ktt, Kevs, h_tr, h_evs)
+         ft, fe_l = spectral_features_from_centered_gram(Kc_tt, Kc_evs, has_tr=h_tr, max_rank=rk)
+         if ft.shape[1] > 0:
++            if use_centered_tensor and h_tr is not None:
++                # Eigensolver roundoff can give masked rows tiny nonzero loadings.
++                ft[~h_tr] = 0.0
+             b_tr[nm] = ft
+             for idx_e, fe in enumerate(fe_l):
+                 b_evs[idx_e][nm] = fe
++        return Kc_tt, Kc_evs
+
+     struct_grams: dict[str, tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]]] = {}
+     for mnm in ("manual", "longitudinal_ts"):
+@@ -941,26 +949,26 @@
+                 _add_gram(f"mkl_{mnm}_nl", res_k[2], res_k[3], max_rank_struct)
+
+     if sent_tr is not None and sent_tr.active:
+-        res_tall = compute_set_rbf_gram_cross(sent_tr, sent_evs, use_novel=False, gammas=gammas, min_tr_with_notes=4)
+-        if res_tall is not None:
+-            Kta_tt, Kta_evs, hta_tr, hta_evs = res_tall
+-            _add_gram("mkl_tset_all", Kta_tt, Kta_evs, max_rank_text, hta_tr, hta_evs)
+-            # Double-center K_T first (with has_notes==0 mapped to 0.0) -> pure orthogonal Schur product K_S_nl ⊙ Kc_T
+-            Kta_c_tt, Kta_c_evs = double_center_masked_kernel(Kta_tt, Kta_evs, hta_tr, hta_evs)
+-            for mnm, rk_s in struct_grams.items():
+-                Kt_prod_tt = rk_s[2] * Kta_c_tt
+-                Kt_prod_evs = [ke_s * ke_t for ke_s, ke_t in zip(rk_s[3], Kta_c_evs, strict=True)]
+-                _add_gram(f"mkl_{mnm}_x_tall", Kt_prod_tt, Kt_prod_evs, max_rank_tensor, hta_tr, hta_evs)
+-
+-        res_tnov = compute_set_rbf_gram_cross(sent_tr, sent_evs, use_novel=True, gammas=gammas, min_tr_with_notes=10)
+-        if res_tnov is not None:
+-            Ktn_tt, Ktn_evs, htn_tr, htn_evs = res_tnov
+-            _add_gram("mkl_tset_nov", Ktn_tt, Ktn_evs, min(32, max_rank_text), htn_tr, htn_evs)
+-            Ktn_c_tt, Ktn_c_evs = double_center_masked_kernel(Ktn_tt, Ktn_evs, htn_tr, htn_evs)
+-            for mnm, rk_s in struct_grams.items():
+-                Kn_prod_tt = rk_s[2] * Ktn_c_tt
+-                Kn_prod_evs = [ke_s * ke_t for ke_s, ke_t in zip(rk_s[3], Ktn_c_evs, strict=True)]
+-                _add_gram(f"mkl_{mnm}_x_tnov", Kn_prod_tt, Kn_prod_evs, min(24, max_rank_tensor), htn_tr, htn_evs)
++        for kind, min_notes, text_rank, tensor_rank in (
++            ("all", 4, max_rank_text, max_rank_tensor),
++            ("nov", 10, min(32, max_rank_text), min(24, max_rank_tensor)),
++        ):
++            text_gram = compute_set_rbf_gram_cross(
++                sent_tr, sent_evs, use_novel=(kind == "nov"), gammas=gammas, min_tr_with_notes=min_notes
++            )
++            if text_gram is None:
++                continue
++            Kt, Kt_evs, has_tr, has_evs = text_gram
++            Ktc, Ktc_evs = _add_gram(f"mkl_tset_{kind}", Kt, Kt_evs, text_rank, has_tr, has_evs)
++            for mnm, (_, _, Ks, Ks_evs) in struct_grams.items():
++                if use_centered_tensor:
++                    Ks, Ks_evs = double_center_masked_kernel(Ks, Ks_evs, has_tr, has_evs)
++                # Center the product too, since the two factors can be correlated.
++                _add_gram(
++                    f"mkl_{mnm}_x_t{kind}", Ks * Ktc,
++                    [s * t for s, t in zip(Ks_evs, Ktc_evs, strict=True)],
++                    tensor_rank, has_tr, has_evs,
++                )
+
+     order = tuple(b_tr.keys())
+     fnames = {k: [f"{k}__{j:02d}" for j in range(b_tr[k].shape[1])] for k in order}

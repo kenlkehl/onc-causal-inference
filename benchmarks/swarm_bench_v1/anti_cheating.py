@@ -38,6 +38,7 @@ FORBIDDEN_IMPORT_SUBSTRINGS = (
     "adversarial_healthcare_unseen_text_dgps",
     "adversarial_healthcare_r4_dgps",
     "adversarial_healthcare_r5_dgps",
+    "adversarial_healthcare_r6_dgps",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -97,6 +98,8 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_adversarial_healthcare_r5_laws",
         "get_adversarial_healthcare_r5_dev_laws",
         "get_adversarial_healthcare_r5_sealed_eval_laws",
+        "get_adversarial_healthcare_r6_sealed_eval_laws",
+        "compute_r6_sealed_eval_manifest",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -118,6 +121,7 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "adversarial_healthcare_unseen_text_dgps",
     "adversarial_healthcare_r4_dgps",
     "adversarial_healthcare_r5_dgps",
+    "adversarial_healthcare_r6_dgps",
     "eval_ledger",
 )
 
