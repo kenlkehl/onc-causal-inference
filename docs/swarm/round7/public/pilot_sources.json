@@ -1,0 +1,1405 @@
+{
+  "base": "ab45964ceb346c9382d7b875431e2d572ef4c799",
+  "files": {
+    "01908e6333ec8dcfc4e07cd5549f09e4f6505b0139796f2811c49aa5318737f9": {
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "03938fbc15f0b2ec820e78d41fa1ea49f7132e2134e83dd5953f53dd16b9840c": {
+      "changes": [
+        [
+          7966,
+          7966,
+          "def _residual_midpoints(\n    baseline: tuple[np.ndarray, np.ndarray, np.ndarray],\n    directions: tuple[np.ndarray, np.ndarray, np.ndarray],\n    propensity: tuple[np.ndarray, np.ndarray, np.ndarray],\n    alpha: float,\n) -> tuple[np.ndarray, np.ndarray, np.ndarray]:\n    \"\"\"Use a training-centered direction in the observational-mean parametrization.\n\n    The arm increments before any support or moment projection are\n    (a - e(x)) times the centered change in contrast. No evaluation-set\n    means enter this calculation.\n    \"\"\"\n    center = float(np.mean(directions[0]))\n    tr, va, query = (\n        mid + (0.5 - e) * alpha * (d - center)\n        for mid, d, e in zip(baseline, directions, propensity, strict=True)\n    )\n    return tr, va, query\n\n\n"
+        ],
+        [
+          9060,
+          9060,
+          "    use_sparse_effect: bool = False,\n"
+        ],
+        [
+          9102,
+          9102,
+          "    if use_sparse_effect and mode == \"full\":\n        expected = (*expected, \"sparse_score_r\")\n"
+        ],
+        [
+          9189,
+          9189,
+          "\n    if use_sparse_effect:\n        # Fold-specific residuals and training-only dictionary. The returned\n        # contrasts are already centered using these same training rows.\n        from oci.swarm_pipeline.sparse_score import sparse_effect\n\n        _, sv, sq = sparse_effect(Xc_tr, Xc_va, Xc_q, W_tr, R_tr, w_prec_tr)\n        out[\"sparse_score_r\"] = (sv, sq)\n"
+        ],
+        [
+          9748,
+          9748,
+          "    use_sparse_effect: bool = False,\n    use_residual_midpoint: bool = False,\n"
+        ],
+        [
+          10836,
+          10837,
+          "                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          10864,
+          10865,
+          "                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          10888,
+          10889,
+          "        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11247,
+          11248,
+          "                        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11538,
+          11538,
+          "                mid = (bc0_in, bc0_va, bc0_q)\n                if use_residual_midpoint and not is_rmst:\n                    # Vary the contrast holding the predicted observational\n                    # mean fixed before standardizing marginal arm means.\n                    mid = _residual_midpoints(\n                        mid, (delta_in, delta_va_s, delta_q_s), (e_in, e_va, e_q), alpha\n                    )\n"
+        ],
+        [
+          11539,
+          11540,
+          "                    *mid,\n"
+        ],
+        [
+          12691,
+          12691,
+          "                    \"use_sparse_effect\": getattr(self, \"use_sparse_effect\", False),\n                    \"use_residual_midpoint\": getattr(self, \"use_residual_midpoint\", False),\n"
+        ],
+        [
+          14544,
+          14544,
+          "\n    use_sparse_effect adds a residual-regression candidate with a\n    fold-local dictionary of linear terms and products. The experimental\n    use_residual_midpoint option holds the observational mean fixed before\n    the arm moment projection for binary and continuous outcomes. Both\n    options are disabled by default.\n"
+        ],
+        [
+          14596,
+          14596,
+          "        use_sparse_effect: bool = False,\n        use_residual_midpoint: bool = False,\n"
+        ],
+        [
+          14649,
+          14649,
+          "        self.use_sparse_effect = bool(use_sparse_effect)\n        self.use_residual_midpoint = bool(use_residual_midpoint)\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "0ab796f75216495ab30cc8027098b5a46c8f8e973e3df1937cceaa3ab389a390": {
+      "path": "benchmarks/swarm_bench_v1/anti_cheating.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c": {
+      "path": "oci/swarm_pipeline/__init__.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "15135cb2a120a84f7d1d1cd92c015164f5079c13eda7c51bfe060e2f9bff635b": {
+      "changes": [
+        [
+          55,
+          56,
+          "from typing import Any, Callable, Mapping, Sequence\n"
+        ],
+        [
+          98,
+          101,
+          ""
+        ],
+        [
+          4136,
+          4137,
+          ""
+        ],
+        [
+          5179,
+          5195,
+          ""
+        ],
+        [
+          5232,
+          5234,
+          ""
+        ],
+        [
+          5274,
+          5279,
+          "    if exact_strata is None:\n"
+        ],
+        [
+          5283,
+          5286,
+          "            \"standardized_bounds_withheld_reason\": \"no_exact_discrete_design_cells\",\n"
+        ],
+        [
+          9308,
+          9310,
+          "    if use_sparse_effect or use_sparse_prior:\n        if sparse_view is None:\n            sparse_view = (Xc_tr, Xc_va, Xc_q)\n"
+        ],
+        [
+          12501,
+          12502,
+          ""
+        ],
+        [
+          12713,
+          12720,
+          ""
+        ],
+        [
+          12737,
+          12738,
+          ""
+        ],
+        [
+          14034,
+          14036,
+          ""
+        ],
+        [
+          14878,
+          14880,
+          ""
+        ],
+        [
+          14938,
+          14939,
+          ""
+        ],
+        [
+          15000,
+          15001,
+          ""
+        ]
+      ],
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98": {
+      "path": "oci/swarm_pipeline/neural_numeric.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b": {
+      "path": "oci/swarm_pipeline/sparse_score.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822": {
+      "path": "oci/swarm_pipeline/round3_components.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba": {
+      "path": "oci/swarm_pipeline/neural_text.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "2eb8f1dc3af068d4417eb9ecdfffc635020c68a0d59a9723e77d02f02d837e66": {
+      "changes": [
+        [
+          55,
+          56,
+          "from typing import Any, Callable, Mapping, Sequence\n"
+        ],
+        [
+          98,
+          101,
+          ""
+        ],
+        [
+          3981,
+          3996,
+          ""
+        ],
+        [
+          4136,
+          4137,
+          ""
+        ],
+        [
+          5179,
+          5195,
+          ""
+        ],
+        [
+          5232,
+          5234,
+          ""
+        ],
+        [
+          5274,
+          5279,
+          "    if exact_strata is None:\n"
+        ],
+        [
+          5283,
+          5286,
+          "            \"standardized_bounds_withheld_reason\": \"no_exact_discrete_design_cells\",\n"
+        ],
+        [
+          8319,
+          8320,
+          ""
+        ],
+        [
+          9172,
+          9174,
+          ""
+        ],
+        [
+          9218,
+          9220,
+          ""
+        ],
+        [
+          9308,
+          9310,
+          ""
+        ],
+        [
+          9311,
+          9312,
+          ""
+        ],
+        [
+          9316,
+          9317,
+          "        _, sv, sq = sparse_effect(Xc_tr, Xc_va, Xc_q, W_tr, R_tr, w_prec_tr)\n"
+        ],
+        [
+          9318,
+          9327,
+          ""
+        ],
+        [
+          9887,
+          9888,
+          ""
+        ],
+        [
+          9890,
+          9891,
+          ""
+        ],
+        [
+          10137,
+          10138,
+          ""
+        ],
+        [
+          10140,
+          10154,
+          ""
+        ],
+        [
+          10325,
+          10326,
+          ""
+        ],
+        [
+          10327,
+          10336,
+          "        e_phrase = _phrase_fit(np.arange(n_tr, dtype=np.int64), None).propensity\n"
+        ],
+        [
+          11045,
+          11047,
+          "                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11074,
+          11076,
+          "                v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11099,
+          11101,
+          "        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11459,
+          11461,
+          "                        v33_deep=v33_deep, use_sparse_effect=use_sparse_effect,\n"
+        ],
+        [
+          11857,
+          11858,
+          ""
+        ],
+        [
+          12454,
+          12455,
+          ""
+        ],
+        [
+          12501,
+          12502,
+          ""
+        ],
+        [
+          12534,
+          12535,
+          ""
+        ],
+        [
+          12713,
+          12720,
+          ""
+        ],
+        [
+          12737,
+          12738,
+          ""
+        ],
+        [
+          12741,
+          12742,
+          "                    study, a_int, support_diag, neural_res\n"
+        ],
+        [
+          12802,
+          12803,
+          "        phrase_ctx = phrase_query = None\n"
+        ],
+        [
+          12815,
+          12819,
+          ""
+        ],
+        [
+          12986,
+          12987,
+          ""
+        ],
+        [
+          12989,
+          12990,
+          ""
+        ],
+        [
+          13099,
+          13100,
+          ""
+        ],
+        [
+          14011,
+          14013,
+          ""
+        ],
+        [
+          14034,
+          14036,
+          ""
+        ],
+        [
+          14104,
+          14105,
+          ""
+        ],
+        [
+          14434,
+          14435,
+          ""
+        ],
+        [
+          14863,
+          14866,
+          "    fold-local dictionary of linear terms and products. The experimental\n"
+        ],
+        [
+          14874,
+          14880,
+          ""
+        ],
+        [
+          14933,
+          14934,
+          ""
+        ],
+        [
+          14937,
+          14939,
+          ""
+        ],
+        [
+          14992,
+          14995,
+          ""
+        ],
+        [
+          14997,
+          14998,
+          ""
+        ],
+        [
+          15000,
+          15001,
+          ""
+        ]
+      ],
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "30b355b5d0fad2a3d48d77a5b9534c324d4049f6f8bb35853090f36f0fec315f": {
+      "changes": [
+        [
+          9308,
+          9310,
+          "    if use_sparse_effect or use_sparse_prior:\n        if sparse_view is None:\n            sparse_view = (Xc_tr, Xc_va, Xc_q)\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db": {
+      "path": "oci/swarm_pipeline/unified.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097": {
+      "path": "oci/swarm_pipeline/engine_semiparam.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "4a604105b0ade469582e9561877936fdaa0561b9d6161297e915d269c710fb60": {
+      "path": "oci/swarm_pipeline/joint_support.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "4bcefec7e36e98a2fe9e8512099e602153e0227ff58ef31bdb4ec5ef5afce99b": {
+      "path": "scripts/swarm/round7_development.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47": {
+      "path": "oci/swarm_pipeline/neural_splade.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed": {
+      "path": "oci/swarm_pipeline/featurizer_v2.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "5559176f113ec69466f7334d37ee66c68cea1cf49a7cf13f176801b3ddc6d5eb": {
+      "path": "scripts/swarm/run_sealed_eval.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "55ffe7d1877df9bbdd45fb290da53575f6f14540f742b4a68c9e71abd9a2c822": {
+      "path": "benchmarks/swarm_bench_v1/anti_cheating.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "694d16edc761bbb7f5356c61e8683304ead80de5e5cb18c08dc33bf27ac74454": {
+      "changes": [
+        [
+          139,
+          146,
+          "            np.array_equal(s.Y_ctx, s.event_time_ctx)\n"
+        ]
+      ],
+      "path": "scripts/swarm/round7_factual.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "7f5eaf12acc452abf4e3deed48e19c2acd4297e29c8aaf98bcf64a4bc61b88ac": {
+      "path": "oci/swarm_pipeline/phrase_adjustment.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db": {
+      "path": "oci/swarm_pipeline/phrase_balance.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "8950c1c04983846171f8d850c7c91d6f2c01494d8da091f3ff9d7716ba3adb24": {
+      "path": "oci/swarm_pipeline/phrase_factors.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "8c2604a3bcc564ba27be6707cfe8133e69bde0e29fbe0a232d51d315cb453a47": {
+      "path": "oci/swarm_pipeline/phrase_transport.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af": {
+      "path": "oci/swarm_pipeline/schema.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "92a3a302854fd246888e8cbe5b9508384271d1c779e8733b273c60c07c9a7fb8": {
+      "path": "oci/swarm_pipeline/phrase_adjustment.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8": {
+      "path": "oci/swarm_pipeline/neural_mil.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "a09c225bde34fbb18219e471cfcf5ae2840436c7f13a9a63e0e907af7ed410ac": {
+      "path": "scripts/swarm/run_sealed_eval.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "a11133c3a0484f3b3cc5eee47864c4fe16bcbf3396af23b372e6fca53c649366": {
+      "changes": [
+        [
+          18,
+          19,
+          ""
+        ],
+        [
+          24,
+          26,
+          ""
+        ],
+        [
+          30,
+          43,
+          ""
+        ],
+        [
+          89,
+          90,
+          "def get_draw(key, draw, extra=0):\n    if key in WIDE:\n        return width_draw(key, draw, extra)\n"
+        ],
+        [
+          104,
+          111,
+          ""
+        ],
+        [
+          112,
+          113,
+          "        stripped(s),\n"
+        ],
+        [
+          211,
+          258,
+          ""
+        ]
+      ],
+      "path": "scripts/swarm/round7_development.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870": {
+      "path": "oci/swarm_pipeline/engine_nonlinear.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "a37b3b24e4442833c631d4e11b1864a852e0f4558a2c00c0ded82c106233d3db": {
+      "changes": [
+        [
+          18,
+          19,
+          ""
+        ],
+        [
+          30,
+          43,
+          ""
+        ],
+        [
+          89,
+          90,
+          "def get_draw(key, draw, extra=0):\n    if key in WIDE:\n        return width_draw(key, draw, extra)\n"
+        ],
+        [
+          104,
+          111,
+          ""
+        ],
+        [
+          112,
+          113,
+          "        stripped(s),\n"
+        ],
+        [
+          211,
+          258,
+          ""
+        ]
+      ],
+      "path": "scripts/swarm/round7_development.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181": {
+      "path": "oci/swarm_pipeline/featurizer.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    },
+    "a841d1895cd09581af9f6e309dda326e7db24cb07e7e61d1223c25af6f4875c7": {
+      "changes": [
+        [
+          10,
+          11,
+          ""
+        ],
+        [
+          13,
+          13,
+          "import re\n"
+        ],
+        [
+          20,
+          20,
+          "\n"
+        ],
+        [
+          44,
+          45,
+          "    x = np.zeros((len(rows), len(vocab)), dtype=np.float64)\n"
+        ],
+        [
+          83,
+          84,
+          "            weights = np.zeros(p, dtype=np.float64)\n"
+        ],
+        [
+          92,
+          93,
+          "    unused = np.ones(p, dtype=bool)\n"
+        ],
+        [
+          102,
+          104,
+          "    return np.column_stack([v for _, v in axes[:16]])\n"
+        ],
+        [
+          157,
+          159,
+          "        return np.clip(scores, -5.0, 5.0)\n"
+        ],
+        [
+          165,
+          167,
+          "    train_known = tr[:, varying][:, used].any(axis=1)\n    eval_known = ev[:, varying][:, used].any(axis=1)\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/phrase_factors.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "ade7f78aa8cc33423e54dcc7cda774da9e999ea8498ebe3ae47db9454efe5bf8": {
+      "changes": [
+        [
+          152,
+          158,
+          "        warn[:] |= groups[index][1] & query & ~unknown\n        # Do not infer an absent trait from a document with no familiar\n        # statements. Retain the non-text condition for an ambiguous warning.\n        possible[:] |= unknown & query\n"
+        ],
+        [
+          196,
+          197,
+          ""
+        ],
+        [
+          206,
+          207,
+          "    The cut is computed using only rows with a document. Rounding groups\n"
+        ],
+        [
+          210,
+          215,
+          "    for x, xq in zip(z.T, zq.T):\n"
+        ],
+        [
+          217,
+          218,
+          "        v = np.sort(x[ctx_present])\n"
+        ],
+        [
+          234,
+          237,
+          "                    ctx_present & ((x <= split) == low),\n                    q_present & ((xq <= split) == low),\n"
+        ],
+        [
+          250,
+          250,
+          "    unknown = np.zeros(study.n_q, dtype=bool)\n"
+        ],
+        [
+          254,
+          255,
+          "            train, evaluation, return_known=True\n"
+        ],
+        [
+          256,
+          256,
+          "        unknown = ~known\n"
+        ],
+        [
+          260,
+          261,
+          "    factors, w2 = _scan(\n        latent, axes, study.A_ctx, study.n_q, level=level, e_oof=e_oof, unknown=unknown\n    )\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/joint_support.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "b66fca93d6194fd356215543d12ec4807fc4b56e96b9c72ca557e3b50cf413d5": {
+      "changes": [
+        [
+          139,
+          146,
+          "            np.array_equal(s.Y_ctx, s.event_time_ctx)\n"
+        ],
+        [
+          398,
+          399,
+          ""
+        ]
+      ],
+      "path": "scripts/swarm/round7_factual.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "b8344925996f3c756063f667731516a7d5aefc1d2215df07d0269ddd99c3abea": {
+      "changes": [
+        [
+          10,
+          12,
+          ""
+        ],
+        [
+          15,
+          15,
+          "import math\nimport re\n"
+        ],
+        [
+          27,
+          27,
+          "\n"
+        ],
+        [
+          140,
+          142,
+          "    return np.clip(centered[:, keep] / sd[keep], -5.0, 5.0)\n"
+        ],
+        [
+          165,
+          166,
+          "def _base_matrix(data: PhraseInputs, n: int) -> np.ndarray:\n"
+        ],
+        [
+          184,
+          185,
+          "    keep: list[int] = []\n    seen: set[bytes] = set()\n"
+        ],
+        [
+          186,
+          209,
+          "        key = np.ascontiguousarray(col).tobytes()\n        if key not in seen:\n            seen.add(key)\n            keep.append(j)\n"
+        ],
+        [
+          211,
+          213,
+          "    return np.column_stack((a[:, keep[:96]], np.vstack((tr, va))))\n"
+        ],
+        [
+          251,
+          252,
+          "    occ = np.zeros((n, len(vocab)), dtype=bool)\n"
+        ],
+        [
+          268,
+          269,
+          "    a = np.zeros((len(rows), len(kept)), dtype=np.float64)\n"
+        ],
+        [
+          287,
+          291,
+          "    return np.einsum(\"ij,j->i\", np.ascontiguousarray(x), coef, optimize=False)\n"
+        ],
+        [
+          310,
+          311,
+          "        loss = np.sum(np.logaddexp(0.0, (1.0 - 2.0 * y) * eta))\n"
+        ],
+        [
+          356,
+          357,
+          "    selected = np.zeros(len(i), dtype=bool)\n"
+        ],
+        [
+          368,
+          370,
+          "    # the compact structured and latent axes. This is regularization, not\n    # an inferential multiple-testing guarantee.\n"
+        ],
+        [
+          384,
+          386,
+          "    return np.abs(x.T @ r) / np.sqrt(np.maximum((x * x).T @ h, 1e-8))\n"
+        ],
+        [
+          403,
+          404,
+          "    selected = []\n"
+        ],
+        [
+          445,
+          454,
+          ""
+        ],
+        [
+          460,
+          461,
+          "    selected = []\n"
+        ],
+        [
+          471,
+          472,
+          "        penalty = np.r_[penalty, 32.0]\n"
+        ],
+        [
+          481,
+          482,
+          "    signed_idx = []\n"
+        ],
+        [
+          496,
+          497,
+          "        pen = np.r_[penalty, np.full(tr.shape[1] - len(penalty), 32.0)]\n"
+        ],
+        [
+          546,
+          547,
+          "        base = _base_matrix(data, n)\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/phrase_adjustment.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "b92cf3b41f06646a6d541481acebef09c6ccec6909d843f313c78e710e530b9b": {
+      "changes": [
+        [
+          55,
+          56,
+          "from typing import Any, Callable, Mapping, Sequence\n"
+        ],
+        [
+          98,
+          101,
+          ""
+        ],
+        [
+          4136,
+          4137,
+          ""
+        ],
+        [
+          5179,
+          5195,
+          ""
+        ],
+        [
+          5232,
+          5234,
+          ""
+        ],
+        [
+          5274,
+          5279,
+          "    if exact_strata is None:\n"
+        ],
+        [
+          5283,
+          5286,
+          "            \"standardized_bounds_withheld_reason\": \"no_exact_discrete_design_cells\",\n"
+        ],
+        [
+          8319,
+          8320,
+          ""
+        ],
+        [
+          9173,
+          9174,
+          ""
+        ],
+        [
+          9308,
+          9310,
+          ""
+        ],
+        [
+          9311,
+          9312,
+          ""
+        ],
+        [
+          9316,
+          9317,
+          "        _, sv, sq = sparse_effect(Xc_tr, Xc_va, Xc_q, W_tr, R_tr, w_prec_tr)\n"
+        ],
+        [
+          9321,
+          9322,
+          ""
+        ],
+        [
+          9323,
+          9324,
+          "            Xc_tr, Xc_va, Xc_q, W_tr, R_tr, w_prec_tr,\n"
+        ],
+        [
+          9890,
+          9891,
+          ""
+        ],
+        [
+          10137,
+          10138,
+          ""
+        ],
+        [
+          10140,
+          10154,
+          ""
+        ],
+        [
+          10325,
+          10326,
+          ""
+        ],
+        [
+          10327,
+          10336,
+          "        e_phrase = _phrase_fit(np.arange(n_tr, dtype=np.int64), None).propensity\n"
+        ],
+        [
+          11046,
+          11047,
+          ""
+        ],
+        [
+          11075,
+          11076,
+          ""
+        ],
+        [
+          11100,
+          11101,
+          ""
+        ],
+        [
+          11460,
+          11461,
+          ""
+        ],
+        [
+          11857,
+          11858,
+          ""
+        ],
+        [
+          12501,
+          12502,
+          ""
+        ],
+        [
+          12713,
+          12720,
+          ""
+        ],
+        [
+          12737,
+          12738,
+          ""
+        ],
+        [
+          12802,
+          12803,
+          "        phrase_ctx = phrase_query = None\n"
+        ],
+        [
+          12815,
+          12819,
+          ""
+        ],
+        [
+          12989,
+          12990,
+          ""
+        ],
+        [
+          13099,
+          13100,
+          ""
+        ],
+        [
+          14011,
+          14013,
+          ""
+        ],
+        [
+          14034,
+          14036,
+          ""
+        ],
+        [
+          14874,
+          14880,
+          ""
+        ],
+        [
+          14937,
+          14939,
+          ""
+        ],
+        [
+          14992,
+          14995,
+          ""
+        ],
+        [
+          15000,
+          15001,
+          ""
+        ]
+      ],
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "bde5cbc860ac2e76b9d7d9b08e090228db7b1da72c83532db0d17537c8768227": {
+      "path": "oci/swarm_pipeline/unified_v3.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "c349963cba88699e106f99946df3bd9ffb67245172b87020b463db0218c5ab8f": {
+      "path": "oci/swarm_pipeline/phrase_factors.py",
+      "rev": "14616ea1ca5fa9a3ba0ca6a252cd255827baef94"
+    },
+    "cea089ee5864e0a8e099e2ae2d0341a56662dd8fefa9ea80bee99c5c803668f5": {
+      "changes": [
+        [
+          112,
+          113,
+          "        if self.manual is not None:\n"
+        ],
+        [
+          114,
+          116,
+          ""
+        ],
+        [
+          181,
+          182,
+          "    series = []\n"
+        ],
+        [
+          548,
+          554,
+          "                (np.ones(n), signed, main[:n], signed[:, None] * modifiers[:n, signed_idx])\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/phrase_adjustment.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "d398bac784771036f3b41f91922902b7fbd910809038f6d388daf869afc1dcd0": {
+      "changes": [
+        [
+          18,
+          19,
+          ""
+        ],
+        [
+          24,
+          28,
+          ""
+        ],
+        [
+          30,
+          43,
+          ""
+        ],
+        [
+          89,
+          90,
+          "def get_draw(key, draw, extra=0):\n    if key in WIDE:\n        return width_draw(key, draw, extra)\n"
+        ],
+        [
+          104,
+          111,
+          ""
+        ],
+        [
+          112,
+          113,
+          "        stripped(s),\n"
+        ],
+        [
+          211,
+          258,
+          ""
+        ]
+      ],
+      "path": "scripts/swarm/round7_development.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "dab98d30e3f55ff30a257536a6b2a6eeb8daac38d01e80f3a3547e0f397c45ef": {
+      "changes": [
+        [
+          21,
+          21,
+          "\n"
+        ],
+        [
+          71,
+          73,
+          "        if study.X_manual_ctx is not None else np.zeros((n + m, 0))\n"
+        ],
+        [
+          93,
+          96,
+          "                zv = np.column_stack((zv, fe[:len(valid)]))\n                zq = np.column_stack((zq, fe[len(valid):]))\n                unfamiliar = ~known[len(valid):]\n"
+        ],
+        [
+          125,
+          128,
+          "    data: list[_Fold], withdrawn: np.ndarray, observed: np.ndarray,\n"
+        ],
+        [
+          147,
+          148,
+          "            contributions = f.x_train[:, -f.n_factors:] @ b[-f.n_factors:]\n"
+        ],
+        [
+          157,
+          160,
+          "    p: np.ndarray, withdrawn: np.ndarray, observed: np.ndarray,\n"
+        ],
+        [
+          174,
+          176,
+          "        end & ((n - remaining) >= _MIN_COUNT)\n"
+        ],
+        [
+          200,
+          206,
+          "    study: FactualStudy, a: np.ndarray, t_norm: np.ndarray, event: np.ndarray,\n    *, folds: np.ndarray,\n"
+        ],
+        [
+          329,
+          333,
+          "            t[cell], event[cell], horizon=h, g_thr=_G_FLOOR,\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/followup_support.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "f0463eab36260ad09f71f8a9eeea50f54d9d32e168a5e9fafb765b3d85a56aec": {
+      "changes": [
+        [
+          35,
+          41,
+          ""
+        ]
+      ],
+      "path": "scripts/swarm/round7_development.py",
+      "rev": "686a266d1ea7f744a97f46148ce15031b56d2e67"
+    },
+    "f115d5c8a499c0f8bde47151280fae017f7b5ed87565f542042766caed2fe6ba": {
+      "changes": [
+        [
+          89,
+          92,
+          "    prior[: len(main)] = retain * masses[: len(main)] + (2.0 / 3.0) * strength * side[main]\n"
+        ],
+        [
+          146,
+          155,
+          "    x_train, x_valid, x_query, treatment_residual, outcome_residual, precision,\n    *, treatment, outcome,\n"
+        ],
+        [
+          165,
+          168,
+          "        return tuple(None if x is None else np.zeros(len(x)) for x in (x_train, x_valid, x_query))\n"
+        ],
+        [
+          189,
+          190,
+          "    if np.sum(precision * treatment_residual ** 2) <= 1e-10:\n"
+        ],
+        [
+          226,
+          229,
+          "    beta = _fit_adaptive(design[:, valid] / norms[valid], u, prior[valid]) / norms[valid]\n"
+        ],
+        [
+          238,
+          238,
+          "\n"
+        ]
+      ],
+      "path": "oci/swarm_pipeline/sparse_prior.py",
+      "rev": "8c349c9b64bc90aa42d5b7b03e3870401e9c935b"
+    },
+    "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87": {
+      "path": "oci/swarm_pipeline/unified_v2.py",
+      "rev": "ab45964ceb346c9382d7b875431e2d572ef4c799"
+    }
+  },
+  "stages": [
+    {
+      "files": [
+        "0ab796f75216495ab30cc8027098b5a46c8f8e973e3df1937cceaa3ab389a390",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "01908e6333ec8dcfc4e07cd5549f09e4f6505b0139796f2811c49aa5318737f9",
+        "d398bac784771036f3b41f91922902b7fbd910809038f6d388daf869afc1dcd0",
+        "5559176f113ec69466f7334d37ee66c68cea1cf49a7cf13f176801b3ddc6d5eb"
+      ],
+      "source": "08710a620e91bbf985a637d819bf05e91144f7e6feb17141a875535c59b54f56"
+    },
+    {
+      "files": [
+        "0ab796f75216495ab30cc8027098b5a46c8f8e973e3df1937cceaa3ab389a390",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "03938fbc15f0b2ec820e78d41fa1ea49f7132e2134e83dd5953f53dd16b9840c",
+        "a11133c3a0484f3b3cc5eee47864c4fe16bcbf3396af23b372e6fca53c649366",
+        "5559176f113ec69466f7334d37ee66c68cea1cf49a7cf13f176801b3ddc6d5eb"
+      ],
+      "source": "b5b1d6589dc2b2f7143b7d231502f8a29d08e919fbf30ae0e13d13f5115ea671"
+    },
+    {
+      "files": [
+        "0ab796f75216495ab30cc8027098b5a46c8f8e973e3df1937cceaa3ab389a390",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "ade7f78aa8cc33423e54dcc7cda774da9e999ea8498ebe3ae47db9454efe5bf8",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "b8344925996f3c756063f667731516a7d5aefc1d2215df07d0269ddd99c3abea",
+        "a841d1895cd09581af9f6e309dda326e7db24cb07e7e61d1223c25af6f4875c7",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "2eb8f1dc3af068d4417eb9ecdfffc635020c68a0d59a9723e77d02f02d837e66",
+        "a11133c3a0484f3b3cc5eee47864c4fe16bcbf3396af23b372e6fca53c649366",
+        "b66fca93d6194fd356215543d12ec4807fc4b56e96b9c72ca557e3b50cf413d5",
+        "5559176f113ec69466f7334d37ee66c68cea1cf49a7cf13f176801b3ddc6d5eb"
+      ],
+      "source": "c52f48f378e509328adcce4cd76208d1bcb9c69ea0357f5386dd5fc3748ad804"
+    },
+    {
+      "files": [
+        "0ab796f75216495ab30cc8027098b5a46c8f8e973e3df1937cceaa3ab389a390",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "7f5eaf12acc452abf4e3deed48e19c2acd4297e29c8aaf98bcf64a4bc61b88ac",
+        "c349963cba88699e106f99946df3bd9ffb67245172b87020b463db0218c5ab8f",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "bde5cbc860ac2e76b9d7d9b08e090228db7b1da72c83532db0d17537c8768227",
+        "a11133c3a0484f3b3cc5eee47864c4fe16bcbf3396af23b372e6fca53c649366",
+        "5559176f113ec69466f7334d37ee66c68cea1cf49a7cf13f176801b3ddc6d5eb"
+      ],
+      "source": "10d50891e8f9ab64db17485cc3e693c213884df459c6ecdae0f712acd135f66a"
+    },
+    {
+      "files": [
+        "55ffe7d1877df9bbdd45fb290da53575f6f14540f742b4a68c9e71abd9a2c822",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "ade7f78aa8cc33423e54dcc7cda774da9e999ea8498ebe3ae47db9454efe5bf8",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "7f5eaf12acc452abf4e3deed48e19c2acd4297e29c8aaf98bcf64a4bc61b88ac",
+        "c349963cba88699e106f99946df3bd9ffb67245172b87020b463db0218c5ab8f",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "f115d5c8a499c0f8bde47151280fae017f7b5ed87565f542042766caed2fe6ba",
+        "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "b92cf3b41f06646a6d541481acebef09c6ccec6909d843f313c78e710e530b9b",
+        "a37b3b24e4442833c631d4e11b1864a852e0f4558a2c00c0ded82c106233d3db",
+        "694d16edc761bbb7f5356c61e8683304ead80de5e5cb18c08dc33bf27ac74454",
+        "a09c225bde34fbb18219e471cfcf5ae2840436c7f13a9a63e0e907af7ed410ac"
+      ],
+      "source": "bcf92585a5be8965ce13821701737af091dffb4e50e02923166e98d47fba2480"
+    },
+    {
+      "files": [
+        "55ffe7d1877df9bbdd45fb290da53575f6f14540f742b4a68c9e71abd9a2c822",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "ade7f78aa8cc33423e54dcc7cda774da9e999ea8498ebe3ae47db9454efe5bf8",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "92a3a302854fd246888e8cbe5b9508384271d1c779e8733b273c60c07c9a7fb8",
+        "c349963cba88699e106f99946df3bd9ffb67245172b87020b463db0218c5ab8f",
+        "8c2604a3bcc564ba27be6707cfe8133e69bde0e29fbe0a232d51d315cb453a47",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "f115d5c8a499c0f8bde47151280fae017f7b5ed87565f542042766caed2fe6ba",
+        "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "15135cb2a120a84f7d1d1cd92c015164f5079c13eda7c51bfe060e2f9bff635b",
+        "f0463eab36260ad09f71f8a9eeea50f54d9d32e168a5e9fafb765b3d85a56aec",
+        "694d16edc761bbb7f5356c61e8683304ead80de5e5cb18c08dc33bf27ac74454",
+        "a09c225bde34fbb18219e471cfcf5ae2840436c7f13a9a63e0e907af7ed410ac"
+      ],
+      "source": "c494169419d6399359a248208f8d3b307adfd94f7ba706d1f8dc94ded064c4af"
+    },
+    {
+      "files": [
+        "55ffe7d1877df9bbdd45fb290da53575f6f14540f742b4a68c9e71abd9a2c822",
+        "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+        "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+        "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "dab98d30e3f55ff30a257536a6b2a6eeb8daac38d01e80f3a3547e0f397c45ef",
+        "4a604105b0ade469582e9561877936fdaa0561b9d6161297e915d269c710fb60",
+        "9f7fd62ea75877d29f9afa2653bb812647c042a59e7e764a8145fbd2e04215c8",
+        "153bef34251e9f7ab60d99773305e02e64bac94c21df566699c7c29985e88f98",
+        "4e9d0b766f671b67bd86a772351ccfd87587cebb34f0b56de22b365afcf9cc47",
+        "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "cea089ee5864e0a8e099e2ae2d0341a56662dd8fefa9ea80bee99c5c803668f5",
+        "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "8950c1c04983846171f8d850c7c91d6f2c01494d8da091f3ff9d7716ba3adb24",
+        "8c2604a3bcc564ba27be6707cfe8133e69bde0e29fbe0a232d51d315cb453a47",
+        "1ce57d34107efcbac2f300f9d541e8802bdef43b4f75da5b84978ec66551d822",
+        "90805919f6f017a0d4c09960059e38ce53c4ead74aa40cedcf2c209effa4e9af",
+        "f115d5c8a499c0f8bde47151280fae017f7b5ed87565f542042766caed2fe6ba",
+        "1658e30f1bd72c01c3ff6e30ffee4554733938a195ba4f5a302f0f9e1572149b",
+        "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+        "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+        "30b355b5d0fad2a3d48d77a5b9534c324d4049f6f8bb35853090f36f0fec315f",
+        "4bcefec7e36e98a2fe9e8512099e602153e0227ff58ef31bdb4ec5ef5afce99b",
+        "694d16edc761bbb7f5356c61e8683304ead80de5e5cb18c08dc33bf27ac74454",
+        "a09c225bde34fbb18219e471cfcf5ae2840436c7f13a9a63e0e907af7ed410ac"
+      ],
+      "source": "6c7a7892761da12fa9c07fd0b1a41462d60c99d1babb9f749bcc3715165bd4d5"
+    }
+  ]
+}

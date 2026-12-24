@@ -1,0 +1,118 @@
+{
+  "configs": {
+    "adjust": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_phrase_adjustment": true
+    },
+    "baseline": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true
+    },
+    "mid": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_residual_midpoint": true
+    },
+    "prior": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_sparse_prior": true
+    },
+    "prior_adjust": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_phrase_adjustment": true,
+      "use_sparse_prior": true
+    },
+    "prior_balanced": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_phrase_adjustment": true,
+      "use_phrase_balance": true,
+      "use_phrase_transport": true,
+      "use_sparse_prior": true
+    },
+    "prior_transfer": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_phrase_adjustment": true,
+      "use_phrase_transport": true,
+      "use_sparse_prior": true
+    },
+    "score": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_sparse_effect": true
+    },
+    "score_mid": {
+      "n_fold_jobs": 1,
+      "n_folds": 5,
+      "neural_device": "cpu",
+      "use_neural_mil": false,
+      "use_neural_numeric": true,
+      "use_neural_text": true,
+      "use_residual_midpoint": true,
+      "use_sparse_effect": true
+    }
+  },
+  "source_counts": {
+    "08710a620e91bbf985a637d819bf05e91144f7e6feb17141a875535c59b54f56": {
+      "baseline": 34
+    },
+    "10d50891e8f9ab64db17485cc3e693c213884df459c6ecdae0f712acd135f66a": {
+      "adjust": 12
+    },
+    "6c7a7892761da12fa9c07fd0b1a41462d60c99d1babb9f749bcc3715165bd4d5": {
+      "prior_balanced": 12
+    },
+    "b5b1d6589dc2b2f7143b7d231502f8a29d08e919fbf30ae0e13d13f5115ea671": {
+      "mid": 16,
+      "score": 16,
+      "score_mid": 16
+    },
+    "bcf92585a5be8965ce13821701737af091dffb4e50e02923166e98d47fba2480": {
+      "baseline": 32,
+      "prior": 48
+    },
+    "c494169419d6399359a248208f8d3b307adfd94f7ba706d1f8dc94ded064c4af": {
+      "prior_adjust": 12,
+      "prior_transfer": 12
+    },
+    "c52f48f378e509328adcce4cd76208d1bcb9c69ea0357f5386dd5fc3748ad804": {
+      "adjust": 6
+    }
+  }
+}
