@@ -34,3 +34,7 @@ The context mean and SD are `r_loss_drift` and `r_loss_drift_sd`. Either exact a
 ## Limits
 
 The diagnostics require oracle context arm means and treatment probabilities, measured at the relevant information level. Check this interpretation against the generator. Omit the decomposition when those quantities are missing, an estimate is suppressed, a design is structurally unsupported or a survival pseudo-outcome would be needed. Each out-of-fold array can differ by fitting complement. The decomposition is signed and terms can cancel. Realized terms need not be uncorrelated or mean zero, especially when training partitions overlap. Do not attribute a change to one component of a bundle or interpret an individual residual as a causal explanation. The diagnostics do not affect release, pairing, switching or primary estimands.
+
+## Numerical check
+
+Accumulate the two signed residual corrections separately from the difference in initial arm predictions. With alternating arms, a common initial and true mean of 10⁸, a residual of one, e = .4 and q = .3, the pre-target estimate equals 20/21. Adding each correction to a large mean before subtracting the two arms lost about 5 × 10⁻⁹ and could abort the decomposition check. [The regression test](../../../tests/test_round7_trial.py) compares the same case with and without the common offset. This does not change the definitions, tolerances or estimator.

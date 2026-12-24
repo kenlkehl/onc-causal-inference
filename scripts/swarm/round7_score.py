@@ -186,11 +186,14 @@ def _drift(s, p, t):
         estimated = q if arm else (1 - q)
         w = np.clip(np.asarray(arrays[f"alpha{arm}_oof"]), 1.0, 50.0)
         terms["plugin"] += sign * m
-        terms["aipw"] += sign * (m + ind * w * (s.Y_ctx - m))
+        terms["aipw"] += sign * ind * w * (s.Y_ctx - m)
         terms["product"] += sign * (1.0 - prob * w) * error
         terms["assignment"] += sign * (prob - ind) * w * error
         terms["outcome"] += sign * ind * w * (s.Y_ctx - true)
         terms["inverse_product"] += sign * (1.0 - prob / estimated) * error
+    # Subtract the two initial arm predictions before adding the residual.
+    # Otherwise a large common location can round away a small correction.
+    terms["aipw"] += terms["plugin"]
     true_effect = np.asarray(md["true_y1_ctx"]) - np.asarray(md["true_y0_ctx"])
     np.testing.assert_allclose(
         terms["aipw"] - true_effect,

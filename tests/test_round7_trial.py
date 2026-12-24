@@ -660,3 +660,25 @@ def test_receipt_rejects_undeclared_module_even_if_file_digest_is_null(monkeypat
                 None,
                 seal,
             )
+
+
+@pytest.mark.parametrize("offset", [0.0, 1.0e8])
+def test_aipw_identity_does_not_lose_residual_on_large_location(offset):
+    s = replace(study(), outcome_type="continuous", Y_ctx=np.full(800, offset + 1.0))
+    t = truth(s)
+    p = prediction(s)
+    z = np.zeros(s.n_ctx)
+    t.metadata.update(
+        true_prop_ctx=z + 0.4, true_y0_ctx=z + offset, true_y1_ctx=z + offset
+    )
+    p.extra["_oof_audit_arrays"].update(
+        e_oof=z + 0.3,
+        mu0_oof=z + offset,
+        mu1_oof=z + offset,
+        alpha0_oof=z + 1 / 0.7,
+        alpha1_oof=z + 1 / 0.3,
+    )
+    audit = sc._drift(s, p, t)
+    assert audit["pre_aipw"] == pytest.approx(20.0 / 21.0, rel=1e-14)
+    assert audit["pre_plugin"] == 0.0
+    assert audit["outcome_residual"] == pytest.approx(20.0 / 21.0, rel=1e-14)
