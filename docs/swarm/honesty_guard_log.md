@@ -1238,3 +1238,19 @@ This entry records the Round 4 coordinator's closeout after Gemini's independent
 | Scores | `9ba3d0e1a7e01c3b765e997c0564031bacf4ccab074e77d7099578493816975c` |
 
 **R6 is consumed.** The current trial driver allows verification only. The shared retirement registry includes `adv_r6_sealed` and both R6 lexicon identifiers are forbidden in estimator source. Historical checks regenerate truth and read frozen predictions. Subsequent estimator fits used public probes, synthetic controls and prior development splits only. The support changes follow disclosure of failure patterns, so any claim of improvement needs fresh independent evidence. The shared user account and retroactive hash checks cannot prove access isolation. All earlier retirements stand.
+
+## Entry 36 — Round 7 and permanent retirement of R7 (2026-12-24)
+
+The [protocol](round7/protocol.md) fixed an independent synthetic comparison on ten laws, five draws each, two V3.5 settings. The generator author and honesty reviewer worked separately through estimator lock. The coordinator recorded the [method selection](round7/selection.md) before public acceptance results and disclosure. Both methods failed all five public noise checks. Neither the options nor the switch thresholds were revised in response.
+
+The estimator lock was `70d2350a`, the seven-file disclosure was `0872ac6f`, and the launch record was `96b850d2`. All 100 jobs finished on their first attempts. Commit `af2cefd2` froze the outputs and receipts before score commit `03a665c1`. The [preflight](round7/preflight.md), [generator review](round7/honesty.md), [independent recount](round7/independent.json) and [decision](round7/report.md) describe provenance and limitations. This is evidence of procedural isolation under a shared account. It cannot establish account-level separation.
+
+| Artifact | SHA-256 |
+|---|---|
+| R7 generator source | `d6e54ee9d04d7adbf0ee008e645f21843c79319eca280941e3ca37eb8a3f8559` |
+| R7 manifest | `6f4d18da4de3129fe0349d0b844c3fe273dc08a296c1c45cb72356dff18321c8` |
+| Seal | `9ce34defe9515fe4974174111d89f5046e29f0491d0cab02f20a707788dcbf58` |
+| Frozen prediction index | `1a27a356f19b65bce162dae2a9178f9be8f8e9eeeb87b453cd5c02b363634f63` |
+| Scores | `7bbb44f78a857cdd318a271ea43436f7e382d590315f6bdb797129efffa39e33` |
+
+**R7 is consumed.** The current coordinator refuses a fresh private run or score. The general launcher and merger also reject `adv_r7_sealed`. Use [read-only verification](../../scripts/swarm/verify_round7.py) with archived predictions. The legacy reporting and V3.5 support corrections were prepared before independent disclosure and applied after scoring. No fresh performance claim follows from these changes. All earlier retirements stand.
