@@ -352,6 +352,8 @@ def _bank(
     text: np.ndarray,
     residuals: Sequence[np.ndarray],
     variances: Sequence[np.ndarray],
+    *,
+    included: np.ndarray | None = None,
 ) -> _Bank:
     # Index 0 denotes the constant (so 0 x t is the raw incidence itself).
     # Retain the full Cartesian screen without allocating n x p x p.
@@ -370,6 +372,14 @@ def _bank(
     v = (sq.T @ sq)[i, j] / n - mean * mean
     # A nearly constant product should never be promoted by roundoff.
     good = v > 1e-8
+    # The outcome fit already includes the treatment-selected terms.
+    # Do not let the same unordered pair use a second slot or silently
+    # split its ridge penalty across two coefficients. Keep the original
+    # multiplicity when setting the threshold for the remaining terms.
+    available = np.ones(len(i), dtype=bool)
+    if included is not None:
+        for left, right in included:
+            available &= (i != left + 1) | (j != right + 1)
     groups = (j < p, i == 0, (i > 0) & (j >= p))
     selected: np.ndarray = np.zeros(len(i), dtype=bool)
     limits = np.ones(len(i))
@@ -390,6 +400,7 @@ def _bank(
         if not len(idx):
             continue
         limits[idx] = multiplier * max(3.0, math.sqrt(2.0 * math.log(len(idx))))
+        idx = idx[available[idx]]
         for score in scores:
             best = np.argsort(-np.round(score[idx], 10), kind="stable")[:48]
             selected[idx[best]] = True
@@ -410,6 +421,7 @@ class _Assignment:
     residual: np.ndarray
     variance: np.ndarray
     selected: np.ndarray
+    pairs: np.ndarray
     curved: np.ndarray | None = None
 
 
@@ -450,7 +462,7 @@ def _assignment(
             penalty = np.r_[penalty, np.full(bends.shape[1], 64.0)]
             b, _, _ = _fit_ridge(x[:n], a, penalty, True)
     e = expit(_linear(x[n:], b))
-    return _Assignment(e, r, h, bank.values[:, selected], curved)
+    return _Assignment(e, r, h, bank.values[:, selected], bank.pairs[selected], curved)
 
 
 def _outcome(
@@ -488,7 +500,13 @@ def _outcome(
         penalty[2:] *= penalty_scale
         b, r, h = _fit_ridge(tr, y, penalty, binary)
     w = assignment.residual
-    bank = _bank(base, text, [r, w * r, w], [h, w * w * h, assignment.variance])
+    bank = _bank(
+        base,
+        text,
+        [r, w * r, w],
+        [h, w * w * h, assignment.variance],
+        included=assignment.pairs,
+    )
     # Add the joint score of residual treatment imbalance and residual prognosis.
     # This lets a moderately predictive shared term survive either marginal test.
     z = bank.values[:n]

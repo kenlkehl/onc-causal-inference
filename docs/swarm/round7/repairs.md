@@ -31,3 +31,27 @@ For binary outcomes and restricted survival, the sparse and positivity exits sha
 All 24 new cases failed when replayed against the original source. The [24 new regression cases](../../../tests/test_round7_repairs.py) and public tests in `test_swarm_support_r4.py` and `test_audit_r4_rmst.py` passed together (47 cases). Before the final clipping change, four additional public V3.5 checks passed for V3.4 determinism, V3.5 flatness, offset invariance, inner-fold outcome perturbation through the CATE and midpoint stages, and inner-fold treatment perturbation for calibrated weights.
 
 The projection helpers, lexical screen and support bound helper are shared with earlier estimator classes. Historical numerical reproduction requires a pinned source revision. The new sparse withholding and fold-specific clipped counts are V3.5 changes. A clear query flag remains a finite search result. The tested perturbations do not establish independence of every internal training statistic or statistical validity under arbitrary non-overlap, censoring or confounding.
+
+## Fold-specific offsets in the effect gate
+
+The public width extension exposed a second way a varying rule could appear helpful with a flat prediction. In a fold, the candidate uses nested training predictions for moment calibration. The refit can select a different mixture or shrink all variation to zero. In the continuous projection, subtracting the nested mean from a zero refit still produces an offset. Different training folds have different offsets, so the pooled validation contrast can appear to vary despite **no within-fold change**.
+
+On the public continuous zero-effect draw 2 with 160 added columns and the sparse prior enabled, attenuation in the final training fit was zero in all five folds. The original pilot selected alpha .5. Each entry below is the mean contrast in a held-out fold, with within-fold SD below 2 × 10⁻¹⁶.
+
+| Fold | Constant fit | Earlier alpha .5 | Corrected alpha .5 |
+|---:|---:|---:|---:|
+| 1 | .183928 | .189805 | .183928 |
+| 2 | .196331 | .186064 | .196331 |
+| 3 | .235475 | .227553 | .235475 |
+| 4 | .186833 | .187162 | .186833 |
+| 5 | .258649 | .226398 | .258649 |
+
+V3.5 now requires both a varying nested training direction and a surviving training mixture before calibrating a varying rule. This uses only the outer training complement. Once all out-of-fold predictions are fixed, the selector rejects changes that are constant within every outer fold. It evaluates the actual deployed losses without recentering them over the validation features. A constant query batch cannot turn the rule off.
+
+The rerun selected alpha zero. The query mean changed from .22017349 to .22011460 and the population estimate stayed .22011460. The original interval [.02375, .41648] still missed zero. These gates are predictive checks. The standard error of a paired cross-validation loss difference need not account for dependence induced by shared training sets.
+
+The [regression tests](../../../tests/test_round7_directions.py) cover all three endpoints, treatment reversal, null weights, cancellation and a positive control with within-fold variation. The following command reproduces the public diagnostic in the current source. Use the same command at `686a266d` for a pre-repair implementation. The original exploratory pilot ran from a development snapshot, recorded separately.
+
+```bash
+~/thisenv/bin/python -m scripts.swarm.round7_development zero 2 160 prior "$(mktemp -d)"
+```

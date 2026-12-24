@@ -8143,6 +8143,28 @@ def _reconstruct_deployed_arms_fold(
     return mu0_va, mu1_va, mu0_q, mu1_q
 
 
+def _has_refitted_direction_v35(
+    nested: np.ndarray,
+    attenuation: float,
+    weights: Mapping[str, float],
+    inner_predictions: Mapping[str, np.ndarray],
+) -> bool:
+    """Check both training-side directions before calibrating a varying rule.
+
+    The nested predictions are obtained using different, smaller training
+    sets. They can vary even when the final outer training fit selected a
+    constant. In that case moment projection would still subtract a fitted
+    offset from a zero direction. No outer validation or query rows enter.
+    """
+    if attenuation <= 0.0 or float(np.std(nested)) <= 1e-8:
+        return False
+    refit = np.zeros_like(nested, dtype=np.float64)
+    for name, weight in weights.items():
+        if name != "null_anchor" and weight > 0.0:
+            refit += weight * inner_predictions[name]
+    return bool(np.std(attenuation * refit) > 1e-8)
+
+
 def _select_deployed_rule_oof(
     alpha_grid: Sequence[float],
     deployed_oof: Mapping[float, tuple[np.ndarray, np.ndarray]],
@@ -8157,6 +8179,7 @@ def _select_deployed_rule_oof(
     unweighted_orth_rloss: bool = False,
     orth_rloss_z_ratio: float = 1.0,
     arms_ok_z: float = 1.0,
+    oof_folds: np.ndarray | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Score the exact complete deployed arm rules on untouched outer-OOF factual observations.
 
@@ -8177,6 +8200,11 @@ def _select_deployed_rule_oof(
             return -(Y_eval * np.log(pc) + (1.0 - Y_eval) * np.log1p(-pc))
         return (Y_eval - pf) ** 2
 
+    groups = []
+    if oof_folds is not None:
+        if oof_folds.shape != A_ctx.shape or oof_folds.dtype.kind not in "iu":
+            raise ValueError("Expected one integer validation fold per context row")
+        groups = [oof_folds == k for k in np.unique(oof_folds)]
     mu0_0, mu1_0 = deployed_oof[0.0]
     l0 = _row_loss(mu0_0, mu1_0)
     tau_0 = mu1_0 - mu0_0
@@ -8211,9 +8239,17 @@ def _select_deployed_rule_oof(
         if alpha <= 0.0:
             continue
         mu0_a, mu1_a = deployed_oof[alpha]
-        # Skip if effectively identical to constant rule
-        if float(np.std((mu1_a - mu0_a) - tau_0)) <= 1e-9:
-            diag["alpha_scores"][str(alpha)] = {"mean_diff": 0.0, "z_improv": 0.0, "accepted": False}
+        # Validate the combined out-of-fold policy only after every arm
+        # prediction is final. Offsets between fitted folds do not establish
+        # heterogeneity within any fitted model. No centering is applied
+        # to the predictions used to evaluate the actual deployment loss.
+        change = (mu1_a - mu0_a) - tau_0
+        no_spread = float(np.std(change)) <= 1e-9
+        if no_spread or (groups and all(float(np.std(change[g])) <= 1e-9 for g in groups)):
+            diag["alpha_scores"][str(alpha)] = {
+                "mean_diff": 0.0, "z_improv": 0.0, "accepted": False,
+                "skip_reason": "constant_change" if no_spread else "fold_offsets_only",
+            }
             continue
         la = _row_loss(mu0_a, mu1_a)
         # Paired loss difference (negative = improvement over constant-effect path)
@@ -11725,7 +11761,9 @@ def _fit_outer_fold_universe(
         inner_sub_ym_arm_fn=_inner_sub_ym_arm_fn,
     )
 
-    if tr_only_het_activation:
+    if v35_enhanced:
+        has_het_dir = _has_refitted_direction_v35(delta_in, gamma_eb_in, cate_w_dict, c_in_base)
+    elif tr_only_het_activation:
         has_het_dir = float(np.std(delta_in)) > 1e-8
     else:
         has_het_dir = float(np.std(delta_in)) > 1e-8 and float(np.std(delta_va_s)) > 1e-8
@@ -14148,6 +14186,7 @@ class _OutsideInCausalPipelineBase:
             unweighted_orth_rloss=self._v35_enhanced,
             orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
             arms_ok_z=float(getattr(self, "arms_ok_z", 1.0)),
+            oof_folds=folds if self._v35_enhanced else None,
         )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)

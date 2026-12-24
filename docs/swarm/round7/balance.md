@@ -4,6 +4,8 @@
 
 Set `use_phrase_adjustment=True, use_phrase_balance=True` in V3.5, or call `fit_phrase_candidates(..., balance=True)`. The second switch defaults to false. Enabling it requires phrase adjustment. It changes the existing phrase candidates. The Riesz library, support checks, targeting routine and estimand stay in place. Other components can react indirectly to the changed nuisance predictions.
 
+**Version of the experiment.** The tables below describe the pilot before removing duplicated product terms. Use revision `686a266d` to replay that version. Subsequent Round 7 source excludes the same pair from the second product search when it already appears in the assignment model. The original screening threshold is unchanged and the signed interaction can still use the inherited term. This fix does not remove distinct pairs whose columns happen to be highly correlated.
+
 ## Why try this
 
 Let p be the true treatment probability, q its estimate, μₐ the true arm mean and mₐ its estimate. On fresh observations with inverse fitted probability weights, the conditional drift of a pre-target AIPW contrast is

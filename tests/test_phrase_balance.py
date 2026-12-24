@@ -187,3 +187,46 @@ def test_no_unpaired_manual_input_or_silent_noop():
             train.append(evaluate)
     with pytest.raises(ValueError, match="balance requires"):
         UnifiedCausalPipelineV35(use_phrase_balance=True)
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("balance", (False, True))
+def test_shared_product_cannot_buy_two_ridge_coefficients(monkeypatch, seed, balance):
+    n = 720
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n + 9)
+    sign = rng.choice([-1.0, 1.0], size=n + 9)
+    base = np.column_stack((x, sign))
+    text = np.empty((len(base), 0))
+    g = (x * sign)[:n]
+    a = rng.binomial(1, expit(1.5 * g)).astype(float)
+    y = (g > 0).astype(float)
+    z = pa._assignment(base, text, a, balance=balance)
+    assert (0, 1) in set(map(tuple, z.pairs))
+    original = pa._bank
+    captured = []
+
+    def inspect(*args, **kwargs):
+        bank = original(*args, **kwargs)
+        captured.append(bank)
+        return bank
+
+    monkeypatch.setattr(pa, "_bank", inspect)
+    mu0, mu1 = pa._outcome(base, text, a, y, True, z)
+    assert mu0.shape == mu1.shape == (9,)
+    assert np.isfinite([mu0, mu1]).all()
+    assert len(captured) == 1
+    assert set(map(tuple, z.pairs)).isdisjoint(map(tuple, captured[0].pairs))
+
+
+def test_excluding_raw_term_keeps_the_penalty_and_other_terms_eligible():
+    rng = np.random.default_rng(912)
+    base = rng.normal(size=(210, 6))
+    text = rng.integers(0, 2, (210, 3))
+    args = (base, text, [rng.normal(size=200)], [np.ones(200)])
+    full = pa._bank(*args)
+    restricted = pa._bank(*args, included=np.array([(-1, 6), (0, 2)]))
+    before = dict(zip(map(tuple, full.pairs), full.threshold, strict=True))
+    after = dict(zip(map(tuple, restricted.pairs), restricted.threshold, strict=True))
+    assert set(before) - set(after) == {(-1, 6), (0, 2)}
+    assert all(before[p] == after[p] for p in after)
