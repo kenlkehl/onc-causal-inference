@@ -1,0 +1,556 @@
+"""Sparse multimodal adjustment candidates for strictly nested cross-fitting.
+
+The public feature cache contains baseline observations only. At each training
+boundary we re-estimate the phrase vocabulary, latent axes, data scales,
+assignment model and pooled outcome model. Products compete on their own score,
+including products of predictors with no detectable marginal association.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.linalg import cho_factor, cho_solve
+from scipy.optimize import minimize
+from scipy.special import expit
+
+from oci.swarm_pipeline.phrase_factors import (
+    _SENTENCE,
+    fit_sentence_factors,
+    sentence_set,
+)
+from oci.swarm_pipeline.schema import PatientHistory
+
+# Keep numeric values separate from word incidence. Learn the useful channels
+# from their occurrence in the fitting rows, without a clinical vocabulary.
+_TOKEN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[^\W\d_]+\w*")
+_KEY = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _Baseline:
+    statements: frozenset[str]
+    latest: frozenset[str]
+    repeated: frozenset[str]
+    series: dict[_KEY, tuple[float, ...]]
+
+
+def _series_summary(values: Sequence[tuple[float, float]]) -> tuple[float, ...]:
+    # Collapse same-day ties without using the original row order.
+    by_day: dict[float, list[float]] = defaultdict(list)
+    for day, value in sorted(values):
+        by_day[day].append(value)
+    vals = np.array([np.mean(v) for v in by_day.values()])
+    return (
+        float(vals.mean()),
+        float(vals[-1]),
+        float(vals[-1] - vals[0]),
+        float(vals.std()),
+    )
+
+
+def _parse_row(history: PatientHistory, exclude_cadence: bool) -> _Baseline:
+    numeric: dict[_KEY, list[tuple[float, float]]] = defaultdict(list)
+    statements: dict[float, set[str]] = defaultdict(set)
+    for note in sorted(set(history.notes), key=lambda n: (n.day, n.text, n.note_type)):
+        if note.day > 0 or not np.isfinite(note.day):
+            continue
+        statements[note.day].update(sentence_set(PatientHistory(notes=(note,))))
+        for segment in _SENTENCE.split(str(note.text or "").casefold()):
+            tokens = _TOKEN.findall(segment)
+            for j, word in enumerate(tokens):
+                if word[0].isalpha():
+                    continue
+                try:
+                    value = float(word)
+                except ValueError:
+                    continue
+                if not np.isfinite(value):
+                    continue
+                left = [w for w in tokens[max(j - 2, 0) : j] if w[0].isalpha()]
+                right = [w for w in tokens[j + 1 : j + 3] if w[0].isalpha()]
+                if left:
+                    numeric["before", " ".join(left)].append((note.day, value))
+                if right or not left:
+                    numeric["after", " ".join(right)].append((note.day, value))
+    series = {k: _series_summary(v) for k, v in numeric.items()}
+    for stream in ("labs", "vitals", "pros"):
+        for channel, points in getattr(history, stream).items():
+            if points:
+                series[stream, str(channel)] = _series_summary(points)
+    counts = Counter(s for values in statements.values() for s in values)
+    return _Baseline(
+        frozenset(counts),
+        frozenset(statements[max(statements)])
+        if statements and not exclude_cadence
+        else frozenset(),
+        frozenset(s for s, n in counts.items() if n > 1 and not exclude_cadence),
+        series,
+    )
+
+
+@dataclass(frozen=True)
+class PhraseInputs:
+    """Row-local data only. In particular there is no corpus-wide vocabulary."""
+
+    manual: np.ndarray | None
+    rows: tuple[_Baseline, ...]
+
+    def take(self, indices: np.ndarray) -> PhraseInputs:
+        return PhraseInputs(
+            self.manual[indices] if self.manual is not None else None,
+            tuple(self.rows[int(i)] for i in indices),
+        )
+
+    def append(self, other: PhraseInputs) -> PhraseInputs:
+        manual = None
+        if self.manual is not None:
+            manual = np.vstack((self.manual, other.manual))
+        return PhraseInputs(manual, self.rows + other.rows)
+
+    @property
+    def active(self) -> bool:
+        return any(row.statements for row in self.rows)
+
+
+def prepare_phrase_inputs(
+    histories: Sequence[PatientHistory],
+    manual: np.ndarray | None,
+    *,
+    exclude_cadence: bool = False,
+) -> PhraseInputs:
+    return PhraseInputs(
+        None if manual is None else np.asarray(manual, dtype=np.float64),
+        tuple(_parse_row(h, exclude_cadence) for h in histories),
+    )
+
+
+def _standardize(x: np.ndarray, n: int) -> np.ndarray:
+    """Center observed values, mean-impute and clip by training scales only."""
+    good = np.isfinite(x)
+    counts = np.maximum(good[:n].sum(axis=0), 1)
+    mean = np.where(good[:n], x[:n], 0.0).sum(axis=0) / counts
+    centered = np.where(good, x - mean, 0.0)
+    sd = np.sqrt(np.mean(centered[:n] ** 2, axis=0))
+    keep = sd > 0.0
+    scaled: np.ndarray = np.clip(centered[:, keep] / sd[keep], -5.0, 5.0)
+    return scaled
+
+
+def _manual_columns(x: np.ndarray, n: int) -> list[np.ndarray]:
+    """Low-cardinality columns are nominal. Order levels by membership."""
+    columns = []
+    for col in x.T:
+        levels = np.unique(col[:n][np.isfinite(col[:n])])
+        if len(levels) <= 12:
+            # A previously unseen level carries no evidence favoring any of
+            # the training levels. The missingness indicator is independent.
+            known = np.isin(col, levels)
+            indicators = [
+                np.where(known, (col == lev).astype(float), np.nan) for lev in levels
+            ]
+            indicators.sort(key=lambda c: np.packbits(c[:n] == 1.0).tobytes())
+            columns.extend(indicators)
+        else:
+            columns.append(col)
+        if np.any(~np.isfinite(col[:n])):
+            columns.append((~np.isfinite(col)).astype(float))
+    return columns
+
+
+def _base_matrix(data: PhraseInputs, n: int, assignment: np.ndarray) -> np.ndarray:
+    rows = data.rows
+    manual = _manual_columns(data.manual, n) if data.manual is not None else []
+    coverage = Counter(k for row in rows[:n] for k in row.series)
+    channels = [k for k, count in coverage.items() if count >= max(4, n * 0.02)]
+    channels.sort(key=lambda k: (-coverage[k], k))
+    obs = np.array([bool(row.statements) for row in rows], dtype=np.float64)
+    raw = [obs, *manual]
+    series = []
+    for key in channels[:24]:
+        vals = np.array([row.series.get(key, (np.nan,) * 4) for row in rows])
+        if np.any(~np.isfinite(vals[:n, 0])):
+            raw.append(np.isfinite(vals[:, 0]).astype(float))
+        series.extend(vals.T)
+    a = _standardize(np.column_stack(raw), n)
+    if series:
+        a = np.column_stack((a, 0.7 * _standardize(np.column_stack(series), n)))
+    # Exact duplicate masks, in particular repeated missingness patterns, do
+    # not merit a repeated ridge prior. Selection sees training columns only.
+    groups: dict[bytes, list[int]] = defaultdict(list)
+    for j, col in enumerate(a[:n].T):
+        groups[np.ascontiguousarray(col).tobytes()].append(j)
+    indices = list(groups.values())
+    if len(indices) > 96:
+        # Spend a finite budget by training association, never by caller
+        # column order. Tied blocks at the cutoff are dropped together.
+        x = a[:n, [group[0] for group in indices]]
+        score = np.abs(
+            np.einsum(
+                "ij,i->j", np.ascontiguousarray(x), assignment - assignment.mean()
+            )
+        )
+        score = np.round(score / np.maximum(np.linalg.norm(x, axis=0), 1e-10), 10)
+        order = np.argsort(-score, kind="stable")
+        k = 96
+        while k and score[order[k - 1]] == score[order[k]]:
+            k -= 1
+        indices = [indices[j] for j in order[:k]]
+    columns = a[:, [group[0] for group in indices]].copy()
+    for j, group in enumerate(indices):
+        if len(group) > 1:
+            # Context ties can disagree on a new row. Avoid implicitly
+            # trusting the first indicator or using evaluation agreement.
+            columns[n:, j] = np.sort(a[n:, group], axis=1).mean(axis=1)
+    axes = [row.statements for row in rows]
+    tr, va = fit_sentence_factors(axes[:n], axes[n:])
+    base: np.ndarray = np.column_stack((columns, np.vstack((tr, va))))
+    return base
+
+
+def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:
+    """Short phrases, complete statements, most recent and repeated findings."""
+    cache: dict[str, tuple[str, ...]] = {}
+
+    def tokens(row: _Baseline) -> set[str]:
+        found = {"s" + s for s in row.statements}
+        found.update("l" + s for s in row.latest)
+        found.update("r" + s for s in row.repeated)
+        for s in row.statements:
+            if s not in cache:
+                words = s.split()
+                cache[s] = tuple(
+                    str(k) + " ".join(words[j : j + k])
+                    for k in (1, 2, 3)
+                    for j in range(len(words) - k + 1)
+                )
+            found.update(cache[s])
+        return found
+
+    train = [tokens(row) for row in rows[:n]]
+    counts = Counter(t for terms in train for t in terms)
+    m = sum(bool(terms) for terms in train)
+    support = max(4, int(np.ceil(m * 0.01)))
+    vocab: dict[str, int] = {}
+    for prefix in ("s", "1", "2", "3", "l", "r"):
+        group = [
+            t
+            for t, c in counts.items()
+            if t[0] == prefix and support <= c <= m - support
+        ]
+        group.sort(key=lambda t: (-min(counts[t], m - counts[t]), t))
+        for t in group[:256]:
+            vocab[t] = len(vocab)
+    if not vocab:
+        return np.zeros((len(rows), 0))
+
+    occ: np.ndarray = np.zeros((n, len(vocab)), dtype=bool)
+    for i, terms in enumerate(train):
+        for t in terms:
+            if t in vocab:
+                occ[i, vocab[t]] = True
+    # A high-frequency unigram may shadow many synonymous longer phrases.
+    # Reserve representatives from every family before computing products.
+    packed = np.packbits(occ.T, axis=1)
+    seen: set[bytes] = set()
+    kept: dict[str, int] = {}
+    sizes: Counter[str] = Counter()
+    for t, j in vocab.items():
+        key = packed[j].tobytes()
+        if key not in seen and sizes[t[0]] < 48:
+            seen.add(key)
+            kept[t] = len(kept)
+            sizes[t[0]] += 1
+    a: np.ndarray = np.zeros((len(rows), len(kept)), dtype=np.float64)
+    a[:n] = occ[:, [vocab[t] for t in kept]]
+    # Distinguish a documented absence from wholly unfamiliar text. A
+    # familiar but invariant phrase (e.g. a shared section title) suffices
+    # to recognize the documentation even though it gets no model column.
+    familiar = {t for t, count in counts.items() if count >= support}
+    known = [not terms.isdisjoint(familiar) for terms in train]
+    for i, row in enumerate(rows[n:], n):
+        terms = tokens(row)
+        known.append(not terms.isdisjoint(familiar))
+        for t in terms:
+            if t in kept:
+                a[i, kept[t]] = 1.0
+    a[~np.asarray(known)] = np.nan
+    return _standardize(a, n)
+
+
+def _linear(x: np.ndarray, coef: np.ndarray) -> np.ndarray:
+    """Fixed accumulation order for one or many evaluation patients."""
+    predicted: np.ndarray = np.einsum(
+        "ij,j->i", np.ascontiguousarray(x), coef, optimize=False
+    )
+    return predicted
+
+
+def _fit_ridge(
+    design: np.ndarray,
+    y: np.ndarray,
+    penalty: np.ndarray,
+    binary: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return coefficients, training residuals and model-based variances."""
+    if not binary:
+        h = design.T @ design + np.diag(penalty)
+        b = cho_solve(cho_factor(h, lower=True), design.T @ y)
+        r = y - design @ b
+        return b, r, np.full(len(y), max(float(np.mean(r * r)), 1e-10))
+
+    pen = penalty * 0.25
+
+    def objective(b: np.ndarray) -> tuple[float, np.ndarray]:
+        eta = design @ b
+        loss = float(np.sum(np.logaddexp(0.0, (1.0 - 2.0 * y) * eta)))
+        return float(loss + 0.5 * (b * pen) @ b), design.T @ (expit(eta) - y) + pen * b
+
+    result = minimize(
+        objective,
+        np.zeros(design.shape[1]),
+        jac=True,
+        method="L-BFGS-B",
+        options={"ftol": 1e-11, "maxiter": 160},
+    )
+    prob = expit(design @ result.x)
+    return result.x, y - prob, np.maximum(prob * (1 - prob), 1e-8)
+
+
+@dataclass(frozen=True)
+class _Bank:
+    """Product library screened by training scores, with no heredity filter."""
+
+    values: np.ndarray
+    threshold: np.ndarray
+
+
+def _bank(
+    base: np.ndarray,
+    text: np.ndarray,
+    residuals: Sequence[np.ndarray],
+    variances: Sequence[np.ndarray],
+) -> _Bank:
+    # Index 0 denotes the constant (so 0 x t is the raw incidence itself).
+    # Retain the full Cartesian screen without allocating n x p x p.
+    n = len(residuals[0])
+    x = np.column_stack((np.ones(len(base)), base, text))
+    train = x[:n]
+    width = x.shape[1]
+    p = base.shape[1] + 1
+    i, j = np.triu_indices(width, k=0)
+    keep = (i > 0) | (j >= p)
+    i, j = i[keep], j[keep]
+    if not len(i):
+        return _Bank(np.zeros((len(x), 0)), np.zeros(0))
+    mean = (train.T @ train)[i, j] / n
+    sq = train * train
+    v = (sq.T @ sq)[i, j] / n - mean * mean
+    # A nearly constant product should never be promoted by roundoff.
+    good = v > 1e-8
+    groups = (j < p, i == 0, (i > 0) & (j >= p))
+    selected: np.ndarray = np.zeros(len(i), dtype=bool)
+    limits = np.ones(len(i))
+    scores = []
+    for r, h in zip(residuals, variances, strict=True):
+        num = (train.T @ (train * r[:, None]))[i, j] - mean * r.sum()
+        den = (
+            (sq.T @ (sq * h[:, None]))[i, j]
+            - 2.0 * mean * (train.T @ (train * h[:, None]))[i, j]
+            + mean**2 * h.sum()
+        )
+        scores.append(np.abs(num) / np.sqrt(np.maximum(den, 1e-8)))
+    # The much wider lexical search gets a slightly higher hurdle than
+    # the compact structured and latent axes. This regularization provides
+    # no inferential multiple-testing guarantee.
+    for group, multiplier in zip(groups, (1.0, 1.1, 1.1), strict=True):
+        idx = np.flatnonzero(group & good)
+        if not len(idx):
+            continue
+        limits[idx] = multiplier * max(3.0, math.sqrt(2.0 * math.log(len(idx))))
+        for score in scores:
+            best = np.argsort(-np.round(score[idx], 10), kind="stable")[:48]
+            selected[idx[best]] = True
+    prod = x[:, i[selected]] * x[:, j[selected]]
+    standardized = (prod - mean[selected]) / np.sqrt(v[selected])
+    return _Bank(np.clip(standardized, -5.0, 5.0), limits[selected])
+
+
+def _score(x: np.ndarray, r: np.ndarray, h: np.ndarray) -> np.ndarray:
+    scores: np.ndarray = np.abs(x.T @ r) / np.sqrt(np.maximum((x * x).T @ h, 1e-8))
+    return scores
+
+
+@dataclass(frozen=True)
+class _Assignment:
+    predicted: np.ndarray
+    residual: np.ndarray
+    variance: np.ndarray
+    selected: np.ndarray
+
+
+def _assignment(base: np.ndarray, text: np.ndarray, a: np.ndarray) -> _Assignment:
+    """A and baseline predictors only. No outcomes even as a screening target."""
+    n = len(a)
+    x = np.column_stack((np.ones(len(base)), base))
+    penalty = np.r_[1e-5, np.full(base.shape[1], 64.0)]
+    b, r, h = _fit_ridge(x[:n], a, penalty, True)
+    bank = _bank(base, text, [r], [h])
+    selected: list[int] = []
+    for _ in range(min(10, n // 30)):
+        if bank.values.shape[1] == 0:
+            break
+        scores = _score(bank.values[:n], r, h) / bank.threshold
+        scores[selected] = 0.0
+        k = int(np.argmax(np.round(scores, 10)))
+        if scores[k] < 1.0:
+            break
+        selected.append(k)
+        x = np.column_stack((x, bank.values[:, k]))
+        penalty = np.r_[penalty, 32.0]
+        b, r, h = _fit_ridge(x[:n], a, penalty, True)
+    e = expit(_linear(x[n:], b))
+    return _Assignment(e, r, h, bank.values[:, selected])
+
+
+def _outcome(
+    base: np.ndarray,
+    text: np.ndarray,
+    a: np.ndarray,
+    target: np.ndarray,
+    binary: bool,
+    assignment: _Assignment,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pooled prognosis with assignment-selected terms and signed modifiers."""
+    n = len(a)
+    loc, scale = (0.0, 1.0) if binary else (float(target.mean()), float(target.std()))
+    if scale == 0.0 or (binary and np.ptp(target) == 0.0):
+        const = np.full(len(base) - n, target[0])
+        return const, const.copy()
+    y = (target - loc) / scale
+    signed = 2.0 * a - 1.0
+    x = np.column_stack((base, assignment.selected))
+    tr = np.column_stack((np.ones(n), signed, x[:n]))
+    penalty = np.r_[
+        1e-5,
+        0.01,
+        np.full(base.shape[1], 64.0),
+        np.full(assignment.selected.shape[1], 32.0),
+    ]
+    b, r, h = _fit_ridge(tr, y, penalty, binary)
+    penalty_scale = 1.0
+    if not binary:
+        # Scale the continuous ridge prior to residual noise. On a nearly
+        # deterministic scale a fixed prior can attenuate a good linear
+        # predictor enough to spuriously select its nonlinear proxies.
+        residual_fraction = np.mean(r * r) / max(0.25, 1.0 - tr.shape[1] / n)
+        penalty_scale = float(np.clip(residual_fraction, 0.1, 1.0))
+        penalty[2:] *= penalty_scale
+        b, r, h = _fit_ridge(tr, y, penalty, binary)
+    w = assignment.residual
+    bank = _bank(base, text, [r, w * r, w], [h, w * w * h, assignment.variance])
+    # Add the joint score of residual treatment imbalance and residual prognosis.
+    # This lets a moderately predictive shared term survive either marginal test.
+    z = bank.values[:n]
+    ea = _score(z, w, assignment.variance)
+    selected: list[int] = []
+    for _ in range(min(10, n // 30)):
+        if not z.shape[1]:
+            break
+        scores = (_score(z, r, h) ** 2 + ea**2) / (bank.threshold**2 + 2.0)
+        scores[selected] = 0.0
+        k = int(np.argmax(np.round(scores, 10)))
+        if scores[k] < 1.0:
+            break
+        selected.append(k)
+        tr = np.column_stack((tr, z[:, k]))
+        penalty = np.r_[penalty, 32.0 * penalty_scale]
+        b, r, h = _fit_ridge(tr, y, penalty, binary)
+    main = np.column_stack((x, bank.values[:, selected]))
+    # Screen the signed interactions independently. Orthogonalize the score
+    # with the treatment residual to reduce false modifiers from confounding.
+    # If a selected modifier is missing its main effect, include both.
+    modifiers = np.column_stack((x, bank.values))
+    # Require stronger evidence for a signed product than for a main
+    # effect, to avoid extra heterogeneity from residual imbalance.
+    cutoff = np.r_[np.full(x.shape[1], 3.5), 1.2 * bank.threshold]
+    signed_idx: list[int] = []
+    for _ in range(min(6, n // 45)):
+        if not modifiers.shape[1]:
+            break
+        scores = _score(modifiers[:n], r * w, h * w * w) / cutoff
+        scores[signed_idx] = 0.0
+        k = int(np.argmax(np.round(scores, 10)))
+        if scores[k] < 1.0:
+            break
+        signed_idx.append(k)
+        if k >= x.shape[1] and k - x.shape[1] not in selected:
+            main = np.column_stack((main, modifiers[:, k]))
+        tr = np.column_stack(
+            (np.ones(n), signed, main[:n], signed[:, None] * modifiers[:n, signed_idx])
+        )
+        pen = np.r_[penalty, np.full(tr.shape[1] - len(penalty), 32.0 * penalty_scale)]
+        b, r, h = _fit_ridge(tr, y, pen, binary)
+
+    cut = main.shape[1] + 2
+    mid = b[0] + _linear(main[n:], b[2:cut])
+    shift = b[1] + _linear(modifiers[n:, signed_idx], b[cut:])
+    if binary:
+        return expit(mid - shift), expit(mid + shift)
+    return loc + scale * (mid - shift), loc + scale * (mid + shift)
+
+
+@dataclass(frozen=True)
+class PhrasePredictions:
+    propensity: np.ndarray
+    mu0: np.ndarray | None
+    mu1: np.ndarray | None
+
+
+def fit_phrase_candidates(
+    train: PhraseInputs,
+    evaluation: PhraseInputs,
+    a: np.ndarray,
+    y: np.ndarray | None,
+    *,
+    binary: bool,
+) -> PhrasePredictions:
+    """Fit one training complement. Pass y=None for assignment alone (RMST)."""
+    n = len(train.rows)
+    if n != len(a) or (y is not None and n != len(y)):
+        raise ValueError("Unaligned phrase model training inputs")
+    # Canonical arm orientation avoids a second, numerically different optimizer
+    # path under treatment reversal. Only the training vector sets orientation.
+    swap = bool(a[0] == 1)
+    a = (1.0 - a if swap else a).astype(float)
+    count = int(a.sum())
+    if n < 30 or min(count, n - count) < 4 or not train.active:
+        # Preserve the same candidate set even on tiny nested complements.
+        size = len(evaluation.rows)
+        e = np.full(size, (count + 0.5) / (n + 1.0))
+        m0 = m1 = None
+        if y is not None:
+            m0, m1 = [
+                np.full(
+                    size,
+                    float(y[a == arm].mean()) if np.any(a == arm) else float(y.mean()),
+                )
+                for arm in (0, 1)
+            ]
+    else:
+        data = train.append(evaluation)
+        base = _base_matrix(data, n, a)
+        text = _lexical_matrix(data.rows, n)
+        assn = _assignment(base, text, a)
+        e = assn.predicted
+        m0 = m1 = None
+        if y is not None:
+            m0, m1 = _outcome(base, text, a, y, binary, assn)
+    if swap:
+        return PhrasePredictions(1.0 - e, m1, m0)
+    return PhrasePredictions(e, m0, m1)

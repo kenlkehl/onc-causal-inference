@@ -75,6 +75,12 @@ from oci.swarm_pipeline.featurizer_v2 import (
     COMPACT_BLOCKS_V2,
     MultimodalLongitudinalFeaturizerV2,
 )
+from oci.swarm_pipeline.phrase_adjustment import (
+    PhraseInputs,
+    PhrasePredictions,
+    fit_phrase_candidates,
+    prepare_phrase_inputs,
+)
 from oci.swarm_pipeline.round3_components import (
     SENTENCE_SET_MAX_EXACT_SENTENCES,
     SentenceSetSplit,
@@ -9787,6 +9793,7 @@ def _fit_outer_fold_universe(
     sent_q: SentenceSetSplit | None = None,
     use_centered_tensor: bool = False,
     use_mkl_signed_interactions: bool | None = None,
+    phrase_data: tuple[PhraseInputs, PhraseInputs, PhraseInputs] | None = None,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -10017,6 +10024,25 @@ def _fit_outer_fold_universe(
             return None
         return sent_tr.slice_rows(idx_arr)
 
+    # Assignment and pooled outcomes reuse a fit only for identical training
+    # AND evaluation indices. In the two-fold branch their subsplits can differ.
+    phrase_cache: dict[tuple[bytes, bytes | None], PhrasePredictions] = {}
+
+    def _phrase_fit(sub: np.ndarray, hold: np.ndarray | None) -> PhrasePredictions:
+        assert phrase_data is not None
+        train, held, query = phrase_data
+        key = (sub.tobytes(), None if hold is None else hold.tobytes())
+        if key not in phrase_cache:
+            evaluation = held.append(query) if hold is None else train.take(hold)
+            phrase_cache[key] = fit_phrase_candidates(
+                train.take(sub),
+                evaluation,
+                A_tr[sub],
+                None if is_rmst else Y_tr_raw[sub],
+                binary=is_bin,
+            )
+        return phrase_cache[key]
+
     prop_fb = fallbacks if v34_hardened else None
     e_in_base: dict[str, np.ndarray] = {}
     writes_e = np.zeros(n_tr, dtype=np.int64)
@@ -10033,6 +10059,8 @@ def _fit_outer_fold_universe(
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
+        if phrase_data is not None:
+            res_em["e_phrase"] = (_phrase_fit(itr, iva).propensity, None)
         for nm, (pv, _) in res_em.items():
             if nm not in e_in_base:
                 e_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
@@ -10067,6 +10095,8 @@ def _fit_outer_fold_universe(
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
+                if phrase_data is not None:
+                    res_s["e_phrase"] = (_phrase_fit(ia, oth).propensity, None)
                 es_map = {nm: res_s[nm][0] for nm in res_s}
                 if mil_sl_active and int(a_f) in mil_sg_p:
                     es_map["e_mil"] = mil_sg_p[int(a_f)][1]["e"]
@@ -10133,6 +10163,9 @@ def _fit_outer_fold_universe(
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
                         )
+                        if phrase_data is not None:
+                            pred = _phrase_fit(s_tr, idx_mj[loc_va])
+                            r_s["e_phrase"] = (pred.propensity, None)
                         for nm in r_s:
                             E_sub[nm][sf == s_k] = r_s[nm][0]
                     if mil_sl_active and int(j_f) in mil_in_p and "e_mil" in E_sub:
@@ -10180,6 +10213,9 @@ def _fit_outer_fold_universe(
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
+    if phrase_data is not None:
+        e_phrase = _phrase_fit(np.arange(n_tr, dtype=np.int64), None).propensity
+        e_ref["e_phrase"] = (e_phrase[:n_va], e_phrase[n_va:])
     if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
         e_ref["e_mil"] = (mil_va_p["e"], mil_q_p["e"])
     e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
@@ -10421,6 +10457,7 @@ def _fit_outer_fold_universe(
             is_ref: bool,
             run_seed: int,
             lbl: str,
+            phrase_eval_idx: np.ndarray | None,
             bf_sub: _BlockBundle | None = None,
             sent_eval: SentenceSetSplit | None = None,
             sent_q_eval: SentenceSetSplit | None = None,
@@ -10469,6 +10506,17 @@ def _fit_outer_fold_universe(
             if not is_bin:
                 r0 = {nm: (pv * sc_s + loc_s, (pq * sc_s + loc_s) if pq is not None else None) for nm, (pv, pq) in r0.items()}
                 r1 = {nm: (pv * sc_s + loc_s, (pq * sc_s + loc_s) if pq is not None else None) for nm, (pv, pq) in r1.items()}
+            if phrase_data is not None:
+                # The candidate fits its own continuous scale on the subset and
+                # returns predictions in the original outcome units.
+                ph = _phrase_fit(sub_idx, phrase_eval_idx)
+                assert ph.mu0 is not None and ph.mu1 is not None
+                if is_ref:
+                    r0["m_phrase"] = (ph.mu0[:n_va], ph.mu0[n_va:])
+                    r1["m_phrase"] = (ph.mu1[:n_va], ph.mu1[n_va:])
+                else:
+                    r0["m_phrase"] = (ph.mu0, None)
+                    r1["m_phrase"] = (ph.mu1, None)
             return r0, r1
 
         m0_in_base: dict[str, np.ndarray] = {}
@@ -10483,7 +10531,7 @@ def _fit_outer_fold_universe(
                 r0_m, r1_m = _fit_arm_pair_v33(
                     itr, bf_iva, None, cv_override=cv_itr, is_ref=False,
                     run_seed=seed + 401 + fold_k * 19 + int(m), lbl=f"fold{fold_k}_in{int(m)}",
-                    bf_sub=bf_itr_m, sent_eval=_slice_sent(iva),
+                    bf_sub=bf_itr_m, sent_eval=_slice_sent(iva), phrase_eval_idx=iva,
                 )
             else:
                 loc_itr0 = np.where(A_tr[itr] < 0.5)[0]
@@ -10586,7 +10634,7 @@ def _fit_outer_fold_universe(
                     r0_s, r1_s = _fit_arm_pair_v33(
                         ia, bf_oth_s, None, cv_override=None, is_ref=False,
                         run_seed=seed + 409 + fold_k * 19 + int(a_f), lbl=f"fold{fold_k}_s{int(a_f)}",
-                        bf_sub=bf_ia_s, sent_eval=_slice_sent(oth),
+                        bf_sub=bf_ia_s, sent_eval=_slice_sent(oth), phrase_eval_idx=oth,
                     )
                     m0_s_map = {nm: r0_s[nm][0] for nm in r0_s}
                     m1_s_map = {nm: r1_s[nm][0] for nm in r1_s}
@@ -10650,6 +10698,7 @@ def _fit_outer_fold_universe(
                                 run_seed=seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k,
                                 lbl=f"fold{fold_k}_sub{int(j_f)}_{s_k}",
                                 bf_sub=bf_mj_j.slice_rows(loc_tr), sent_eval=_slice_sent(idx_mj[loc_va]),
+                                phrase_eval_idx=idx_mj[loc_va],
                             )
                             for nm in r0_s:
                                 M0_s[nm][sf == s_k] = r0_s[nm][0]
@@ -10705,7 +10754,7 @@ def _fit_outer_fold_universe(
                 np.arange(n_tr, dtype=np.int64), bf_va, bf_q,
                 cv_override=in_folds if mode == "full" else None,
                 is_ref=True, run_seed=seed + 433 + fold_k * 19, lbl=f"fold{fold_k}_refit",
-                sent_eval=sent_va, sent_q_eval=sent_q,
+                sent_eval=sent_va, sent_q_eval=sent_q, phrase_eval_idx=None,
             )
             if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
                 r0_f["m_mil"] = (mil_va_p["mu0"], mil_q_p["mu0"])
@@ -12609,6 +12658,20 @@ class _OutsideInCausalPipelineBase:
         fold_mil_splits: list[dict[str, int]] = []
         X_bal_ctx = study.X_manual_ctx
 
+        phrase_ctx = phrase_query = None
+        if (
+            getattr(self, "use_phrase_adjustment", False)
+            and study_feat.histories_ctx is not None
+            and study_feat.histories_q is not None
+        ):
+            phrase_ctx = prepare_phrase_inputs(
+                study_feat.histories_ctx, study_feat.X_manual_ctx, exclude_cadence=excl_cad
+            )
+            if phrase_ctx.active:
+                phrase_query = prepare_phrase_inputs(
+                    study_feat.histories_q, study_feat.X_manual_q, exclude_cadence=excl_cad
+                )
+
         fold_meta: list[tuple[int, np.ndarray, _BlockBundle]] = []
         fold_kwargs_list: list[dict[str, Any]] = []
         for k in range(K):
@@ -12743,6 +12806,11 @@ class _OutsideInCausalPipelineBase:
                 fold_mil_splits.extend(mil_res.split_counts)
 
             # Hermetically sealed outer-fold kwargs: Y_ctx[va] and A_ctx[va] are NOT PASSED!
+            phrase_data = None
+            if phrase_ctx is not None and phrase_query is not None:
+                phrase_tr = phrase_ctx.take(tr)
+                if phrase_tr.active:
+                    phrase_data = (phrase_tr, phrase_ctx.take(va), phrase_query)
             fold_meta.append((k, va, bf_va))
             fold_kwargs_list.append(
                 {
@@ -12769,6 +12837,7 @@ class _OutsideInCausalPipelineBase:
                     "v35_enhanced": self._v35_enhanced,
                     "use_centered_tensor": getattr(self, "use_centered_tensor", False),
                     "use_mkl_signed_interactions": getattr(self, "use_mkl_signed_interactions", False),
+                    "phrase_data": phrase_data,
                     "in_folds_override": in_folds_k,
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
@@ -14613,6 +14682,11 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     for compatibility. Neither option directly adds terms to the RMST outcome,
     censoring, calibration or final CATE learners. Changes to nuisances can
     propagate to downstream estimates and propensity-based support warnings.
+
+    Set use_phrase_adjustment=True to include a training-local phrase incidence
+    and product learner in the assignment and binary/continuous pooled outcome
+    stacks. For RMST only the assignment model is affected directly. The
+    e_phrase and m_phrase weights report the contribution of these candidates.
     """
 
     name: str = "unified_causal_pipeline_v3_5"
@@ -14665,6 +14739,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         arms_ok_z: float = 1.0,
         use_centered_tensor: bool = False,
         use_mkl_signed_interactions: bool | None = None,
+        use_phrase_adjustment: bool = False,
     ) -> None:
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
@@ -14717,6 +14792,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.num_km_enable_anisotropy_centering = bool(num_km_enable_anisotropy_centering)
         self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
         self.arms_ok_z = max(0.0, float(arms_ok_z))
+        self.use_phrase_adjustment = bool(use_phrase_adjustment)
         self.use_centered_tensor = bool(use_centered_tensor)
         self.use_mkl_signed_interactions = (
             self.use_centered_tensor if use_mkl_signed_interactions is None else bool(use_mkl_signed_interactions)
