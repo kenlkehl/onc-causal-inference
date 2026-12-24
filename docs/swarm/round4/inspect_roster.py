@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 
 import numpy as np
+
 from benchmarks.swarm_bench_v1 import adversarial_healthcare_r4_dgps as r4
 from benchmarks.swarm_bench_v1 import adversarial_healthcare_r5_dgps as r5
 from benchmarks.swarm_bench_v1 import adversarial_healthcare_r6_dgps as r6

@@ -3,9 +3,10 @@
 from pathlib import Path
 
 import numpy as np
+from tokenizers import Tokenizer
+
 from benchmarks.swarm_bench_v1 import adversarial_healthcare_r6_dgps as r6
 from oci.swarm_pipeline.neural_text import DEFAULT_CLINICAL_ENCODER_PATH
-from tokenizers import Tokenizer
 
 tokenizer = Tokenizer.from_file(
     str(Path(DEFAULT_CLINICAL_ENCODER_PATH) / "tokenizer.json")
