@@ -76,6 +76,7 @@ from oci.swarm_pipeline.featurizer_v2 import (
     MultimodalLongitudinalFeaturizerV2,
 )
 from oci.swarm_pipeline.round3_components import (
+    SENTENCE_SET_MAX_EXACT_SENTENCES,
     SentenceSetSplit,
     SentenceSetStudyCache,
     build_mkl_tensor_feature_dicts,
@@ -4120,6 +4121,8 @@ def _check_conditional_rmst_support_and_bounds(
                         active_block_col_lists.append(mapped)
 
     conditional_failed = False
+    rmst_unassessed_small_cell_warning = False
+    prespecified_rmst_strata_diag: list[dict[str, Any]] = []
     worst_leaf_g: dict[str, float] = {"arm0": marginal_g["arm0"], "arm1": marginal_g["arm1"]}
     failed_leaf_info: list[dict[str, Any]] = []
     worst_observed_stratum: dict[str, Any] | None = None
@@ -4244,9 +4247,10 @@ def _check_conditional_rmst_support_and_bounds(
             mk_pop_impact = pop_weight * mk_tail_w
 
             # Administrative censoring wall across ALL (0, H) weighted on TARGET POPULATION scale
-            # gated by the exact G-3 Weibull-4.0 hazard-cliff LRT + post-wall dead-zone test
-            # (replaces the legacy p_wall_bonf heuristic so smooth late Weibulls k<=4.0 yield 0% FP!).
+            # gated by the Bonferroni-adjusted Weibull-4.0 Poisson-tail + dead-zone screening
+            # heuristic (exact 2-arm + 2-start multiplicity counts; Astra 6012fbcd §2.2 / A60-5).
             if not is_fixed_stratum:
+                n_st_2arm = 2 * max(1, int(n_strata_tested))
                 g3_tree_res = eval_g3_weibull4_wall_gate(
                     ta_sub,
                     eva_sub,
@@ -4254,7 +4258,10 @@ def _check_conditional_rmst_support_and_bounds(
                     eva_rest if eva_rest is not None else np.zeros(0, dtype=np.int8),
                     pop_weight=pop_weight,
                     horizon=H,
-                    m_tot=max(1, n_strata_tested * 6),
+                    m_tot=n_st_2arm * 6,
+                    m_b1=n_st_2arm * 5,
+                    m_b2_lrt=n_st_2arm * 11,
+                    m_b2_comp=n_st_2arm * 6,
                     compute_sharp_fn=lambda a_t, b_e, h_v: _compute_sharp_rmst_bounds(a_t, b_e, horizon=h_v),
                     compute_manski_fn=lambda a_t, b_e, h_v: _compute_manski_rmst_bounds_stratum(a_t, b_e, horizon=h_v),
                     min_pop_imp_frac=0.025,
@@ -4452,6 +4459,243 @@ def _check_conditional_rmst_support_and_bounds(
                     }
                 )
 
+        # 2.0 Caller-prespecified clinical strata audit BEFORE the arm-level n_cens_arm >= 6 gate
+        #     (Astra 6012fbcd §2.1 / A60-1): EVERY declared (stratum, arm) is audited with ZERO
+        #     sample-size dropout, separating structural exhaustion (n_ef >= 6), unassessed small-cell
+        #     exhaustion (n_ef < 6), absent arms (n_a == 0), complete mortality (identified), and
+        #     small-cell reached-H (warning only). Always populates query flags, max supported horizon,
+        #     and disjoint target-population union tail bounds (A0B-1).
+        if ps_ctx_arr is not None:
+            u_ps = np.unique(ps_ctx_arr)
+            n_u_ps = max(1, int(u_ps.size))
+            for arm_v in (0, 1):
+                ma_ps = a_int == arm_v
+                idx_arm_ps = np.where(ma_ps)[0]
+                n_a_ps = len(idx_arm_ps)
+                y_cens_ps = is_cens_before_h[idx_arm_ps]
+                n_cens_arm_ps = int(np.sum(y_cens_ps))
+                n_risk_arm_ps = int(np.sum(t_clip[idx_arm_ps] >= 1.0 - 1e-12))
+                n_ef_arm_ps = n_cens_arm_ps + n_risk_arm_ps
+                p_arm_ef_ps = float(n_cens_arm_ps) / float(max(n_ef_arm_ps, 1))
+                t_cens_sorted_ps = np.sort(t_clip[idx_arm_ps][y_cens_ps == 1])
+                ps_arm_vals = ps_ctx_arr[idx_arm_ps]
+                for ps_v in u_ps:
+                    full_m_ps = ps_ctx_arr == ps_v
+                    pop_w_ps = float(np.mean(full_m_ps))
+                    q_m_ps = (ps_q_arr == ps_v) if ps_q_arr is not None else None
+                    sm_ps = ps_arm_vals == ps_v
+                    n_sub_ps = int(np.sum(sm_ps))
+                    arm_sh_ps = float(n_sub_ps) / float(max(n_a_ps, 1))
+                    arm_jm_ps = float(n_sub_ps) / float(max(n, 1))
+                    if n_sub_ps == 0:
+                        rmst_unassessed_small_cell_warning = True
+                        tw_ps = H
+                        pop_imp_ps = pop_w_ps * tw_ps
+                        entry_ps = {
+                            "arm": int(arm_v),
+                            "source": "prespecified_stratum",
+                            "stratum": str(ps_v),
+                            "status": "arm_absent_in_stratum",
+                            "n_leaf_oof": 0,
+                            "n_pop_stratum": int(np.sum(full_m_ps)),
+                            "n_event_free_oof": 0,
+                            "n_cens_oof": 0,
+                            "n_at_risk_h_oof": 0,
+                            "g_km_h_minus_oof": 0.0,
+                            "g_km_h_minus_rest": float(marginal_g[f"arm{arm_v}"]),
+                            "t_max_supported": 0.0,
+                            "t_cens_max_supported": 0.0,
+                            "t_supported_eff": 0.0,
+                            "unidentified_rmst_width": tw_ps,
+                            "unidentified_pop_rmst_impact": pop_imp_ps,
+                            "unidentified_arm_rmst_impact": 0.0,
+                            "pop_weight": pop_w_ps,
+                            "arm_share": 0.0,
+                            "arm_joint_mass": 0.0,
+                        }
+                        prespecified_rmst_strata_diag.append(entry_ps)
+                        worst_leaf_g[f"arm{arm_v}"] = 0.0
+                        if q_m_ps is not None and len(q_followup_unsup_mask) == len(q_m_ps):
+                            q_followup_unsup_mask[:] = q_followup_unsup_mask | np.asarray(q_m_ps, dtype=bool)
+                        union_tail_by_row[arm_v][full_m_ps] = np.maximum(union_tail_by_row[arm_v][full_m_ps], tw_ps)
+                        union_sources_by_arm[arm_v].append(entry_ps)
+                        obs_k_ps = (round(float(pop_imp_ps), 6), 0.0, 0.0, 0)
+                        if worst_observed_key is None or obs_k_ps > worst_observed_key:
+                            worst_observed_key = obs_k_ps
+                            worst_observed_stratum = dict(entry_ps)
+                        if pop_imp_ps >= 0.015 * H:
+                            conditional_failed = True
+                            failed_leaf_info.append({**entry_ps, "trigger": "prespecified_arm_absent_in_stratum"})
+                        continue
+
+                    ta_sub_ps = t_clip[idx_arm_ps[sm_ps]]
+                    eva_sub_ps = ev[idx_arm_ps[sm_ps]]
+                    ta_rest_ps = t_clip[idx_arm_ps[~sm_ps]]
+                    eva_rest_ps = ev[idx_arm_ps[~sm_ps]]
+                    is_c_ps = (eva_sub_ps == 0) & (ta_sub_ps < 1.0 - 1e-12)
+                    n_c_ps = int(np.sum(is_c_ps))
+                    n_r_ps = int(np.sum(ta_sub_ps >= 1.0 - 1e-12))
+                    n_ef_ps = n_c_ps + n_r_ps
+                    t_max_ps = float(np.max(ta_sub_ps)) * H
+                    if n_r_ps == 0 and n_c_ps == 0:
+                        # Complete observed mortality prior to H: RMST is point-identified (0 missing tail)
+                        prespecified_rmst_strata_diag.append(
+                            {
+                                "arm": int(arm_v),
+                                "source": "prespecified_stratum",
+                                "stratum": str(ps_v),
+                                "status": "complete_mortality_identified",
+                                "n_leaf_oof": n_sub_ps,
+                                "n_pop_stratum": int(np.sum(full_m_ps)),
+                                "n_event_free_oof": 0,
+                                "n_cens_oof": 0,
+                                "n_at_risk_h_oof": 0,
+                                "t_max_supported": t_max_ps,
+                                "unidentified_rmst_width": 0.0,
+                                "unidentified_pop_rmst_impact": 0.0,
+                                "pop_weight": pop_w_ps,
+                            }
+                        )
+                        continue
+                    if n_r_ps == 0 and n_c_ps > 0:
+                        # Check whether KM-RMST actually has unidentified tail mass (S_KM(t_max) > 0).
+                        # If all remaining at-risk subjects died before H (km_tw_ps <= 1e-9, e.g. early
+                        # dropouts followed by complete mortality of all survivors before H), KM-RMST is
+                        # point-identified (0 missing tail) -> do NOT falsely abstain (honesty-r3 #669)!
+                        km_lo_ps, km_hi_ps, g_ps, _ = _compute_sharp_rmst_bounds(ta_sub_ps, eva_sub_ps, horizon=H)
+                        km_tw_ps = max(0.0, float(km_hi_ps - km_lo_ps))
+                        is_small_ps = bool(n_ef_ps < 6)
+                        if km_tw_ps <= 1e-9:
+                            if is_small_ps:
+                                rmst_unassessed_small_cell_warning = True
+                            prespecified_rmst_strata_diag.append(
+                                {
+                                    "arm": int(arm_v),
+                                    "source": "prespecified_stratum",
+                                    "stratum": str(ps_v),
+                                    "status": "complete_mortality_identified",
+                                    "n_leaf_oof": n_sub_ps,
+                                    "n_pop_stratum": int(np.sum(full_m_ps)),
+                                    "n_event_free_oof": n_ef_ps,
+                                    "n_cens_oof": n_c_ps,
+                                    "n_at_risk_h_oof": 0,
+                                    "g_km_h_minus_oof": float(g_ps),
+                                    "t_max_supported": t_max_ps,
+                                    "unidentified_rmst_width": 0.0,
+                                    "unidentified_pop_rmst_impact": 0.0,
+                                    "pop_weight": pop_w_ps,
+                                }
+                            )
+                            continue
+                        # Complete follow-up exhaustion prior to H with positive surviving mass S_KM(t_max) > 0
+                        # (handles both n_ef >= 6 and n_ef < 6, incl. heavy early-death strata with n_ef < 6!)
+                        mk_lo_ps, mk_hi_ps = _compute_manski_rmst_bounds_stratum(ta_sub_ps, eva_sub_ps, horizon=H)
+                        tw_ps = max(km_tw_ps, max(0.0, float(mk_hi_ps - mk_lo_ps)))
+                        pop_imp_ps = pop_w_ps * tw_ps
+                        arm_imp_ps = arm_sh_ps * tw_ps
+                        t_cmax_ps = float(np.max(ta_sub_ps[is_c_ps])) * H
+                        g_rest_ps = (
+                            float(_compute_sharp_rmst_bounds(ta_rest_ps, eva_rest_ps, horizon=H)[2])
+                            if len(ta_rest_ps) > 0
+                            else float(marginal_g[f"arm{arm_v}"])
+                        )
+                        if is_small_ps:
+                            rmst_unassessed_small_cell_warning = True
+                        status_ps = (
+                            "unassessed_small_cell_followup_exhaustion"
+                            if is_small_ps
+                            else "structural_followup_exhaustion"
+                        )
+                        entry_ps = {
+                            "arm": int(arm_v),
+                            "source": "prespecified_stratum",
+                            "stratum": str(ps_v),
+                            "status": status_ps,
+                            "n_leaf_oof": n_sub_ps,
+                            "n_pop_stratum": int(np.sum(full_m_ps)),
+                            "n_event_free_oof": n_ef_ps,
+                            "n_cens_oof": n_c_ps,
+                            "n_at_risk_h_oof": 0,
+                            "g_km_h_minus_oof": float(g_ps),
+                            "g_km_h_minus_rest": g_rest_ps,
+                            "t_max_supported": t_max_ps,
+                            "t_cens_max_supported": t_cmax_ps,
+                            "t_supported_eff": t_cmax_ps,
+                            "unidentified_rmst_width": tw_ps,
+                            "unidentified_pop_rmst_impact": pop_imp_ps,
+                            "unidentified_arm_rmst_impact": arm_imp_ps,
+                            "pop_weight": pop_w_ps,
+                            "arm_share": arm_sh_ps,
+                            "arm_joint_mass": arm_jm_ps,
+                        }
+                        prespecified_rmst_strata_diag.append(entry_ps)
+                        obs_k_ps = (round(float(pop_imp_ps), 6), -round(float(g_ps), 6), 0.0, n_c_ps)
+                        if worst_observed_key is None or obs_k_ps > worst_observed_key:
+                            worst_observed_key = obs_k_ps
+                            worst_observed_stratum = dict(entry_ps)
+                        if tw_ps >= 0.02 * H and t_cmax_ps < 0.98 * H:
+                            worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_ps))
+                            if q_m_ps is not None and len(q_followup_unsup_mask) == len(q_m_ps):
+                                q_followup_unsup_mask[:] = q_followup_unsup_mask | np.asarray(q_m_ps, dtype=bool)
+                            union_tail_by_row[arm_v][full_m_ps] = np.maximum(
+                                union_tail_by_row[arm_v][full_m_ps], tw_ps
+                            )
+                            union_sources_by_arm[arm_v].append(entry_ps)
+                            if pop_imp_ps >= 0.015 * H:
+                                conditional_failed = True
+                                failed_leaf_info.append({**entry_ps, "trigger": status_ps})
+                        continue
+                    if n_ef_ps < 6:
+                        # Follow-up reached H (n_r_ps > 0), but < 6 event-free rows: warn only (zero FP!)
+                        rmst_unassessed_small_cell_warning = True
+                        prespecified_rmst_strata_diag.append(
+                            {
+                                "arm": int(arm_v),
+                                "source": "prespecified_stratum",
+                                "stratum": str(ps_v),
+                                "status": "unassessed_small_cell_reached_h",
+                                "n_leaf_oof": n_sub_ps,
+                                "n_pop_stratum": int(np.sum(full_m_ps)),
+                                "n_event_free_oof": n_ef_ps,
+                                "n_cens_oof": n_c_ps,
+                                "n_at_risk_h_oof": n_r_ps,
+                                "t_max_supported": t_max_ps,
+                                "pop_weight": pop_w_ps,
+                            }
+                        )
+                        continue
+                    prespecified_rmst_strata_diag.append(
+                        {
+                            "arm": int(arm_v),
+                            "source": "prespecified_stratum",
+                            "stratum": str(ps_v),
+                            "status": "adequate_or_testable",
+                            "n_leaf_oof": n_sub_ps,
+                            "n_pop_stratum": int(np.sum(full_m_ps)),
+                            "n_event_free_oof": n_ef_ps,
+                            "n_cens_oof": n_c_ps,
+                            "n_at_risk_h_oof": n_r_ps,
+                            "t_max_supported": t_max_ps,
+                            "pop_weight": pop_w_ps,
+                        }
+                    )
+                    if n_c_ps > 0:
+                        _eval_stratum_support(
+                            arm_v,
+                            ta_sub_ps,
+                            eva_sub_ps,
+                            "prespecified_stratum",
+                            full_ctx_mask=full_m_ps,
+                            n_arm_total=n_a_ps,
+                            p_arm_cens_ef=p_arm_ef_ps,
+                            t_cens_arm_sorted=t_cens_sorted_ps,
+                            n_strata_tested=n_u_ps,
+                            ta_rest=ta_rest_ps,
+                            eva_rest=eva_rest_ps,
+                            q_mask=q_m_ps,
+                            min_n_ef=6,
+                        )
+
         for arm_v in (0, 1):
             ma = a_int == arm_v
             idx_arm = np.where(ma)[0]
@@ -4465,31 +4709,6 @@ def _check_conditional_rmst_support_and_bounds(
                 continue
             p_arm_ef = float(n_cens_arm) / float(n_ef_arm)
             t_cens_arm_sorted = np.sort(t_clip[idx_arm][y_cens_a == 1])
-
-            # 2.0 Optional caller-prespecified clinical strata (exact target-population weighting!)
-            if ps_ctx_arr is not None:
-                ps_arm = ps_ctx_arr[idx_arm]
-                u_ps = np.unique(ps_ctx_arr)
-                for ps_v in u_ps:
-                    sm_ps = ps_arm == ps_v
-                    if int(np.sum(sm_ps)) >= 6:
-                        full_m_ps = ps_ctx_arr == ps_v
-                        q_m_ps = (ps_q_arr == ps_v) if ps_q_arr is not None else None
-                        _eval_stratum_support(
-                            arm_v,
-                            t_clip[idx_arm[sm_ps]],
-                            ev[idx_arm[sm_ps]],
-                            "prespecified_stratum",
-                            full_ctx_mask=full_m_ps,
-                            n_arm_total=n_a,
-                            p_arm_cens_ef=p_arm_ef,
-                            t_cens_arm_sorted=t_cens_arm_sorted,
-                            n_strata_tested=max(1, int(u_ps.size)),
-                            ta_rest=t_clip[idx_arm[~sm_ps]],
-                            eva_rest=ev[idx_arm[~sm_ps]],
-                            q_mask=q_m_ps,
-                            min_n_ef=6,
-                        )
 
             if Z_use is None or Z_norm_round is None:
                 continue
@@ -4765,7 +4984,8 @@ def _check_conditional_rmst_support_and_bounds(
 
         # 2c. Round 3 Target 2: 5-fold swap-symmetric OOF covariate-conditional censoring proposals
         #     (pooled survival + arm MKL-Tensor martingale + arm L1/LGB at tau=0.88) under the
-        #     exact G-3 Weibull-4.0 hazard-cliff LRT + dead-zone gate with fixed M_tot=144 (D22-3)!
+        #     Bonferroni-adjusted Weibull-4.0 Poisson-tail hazard-cliff + dead-zone screening heuristic
+        #     with exact 2-arm + 2-start multiplicity (m_b1=240, m_b2_lrt=528, m_b2_comp=288; A60-5 / D22-3)!
         if bf_sup is not None and not marginal_failed:
             oof_g3_res = run_oof_rmst_censor_support_proposals(
                 bf_sup,
@@ -4856,6 +5076,8 @@ def _check_conditional_rmst_support_and_bounds(
         "failed_leaves": failed_leaf_info,
         "worst_observed_stratum": worst_observed_stratum,
         "rmst_support_lrt_diag": rmst_lrt_diag,
+        "unassessed_small_cell_warning": bool(rmst_unassessed_small_cell_warning),
+        "prespecified_rmst_strata": prespecified_rmst_strata_diag,
     }
     if not support_failed:
         return out
@@ -7172,6 +7394,25 @@ def _honest_tmle_ate_and_ci(
 
     w_ipw = A * al1 + (1.0 - A) * al0
     nu_ipw = float((np.sum(w_ipw) ** 2) / max(float(np.sum(w_ipw * w_ipw)), 1e-12))
+    m0_arm = A < 0.5
+    m1_arm = A >= 0.5
+    al0_arm = al0[m0_arm]
+    al1_arm = al1[m1_arm]
+    riesz_ess_arm0_within = (
+        float((np.sum(al0_arm) ** 2) / max(float(np.sum(al0_arm * al0_arm)), 1e-12))
+        if al0_arm.size > 0
+        else 0.0
+    )
+    riesz_ess_arm1_within = (
+        float((np.sum(al1_arm) ** 2) / max(float(np.sum(al1_arm * al1_arm)), 1e-12))
+        if al1_arm.size > 0
+        else 0.0
+    )
+    riesz_bal_res0 = float(np.mean((1.0 - A) * al0) - 1.0)
+    riesz_bal_res1 = float(np.mean(A * al1) - 1.0)
+    inv_sum_dev = np.abs(1.0 / np.maximum(al0, 1e-6) + 1.0 / np.maximum(al1, 1e-6) - 1.0)
+    riesz_sum_inv_med_dev = float(np.median(inv_sum_dev)) if inv_sum_dev.size > 0 else 0.0
+    riesz_sum_inv_max_dev = float(np.max(inv_sum_dev)) if inv_sum_dev.size > 0 else 0.0
     z2s = float(np.sum(z_i * z_i))
     if z2s > 1e-14:
         nu_if = 3.0 * (z2s * z2s) / max(float(np.sum(z_i**4)), 1e-18) - 1.0
@@ -7189,10 +7430,19 @@ def _honest_tmle_ate_and_ci(
         "ate": ate,
         "ate_se_raw": se_raw,
         "t_crit": t_crit,
+        "nu_eff": nu_eff,
+        "nu_ipw": nu_ipw,
+        "ess_ate": ess_ate,
+        "ess_ate_harmonic_diag": ess_ate,
+        "ess_ate_note": "harmonic_form_diagnostic_not_exact_when_inv_al0_plus_inv_al1_neq_1",
+        "riesz_ess_arm0_within": riesz_ess_arm0_within,
+        "riesz_ess_arm1_within": riesz_ess_arm1_within,
+        "riesz_balance_residual_arm0": riesz_bal_res0,
+        "riesz_balance_residual_arm1": riesz_bal_res1,
+        "riesz_sum_inv_median_dev": riesz_sum_inv_med_dev,
+        "riesz_sum_inv_max_dev": riesz_sum_inv_max_dev,
         "ci_low": ate - t_crit * se_raw,
         "ci_high": ate + t_crit * se_raw,
-        "nu_eff": nu_eff,
-        "ess_ate": ess_ate,
         "se_eif_raw": math.sqrt(max(v_eif, 0.0)),
         "se_fold_raw": math.sqrt(max(v_fold, 0.0)),
         "se_boundary_floor_raw": math.sqrt(max(v_floor_total, 0.0)),
@@ -9781,8 +10031,12 @@ def _fit_outer_fold_universe(
         e_va = np.clip(e_va_raw, eta_clip_k, 1.0 - eta_clip_k)
         e_q = np.clip(e_q_raw, eta_clip_k, 1.0 - eta_clip_k)
 
-    # 2b. Round 3 Target 1B: Arm-specific Calibrated Riesz Representer SuperLearner (strictly (X,A)-only,
-    #     zero Y/neural_mil contact, anti-shrinkage gamma>=1.0, exact Tan convex calibration stacking).
+    # 2b. Round 3 Target 1B: Arm-specific Calibrated Riesz Representer SuperLearner (A60-2/A60-3):
+    #     Direct balancing basis Phi(X) uses strictly (X,A)-only features (MIL blocks dropped,
+    #     zero direct Y features). Base propensity anchor e_in/e_va inherits tr-fold-only
+    #     Shortreed-Ertefaie cadence scaling (when exclude_cadence=False) and e_mil (when
+    #     use_neural_mil=True). Exact 0.0 holdout isolation holds on BOTH outer (Y_va, A_va)
+    #     and inner fold m (Y_iva, A_iva) via nested itr-only sub-fits anchored to e_mj_by_fold!
     alpha0_va_k: np.ndarray | None = None
     alpha1_va_k: np.ndarray | None = None
     alpha0_in_k: np.ndarray | None = None
@@ -11850,7 +12104,11 @@ class _OutsideInCausalPipelineBase:
                     "failed_leaves": support_diag.get("failed_leaves", []),
                     "worst_observed_stratum": support_diag.get("worst_observed_stratum"),
                     "rmst_support_lrt_diag": support_diag.get("rmst_support_lrt_diag"),
+                    "unassessed_small_cell_warning": bool(support_diag.get("unassessed_small_cell_warning", False)),
+                    "prespecified_rmst_strata": support_diag.get("prespecified_rmst_strata", []),
                 },
+                "unassessed_small_cell_warning": bool(support_diag.get("unassessed_small_cell_warning", False)),
+                "prespecified_rmst_strata": support_diag.get("prespecified_rmst_strata", []),
                 "rmst_support_lrt_diag": support_diag.get("rmst_support_lrt_diag"),
                 "max_supported_horizon_by_arm": support_diag.get("max_supported_horizon_by_arm"),
                 "union_pop_unid_rmst_impact_by_arm": support_diag.get("union_pop_unid_rmst_impact_by_arm"),
@@ -12550,9 +12808,9 @@ class _OutsideInCausalPipelineBase:
             pos_q_thr_hi: float | None = None
             pos_q_thr_lo: float | None = None
             if self._v35_enhanced and n >= 48:
-                # Round 3 context-only OOF propensity-quantile zero-arm positivity check (#621/#628):
-                # catches non-clipped empirically zero-arm extreme propensity tails under imbalanced
-                # background allocation with exact Bonferroni over 12 tail checks (e_floor=0.05).
+                # Round 3 context-only OOF propensity-quantile zero-arm screening heuristic (#621/#628/A60-5):
+                # Bonferroni-adjusted screening heuristic across 12 tail thresholds (e_floor=0.05; NOT an
+                # exact selection-adjusted finite-sample FWER test because e_oof uses overlapping folds).
                 e_q_pos_grid = (0.04, 0.06, 0.08, 0.12, 0.16, 0.20)
                 m_eq_pos = 2 * len(e_q_pos_grid)
                 e_q_pos_floor = 0.05
@@ -13292,6 +13550,9 @@ class _OutsideInCausalPipelineBase:
                 pos_diag_extra["followup_unsupported_query_share"] = support_diag.get("followup_unsupported_query_share")
                 pos_diag_extra["followup_unsupported_query_mask"] = support_diag.get("followup_unsupported_query_mask")
                 pos_diag_extra["rmst_support_lrt_diag"] = support_diag.get("rmst_support_lrt_diag")
+                pos_diag_extra["prespecified_rmst_strata"] = support_diag.get("prespecified_rmst_strata", [])
+                if bool(support_diag.get("unassessed_small_cell_warning", False)):
+                    pos_diag_extra["unassessed_small_cell_warning"] = True
             # Strictly context-only positivity gate (NEVER depends on query rows or q_unsup_share!)
             positivity_failed = bool(
                 overlap_mass < 0.50
@@ -13558,8 +13819,41 @@ class _OutsideInCausalPipelineBase:
             if self._v35_enhanced:
                 v33_extra["riesz_weights_arm0"] = mean_riesz_w0
                 v33_extra["riesz_weights_arm1"] = mean_riesz_w1
-                v33_extra["riesz_ess_arm0"] = float(np.mean(fold_riesz_ess0)) if fold_riesz_ess0 else 0.0
-                v33_extra["riesz_ess_arm1"] = float(np.mean(fold_riesz_ess1)) if fold_riesz_ess1 else 0.0
+                v33_extra["riesz_ess_arm0"] = float(ate_res["riesz_ess_arm0_within"])
+                v33_extra["riesz_ess_arm1"] = float(ate_res["riesz_ess_arm1_within"])
+                v33_extra["riesz_balance_residual_arm0"] = float(ate_res["riesz_balance_residual_arm0"])
+                v33_extra["riesz_balance_residual_arm1"] = float(ate_res["riesz_balance_residual_arm1"])
+                v33_extra["riesz_sum_inv_median_dev"] = float(ate_res["riesz_sum_inv_median_dev"])
+                v33_extra["riesz_sum_inv_max_dev"] = float(ate_res["riesz_sum_inv_max_dev"])
+                v33_extra["nu_ipw"] = float(ate_res["nu_ipw"])
+                v33_extra["ess_ate_harmonic_diag"] = float(ate_res["ess_ate_harmonic_diag"])
+                v33_extra["ess_ate_note"] = str(ate_res["ess_ate_note"])
+                max_tr_sent_uniq = 0
+                if fold_sent_cache.active and fold_sent_cache.ctx is not None:
+                    _pall_c = fold_sent_cache.ctx.pat_all
+                    for _kf in range(K):
+                        _tr_ids = np.where(folds != _kf)[0]
+                        _u_k = len({u for _ii in _tr_ids for u in _pall_c[int(_ii)]})
+                        if _u_k > max_tr_sent_uniq:
+                            max_tr_sent_uniq = _u_k
+                v33_extra["sentence_nystrom_active"] = bool(max_tr_sent_uniq > SENTENCE_SET_MAX_EXACT_SENTENCES)
+                v33_extra["sentence_nystrom_max_tr_unique"] = int(max_tr_sent_uniq)
+                v33_extra["sentence_nystrom_max_exact_sentences"] = int(SENTENCE_SET_MAX_EXACT_SENTENCES)
+                v33_extra["_oof_audit_arrays"] = {
+                    "e_oof": np.asarray(e_oof, dtype=np.float64).tolist(),
+                    "alpha0_oof": (
+                        np.asarray(alpha0_oof, dtype=np.float64)
+                        if has_riesz_oof
+                        else np.clip(1.0 / np.clip(1.0 - e_oof, eta_clip_eff, 1.0), 1.0, 50.0)
+                    ).tolist(),
+                    "alpha1_oof": (
+                        np.asarray(alpha1_oof, dtype=np.float64)
+                        if has_riesz_oof
+                        else np.clip(1.0 / np.clip(e_oof, eta_clip_eff, 1.0), 1.0, 50.0)
+                    ).tolist(),
+                    "mu0_oof": (np.asarray(mu0_oof, dtype=np.float64) * out_scale).tolist(),
+                    "mu1_oof": (np.asarray(mu1_oof, dtype=np.float64) * out_scale).tolist(),
+                }
                 emb_obj = neural_res.embedder if neural_res.active else None
                 if emb_obj is not None:
                     v33_extra["neural_embedder_class"] = type(emb_obj).__name__

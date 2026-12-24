@@ -608,6 +608,108 @@ def probe_high_dim_noise_do_no_harm(
     )
 
 
+def probe_high_dim_noise_do_no_harm_multiseed(
+    estimator: CausalEstimator,
+    *,
+    seeds: Sequence[int] = (0, 1, 2, 3, 4),
+    vary_study_seed: bool = True,
+    p_noise: int = 200,
+) -> ProbeResult:
+    """Multi-seed Diagnostic Probe 6 helper (Astra ``6012fbcd`` §4.3).
+
+    Evaluates ``+p_noise`` pure-noise degradation across multiple independent draws so
+    cross-version PEHE/ATE trade-offs are reported against a matched multi-seed distribution
+    rather than a single seed. When ``0 in seeds`` and ``p_noise == 200``, seed ``0`` matches
+    ``probe_high_dim_noise_do_no_harm(estimator, seed=0)`` bit-for-bit.
+    """
+    seed_list = [int(s) for s in seeds]
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
+
+    per_seed: list[dict[str, Any]] = []
+    for s in seed_list:
+        study_seed = (61 + s) if vary_study_seed else 61
+        study_clean, info = _make_probe_study(
+            seed=study_seed, outcome_type="continuous", n_ctx=600, n_q=300, p=8, prop_strength=0.9, cate_sd=0.55
+        )
+        assert study_clean.X_manual_ctx is not None and study_clean.X_manual_q is not None
+        rng_n = np.random.default_rng(6100 + s)
+        X_ctx_noisy = np.hstack([study_clean.X_manual_ctx, rng_n.standard_normal((study_clean.n_ctx, int(p_noise)))])
+        X_q_noisy = np.hstack([study_clean.X_manual_q, rng_n.standard_normal((study_clean.n_q, int(p_noise)))])
+        study_noisy = FactualStudy(
+            study_id=study_clean.study_id + f"_plus{int(p_noise)}noise",
+            outcome_type=study_clean.outcome_type,
+            modality=study_clean.modality,
+            A_ctx=study_clean.A_ctx.copy(),
+            Y_ctx=study_clean.Y_ctx.copy(),
+            n_q=study_clean.n_q,
+            X_manual_ctx=X_ctx_noisy,
+            X_manual_q=X_q_noisy,
+            manual_feature_names=tuple(f"x_{j:03d}" for j in range(X_ctx_noisy.shape[1])),
+        )
+        p_clean = _fit_and_validate(estimator, study_clean, seed=s)
+        p_noisy = _fit_and_validate(estimator, study_noisy, seed=s)
+
+        pehe_clean = float(np.sqrt(np.mean((p_clean.cate - info["cate_q"]) ** 2)))
+        pehe_noisy = float(np.sqrt(np.mean((p_noisy.cate - info["cate_q"]) ** 2)))
+        ate_err_clean = float(abs(p_clean.ate - info["ate_query"]))
+        ate_err_noisy = float(abs(p_noisy.ate - info["ate_query"]))
+        pehe_ratio = float(pehe_noisy / max(pehe_clean, 1e-6))
+        ok = bool(pehe_ratio <= 1.25 and ate_err_noisy <= max(3.5 * info["eif_se_n"], 1.5 * ate_err_clean + 0.08))
+        per_seed.append(
+            {
+                "seed": s,
+                "study_seed": study_seed,
+                "passed": ok,
+                "pehe_clean": pehe_clean,
+                "pehe_noisy": pehe_noisy,
+                "pehe_delta": float(pehe_noisy - pehe_clean),
+                "pehe_degradation_ratio": pehe_ratio,
+                "ate_err_clean": ate_err_clean,
+                "ate_err_noisy": ate_err_noisy,
+                "ate_err_delta": float(ate_err_noisy - ate_err_clean),
+                "eif_se_n": float(info["eif_se_n"]),
+            }
+        )
+
+    def _agg(key: str) -> dict[str, float]:
+        arr = np.array([float(r[key]) for r in per_seed], dtype=np.float64)
+        return {
+            "mean": float(np.mean(arr)),
+            "median": float(np.median(arr)),
+            "sd": float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0,
+            "min": float(np.min(arr)),
+            "max": float(np.max(arr)),
+        }
+
+    n_passed = int(sum(1 for r in per_seed if r["passed"]))
+    med_ratio = float(np.median([r["pehe_degradation_ratio"] for r in per_seed]))
+    return ProbeResult(
+        name="high_dim_noise_do_no_harm_multiseed",
+        passed=bool(n_passed == len(per_seed)),
+        mandatory=False,
+        details={
+            "p_signal": 8,
+            "p_noise_added": int(p_noise),
+            "vary_study_seed": bool(vary_study_seed),
+            "seeds": seed_list,
+            "n_seeds": len(seed_list),
+            "n_seeds_passed": n_passed,
+            "median_pehe_degradation_ratio": med_ratio,
+            "summary": {
+                "pehe_clean": _agg("pehe_clean"),
+                "pehe_noisy": _agg("pehe_noisy"),
+                "pehe_delta": _agg("pehe_delta"),
+                "pehe_degradation_ratio": _agg("pehe_degradation_ratio"),
+                "ate_err_clean": _agg("ate_err_clean"),
+                "ate_err_noisy": _agg("ate_err_noisy"),
+                "ate_err_delta": _agg("ate_err_delta"),
+            },
+            "per_seed": per_seed,
+        },
+    )
+
+
 def probe_text_note_order_and_boilerplate_invariance(
     estimator: CausalEstimator, *, seed: int = 0, tol: float = 0.05
 ) -> ProbeResult:

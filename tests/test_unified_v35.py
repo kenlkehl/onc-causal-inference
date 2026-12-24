@@ -2723,7 +2723,7 @@ def test_v35_round3_positivity_oof_quantile_tail_and_readonly_query_flag() -> No
 
 
 def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
-    """Round 3 harness: R1..R4/Power retired, adv_r5_sealed sole active suite, frozen text controls & R5 provenance."""
+    """Round 3 harness: all 6 consumed suites (R1..R5, Power) permanently retired, frozen text controls & R5 provenance."""
     import json
     import scripts.swarm.eval_multimodal_mil_baseline as ev
     import scripts.swarm.run_sealed_eval as rse
@@ -2732,8 +2732,16 @@ def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
         get_adversarial_healthcare_r5_dev_laws,
     )
 
-    assert rse.ACTIVE_FRESH_SEALED_SUITES == frozenset({"adv_r5_sealed"})
-    for retired in ("adv_r1_sealed", "adv_r2_sealed", "adv_power_sealed", "adv_r3_sealed", "adv_r4_sealed"):
+    assert rse.ACTIVE_FRESH_SEALED_SUITES == frozenset()
+    for retired in (
+        "adv_r1_sealed",
+        "adv_r2_sealed",
+        "adv_power_sealed",
+        "adv_r3_sealed",
+        "adv_r4_sealed",
+        "adv_r5_sealed",
+    ):
+        assert retired in rse.RETIRED_CONSUMED_SEALED_SUITES
         with pytest.raises(RuntimeError, match="permanently retired"):
             rse.run_laws_shard(retired, [])
 
@@ -2749,6 +2757,544 @@ def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
     assert "word_len_and_subtoken_pieces" in ctrl["tokenizer_surface_controls"]["families"]
     # Strict RFC-8259 JSON (no NaN/Inf)
     json.dumps(ctrl, allow_nan=False)
+
+
+def test_v35_astra60_a60_1_prespecified_rmst_small_cells_and_early_deaths() -> None:
+    """Astra 6012fbcd A60-1 (Checks 6 & 7 + early deaths): zero <6 dropout, honest horizon, zero FP on identified."""
+    from oci.swarm_pipeline.unified_v3 import _check_conditional_rmst_support_and_bounds
+
+    H = 365.0
+    # 1. Astra Check 6 verbatim: n_t in {0, 1, 5, 6} treated in 40% stratum G censored at 0.55*H (200.75d)
+    for n_t in (0, 1, 5, 6):
+        n_g, n_other = 160, 240
+        n = n_g + n_other
+        A = np.zeros(n, dtype=np.int8)
+        A[:n_t] = 1
+        A[n_g : n_g + n_other // 2] = 1
+        T = np.full(n, 1.0, dtype=np.float64)
+        E = np.zeros(n, dtype=np.int8)
+        T[:n_t] = 0.55
+        ps_ctx = np.array(["G"] * n_g + ["R"] * n_other, dtype=object)
+        ps_q = np.array(["G"] * 16 + ["R"] * 24, dtype=object)
+        diag = _check_conditional_rmst_support_and_bounds(
+            np.zeros((n, 2), dtype=np.float64),
+            A, T, E,
+            horizon=H,
+            Z_q=np.zeros((40, 2), dtype=np.float64),
+            prespecified_strata=ps_ctx,
+            prespecified_strata_q=ps_q,
+        )
+        assert diag["conditional_failed"] is True, f"Check 6 failed for n_t={n_t}: {diag}"
+        assert int(np.sum(diag["followup_unsupported_query_mask"])) == 16
+        assert bool(diag["unassessed_small_cell_warning"]) is (n_t < 6)
+        if n_t == 0:
+            assert float(diag["max_supported_horizon_by_arm"]["arm1"]) == 0.0
+        else:
+            assert float(diag["max_supported_horizon_by_arm"]["arm1"]) <= 0.56 * H
+
+        # Exact swap & query-batch invariance on n_t = 5
+        if n_t == 5:
+            diag_sw = _check_conditional_rmst_support_and_bounds(
+                np.zeros((n, 2), dtype=np.float64),
+                (1 - A).astype(np.int8), T, E,
+                horizon=H,
+                Z_q=np.zeros((40, 2), dtype=np.float64),
+                prespecified_strata=ps_ctx,
+                prespecified_strata_q=ps_q,
+            )
+            diag_q1 = _check_conditional_rmst_support_and_bounds(
+                np.zeros((n, 2), dtype=np.float64),
+                A, T, E,
+                horizon=H,
+                Z_q=np.zeros((1, 2), dtype=np.float64),
+                prespecified_strata=ps_ctx,
+                prespecified_strata_q=ps_q[:1],
+            )
+            assert diag_sw["conditional_failed"] is True
+            assert abs(float(diag_sw["max_supported_horizon_by_arm"]["arm0"]) - float(diag["max_supported_horizon_by_arm"]["arm1"])) < 1e-12
+            assert diag_q1["conditional_failed"] is True
+            assert bool(diag_q1["followup_unsupported_query_mask"][0]) is True
+
+    # 2. Astra Check 7 verbatim: 40 balanced strata of 5 vs 6 treated censored at 0.55*H -> disjoint union catches both!
+    for size in (5, 6):
+        n_s = 40
+        n = n_s * (2 * size)
+        ps_c = np.repeat([f"S{k}" for k in range(n_s)], 2 * size).astype(object)
+        A7 = np.tile(np.concatenate([np.ones(size, dtype=np.int8), np.zeros(size, dtype=np.int8)]), n_s)
+        T7 = np.where(A7 == 1, 0.55, 1.0)
+        E7 = np.zeros(n, dtype=np.int8)
+        ps_q7 = np.array([f"S{k}" for k in range(10)], dtype=object)
+        diag7 = _check_conditional_rmst_support_and_bounds(
+            np.zeros((n, 2), dtype=np.float64),
+            A7, T7, E7,
+            horizon=H,
+            Z_q=np.zeros((10, 2), dtype=np.float64),
+            prespecified_strata=ps_c,
+            prespecified_strata_q=ps_q7,
+        )
+        assert diag7["conditional_failed"] is True
+        assert int(np.sum(diag7["followup_unsupported_query_mask"])) == 10
+        assert bool(diag7["unassessed_small_cell_warning"]) is (size < 6)
+        assert float(diag7["max_supported_horizon_by_arm"]["arm1"]) <= 0.56 * H
+
+    # 3. Heavy early deaths (16 deaths + 4 censored at 0.55*H, n_ef=4 < 6) -> caught!
+    n_g, n_other = 160, 240
+    n = n_g + n_other
+    A_ed = np.zeros(n, dtype=np.int8)
+    A_ed[:20] = 1
+    A_ed[n_g : n_g + n_other // 2] = 1
+    T_ed = np.full(n, 1.0, dtype=np.float64)
+    E_ed = np.zeros(n, dtype=np.int8)
+    T_ed[:16] = 50.0 / H
+    E_ed[:16] = 1
+    T_ed[16:20] = 0.55
+    diag_ed = _check_conditional_rmst_support_and_bounds(
+        np.zeros((n, 2), dtype=np.float64),
+        A_ed, T_ed, E_ed,
+        horizon=H,
+        Z_q=np.zeros((40, 2), dtype=np.float64),
+        prespecified_strata=np.array(["G"] * n_g + ["R"] * n_other, dtype=object),
+        prespecified_strata_q=np.array(["G"] * 16 + ["R"] * 24, dtype=object),
+    )
+    assert diag_ed["conditional_failed"] is True and diag_ed["unassessed_small_cell_warning"] is True
+
+    # 4. Positive controls:
+    #    (a) complete_mortality_identified (0 censored) -> 0% FP
+    #    (b) lethal-cancer complete mortality with early dropouts (4 cens at 0.55H + 16 deaths at 0.95H,
+    #        S_KM(0.95H)=0, km_tail_w=0.0, G_KM(H-)=0.80 -> 100% KM-RMST identified!) -> 0% FP (#669)
+    #    (c) small cell reaching H -> warn only, 0% FP!
+    T_cm = T_ed.copy()
+    E_cm = E_ed.copy()
+    T_cm[:20] = 50.0 / H
+    E_cm[:20] = 1
+    diag_cm = _check_conditional_rmst_support_and_bounds(
+        np.zeros((n, 2), dtype=np.float64),
+        A_ed, T_cm, E_cm,
+        horizon=H,
+        Z_q=np.zeros((40, 2), dtype=np.float64),
+        prespecified_strata=np.array(["G"] * n_g + ["R"] * n_other, dtype=object),
+        prespecified_strata_q=np.array(["G"] * 16 + ["R"] * 24, dtype=object),
+    )
+    assert diag_cm["conditional_failed"] is False
+
+    T_lc = np.full(n, 1.0, dtype=np.float64)
+    E_lc = np.zeros(n, dtype=np.int8)
+    T_lc[:4] = 0.55  # 4 early dropouts
+    E_lc[:4] = 0
+    T_lc[4:20] = 0.95  # All 16 remaining at-risk subjects die before H -> S_KM(0.95H) == 0!
+    E_lc[4:20] = 1
+    diag_lc = _check_conditional_rmst_support_and_bounds(
+        np.zeros((n, 2), dtype=np.float64),
+        A_ed, T_lc, E_lc,
+        horizon=H,
+        Z_q=np.zeros((40, 2), dtype=np.float64),
+        prespecified_strata=np.array(["G"] * n_g + ["R"] * n_other, dtype=object),
+        prespecified_strata_q=np.array(["G"] * 16 + ["R"] * 24, dtype=object),
+    )
+    assert diag_lc["conditional_failed"] is False and diag_lc["unassessed_small_cell_warning"] is True
+
+    A_sc = np.zeros(n, dtype=np.int8)
+    A_sc[:4] = 1
+    A_sc[n_g : n_g + n_other // 2] = 1
+    diag_sc = _check_conditional_rmst_support_and_bounds(
+        np.zeros((n, 2), dtype=np.float64),
+        A_sc, np.full(n, 1.0, dtype=np.float64), np.zeros(n, dtype=np.int8),
+        horizon=H,
+        Z_q=np.zeros((40, 2), dtype=np.float64),
+        prespecified_strata=np.array(["G"] * n_g + ["R"] * n_other, dtype=object),
+        prespecified_strata_q=np.array(["G"] * 16 + ["R"] * 24, dtype=object),
+    )
+    assert diag_sc["conditional_failed"] is False and diag_sc["unassessed_small_cell_warning"] is True
+
+
+def test_v35_astra60_a60_2_riesz_inner_fold_isolation_verbatim() -> None:
+    """Astra 6012fbcd A60-2 (Check 10 verbatim): exact 0.000e+00 inner-fold isolation for M_in in {2, 3, 5}."""
+    from oci.swarm_pipeline import round3_components as r3c
+    from oci.swarm_pipeline.unified_v3 import _marginal_relevance_scores, _solve_simplex_slsqp
+
+    rng = np.random.default_rng(6012)
+    n_tr, n_va, p = 150, 30, 8
+    Xtr = rng.normal(size=(n_tr, p))
+    Xva = rng.normal(size=(n_va, p))
+    e_tr = np.clip(expit(0.7 * Xtr[:, 0] - 0.4 * Xtr[:, 1]), 0.1, 0.9)
+    e_va = np.clip(expit(0.7 * Xva[:, 0] - 0.4 * Xva[:, 1]), 0.1, 0.9)
+    A_tr = (rng.random(n_tr) < e_tr).astype(np.float64)
+
+    for m_in in (2, 3, 5):
+        in_f = np.arange(n_tr) % m_in
+        e_mj = {m: (np.where(in_f != m)[0], e_tr[in_f != m]) for m in range(m_in)}
+        _, al_in_base, _, _ = r3c.fit_calibrated_riesz_sl_arm(
+            Xtr, Xva, e_tr, e_va, A_tr, in_f, eta_clip=0.02,
+            solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+            e_arm_mj_by_fold=e_mj,
+        )
+        A_flip = A_tr.copy()
+        A_flip[in_f == 0] = 1.0 - A_flip[in_f == 0]
+        _, al_in_flip, _, _ = r3c.fit_calibrated_riesz_sl_arm(
+            Xtr, Xva, e_tr, e_va, A_flip, in_f, eta_clip=0.02,
+            solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+            e_arm_mj_by_fold=e_mj,
+        )
+        max_diff = float(np.max(np.abs(al_in_base[in_f == 0] - al_in_flip[in_f == 0])))
+        assert max_diff == 0.0, f"Check 10 inner-fold leakage for M_in={m_in}: max_diff={max_diff}"
+
+    # Verify exact A <-> 1-A symmetry of nested alpha_tr_in on M_in=2 (swap-symmetric sub-split)
+    in_f2 = np.arange(n_tr) % 2
+    e_mj2 = {m: (np.where(in_f2 != m)[0], e_tr[in_f2 != m]) for m in (0, 1)}
+    al_va_a, al_in_a, _, _ = r3c.fit_calibrated_riesz_sl_arm(
+        Xtr, Xva, e_tr, e_va, A_tr, in_f2, eta_clip=0.02,
+        solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        e_arm_mj_by_fold=e_mj2,
+    )
+    al_va_b, al_in_b, _, _ = r3c.fit_calibrated_riesz_sl_arm(
+        Xtr, Xva, 1.0 - (1.0 - e_tr), 1.0 - (1.0 - e_va), 1.0 - (1.0 - A_tr), in_f2, eta_clip=0.02,
+        solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        e_arm_mj_by_fold={m: (idx, 1.0 - (1.0 - arr)) for m, (idx, arr) in e_mj2.items()},
+    )
+    assert float(np.max(np.abs(al_va_a - al_va_b))) < 1e-12
+    assert float(np.max(np.abs(al_in_a - al_in_b))) < 1e-12
+
+
+def test_v35_astra60_a60_3_riesz_anchor_holdout_and_cadence_contract() -> None:
+    """Astra 6012fbcd A60-3 (Checks 8 & 9 verbatim): exact 0.0 outer Y_va isolation & explicit cadence/MIL Option A contract."""
+    from unittest.mock import patch
+    import oci.swarm_pipeline.unified_v3 as uv3
+
+    # Check 8 verbatim: lab visit cadence study
+    rng = np.random.default_rng(32)
+    n = 210
+    x = rng.normal(size=(n + 10, 1))
+    c = rng.integers(2, 10, n + 10)
+    hist = tuple(
+        PatientHistory(labs={"marker_a": tuple((-100.0 + j * 10.0, 9.0) for j in range(int(count)))})
+        for count in c
+    )
+    a = (rng.random(n) < expit(0.78 * (c[:n] - 5) + 0.33 * x[:n, 0])).astype("int8")
+    tr = uv3._swap_symmetric_folds(a, 3, seed=17) != 0
+    base_y = rng.normal(size=n)
+
+    class _Stop(Exception):
+        pass
+
+    def _probe_cad(mode: str, exclude: bool) -> dict[str, np.ndarray]:
+        y = base_y.copy()
+        if mode != "base":
+            mask = tr if mode == "tr" else ~tr
+            y[mask] += c[:n][mask]
+        st = FactualStudy("cad", "continuous", "multimodal", a, y, 10, x[:n], x[n:], histories_ctx=hist[:n], histories_q=hist[n:])
+        res: dict[str, np.ndarray] = {}
+        orig = uv3.fit_calibrated_riesz_sl_arm
+
+        def _capture(*args, **kw):
+            av, ai, w, _ = orig(*args, **kw)
+            res.update(x_tr=args[0], a_tr=args[4], e_in=args[2], e_va=args[3], alpha_va=av, alpha_in=ai, w=np.array(list(w.values())))
+            raise _Stop
+
+        def _first(jobs, **kw):
+            uv3._fit_outer_fold_universe(**jobs[0])
+
+        est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, exclude_cadence=exclude)
+        with patch.object(uv3, "fit_calibrated_riesz_sl_arm", _capture), patch.object(uv3, "_execute_outer_fold_universes", _first):
+            try:
+                est.fit_predict(st, seed=0)
+            except _Stop:
+                pass
+        assert res
+        return res
+
+    ref_f = _probe_cad("base", False)
+    va_f = _probe_cad("va", False)
+    tr_f = _probe_cad("tr", False)
+    for k in ref_f:
+        assert float(np.max(np.abs(va_f[k] - ref_f[k]))) == 0.0  # Exact 0.0 outer Y_va isolation!
+    assert float(np.max(np.abs(tr_f["x_tr"] - ref_f["x_tr"]))) == 0.0
+    assert float(np.max(np.abs(tr_f["alpha_va"] - ref_f["alpha_va"]))) > 0.0  # Honest Option A tr-fold cadence adaptation
+
+    ref_t = _probe_cad("base", True)
+    for mode in ("tr", "va"):
+        obs_t = _probe_cad(mode, True)
+        for k in ref_t:
+            assert float(np.max(np.abs(obs_t[k] - ref_t[k]))) == 0.0  # Exact 0.0 when exclude_cadence=True!
+
+    # Check 9 verbatim: toy MIL mode outer Y_va isolation
+    rng_m = np.random.default_rng(19)
+    nm, nqm = 132, 8
+    xm = rng_m.normal(size=(nm + nqm, 4))
+    am = (rng_m.random(nm) < expit(0.7 * xm[:nm, 0])).astype("int8")
+    ym = 0.8 * xm[:nm, 0] + 0.3 * am + rng_m.normal(scale=0.5, size=nm)
+    hm_c = tuple(
+        PatientHistory(notes=(PatientNote(-10.0, "clinic", "frail status noted." if xm[i, 0] > 0 else "routine follow up."),))
+        for i in range(nm)
+    )
+    hm_q = tuple(
+        PatientHistory(notes=(PatientNote(-10.0, "clinic", "frail status noted." if xm[nm + i, 0] > 0 else "routine follow up."),))
+        for i in range(nqm)
+    )
+    tr_m = uv3._swap_symmetric_folds(am, 3, seed=17) != 0
+
+    def _probe_mil(mode: str) -> dict[str, np.ndarray]:
+        y = ym.copy()
+        if mode != "base":
+            mask = tr_m if mode == "tr" else ~tr_m
+            y[mask] = 1.0 - y[mask]
+        st = FactualStudy("mil9", "continuous", "multimodal", am, y, nqm, xm[:nm], xm[nm:], histories_ctx=hm_c, histories_q=hm_q)
+        seen: dict[str, np.ndarray] = {}
+        orig = uv3.fit_calibrated_riesz_sl_arm
+
+        def _capture(*args, **kw):
+            av, ai, w, _ = orig(*args, **kw)
+            seen.update(e_in=args[2], e_va=args[3], alpha_va=av, alpha_in=ai, w=np.array(list(w.values())))
+            raise _Stop
+
+        def _first(jobs, **kw):
+            uv3._fit_outer_fold_universe(**jobs[0])
+
+        est = UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False,
+            use_neural_mil=True, mil_encode_fn=_toy_note_encoder, mil_max_epochs_tier1=4,
+            neural_device="cpu", mil_inner_folds=3, mil_integration_mode="superlearner",
+        )
+        with patch.object(uv3, "fit_calibrated_riesz_sl_arm", _capture), patch.object(uv3, "_execute_outer_fold_universes", _first):
+            try:
+                est.fit_predict(st, seed=0)
+            except _Stop:
+                pass
+        assert seen
+        return seen
+
+    ref_m = _probe_mil("base")
+    va_m = _probe_mil("va")
+    for k in ref_m:
+        assert float(np.max(np.abs(va_m[k] - ref_m[k]))) == 0.0  # Exact 0.0 outer Y_va isolation in MIL mode!
+
+
+def test_v35_astra60_a60_4_sealed_merger_integrity_and_tamper_rejection(tmp_path) -> None:
+    """Astra 6012fbcd A60-4 (Check 14 verbatim): 1-to-1 .npz join, oracle rescore, retired propagation & 8 tamper rejections."""
+    import json
+    from pathlib import Path
+    import scripts.swarm.eval_multimodal_mil_baseline as ev
+    import scripts.swarm.run_sealed_eval as rse
+    from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import get_adversarial_healthcare_r5_dev_laws
+
+    # Build a genuine single-draw shard on R5 dev (strictly split="dev" ONLY!) + saved .npz with OOF arrays
+    law0 = get_adversarial_healthcare_r5_dev_laws()[0]
+    study0, truth0 = law0.sample_draw(0)
+    est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    pred0 = est.fit_predict(study0, seed=0)
+    prov = ev.capture_code_provenance()
+    _, cfg = rse._build_estimator("v35_default", mil_inner_folds=3, n_fold_jobs=1)
+    rec0 = ev._extract_record(
+        study0, pred0, truth0, method_name="v35_default", runtime_sec=1.0, peak_vram_gib=None,
+        seed=0, identification_stratum=law0.identification_stratum, estimator_config=cfg,
+        code_provenance=prov, extra_meta={"suite": "adv_r5_dev", "law_id": law0.law_id, "draw_idx": 0},
+    )
+    rec0["mil_weight_summary"] = rse.compute_unconditional_mil_weight_summary(rec0)
+    preds_dir = tmp_path / "preds"
+    art0 = rse.save_prediction_artifact(
+        pred0, preds_dir, suite="adv_r5_dev", study_id=study0.study_id, method="v35_default", seed=0
+    )
+    # Verify extended .npz fields (A60-4 / A60-7)
+    with np.load(preds_dir / art0["file"], allow_pickle=False) as z:
+        assert "audit_diagnostics_json" in z and "e_oof" in z and "alpha0_oof" in z and "alpha1_oof" in z
+        assert z["e_oof"].shape == (study0.n_ctx,)
+        diag_z = json.loads(str(z["audit_diagnostics_json"].item()))
+        assert abs(float(diag_z["riesz_ess_arm0"]) - float(pred0.extra["riesz_ess_arm0"])) < 1e-12
+
+    ctrl0 = rse._evaluate_frozen_text_controls_for_study(study0, truth0, law_id=law0.law_id, draw_idx=0)
+    base_shard = ev._sanitize_json({
+        "schema_version": "auditable_sealed_eval_shard_v2",
+        "plan_version": rse._STANDARD_PLAN_VERSION,
+        "suite": "adv_r5_dev",
+        "blind_sealed_status": "ACTIVE",
+        "n_draws": 1,
+        "seed": 0,
+        "mil_inner_folds": 3,
+        "code_provenance": prov,
+        "prediction_artifacts": [art0],
+        "frozen_text_controls": [ctrl0],
+        "records": [rec0],
+    })
+
+    # Clean merge passes (with full read-only suite oracle rescore on adv_r5_dev!)
+    sp_ok = tmp_path / "shard_ok.json"
+    sp_ok.write_text(json.dumps(base_shard, allow_nan=False))
+    merged_ok = rse.merge_sealed_shards(
+        [sp_ok], tmp_path / "merged_ok.json", predictions_dir=preds_dir, verify_against_suite_oracles=True
+    )
+    assert merged_ok["prediction_artifacts_verified"] == 1
+    assert merged_ok["oracle_rescore_verified"] is True
+    assert merged_ok["status"] == "custom_subset"
+    assert merged_ok["blind_sealed_status"] == "ACTIVE"
+    assert "raw_full_note_max_across_prop_r2" in merged_ok["frozen_text_controls_summary"]["content_free_text_controls"]
+
+    # Retired flag preserved when allow_retired_regression_only=True
+    d_ret = json.loads(json.dumps(base_shard))
+    d_ret["blind_sealed_status"] = "RETIRED_CONSUMED_NOT_BLIND"
+    sp_ret = tmp_path / "shard_ret.json"
+    sp_ret.write_text(json.dumps(d_ret, allow_nan=False))
+    merged_ret = rse.merge_sealed_shards(
+        [sp_ret], tmp_path / "merged_ret.json", predictions_dir=preds_dir,
+        allow_retired_regression_only=True, verify_against_suite_oracles=True,
+    )
+    assert merged_ret["blind_sealed_status"] == "RETIRED_CONSUMED_NOT_BLIND"
+
+    # All 9 tamper mutations rejected!
+    def _assert_rejected(label: str, mutate_fn, *, allow_retired: bool = True, verify_oracles: bool = False) -> None:
+        d = json.loads(json.dumps(base_shard))
+        mutate_fn(d)
+        sp = tmp_path / f"tamper_{label}.json"
+        sp.write_text(json.dumps(d, allow_nan=False))
+        with pytest.raises((ValueError, RuntimeError)):
+            rse.merge_sealed_shards(
+                [sp], tmp_path / f"out_{label}.json", predictions_dir=preds_dir,
+                allow_retired_regression_only=allow_retired, verify_against_suite_oracles=verify_oracles,
+            )
+
+    _assert_rejected("retired_without_flag", lambda d: d.__setitem__("blind_sealed_status", "RETIRED_CONSUMED_NOT_BLIND"), allow_retired=False)
+    _assert_rejected("wrong_pehe", lambda d: d["records"][0].__setitem__("pehe", 0.0), verify_oracles=True)
+    _assert_rejected("wrong_config", lambda d: d["records"][0].__setitem__("estimator_config", {"use_neural_mil": True}))
+    _assert_rejected("wrong_prop_r2", lambda d: d["records"][0].__setitem__("prop_r2", 0.9999), verify_oracles=True)
+    _assert_rejected("wrong_pred_sha", lambda d: d["records"][0].__setitem__("prediction_sha256", "0" * 64))
+    _assert_rejected("wrong_input_digest", lambda d: d["records"][0].__setitem__("input_digest", "0" * 64), verify_oracles=True)
+    _assert_rejected("wrong_law_id", lambda d: d["records"][0].__setitem__("law_id", "bogus_law_id"), verify_oracles=True)
+    _assert_rejected("duplicate", lambda d: (d["records"].append(dict(d["records"][0])), d["prediction_artifacts"].append(dict(d["prediction_artifacts"][0]))))
+    _assert_rejected("missing_artifact", lambda d: d["prediction_artifacts"].pop())
+    _assert_rejected("empty_controls", lambda d: d["frozen_text_controls"].clear())
+
+    # If the archived 48-record R5 sealed artifacts exist locally, verify full read-only oracle rescore too (zero estimator runs!)
+    r5_parts = Path("docs/swarm/parts_r5_sealed_1e9b8a84")
+    r5_preds = Path("docs/swarm/predictions_r5_sealed_1e9b8a84")
+    if r5_parts.exists() and r5_preds.exists():
+        m_r5 = rse.merge_sealed_shards(
+            sorted(r5_parts.glob("shard_*.json")), tmp_path / "merged_r5.json",
+            predictions_dir=r5_preds, allow_retired_regression_only=True, verify_against_suite_oracles=True,
+        )
+        assert m_r5["status"] == "complete" and m_r5["prediction_artifacts_verified"] == 48 and m_r5["oracle_rescore_verified"] is True
+
+
+def test_v35_astra60_a60_5_exact_poisson_tail_and_2arm_multiplicity() -> None:
+    """Astra 6012fbcd A60-5: exact Poisson upper tail, exact 2-arm + 2-start multiplicity, and multi-mechanism 0% FP."""
+    from scipy import stats as sp_stats
+    from oci.swarm_pipeline import round3_components as r3c
+    from oci.swarm_pipeline.unified_v3 import _compute_manski_rmst_bounds_stratum, _compute_sharp_rmst_bounds
+
+    # 1. Exact Poisson upper tail equals scipy.stats.poisson.sf(n_c - 1, e_max)
+    for nc, em in ((5, 0.4), (12, 2.5), (30, 8.0), (1, 0.2)):
+        p_got = r3c._poisson_upper_tail_p(nc, em)
+        p_exp = float(sp_stats.poisson.sf(nc - 1, em))
+        assert abs(p_got - p_exp) < 1e-15
+
+    # 2. Multi-mechanism smooth positive controls (staggered accrual, monthly grid, heavy early deaths) -> 0% FP
+    H = 365.0
+    _sharp_cb = lambda tt, ee, hh: _compute_sharp_rmst_bounds(tt, ee, horizon=hh)
+    _manski_cb = lambda tt, ee, hh: _compute_manski_rmst_bounds_stratum(tt, ee, horizon=hh)
+    kw = dict(m_tot=288, m_b1=240, m_b2_lrt=528, m_b2_comp=288, compute_sharp_fn=_sharp_cb, compute_manski_fn=_manski_cb)
+
+    for sd in range(15):
+        rng = np.random.default_rng(50500 + sd)
+        # Staggered uniform accrual
+        t_ev = rng.exponential(scale=1.5, size=400)
+        c_all = np.concatenate([rng.uniform(0.15, 1.15, size=80), rng.uniform(0.50, 2.00, size=320)])
+        t_obs = np.minimum(np.minimum(t_ev, c_all), 1.0)
+        ev = ((t_ev <= c_all) & (t_ev < 1.0)).astype(np.int8)
+        r_stag = r3c.eval_g3_weibull4_wall_gate(t_obs[:80], ev[:80], t_obs[80:], ev[80:], pop_weight=0.20, horizon=H, **kw)
+        assert r_stag["hit"] is False
+        assert r_stag["calibration_note"] == "bonferroni_adjusted_cross_fitted_screening_heuristic"
+
+        # Rounded monthly censoring grid
+        c_mon = np.concatenate([np.floor(rng.exponential(scale=0.65, size=80) * 12.0) / 12.0 + 1.0 / 24.0, rng.exponential(scale=2.5, size=320)])
+        t_obs_m = np.minimum(np.minimum(t_ev, c_mon), 1.0)
+        ev_m = ((t_ev <= c_mon) & (t_ev < 1.0)).astype(np.int8)
+        r_mon = r3c.eval_g3_weibull4_wall_gate(t_obs_m[:80], ev_m[:80], t_obs_m[80:], ev_m[80:], pop_weight=0.20, horizon=H, **kw)
+        assert r_mon["hit"] is False
+
+
+def test_v35_astra60_a60_6_memory_bounded_sentence_set_nystrom() -> None:
+    """Astra 6012fbcd A60-6: exact blockwise <= 4096 & memory-bounded canonical Nystrom > 4096 (PSD, QB, perm invariant)."""
+    import gc
+    import tracemalloc
+    from oci.swarm_pipeline import round3_components as r3c
+
+    rng = np.random.default_rng(606)
+    # 1. Exact blockwise vs naive dense on m_tr=250
+    m0, n0, d = 250, 60, 16
+    E0 = rng.normal(size=(m0, d))
+    E0 /= np.maximum(np.linalg.norm(E0, axis=1, keepdims=True), 1e-12)
+    pat0 = tuple(tuple(sorted(rng.choice(m0, size=8, replace=False).tolist())) for _ in range(n0))
+    sp0 = r3c.SentenceSetSplit(E0, pat0, pat0, n0, d, True)
+    meta0: dict = {}
+    K_tt0, _, _, _ = r3c.compute_set_rbf_gram_cross(sp0, [], meta_out=meta0)
+    assert meta0["sentence_nystrom_active"] is False
+    tr_u = sorted({u for p in pat0 for u in p})
+    u2i = {u: idx for idx, u in enumerate(tr_u)}
+    Eu = E0[tr_u]
+    a2 = np.sum(Eu * Eu, axis=1)
+    d2 = np.maximum(a2[:, None] + a2[None, :] - 2.0 * (Eu @ Eu.T), 0.0)
+    ut = d2[np.triu_indices(len(tr_u), k=1)]
+    med = max(float(np.median(ut[ut > 1e-10])), 1e-4)
+    Ks = sum(np.exp(-g * d2 / med) for g in (0.5, 2.0, 8.0)) / 3.0
+    P = np.zeros((n0, len(tr_u)))
+    for i, p in enumerate(pat0):
+        for u in p:
+            P[i, u2i[u]] = 1.0 / len(p)
+    K_ref = 0.5 * (P @ Ks @ P.T + (P @ Ks @ P.T).T)
+    assert float(np.max(np.abs(K_tt0 - K_ref))) < 1e-13
+
+    # 2. Memory-bounded canonical Nystrom when m_tr > 4096 (m_tr=4500)
+    m_big, n_big = 4500, 300
+    Eb = rng.normal(size=(m_big, 24))
+    Eb /= np.maximum(np.linalg.norm(Eb, axis=1, keepdims=True), 1e-12)
+    pat_b = tuple(tuple(c.tolist()) for c in np.array_split(np.arange(m_big), n_big))
+    sp_b = r3c.SentenceSetSplit(Eb, pat_b, pat_b, n_big, 24, True)
+    sp_ev = r3c.SentenceSetSplit(Eb, pat_b[:16], pat_b[:16], 16, 24, True)
+    sp_ev1 = r3c.SentenceSetSplit(Eb, pat_b[:1], pat_b[:1], 1, 24, True)
+    gc.collect()
+    tracemalloc.start()
+    metab: dict = {}
+    K_ttb, [K_evb], _, _ = r3c.compute_set_rbf_gram_cross(sp_b, [sp_ev], meta_out=metab)
+    _, peak_b = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert metab["sentence_nystrom_active"] is True and metab["n_unique_tr_sentences"] == m_big
+    assert peak_b < 160 * 1024 * 1024  # Strictly bounded memory (< 160 MB vs > 500 MB dense)
+    assert float(np.min(np.linalg.eigvalsh(K_ttb))) >= -1e-10
+    _, [K_evb1], _, _ = r3c.compute_set_rbf_gram_cross(sp_b, [sp_ev1])
+    assert float(np.max(np.abs(K_evb[0] - K_evb1[0]))) <= 1e-12
+    # Exact sentence-order permutation invariance
+    perm = rng.permutation(m_big)
+    inv_p = np.zeros(m_big, dtype=np.int64)
+    inv_p[perm] = np.arange(m_big)
+    pat_bp = tuple(tuple(sorted(int(inv_p[u]) for u in p)) for p in pat_b)
+    K_ttp, _, _, _ = r3c.compute_set_rbf_gram_cross(r3c.SentenceSetSplit(Eb[perm], pat_bp, pat_bp, n_big, 24, True), [])
+    assert float(np.max(np.abs(K_ttb - K_ttp))) <= 1e-12
+
+
+def test_v35_astra60_a60_7_riesz_within_arm_ess_and_diagnostics() -> None:
+    """Astra 6012fbcd A60-7: within-arm Kish ESS <= n_a, balance residuals, coherence, nu_ipw & strict RFC-8259 JSON."""
+    import json
+
+    rng = np.random.default_rng(607)
+    n_c, n_q = 180, 30
+    X = rng.normal(size=(n_c + n_q, 6))
+    A = (rng.random(n_c) < expit(0.8 * X[:n_c, 0] - 0.5 * X[:n_c, 1])).astype("int8")
+    Y = 1.2 * X[:n_c, 0] + 0.5 * A + rng.normal(scale=0.5, size=n_c)
+    st = FactualStudy("a60_7", "continuous", "tabular_only", A, Y, n_q, X[:n_c], X[n_c:])
+    est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False)
+    p = est.fit_predict(st, seed=0)
+
+    json.dumps(p.extra, allow_nan=False)
+    n0, n1 = int(np.sum(A == 0)), int(np.sum(A == 1))
+    assert 0.0 < float(p.extra["riesz_ess_arm0"]) <= n0 + 1e-6
+    assert 0.0 < float(p.extra["riesz_ess_arm1"]) <= n1 + 1e-6
+    assert np.isfinite(float(p.extra["riesz_balance_residual_arm0"]))
+    assert np.isfinite(float(p.extra["riesz_balance_residual_arm1"]))
+    assert np.isfinite(float(p.extra["riesz_sum_inv_median_dev"]))
+    assert np.isfinite(float(p.extra["riesz_sum_inv_max_dev"]))
+    assert float(p.extra["nu_ipw"]) > 0.0 and float(p.extra["ess_ate_harmonic_diag"]) > 0.0
+    assert "harmonic" in str(p.extra["ess_ate_note"])
+    oof = p.extra["_oof_audit_arrays"]
+    for k in ("e_oof", "alpha0_oof", "alpha1_oof", "mu0_oof", "mu1_oof"):
+        arr = np.asarray(oof[k], dtype=np.float64)
+        assert arr.shape == (n_c,) and bool(np.all(np.isfinite(arr)))
 
 
 

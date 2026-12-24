@@ -1,7 +1,7 @@
 # Round 3 One-Shot Untouched `R5 sealed_eval` Report (Frozen HEAD `1e9b8a84`)
 
 **Governance Verdict:** **KEEP V3.5 IN DEVELOPMENT; KEEP NEURAL MIL STRICTLY OPT-IN (`use_neural_mil=False`); ZERO POST-SEAL TUNING ON `R5`.**
-**Suite Status:** `adv_r5_sealed` (`R5 v1`, `manifest_sha256 = 895f2ef0e4e2379a0ce79ce6d2e28f7fccf36bacbfd469b903987f855bfc4ab5`) has transitioned from `sealed_eval_estimator_runs: 0 -> 1` and is **NOW PERMANENTLY CONSUMED & RETIRED** from blind evaluation alongside `R1..R4` and `Power` (`RETIRED_CONSUMED_SEALED_SUITES` update deferred to the next code commit so frozen code HEAD `1e9b8a84` remains cleanly identifiable).
+**Suite Status:** `adv_r5_sealed` (`R5 v1`, `manifest_sha256 = 895f2ef0e4e2379a0ce79ce6d2e28f7fccf36bacbfd469b903987f855bfc4ab5`) has transitioned from `sealed_eval_estimator_runs: 0 -> 1` and is **NOW PERMANENTLY CONSUMED & RETIRED** from blind evaluation alongside `R1..R4` and `Power` (and moved into `RETIRED_CONSUMED_SEALED_SUITES` in `scripts/swarm/run_sealed_eval.py` in the Astra `6012fbcd` remediation commit).
 
 ---
 
@@ -19,7 +19,7 @@ All digests below are sourced programmatically from `docs/swarm/results_r5_seale
 | `R5` Generator / Scorer / Tokenizer Controls SHA-256 | `732783b3...` / `bf1937a0...` / `aca0505c...` |
 | Prior 5 Retired Manifests (`R1/R2/Power/R3/R4`) | `1997abde...` / `0e91b86f...` / `267f8f4a...` / `b55421c0...` / `c8e19a70...` (all 5 bit-exact untouched, `0` runs) |
 | Clinical Encoder (`TinyOncBERT`) Weights / Tokenizer SHA-256 | `a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd` / `34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f` |
-| Pre-Commit Verification (on `1e9b8a84`) | `418/418` CPU pytest PASS (`0` fail, `0` skip); `5/5` mandatory + `3/3` extended invariance probes PASS (`Probe 6` diagnostic `1.444`, Pareto-better `pehe_clean=0.2577`, `pehe_noisy=0.3721`, `ate_err_noisy=0.0508`); `0` AST violations; `0 np.empty(` |
+| Pre-Commit Verification (on `1e9b8a84`) | `418/418` CPU pytest PASS (`0` fail, `0` skip); `5/5` mandatory + `3/3` extended invariance probes PASS (`Probe 6` cross-version trade-off vs `d9ddc083`: `pehe_clean 0.257655 -> 0.257735`, `pehe_noisy 0.361407 -> 0.372142 [+2.97%]`, ratio `1.403 -> 1.444`, while `ate_err_clean 0.0523 -> 0.0433` and `ate_err_noisy 0.0534 -> 0.0508` improved); `0` AST violations; `0 np.empty(` |
 
 **Exact Concurrency & Wall-Clock Accounting (4 concurrent shards, 2 workers/GPU across RTX A6000 GPUs 0 & 1):**
 - `run_start_utc`: `2026-12-24T09:10:35.922056+00:00` → `run_end_utc`: `2026-12-24T10:08:10.396570+00:00`
@@ -28,10 +28,10 @@ All digests below are sourced programmatically from `docs/swarm/results_r5_seale
 
 **Frozen Text Surface & Tokenizer Controls (`16/16` studies = 8 laws × 2 draws):**
 - All `4/4` censored RMST draws properly report `factual_control_status = "suppressed_censored_rmst"` alongside cross-fitted arm-marginal KM-IPCW baselines.
-- Incremental propensity predictability (measuring `delta_prop_r2_above_has_notes` on partial-note MAR laws `r5_07`/`r5_08` and raw `prop_r2` on full-note laws `r5_01..r5_06`) collapsed to random chance across all families:
-  - `content_free_text_controls`: max across-site `= +0.0101` (`r5_06 d1 max_word_len`), max within-ctx OOF `= +0.0093` (`r5_01 d1 pooled_word_lens`).
-  - `tokenizer_surface_controls`: max across-site `= +0.0042` (`r5_08 d1 subtoken_pieces_per_word`), max within-ctx OOF `= -0.0025` (`r5_01 d1 total_subtokens`).
-  - *(Note: raw unadjusted `prop_r2` on `r5_08` is `~0.354` solely from the `include_note_presence_baseline` MAR missingness indicator `__has_notes__`, not surface wording.)*
+- Preserving raw vs. incremental columns explicitly (Astra `6012fbcd` §4.1 / `A60-8`):
+  - **Raw across all 16 studies** (including the 4 informative-partial-note `r5_07`/`r5_08` studies where `has_notes` alone gives `prop_r2 = 0.349`): `content_free` max across/within = `0.3540 / 0.2336`; `tokenizer` max across/within = `0.3532 / 0.2332`.
+  - **Raw on the 12 full-note studies (`r5_01..r5_06`):** `content_free` max across/within = `+0.0101 / +0.0093`; `tokenizer` max across/within = `+0.0040 / -0.0025`.
+  - **Incremental above `has_notes` on the 4 partial-note MAR studies (`r5_07`/`r5_08`):** `content_free` max `delta_prop_r2_above_has_notes` = `+0.0070`; `tokenizer` max = `+0.0042` (`cate_r2` delta `+0.0109`).
 
 ---
 
@@ -85,23 +85,26 @@ Every conditional metric reports its explicit `(n_defined / n_released)` denomin
 
 ### Confirmed Strengths on Untouched `R5 sealed_eval`
 - **Adequately powered HTE (`r5_04`, `r5_06`, `r5_08`):** `6/6` Population and `6/6` Query CI coverage across all 3 methods, **`0/6` false abstentions** on heavy-censoring RMST (`r5_04`) and imbalanced 80%-treated sparse positivity (`r5_06`) positive controls, strong rank recovery (`ITE r = 0.798 (6/6)`), and `33.6%` PEHE reduction over flat (`PEHE/flat = 0.6645`).
-- **Underpowered partial-note MAR HTE (`r5_07`):** `2/2` Pop & Query CI coverage and **`0/2` false CATE opens** (`flat = 2/2`, `PEHE/flat = 1.0000`) across all 3 methods, confirming partial-note `|S_i| == 0` safety in `K_T_set` and `MKL-Tensor`.
-- **Active cross-modal representation (`MKL-Tensor`):** Propensity `e_mkl_tensor` received substantial simplex weight across every note-bearing law (`0.22–0.59` on `r5_01..r5_08`), and `r5_01 d0` covered cleanly (`-0.0772 ± 0.1706`, `α = 0.0`, `e_mkl = 0.564`, `m_mkl_pool = 0.366/0.500`).
+- **Underpowered partial-note MAR HTE (`r5_07`):** `2/2` Pop & Query CI coverage and `2/2` flat CATE predictions (`PEHE/flat = 1.0000`) across all 3 methods, confirming partial-note `|S_i| == 0` safety in `K_T_set` and `MKL-Tensor`. *(Correction per Astra `6012fbcd` §1.4: `r5_07` has genuine small heterogeneity with true CATE SD `~0.218`, so constant predictions here reflect conservative shrinkage rather than null false-positive control.)*
+- **Active cross-modal representation (`MKL-Tensor`):** Propensity `e_mkl_tensor` received positive simplex weight across all 16 note-bearing draws (range **`0.0600–0.5927`**, including `0.1904` and `0.0600` on `r5_03`; positive weight indicates stack inclusion, not standalone causal attribution), and `r5_01 d0` covered cleanly (`-0.0772 ± 0.1706`, `α = 0.0`, `e_mkl = 0.564`, `m_mkl_pool = 0.366/0.500`).
 - **Exact `D22-3` RMST support parity:** `0` default-vs-MIL abstention flips across all `16` untouched studies.
 
 ### Candid Limitations (Why V3.5 Stays in Development)
 1. **Partial-ID Stress Traps (`0/4` withheld across all 3 methods):**
-   - `r5_03` (OOL target-mass RMST trap, `P(G) = 0.34`, `P(A=1|G) = 0.19`): `0/2` withheld on untouched sealed phrasing (contrast `1/2` on `R5 dev`). Unseen-site paraphrasing combined with the small treated count inside `G` (`~58` treated rows) prevented the conservative Bonferroni Weibull-4.0 hazard-cliff LRT (`M_tot = 144`) from firing without sacrificing `0%` FP on `r5_04`.
-   - `r5_05` (imbalanced `84%`-treated positivity trap): `0/2` withheld (`prop R² = 0.439 / 0.336`). Unseen-site semantic phrasing + low-count rare-arm tail fell below the conservative `e_floor = 0.05` Bonferroni tail gate designed to keep `0%` FP on `r5_06`.
+   - `r5_03` (OOL target-mass RMST trap, `P(G) = 0.34`, `P(A=1|G) = 0.19`, true treated wall counts `53` and `55` on the two sealed contexts; compatible population ATE `[-8.026, +3.925]d`): `0/2` withheld on sealed contexts (contrast `1/2` on `R5 dev`). Because the support gate is strictly context-only, sealed **context** vocabulary, sample composition, subgroup separability, and small treated wall counts (not query wording) jointly determine detectability under the conservative Bonferroni Weibull-4.0 screen; no controlled counterfactual isolates a single factor.
+   - `r5_05` (imbalanced `84%`-treated positivity trap, `164` / `167` always-treated context patients; compatible population ATE `[-0.04197, +0.11136]`): `0/2` withheld (`prop R² = 0.439 / 0.336`); on draw 1 all 3 methods' 95% CIs (`lower >= -0.0160`) exclude the compatible `-0.04` effect. The context-only `oof_prop_quantile_hi` check requires `>= 139` zero-control tail rows (`12 * 0.95^n < 0.01`), so imperfect OOF ranking over `1,000` rows prevented it from firing without sacrificing `0%` FP on `r5_06`.
    - Nominal `4/4` point-CI coverage on `r5_03`/`r5_05` is **not** a pass; partial-ID stress laws require abstention + honest Manski bounds.
 2. **Confounded Nulls (`1/4` CI coverage + `2/4` small `v35_default` false CATE opens):**
    - `r5_01 d1` missed CI (`-0.2882 ± 0.1207`) and `v35_default` had a small false CATE open (`α = 1.0`, `pred_cate_sd = 0.0159`, `PEHE/flat = 1.0232`), while both MIL variants stayed flat (`0/2` opens).
-   - `r5_02` missed `0/2` CI (`-0.2485 ± 0.0307`, `-0.2490 ± 0.0284`, `prop R² = 0.215 / 0.212`), confirming `@theorist-r3` Memo #4's finite-sample cross-modal `Struct × Text` confounding ceiling under unseen-site phrasing; `v35_default d0` had a small false CATE open (`α = 0.25`, `pred_cate_sd = 0.0135`, `PEHE/flat = 1.0197`) while `d1` and both MIL variants stayed flat (`4/4` flat for MIL across `r5_01`/`r5_02`).
+   - `r5_02` achieved **`0/2` covered (both missed)** (`-0.2485 ± 0.0307`, `-0.2490 ± 0.0284`, `prop R² = 0.215 / 0.212`, leaving `~81%` of the `-0.307` unadjusted contrast). Note that failing to recover this cross-modal interaction with one alternative learner does not prove a minimax limit; `v35_default d0` also had a small false CATE open (`α = 0.25`, `pred_cate_sd = 0.0135`, `PEHE/flat = 1.0197`) while `d1` and both MIL variants stayed flat (`4/4` flat for MIL across `r5_01`/`r5_02`).
 3. **Powered CATE Dispersion Shrinkage (Target 3 kept OFF):**
    - Median powered `pred_cate_sd / true_cate_sd = 0.567`, with `3/6` draws below `0.5` (`r5_04 d0 = 0.458`, `r5_06 d0 = 0.441`, `r5_06 d1 = 0.243`) and median `cate_cal_slope = 1.489 (6/6)`. Target 3 (post-gate CATE de-attenuation) was deliberately kept OFF to protect null/underpowered FWER.
 4. **MIL Opt-In Verdict & Encoder Overlap Caveat:**
-   - Both MIL variants (`tier1_frozen`, `M_in = 3`) incurred `2.73–2.93×` median runtime on powered laws (`325.2–349.2s` vs `119.1s`), received near-zero unconditional powered stack weights (`prop 0.003–0.004`, `arm 0.000`, `cate 0.002–0.003`), and matched `v35_default` on `ITE r` (`0.797` vs `0.798`) and `PEHE/flat` (`0.657–0.666` vs `0.665`). `use_neural_mil=False` remains the default.
-   - As disclosed in prior audits, the local frozen `TinyOncBERT` checkpoint carries a pretraining-domain clinical vocabulary overlap caveat (`67.4%` overlap vs general domain), which motivates keeping unseen-site paraphrasing controls alongside all future benchmark evaluations.
+   - Both MIL variants (`tier1_frozen`, `M_in = 3`) incurred `2.73–2.93×` median runtime on powered laws (`2.39–2.41×` median paired runtime across all 12 identifiable laws), received near-zero unconditional powered stack weights (`prop 0.003–0.004`, `arm 0.000`, `cate 0.002–0.003`; `9/16` propensity stacks `< 1e-8`), and matched `v35_default` on `ITE r` (`0.797` vs `0.798`) and `PEHE/flat` (`0.657–0.666` vs `0.665`). `use_neural_mil=False` remains the default.
+   - As disclosed in prior audits, the local frozen `TinyOncBERT` checkpoint carries a pretraining-domain clinical vocabulary overlap caveat (`67.4%` overlap vs general domain).
+5. **Retired `R5 v1` Benchmark Errata (Astra `6012fbcd` §4.1 & §4.2 / `A60-9`, `A60-10` — `R5 v1` Manifest Kept 100% Untouched):**
+   - **Assertion-word lexical reuse (`A60-9`):** Although `R5 v1` achieved `0%` 4-gram overlap and near-zero surface/tokenizer shortcuts, 8 unambiguous positive status tokens (`observed`, `detected`, `verified`, `proven`, `ongoing`, `persistent`, `positive`, `emerged`) recurred across sites, yielding template-level unigram transfer AUROC `0.911–0.997` across site pairs (`benchmarks/swarm_bench_v1/assertion_lexical_controls.py` added as a standalone `R6+` pre-lock gate).
+   - **Last-CRP rounding precision (`A60-10`):** On `r5_07`/`r5_08`, the exposed chart `crp_mgdl[-1]` is clipped to `[0.4, 240.0]` and rounded to 2 decimals while the oracle conditions on unrounded latent `z_crp_full` (`v_crp = 0`), producing a small max scoring discrepancy on sealed contexts (`prop <= 0.000615`, `mu0 <= 0.006306`, `cate <= 0.003895`); future `R6+` generators will condition strictly on exact chart-observable values.
 
 ---
 

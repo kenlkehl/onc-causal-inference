@@ -510,3 +510,89 @@ Run one 2-minute read-only `dev` check on `r5_02`, `r5_01`, `r4_01`, `r3_02`, `r
 ### 4. Pre-Commit Theoretical Sign-Off
 **THEORIST CO-SIGN: APPROVED FOR CLEAN LOCAL COMMIT & ONE-SHOT UNTOUCHED `R5 sealed_eval`.**
 All Round 3 equations, $C^2$ Tan calibration convexity, `G-1`/`G-2`/`G-3`/`D22-3` structural isolations, exact swap/affine/query-batch invariances, and honest target-population RMST materiality bounds are mathematically verified with zero blockers.
+
+
+---
+
+## Memo #5 — Independent Theoretical Triage, Errata Corrections & Mathematical Blueprints for Astra `6012fbcd` Audit (`2026-12-24`)
+
+Every statistical, algorithmic, and oracle finding in Astra's `independent_unified_pipeline_6012fbcd_audit_2026-12-24.md` is verified against clean `6012fbcd` (`1e9b8a84`). Below we (1) explicitly correct four errors in Memo #4 above, and (2) specify exact, principled mathematical designs for every remediation item.
+
+### 1. Explicit Errata to Memo #4 (`docs/swarm/theory_notes_r3.md`)
+1. **Prediction `M3-B` (`#L417, #L494`):** Memo #4 over-generously scored Target 1 as "Confirmed" despite `r5_02` missing the quantitative prediction (`prop_r2 = 0.215` vs predicted `>= 0.45`; `|ATE bias| = 0.249` vs predicted `<= 0.08–0.13`, `0/2` CI coverage on `R5 sealed_eval`), and overstated a single oracle-tree failure (`#615`) as a "minimax ceiling". **Correction:** `M3-B` **FAILED** its quantitative target on `r5_02`; a single alternative learner cannot prove a minimax lower bound.
+2. **Probe 6 Cross-Version Trade-Off (`#L503`):** Memo #4 conflated the *within-Round-3* MKL-off ablation (`pehe_clean 0.2619 -> 0.2577`, `pehe_noisy 0.3741 -> 0.3721`) with the *cross-version* `d9ddc083 -> 1e9b8a84` comparison. Across versions at `seed=0`, `pehe_clean` was essentially unchanged (`0.257655 -> 0.257735`, `+0.000080`), **`pehe_noisy` genuinely worsened (`0.361407 -> 0.372142`, `+2.97%`, ratio `1.403 -> 1.444`)**, while BOTH clean (`0.0523 -> 0.0433`) and noisy (`0.0534 -> 0.0508`) ATE errors improved. **Correction:** Probe 6 is a genuine PEHE-vs-ATE noise trade-off (not a pure denominator artifact) and must be evaluated directly against the same prior commit across multiple independent noise draws.
+3. **Stage 2c Multiplicity Undercount (`#L485`):** Memo #4 misstated `3` quantiles per arm (`4 × 3 × 6 × 2 = 144`); `round3_components.py:1300` actually iterates over **`6` quantiles per arm** across **`2` arms**, giving **`2 × 4 × 6 × 6 = 288`** `(arm, stream, quantile, checkpoint)` pairs (and `528` windows in branch `b2` with `2` `tau0` starts at `t_cut > 0.45`), while passing `m_tot = 144`.
+4. **Riesz `G-1` "Zero `Y`/MIL Contact" Claim (`#L477`):** Memo #4 missed that although `X_tr_xa` strips `neural_mil` and `Y`, training outcomes `Y_tr` still reach `fit_calibrated_riesz_sl_arm` via the base propensity anchor `(e_in, e_va, e_mj_by_fold)` through `_outcome_adaptive_cadence_weights` (`unified_v3.py:3508, 7947`), high-dim `aux_y` screening (`L7993`), and `e_mil` in MIL mode (`L9636, L9773`); AND `alpha_tr_in[in_folds == m]` (`round3_components.py:1007, 1055`) leaks inner fold `m`'s own assignments via full-`tr` penalty selection and overlapping cross-fitted `in_mat[itr_m]`. (Outer validation `(Y_va, A_va)` isolation held at exact `0.0`.)
+
+### 2. Principled Mathematical Blueprints for Remediation
+
+#### Blueprint A — Prespecified Stratum Follow-Up Audit Below `n = 6` & Early Deaths (Astra §2.1, **P0 BLOCKER**)
+- **Hidden Second Guard (`unified_v3.py:4463`):** In addition to `L4469` (`if int(np.sum(sm_ps)) >= 6`) and `L4163` (`if n_ef_l < min_n_ef`), the outer arm guard `if n_cens_arm < 6 or n_a < 24 or n_ef_arm < 12 or n_risk_arm == 0: continue` at **`L4463`** skips the ENTIRE arm-1 loop on Astra Check 6 (`n_t = 5` treated in `G` censored at `200.75d` $\implies n_{\text{cens,arm}} = 5 < 6$)!
+- **Exact Structural Fix:** Move the caller-prespecified strata audit (`ps_ctx_arr is not None`) **BEFORE `L4463`**, evaluating EVERY unique declared stratum $g \in \text{unique}(\text{ps\_ctx})$ and EACH arm $a \in \{0, 1\}$ with **zero sample-size skipping**:
+  1. Compute exact stratum counts (`n_pop = sum(in_g)`, `pop_weight = n_pop / n`, `n_a`, `n_ev`, `n_cens`, `n_risk`, `n_ef = n_cens + n_risk`) and exact unidentified RMST tail width:
+     - **`n_a == 0` (`arm_absent_in_stratum`):** `tail_width = H`, `t_max = 0.0`, `g_km = 0.0`.
+     - **`n_a > 0, n_risk == 0, n_cens > 0` (`exhausted`):** `tail_width = max(km_tail_w, mk_tail_w)` where $\Delta_{\text{Manski}}(g, a) = \frac{1}{n_a}\sum_{i \in g, A_i=a}\mathbf{1}\{E_i=0, T_i<H\}(H-T_i)$ and $\Delta_{\text{KM}}(g, a) = \hat S_{\text{KM}}(t_{\max}^-)(H - t_{\max})$, `t_max = max(t_sub) * H < H`.
+       - Separate evidence status strictly: `"structural_followup_exhaustion"` when `n_ef >= 6` vs `"unassessed_small_cell_followup_exhaustion"` when `n_ef < 6` (sets `unassessed_small_cell_warning = True`, separates inability to test from structural cap evidence!).
+       - Notice exact automatic calibration under **early deaths**: if $n_a = 20$, $16$ die at day 50, $4$ are censored at `200.75d` (`n_ef = 4 < 6`, `n_risk = 0`), then $\Delta_{\text{KM}} = \Delta_{\text{Manski}} = \frac{4}{20}(365 - 200.75) = 32.85\text{d}$, so `pop_unid_impact = 0.40 * 32.85 = 13.14d > 0.015 H` is caught cleanly, while a single random late-censored row after 19/20 deaths has tiny `pop_unid_impact = pop_weight * (1/20) * (H - T_i)`.
+     - **`n_a > 0, n_risk == 0, n_cens == 0`:** All subjects observed to die before $H$ $\implies$ RMST is 100% point-identified (`tail_width = 0.0`, `status = "complete_mortality_identified"`).
+     - **`n_a > 0, n_risk > 0`:** If `n_a < 6` or `n_ef < 6`, mark `status = "unassessed_small_cell_reached_h"` and set `unassessed_small_cell_warning = True` without false follow-up abstention; if `n_ef >= 6`, pass to standard `_eval_stratum_support`.
+  2. For EVERY stratum with `arm_absent` or (`n_risk == 0, n_cens > 0, tail_width >= 0.02 * H`):
+     - ALWAYS record it in `prespecified_stratum_audit`, flag query membership `q_followup_unsup_mask |= q_m`, update `max_supported_horizon_by_arm[arm]` (honest observed support, reporting `200.75d` instead of `365.0d`!), and accumulate `union_tail_by_row[arm][full_m] = max(..., tail_width)` across disjoint target rows (exact `A0B-1`!).
+     - Trigger `conditional_failed = True` (withhold point estimate + release exact standardized Manski bounds) whenever EITHER a single declared stratum has `pop_unid_impact >= 0.015 * H` OR the disjoint target-row union `mean(union_tail_by_row[arm]) >= 0.015 * H`!
+  3. **Falsifiable Predictions:** Catches Astra Check 6 (`n_t=5`: abstains, `16/16` query flags, `max_h['arm1']=200.75d`, `unassessed_small_cell_warning=True`), Check 7 (`40 × (5,5)` balanced: abstains via disjoint union `41.06d >= 5.475d`, `10/10` query flags), and early-death counterexample (`16` deaths + `4` censored at `200.75d`, `n_ef=4 < 6`), with **`0.0%`** impact on unstratified RMST positive controls (`prespecified_strata is None`).
+
+#### Blueprint B — Stage 2c Honest Multiplicity, Exact Poisson Tail & Heuristic Calibration (Astra §2.2 & §1.2, **P1**)
+1. **Exact Branch-Aware Multiplicity (`round3_components.py:1114-1265, 1300-1305` & `unified_v3.py:4255`):**
+   - Replace asymptotic normal deviance approximation `_lrt_one_sided_p` (`L1114`) with the **exact Poisson upper-tail survival probability**: `float(sp_stats.poisson.sf(n_c - 1, e_max))` (strictly exact for $N_C \sim \text{Pois}(E_{\max})$, strictly more conservative at small $n_c$, zero extra runtime).
+   - Fix multiplicity counts explicitly across **BOTH arms** and **ALL tested checkpoints & window starts**:
+     - Let `n_fam = 2 * len(streams) * len(q_grid)` (`= 2 × 4 × 6 = 48` `(arm, stream, quantile)` strata).
+     - `m_b1 = n_fam * sum(1 for tc in checkpoints if tc >= 0.50)` (`= 48 × 5 = 240`).
+     - `m_b2_lrt = n_fam * sum(1 if tc <= 0.45 else 2 for tc in checkpoints)` (`= 48 × 11 = 528`).
+     - `m_b2_comp = n_fam * len(checkpoints)` (`= 48 × 6 = 288`).
+     - Global total tested branch-windows `m_tot = m_b1 + m_b2_lrt` (`= 768`; or per-branch exact `m_b1=240`, `m_b2_lrt=528`, `m_b2_comp=288` with `alpha_b1 = 0.001` and `alpha_b2 = 0.001` so total nominal Bonferroni budget stays `<= 0.002`!).
+     - Fix Stage 2b (`unified_v3.py:4255`) similarly to pass `n_fam = 2 * max(1, n_strata_tested)` so both arms and both branches are counted honestly.
+2. **Honest Statistical Framing (Stage 2c & Positivity `oof_prop_quantile`):**
+   - Explicitly document in docstrings/reports that BOTH Stage 2c and `oof_prop_quantile_hi/lo` (`unified_v3.py:12552`, which requires $n_{\text{tail}} \ge 139$ and uses overlapping OOF folds) are **Bonferroni-adjusted cross-fitted screening heuristics**, NOT exact selection-adjusted finite-sample FWER tests.
+   - Add an empirical calibration suite (multi-seed synthetic battery covering smooth Weibull $k \in \{1.5, 3.4, 4.0\}$, staggered entry, discrete rounding, sparse strata, early deaths, clean & noisy mixed walls) measuring empirical sensitivity and false-abstention rate with binomial CIs.
+
+#### Blueprint C — Riesz Isolation Repairs & Honest Diagnostics (Astra §3.1, §3.2, §3.3, **P0/P1**)
+1. **§3.2 Inner-Fold Leakage Fix (`round3_components.py:1007-1065` — P0 BLOCKER):**
+   - Compute `alpha_tr_in[iva]` (`iva = (in_folds == m)`) strictly from a **self-contained nested fit inside `itr = (in_folds != m)` ONLY**, NEVER reading `ind_tr[iva]` or `X_tr_xa[iva]` during penalty selection (`best_li_m, best_ri_m`), base fitting, simplex stacking (`wm`), or ESS guarding:
+     - Extract `e_itr_anchor = e_arm_mj_by_fold[m]` (strictly `iva`-free) and `e_iva_anchor = e_arm_tr_in[iva]` (strictly `iva`-free).
+     - Partition `itr` into strictly `iva`-free sub-folds `sub_f`: if `len(uniq) >= 3`, reuse `sub_f = in_folds[itr]` directly (`K - 1 >= 2` folds, zero extra splitting!); if `len(uniq) == 2`, assign alternating `0, 1, 0, 1, ...` separately within `ind_tr[itr] == 0` and `ind_tr[itr] == 1` (deterministic, strictly `iva`-free, and **exact `0.0` `A <-> 1 - A` swap-symmetric**!).
+     - Inside `itr`, run inner sub-CV across `sub_f` using `e_itr_anchor`, select `best_li_m, best_ri_m` strictly on `itr`, stack `wm` + apply ESS guard strictly on `itr`, refit the 3 Tan models on `itr`, and predict `alpha_tr_in[iva]` on `iva` (with clean anchor fallback if `len(itr) < 32` or `min(n0_itr, n1_itr) < 8`).
+     - **Falsifiable Guarantee:** Exact **`0.000000e+00`** change on Astra Appendix #10 (`A[f == 0]` reversal) across **ALL `M_in in {2, 3, 5}`**, preserving exact `A <-> 1 - A` mirror symmetry (`~0.1s` overhead/fold).
+   - *(Note on `unified_v3.py:10281`:)* Once `alpha_tr_in` is strictly nested `iva`-free, `w{0,1}_ref_obs = np.clip(alpha{0,1}_in_k, 1.0, 10.0)` is also exact `0.0` fold-`m`-isolated!
+2. **§3.1 Honest Anchor Specification vs. Outcome-Adaptive Propensity (`unified_v3.py:9784, round3_components.py:893` — P0 CLAIM FIX):**
+   - **Recommendation (Option A — Keep Shortreed-Ertefaie Anchor & Fix Claim + Tests):** Removing `_outcome_adaptive_cadence_weights` from the propensity anchor would sacrifice pure visit-cadence instrument suppression (inflating IPW variance on EHR cadence-instrument laws) and double propensity compute. Cross-fitted training-fold outcome adaptation is semiparametrically valid **as long as holdout isolation holds (`Y_va, A_va` = `0.0` for `alpha_va`, and `Y_iva, A_iva` = `0.0` for `alpha_tr_in`) and is documented truthfully**.
+   - **Exact Code & Doc Fix:**
+     1. Replace all "strictly `(X,A)`-only / zero `Y`/MIL contact" claims with the exact statement: *"Tan balancing features `X_tr_xa` and calibration loss use `(X, A)` directly (excluding `neural_mil` blocks), anchored on the cross-fitted Shortreed-Ertefaie outcome-adaptive propensity `e_in`/`e_va` (which uses `tr`-fold cadence weights, arm-centered `aux_y` when `p > 64`, and `e_mil` when `use_neural_mil=True`); outer validation `(Y_va, A_va)` isolation is exact `0.0` and inner-fold `alpha_tr_in[iva]` isolation from `(Y_iva, A_iva)` is exact `0.0`."*
+     2. Add BOTH Astra intervention tests (Checks 8 & 9: verifying exact `0.0` on outer `va` outcomes, exact `0.0` on `tr` outcomes when `exclude_cadence=True, p<=64, use_neural_mil=False`, and explicitly testing non-zero cadence adaptation when `exclude_cadence=False` so no silent claim drift can recur!).
+     *(Alternative Option B if `@honesty-r3` strictly prefers an outcome-free anchor: pass `e_in_no_mil`/`exclude_cadence` only into a separate anchor — NOT recommended due to cadence-instrument variance blowup + 2× propensity compute, unless explicitly mandated by `@honesty-r3`.)*
+3. **§3.3 Narrower, Realized Within-Arm Inference Diagnostics (`unified_v3.py:7030-7185`, `round3_components.py:1065`):**
+   - Compute exact **within-arm** realized Kish ESS on outer OOF in `_honest_tmle_ate_and_ci`:
+     - `riesz_within_arm_ess_arm0 = (sum(al0[A==0]))^2 / sum(al0[A==0]^2)`, `riesz_within_arm_ess_arm1 = (sum(al1[A==1]))^2 / sum(al1[A==1]^2)`.
+     - Calibration residuals: `riesz_weight_mean_arm0 = mean((1-A)*al0)`, `riesz_weight_mean_arm1 = mean(A*al1)` (target `1.0`).
+     - Probability coherence: `riesz_prob_coherence_med = median(|1/al0 + 1/al1 - 1|)`, `riesz_prob_coherence_max = max(|1/al0 + 1/al1 - 1|)`.
+   - Label `ess_ate` explicitly as harmonic-form diagnostic alongside exact realized `nu_ipw`; remove the misleading all-rows `ess_va` from `round3_components.py:1065` (or label it `riesz_allrow_va_ess_diag` and prefer the outer-OOF within-arm ESS!).
+   - Extend `run_sealed_eval.py` `.npz` export (`L150`) to optionally store outer-OOF nuisance arrays (`e_oof, alpha0_oof, alpha1_oof, mu0_oof, mu1_oof`), per-query support flags, and gate diagnostics (zero raw patient covariates/text) so auditors can replay targeting & balance directly without monkey-patching!
+
+#### Blueprint D — Memory-Bounded Scalable Sentence-Set RBF Kernel (Astra §4.4, **P1**)
+- **Root Cause (`round3_components.py:285-330`):** Dense `(m_tr, m_tr)` distance/kernel + `np.triu_indices(m_tr, k=1)` + dense `(n_tr, m_tr)` `P_tr` allocates `> 40 GB` at `m_tr = 50,000` unique training sentences!
+- **Exact Memory-Bounded Design (`< 128 MB` peak even at `m_tr = 50,000` unique sentences; exact `0.0` bit-match for `m_tr <= M_sent = 4096`; ZERO silent fallback to another estimator):**
+  1. **Sparse `P_tr` (`scipy.sparse.csr_matrix`):** Always store patient-to-sentence weights as sparse CSR (`O(nnz)` memory, a few MB even at 50k sentences).
+  2. **Case 1 (`m_tr <= M_sent = 4096`, Exact Blockwise):**
+     - Compute `med_u` blockwise over upper-triangle chunks `B = 1024` (or exact pairs without `np.triu_indices` int64 explosion!).
+     - Accumulate `K_tt = P_tr @ K_s_tt @ P_tr.T` blockwise over `B = 1024` sentence blocks (`K_tt += (P_tr[:, b1] @ K_block) @ P_tr[:, b2].T`) and `B_et = K_s_et @ P_tr.T` blockwise over `ev` & `tr` blocks: **exact `0.0` identical Gram matrix**, peak memory `< 64 MB`!
+  3. **Case 2 (`m_tr > M_sent = 4096`, Canonical Deterministic Training-Only Sentence Nyström of the Exact Same Kernel):**
+     - Select `L = 2048` canonical permutation-invariant landmark sentences strictly from `E_tr` (sorted by deterministic permutation-invariant keys: squared distance to `tr` centroid, `L2` norm, cosine projections onto top-3 canonical `tr` spectral moments -> exact `0.0` note-order & row-order invariance!).
+     - Compute `med_u` strictly on the `L × L` landmark squared distances (`32 MB`), form exact PSD $K_{LL} = \frac{1}{|\Gamma|}\sum_{\gamma \in \Gamma}\exp(-\gamma D_{LL}^2 / \text{med}_u)$, eigendecompose $K_{LL} = U \Lambda U^\top$, and define $\Phi_s(v) = K_s(v, L) U_+ \Lambda_+^{-1/2} \in \mathbb{R}^{r}$ ($r \le L$, $\lambda_j > 10^{-8}\lambda_1$).
+     - Compute $\bar\Phi_{\text{tr}} = P_{\text{tr}} \Phi_s(E_{\text{tr}})$ blockwise in chunks of `B = 1024` sentences (`O(m_tr · L)` memory `< 64 MB` even at `m_tr = 50,000`!), yielding exact PSD $K_{tt} = \bar\Phi_{\text{tr}} \bar\Phi_{\text{tr}}^\top$ and exact row-independent $K_{\text{ev}} = \bar\Phi_{\text{ev}} \bar\Phi_{\text{tr}}^\top$!
+     - Expose explicit provenance metadata (`sentence_nystrom_active`, `n_unique_sentences_tr`, `n_sentence_landmarks`) — same Muandet set-RBF kernel, deterministic, PSD, row-independent, zero silent fallback!
+
+#### Blueprint E — Oracle Precision Invariant & Confounded-Null Future Direction (Astra §1.1, §4.1, §4.2, §4.5)
+- **Retired `R5 v1` (`895f2ef0...`):** Keep 100% bit-exact untouched; log `r5_07/08` 2-decimal CRP rounding discrepancy (`max diff: prop 0.000615, mu0 0.006306, cate 0.003895`) and cross-site assertion-unigram reuse (`AUROC 0.91–0.997`) candidly in errata.
+- **Hard Mathematical Rules for Future `R6+`:**
+  1. Generate $(A, Y)$ and exact conditional oracles directly from **post-rounded / post-clipped chart-exposed values** (or integrate explicitly over $Z \mid \text{chart}$ with residual variance).
+  2. Hold out **entire assertion-polarity word families**, vary mention counts, include contradictory timelines, and reserve unseen mechanism families with `>= 5` draws/law + frozen `1e9b8a84` baseline comparator.
+- **Note on Future Confounded-Null Improvement (`r5_02`):** Astra's dev replay (`§1.1`) cleanly confirmed that post-hoc additive Riesz (`+0.2467` vs `+0.2465`) barely moved because `fit_calibrated_riesz_sl_arm` omitted cross-modal `K_S_nl * Kc_T` features and frozen TinyOncBERT had low SNR on zero-marginal clinical polarity. **Per Priority #1–#4, do NOT touch or tune on retired `R5` during this remediation commit**; address cross-modal confounding cleanly in a future round evaluated against an untouched `R6` benchmark.

@@ -51,7 +51,8 @@ from scripts.swarm.eval_multimodal_mil_baseline import (
     capture_code_provenance,
 )
 
-# All five consumed sealed_eval suites permanently retired at 5ba62876 / 0b017be1 (sealed_eval_estimator_runs: 1)
+# All six consumed sealed_eval suites permanently retired:
+# R1..R4/Power retired at 5ba62876 / 0b017be1; R5 v1 retired at 1e9b8a84 / 6012fbcd (Entry 32, runs: 0->1).
 RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
     {
         "adv_r1_sealed",
@@ -59,23 +60,35 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_power_sealed",
         "adv_r3_sealed",
         "adv_r4_sealed",
+        "adv_r5_sealed",
     }
 )
 
-# Sole active untouched fresh sealed suite for Round 3 one-shot post-freeze evaluation (R5 v1)
-ACTIVE_FRESH_SEALED_SUITES: frozenset[str] = frozenset({"adv_r5_sealed"})
+# Active untouched fresh sealed suites (empty until a new locked R6+ suite is minted)
+ACTIVE_FRESH_SEALED_SUITES: frozenset[str] = frozenset()
 
 
 def _load_active_sealed_suite_laws(suite_name: str) -> list[Any]:
+    raise ValueError(
+        f"Unknown or retired sealed suite {suite_name!r}; active fresh suites={sorted(ACTIVE_FRESH_SEALED_SUITES)}"
+    )
+
+
+def _load_suite_laws_for_readonly_oracle_check(suite_name: str) -> list[Any] | None:
+    """Load suite law objects strictly for read-only `.npz` score cross-checking (ZERO estimator runs)."""
     if suite_name == "adv_r5_sealed":
         from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
             get_adversarial_healthcare_r5_sealed_eval_laws,
         )
 
         return list(get_adversarial_healthcare_r5_sealed_eval_laws())
-    raise ValueError(
-        f"Unknown active sealed suite {suite_name!r}; expected one of {sorted(ACTIVE_FRESH_SEALED_SUITES)}"
-    )
+    if suite_name == "adv_r5_dev":
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps import (
+            get_adversarial_healthcare_r5_dev_laws,
+        )
+
+        return list(get_adversarial_healthcare_r5_dev_laws())
+    return None
 
 
 def _evaluate_frozen_text_controls_for_study(study: FactualStudy, truth: Any, *, law_id: str, draw_idx: int) -> dict[str, Any]:
@@ -168,37 +181,69 @@ def save_prediction_artifact(
         "identification_bounds": ex.get("identification_bounds"),
     }
     has_prop = pred.propensity_q is not None
-    np.savez_compressed(
-        npz_path,
-        mu0=np.asarray(pred.mu0, dtype=np.float64),
-        mu1=np.asarray(pred.mu1, dtype=np.float64),
-        cate=np.asarray(pred.cate, dtype=np.float64),
-        propensity_q=np.asarray(pred.propensity_q, dtype=np.float64) if has_prop else np.zeros(0, dtype=np.float64),
-        has_propensity_q=np.asarray([1 if has_prop else 0], dtype=np.int8),
-        scalars=np.asarray(
+    # Extended read-only audit payload (Astra 6012fbcd §3.3 & §5 / A60-4): backward-compatible
+    # with archived R5 `.npz` files (digest_meta_json & CausalPrediction.digest remain unchanged!).
+    audit_diag = _sanitize_json(
+        {
+            "selected_alpha": ex.get("selected_alpha"),
+            "oof_selection": ex.get("oof_selection"),
+            "prop_weights": ex.get("prop_weights"),
+            "outcome_arm0_weights": ex.get("outcome_arm0_weights"),
+            "outcome_arm1_weights": ex.get("outcome_arm1_weights"),
+            "cate_weights": ex.get("cate_weights"),
+            "riesz_weights_arm0": ex.get("riesz_weights_arm0"),
+            "riesz_weights_arm1": ex.get("riesz_weights_arm1"),
+            "riesz_ess_arm0": ex.get("riesz_ess_arm0"),
+            "riesz_ess_arm1": ex.get("riesz_ess_arm1"),
+            "riesz_balance_residual_arm0": ex.get("riesz_balance_residual_arm0"),
+            "riesz_balance_residual_arm1": ex.get("riesz_balance_residual_arm1"),
+            "riesz_sum_inv_median_dev": ex.get("riesz_sum_inv_median_dev"),
+            "riesz_sum_inv_max_dev": ex.get("riesz_sum_inv_max_dev"),
+            "nu_ipw": ex.get("nu_ipw"),
+            "ess_ate_harmonic_diag": ex.get("ess_ate_harmonic_diag"),
+            "query_positivity_supported": ex.get("query_positivity_supported"),
+            "followup_unsupported_query_mask": ex.get("followup_unsupported_query_mask"),
+            "rmst_support_lrt_diag": ex.get("rmst_support_lrt_diag"),
+            "unassessed_small_cell_warning": ex.get("unassessed_small_cell_warning"),
+            "sentence_nystrom_active": ex.get("sentence_nystrom_active"),
+        }
+    )
+    oof_raw = ex.get("_oof_audit_arrays") if isinstance(ex.get("_oof_audit_arrays"), Mapping) else {}
+    save_kw: dict[str, Any] = {
+        "mu0": np.asarray(pred.mu0, dtype=np.float64),
+        "mu1": np.asarray(pred.mu1, dtype=np.float64),
+        "cate": np.asarray(pred.cate, dtype=np.float64),
+        "propensity_q": np.asarray(pred.propensity_q, dtype=np.float64) if has_prop else np.zeros(0, dtype=np.float64),
+        "has_propensity_q": np.asarray([1 if has_prop else 0], dtype=np.int8),
+        "scalars": np.asarray(
             [float(pred.ate), float(pred.ate_se), float(pred.ate_ci_low), float(pred.ate_ci_high)],
             dtype=np.float64,
         ),
-        digest_meta_json=np.asarray(
+        "digest_meta_json": np.asarray(
             json.dumps(
                 _sanitize_json({"study_id": study_id, "method": method, "extra": digest_extra}),
                 sort_keys=True,
                 allow_nan=False,
             )
         ),
-    )
+        "audit_diagnostics_json": np.asarray(json.dumps(audit_diag, sort_keys=True, allow_nan=False)),
+    }
+    for arr_k in ("e_oof", "alpha0_oof", "alpha1_oof", "mu0_oof", "mu1_oof"):
+        if arr_k in oof_raw and oof_raw[arr_k] is not None:
+            save_kw[arr_k] = np.asarray(oof_raw[arr_k], dtype=np.float64)
+    np.savez_compressed(npz_path, **save_kw)
     return {
         "file": npz_path.name,
         "study_id": study_id,
         "method": method,
+        "seed": int(seed),
         "prediction_sha256": pred.digest(study_id, method),
         "abstained": bool(digest_extra["abstained"]),
         "n_q": int(len(pred.cate)),
     }
 
 
-def verify_prediction_artifact(npz_path: Path, expected_sha256: str) -> bool:
-    """Recompute CausalPrediction.digest(study_id, method) directly from saved `.npz` arrays & metadata."""
+def _load_prediction_from_npz(npz_path: Path) -> tuple[CausalPrediction, dict[str, Any]]:
     with np.load(npz_path, allow_pickle=False) as z:
         sc = np.asarray(z["scalars"], dtype=np.float64).reshape(-1)
         has_prop = bool(int(np.asarray(z["has_propensity_q"]).reshape(-1)[0]))
@@ -214,7 +259,58 @@ def verify_prediction_artifact(npz_path: Path, expected_sha256: str) -> bool:
             ate_ci_high=float(sc[3]),
             extra=meta["extra"],
         )
+    return pred, meta
+
+
+def verify_prediction_artifact(npz_path: Path, expected_sha256: str) -> bool:
+    """Recompute CausalPrediction.digest(study_id, method) directly from saved `.npz` arrays & metadata."""
+    pred, meta = _load_prediction_from_npz(npz_path)
     return pred.digest(meta["study_id"], meta["method"]) == str(expected_sha256)
+
+
+def summarize_frozen_text_controls(text_controls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize frozen surface & tokenizer controls separating raw all, raw full-note, and partial-note delta (A60-8)."""
+    out: dict[str, Any] = {"n_studies": len(text_controls)}
+    for ctrl_key in ("content_free_text_controls", "tokenizer_surface_controls"):
+        raw_all_ac: list[float] = []
+        raw_all_wi: list[float] = []
+        raw_full_ac: list[float] = []
+        raw_full_wi: list[float] = []
+        delta_part_ac: list[float] = []
+        delta_part_wi: list[float] = []
+        for entry in text_controls:
+            cblk = entry.get(ctrl_key)
+            if not isinstance(cblk, Mapping):
+                continue
+            fams = cblk.get("families")
+            if not isinstance(fams, Mapping):
+                continue
+            for fv in fams.values():
+                if not isinstance(fv, Mapping):
+                    continue
+                is_partial = "delta_prop_r2_above_has_notes" in fv
+                if fv.get("prop_r2") is not None:
+                    raw_all_ac.append(float(fv["prop_r2"]))
+                    if not is_partial:
+                        raw_full_ac.append(float(fv["prop_r2"]))
+                if fv.get("within_ctx_prop_r2") is not None:
+                    raw_all_wi.append(float(fv["within_ctx_prop_r2"]))
+                    if not is_partial:
+                        raw_full_wi.append(float(fv["within_ctx_prop_r2"]))
+                if is_partial:
+                    if fv.get("delta_prop_r2_above_has_notes") is not None:
+                        delta_part_ac.append(float(fv["delta_prop_r2_above_has_notes"]))
+                    if fv.get("within_ctx_delta_prop_r2_above_has_notes") is not None:
+                        delta_part_wi.append(float(fv["within_ctx_delta_prop_r2_above_has_notes"]))
+        out[ctrl_key] = {
+            "raw_all_max_across_prop_r2": max(raw_all_ac) if raw_all_ac else None,
+            "raw_all_max_within_prop_r2": max(raw_all_wi) if raw_all_wi else None,
+            "raw_full_note_max_across_prop_r2": max(raw_full_ac) if raw_full_ac else None,
+            "raw_full_note_max_within_prop_r2": max(raw_full_wi) if raw_full_wi else None,
+            "delta_above_has_notes_partial_max_across_prop_r2": max(delta_part_ac) if delta_part_ac else None,
+            "delta_above_has_notes_partial_max_within_prop_r2": max(delta_part_wi) if delta_part_wi else None,
+        }
+    return out
 
 
 def summarize_by_hte_power_regime(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
@@ -341,7 +437,7 @@ def run_laws_shard(
     if suite_name in RETIRED_CONSUMED_SEALED_SUITES and not allow_retired_regression_only:
         raise RuntimeError(
             f"Refusing to run retired consumed sealed_eval suite {suite_name!r}. "
-            "All 5 consumed suites (R1..R4, Power) are permanently retired from blind evaluation. "
+            "All 6 consumed suites (R1..R5, Power) are permanently retired from blind evaluation. "
             "Mint a fresh locked suite or pass --allow-retired-regression-only for explicit non-blind regression."
         )
     prov = capture_code_provenance()
@@ -437,10 +533,15 @@ def merge_sealed_shards(
     out_path: Path,
     *,
     predictions_dir: Path | None = None,
+    allow_retired_regression_only: bool = False,
+    require_text_controls: bool | None = None,
+    verify_against_suite_oracles: bool = True,
 ) -> dict[str, Any]:
-    """Strictly validate provenance, keys, digests, payloads, and optional `.npz` predictions before merging shards."""
+    """Strictly validate provenance, keys, digests, payloads, 1-to-1 `.npz` joins, controls, status, and roster (A60-4)."""
     all_records: list[dict[str, Any]] = []
     all_text_controls: list[dict[str, Any]] = []
+    all_artifacts_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
+    seen_artifact_files: set[str] = set()
     shards_meta: list[dict[str, Any]] = []
     starts: list[datetime] = []
     ends: list[datetime] = []
@@ -448,8 +549,14 @@ def merge_sealed_shards(
     prov_sigs: set[tuple[str, ...]] = set()
     seen_keys: set[tuple[str, str, int, str]] = set()
     study_digests: dict[tuple[str, int], str] = {}
+    blind_statuses: set[str] = set()
+    suites_seen: set[str] = set()
+    n_draws_seen: set[int] = set()
+    mil_folds_seen: set[int] = set()
     payload_errors: list[str] = []
     pred_artifacts_verified = 0
+    note_bearing_study_ids: set[str] = set()
+    saw_text_controls_field = False
 
     for sp in shard_paths:
         d = json.loads(sp.read_text(encoding="utf-8"))
@@ -459,8 +566,31 @@ def merge_sealed_shards(
             if sig not in prov_sigs:
                 prov_sigs.add(sig)
                 provs.append(shard_prov)
+
+        # Enforce and preserve blind_sealed_status across shards (A60-4)
+        bs = d.get("blind_sealed_status")
+        if bs is not None:
+            bs_str = str(bs)
+            if bs_str not in ("ACTIVE", "RETIRED_CONSUMED_NOT_BLIND"):
+                raise ValueError(f"Invalid blind_sealed_status {bs_str!r} in {sp.name}")
+            if bs_str == "RETIRED_CONSUMED_NOT_BLIND" and not allow_retired_regression_only:
+                raise ValueError(
+                    f"Refusing to merge RETIRED_CONSUMED_NOT_BLIND shard {sp.name} without allow_retired_regression_only=True"
+                )
+            blind_statuses.add(bs_str)
+        elif d.get("schema_version") is not None:
+            raise ValueError(f"Missing blind_sealed_status in schema-stamped shard {sp.name}")
+
         st_name = str(d.get("suite") or "")
+        if st_name:
+            suites_seen.add(st_name)
+        if d.get("n_draws") is not None:
+            n_draws_seen.add(int(d["n_draws"]))
+        if d.get("mil_inner_folds") is not None:
+            mil_folds_seen.add(int(d["mil_inner_folds"]))
+
         recs = d.get("records", [])
+        shard_seed = int(d.get("seed", 0))
         for r in recs:
             r_prov = r.get("code_provenance") or shard_prov
             rsig = _validate_and_sig_provenance(
@@ -470,29 +600,62 @@ def merge_sealed_shards(
                 prov_sigs.add(rsig)
                 provs.append(r_prov)
             r_suite = str(r.get("suite") or st_name)
-            rk = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)), r_suite)
+            r_seed = int(r.get("seed", shard_seed))
+            rk = (str(r["study_id"]), str(r["method"]), r_seed, r_suite)
             if rk in seen_keys:
                 raise ValueError(f"Duplicate merged shard record key {rk} in {sp.name}")
             seen_keys.add(rk)
             dig = str(r.get("input_digest") or "")
             if not dig:
                 raise ValueError(f"Missing input_digest for {rk} in {sp.name}")
-            sk = (str(r["study_id"]), int(r.get("seed", 0)))
+            sk = (str(r["study_id"]), r_seed)
             if sk in study_digests and study_digests[sk] != dig:
                 raise ValueError(f"Conflicting input_digest for {sk}: {study_digests[sk]} vs {dig} in {sp.name}")
             study_digests[sk] = dig
             payload_errors.extend(_validate_record_payload(r, context=f"{rk} in {sp.name}"))
+            # Algebraic exact invariant: R^2(y, y_hat) <= r(y, y_hat)^2 ALWAYS!
+            pr_val = r.get("prop_r")
+            pr2_val = r.get("prop_r2")
+            if pr_val is not None and pr2_val is not None:
+                if float(pr2_val) > float(pr_val) * float(pr_val) + 1e-6:
+                    payload_errors.append(
+                        f"{rk} in {sp.name}: prop_r2={float(pr2_val):.6f} exceeds prop_r^2={float(pr_val)**2:.6f}"
+                    )
+            mod_low = str(r.get("modality", "")).lower()
+            if (
+                bool(r.get("neural_text_active"))
+                or ("text" in mod_low)
+                or ("multimodal" in mod_low)
+                or (
+                    r.get("neural_fallback_reason") not in (None, "no_notes_in_study")
+                    and mod_low != "tabular_only"
+                )
+            ):
+                note_bearing_study_ids.add(str(r["study_id"]))
             all_records.append(r)
+
+        if "frozen_text_controls" in d:
+            saw_text_controls_field = True
         all_text_controls.extend(d.get("frozen_text_controls", []))
 
+        # Strict 1-to-1 artifact join & duplicate detection when predictions_dir is provided (A60-4)
+        shard_arts = d.get("prediction_artifacts", [])
         if predictions_dir is not None:
-            for art in d.get("prediction_artifacts", []):
-                npz_p = predictions_dir / str(art["file"])
-                if not npz_p.exists():
-                    raise ValueError(f"Missing prediction artifact {npz_p} referenced in {sp.name}")
-                if not verify_prediction_artifact(npz_p, str(art["prediction_sha256"])):
-                    raise ValueError(f"Prediction artifact SHA-256 verification failed for {npz_p}")
-                pred_artifacts_verified += 1
+            if len(shard_arts) != len(recs):
+                raise ValueError(
+                    f"Artifact count mismatch in {sp.name}: {len(shard_arts)} prediction_artifacts vs {len(recs)} records"
+                )
+            for art in shard_arts:
+                fname = str(art.get("file") or "")
+                if not fname:
+                    raise ValueError(f"Missing artifact filename in {sp.name}")
+                if fname in seen_artifact_files:
+                    raise ValueError(f"Duplicate prediction artifact filename {fname!r} across merged shards")
+                seen_artifact_files.add(fname)
+                ak = (str(art["study_id"]), str(art["method"]), int(art.get("seed", shard_seed)))
+                if ak in all_artifacts_by_key:
+                    raise ValueError(f"Duplicate prediction artifact key {ak} in {sp.name}")
+                all_artifacts_by_key[ak] = dict(art)
 
         if d.get("start_utc"):
             starts.append(datetime.fromisoformat(d["start_utc"]))
@@ -502,6 +665,7 @@ def merge_sealed_shards(
             {
                 "file": sp.name,
                 "suite": d.get("suite"),
+                "blind_sealed_status": bs,
                 "cuda_visible_devices": d.get("cuda_visible_devices"),
                 "worker_concurrency_slot": d.get("worker_concurrency_slot"),
                 "total_concurrent_workers_on_device": d.get("total_concurrent_workers_on_device"),
@@ -509,7 +673,7 @@ def merge_sealed_shards(
                 "end_utc": d.get("end_utc"),
                 "wall_time_sec": d.get("wall_time_sec"),
                 "n_records": len(recs),
-                "n_prediction_artifacts": len(d.get("prediction_artifacts", [])),
+                "n_prediction_artifacts": len(shard_arts),
             }
         )
 
@@ -520,10 +684,194 @@ def merge_sealed_shards(
             f"Refusing to merge shards with mixed or missing code_provenance ({len(prov_sigs)} distinct signatures); "
             "all shards in a frozen evaluation must share identical code, manifest, and encoder provenance."
         )
+    if len(blind_statuses) > 1:
+        raise ValueError(f"Refusing to merge shards with mixed blind_sealed_status values: {sorted(blind_statuses)}")
     if payload_errors:
         raise ValueError(
             f"Refusing to merge shards with {len(payload_errors)} invalid record payload(s), e.g. {payload_errors[:4]}"
         )
+
+    # Enforce frozen text controls coverage when note-bearing sealed shards are merged (A60-4)
+    enforce_controls = (
+        bool(require_text_controls)
+        if require_text_controls is not None
+        else bool(note_bearing_study_ids and (predictions_dir is not None or saw_text_controls_field))
+    )
+    if enforce_controls and note_bearing_study_ids:
+        tc_by_sid: dict[str, Mapping[str, Any]] = {}
+        for tc in all_text_controls:
+            sid_tc = str(tc.get("study_id") or "")
+            if not sid_tc or not tc.get("content_free_text_controls") or not tc.get("tokenizer_surface_controls"):
+                raise ValueError(f"Incomplete frozen_text_controls entry for study_id={sid_tc!r}")
+            tc_by_sid[sid_tc] = tc
+        missing_tc = sorted(note_bearing_study_ids - set(tc_by_sid))
+        if missing_tc:
+            raise ValueError(
+                f"Missing frozen_text_controls for {len(missing_tc)} note-bearing study(ies), e.g. {missing_tc[:4]}"
+            )
+
+    # Full 1-to-1 record <-> .npz verification + scalar/oracle score cross-checking (A60-4)
+    oracle_verified = False
+    if predictions_dir is not None:
+        if len(all_artifacts_by_key) != len(all_records):
+            raise ValueError(
+                f"Global artifact bijection mismatch: {len(all_artifacts_by_key)} unique artifacts vs {len(all_records)} records"
+            )
+        oracle_lookup: dict[tuple[str, int], tuple[Any, Any, str]] = {}
+        if verify_against_suite_oracles and len(suites_seen) == 1:
+            suite_only = next(iter(suites_seen))
+            laws_chk = _load_suite_laws_for_readonly_oracle_check(suite_only)
+            if laws_chk is not None:
+                present_sids = {str(r["study_id"]) for r in all_records}
+                draws_needed = {int(r["draw_idx"]) for r in all_records if r.get("draw_idx") is not None}
+                for law in laws_chk:
+                    lid = str(getattr(law, "law_id", ""))
+                    istr = str(getattr(law, "identification_stratum", "identifiable"))
+                    for di in sorted(draws_needed):
+                        st_o, tr_o = law.sample_draw(di)
+                        oracle_lookup[(lid, di)] = (st_o, tr_o, istr)
+                        if str(st_o.study_id) in present_sids and _study_has_ctx_notes(st_o):
+                            note_bearing_study_ids.add(str(st_o.study_id))
+        enforce_controls_post = (
+            bool(require_text_controls)
+            if require_text_controls is not None
+            else bool(note_bearing_study_ids and (predictions_dir is not None or saw_text_controls_field))
+        )
+        if enforce_controls_post and note_bearing_study_ids:
+            tc_sids_post = {
+                str(tc.get("study_id") or "")
+                for tc in all_text_controls
+                if tc.get("content_free_text_controls") and tc.get("tokenizer_surface_controls")
+            }
+            missing_tc_post = sorted(note_bearing_study_ids - tc_sids_post)
+            if missing_tc_post:
+                raise ValueError(
+                    f"Missing frozen_text_controls for {len(missing_tc_post)} note-bearing study(ies), e.g. {missing_tc_post[:4]}"
+                )
+
+        for r in all_records:
+            rk_art = (str(r["study_id"]), str(r["method"]), int(r.get("seed", 0)))
+            art = all_artifacts_by_key.get(rk_art)
+            if art is None:
+                raise ValueError(f"Record {rk_art} has no matching entry in prediction_artifacts")
+            rec_sha = str(r.get("prediction_sha256") or "")
+            art_sha = str(art.get("prediction_sha256") or "")
+            if not rec_sha or rec_sha != art_sha:
+                raise ValueError(
+                    f"Record/artifact prediction_sha256 mismatch for {rk_art}: record={rec_sha!r} vs artifact={art_sha!r}"
+                )
+            npz_p = predictions_dir / str(art["file"])
+            if not npz_p.exists():
+                raise ValueError(f"Missing prediction artifact {npz_p}")
+            pred_npz, meta_npz = _load_prediction_from_npz(npz_p)
+            if (str(meta_npz.get("study_id")), str(meta_npz.get("method"))) != (str(r["study_id"]), str(r["method"])):
+                raise ValueError(
+                    f"NPZ metadata mismatch in {npz_p.name}: got {(meta_npz.get('study_id'), meta_npz.get('method'))}, "
+                    f"expected {(r['study_id'], r['method'])}"
+                )
+            if pred_npz.digest(meta_npz["study_id"], meta_npz["method"]) != rec_sha:
+                raise ValueError(f"Prediction artifact SHA-256 verification failed for {npz_p}")
+            # Cross-check key scalars & dispersion directly against saved .npz arrays
+            ab_npz = bool(meta_npz.get("extra", {}).get("abstained", False))
+            if ab_npz != bool(r.get("abstained", False)):
+                raise ValueError(f"Abstention mismatch between record and {npz_p.name} for {rk_art}")
+            if not ab_npz:
+                for rec_k, npz_v in (
+                    ("ate_pred", float(pred_npz.ate)),
+                    ("ate_se", float(pred_npz.ate_se)),
+                    ("ate_ci_low", float(pred_npz.ate_ci_low)),
+                    ("ate_ci_high", float(pred_npz.ate_ci_high)),
+                    ("pred_cate_sd", float(np.std(pred_npz.cate))),
+                ):
+                    rv = r.get(rec_k)
+                    if rv is None or not math.isclose(float(rv), npz_v, rel_tol=1e-9, abs_tol=1e-9):
+                        raise ValueError(
+                            f"Score mismatch against {npz_p.name} for {rk_art} field {rec_k}: record={rv} vs npz={npz_v}"
+                        )
+            # Read-only oracle rescore cross-check when suite laws are available (catches ANY single-field score edit!)
+            if oracle_lookup:
+                lid_r = str(r.get("law_id") or "")
+                di_r = r.get("draw_idx")
+                if di_r is None or (lid_r, int(di_r)) not in oracle_lookup:
+                    raise ValueError(
+                        f"Record {rk_art} has missing or unknown (law_id={lid_r!r}, draw_idx={di_r!r}) "
+                        "for suite oracle rescore cross-check"
+                    )
+                st_o, tr_o, istr_o = oracle_lookup[(lid_r, int(di_r))]
+                if str(st_o.study_id) != str(r["study_id"]):
+                    raise ValueError(
+                        f"Oracle study_id mismatch for {rk_art}: record={r['study_id']!r} vs suite={st_o.study_id!r}"
+                    )
+                fresh_rec = _sanitize_json(
+                    _extract_record(
+                        st_o,
+                        pred_npz,
+                        tr_o,
+                        method_name=str(r["method"]),
+                        runtime_sec=float(r.get("runtime_sec") or 0.0),
+                        peak_vram_gib=r.get("peak_vram_gib"),
+                        identification_stratum=istr_o,
+                    )
+                )
+                for chk_k in (
+                    "input_digest",
+                    "ate_true_pop",
+                    "ate_true_query",
+                    "ate_pred",
+                    "ate_bias_pop",
+                    "ate_abs_err_pop",
+                    "ate_se",
+                    "ate_ci_low",
+                    "ate_ci_high",
+                    "ate_cov_pop",
+                    "ate_cov_query",
+                    "prop_r",
+                    "prop_r2",
+                    "pehe",
+                    "flat_pehe",
+                    "ite_r",
+                    "pred_cate_sd",
+                    "true_cate_sd",
+                    "cate_cal_slope",
+                ):
+                    fv = fresh_rec.get(chk_k)
+                    rv = r.get(chk_k)
+                    if fv is None and rv is None:
+                        continue
+                    if isinstance(fv, (int, float)) and isinstance(rv, (int, float)):
+                        if not math.isclose(float(fv), float(rv), rel_tol=1e-9, abs_tol=1e-9):
+                            raise ValueError(
+                                f"Oracle score mismatch for {rk_art} field {chk_k}: record={rv} vs recomputed={fv}"
+                            )
+                    elif fv != rv:
+                        raise ValueError(
+                            f"Oracle field mismatch for {rk_art} field {chk_k}: record={rv!r} vs recomputed={fv!r}"
+                        )
+                oracle_verified = True
+            pred_artifacts_verified += 1
+
+    # Canonical suite roster completeness classification (status="complete" vs "custom_subset")
+    n_canonical_expected: int | None = None
+    roster_complete = False
+    if len(suites_seen) == 1 and len(n_draws_seen) == 1:
+        suite_only = next(iter(suites_seen))
+        nd_only = next(iter(n_draws_seen))
+        laws_roster = _load_suite_laws_for_readonly_oracle_check(suite_only)
+        if laws_roster is not None:
+            m_in_only = next(iter(mil_folds_seen)) if len(mil_folds_seen) == 1 else 3
+            exp_keys: set[tuple[str, str, int, str]] = set()
+            for law in laws_roster:
+                for di in range(nd_only):
+                    st_r, _ = law.sample_draw(di)
+                    for v_r in _planned_variants_for_study(_study_has_ctx_notes(st_r)):
+                        exp_keys.add(
+                            (st_r.study_id, _method_name_for_variant(v_r, mil_inner_folds=m_in_only), 0, suite_only)
+                        )
+            n_canonical_expected = len(exp_keys)
+            roster_complete = bool(seen_keys == exp_keys)
+
+    merged_status = "complete" if roster_complete else "custom_subset"
+    merged_blind_status = next(iter(blind_statuses)) if blind_statuses else None
     sum_shard_wall_sec = round(sum(float(s.get("wall_time_sec") or 0.0) for s in shards_meta), 2)
     calendar_wall_sec = (
         round((max(ends) - min(starts)).total_seconds(), 2) if (starts and ends) else None
@@ -532,8 +880,13 @@ def merge_sealed_shards(
         {
             "schema_version": "auditable_sealed_eval_merged_v2",
             "plan_version": _STANDARD_PLAN_VERSION,
+            "status": merged_status,
+            "roster_complete": bool(roster_complete),
+            "n_canonical_suite_expected": n_canonical_expected,
+            "blind_sealed_status": merged_blind_status,
             "provenance_verified": True,
             "payloads_verified": True,
+            "oracle_rescore_verified": bool(oracle_verified),
             "prediction_artifacts_verified": int(pred_artifacts_verified),
             "run_start_utc": min(starts).isoformat() if starts else None,
             "run_end_utc": max(ends).isoformat() if ends else None,
@@ -545,6 +898,7 @@ def merge_sealed_shards(
             ),
             "code_provenance": provs[0],
             "shards": shards_meta,
+            "frozen_text_controls_summary": summarize_frozen_text_controls(all_text_controls),
             "frozen_text_controls": all_text_controls,
             "hte_power_regime_summary": summarize_by_hte_power_regime(all_records),
             "n_records": len(all_records),

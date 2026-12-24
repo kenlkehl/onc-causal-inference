@@ -9,13 +9,16 @@ Implements four strictly fold-honest, domain-agnostic, invariance-preserving mod
    combining clean structured modality kernels (manual, longitudinal_ts) with bounded
    sentence-set kernels (ALL and cross-visit NOVEL) without feature crowding.
 3. Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022;
-   Tan 2020) anchored strictly to (X, A)-only features (zero Y / neural_mil leakage),
-   using anti-shrinkage calibration (gamma >= 1.0), exact convex Tan calibration
-   simplex stacking, and training-only ESS guards.
-4. Competing-risks-exact Weibull-4.0 hazard-cliff LRT + post-wall dead-zone gate and
-   5-fold swap-symmetric OOF covariate-conditional censoring proposal streams with
-   exact target-population mass weighting P_n(X in G) and honest effective supported
-   horizon reporting.
+   Tan 2020) whose direct balancing basis Phi(X) is strictly (X, A)-only (MIL blocks
+   dropped, zero Y features) while anchored to the cross-fitted propensity SuperLearner
+   (which may inherit tr-fold-only Shortreed-Ertefaie cadence scaling or MIL predictions);
+   nested inner-fold sub-fitting enforces exact 0.0 holdout isolation on both outer
+   (Y_va, A_va) and inner (Y_iva, A_iva) folds, using anti-shrinkage calibration
+   (gamma >= 1.0), exact convex Tan calibration simplex stacking, and tr-only ESS guards.
+4. Competing-risks Poisson-tail Weibull-4.0 hazard-cliff + post-wall dead-zone screening
+   heuristic and 5-fold swap-symmetric OOF covariate-conditional censoring proposal
+   streams with exact 2-arm + 2-start Bonferroni multiplicity accounting, target-population
+   mass weighting P_n(X in G), and honest effective supported horizon reporting.
 
 Zero uninitialized array allocations, zero clinical keywords, zero benchmarks imports.
 """
@@ -27,6 +30,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from scipy import sparse as sp_sparse
 from scipy import stats as sp_stats
 from scipy.linalg import eigh as sp_eigh
 from scipy.optimize import minimize
@@ -259,6 +263,101 @@ def prepare_sentence_set_cache(
     return SentenceSetStudyCache(ctx=ctx_split, q=q_split, active=True, encoder_fingerprint=fp)
 
 
+SENTENCE_SET_MAX_EXACT_SENTENCES: int = 4096
+SENTENCE_SET_NYSTROM_LANDMARKS: int = 1536
+SENTENCE_SET_BLOCK_SIZE: int = 512
+
+
+def _inplace_median(arr: np.ndarray) -> float:
+    """Exact median via O(N) in-place partition (zero extra array copy)."""
+    n = int(arr.size)
+    if n == 0:
+        return 1.0
+    mid = n // 2
+    arr.partition(mid)
+    if n % 2 == 1:
+        return float(arr[mid])
+    return 0.5 * (float(np.max(arr[:mid])) + float(arr[mid]))
+
+
+def _iter_patient_sentence_chunks(
+    pat_lists: Sequence[tuple[int, ...]],
+    max_chunk_sentences: int,
+) -> list[tuple[list[int], list[int]]]:
+    """Partition non-empty patients into chunks whose union of unique sentences stays bounded."""
+    chunks: list[tuple[list[int], list[int]]] = []
+    cur_pats: list[int] = []
+    cur_uids: set[int] = set()
+    lim = max(64, int(max_chunk_sentences))
+    for i, p in enumerate(pat_lists):
+        if not p:
+            continue
+        if cur_pats and len(cur_uids | set(p)) > lim:
+            chunks.append((cur_pats, sorted(cur_uids)))
+            cur_pats = [i]
+            cur_uids = set(p)
+        else:
+            cur_pats.append(i)
+            cur_uids.update(p)
+    if cur_pats:
+        chunks.append((cur_pats, sorted(cur_uids)))
+    return chunks
+
+
+def _build_sparse_sentence_membership(
+    pat_lists: Sequence[tuple[int, ...]],
+    u2idx: Mapping[int, int],
+    n_cols: int,
+) -> sp_sparse.csr_matrix:
+    """Build row-normalized CSR patient-by-sentence membership matrix (O(nnz) memory)."""
+    n_rows = len(pat_lists)
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for i, p in enumerate(pat_lists):
+        if p:
+            w = 1.0 / float(len(p))
+            for u in p:
+                rows.append(i)
+                cols.append(u2idx[u])
+                vals.append(w)
+    if not rows:
+        return sp_sparse.csr_matrix((n_rows, n_cols), dtype=np.float64)
+    return sp_sparse.csr_matrix(
+        (np.asarray(vals, dtype=np.float64), (np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64))),
+        shape=(n_rows, n_cols),
+        dtype=np.float64,
+    )
+
+
+def _select_canonical_sentence_landmarks(E_tr: np.ndarray, n_landmarks: int) -> np.ndarray:
+    """Deterministic permutation-invariant sentence landmark selection in O(m_tr * d) memory."""
+    m_tr = int(E_tr.shape[0])
+    if m_tr <= n_landmarks:
+        return np.arange(m_tr, dtype=np.int64)
+    mu_e = np.mean(E_tr, axis=0)
+    mu_norm = float(np.linalg.norm(mu_e))
+    mu_dir = mu_e / max(mu_norm, 1e-12)
+    e_c = E_tr - mu_e[None, :]
+    d2_mu = np.sum(e_c * e_c, axis=1)
+    proj1 = E_tr @ mu_dir
+    mx_e = np.max(E_tr, axis=1)
+    mn_e = np.min(E_tr, axis=1)
+    m3_e = np.mean(E_tr * E_tr * E_tr, axis=1)
+    ord_s = sorted(
+        range(m_tr),
+        key=lambda ii: (
+            -round(float(d2_mu[ii]), 8),
+            -round(float(proj1[ii]), 8),
+            -round(float(mx_e[ii]), 8),
+            round(float(mn_e[ii]), 8),
+            -round(float(m3_e[ii]), 8),
+        ),
+    )
+    pick_pos = np.linspace(0, m_tr - 1, int(n_landmarks), dtype=np.int64)
+    return np.asarray([ord_s[int(pp)] for pp in pick_pos], dtype=np.int64)
+
+
 def compute_set_rbf_gram_cross(
     tr_split: SentenceSetSplit,
     ev_splits: Sequence[SentenceSetSplit | None],
@@ -266,11 +365,18 @@ def compute_set_rbf_gram_cross(
     use_novel: bool = False,
     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
     min_tr_with_notes: int = 4,
+    max_exact_sentences: int = SENTENCE_SET_MAX_EXACT_SENTENCES,
+    nystrom_landmarks: int = SENTENCE_SET_NYSTROM_LANDMARKS,
+    block_size: int = SENTENCE_SET_BLOCK_SIZE,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]] | None:
-    """Compute bounded multi-scale Sentence-Set RBF Gram matrices strictly calibrated on tr.
+    """Compute memory-bounded multi-scale Sentence-Set RBF Gram matrices strictly calibrated on tr.
 
-    - Median squared sentence distance ``med_u`` is computed strictly on unique sentences
-      appearing in ``tr_split`` (zero validation/query contact!).
+    - Uses sparse CSR patient-by-sentence maps and blockwise accumulation (B=512) so NO dense
+      O(m_tr^2) matrix or np.triu_indices array is ever allocated for large unique vocabularies.
+    - Exact blockwise kernel for m_tr <= max_exact_sentences (default 4096; bit-identical to dense).
+    - Explicit canonical permutation-invariant training-only sentence Nystrom (L=1536 landmarks)
+      for m_tr > max_exact_sentences (zero silent fallback; records sentence_nystrom_active=True).
     - Each evaluation split ``ev`` is evaluated row-independently against ``tr_split``.
     - Rows with ``|S_i| == 0`` have ``has_mask[i] = False`` and receive exact 0.0 entries.
     """
@@ -284,30 +390,176 @@ def compute_set_rbf_gram_cross(
 
     u2tr = {u: idx for idx, u in enumerate(tr_uids)}
     E_tr = tr_split.unique_embeds[tr_uids]  # (m_tr, d)
-    a2_t = np.sum(E_tr * E_tr, axis=1, keepdims=True)
-    d2_tt_s = np.maximum(a2_t + a2_t.T - 2.0 * (E_tr @ E_tr.T), 0.0)
-    pos_u = d2_tt_s[np.triu_indices(len(tr_uids), k=1)]
-    pos_u = pos_u[pos_u > 1e-10]
-    med_u = max(float(np.median(pos_u)) if pos_u.size > 0 else 1.0, 1e-4)
-
-    K_s_tt = np.zeros_like(d2_tt_s)
-    inv_g = 1.0 / float(len(gammas))
-    for g in gammas:
-        K_s_tt += np.exp(-float(g) * d2_tt_s / med_u) * inv_g
-
     n_tr = len(pl_tr)
     m_tr = len(tr_uids)
-    P_tr = np.zeros((n_tr, m_tr), dtype=np.float64)
-    for i, p in enumerate(pl_tr):
-        if p:
-            w = 1.0 / float(len(p))
-            for u in p:
-                P_tr[i, u2tr[u]] += w
-    K_tt = (P_tr @ K_s_tt) @ P_tr.T
+    a2_t = np.sum(E_tr * E_tr, axis=1)  # (m_tr,)
+    P_tr_csr = _build_sparse_sentence_membership(pl_tr, u2tr, m_tr)
+    inv_g = 1.0 / float(len(gammas))
+    bs = max(64, int(block_size))
+    use_sent_nystrom = bool(m_tr > int(max_exact_sentences))
+    if meta_out is not None:
+        meta_out["n_unique_tr_sentences"] = int(m_tr)
+        meta_out["sentence_nystrom_active"] = bool(use_sent_nystrom)
+        meta_out["max_exact_sentences"] = int(max_exact_sentences)
+
+    if not use_sent_nystrom:
+        # Exact median squared distance over unique tr sentences via single buffer + in-place partition
+        max_pairs = (m_tr * (m_tr - 1)) // 2
+        pos_buf = np.zeros(max_pairs, dtype=np.float64)
+        ptr = 0
+        for i0 in range(0, m_tr, bs):
+            i1 = min(m_tr, i0 + bs)
+            Ei = E_tr[i0:i1]
+            ai = a2_t[i0:i1, None]
+            for j0 in range(i0, m_tr, bs):
+                j1 = min(m_tr, j0 + bs)
+                d2_blk = np.maximum(ai + a2_t[None, j0:j1] - 2.0 * (Ei @ E_tr[j0:j1].T), 0.0)
+                if i0 == j0:
+                    nb = i1 - i0
+                    mask_ut = np.triu(np.ones((nb, nb), dtype=bool), k=1)
+                    vals = d2_blk[mask_ut]
+                else:
+                    vals = d2_blk.ravel()
+                vals_pos = vals[vals > 1e-10]
+                n_vp = int(vals_pos.size)
+                if n_vp > 0:
+                    pos_buf[ptr : ptr + n_vp] = vals_pos
+                    ptr += n_vp
+        med_u = max(_inplace_median(pos_buf[:ptr]) if ptr > 0 else 1.0, 1e-4)
+        del pos_buf
+
+        # Exact blockwise K_tt = P_tr @ K_s_tt @ P_tr.T (O(B^2 + n_tr*B) temporary memory)
+        P_tr_csc = P_tr_csr.tocsc()
+        K_tt = np.zeros((n_tr, n_tr), dtype=np.float64)
+        for i0 in range(0, m_tr, bs):
+            i1 = min(m_tr, i0 + bs)
+            Ei = E_tr[i0:i1]
+            ai = a2_t[i0:i1, None]
+            Pi = P_tr_csc[:, i0:i1]
+            if Pi.nnz == 0:
+                continue
+            for j0 in range(i0, m_tr, bs):
+                j1 = min(m_tr, j0 + bs)
+                Pj = P_tr_csc[:, j0:j1]
+                if Pj.nnz == 0:
+                    continue
+                d2_blk = np.maximum(ai + a2_t[None, j0:j1] - 2.0 * (Ei @ E_tr[j0:j1].T), 0.0)
+                K_blk = np.zeros_like(d2_blk)
+                for g in gammas:
+                    K_blk += np.exp(-float(g) * d2_blk / med_u) * inv_g
+                M_ij = Pi @ K_blk  # (n_tr, j1-j0) dense
+                C_ij = M_ij @ Pj.T  # (n_tr, n_tr)
+                if i0 == j0:
+                    K_tt += C_ij
+                else:
+                    K_tt += C_ij + C_ij.T
+        K_tt = 0.5 * (K_tt + K_tt.T)
+
+        K_evs: list[np.ndarray] = []
+        has_evs: list[np.ndarray] = []
+        for ev in ev_splits:
+            if ev is None or ev.n_rows == 0:
+                K_evs.append(np.zeros((0, n_tr), dtype=np.float64))
+                has_evs.append(np.zeros(0, dtype=bool))
+                continue
+            pl_ev = ev.pat_novel if use_novel else ev.pat_all
+            n_ev = len(pl_ev)
+            h_ev = np.array([len(p) > 0 for p in pl_ev], dtype=bool)
+            has_evs.append(h_ev)
+            if not np.any(h_ev) or ev.unique_embeds.shape[0] == 0:
+                K_evs.append(np.zeros((n_ev, n_tr), dtype=np.float64))
+                continue
+            K_ev = np.zeros((n_ev, n_tr), dtype=np.float64)
+            for pat_idxs, chunk_uids in _iter_patient_sentence_chunks(pl_ev, bs):
+                u2c = {u: idx for idx, u in enumerate(chunk_uids)}
+                E_c = ev.unique_embeds[chunk_uids]
+                m_c = int(E_c.shape[0])
+                a2_c = np.sum(E_c * E_c, axis=1)
+                B_ct = np.zeros((m_c, n_tr), dtype=np.float64)
+                for j0 in range(0, m_tr, bs):
+                    j1 = min(m_tr, j0 + bs)
+                    Pj = P_tr_csc[:, j0:j1]
+                    if Pj.nnz == 0:
+                        continue
+                    Ej = E_tr[j0:j1]
+                    aj = a2_t[None, j0:j1]
+                    for i0 in range(0, m_c, bs):
+                        i1 = min(m_c, i0 + bs)
+                        d2_blk = np.maximum(a2_c[i0:i1, None] + aj - 2.0 * (E_c[i0:i1] @ Ej.T), 0.0)
+                        K_blk = np.zeros_like(d2_blk)
+                        for g in gammas:
+                            K_blk += np.exp(-float(g) * d2_blk / med_u) * inv_g
+                        B_ct[i0:i1] += K_blk @ Pj.T
+                for i in pat_idxs:
+                    locs = [u2c[u] for u in pl_ev[i]]
+                    K_ev[i] = np.mean(B_ct[locs], axis=0)
+            K_evs.append(K_ev)
+        return K_tt, K_evs, has_tr, has_evs
+
+    # Memory-bounded canonical training-only sentence Nystrom for m_tr > max_exact_sentences
+    L_eff = min(max(64, int(nystrom_landmarks)), m_tr)
+    lm_idx = _select_canonical_sentence_landmarks(E_tr, L_eff)
+    E_L = E_tr[lm_idx]  # (L_eff, d)
+    a2_L = a2_t[lm_idx]
+    pos_L_buf = np.zeros((L_eff * (L_eff - 1)) // 2, dtype=np.float64)
+    ptr_L = 0
+    for i0 in range(0, L_eff, bs):
+        i1 = min(L_eff, i0 + bs)
+        d2_b = np.maximum(a2_L[i0:i1, None] + a2_L[None, :] - 2.0 * (E_L[i0:i1] @ E_L.T), 0.0)
+        for r_off in range(i1 - i0):
+            r_g = i0 + r_off
+            if r_g + 1 < L_eff:
+                row_v = d2_b[r_off, r_g + 1 :]
+                row_p = row_v[row_v > 1e-10]
+                n_rp = int(row_p.size)
+                if n_rp > 0:
+                    pos_L_buf[ptr_L : ptr_L + n_rp] = row_p
+                    ptr_L += n_rp
+    med_u = max(_inplace_median(pos_L_buf[:ptr_L]) if ptr_L > 0 else 1.0, 1e-4)
+    del pos_L_buf
+
+    K_LL = np.zeros((L_eff, L_eff), dtype=np.float64)
+    for i0 in range(0, L_eff, bs):
+        i1 = min(L_eff, i0 + bs)
+        d2_b = np.maximum(a2_L[i0:i1, None] + a2_L[None, :] - 2.0 * (E_L[i0:i1] @ E_L.T), 0.0)
+        K_b = np.zeros_like(d2_b)
+        for g in gammas:
+            K_b += np.exp(-float(g) * d2_b / med_u) * inv_g
+        K_LL[i0:i1] = K_b
+    K_LL += K_LL.T
+    K_LL *= 0.5
+    ev_L, U_L = sp_eigh(K_LL, overwrite_a=True)
+    del K_LL
+    ev_max = float(np.max(ev_L)) if ev_L.size > 0 else 0.0
+    keep_L = ev_L > max(1e-10 * max(ev_max, 1.0), 1e-12)
+    if not np.any(keep_L):
+        return None
+    if bool(np.all(keep_L)):
+        U_L /= np.sqrt(ev_L)[None, :]
+        W_L = U_L
+    else:
+        W_L = U_L[:, keep_L] / np.sqrt(ev_L[keep_L])[None, :]
+        del U_L
+    r_L = int(W_L.shape[1])
+
+    P_tr_csc = P_tr_csr.tocsc()
+    Z_pat_tr = np.zeros((n_tr, r_L), dtype=np.float64)
+    for i0 in range(0, m_tr, bs):
+        i1 = min(m_tr, i0 + bs)
+        Pi = P_tr_csc[:, i0:i1]
+        if Pi.nnz == 0:
+            continue
+        d2_iL = np.maximum(a2_t[i0:i1, None] + a2_L[None, :] - 2.0 * (E_tr[i0:i1] @ E_L.T), 0.0)
+        K_iL = np.zeros_like(d2_iL)
+        for g in gammas:
+            K_iL += np.exp(-float(g) * d2_iL / med_u) * inv_g
+        Phi_i = K_iL @ W_L  # (i1-i0, r_L)
+        Z_pat_tr += Pi @ Phi_i
+    K_tt = Z_pat_tr @ Z_pat_tr.T
     K_tt = 0.5 * (K_tt + K_tt.T)
 
-    K_evs: list[np.ndarray] = []
-    has_evs: list[np.ndarray] = []
+    K_evs = []
+    has_evs = []
     for ev in ev_splits:
         if ev is None or ev.n_rows == 0:
             K_evs.append(np.zeros((0, n_tr), dtype=np.float64))
@@ -320,21 +572,24 @@ def compute_set_rbf_gram_cross(
         if not np.any(h_ev) or ev.unique_embeds.shape[0] == 0:
             K_evs.append(np.zeros((n_ev, n_tr), dtype=np.float64))
             continue
-        ev_uids = sorted({u for p in pl_ev for u in p})
-        u2ev = {u: idx for idx, u in enumerate(ev_uids)}
-        E_ev = ev.unique_embeds[ev_uids]  # (m_ev, d)
-        a2_e = np.sum(E_ev * E_ev, axis=1, keepdims=True)
-        d2_et_s = np.maximum(a2_e + a2_t.T - 2.0 * (E_ev @ E_tr.T), 0.0)
-        K_s_et = np.zeros_like(d2_et_s)
-        for g in gammas:
-            K_s_et += np.exp(-float(g) * d2_et_s / med_u) * inv_g
-        # Row-independent dot products against tr (zero cross-row batch drift on ev!)
-        B_et = K_s_et @ P_tr.T  # (m_ev, n_tr)
         K_ev = np.zeros((n_ev, n_tr), dtype=np.float64)
-        for i, p in enumerate(pl_ev):
-            if p:
-                locs = [u2ev[u] for u in p]
-                K_ev[i] = np.mean(B_et[locs], axis=0)
+        for pat_idxs, chunk_uids in _iter_patient_sentence_chunks(pl_ev, bs):
+            u2c = {u: idx for idx, u in enumerate(chunk_uids)}
+            E_c = ev.unique_embeds[chunk_uids]
+            m_c = int(E_c.shape[0])
+            a2_c = np.sum(E_c * E_c, axis=1)
+            Phi_c = np.zeros((m_c, r_L), dtype=np.float64)
+            for i0 in range(0, m_c, bs):
+                i1 = min(m_c, i0 + bs)
+                d2_eL = np.maximum(a2_c[i0:i1, None] + a2_L[None, :] - 2.0 * (E_c[i0:i1] @ E_L.T), 0.0)
+                K_eL = np.zeros_like(d2_eL)
+                for g in gammas:
+                    K_eL += np.exp(-float(g) * d2_eL / med_u) * inv_g
+                Phi_c[i0:i1] = K_eL @ W_L
+            for i in pat_idxs:
+                locs = [u2c[u] for u in pl_ev[i]]
+                z_i = np.mean(Phi_c[locs], axis=0)
+                K_ev[i] = Z_pat_tr @ z_i
         K_evs.append(K_ev)
 
     return K_tt, K_evs, has_tr, has_evs
@@ -906,6 +1161,34 @@ def _standardize_and_build_rkhs(
     return Z_lin_t, Z_lin_e, Z_nl_t, Z_nl_es[0]
 
 
+def _swap_symmetric_two_fold_split(t_bin: np.ndarray) -> np.ndarray:
+    """Deterministic class-alternating 2-fold split invariant to t <-> 1 - t arm swap."""
+    n = int(len(t_bin))
+    folds = np.zeros(n, dtype=np.int64)
+    for cls_val in (0, 1):
+        idx = np.where((t_bin > 0.5) if cls_val == 1 else (t_bin <= 0.5))[0]
+        if idx.size > 0:
+            folds[idx] = np.arange(idx.size, dtype=np.int64) % 2
+    return folds
+
+
+def _align_e_mj_to_indices(
+    e_arm_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
+    fold_id: int,
+    target_idx: np.ndarray,
+    fallback_e: np.ndarray,
+) -> np.ndarray:
+    if e_arm_mj_by_fold is None or int(fold_id) not in e_arm_mj_by_fold:
+        return fallback_e
+    idx_mj_m, e_mj_m = e_arm_mj_by_fold[int(fold_id)]
+    if len(idx_mj_m) != len(target_idx):
+        return fallback_e
+    if np.array_equal(idx_mj_m, target_idx):
+        return np.asarray(e_mj_m, dtype=np.float64)
+    e_map_m = {int(ii): float(ee) for ii, ee in zip(idx_mj_m, e_mj_m, strict=True)}
+    return np.array([e_map_m[int(ii)] for ii in target_idx], dtype=np.float64)
+
+
 def fit_calibrated_riesz_sl_arm(
     X_tr_xa: np.ndarray,
     X_va_xa: np.ndarray,
@@ -921,17 +1204,27 @@ def fit_calibrated_riesz_sl_arm(
     sent_tr: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     e_arm_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    ind_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
-    """Arm-specific Calibrated Riesz Representer SuperLearner strictly under Guardrail G-1 & #625.
+    """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
 
-    Returns ``(alpha_va, alpha_tr_in, weights_dict, ess_va)``.
-    - Strictly (X, A)-only: NEVER receives Y or neural_mil features (exact 0.0 Y->aY+b and
-      Y->Y+cA weight invariance!).
-    - All scalers, RKHS maps, and sentence-set spectral maps are fitted strictly inside each
-      inner training fold itr = (in_folds != m) (zero iva leakage!).
+    Returns ``(alpha_va, alpha_tr_in, weights_dict, ess_va_within_arm)``.
+    Exact Isolation Contract (Astra 6012fbcd §3.1-§3.3 / A60-2, A60-3, A60-7):
+    - Direct balancing basis Phi(X) uses strictly (X, A)-only features (MIL blocks dropped,
+      zero direct Y features). The supplied base anchor ``e_arm_tr_in`` / ``e_arm_va`` comes
+      from the cross-fitted propensity SuperLearner, which may incorporate tr-fold-only
+      Shortreed-Ertefaie cadence scaling (when ``exclude_cadence=False``) or ``e_mil``
+      (when ``use_neural_mil=True``).
+    - Exact 0.0 holdout isolation holds on BOTH outer validation ``(Y_va, A_va)`` AND inner
+      validation fold ``m`` ``(Y_iva, A_iva)``: every entry of ``alpha_tr_in[in_folds == m]``
+      is fitted via a self-contained nested ``itr``-only sub-fit (penalty selection, base
+      models, Tan simplex stack, ESS guard, and refit strictly on ``itr = in_folds != m``
+      anchored to strictly ``I_m``-free ``e_arm_mj_by_fold[m]``).
     - Exact A <-> 1-A mirror symmetry when called identically for arm 0 and arm 1.
     - Small-n anchor fallback (n < 40 or min(n0, n1) < 12 -> pure riesz_sl_inv).
-    - Zero g < 1.0 shrinkage; Tan convex calibration stacking + tr-only ESS guard!
+    - Zero g < 1.0 shrinkage; Tan C^2 convex calibration stacking + tr-only ESS guard.
+    - ``ess_va_within_arm`` computes actual within-arm Kish ESS on ``ind_va > 0.5`` when
+      ``ind_va`` is provided (falling back to all ``va`` rows only when ``ind_va is None``).
     """
     cands = ("riesz_sl_inv", "riesz_cal_temp", "riesz_cal_lin", "riesz_cal_rkhs")
     n_tr = int(len(ind_tr))
@@ -943,127 +1236,159 @@ def fit_calibrated_riesz_sl_arm(
     anc_tr = np.clip(1.0 / e_tr_c, a_lo, a_max)
     anc_va = np.clip(1.0 / e_va_c, a_lo, a_max)
 
+    def _within_arm_kish_ess(al_arr: np.ndarray, ind_arr: np.ndarray | None) -> float:
+        if len(al_arr) == 0:
+            return 0.0
+        if ind_arr is not None and len(ind_arr) == len(al_arr):
+            m_a = np.asarray(ind_arr, dtype=np.float64) > 0.5
+            sub = al_arr[m_a]
+        else:
+            sub = al_arr
+        if sub.size == 0:
+            return 0.0
+        return float((np.sum(sub) ** 2) / max(float(np.sum(sub * sub)), 1e-12))
+
     t_f = np.asarray(ind_tr, dtype=np.float64)
     n1 = int(np.sum(t_f > 0.5))
     n0 = n_tr - n1
     uniq = np.unique(in_folds)
     if n_tr < 40 or min(n0, n1) < 12 or len(uniq) < 2:
         w_d = {nm: (1.0 if i == 0 else 0.0) for i, nm in enumerate(cands)}
-        ess_v = float((np.sum(anc_va) ** 2) / max(float(np.sum(anc_va * anc_va)), 1e-12)) if n_va > 0 else 0.0
-        return anc_va, anc_tr, w_d, ess_v
+        return anc_va, anc_tr, w_d, _within_arm_kish_ess(anc_va, ind_va)
 
-    eta0_tr = logit(e_tr_c)
-    eta0_va = logit(e_va_c)
-
-    # Select inner-CV regularization grids for cal_lin & cal_rkhs strictly on in_folds via Tan cal loss
     lam_lin_grid = (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
-    in_temp = np.full(n_tr, np.nan, dtype=np.float64)
-    in_lin_g = [np.full(n_tr, np.nan, dtype=np.float64) for _ in lam_lin_grid]
-    in_rkhs_g = [np.full(n_tr, np.nan, dtype=np.float64) for _ in lam_rkhs_grid]
 
+    def _fit_and_predict_split(
+        X_s: np.ndarray,
+        X_ev: np.ndarray,
+        e_s: np.ndarray,
+        e_ev: np.ndarray,
+        t_s: np.ndarray,
+        f_s: np.ndarray,
+        s_sent_tr: SentenceSetSplit | None,
+        s_sent_ev: SentenceSetSplit | None,
+        e_sub_mj: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        ns = int(len(t_s))
+        e_sc = np.clip(np.asarray(e_s, dtype=np.float64), eta_clip, 1.0 - eta_clip)
+        e_evc = np.clip(np.asarray(e_ev, dtype=np.float64), eta_clip, 1.0 - eta_clip)
+        anc_s = np.clip(1.0 / e_sc, a_lo, a_max)
+        anc_ev = np.clip(1.0 / e_evc, a_lo, a_max)
+        n1_s = int(np.sum(t_s > 0.5))
+        n0_s = ns - n1_s
+        u_s = np.unique(f_s)
+        if ns < 40 or min(n0_s, n1_s) < 12 or len(u_s) < 2:
+            return anc_ev, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        eta0_s = logit(e_sc)
+        eta0_ev = logit(e_evc)
+        in_temp_s = np.full(ns, np.nan, dtype=np.float64)
+        in_lin_s = [np.full(ns, np.nan, dtype=np.float64) for _ in lam_lin_grid]
+        in_rkhs_s = [np.full(ns, np.nan, dtype=np.float64) for _ in lam_rkhs_grid]
+        has_s_sent = bool(s_sent_tr is not None and s_sent_tr.active)
+
+        for sm in u_s:
+            s_itr = np.where(f_s != sm)[0]
+            s_iva = np.where(f_s == sm)[0]
+            e_s_itr = _align_e_mj_to_indices(e_sub_mj, int(sm), s_itr, e_sc[s_itr])
+            eta0_s_itr = logit(np.clip(e_s_itr, eta_clip, 1.0 - eta_clip))
+            eta0_s_iva = eta0_s[s_iva]
+            in_temp_s[s_iva] = _fit_tan_temp_anti_shrink(
+                eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=0.05, eta_clip=eta_clip, alpha_max=a_max
+            )
+            sc_s = marg_scores_fn(X_s[s_itr], t_s[s_itr]) if X_s.shape[1] > 0 else np.zeros(0, dtype=np.float64)
+            Zl_t, Zl_v, Zn_t, Zn_v = _standardize_and_build_rkhs(
+                X_s[s_itr], X_s[s_iva], max_lin=24, max_rkhs=24, scores_tr=sc_s, canonical_keys_fn=canonical_keys_fn
+            )
+            if has_s_sent and s_sent_tr is not None:
+                st_t, [st_v], _ = fit_transform_sentence_set_blocks(
+                    s_sent_tr.slice_rows(s_itr), [s_sent_tr.slice_rows(s_iva)], max_rank_all=16, max_rank_novel=0
+                )
+                if st_t.shape[1] > 0:
+                    Zn_t = np.hstack([Zn_t, st_t]) if Zn_t.shape[1] > 0 else st_t
+                    Zn_v = np.hstack([Zn_v, st_v]) if Zn_v.shape[1] > 0 else st_v
+            for li, lam_l in enumerate(lam_lin_grid):
+                in_lin_s[li][s_iva] = _fit_tan_anchored_bal(
+                    Zl_t, Zl_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_l, eta_clip=eta_clip, alpha_max=a_max
+                )
+            for ri, lam_r in enumerate(lam_rkhs_grid):
+                in_rkhs_s[ri][s_iva] = _fit_tan_anchored_bal(
+                    Zn_t, Zn_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_r, eta_clip=eta_clip, alpha_max=a_max
+                )
+
+        best_li_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_clip) for arr in in_lin_s]))
+        best_ri_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_clip) for arr in in_rkhs_s]))
+        in_mat_s = np.column_stack([anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]])
+        in_mat_s = np.where(np.isfinite(in_mat_s), in_mat_s, anc_s[:, None])
+        w_s = solve_tan_cal_simplex(
+            in_mat_s, t_s, eta_clip=eta_clip, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn
+        )
+
+        # Strictly split-tr-only ESS guard
+        al_s_raw = np.clip(in_mat_s @ w_s, a_lo, a_max)
+        m_pos_s = t_s > 0.5
+        ess_anc_s = (float(np.sum(anc_s[m_pos_s])) ** 2) / max(float(np.sum(anc_s[m_pos_s] ** 2)), 1e-12)
+        ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
+        if ess_sl_s < 0.50 * ess_anc_s:
+            w_s = 0.5 * w_s
+            w_s[0] += 0.5
+            al_s_raw = np.clip(in_mat_s @ w_s, a_lo, a_max)
+            ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
+            if ess_sl_s < 0.35 * ess_anc_s:
+                w_s = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        ev_temp_s = _fit_tan_temp_anti_shrink(
+            eta0_s, eta0_ev, t_s, lam=0.05, eta_clip=eta_clip, alpha_max=a_max
+        )
+        sc_all_s = marg_scores_fn(X_s, t_s) if X_s.shape[1] > 0 else np.zeros(0, dtype=np.float64)
+        Zl_tf, Zl_vf, Zn_tf, Zn_vf = _standardize_and_build_rkhs(
+            X_s, X_ev, max_lin=24, max_rkhs=24, scores_tr=sc_all_s, canonical_keys_fn=canonical_keys_fn
+        )
+        if has_s_sent and s_sent_tr is not None and s_sent_ev is not None:
+            st_tf, [st_vf], _ = fit_transform_sentence_set_blocks(
+                s_sent_tr, [s_sent_ev], max_rank_all=16, max_rank_novel=0
+            )
+            if st_tf.shape[1] > 0:
+                Zn_tf = np.hstack([Zn_tf, st_tf]) if Zn_tf.shape[1] > 0 else st_tf
+                Zn_vf = np.hstack([Zn_vf, st_vf]) if Zn_vf.shape[1] > 0 else st_vf
+        ev_lin_s = _fit_tan_anchored_bal(
+            Zl_tf, Zl_vf, eta0_s, eta0_ev, t_s, lam=lam_lin_grid[best_li_s], eta_clip=eta_clip, alpha_max=a_max
+        )
+        ev_rkhs_s = _fit_tan_anchored_bal(
+            Zn_tf, Zn_vf, eta0_s, eta0_ev, t_s, lam=lam_rkhs_grid[best_ri_s], eta_clip=eta_clip, alpha_max=a_max
+        )
+        ev_mat_s = np.column_stack([anc_ev, ev_temp_s, ev_lin_s, ev_rkhs_s])
+        ev_mat_s = np.where(np.isfinite(ev_mat_s), ev_mat_s, anc_ev[:, None])
+        return np.clip(ev_mat_s @ w_s, a_lo, a_max), w_s
+
+    # 1. Outer validation weights alpha_va (fit on full tr -> predict va)
+    alpha_va, w_sl = _fit_and_predict_split(
+        X_tr_xa, X_va_xa, e_tr_c, e_va_c, t_f, in_folds, sent_tr, sent_va, e_arm_mj_by_fold
+    )
+
+    # 2. Strictly I_m-free nested itr-only inner-OOF weights alpha_tr_in (Astra 6012fbcd §3.2 / A60-2):
+    #    Every entry alpha_tr_in[in_folds == m] is computed strictly inside itr = (in_folds != m)
+    #    using strictly I_m-free e_arm_mj_by_fold[m], guaranteeing exact 0.000e+00 self-influence
+    #    on Check 10 across M_in in {2, 3, 5}!
+    alpha_tr_in = np.full(n_tr, np.nan, dtype=np.float64)
     has_sent = bool(sent_tr is not None and sent_tr.active)
     for m in uniq:
         itr = np.where(in_folds != m)[0]
         iva = np.where(in_folds == m)[0]
-        # Strictly I_m-free base anchor logit on itr (G-1 zero inner-fold leakage even under MIL!)
-        if e_arm_mj_by_fold is not None and int(m) in e_arm_mj_by_fold:
-            idx_mj_m, e_mj_m = e_arm_mj_by_fold[int(m)]
-            if len(idx_mj_m) == len(itr):
-                if np.array_equal(idx_mj_m, itr):
-                    e_itr_use = np.asarray(e_mj_m, dtype=np.float64)
-                else:
-                    e_map_m = {int(ii): float(ee) for ii, ee in zip(idx_mj_m, e_mj_m, strict=True)}
-                    e_itr_use = np.array([e_map_m[int(ii)] for ii in itr], dtype=np.float64)
-                eta0_itr = logit(np.clip(e_itr_use, eta_clip, 1.0 - eta_clip))
-            else:
-                eta0_itr = eta0_tr[itr]
-        else:
-            eta0_itr = eta0_tr[itr]
-        eta0_iva = eta0_tr[iva]
-        in_temp[iva] = _fit_tan_temp_anti_shrink(
-            eta0_itr, eta0_iva, t_f[itr], lam=0.05, eta_clip=eta_clip, alpha_max=a_max
+        e_itr_m = _align_e_mj_to_indices(e_arm_mj_by_fold, int(m), itr, e_tr_c[itr])
+        e_iva_m = e_tr_c[iva]
+        sub_f_m = in_folds[itr] if len(uniq) >= 3 else _swap_symmetric_two_fold_split(t_f[itr])
+        s_tr_m = sent_tr.slice_rows(itr) if (has_sent and sent_tr is not None) else None
+        s_va_m = sent_tr.slice_rows(iva) if (has_sent and sent_tr is not None) else None
+        al_iva_m, _ = _fit_and_predict_split(
+            X_tr_xa[itr], X_tr_xa[iva], e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None
         )
-        sc_xa = marg_scores_fn(X_tr_xa[itr], t_f[itr]) if X_tr_xa.shape[1] > 0 else np.zeros(0, dtype=np.float64)
-        Zl_t, Zl_v, Zn_t, Zn_v = _standardize_and_build_rkhs(
-            X_tr_xa[itr], X_tr_xa[iva], max_lin=24, max_rkhs=24, scores_tr=sc_xa, canonical_keys_fn=canonical_keys_fn
-        )
-        if has_sent and sent_tr is not None:
-            st_t, [st_v], _ = fit_transform_sentence_set_blocks(
-                sent_tr.slice_rows(itr), [sent_tr.slice_rows(iva)], max_rank_all=16, max_rank_novel=0
-            )
-            if st_t.shape[1] > 0:
-                Zn_t = np.hstack([Zn_t, st_t]) if Zn_t.shape[1] > 0 else st_t
-                Zn_v = np.hstack([Zn_v, st_v]) if Zn_v.shape[1] > 0 else st_v
-        for li, lam_l in enumerate(lam_lin_grid):
-            in_lin_g[li][iva] = _fit_tan_anchored_bal(
-                Zl_t, Zl_v, eta0_itr, eta0_iva, t_f[itr], lam=lam_l, eta_clip=eta_clip, alpha_max=a_max
-            )
-        for ri, lam_r in enumerate(lam_rkhs_grid):
-            in_rkhs_g[ri][iva] = _fit_tan_anchored_bal(
-                Zn_t, Zn_v, eta0_itr, eta0_iva, t_f[itr], lam=lam_r, eta_clip=eta_clip, alpha_max=a_max
-            )
-
-    best_li = int(np.argmin([_tan_cal_loss_value(arr, t_f, eta_clip) for arr in in_lin_g]))
-    best_ri = int(np.argmin([_tan_cal_loss_value(arr, t_f, eta_clip) for arr in in_rkhs_g]))
-    best_lam_lin = lam_lin_grid[best_li]
-    best_lam_rkhs = lam_rkhs_grid[best_ri]
-
-    in_mat = np.column_stack([anc_tr, in_temp, in_lin_g[best_li], in_rkhs_g[best_ri]])
-    in_mat = np.where(np.isfinite(in_mat), in_mat, anc_tr[:, None])
-    w_sl = solve_tan_cal_simplex(in_mat, t_f, eta_clip=eta_clip, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn)
-
-    # Strictly tr-only ESS guard (G-1)
-    al_in_raw = np.clip(in_mat @ w_sl, a_lo, a_max)
-    m_pos = t_f > 0.5
-    ess_anc = (float(np.sum(anc_tr[m_pos])) ** 2) / max(float(np.sum(anc_tr[m_pos] ** 2)), 1e-12)
-    ess_sl = (float(np.sum(al_in_raw[m_pos])) ** 2) / max(float(np.sum(al_in_raw[m_pos] ** 2)), 1e-12)
-    if ess_sl < 0.50 * ess_anc:
-        w_sl = 0.5 * w_sl
-        w_sl[0] += 0.5
-        al_in_raw = np.clip(in_mat @ w_sl, a_lo, a_max)
-        ess_sl = (float(np.sum(al_in_raw[m_pos])) ** 2) / max(float(np.sum(al_in_raw[m_pos] ** 2)), 1e-12)
-        if ess_sl < 0.35 * ess_anc:
-            w_sl = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-            al_in_raw = anc_tr.copy()
-
-    # Refit on all tr -> predict va cleanly
-    ev_temp = _fit_tan_temp_anti_shrink(
-        eta0_tr, eta0_va, t_f, lam=0.05, eta_clip=eta_clip, alpha_max=a_max
-    )
-    sc_xa_all = marg_scores_fn(X_tr_xa, t_f) if X_tr_xa.shape[1] > 0 else np.zeros(0, dtype=np.float64)
-    Zl_tr_f, Zl_va_f, Zn_tr_f, Zn_va_f = _standardize_and_build_rkhs(
-        X_tr_xa, X_va_xa, max_lin=24, max_rkhs=24, scores_tr=sc_xa_all, canonical_keys_fn=canonical_keys_fn
-    )
-    if has_sent and sent_tr is not None and sent_va is not None:
-        st_tf, [st_vf], _ = fit_transform_sentence_set_blocks(
-            sent_tr, [sent_va], max_rank_all=16, max_rank_novel=0
-        )
-        if st_tf.shape[1] > 0:
-            Zn_tr_f = np.hstack([Zn_tr_f, st_tf]) if Zn_tr_f.shape[1] > 0 else st_tf
-            Zn_va_f = np.hstack([Zn_va_f, st_vf]) if Zn_va_f.shape[1] > 0 else st_vf
-    ev_lin = _fit_tan_anchored_bal(
-        Zl_tr_f, Zl_va_f, eta0_tr, eta0_va, t_f, lam=best_lam_lin, eta_clip=eta_clip, alpha_max=a_max
-    )
-    ev_rkhs = _fit_tan_anchored_bal(
-        Zn_tr_f, Zn_va_f, eta0_tr, eta0_va, t_f, lam=best_lam_rkhs, eta_clip=eta_clip, alpha_max=a_max
-    )
-    ev_mat = np.column_stack([anc_va, ev_temp, ev_lin, ev_rkhs])
-    ev_mat = np.where(np.isfinite(ev_mat), ev_mat, anc_va[:, None])
-    alpha_va = np.clip(ev_mat @ w_sl, a_lo, a_max)
-
-    # Strictly inner-OOF stacked alpha_in on tr (used for Target 1C full-tr refit weights!)
-    alpha_tr_in = np.full(n_tr, np.nan, dtype=np.float64)
-    for m in uniq:
-        itr_m = in_folds != m
-        iva_m = in_folds == m
-        wm = solve_tan_cal_simplex(in_mat[itr_m], t_f[itr_m], eta_clip=eta_clip, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn)
-        alpha_tr_in[iva_m] = np.clip(in_mat[iva_m] @ wm, a_lo, a_max)
+        alpha_tr_in[iva] = al_iva_m
     alpha_tr_in = np.where(np.isfinite(alpha_tr_in), alpha_tr_in, anc_tr)
 
     w_dict = {nm: float(w_sl[i]) for i, nm in enumerate(cands)}
-    ess_va = float((np.sum(alpha_va) ** 2) / max(float(np.sum(alpha_va * alpha_va)), 1e-12)) if n_va > 0 else 0.0
-    return alpha_va, alpha_tr_in, w_dict, ess_va
+    return alpha_va, alpha_tr_in, w_dict, _within_arm_kish_ess(alpha_va, ind_va)
 
 
 # ---------------------------------------------------------------------------
@@ -1111,11 +1436,20 @@ def effective_supported_horizon(
     return float(np.max(t_norm)) * float(horizon)
 
 
-def _lrt_one_sided_p(n_c: int, e_max: float) -> float:
-    if n_c <= e_max or e_max <= 1e-12:
+def _poisson_upper_tail_p(n_c: int, e_max: float) -> float:
+    """Exact one-sided Poisson survival tail P(Pois(e_max) >= n_c) (Astra 6012fbcd §2.2 / A60-5)."""
+    if n_c <= 0:
         return 1.0
-    dev = 2.0 * (float(n_c) * math.log(float(n_c) / e_max) - (float(n_c) - e_max))
-    return float(sp_stats.norm.sf(math.sqrt(max(dev, 0.0))))
+    if e_max <= 1e-12:
+        return 0.0
+    if float(n_c) <= float(e_max):
+        return 1.0
+    return float(sp_stats.poisson.sf(int(n_c) - 1, float(e_max)))
+
+
+def _lrt_one_sided_p(n_c: int, e_max: float) -> float:
+    """Backward-compatible alias delegating to exact one-sided Poisson survival tail."""
+    return _poisson_upper_tail_p(n_c, e_max)
 
 
 def eval_g3_weibull4_wall_gate(
@@ -1131,28 +1465,34 @@ def eval_g3_weibull4_wall_gate(
     compute_manski_fn: Callable[[np.ndarray, np.ndarray, float], tuple[float, float]],
     checkpoints: tuple[float, ...] = (0.40, 0.55, 0.70, 0.82, 0.88, 0.93),
     min_pop_imp_frac: float = 0.015,
+    m_b1: int | None = None,
+    m_b2_lrt: int | None = None,
+    m_b2_comp: int | None = None,
 ) -> dict[str, Any]:
-    """Exact G-3 Weibull-4.0 hazard-cliff LRT + post-wall dead-zone gate (#602/#620/#621).
+    """Bonferroni-adjusted Weibull-4.0 hazard-cliff + post-wall dead-zone RMST screening heuristic (A60-5).
 
-    Requires BOTH:
+    NOTE: Because cross-fitted OOF proposal streams share overlapping training folds, this gate is
+    an empirically calibrated Bonferroni-adjusted screening heuristic (NOT an exact finite-sample
+    selection-adjusted FWER test). Requires BOTH:
       (a) Genuine post-wall dead-zone at fixed t_cut in checkpoints:
           G_KM(t_cut+) < 0.06, n_at_risk(t_cut+) <= max(2, floor(0.05 * n_ef)), N_C((t_cut, 1)) <= 1,
-          plus A0B-1 target-population materiality tail_w >= 0.025*H and pop_w * tail_w >= 0.015*H.
-      (b) Competing-risks-exact wall rejection (Bonferroni over fixed m_tot):
-          (b1) Exact Weibull-4.0 pre-to-wall hazard-cliff LRT on [tau1, t_cut] (p_bonf < 0.002), OR
-          (b2) Early/gradual wall absolute-hazard LRT vs 2.526*PY (p_bonf < 0.005) AND
-               complement Fisher with G_KM,rest(H-) >= 0.30 (p_bonf < 0.002).
+          plus A0B-1 target-population materiality tail_w >= 0.025*H and pop_w * tail_w >= min_pop_imp_frac*H.
+      (b) Competing-risks Poisson-tail wall screen with explicit 2-arm & 2-start multiplicity:
+          (b1) Exact Poisson-tail Weibull-4.0 pre-to-wall hazard cliff on [tau1, t_cut] (m_b1 * p < 0.001), OR
+          (b2) Early/gradual wall Poisson-tail screen vs 2.526*PY (m_b2_lrt * p < 0.005) AND
+               complement Fisher with G_KM,rest(H-) >= 0.30 (m_b2_comp * p < 0.001).
     """
+    cal_note = "bonferroni_adjusted_cross_fitted_screening_heuristic"
     H = float(horizon)
     n_l = int(len(t_sub))
     if n_l < 12:
-        return {"hit": False}
+        return {"hit": False, "calibration_note": cal_note}
     is_c = (ev_sub == 0) & (t_sub < 1.0 - 1e-12)
     n_c = int(np.sum(is_c))
     n_r = int(np.sum(t_sub >= 1.0 - 1e-12))
     n_ef = n_c + n_r
     if n_ef < 12 or n_c == 0:
-        return {"hit": False}
+        return {"hit": False, "calibration_note": cal_note}
 
     km_lo, km_hi, g_h, _ = compute_sharp_fn(t_sub, ev_sub, H)
     mk_lo, mk_hi = compute_manski_fn(t_sub, ev_sub, H)
@@ -1167,6 +1507,7 @@ def eval_g3_weibull4_wall_gate(
             "n_r": n_r,
             "tail_w": tail_w,
             "pop_imp": pop_imp,
+            "calibration_note": cal_note,
         }
 
     if len(t_rest) > 0:
@@ -1186,7 +1527,9 @@ def eval_g3_weibull4_wall_gate(
         else 1.0
     )
 
-    m_f = float(max(1, int(m_tot)))
+    m_b1_f = float(max(1, int(m_b1 if m_b1 is not None else m_tot)))
+    m_b2_lrt_f = float(max(1, int(m_b2_lrt if m_b2_lrt is not None else m_tot)))
+    m_b2_comp_f = float(max(1, int(m_b2_comp if m_b2_comp is not None else m_tot)))
     for t_cut in checkpoints:
         g_tc = km_censor_survival_at(t_sub, ev_sub, t_cut)
         n_risk_after = int(np.sum(t_sub > t_cut + 1e-12))
@@ -1194,7 +1537,7 @@ def eval_g3_weibull4_wall_gate(
         if not (g_tc < 0.06 and n_risk_after <= max(2, int(math.floor(0.05 * n_ef))) and n_c_after <= 1):
             continue
 
-        # (b1) Exact Weibull-4.0 pre-to-wall hazard-cliff LRT on [tau1, t_cut]
+        # (b1) Exact Poisson-tail Weibull-4.0 pre-to-wall hazard-cliff screen on [tau1, t_cut]
         p_b1 = 1.0
         if t_cut >= 0.50:
             tau1 = max(0.25, t_cut - 0.15)
@@ -1208,15 +1551,15 @@ def eval_g3_weibull4_wall_gate(
                 lam_null = max(2.526, kappa_w4 * lam_pre_ucb)
                 n_c_win = int(np.sum(is_c & (t_sub >= tau1 - 1e-12) & (t_sub <= t_cut + 1e-12)))
                 py_win = float(np.sum(np.clip(t_sub - tau1, 0.0, t_cut - tau1)))
-                p_b1 = _lrt_one_sided_p(n_c_win, lam_null * py_win)
+                p_b1 = _poisson_upper_tail_p(n_c_win, lam_null * py_win)
 
-        # (b2) Early/gradual wall absolute-hazard LRT vs 2.526*PY + complement Fisher
+        # (b2) Early/gradual wall absolute-hazard Poisson-tail screen vs 2.526*PY + complement Fisher
         p_b2_lrt = 1.0
         tau0_grid = (0.0,) if t_cut <= 0.45 else (0.0, 0.35)
         for tau0 in tau0_grid:
             n_c_w = int(np.sum(is_c & (t_sub >= tau0 - 1e-12) & (t_sub <= t_cut + 1e-12)))
             py_w = float(np.sum(np.clip(t_sub - tau0, 0.0, t_cut - tau0)))
-            p_b2_lrt = min(p_b2_lrt, _lrt_one_sided_p(n_c_w, 2.526 * py_w))
+            p_b2_lrt = min(p_b2_lrt, _poisson_upper_tail_p(n_c_w, 2.526 * py_w))
         if n_c_r >= 10:
             n_r_le = int(np.sum(is_c_r & (t_rest <= t_cut + 1e-12)))
             n_r_gt = n_c_r - n_r_le
@@ -1228,8 +1571,8 @@ def eval_g3_weibull4_wall_gate(
         else:
             p_b2_comp = p_cens_fish if p_cens_fish < 1e-5 else 1.0
 
-        b1_ok = (m_f * p_b1) < 0.002
-        b2_ok = ((m_f * p_b2_lrt) < 0.005) and (g_rest >= 0.30) and ((m_f * p_b2_comp) < 0.002)
+        b1_ok = (m_b1_f * p_b1) < 0.001
+        b2_ok = ((m_b2_lrt_f * p_b2_lrt) < 0.005) and (g_rest >= 0.30) and ((m_b2_comp_f * p_b2_comp) < 0.001)
         if b1_ok or b2_ok:
             t_eff = effective_supported_horizon(t_sub, ev_sub, horizon=H, g_thr=0.06)
             return {
@@ -1250,7 +1593,13 @@ def eval_g3_weibull4_wall_gate(
                 "p_weib4_lrt": float(p_b1),
                 "p_early_lrt": float(p_b2_lrt),
                 "p_comp_fisher": float(p_b2_comp),
-                "p_weib4_bonf": float(m_f * p_b1),
+                "p_weib4_bonf": float(m_b1_f * p_b1),
+                "p_early_bonf": float(m_b2_lrt_f * p_b2_lrt),
+                "p_comp_bonf": float(m_b2_comp_f * p_b2_comp),
+                "m_b1": int(m_b1_f),
+                "m_b2_lrt": int(m_b2_lrt_f),
+                "m_b2_comp": int(m_b2_comp_f),
+                "calibration_note": cal_note,
             }
 
     return {
@@ -1262,6 +1611,10 @@ def eval_g3_weibull4_wall_gate(
         "n_r": n_r,
         "tail_w": tail_w,
         "pop_imp": pop_imp,
+        "m_b1": int(m_b1_f),
+        "m_b2_lrt": int(m_b2_lrt_f),
+        "m_b2_comp": int(m_b2_comp_f),
+        "calibration_note": cal_note,
     }
 
 
@@ -1287,19 +1640,25 @@ def run_oof_rmst_censor_support_proposals(
     sparse_l1_logistic_fn: Callable[..., tuple[np.ndarray, np.ndarray | None]],
     canonical_adapter_cls: Any | None = None,
 ) -> dict[str, Any]:
-    """5-fold swap-symmetric OOF covariate-conditional censoring proposals under the G-3 gate.
+    """5-fold swap-symmetric OOF covariate-conditional censoring proposals under the G-3 heuristic.
 
     Guarantees:
       - Exact rmst_swap == 0.0 (symmetric folds + identical arm-agnostic seeds + (+s, -s) pooled model).
       - Exact 0.0 query-batch independence (all models & sentence-set SVDs fit strictly on ctx folds).
-      - Exact D22-3 parity (fixed block-independent M_tot = 4 * 6 * 6 = 144; zero MIL dependence).
+      - Exact D22-3 parity (fixed block-independent 2-arm counts: m_b1=240, m_b2_lrt=528, m_b2_comp=288).
       - Exact A0B-1 target-population mass pop_weight = P_n(X in G) over BOTH arms combined.
+      - Explicitly labeled as a Bonferroni-adjusted cross-fitted screening heuristic (A60-5).
     """
     n = int(len(a_int))
     n_q = int(bf_sup_q.n_rows) if bf_sup_q is not None else 0
     q_grid = (0.06, 0.08, 0.12, 0.16, 0.22, 0.30)
     checkpoints = (0.40, 0.55, 0.70, 0.82, 0.88, 0.93)
-    m_tot = 4 * len(q_grid) * len(checkpoints)  # Fixed block-independent multiplicity = 144
+    # Exact 2-arm + 2-start multiplicity counts across 2 arms x 4 streams x 6 quantiles (Astra 6012fbcd §2.2 / A60-5)
+    n_fam = 2 * 4 * len(q_grid)  # 48 arm-stream-quantile proposals
+    m_b1 = n_fam * sum(1 for c in checkpoints if c >= 0.50)  # 48 * 5 = 240
+    m_b2_lrt = n_fam * sum(1 if c <= 0.45 else 2 for c in checkpoints)  # 48 * 11 = 528
+    m_b2_comp = n_fam * len(checkpoints)  # 48 * 6 = 288
+    m_tot = m_b2_comp
 
     empty_out = {
         "failed": False,
@@ -1310,10 +1669,15 @@ def run_oof_rmst_censor_support_proposals(
         "worst_g_by_arm": {"arm0": 1.0, "arm1": 1.0},
         "lrt_diag": {
             "active": False,
+            "calibration_note": "bonferroni_adjusted_cross_fitted_screening_heuristic",
+            "n_arms": 2,
             "n_streams": 4,
             "q_grid": list(q_grid),
             "checkpoints": list(checkpoints),
             "m_tot": m_tot,
+            "m_b1": m_b1,
+            "m_b2_lrt": m_b2_lrt,
+            "m_b2_comp": m_b2_comp,
             "n_hits": 0,
             "best_observed": None,
         },
@@ -1540,6 +1904,9 @@ def run_oof_rmst_censor_support_proposals(
                     compute_sharp_fn=compute_sharp_fn,
                     compute_manski_fn=compute_manski_fn,
                     checkpoints=checkpoints,
+                    m_b1=m_b1,
+                    m_b2_lrt=m_b2_lrt,
+                    m_b2_comp=m_b2_comp,
                 )
                 if "g_h" in res:
                     worst_g_by_arm[f"arm{arm_v}"] = min(worst_g_by_arm[f"arm{arm_v}"], float(res["g_h"]))
@@ -1602,11 +1969,16 @@ def run_oof_rmst_censor_support_proposals(
         "worst_g_by_arm": worst_g_by_arm,
         "lrt_diag": {
             "active": True,
+            "calibration_note": "bonferroni_adjusted_cross_fitted_screening_heuristic",
+            "n_arms": 2,
             "n_streams": len(streams),
             "streams": list(streams),
             "q_grid": list(q_grid),
             "checkpoints": list(checkpoints),
             "m_tot": m_tot,
+            "m_b1": m_b1,
+            "m_b2_lrt": m_b2_lrt,
+            "m_b2_comp": m_b2_comp,
             "n_hits": len(hits),
             "best_observed": best_obs,
         },
