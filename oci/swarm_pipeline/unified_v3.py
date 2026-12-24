@@ -47,6 +47,7 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 import math
 import multiprocessing as mp
@@ -4186,6 +4187,30 @@ def _validate_prespecified_strata(
     return arr
 
 
+def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
+    """Code the supplied support design exactly, including a distinct missing level."""
+    ids = np.zeros(n, dtype=np.int64)
+    if z is None:
+        return ids
+    if z.ndim != 2 or z.shape[0] != n:
+        return None
+    columns = []
+    for col in z.T:
+        levels, code = np.unique(col, return_inverse=True, equal_nan=True)
+        if len(levels) <= 1:
+            continue
+        if len(levels) > 4 or len(columns) >= 12:
+            return None
+        columns.append(code)
+    if columns:
+        cells: dict[tuple[int, ...], int] = {}
+        for i, key in enumerate(zip(*columns, strict=True)):
+            ids[i] = cells.setdefault(key, len(cells))
+            if len(cells) > 64:
+                return None
+    return ids
+
+
 def _check_conditional_rmst_support_and_bounds(
     Z_ctx: np.ndarray | None,
     a_int: np.ndarray,
@@ -4205,6 +4230,7 @@ def _check_conditional_rmst_support_and_bounds(
     sent_ctx: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
     followup_screen: FollowupScreen | None = None,
+    v35_enhanced: bool = False,
 ) -> dict[str, Any]:
     """V3.4+ marginal + covariate-conditional RMST follow-up support check and standardized bounds.
 
@@ -5316,31 +5342,10 @@ def _check_conditional_rmst_support_and_bounds(
     m1_hi = float(np.mean(np.where(a_int == 1, y_obs_hi, H)))
     true_manski_ate = [float(m1_lo - m0_hi), float(m1_hi - m0_lo)]
 
-    # 2. Exact-cell standardized RMST sensitivity bounds ONLY when Z_use resolves into exact
-    #    discrete design cells (zero within-cell covariate variation; <= 64 unique covariate tuples)
-    #    or when there are zero varying covariates. NEVER elevate an approximate shallow tree
-    #    partition to a certified identification bound (Astra 2026-12-21 §1.2).
-    exact_strata: np.ndarray | None = None
-    if Z_use is None or Z_norm_round is None:
-        exact_strata = np.zeros(n, dtype=np.int64)
-    elif Z_norm_round.shape[1] <= 12 and all(
-        np.unique(Z_norm_round[:, j]).size <= 4 for j in range(Z_norm_round.shape[1])
-    ):
-        cell_to_id: dict[tuple[float, ...], int] = {}
-        ids_arr = np.zeros(n, dtype=np.int64)
-        too_many = False
-        for i_r in range(n):
-            key = tuple(float(v) for v in Z_norm_round[i_r])
-            cid = cell_to_id.get(key)
-            if cid is None:
-                if len(cell_to_id) >= 64:
-                    too_many = True
-                    break
-                cid = len(cell_to_id)
-                cell_to_id[key] = cid
-            ids_arr[i_r] = cid
-        if not too_many:
-            exact_strata = ids_arr
+    # 2. V3.5 sensitivity cells use the original support design. Rounding
+    # and replacing missing values by zero remain confined to screening.
+    # Preserve V3.4's historical cells and the existing cardinality limits.
+    exact_strata = _rmst_sensitivity_cells(Z_ctx if v35_enhanced else Z_norm_round, n)
 
     # A detected score-defined group may rely on phrase factors absent from
     # the exact cells and need not capture every affected row. Retain only the
@@ -5424,6 +5429,22 @@ def _smooth_time_basis_v33(u: np.ndarray) -> np.ndarray:
     return np.column_stack([b1, b2, b3, b4])
 
 
+@dataclass(frozen=True)
+class _ClippedBreslowCoefficients:
+    """V3.5 Cox coefficients in the fit's clipped, standardized coordinates."""
+
+    center: np.ndarray
+    scale: np.ndarray
+    beta: np.ndarray
+
+    @staticmethod
+    def transform(z: np.ndarray, center: np.ndarray, scale: np.ndarray) -> np.ndarray:
+        return np.clip((z - center) / scale, -8.0, 8.0)
+
+    def predict_linear(self, z: np.ndarray) -> np.ndarray:
+        return self.transform(z, self.center, self.scale) @ self.beta.T
+
+
 class _ExactTimeRMSTArmModel:
     """V3.3/V3.4 exact-event-time non-PH Breslow-cloglog survival model + continuous-time martingale AIPCW."""
 
@@ -5435,12 +5456,14 @@ class _ExactTimeRMSTArmModel:
         seed: int = 0,
         v34_exact_rmst: bool = False,
         fast_subfold: bool = False,
+        v35_enhanced: bool = False,
     ) -> None:
         self.eta_g = float(eta_g)
         self.max_times = max(32, int(max_times))
         self.seed = int(seed)
         self.v34_exact_rmst = bool(v34_exact_rmst)
         self.fast_subfold = bool(fast_subfold)
+        self.v35_enhanced = bool(v35_enhanced)
         self.jb_t: ExactJointBlockRidgeModel | None = None
         self.jb_ev: ExactJointBlockRidgeModel | None = None
         self.adapter = _CanonicalFeatureAdapter(max_cols=24 if self.v34_exact_rmst else 14)
@@ -5671,15 +5694,16 @@ class _ExactTimeRMSTArmModel:
         lam: float,
         *,
         max_chunk_elems: int = 524_288,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Memory-bounded exact Breslow partial-likelihood L2 PH/non-PH hazard (chunked over jump times)."""
+        preserve_clipping: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | _ClippedBreslowCoefficients]:
+        """Breslow L2 PH/non-PH fit, optionally retaining the training feature transform."""
         n, d = Z.shape
         K = len(d_sum)
         r_basis = 1 if phi_t is None else (1 + phi_t.shape[1])
         Phi_full = np.ones((K, 1), dtype=np.float64) if phi_t is None else np.column_stack([np.ones(K), phi_t])
         z_mu = np.mean(Z, axis=0, keepdims=True)
         z_sd = np.maximum(np.std(Z - z_mu, axis=0, keepdims=True), 1e-8)
-        Zs = np.clip((Z - z_mu) / z_sd, -8.0, 8.0)
+        Zs = _ClippedBreslowCoefficients.transform(Z, z_mu, z_sd)
 
         if d == 0 or float(np.sum(d_sum)) < 3.0 or K == 0:
             lam0 = np.clip(-np.log(np.clip(1.0 - d_sum / np.maximum(n_risk, 1.0), 1e-6, 1.0)), 0.0, 12.0)
@@ -5732,6 +5756,10 @@ class _ExactTimeRMSTArmModel:
             eta_c = np.clip(eta_rf @ Phi_full[j0:j1].T, -8.0, 8.0)
             denom_c = np.maximum(np.sum(np.exp(eta_c) * at_c, axis=0), 1e-12)
             lam0[j0:j1] = np.clip(d_sum[j0:j1] / denom_c, 0.0, 12.0)
+        if preserve_clipping:
+            # Transform every prediction with the training center and scale.
+            # A raw affine coefficient matrix alone cannot represent clipping.
+            return lam0, _ClippedBreslowCoefficients(z_mu, z_sd, B_hat)
         B_raw = B_hat / z_sd
         bias_raw = -(z_mu @ B_raw.T).ravel()
         return lam0, np.vstack([bias_raw[None, :], B_raw.T])
@@ -5890,7 +5918,7 @@ class _ExactTimeRMSTArmModel:
         Z: np.ndarray,
         grid: np.ndarray,
         lam0: np.ndarray,
-        coef: np.ndarray,
+        coef: np.ndarray | _ClippedBreslowCoefficients,
         use_time_basis: bool,
     ) -> np.ndarray:
         n = Z.shape[0]
@@ -5898,7 +5926,10 @@ class _ExactTimeRMSTArmModel:
         if K == 0:
             return np.zeros((n, 0), dtype=np.float64)
         Phi = np.column_stack([np.ones(K), _smooth_time_basis_v33(grid)]) if use_time_basis else np.ones((K, 1))
-        eta_r = coef[0:1, :] + Z @ coef[1:, :]  # (n, r_basis)
+        if isinstance(coef, _ClippedBreslowCoefficients):
+            eta_r = coef.predict_linear(Z)
+        else:
+            eta_r = coef[0:1, :] + Z @ coef[1:, :]  # (n, r_basis)
         eta = np.clip(eta_r @ Phi.T, -8.0, 8.0)
         h = 1.0 - np.exp(-lam0[None, :] * np.exp(eta))
         return np.clip(h, 0.0, 1.0 - 1e-6)
@@ -5931,7 +5962,7 @@ class _ExactTimeRMSTArmModel:
         Z: np.ndarray,
         grid: np.ndarray,
         lam0: np.ndarray,
-        coef: np.ndarray,
+        coef: np.ndarray | _ClippedBreslowCoefficients,
         use_time_basis: bool,
         checkpoints: np.ndarray,
         *,
@@ -6291,7 +6322,7 @@ class _ExactTimeRMSTArmModel:
         Z: np.ndarray,
         grid: np.ndarray,
         lam0: np.ndarray,
-        coef: np.ndarray,
+        coef: np.ndarray | _ClippedBreslowCoefficients,
         use_time_basis: bool,
         t_rows: np.ndarray,
         *,
@@ -6363,6 +6394,9 @@ class _ExactTimeRMSTArmModel:
         )
         phi_g = _smooth_time_basis_v33(grid)
 
+        # Use the same prediction transform for validation and final refits,
+        # including the interaction-expanded design.
+        fit_compact = partial(self._fit_breslow_beta_compact, preserve_clipping=self.v35_enhanced)
         if len(uniq) >= 2 and self.v34_exact_rmst:
             # Strictly proper continuous-time interval-density OOF survival NLL CV (exact under
             # arbitrary covariate-dependent informative censoring without marginal-KM IPCW bias,
@@ -6420,14 +6454,14 @@ class _ExactTimeRMSTArmModel:
 
                 phi_tr = _smooth_time_basis_v33(grid_tr)
                 for lam in lam_grid:
-                    l0_p, c_p = self._fit_breslow_beta_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, None, lam)
+                    l0_p, c_p = fit_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, None, lam)
                     S_ph_e = np.ones((n_va_i, len(b_eval)), dtype=np.float64)
                     S_ph_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(Z_iva, grid_tr, l0_p, c_p, False, b_pos)
                     oof_l_ph[lam][iva] = self._eval_interval_density_likelihood(
                         S_ph_e, None, t_va_i, e_va_i, b_eval, is_censor=is_censor
                     )
 
-                    l0_n, c_n = self._fit_breslow_beta_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, phi_tr, lam)
+                    l0_n, c_n = fit_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, phi_tr, lam)
                     S_nph_e = np.ones((n_va_i, len(b_eval)), dtype=np.float64)
                     S_nph_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(Z_iva, grid_tr, l0_n, c_n, True, b_pos)
                     oof_l_nph[lam][iva] = self._eval_interval_density_likelihood(
@@ -6443,7 +6477,7 @@ class _ExactTimeRMSTArmModel:
                     Zi_itr = self._apply_cox_inter_spec(Z_itr, inter_spec_i)
                     Zi_iva = self._apply_cox_inter_spec(Z_iva, inter_spec_i)
                     for lam in lam_inter_grid:
-                        l0_in, c_in = self._fit_breslow_beta_compact(Zi_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, None, lam)
+                        l0_in, c_in = fit_compact(Zi_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, None, lam)
                         S_in_e = np.ones((n_va_i, len(b_eval)), dtype=np.float64)
                         S_in_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(Zi_iva, grid_tr, l0_in, c_in, False, b_pos)
                         oof_l_inter[lam][iva] = self._eval_interval_density_likelihood(
@@ -6598,10 +6632,10 @@ class _ExactTimeRMSTArmModel:
             assert self.jb_t is not None and self.jb_ev is not None
             Z_full = self._apply_z(bf_a, self.jb_t, self.jb_ev, self.adapter, is_train=self.v34_exact_rmst)
         if self.v34_exact_rmst:
-            l0_ph_f, c_ph_f = self._fit_breslow_beta_compact(
+            l0_ph_f, c_ph_f = fit_compact(
                 Z_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, None, best_ph_lam
             )
-            l0_nph_f, c_nph_f = self._fit_breslow_beta_compact(
+            l0_nph_f, c_nph_f = fit_compact(
                 Z_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, phi_g, best_nph_lam
             )
             b_eval_full = self._build_interval_eval_edges(t_a, ev_a, is_censor=is_censor)
@@ -6627,7 +6661,7 @@ class _ExactTimeRMSTArmModel:
                 inter_spec_f = self._fit_cox_inter_spec(Z_full, M1_full, max_k=6)
                 if inter_spec_f is not None:
                     Zi_full = self._apply_cox_inter_spec(Z_full, inter_spec_f)
-                    l0_inter_f, c_inter_f = self._fit_breslow_beta_compact(
+                    l0_inter_f, c_inter_f = fit_compact(
                         Zi_full, risk_all, hit_r_all, hit_p_all, n_risk_all, d_sum_all, None, best_inter_lam
                     )
                 else:
@@ -7190,7 +7224,8 @@ class _PooledRMSTCensorModel:
     treatment-swap invariance (``rmst_swap_max_err < 1e-12``) and exact post-horizon invariance.
     """
 
-    def __init__(self, *, max_times: int = 100_000, seed: int = 0) -> None:
+    def __init__(self, *, max_times: int = 100_000, seed: int = 0, v35_enhanced: bool = False) -> None:
+        self.v35_enhanced = bool(v35_enhanced)
         self.max_times = max(32, int(max_times))
         self.seed = int(seed)
         self.z_proj: tuple[ExactJointBlockRidgeModel, ExactJointBlockRidgeModel, _CanonicalFeatureAdapter] | None = None
@@ -7198,8 +7233,8 @@ class _PooledRMSTCensorModel:
         self.int_mu = np.zeros(0, dtype=np.float64)
         self.int_sd = np.ones(0, dtype=np.float64)
         self.ce_grid = np.zeros(0, dtype=np.float64)
-        self.cox_pos: tuple[np.ndarray, np.ndarray] | None = None
-        self.cox_neg: tuple[np.ndarray, np.ndarray] | None = None
+        self.cox_pos: tuple[np.ndarray, np.ndarray | _ClippedBreslowCoefficients] | None = None
+        self.cox_neg: tuple[np.ndarray, np.ndarray | _ClippedBreslowCoefficients] | None = None
         self.lgb_pos: dict[str, Any] | None = None
         self.lgb_neg: dict[str, Any] | None = None
         self.has_cox: bool = False
@@ -7251,7 +7286,9 @@ class _PooledRMSTCensorModel:
         X_neg = self._make_design(Z, -s_all)
         # Breslow L2 partial likelihood is algebraically exact-symmetric under s -> -s;
         # LGB trees are symmetrized across (+s, -s) for bit-exact split tie-break symmetry.
-        self.cox_pos = helper._fit_breslow_beta_compact(X_pos, r_end, hit_r, hit_p, n_risk, d_sum, None, 4.0)
+        self.cox_pos = helper._fit_breslow_beta_compact(
+            X_pos, r_end, hit_r, hit_p, n_risk, d_sum, None, 4.0, preserve_clipping=self.v35_enhanced
+        )
         self.cox_neg = None
         self.has_cox = True
         self.lgb_pos = helper._fit_lgb_discrete_hazard(X_pos, t_norm, ev, is_censor=True, seed=self.seed + 811)
@@ -7320,6 +7357,7 @@ def _fit_rmst_arm_pair_v34(
     seed: int,
     v34_exact_rmst: bool = True,
     use_pooled_ce: bool = True,
+    v35_enhanced: bool = False,
 ) -> tuple[_ExactTimeRMSTArmModel, _ExactTimeRMSTArmModel]:
     """Fit arm-0 and arm-1 exact-time RMST models with optional swap-symmetric pooled censoring."""
     a_arr = np.asarray(a_fit, dtype=np.float64)
@@ -7342,12 +7380,16 @@ def _fit_rmst_arm_pair_v34(
         for ik in (0, 1):
             itr_p = np.where(cv_all != ik)[0]
             if len(itr_p) >= 36:
-                pm_ik = _PooledRMSTCensorModel(max_times=max_times, seed=seed + 613 + ik * 7).fit(
+                pm_ik = _PooledRMSTCensorModel(
+                    max_times=max_times, seed=seed + 613 + ik * 7, v35_enhanced=v35_enhanced
+                ).fit(
                     bf_fit.slice_rows(itr_p), a_arr[itr_p], t_fit[itr_p], ev_fit[itr_p]
                 )
                 if pm_ik.has_cox or pm_ik.has_lgb:
                     oof_models[ik] = pm_ik
-        pm_ref = _PooledRMSTCensorModel(max_times=max_times, seed=seed + 641).fit(
+        pm_ref = _PooledRMSTCensorModel(
+            max_times=max_times, seed=seed + 641, v35_enhanced=v35_enhanced
+        ).fit(
             bf_fit, a_arr, t_fit, ev_fit
         )
         if oof_models and (pm_ref.has_cox or pm_ref.has_lgb):
@@ -7355,10 +7397,12 @@ def _fit_rmst_arm_pair_v34(
             p1_ctx = {"oof_models": oof_models, "refit_model": pm_ref, "arm_sign": 1.0}
 
     s0 = _ExactTimeRMSTArmModel(
-        max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce
+        max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce,
+        v35_enhanced=v35_enhanced,
     ).fit(bf_fit.slice_rows(loc0), t_fit[loc0], ev_fit[loc0], f0, pooled_ce_ctx=p0_ctx)
     s1 = _ExactTimeRMSTArmModel(
-        max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce
+        max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce,
+        v35_enhanced=v35_enhanced,
     ).fit(bf_fit.slice_rows(loc1), t_fit[loc1], ev_fit[loc1], f1, pooled_ce_ctx=p1_ctx)
     return s0, s1
 
@@ -10789,6 +10833,7 @@ def _fit_outer_fold_universe(
                     bf_itr_m, A_tr[itr], t_tr_norm[itr], ev_tr[itr], None,
                     max_times=rmst_max_t, seed=seed + 401 + fold_k * 19 + int(m),
                     v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
+                    v35_enhanced=v35_enhanced,
                 )
                 mu0_in[iva] = s0_i.predict_mu_and_pseudo(bf_iva)[0]
                 mu1_in[iva] = s1_i.predict_mu_and_pseudo(bf_iva)[0]
@@ -10817,12 +10862,13 @@ def _fit_outer_fold_universe(
                             "reason": "single_arm_source", "n_source": int(len(src)),
                         })
                         pooled = _ExactTimeRMSTArmModel(
-                            max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True
+                            max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, v35_enhanced=v35_enhanced
                         ).fit(bf_source, t_tr_norm[src], ev_tr[src], np.arange(len(src)) % 2)
                         return pooled, pooled
                     return _fit_rmst_arm_pair_v34(
                         bf_source, A_tr[src], t_tr_norm[src], ev_tr[src], None,
                         max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, use_pooled_ce=True,
+                        v35_enhanced=v35_enhanced,
                     )
 
                 if len(uniq_in) == 3:
@@ -10899,6 +10945,7 @@ def _fit_outer_fold_universe(
                 bf_tr, A_tr, t_tr_norm, ev_tr, in_folds,
                 max_times=rmst_max_t, seed=seed + 433 + fold_k * 19,
                 v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
+                v35_enhanced=v35_enhanced,
             )
         else:
             edges_k, bin_locs_k = _build_fold_rmst_grid_and_locs(
@@ -11602,6 +11649,7 @@ def _fit_outer_fold_universe(
                             bf_ss.slice_rows(l_tr), A_s[l_tr], t_tr_norm[g_tr], ev_tr[g_tr], None,
                             max_times=rmst_max_t, seed=run_seed + 17 + sk * 3,
                             v34_exact_rmst=True, use_pooled_ce=False,
+                            v35_enhanced=v35_enhanced,
                         )
                         bf_lva = bf_ss.slice_rows(l_va)
                         mu0_str[l_va] = sm0_s.predict_mu_and_pseudo(bf_lva)[0]
@@ -11617,6 +11665,7 @@ def _fit_outer_fold_universe(
                         bf_s_tr, A_s, t_tr_norm[s_tr_glob], ev_tr[s_tr_glob], ss_f,
                         max_times=rmst_max_t, seed=run_seed + 29,
                         v34_exact_rmst=True, use_pooled_ce=False,
+                        v35_enhanced=v35_enhanced,
                     )
                     mu0_sva = sm0_f.predict_mu_and_pseudo(bf_s_va)[0]
                     mu1_sva = sm1_f.predict_mu_and_pseudo(bf_s_va)[0]
@@ -13214,6 +13263,7 @@ class _OutsideInCausalPipelineBase:
                 sent_ctx=sup_sent_cache.ctx if (self._v35_enhanced and sup_sent_cache.active) else None,
                 sent_q=sup_sent_cache.q if (self._v35_enhanced and sup_sent_cache.active) else None,
                 followup_screen=followup_screen,
+                v35_enhanced=self._v35_enhanced,
             )
             if support_diag["support_failed"]:
                 return self._abstain_insufficient_followup_v34(
