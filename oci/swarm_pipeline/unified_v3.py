@@ -9888,6 +9888,7 @@ def _fit_outer_fold_universe(
     use_sparse_prior: bool = False,
     use_residual_midpoint: bool = False,
     phrase_data: tuple[PhraseInputs, PhraseInputs, PhraseInputs] | None = None,
+    use_phrase_balance: bool = False,
     phrase_encoder: Callable[[str], np.ndarray] | None = None,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
@@ -10136,6 +10137,7 @@ def _fit_outer_fold_universe(
                 None if is_rmst else Y_tr_raw[sub],
                 binary=is_bin,
                 encode=phrase_encoder,
+                balance=use_phrase_balance,
             )
         return phrase_cache[key]
 
@@ -12988,6 +12990,7 @@ class _OutsideInCausalPipelineBase:
                     "use_residual_midpoint": getattr(self, "use_residual_midpoint", False),
                     "phrase_data": phrase_data,
                     "phrase_encoder": phrase_encoder,
+                    "use_phrase_balance": getattr(self, "use_phrase_balance", False),
                     "in_folds_override": in_folds_k,
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
@@ -14872,7 +14875,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     and product learner in the assignment and binary/continuous pooled outcome
     stacks. For RMST only the assignment model is affected directly. The
     e_phrase and m_phrase weights report the contribution of these candidates.
-    When this option is paired with sparse experts they use the same compact
+    With phrase adjustment active, use_phrase_balance=True also refits the
+    selected products with bounded factors and allows curved assignment log odds.
+    When phrase adjustment is paired with sparse experts they use the same compact
     fold-local inputs. use_phrase_transport adds a soft frozen-encoder
     projection for unfamiliar sentences to that basis. It never supplies
     observed support groups. It requires the default neural text pathway.
@@ -14935,6 +14940,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_residual_midpoint: bool = False,
         use_joint_support: bool = False,
         use_phrase_adjustment: bool = False,
+        use_phrase_balance: bool = False,
         use_phrase_transport: bool = False,
         use_followup_support: bool = False,
     ) -> None:
@@ -14990,6 +14996,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.num_km_preserve_nominal_thresholds = bool(num_km_preserve_nominal_thresholds)
         self.arms_ok_z = max(0.0, float(arms_ok_z))
         self.use_phrase_adjustment = bool(use_phrase_adjustment)
+        self.use_phrase_balance = bool(use_phrase_balance)
+        if self.use_phrase_balance and not self.use_phrase_adjustment:
+            raise ValueError("Phrase balance requires phrase adjustment")
         self.use_phrase_transport = bool(use_phrase_transport)
         if self.use_phrase_transport and not (self.use_phrase_adjustment and use_neural_text and note_embedder is None):
             raise ValueError("Phrase transport requires phrase adjustment and the built-in neural text encoder")

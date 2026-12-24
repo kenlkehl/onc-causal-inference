@@ -196,7 +196,7 @@ def _study() -> FactualStudy:
     )
 
 
-def _jobs(study, *, active=True):
+def _jobs(study, *, active=True, balance=False):
     class Captured(Exception):
         pass
 
@@ -206,6 +206,7 @@ def _jobs(study, *, active=True):
         use_neural_numeric=False,
         use_neural_text=False,
         use_phrase_adjustment=active,
+        use_phrase_balance=balance,
     )
     with (
         patch.object(u, "_execute_outer_fold_universes", side_effect=Captured) as run,
@@ -232,11 +233,15 @@ def test_no_text_or_disabled_is_inactive() -> None:
 
 
 @pytest.mark.parametrize("m", [2, 3])
-def test_nested_phrase_candidates_isolate_all_training_complements(m: int) -> None:
+@pytest.mark.parametrize("balance", [False, True])
+def test_nested_phrase_candidates_isolate_all_training_complements(
+    m: int, balance: bool
+) -> None:
     study = _study()
     outer = u._swap_symmetric_folds(study.A_ctx, 3, seed=17)
     tr = np.flatnonzero(outer != 0)
-    job = _jobs(study)[0]
+    job = _jobs(study, balance=balance)[0]
+    assert job["use_phrase_balance"] is balance
     train, held, query = job["phrase_data"]
     np.testing.assert_array_equal(train.manual, study.X_manual_ctx[tr])
     np.testing.assert_array_equal(held.manual, study.X_manual_ctx[outer == 0])
@@ -249,7 +254,7 @@ def test_nested_phrase_candidates_isolate_all_training_complements(m: int) -> No
         Y_ctx=study.Y_ctx + 1000 * (outer == 0),
     )
     with patch.object(u, "_swap_symmetric_folds", return_value=outer):
-        other_job = _jobs(perturbed)[0]
+        other_job = _jobs(perturbed, balance=balance)[0]
     for key in ("A_tr_int", "Y_tr_raw"):
         np.testing.assert_array_equal(other_job[key], job[key])
 
@@ -279,6 +284,7 @@ def test_nested_phrase_candidates_isolate_all_training_complements(m: int) -> No
         first = True
 
         def candidate(sub, evaluation, a, y, **kw):
+            assert kw["balance"] is balance
             fit_idx = [indexes[row[0]] for row in sub.manual]
             eval_idx = [indexes.get(row[0], -1) for row in evaluation.manual]
             assert set(fit_idx).isdisjoint(eval_idx)

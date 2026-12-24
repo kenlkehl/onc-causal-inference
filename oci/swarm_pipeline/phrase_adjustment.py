@@ -19,6 +19,7 @@ from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit
 
+from oci.swarm_pipeline.phrase_balance import assignment_curvature, bounded_products
 from oci.swarm_pipeline.phrase_factors import (
     _SENTENCE,
     fit_sentence_factors,
@@ -109,8 +110,10 @@ class PhraseInputs:
 
     def append(self, other: PhraseInputs) -> PhraseInputs:
         manual = None
-        if self.manual is not None:
+        if self.manual is not None and other.manual is not None:
             manual = np.vstack((self.manual, other.manual))
+        elif self.manual is not None or other.manual is not None:
+            raise ValueError("Training and evaluation manual arrays must be paired")
         return PhraseInputs(manual, self.rows + other.rows)
 
     @property
@@ -176,7 +179,7 @@ def _base_matrix(
     channels.sort(key=lambda k: (-coverage[k], k))
     obs = np.array([bool(row.statements) for row in rows], dtype=np.float64)
     raw = [obs, *manual]
-    series = []
+    series: list[np.ndarray] = []
     for key in channels[:24]:
         vals = np.array([row.series.get(key, (np.nan,) * 4) for row in rows])
         if np.any(~np.isfinite(vals[:n, 0])):
@@ -339,6 +342,9 @@ class _Bank:
 
     values: np.ndarray
     threshold: np.ndarray
+    # Zero-based factor pairs in the compact matrix. The raw incidence
+    # dictionary and its intercept fall outside that range.
+    pairs: np.ndarray
 
 
 def _bank(
@@ -358,7 +364,7 @@ def _bank(
     keep = (i > 0) | (j >= p)
     i, j = i[keep], j[keep]
     if not len(i):
-        return _Bank(np.zeros((len(x), 0)), np.zeros(0))
+        return _Bank(np.zeros((len(x), 0)), np.zeros(0), np.zeros((0, 2), dtype=int))
     mean = (train.T @ train)[i, j] / n
     sq = train * train
     v = (sq.T @ sq)[i, j] / n - mean * mean
@@ -389,7 +395,8 @@ def _bank(
             selected[idx[best]] = True
     prod = x[:, i[selected]] * x[:, j[selected]]
     standardized = (prod - mean[selected]) / np.sqrt(v[selected])
-    return _Bank(np.clip(standardized, -5.0, 5.0), limits[selected])
+    pairs = np.column_stack((i[selected], j[selected])) - 1
+    return _Bank(np.clip(standardized, -5.0, 5.0), limits[selected], pairs)
 
 
 def _score(x: np.ndarray, r: np.ndarray, h: np.ndarray) -> np.ndarray:
@@ -403,9 +410,12 @@ class _Assignment:
     residual: np.ndarray
     variance: np.ndarray
     selected: np.ndarray
+    curved: np.ndarray | None = None
 
 
-def _assignment(base: np.ndarray, text: np.ndarray, a: np.ndarray) -> _Assignment:
+def _assignment(
+    base: np.ndarray, text: np.ndarray, a: np.ndarray, *, balance: bool = False
+) -> _Assignment:
     """A and baseline predictors only. No outcomes even as a screening target."""
     n = len(a)
     x = np.column_stack((np.ones(len(base)), base))
@@ -425,8 +435,22 @@ def _assignment(base: np.ndarray, text: np.ndarray, a: np.ndarray) -> _Assignmen
         x = np.column_stack((x, bank.values[:, k]))
         penalty = np.r_[penalty, 32.0]
         b, r, h = _fit_ridge(x[:n], a, penalty, True)
+    curved = None
+    if balance:
+        # Preserve the screened residual r and variance h for the existing
+        # outcome support search. Only the final prediction fit is enriched.
+        curved = bounded_products(base, bank.pairs[selected], n)
+        if curved.shape[1]:
+            x = np.column_stack((x, curved))
+            penalty = np.r_[penalty, np.full(curved.shape[1], 64.0)]
+            b, _, _ = _fit_ridge(x[:n], a, penalty, True)
+        bends = assignment_curvature(_linear(x, b), n)
+        if bends.shape[1]:
+            x = np.column_stack((x, bends))
+            penalty = np.r_[penalty, np.full(bends.shape[1], 64.0)]
+            b, _, _ = _fit_ridge(x[:n], a, penalty, True)
     e = expit(_linear(x[n:], b))
-    return _Assignment(e, r, h, bank.values[:, selected])
+    return _Assignment(e, r, h, bank.values[:, selected], curved)
 
 
 def _outcome(
@@ -508,6 +532,35 @@ def _outcome(
         pen = np.r_[penalty, np.full(tr.shape[1] - len(penalty), 32.0 * penalty_scale)]
         b, r, h = _fit_ridge(tr, y, pen, binary)
 
+    if assignment.curved is not None:
+        # A signed product brings its main effect even when the original
+        # prognosis screen did not select it. Only enrich the common part.
+        main_idx = selected + [
+            k - x.shape[1]
+            for k in signed_idx
+            if k >= x.shape[1] and k - x.shape[1] not in selected
+        ]
+        extra = bounded_products(base, bank.pairs[main_idx], n)
+        curved = np.column_stack((assignment.curved, extra))
+        if curved.shape[1]:
+            pad = main.shape[1] + 2 - len(penalty)
+            main = np.column_stack((main, curved))
+            tr = np.column_stack(
+                (
+                    np.ones(n),
+                    signed,
+                    main[:n],
+                    signed[:, None] * modifiers[:n, signed_idx],
+                )
+            )
+            pen = np.r_[
+                penalty,
+                np.full(pad, 32.0 * penalty_scale),
+                np.full(curved.shape[1], 64.0 * penalty_scale),
+                np.full(len(signed_idx), 32.0 * penalty_scale),
+            ]
+            b, _, _ = _fit_ridge(tr, y, pen, binary)
+
     cut = main.shape[1] + 2
     mid = b[0] + _linear(main[n:], b[2:cut])
     shift = b[1] + _linear(modifiers[n:, signed_idx], b[cut:])
@@ -532,6 +585,7 @@ def fit_phrase_candidates(
     y: np.ndarray | None,
     *,
     binary: bool,
+    balance: bool = False,
     encode: Callable[[str], np.ndarray] | None = None,
 ) -> PhrasePredictions:
     """Fit one training complement. Pass y=None for assignment alone (RMST)."""
@@ -561,7 +615,7 @@ def fit_phrase_candidates(
         data = train.append(evaluation)
         base, transported = _base_matrix(data, n, a, encode)
         text = _lexical_matrix(data.rows, n)
-        assn = _assignment(base, text, a)
+        assn = _assignment(base, text, a, balance=balance)
         e = assn.predicted
         m0 = m1 = None
         if y is not None:
