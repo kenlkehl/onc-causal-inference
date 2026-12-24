@@ -815,11 +815,22 @@ def _swap_symmetric_folds(A: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
     return folds
 
 
-def _robust_continuous_scale(y: np.ndarray) -> tuple[float, float]:
-    """Strictly affine-equivariant robust (median, IQR/MAD/SD) standardization."""
+def _robust_continuous_scale(y: np.ndarray, *, relative: bool = False) -> tuple[float, float]:
+    """Robust (median, IQR/MAD/SD) standardization on a training subset.
+
+    V3.5 only uses the constant fallback for an observed constant. Earlier
+    paths also treat raw scales below an absolute threshold as constant.
+    """
     y_arr = np.asarray(y, dtype=np.float64)
     loc, raw_sd = float(np.median(y_arr)), float(np.std(y_arr))
-    if raw_sd <= 1e-12:
+    if relative:
+        if float(np.max(y_arr)) == float(np.min(y_arr)):
+            return loc, 1.0
+        if raw_sd == 0.0 or not np.isfinite(raw_sd):
+            # Protect the last-resort scale from under/overflow in squares.
+            peak = float(np.max(np.abs(y_arr - loc)))
+            raw_sd = peak * float(np.std((y_arr - loc) / peak))
+    elif raw_sd <= 1e-12:
         return loc, 1.0
     q75, q25 = np.quantile(y_arr, [0.75, 0.25])
     iqr_sd = float(q75 - q25) / _IQR_TO_SD
@@ -7472,6 +7483,7 @@ def _honest_tmle_ate_and_ci(
     use_rmst_boundary_floor: bool = False,
     alpha0_oof: np.ndarray | None = None,
     alpha1_oof: np.ndarray | None = None,
+    relative_continuous: bool = False,
 ) -> dict[str, Any]:
     """Cross-fitted exact TMLE ATE + separate raw SE / t_crit + binary rare-event floor."""
     n = len(A)
@@ -7505,11 +7517,25 @@ def _honest_tmle_ate_and_ci(
     ate = psi1 - psi0
 
     phi_i = (mu1_s - mu0_s) + (A * al1) * (Y - mu1_s) - ((1.0 - A) * al0) * (Y - mu0_s)
-    z_i = phi_i - float(np.mean(phi_i))
+    # For continuous V3.5 outcomes the influence function is in the
+    # original units. Absolute thresholds on its variance and fourth
+    # moment would change the interval under a mere change of units.
+    scaled = relative_continuous and outcome_type == "continuous"
+    unit = 1.0
+    if scaled:
+        shifted = phi_i - phi_i[0]
+        z_i = shifted - float(np.mean(shifted))
+        unit = float(np.max(np.abs(z_i)))
+        if unit > 0:
+            z_i = z_i / unit
+        fold_values = z_i
+    else:
+        z_i = phi_i - float(np.mean(phi_i))
+        fold_values = phi_i
     v_eif = float(np.sum(z_i * z_i)) / max(n * (n - 1), 1)
     uniq = np.unique(folds)
     v_fold = (
-        float(np.var([float(np.mean(phi_i[folds == k])) for k in uniq], ddof=1)) / len(uniq)
+        float(np.var([float(np.mean(fold_values[folds == k])) for k in uniq], ddof=1)) / len(uniq)
         if len(uniq) >= 2
         else 0.0
     )
@@ -7607,8 +7633,13 @@ def _honest_tmle_ate_and_ci(
             v_floor_total = se_nw_r * se_nw_r
             v_eif_adj = max(v_eif, v_floor_total)
 
-    v_ate = max(v_eif_adj, v_fold, v_floor_total, 1e-12)
-    se_raw = math.sqrt(v_ate)
+    zero_influence = bool(scaled and unit == 0.0)
+    if zero_influence:
+        # A constant empirical influence has no observed dispersion. Do
+        # not create spurious precision or uncertainty in arbitrary units.
+        sparse_warning = True
+    v_ate = max(v_eif_adj, v_fold, v_floor_total, 0.0 if scaled else 1e-12)
+    se_raw = unit * math.sqrt(v_ate)
 
     w_ipw = A * al1 + (1.0 - A) * al0
     nu_ipw = float((np.sum(w_ipw) ** 2) / max(float(np.sum(w_ipw * w_ipw)), 1e-12))
@@ -7661,8 +7692,9 @@ def _honest_tmle_ate_and_ci(
         "riesz_sum_inv_max_dev": riesz_sum_inv_max_dev,
         "ci_low": ate - t_crit * se_raw,
         "ci_high": ate + t_crit * se_raw,
-        "se_eif_raw": math.sqrt(max(v_eif, 0.0)),
-        "se_fold_raw": math.sqrt(max(v_fold, 0.0)),
+        "se_eif_raw": unit * math.sqrt(max(v_eif, 0.0)),
+        "se_fold_raw": unit * math.sqrt(max(v_fold, 0.0)),
+        "zero_influence_warning": zero_influence,
         "se_boundary_floor_raw": math.sqrt(max(v_floor_total, 0.0)),
         "sparse_outcome_warning": sparse_warning,
         "tmle_score_residual": max(res0, res1),
@@ -8039,6 +8071,7 @@ def project_midpoint_preserving_arms(
     is_bounded: bool,
     lo: float = 0.0,
     hi: float = 1.0,
+    relative_continuous: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """V3.4 continuous, midpoint-preserving, treatment-swap-equivariant box+moment projection.
 
@@ -8070,7 +8103,15 @@ def project_midpoint_preserving_arms(
     d_raw_r = (u1_r - u0_r) - tau_c
     # Learn the fallback from the reference population alone. A singleton
     # query has zero spread regardless of its contrast.
-    if len(u0_r) == 0 or float(np.std(d_raw_r)) <= 1e-15:
+    flat = len(u0_r) == 0
+    if not flat:
+        if relative_continuous and not is_bounded:
+            # The gate already confirmed a varying direction on its own
+            # residual scale. An absolute floor here could silently undo it.
+            flat = bool(np.ptp(d_raw_r) == 0.0)
+        else:
+            flat = float(np.std(d_raw_r)) <= 1e-15
+    if flat:
         return m0_e, m1_e, np.full(len(m0_e), tau_c, dtype=np.float64)
 
     d_raw_e = (u1_e - u0_e) - tau_c
@@ -8239,6 +8280,7 @@ def _select_deployed_rule_oof(
     orth_rloss_z_ratio: float = 1.0,
     arms_ok_z: float = 1.0,
     oof_folds: np.ndarray | None = None,
+    relative_continuous: bool = False,
 ) -> tuple[float, dict[str, Any]]:
     """Score the exact complete deployed arm rules on untouched outer-OOF factual observations.
 
@@ -8251,20 +8293,30 @@ def _select_deployed_rule_oof(
     """
     is_bin = outcome_type == "binary"
     m0, m1 = A_ctx < 0.5, A_ctx >= 0.5
+    mu0_0, mu1_0 = deployed_oof[0.0]
+    # Use one common unit for all candidates. Only immutable out-of-fold
+    # residuals of the flat comparator enter this scale. A constant shift
+    # in one arm therefore has no effect on the numerical guards.
+    unit = 1.0
+    scaled = relative_continuous and outcome_type == "continuous"
+    if scaled:
+        baseline_residual = Y_eval - np.where(m1, mu1_0, mu0_0)
+        peak = float(np.max(np.abs(baseline_residual), initial=0.0))
+        if peak > 0.0:
+            unit = peak * math.sqrt(float(np.mean((baseline_residual / peak) ** 2)))
 
     def _row_loss(mu0: np.ndarray, mu1: np.ndarray) -> np.ndarray:
         pf = np.where(m1, mu1, mu0)
         if is_bin:
             pc = np.clip(pf, 1e-5, 1.0 - 1e-5)
             return -(Y_eval * np.log(pc) + (1.0 - Y_eval) * np.log1p(-pc))
-        return (Y_eval - pf) ** 2
+        return ((Y_eval - pf) / unit) ** 2
 
     groups = []
     if oof_folds is not None:
         if oof_folds.shape != A_ctx.shape or oof_folds.dtype.kind not in "iu":
             raise ValueError("Expected one integer validation fold per context row")
         groups = [oof_folds == k for k in np.unique(oof_folds)]
-    mu0_0, mu1_0 = deployed_oof[0.0]
     l0 = _row_loss(mu0_0, mu1_0)
     tau_0 = mu1_0 - mu0_0
     use_orth = bool(require_orthogonal_rloss and e_oof is not None)
@@ -8277,6 +8329,9 @@ def _select_deployed_rule_oof(
         #   R0 = (Y - m) - (A - e) * tau_0  =>  R - W * (tau_0 + d_tau) == R0 - W * d_tau
         # Preserves exact treatment-offset invariance (Y -> Y + c*A, mu1 -> mu1 + c).
         R0_orth = R_orth - W_orth * tau_0
+        if scaled:
+            # Algebraically identical, without two avoidable subtractions.
+            R0_orth = baseline_residual / unit
         if is_bin and not unweighted_orth_rloss:
             wp_orth = 1.0 / np.clip(m0_marg * (1.0 - m0_marg), 0.025, 0.25)
             wp_orth = wp_orth / max(float(np.mean(wp_orth)), 1e-12)
@@ -8302,7 +8357,7 @@ def _select_deployed_rule_oof(
         # prediction is final. Offsets between fitted folds do not establish
         # heterogeneity within any fitted model. No centering is applied
         # to the predictions used to evaluate the actual deployment loss.
-        change = (mu1_a - mu0_a) - tau_0
+        change = ((mu1_a - mu0_a) - tau_0) / unit
         no_spread = float(np.std(change)) <= 1e-9
         if no_spread or (groups and all(float(np.std(change[g])) <= 1e-9 for g in groups)):
             diag["alpha_scores"][str(alpha)] = {
@@ -8334,8 +8389,7 @@ def _select_deployed_rule_oof(
         orth_se_diff = 0.0
         orth_z_improv = 0.0
         if use_orth:
-            d_tau = (mu1_a - mu0_a) - tau_0
-            lra = wp_orth * ((R0_orth - W_orth * d_tau) ** 2)
+            lra = wp_orth * ((R0_orth - W_orth * change) ** 2)
             diff_r = lra - lr0
             orth_mean_diff = float(np.mean(diff_r))
             orth_se_diff = float(np.std(diff_r, ddof=1)) / math.sqrt(max(len(diff_r), 1)) if len(diff_r) > 1 else 0.0
@@ -8366,6 +8420,11 @@ def _select_deployed_rule_oof(
                     "orth_rloss_ok": orth_ok,
                 }
             )
+        if scaled:
+            # Retain the historical diagnostics in squared outcome units.
+            for key in ("mean_diff", "se_diff", "orth_rloss_mean_diff", "orth_rloss_se_diff"):
+                if key in score_rec:
+                    score_rec[key] *= unit * unit
         diag["alpha_scores"][str(alpha)] = score_rec
 
     # Once heterogeneity passes the outer-OOF gate, choose the arms-ok alpha minimizing OOF risk
@@ -9585,7 +9644,7 @@ class _MidpointCalibrationFold:
     output_scale: float
 
     def residuals(self, fit: Callable[[np.ndarray, np.ndarray], Callable[[np.ndarray], np.ndarray]]) -> np.ndarray:
-        loc, scale = _robust_continuous_scale(self.train_y)
+        loc, scale = _robust_continuous_scale(self.train_y, relative=True)
         xv = (self.held_x - loc) / scale
         yv = (self.held_y - loc) / scale
         pred = xv
@@ -9712,6 +9771,7 @@ def _fit_pooled_midpoint_inside_tr(
     ] | None = None,
     calibration_target_raw: np.ndarray | None = None,
     initial_midpoints_raw: Mapping[str, np.ndarray] | None = None,
+    relative_continuous: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -9737,7 +9797,7 @@ def _fit_pooled_midpoint_inside_tr(
 
     def _fit_mid_base(bf_i: _BlockBundle, bf_v: _BlockBundle, bf_qv: _BlockBundle | None, y_i: np.ndarray, is_ref: bool) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
         if is_cont:
-            loc_m, sc_m = _robust_continuous_scale(y_i)
+            loc_m, sc_m = _robust_continuous_scale(y_i, relative=relative_continuous)
             y_fit = (y_i - loc_m) / sc_m
         else:
             loc_m, sc_m = 0.0, 1.0
@@ -9846,7 +9906,9 @@ def _fit_pooled_midpoint_inside_tr(
                 cal_folds[mi] = _MidpointCalibrationFold(
                     arm_mid_mj_raw, ym_i_raw, raw_in["b_arm_mid"][iva], calibration_target_raw[iva], y_scale_out
                 )
-            if len(itr) < 16 or float(np.std(ym_i_raw)) < 1e-12:
+            if len(itr) < 16 or (
+                np.ptp(ym_i_raw) == 0.0 if relative_continuous else float(np.std(ym_i_raw)) < 1e-12
+            ):
                 b_in_out[iva] = in_oof["b_arm_mid"][iva]
                 continue
             if len(uniq) == 3:
@@ -9862,7 +9924,7 @@ def _fit_pooled_midpoint_inside_tr(
                 b_in_out[iva] = in_oof["b_arm_mid"][iva]
                 continue
             if is_cont:
-                loc_mj, sc_mj = _robust_continuous_scale(ym_i_raw)
+                loc_mj, sc_mj = _robust_continuous_scale(ym_i_raw, relative=relative_continuous)
                 ym_mj_sc = (ym_i_raw - loc_mj) / sc_mj
             else:
                 loc_mj, sc_mj = 0.0, 1.0
@@ -10064,7 +10126,7 @@ def _fit_outer_fold_universe(
         Y_tr_s = Y_tr_raw.astype(np.float64)
         y_surr_tr = np.minimum(t_tr_norm, 1.0) if (is_rmst and t_tr_norm is not None) else Y_tr_s
     else:
-        y_loc_k, y_scale_k = _robust_continuous_scale(Y_tr_raw)
+        y_loc_k, y_scale_k = _robust_continuous_scale(Y_tr_raw, relative=v35_enhanced)
         Y_tr_s = (Y_tr_raw - y_loc_k) / y_scale_k
         y_surr_tr = Y_tr_s
 
@@ -10311,6 +10373,17 @@ def _fit_outer_fold_universe(
     # half. Never train a calibrator using predictions from the opposite fit.
     e_aux_cache: dict[tuple[bytes, bytes, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
+    def _screen_outcome(rows: np.ndarray | slice) -> np.ndarray:
+        """Keep the propensity screen on the same scale at every fit depth."""
+        y = y_surr_tr[rows]
+        if not v35_enhanced or is_bnd:
+            return y
+        treated = A_tr[rows] >= 0.5
+        y0 = float(np.mean(y[~treated])) if np.any(~treated) else 0.0
+        y1 = float(np.mean(y[treated])) if np.any(treated) else 0.0
+        centered = y - np.where(treated, y1, y0)
+        return centered / _robust_continuous_scale(centered, relative=True)[1]
+
     def _auxiliary_propensities(
         src: np.ndarray, hold: np.ndarray, run_seed: int, label: str,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -10326,15 +10399,7 @@ def _fit_outer_fold_universe(
         cols: dict[str, np.ndarray] = {}
 
         def _fit_small(rows: np.ndarray, ev: np.ndarray, offset: int, suffix: str) -> dict[str, np.ndarray]:
-            y = y_surr_tr[rows]
-            if not is_bnd:
-                # Match the full V3.5 propensity screen. A constant treatment
-                # shift must leave the within-arm prognostic signal unchanged.
-                treated = A_tr[rows] >= 0.5
-                y0 = float(np.mean(y[~treated])) if np.any(~treated) else 0.0
-                y1 = float(np.mean(y[treated])) if np.any(treated) else 0.0
-                y = y - np.where(treated, y1, y0)
-                y = y / _robust_continuous_scale(y)[1]
+            y = _screen_outcome(rows)
             fitted = _fit_propensity_models_set(
                 bf_base.slice_rows(rows), bf_base.slice_rows(ev), None, A_tr[rows], y, None,
                 mode="small", is_refit=False, seed=run_seed + offset, screen_highdim=True,
@@ -10423,7 +10488,7 @@ def _fit_outer_fold_universe(
         bf_itr_m, bf_iva_m = _get_inner_bundles(int(m), itr, iva)
         res_em = _fit_propensity_models_set(
             bf_itr_m, bf_iva_m, None,
-            A_tr[itr], y_surr_tr[itr], None,
+            A_tr[itr], _screen_outcome(itr), None,
             mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
             use_centered_tensor=use_centered_tensor,
@@ -10461,7 +10526,7 @@ def _fit_outer_fold_universe(
                 bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
                 res_s = _fit_propensity_models_set(
                     bf_ia_s, bf_oth_s, None,
-                    A_tr[ia], y_surr_tr[ia], None,
+                    A_tr[ia], _screen_outcome(ia), None,
                     mode=mode, is_refit=False, seed=seed + 311 + fold_k * 17 + int(a_f),
                     v33_deep=True, enable_d5_lgb=v35_enhanced,
                     use_centered_tensor=use_centered_tensor,
@@ -10544,7 +10609,7 @@ def _fit_outer_fold_universe(
                         s_tr = idx_mj[loc_tr]
                         r_s = _fit_propensity_models_set(
                             bf_mj_j.slice_rows(loc_tr), bf_mj_j.slice_rows(loc_va), None,
-                            A_tr[s_tr], y_surr_tr[s_tr], None,
+                            A_tr[s_tr], _screen_outcome(s_tr), None,
                             mode=mode, is_refit=False, seed=seed + 317 + fold_k * 17 + int(j_f) * 3 + s_k,
                             v33_deep=True, enable_d5_lgb=v35_enhanced,
                             use_centered_tensor=use_centered_tensor,
@@ -10606,7 +10671,7 @@ def _fit_outer_fold_universe(
     # Refit propensity models once on ALL of tr -> predict ONCE onto va & q
     ref_cv = in_folds if mode == "full" else None
     e_ref = _fit_propensity_models_set(
-        bf_tr, bf_va, bf_q, A_tr, y_surr_tr, ref_cv,
+        bf_tr, bf_va, bf_q, A_tr, _screen_outcome(slice(None)), ref_cv,
         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
         use_centered_tensor=use_centered_tensor,
@@ -10898,7 +10963,7 @@ def _fit_outer_fold_universe(
                 loc_s, sc_s = 0.0, 1.0
                 y_sub = Y_tr_s[sub_idx]
             else:
-                loc_s, sc_s = _robust_continuous_scale(Y_tr_s[sub_idx])
+                loc_s, sc_s = _robust_continuous_scale(Y_tr_s[sub_idx], relative=v35_enhanced)
                 y_sub = (Y_tr_s[sub_idx] - loc_s) / sc_s
             a_sub = A_tr[sub_idx]
             i0_loc = np.where(a_sub < 0.5)[0]
@@ -11031,7 +11096,7 @@ def _fit_outer_fold_universe(
             if is_bin:
                 M0_sc, M1_sc, Y_sc = M0_sub, M1_sub, Y_sub
             else:
-                loc_w, sc_w = _robust_continuous_scale(Y_sub)
+                loc_w, sc_w = _robust_continuous_scale(Y_sub, relative=v35_enhanced)
                 M0_sc = (M0_sub - loc_w) / sc_w
                 M1_sc = (M1_sub - loc_w) / sc_w
                 Y_sc = (Y_sub - loc_w) / sc_w
@@ -11292,7 +11357,7 @@ def _fit_outer_fold_universe(
     # On V3.3/V3.4 continuous outcomes, standardize strictly AFTER the inner-OOF TMLE calls
     # (preserving exact 0.0 inner-fold decoupling on mu0_in/mu1_in AND exact affine equivariance for CATE/midpoint!)
     if v33_deep and (not is_bin) and (not is_rmst):
-        y_loc_k, y_scale_k = _robust_continuous_scale(Y_tr_raw)
+        y_loc_k, y_scale_k = _robust_continuous_scale(Y_tr_raw, relative=v35_enhanced)
         Y_in_eff = (Y_in_eff - y_loc_k) / y_scale_k
         mu0_in = (mu0_in - y_loc_k) / y_scale_k
         mu1_in = (mu1_in - y_loc_k) / y_scale_k
@@ -11334,7 +11399,7 @@ def _fit_outer_fold_universe(
             mu1_tr_raw_m = mu1_mj_arr[ord_m]
             ye_tr_raw_m = ye_mj_arr[ord_m]
             if (not is_bin) and (not is_rmst):
-                loc_m, sc_m = _robust_continuous_scale(ye_tr_raw_m)
+                loc_m, sc_m = _robust_continuous_scale(ye_tr_raw_m, relative=v35_enhanced)
                 Y_m_s = (ye_tr_raw_m - loc_m) / sc_m
                 mu0_m_s = (mu0_tr_raw_m - loc_m) / sc_m
                 mu1_m_s = (mu1_tr_raw_m - loc_m) / sc_m
@@ -11572,7 +11637,7 @@ def _fit_outer_fold_universe(
                     loc_s, sc_s = 0.0, 1.0
                     Y_s_str = Y_s_raw
                 else:
-                    loc_s, sc_s = _robust_continuous_scale(Y_s_raw)
+                    loc_s, sc_s = _robust_continuous_scale(Y_s_raw, relative=v35_enhanced)
                     Y_s_str = (Y_s_raw - loc_s) / sc_s
                 y_surr_s = Y_s_str
                 if use_2f:
@@ -11592,7 +11657,7 @@ def _fit_outer_fold_universe(
                             if not len(l_tr1):
                                 l_tr1 = l_tr
                             if not is_bin:
-                                loc_l, sc_l = _robust_continuous_scale(Y_s_raw[l_tr])
+                                loc_l, sc_l = _robust_continuous_scale(Y_s_raw[l_tr], relative=v35_enhanced)
                                 y_fit = (Y_s_raw - loc_l) / sc_l
                         r0_sk = _fit_arm_outcome_models_set(
                             bf_ss.slice_rows(l_tr0), bf_ss.slice_rows(l_va), None, y_fit[l_tr0], None,
@@ -12131,6 +12196,7 @@ def _fit_outer_fold_universe(
         inner_sub_ym_arm_fn=_inner_sub_ym_arm_fn,
         calibration_target_raw=calibration_target_raw,
         initial_midpoints_raw=initial_midpoints_raw,
+        relative_continuous=v35_enhanced and not is_bnd,
     )
 
     if v35_enhanced:
@@ -14573,6 +14639,7 @@ class _OutsideInCausalPipelineBase:
             use_rmst_boundary_floor=self._v34_hardened,
             alpha0_oof=alpha0_oof if has_riesz_oof else None,
             alpha1_oof=alpha1_oof if has_riesz_oof else None,
+            relative_continuous=self._v35_enhanced,
         )
         psi0, psi1, ate_s = ate_res["psi0"], ate_res["psi1"], ate_res["ate"]
 
@@ -14592,6 +14659,7 @@ class _OutsideInCausalPipelineBase:
             orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
             arms_ok_z=float(getattr(self, "arms_ok_z", 1.0)),
             oof_folds=folds if self._v35_enhanced else None,
+            relative_continuous=self._v35_enhanced,
         )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
@@ -14604,7 +14672,8 @@ class _OutsideInCausalPipelineBase:
             )
         elif self._v34_hardened:
             mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0,
+                relative_continuous=self._v35_enhanced,
             )
         elif self._v33_deep and alpha_star <= 0.0:
             mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
@@ -14726,6 +14795,8 @@ class _OutsideInCausalPipelineBase:
                 )
             if self._v35_enhanced:
                 v33_extra["riesz_weights_arm0"] = mean_riesz_w0
+                if ot == "continuous":
+                    v33_extra["zero_influence_warning"] = ate_res["zero_influence_warning"]
                 v33_extra["riesz_weights_arm1"] = mean_riesz_w1
                 v33_extra["riesz_ess_arm0"] = float(ate_res["riesz_ess_arm0_within"])
                 v33_extra["riesz_ess_arm1"] = float(ate_res["riesz_ess_arm1_within"])

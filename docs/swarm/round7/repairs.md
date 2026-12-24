@@ -55,3 +55,15 @@ The [regression tests](../../../tests/test_round7_directions.py) cover all three
 ```bash
 ~/thisenv/bin/python -m scripts.swarm.round7_development zero 2 160 prior "$(mktemp -d)"
 ```
+
+## Outcome units, standard errors and model selection
+
+The original continuous-outcome code used absolute cutoffs at several points, some after predictions had been returned to raw units. In a balanced experiment with 100 observations, alternating treatment, within-arm residuals of ±1 and arm means 0 and .5, it gave SE .20101 with 98 degrees of freedom. Multiplying the outcome and fitted means by 10⁻⁶ and converting back gave SE 1 and four degrees of freedom. In other controlled cases, changing units admitted a model that harmed controls or rejected a varying rule with perfect factual predictions.
+
+The shared V3.5 repair uses the following scales.
+
+* Each training subset uses its own robust continuous scale. A constant outcome retains the unit fallback. Both main and auxiliary propensity screens center by treatment arm within the training slice. No outcome from a held-out patient determines that slice's transformation.
+* For uncertainty, center the empirical influence values and divide by their largest absolute centered value before computing dispersion, between-fold variation and the fourth-moment ratio. Restore the original units of each SE. If all values agree exactly, the empirical SE is zero, with both a sparse-outcome warning and a specific zero-influence warning. A degenerate interval has no demonstrated confidence level. Binary and survival endpoints retain their boundary floors.
+* For the pooled comparison after all holdout predictions are fixed, use one common RMS of the factual residuals under the constant-contrast rule. This makes the small thresholds on spread and arm-specific losses relative to the study's own scale. Report loss differences in squared outcome units. If every residual is zero, strict factual improvement is impossible. The final unbounded projection no longer applies an additional absolute threshold to a direction that passed the gate.
+
+[The reproducible fixture](../../../tests/test_round7_units.py) includes 200 context patients, 22 queries and three folds. The original estimate was .70396 with SE .14529, alpha 1 and query SD 1.95177. At a scale factor of 2⁻³⁴ the old SE converted back to 17,179.87 and alpha fell to zero. At 2⁻⁶⁴ even the original-unit point estimate changed to .63348. The shared repair recovered the reference estimate, interval, decision and both arm predictions at both small scales. This is a numerical consistency check. It does not address transformations that lose information in floating point, extreme overflow or the calibration of the interval under misspecification.
