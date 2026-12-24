@@ -90,6 +90,10 @@ def _components(p):
         "positive_effect_attenuation_folds": sum(
             r["effect_attenuation"] > 0 for r in activity
         ),
+        "sparse_assignment_folds": sum(
+            r.get("e_sparse_propensity") is not None for r in activity
+        ),
+        "sparse_assignment": weight("prop_weights", "e_sparse_propensity"),
         "phrase_folds": len(phrase),
         "phrase_fit_folds": sum(f.get("fitted", False) for f in phrase),
         "balance_folds": sum(f.get("balance_enabled", False) for f in phrase),
@@ -568,6 +572,7 @@ def law_summaries(rows):
             "pearson",
             "spearman",
             "phrase_assignment",
+            "sparse_assignment",
             "phrase_arm0",
             "phrase_arm1",
             "sparse_effect",

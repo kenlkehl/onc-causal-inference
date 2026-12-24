@@ -525,6 +525,7 @@ def test_receipt_checks_effective_components_even_before_postfit_suppression():
                 "numeric_columns": 0,
                 "effect_attenuation": 0.0,
                 "e_phrase": 0.5,
+                "e_sparse_propensity": None,
                 "m_phrase0": 0.7,
                 "m_phrase1": 0.6,
                 "sparse_score_r": None,
@@ -534,6 +535,16 @@ def test_receipt_checks_effective_components_even_before_postfit_suppression():
         ],
     )
     ev.check_fitted_components(s, p, opts)
+    option = {**opts, "use_sparse_propensity": True}
+    with pytest.raises(ValueError, match="weights"):
+        ev.check_fitted_components(s, p, option)
+    for r in p.extra["fold_activity"]:
+        r["e_sparse_propensity"] = 0.1
+    ev.check_fitted_components(s, p, option)
+    with pytest.raises(ValueError, match="weights"):
+        ev.check_fitted_components(s, p, opts)
+    for r in p.extra["fold_activity"]:
+        r["e_sparse_propensity"] = None
     for bad in (None, True, -0.5, 1.1, float("nan")):
         r = p.extra["fold_activity"][1]
         r["effect_attenuation"] = bad

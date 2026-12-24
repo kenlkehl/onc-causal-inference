@@ -10034,6 +10034,7 @@ def _fit_outer_fold_universe(
     use_sparse_prior: bool = False,
     use_residual_midpoint: bool = False,
     phrase_data: tuple[PhraseInputs, PhraseInputs, PhraseInputs] | None = None,
+    sparse_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     use_phrase_balance: bool = False,
     phrase_encoder: Callable[[str], np.ndarray] | None = None,
 ) -> _OuterFoldResult:
@@ -10302,6 +10303,9 @@ def _fit_outer_fold_universe(
         va_end = len(sub) + (len(hold) if hold is not None else n_va)
         return basis[:len(sub)], basis[len(sub):va_end], basis[va_end:] if hold is None else None
 
+    if sparse_data is not None:
+        from oci.swarm_pipeline.sparse_propensity import sparse_propensity_fold
+
     prop_fb = fallbacks if v34_hardened else None
     # Reuse the small Stage 5 propensity fits for calibration *inside* each
     # half. Never train a calibrator using predictions from the opposite fit.
@@ -10397,6 +10401,8 @@ def _fit_outer_fold_universe(
                     parts = [held_cols]
                     if phrase_data is not None:
                         parts.append(_phrase_fit(src, hold).propensity)
+                    if sparse_data is not None:
+                        parts.append(sparse_propensity_fold(sparse_data, A_tr, src, hold)[0])
                     if mil_sl_active and mi in mil_in_p:
                         parts.append(mil_in_p[mi][0]["e"][sub == g])
                     e_aux[sub == g] = np.clip(np.mean(np.column_stack(parts), axis=1), floor, 1.0 - floor)
@@ -10421,6 +10427,8 @@ def _fit_outer_fold_universe(
         )
         if phrase_data is not None:
             res_em["e_phrase"] = (_phrase_fit(itr, iva).propensity, None)
+        if sparse_data is not None:
+            res_em["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, itr, iva)
         for nm, (pv, _) in res_em.items():
             if nm not in e_in_base:
                 e_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
@@ -10457,6 +10465,8 @@ def _fit_outer_fold_universe(
                 )
                 if phrase_data is not None:
                     res_s["e_phrase"] = (_phrase_fit(ia, oth).propensity, None)
+                if sparse_data is not None:
+                    res_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, ia, oth)
                 es_map = {nm: res_s[nm][0] for nm in res_s}
                 if mil_sl_active and int(a_f) in mil_sg_p:
                     es_map["e_mil"] = mil_sg_p[int(a_f)][1]["e"]
@@ -10539,6 +10549,8 @@ def _fit_outer_fold_universe(
                         if phrase_data is not None:
                             pred = _phrase_fit(s_tr, idx_mj[loc_va])
                             r_s["e_phrase"] = (pred.propensity, None)
+                        if sparse_data is not None:
+                            r_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, s_tr, idx_mj[loc_va])
                         for nm in r_s:
                             E_sub[nm][sf == s_k] = r_s[nm][0]
                     if mil_sl_active and int(j_f) in mil_in_p and "e_mil" in E_sub:
@@ -10611,6 +10623,8 @@ def _fit_outer_fold_universe(
             "transported_query": 0 if transported is None else int(transported[n_va:].sum()),
         }
         e_ref["e_phrase"] = (e_phrase[:n_va], e_phrase[n_va:])
+    if sparse_data is not None:
+        e_ref["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, np.arange(n_tr), None)
     if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
         e_ref["e_mil"] = (mil_va_p["e"], mil_q_p["e"])
     e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
@@ -13350,6 +13364,10 @@ class _OutsideInCausalPipelineBase:
                 phrase_tr = phrase_ctx.take(tr)
                 if phrase_tr.active:
                     phrase_data = (phrase_tr, phrase_ctx.take(va), phrase_query)
+            sparse_data = None
+            if getattr(self, "use_sparse_propensity", False) and study_feat.d_manual:
+                assert study_feat.X_manual_ctx is not None and study_feat.X_manual_q is not None
+                sparse_data = (study_feat.X_manual_ctx[tr], study_feat.X_manual_ctx[va], study_feat.X_manual_q)
             fold_meta.append((k, va, bf_va))
             fold_kwargs_list.append(
                 {
@@ -13380,6 +13398,7 @@ class _OutsideInCausalPipelineBase:
                     "use_sparse_prior": getattr(self, "use_sparse_prior", False),
                     "use_residual_midpoint": getattr(self, "use_residual_midpoint", False),
                     "phrase_data": phrase_data,
+                    "sparse_data": sparse_data,
                     "phrase_encoder": phrase_encoder,
                     "use_phrase_balance": getattr(self, "use_phrase_balance", False),
                     "in_folds_override": in_folds_k,
@@ -14412,6 +14431,7 @@ class _OutsideInCausalPipelineBase:
                     {
                         "numeric_columns": int(width),
                         "e_phrase": r.prop_weights.get("e_phrase"),
+                        "e_sparse_propensity": r.prop_weights.get("e_sparse_propensity"),
                         "m_phrase0": r.outcome_arm0_weights.get("m_phrase"),
                         "m_phrase1": r.outcome_arm1_weights.get("m_phrase"),
                         "sparse_score_r": (
@@ -15263,6 +15283,10 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     censoring, calibration or final CATE learners. Changes to nuisances can
     propagate to downstream estimates and propensity-based support warnings.
 
+    use_sparse_propensity adds a training-only assignment candidate
+    using baseline measurements and their products. Its weight is recorded
+    under e_sparse_propensity. It is disabled by default.
+
     use_sparse_effect adds a residual-regression candidate with a
     fold-local dictionary of linear terms and products. use_sparse_prior
     adds a separate expert with a common prognostic adjustment and
@@ -15337,6 +15361,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_mkl_signed_interactions: bool | None = None,
         use_sparse_effect: bool = False,
         use_sparse_prior: bool = False,
+        use_sparse_propensity: bool = False,
         use_residual_midpoint: bool = False,
         use_joint_support: bool = False,
         use_phrase_adjustment: bool = False,
@@ -15405,6 +15430,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_centered_tensor = bool(use_centered_tensor)
         self.use_sparse_effect = bool(use_sparse_effect)
         self.use_sparse_prior = bool(use_sparse_prior)
+        self.use_sparse_propensity = bool(use_sparse_propensity)
         self.use_residual_midpoint = bool(use_residual_midpoint)
         self.use_joint_support = bool(use_joint_support)
         self.use_followup_support = bool(use_followup_support)

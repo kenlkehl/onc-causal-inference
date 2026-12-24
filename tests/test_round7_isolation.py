@@ -51,6 +51,7 @@ def _job(study):
         use_phrase_adjustment=True,
         use_sparse_effect=True,
         use_sparse_prior=True,
+        use_sparse_propensity=True,
         use_joint_support=True,
         use_residual_midpoint=True,
     )

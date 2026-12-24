@@ -392,6 +392,8 @@ def check_fitted_components(s, p, settings):
             "sparse_score_r": settings.get("use_sparse_effect"),
             "sparse_prior_r": settings.get("use_sparse_prior"),
             "e_phrase": is_phrase,
+            "e_sparse_propensity": settings.get("use_sparse_propensity")
+            and s.d_manual > 0,
             "m_phrase0": is_phrase and s.outcome_type != "rmst",
             "m_phrase1": is_phrase and s.outcome_type != "rmst",
         }.items():

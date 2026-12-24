@@ -55,6 +55,7 @@ def _job(k=3, outcome="continuous", *, n=120, phrase=False):
         "rmst_n_bins": 10,
         "cf_trees": 1,
         "phrase_data": tuple(map(phrases, blocks)) if phrase else None,
+        "sparse_data": blocks if phrase else None,
         "use_sparse_effect": phrase,
         "use_sparse_prior": phrase,
     }
