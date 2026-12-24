@@ -83,6 +83,7 @@ from oci.swarm_pipeline.phrase_adjustment import (
 )
 from oci.swarm_pipeline.round3_components import (
     SENTENCE_SET_MAX_EXACT_SENTENCES,
+    CalibrationFolds,
     SentenceSetSplit,
     SentenceSetStudyCache,
     build_mkl_tensor_feature_dicts,
@@ -830,6 +831,33 @@ def _robust_continuous_scale(y: np.ndarray) -> tuple[float, float]:
 
 def _robust_spread(x: np.ndarray) -> float:
     return max(_robust_continuous_scale(x)[1], 1e-8)
+
+
+def _auxiliary_clip(a: np.ndarray) -> float:
+    """Apply the pipeline's overlap floor to one training source."""
+    counts = np.bincount(np.asarray(a, dtype=np.int64), minlength=2)
+    p_min = float(np.min(counts)) / max(len(a), 1)
+    return max(0.005, min(0.015, 0.10 * p_min, 0.5 / math.sqrt(max(len(a), 1))))
+
+
+def _auxiliary_partition(folds: np.ndarray) -> np.ndarray:
+    """Keep the supplied partition unless stratification left a half empty."""
+    if len(folds) < 2:
+        raise ValueError("At least two training rows are needed for auxiliary cross-fitting")
+    if len(np.unique(folds)) == 1:
+        return np.arange(len(folds), dtype=np.int64) % 2
+    return folds
+
+
+def _auxiliary_arm_means(a: np.ndarray, y: np.ndarray, folds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Tiny-cell fallback computed exclusively from each scored half's complement."""
+    mu = [np.full(len(a), np.nan), np.full(len(a), np.nan)]
+    for group in np.unique(folds):
+        source = folds != group
+        for arm in (0, 1):
+            sel = source & (a == arm)
+            mu[arm][~source] = np.mean(y[sel if np.any(sel) else source])
+    return mu[0], mu[1]
 
 
 def _binary_col_mask(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -3510,7 +3538,8 @@ def _fit_platt_params(z: np.ndarray, y: np.ndarray) -> tuple[float, float]:
 
 
 def _fit_inner_platt_gate(
-    p_in: np.ndarray, y_tr: np.ndarray, in_folds: np.ndarray, eta_clip: float
+    p_in: np.ndarray, y_tr: np.ndarray, in_folds: np.ndarray, eta_clip: float,
+    *, calibration: CalibrationFolds | None = None,
 ) -> tuple[bool, float, float, np.ndarray]:
     """Strictly inside-tr inner-CV Platt calibration gate (never touches outer va)."""
     if len(y_tr) < 30 or min(int(np.sum(y_tr > 0.5)), int(np.sum(y_tr <= 0.5))) < 10:
@@ -3522,15 +3551,25 @@ def _fit_inner_platt_gate(
     if len(uniq) < 2:
         return False, 0.0, 1.0, np.clip(p_in, eta_clip, 1.0 - eta_clip)
     cal_in = np.full(len(y_tr), np.nan, dtype=np.float64)
+    trim = np.full(len(y_tr), eta_clip, dtype=np.float64)
+    if calibration is not None and not np.array_equal(calibration.folds, in_folds):
+        raise ValueError("Mismatched Platt calibration partition")
     for m in uniq:
         itr, iva = in_folds != m, in_folds == m
+        if calibration is None:
+            z_fit = z_in[itr]
+        else:
+            # z_in[itr] generally includes models fitted on iva. These anchors
+            # instead come from another cross-fit wholly inside itr.
+            z_fit = logit(np.clip(calibration.training[int(m)], 1e-5, 1.0 - 1e-5))
+            trim[iva] = calibration.clip[int(m)]
         if float(np.std(y_tr[itr])) < 1e-12:
             cal_in[iva] = p_in[iva]
         else:
-            am, bm = _fit_platt_params(z_in[itr], y_tr[itr])
+            am, bm = _fit_platt_params(z_fit, y_tr[itr])
             cal_in[iva] = expit(np.clip(am + bm * z_in[iva], -25.0, 25.0))
-    pr = np.clip(p_in, eta_clip, 1.0 - eta_clip)
-    pc = np.clip(cal_in, eta_clip, 1.0 - eta_clip)
+    pr = np.clip(p_in, trim, 1.0 - trim)
+    pc = np.clip(cal_in, trim, 1.0 - trim)
     if _logloss(y_tr, pc) < _logloss(y_tr, pr) - 1e-4:
         a_f, b_f = _fit_platt_params(z_in, y_tr)
         return True, a_f, b_f, pc
@@ -9535,6 +9574,28 @@ def _fit_cate_experts_set(
     return out
 
 
+@dataclass(frozen=True)
+class _MidpointCalibrationFold:
+    """One candidate comparison in raw units, before training-local scaling."""
+
+    train_x: np.ndarray
+    train_y: np.ndarray
+    held_x: np.ndarray
+    held_y: np.ndarray
+    output_scale: float
+
+    def residuals(self, fit: Callable[[np.ndarray, np.ndarray], Callable[[np.ndarray], np.ndarray]]) -> np.ndarray:
+        loc, scale = _robust_continuous_scale(self.train_y)
+        xv = (self.held_x - loc) / scale
+        yv = (self.held_y - loc) / scale
+        pred = xv
+        if len(self.train_x) >= 10:
+            predict = fit((self.train_x - loc) / scale, (self.train_y - loc) / scale)
+            pred = predict(xv)
+        # All candidates and folds are scored in the same working units.
+        return (yv - pred) * (scale / self.output_scale)
+
+
 def _fit_inner_cv_monotone_recalibrator(
     x_in: np.ndarray,
     y_in: np.ndarray,
@@ -9542,6 +9603,7 @@ def _fit_inner_cv_monotone_recalibrator(
     *,
     min_rows: int = 60,
     nonneg_linear_slope: bool = False,
+    calibration_folds: Mapping[int, _MidpointCalibrationFold] | None = None,
 ) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]:
     """V3.1 strictly inside-tr inner-CV-gated continuous recalibration map g(x).
 
@@ -9590,16 +9652,17 @@ def _fit_inner_cv_monotone_recalibrator(
     }
     sq_err: dict[str, np.ndarray] = {}
     for nm, fit_fn in fitters.items():
-        oof = np.full(len(x), np.nan, dtype=np.float64)
+        residual = np.full(len(x), np.nan, dtype=np.float64)
         for m in uniq:
             itr, iva = in_folds != m, in_folds == m
-            if int(np.sum(itr)) < 10:
-                oof[iva] = x[iva]
-                continue
-            oof[iva] = fit_fn(x[itr], y[itr])(x[iva])
-        if not np.all(np.isfinite(oof)):
+            if calibration_folds is None:
+                pred = x[iva] if int(np.sum(itr)) < 10 else fit_fn(x[itr], y[itr])(x[iva])
+                residual[iva] = y[iva] - pred
+            else:
+                residual[iva] = calibration_folds[int(m)].residuals(fit_fn)
+        if not np.all(np.isfinite(residual)):
             continue
-        sq_err[nm] = (y - oof) ** 2
+        sq_err[nm] = residual ** 2
         diag["cv_mse"][nm] = float(np.mean(sq_err[nm]))
     best = min(sq_err, key=lambda k: (float(np.mean(sq_err[k])), k != "identity"))
     diag["chosen"] = best
@@ -9647,6 +9710,8 @@ def _fit_pooled_midpoint_inside_tr(
         [int, np.ndarray, int, np.ndarray, np.ndarray],
         tuple[np.ndarray, np.ndarray] | None,
     ] | None = None,
+    calibration_target_raw: np.ndarray | None = None,
+    initial_midpoints_raw: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -9714,6 +9779,11 @@ def _fit_pooled_midpoint_inside_tr(
 
     uniq = np.unique(in_folds)
     in_oof = {nm: np.full(n_tr, np.nan, dtype=np.float64) for nm in cand_names}
+    # For V3.5 continuous calibration retain raw predictions. Reconstructing
+    # them after a global working-scale transform loses precision when a
+    # held-out outcome perturbation is large.
+    raw_in = dict(initial_midpoints_raw) if initial_midpoints_raw is not None else {}
+    cal_folds: dict[int, _MidpointCalibrationFold] = {}
     in_oof["b_arm_mid"][:] = arm_mid_in
     if extra_mid_cands:
         for enm, (e_in, _, _) in extra_mid_cands.items():
@@ -9729,12 +9799,18 @@ def _fit_pooled_midpoint_inside_tr(
             preds_m = _fit_mid_base(bf_i_m, bf_v_m, None, ym_i_raw, is_ref=False)
             for nm, (pv, _) in preds_m.items():
                 in_oof[nm][iva] = (pv - y_loc_out) / y_scale_out
+                if calibration_target_raw is not None:
+                    if nm not in raw_in:
+                        raw_in[nm] = np.full(n_tr, np.nan)
+                    raw_in[nm][iva] = pv
         else:
             preds_m = _fit_mid_base(bf_i_m, bf_v_m, None, ym_tr[itr], is_ref=False)
             for nm, (pv, _) in preds_m.items():
                 in_oof[nm][iva] = pv
 
     _assert_complete_fold_dict(in_oof, cand_names, n_tr, stage="midpoint_inner_cv")
+    if calibration_target_raw is not None:
+        _assert_complete_fold_dict(raw_in, cand_names, n_tr, stage="midpoint_calibration")
     B_in = np.column_stack([in_oof[nm] for nm in cand_names])
     if is_bnd:
         B_in = np.clip(B_in, 1e-4, 1.0 - 1e-4)
@@ -9764,6 +9840,12 @@ def _fit_pooled_midpoint_inside_tr(
             iva = np.where(in_folds == m)[0]
             ym_i_raw, y_loc_out, y_scale_out = inner_ym_fn(mi, itr)
             arm_mid_mj_raw = inner_arm_mid_fn(mi, itr)
+            if calibration_target_raw is not None:
+                # Use the same arm-midpoint fallback as b_in_out whenever
+                # a nested fit is unavailable on this complement.
+                cal_folds[mi] = _MidpointCalibrationFold(
+                    arm_mid_mj_raw, ym_i_raw, raw_in["b_arm_mid"][iva], calibration_target_raw[iva], y_scale_out
+                )
             if len(itr) < 16 or float(np.std(ym_i_raw)) < 1e-12:
                 b_in_out[iva] = in_oof["b_arm_mid"][iva]
                 continue
@@ -9836,6 +9918,13 @@ def _fit_pooled_midpoint_inside_tr(
                 B_mj = np.clip(B_mj, 1e-4, 1.0 - 1e-4)
             w_mid_m = _solve_simplex_mse_core(B_mj, ym_mj_sc, l2_reg=1e-4)
             b_in_out[iva] = B_in[iva] @ w_mid_m
+            if calibration_target_raw is not None:
+                # The fitted stack is valid for iva. The calibration training
+                # rows instead use the fixed mean of their subfold predictions.
+                held_raw = np.column_stack([raw_in[nm][iva] for nm in cand_names]) @ w_mid_m
+                cal_folds[mi] = _MidpointCalibrationFold(
+                    np.mean(B_mj_raw, axis=1), ym_i_raw, held_raw, calibration_target_raw[iva], y_scale_out
+                )
     else:
         b_in_out = B_in @ w_mid
     b_va_out = B_va @ w_mid
@@ -9847,7 +9936,8 @@ def _fit_pooled_midpoint_inside_tr(
         # is reused so the outer-OOF CATE gate compares paths sharing one calibration map.
         if recal_map is None:
             g_map, g_diag = _fit_inner_cv_monotone_recalibrator(
-                b_in_out, ym_tr, in_folds, nonneg_linear_slope=nonneg_linear_slope
+                b_in_out, ym_tr, in_folds, nonneg_linear_slope=nonneg_linear_slope,
+                calibration_folds=cal_folds or None,
             )
             if recal_map_out is not None:
                 recal_map_out.append(g_map)
@@ -9964,6 +10054,7 @@ def _fit_outer_fold_universe(
     is_bin = outcome_type == "binary"
     is_rmst = outcome_type == "rmst"
     is_bnd = is_bin or is_rmst
+    crossfit_aux = v35_enhanced and v34_hardened and v33_deep
 
     # 1. Strictly fold-k-local outcome scaling (ZERO leakage from va!; on v33_deep continuous
     #    nuisances scale strictly inside each subset fit so inner folds I_j stay 0.0-decoupled!)
@@ -10212,6 +10303,107 @@ def _fit_outer_fold_universe(
         return basis[:len(sub)], basis[len(sub):va_end], basis[va_end:] if hold is None else None
 
     prop_fb = fallbacks if v34_hardened else None
+    # Reuse the small Stage 5 propensity fits for calibration *inside* each
+    # half. Never train a calibrator using predictions from the opposite fit.
+    e_aux_cache: dict[tuple[bytes, bytes, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _auxiliary_propensities(
+        src: np.ndarray, hold: np.ndarray, run_seed: int, label: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return source OOF, stacked holdout, and holdout base predictions."""
+        key = (src.tobytes(), hold.tobytes(), run_seed)
+        if key in e_aux_cache:
+            return e_aux_cache[key]
+        # A supervised representation on src can depend on both halves of src.
+        bf_base = bf_tr_base if bf_tr_base is not None else bf_tr
+        a_src = A_tr[src]
+        eta_src = _auxiliary_clip(a_src)
+        e_source = np.full(len(src), 0.5)
+        cols: dict[str, np.ndarray] = {}
+
+        def _fit_small(rows: np.ndarray, ev: np.ndarray, offset: int, suffix: str) -> dict[str, np.ndarray]:
+            y = y_surr_tr[rows]
+            if not is_bnd:
+                loc, sc = _robust_continuous_scale(y)
+                y = (y - loc) / sc
+            fitted = _fit_propensity_models_set(
+                bf_base.slice_rows(rows), bf_base.slice_rows(ev), None, A_tr[rows], y, None,
+                mode="small", is_refit=False, seed=run_seed + offset, screen_highdim=True,
+                fallbacks=prop_fb, stage_label=f"{label}_e_{suffix}",
+            )
+            return {nm: v[0] for nm, v in fitted.items()}
+
+        if len(src) >= 2:
+            sf = _auxiliary_partition(_swap_symmetric_folds(A_tr_int[src], 2, seed=run_seed + 13))
+            for sk in (0, 1):
+                tr, va = sf != sk, sf == sk
+                floor = _auxiliary_clip(a_src[tr])
+                if len(src) >= 12:
+                    base = _fit_small(src[tr], src[va], 53 + sk * 5, f"s{sk}")
+                    for nm, pv in base.items():
+                        if nm not in cols:
+                            cols[nm] = np.full(len(src), np.nan)
+                        cols[nm][va] = pv
+                    pred = np.mean(np.column_stack([base[nm] for nm in sorted(base)]), axis=1)
+                else:
+                    pred = np.mean(a_src[tr])
+                e_source[va] = np.clip(pred, floor, 1.0 - floor)
+        if cols:
+            names = sorted(cols)
+            ref = _fit_small(src, hold, 67, "ref")
+            _assert_complete_fold_dict(cols, names, len(src), stage=f"{label}_e_train")
+            _assert_complete_fold_dict(ref, names, len(hold), stage=f"{label}_e_hold")
+            w = _fit_simplex_weights(np.column_stack([cols[nm] for nm in names]), a_src, is_binary=True)
+            held_cols = np.column_stack([ref[nm] for nm in names])
+            e_held = np.clip(held_cols @ w, eta_src, 1.0 - eta_src)
+        else:
+            e_held = np.full(len(hold), np.clip(np.mean(a_src), eta_src, 1.0 - eta_src))
+            held_cols = e_held[:, None]
+        result = (e_source, e_held, held_cols)
+        e_aux_cache[key] = result
+        return result
+
+    sub_calibration: dict[int, CalibrationFolds] = {}
+    e_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    if crossfit_aux:
+        for m in uniq_in:
+            mi = int(m)
+            itr = np.flatnonzero(in_folds != m)
+            if len(uniq_in) == 3:
+                sub = in_folds[itr]
+            else:
+                # Keep the existing outcome split, including any MIL alignment.
+                # The separate propensity split remains in the main stack fit.
+                sub = _auxiliary_partition(_get_mj_subsplit(mi, itr, seed + 419 + fold_k * 19 + mi))
+            training: dict[int, np.ndarray] = {}
+            clips: dict[int, float] = {}
+            e_aux = np.full(len(itr), np.nan)
+            for pos, g in enumerate(np.unique(sub)):
+                src, hold = itr[sub != g], itr[sub == g]
+                if len(uniq_in) == 3:
+                    ai = int(in_folds[src[0]])
+                    hold = np.flatnonzero(in_folds != ai)
+                    run_seed = seed + 541 + fold_k * 23 + ai * 11
+                    label = f"fold{fold_k}_s5single{ai}"
+                else:
+                    run_seed = seed + 541 + fold_k * 23 + mi * 11 + pos * 3
+                    label = f"fold{fold_k}_in{mi}_s5sub{pos}"
+                e_src, _, held_cols = _auxiliary_propensities(src, hold, run_seed, label)
+                training[int(g)] = e_src
+                floor = clips[int(g)] = _auxiliary_clip(A_tr[src])
+                if len(uniq_in) != 3:
+                    # Equal weights on the small refits, plus the existing
+                    # source-only phrase and MIL columns where available.
+                    parts = [held_cols]
+                    if phrase_data is not None:
+                        parts.append(_phrase_fit(src, hold).propensity)
+                    if mil_sl_active and mi in mil_in_p:
+                        parts.append(mil_in_p[mi][0]["e"][sub == g])
+                    e_aux[sub == g] = np.clip(np.mean(np.column_stack(parts), axis=1), floor, 1.0 - floor)
+            sub_calibration[mi] = CalibrationFolds(sub, training, clips)
+            if len(uniq_in) != 3:
+                e_mj_by_fold[mi] = (itr, e_aux)
+
     e_in_base: dict[str, np.ndarray] = {}
     writes_e = np.zeros(n_tr, dtype=np.int64)
     for m in uniq_in:
@@ -10243,11 +10435,11 @@ def _fit_outer_fold_universe(
     _assert_complete_fold_dict(e_in_base, e_names, n_tr, stage=f"fold{fold_k}_prop_in")
     E_in_mat = np.column_stack([e_in_base[nm] for nm in e_names])
 
-    e_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     eta_mj_by_fold: dict[int, float] = {}
     if v33_deep:
         # V3.3/V3.4 exact 0.0 inner-fold outcome & assignment decoupling via pairwise nested sub-split
         e_in = np.full(n_tr, np.nan, dtype=np.float64)
+        e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
         if len(uniq_in) == 3:
             e_single: dict[int, tuple[np.ndarray, dict[str, np.ndarray]]] = {}
             for a_f in uniq_in:
@@ -10285,21 +10477,34 @@ def _fit_outer_fold_universe(
                 A_mj = A_tr[idx_mj]
                 f_mj = in_folds[idx_mj]
                 w_ej = _fit_simplex_weights(E_mj, A_mj, is_binary=True)
-                w_ea = _fit_simplex_weights(E_a_from_b, A_tr[idx_a], is_binary=True)
-                w_eb = _fit_simplex_weights(E_b_from_a, A_tr[idx_b], is_binary=True)
-                e_mj_raw = np.concatenate(
-                    [
-                        np.clip(E_a_from_b @ w_eb, 1e-5, 1.0 - 1e-5),
-                        np.clip(E_b_from_a @ w_ea, 1e-5, 1.0 - 1e-5),
-                    ]
-                )
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
                 eta_mj = max(0.005, min(0.015, 0.10 * pi_min_mj, 0.5 / math.sqrt(max(float(len(A_mj)), 1.0))))
                 eta_mj_by_fold[int(j_f)] = eta_mj
-                use_pj, paj, pbj, e_mj_cal = _fit_inner_platt_gate(e_mj_raw, A_mj, f_mj, eta_mj)
-                if v34_hardened:
-                    e_mj_by_fold[int(j_f)] = (idx_mj, e_mj_cal)
+                if crossfit_aux:
+                    # A weight learned on b from predictions fitted on a leaks
+                    # a's labels back into a. Only j may use the learned stack.
+                    cal = sub_calibration[int(j_f)]
+                    order = np.argsort(idx_mj)
+                    e_mj_raw = np.mean(E_mj[order], axis=1)
+                    floor = np.where(cal.folds == a_f, cal.clip[a_f], cal.clip[b_f])
+                    e_mj_by_fold[int(j_f)] = (idx_mj[order], np.clip(e_mj_raw, floor, 1.0 - floor))
+                    use_pj, paj, pbj, _ = _fit_inner_platt_gate(
+                        e_mj_raw, A_mj[order], cal.folds, eta_mj, calibration=cal
+                    )
+                else:
+                    w_ea = _fit_simplex_weights(E_a_from_b, A_tr[idx_a], is_binary=True)
+                    w_eb = _fit_simplex_weights(E_b_from_a, A_tr[idx_b], is_binary=True)
+                    e_mj_raw = np.concatenate(
+                        [
+                            np.clip(E_a_from_b @ w_eb, 1e-5, 1.0 - 1e-5),
+                            np.clip(E_b_from_a @ w_ea, 1e-5, 1.0 - 1e-5),
+                        ]
+                    )
+                    use_pj, paj, pbj, e_mj_cal = _fit_inner_platt_gate(e_mj_raw, A_mj, f_mj, eta_mj)
+                    if v34_hardened:
+                        e_mj_by_fold[int(j_f)] = (idx_mj, e_mj_cal)
                 e_j_raw = np.clip(E_in_mat[idx_j] @ w_ej, 1e-5, 1.0 - 1e-5)
+                e_in_raw[idx_j] = e_j_raw
                 if use_pj:
                     e_in[idx_j] = np.clip(expit(np.clip(paj + pbj * logit(e_j_raw), -25.0, 25.0)), eta_mj, 1.0 - eta_mj)
                 else:
@@ -10340,7 +10545,7 @@ def _fit_outer_fold_universe(
                         E_sub["e_mil"][:] = mil_in_p[int(j_f)][0]["e"]
                     E_mj_mat = np.column_stack([E_sub[nm] for nm in e_names])
                     w_ej = _fit_simplex_weights(E_mj_mat, A_mj, is_binary=True)
-                    if v34_hardened:
+                    if v34_hardened and not crossfit_aux:
                         e_mj_oof = np.full(len(idx_mj), np.nan, dtype=np.float64)
                         for s_k in (0, 1):
                             w_es = _fit_simplex_weights(E_mj_mat[sf != s_k], A_mj[sf != s_k], is_binary=True)
@@ -10348,19 +10553,29 @@ def _fit_outer_fold_universe(
                         e_mj_by_fold[int(j_f)] = (idx_mj, e_mj_oof)
                 else:
                     w_ej = np.full(len(e_names), 1.0 / len(e_names), dtype=np.float64)
-                    if v34_hardened:
+                    if v34_hardened and not crossfit_aux:
                         p_mj = float(np.clip(np.mean(A_mj), eta_mj, 1.0 - eta_mj))
                         e_mj_by_fold[int(j_f)] = (idx_mj, np.full(len(idx_mj), p_mj, dtype=np.float64))
-                e_in[idx_j] = np.clip(E_in_mat[idx_j] @ w_ej, eta_mj, 1.0 - eta_mj)
+                e_in_raw[idx_j] = np.clip(E_in_mat[idx_j] @ w_ej, 1e-5, 1.0 - 1e-5)
+                e_in[idx_j] = np.clip(e_in_raw[idx_j], eta_mj, 1.0 - eta_mj)
 
         # Full-tr stacker & Platt strictly from tr for va & q
-        e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
-        for m in uniq_in:
-            itr_m, iva_m = in_folds != m, in_folds == m
-            w_em = _fit_simplex_weights(E_in_mat[itr_m], A_tr[itr_m], is_binary=True)
-            e_in_raw[iva_m] = np.clip(E_in_mat[iva_m] @ w_em, 1e-5, 1.0 - 1e-5)
+        outer_calibration = None
+        if crossfit_aux:
+            # Keep the genuine pre-Platt validation predictions above. Slicing
+            # the other rows of E_in_mat would train on models that saw m.
+            outer_calibration = CalibrationFolds(
+                in_folds, {k: p for k, (_, p) in e_mj_by_fold.items()}, eta_mj_by_fold
+            )
+        else:
+            for m in uniq_in:
+                itr_m, iva_m = in_folds != m, in_folds == m
+                w_em = _fit_simplex_weights(E_in_mat[itr_m], A_tr[itr_m], is_binary=True)
+                e_in_raw[iva_m] = np.clip(E_in_mat[iva_m] @ w_em, 1e-5, 1.0 - 1e-5)
         w_e_k = _fit_simplex_weights(E_in_mat, A_tr, is_binary=True)
-        use_platt, platt_a, platt_b, _ = _fit_inner_platt_gate(e_in_raw, A_tr, in_folds, eta_clip_k)
+        use_platt, platt_a, platt_b, _ = _fit_inner_platt_gate(
+            e_in_raw, A_tr, in_folds, eta_clip_k, calibration=outer_calibration
+        )
     else:
         # Strictly inner-nested propensity stack on tr (each inner fold m weighted from in_folds != m)
         e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
@@ -10451,6 +10666,7 @@ def _fit_outer_fold_universe(
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm1,
             eta_clip_by_fold=eta_mj_by_fold or None,
+            sub_calibration=sub_calibration or None,
         )
         alpha0_va_k, alpha0_in_k, riesz_w0_k, riesz_ess0_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
@@ -10467,6 +10683,7 @@ def _fit_outer_fold_universe(
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm0,
             eta_clip_by_fold=eta_mj_by_fold or None,
+            sub_calibration={k: cal.opposite() for k, cal in sub_calibration.items()} or None,
         )
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
@@ -10504,17 +10721,33 @@ def _fit_outer_fold_universe(
                 raise RuntimeError(f"[fold {fold_k}] Incomplete inner exact-time RMST predictions")
             if v34_hardened:
                 # Strictly I_j-free RMST nuisances & pseudo-outcomes on tr \ I_j for Stage 5 CATE experts!
+                def _auxiliary_rmst_pair(
+                    bf_source: _BlockBundle, src: np.ndarray, run_seed: int,
+                ) -> tuple[_ExactTimeRMSTArmModel, _ExactTimeRMSTArmModel]:
+                    assert t_tr_norm is not None and ev_tr is not None
+                    if crossfit_aux and np.ptp(A_tr[src]) == 0:
+                        # No arm contrast is estimable within this tiny source.
+                        # Share its event and censor models across the arms.
+                        fallbacks.append({
+                            "stage": f"fold{fold_k}_aux_rmst", "candidate": "rmst",
+                            "reason": "single_arm_source", "n_source": int(len(src)),
+                        })
+                        pooled = _ExactTimeRMSTArmModel(
+                            max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True
+                        ).fit(bf_source, t_tr_norm[src], ev_tr[src], np.arange(len(src)) % 2)
+                        return pooled, pooled
+                    return _fit_rmst_arm_pair_v34(
+                        bf_source, A_tr[src], t_tr_norm[src], ev_tr[src], None,
+                        max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, use_pooled_ce=True,
+                    )
+
                 if len(uniq_in) == 3:
                     rmst_single: dict[int, tuple[Any, Any, np.ndarray, _BlockBundle]] = {}
                     for a_f in uniq_in:
                         ia = np.where(in_folds == a_f)[0]
                         oth = np.where(in_folds != a_f)[0]
                         bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
-                        sm0, sm1 = _fit_rmst_arm_pair_v34(
-                            bf_ia_s, A_tr[ia], t_tr_norm[ia], ev_tr[ia], None,
-                            max_times=rmst_max_t, seed=seed + 409 + fold_k * 19 + int(a_f),
-                            v34_exact_rmst=True, use_pooled_ce=True,
-                        )
+                        sm0, sm1 = _auxiliary_rmst_pair(bf_ia_s, ia, seed + 409 + fold_k * 19 + int(a_f))
                         rmst_single[int(a_f)] = (sm0, sm1, oth, bf_oth_s)
                     for j_f in uniq_in:
                         a_f, b_f = [int(u) for u in uniq_in if u != j_f]
@@ -10551,7 +10784,9 @@ def _fit_outer_fold_universe(
                     for j_f in uniq_in:
                         idx_mj = np.where(in_folds != j_f)[0]
                         bf_mj_j = bf_tr_base.slice_rows(idx_mj) if bf_tr_base is not None else _get_mj_bundle(int(j_f), idx_mj)
-                        sf = _get_mj_subsplit(int(j_f), idx_mj, seed + 419 + fold_k * 19 + int(j_f))
+                        sf = sub_calibration[int(j_f)].folds if crossfit_aux else _get_mj_subsplit(
+                            int(j_f), idx_mj, seed + 419 + fold_k * 19 + int(j_f)
+                        )
                         mu0_mj = np.full(len(idx_mj), np.nan, dtype=np.float64)
                         mu1_mj = np.full(len(idx_mj), np.nan, dtype=np.float64)
                         ye_mj = np.full(len(idx_mj), np.nan, dtype=np.float64)
@@ -10560,10 +10795,8 @@ def _fit_outer_fold_universe(
                             loc_va = np.where(sf == s_k)[0]
                             s_tr = idx_mj[loc_tr]
                             s_va = idx_mj[loc_va]
-                            sm0, sm1 = _fit_rmst_arm_pair_v34(
-                                bf_mj_j.slice_rows(loc_tr), A_tr[s_tr], t_tr_norm[s_tr], ev_tr[s_tr], None,
-                                max_times=rmst_max_t, seed=seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k,
-                                v34_exact_rmst=True, use_pooled_ce=True,
+                            sm0, sm1 = _auxiliary_rmst_pair(
+                                bf_mj_j.slice_rows(loc_tr), s_tr, seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k
                             )
                             bf_sv = bf_mj_j.slice_rows(loc_va)
                             mu0_mj[loc_va] = sm0.predict_mu_and_pseudo(bf_sv)[0]
@@ -10665,14 +10898,30 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"{lbl}_arm0", v33_deep=True,
                 enable_d5_lgb=v35_enhanced,
                 sent_a=sent_sub_0, sent_va=sent_eval, sent_q=sent_q_eval,
-            )
+            ) if len(i0_loc) or not crossfit_aux else {}
             r1 = _fit_arm_outcome_models_set(
                 bf_src_1, bf_eval, bf_q_eval, y_sub[i1_loc], cv1,
                 is_binary=is_bin, mode=mode, is_refit=is_ref, seed=run_seed,
                 fallbacks=fallbacks, stage_label=f"{lbl}_arm1", v33_deep=True,
                 enable_d5_lgb=v35_enhanced,
                 sent_a=sent_sub_1, sent_va=sent_eval, sent_q=sent_q_eval,
-            )
+            ) if len(i1_loc) or not crossfit_aux else {}
+            if crossfit_aux and (not len(i0_loc) or not len(i1_loc)):
+                # A fixed partition can lose one arm in a training source.
+                # Preserve column coverage with the source-only intercept.
+                observed, missing = (r0, r1) if len(i0_loc) else (r1, r0)
+                value = float(np.mean(y_sub))
+                if is_bin:
+                    value = float(np.clip(value, 1e-4, 1.0 - 1e-4))
+                for key in observed:
+                    missing[key] = (
+                        np.full(bf_eval.n_rows, value),
+                        np.full(bf_q_eval.n_rows, value) if bf_q_eval is not None else None,
+                    )
+                fallbacks.append({
+                    "stage": lbl, "candidate": "all_arm_models", "reason": "single_arm_source",
+                    "n_source": int(len(sub_idx)),
+                })
             if v35_enhanced and mode == "full":
                 rp0, rp1 = _fit_pooled_s_outcome_candidates(
                     bf_src_all, bf_eval, bf_q_eval, a_sub, y_sub, cv_override,
@@ -10849,11 +11098,14 @@ def _fit_outer_fold_universe(
                     mu0_in[idx_j] = M0_in[idx_j] @ w0_j
                     mu1_in[idx_j] = M1_in[idx_j] @ w1_j
                     if v34_hardened:
-                        # Strictly s_va-free unweighted sub-sub-split weights for mu_mj_out (Guardrail G-2!)
-                        w0_a, w1_a = _arm_weights_from_mats(M0_a_from_b, M1_a_from_b, A_tr[idx_a], Y_tr_s[idx_a])
-                        w0_b, w1_b = _arm_weights_from_mats(M0_b_from_a, M1_b_from_a, A_tr[idx_b], Y_tr_s[idx_b])
-                        mu0_mj_out = np.concatenate([M0_a_from_b @ w0_b, M0_b_from_a @ w0_a])
-                        mu1_mj_out = np.concatenate([M1_a_from_b @ w1_b, M1_b_from_a @ w1_a])
+                        if crossfit_aux:
+                            mu0_mj_out = np.mean(M0_mj, axis=1)
+                            mu1_mj_out = np.mean(M1_mj, axis=1)
+                        else:
+                            w0_a, w1_a = _arm_weights_from_mats(M0_a_from_b, M1_a_from_b, A_tr[idx_a], Y_tr_s[idx_a])
+                            w0_b, w1_b = _arm_weights_from_mats(M0_b_from_a, M1_b_from_a, A_tr[idx_b], Y_tr_s[idx_b])
+                            mu0_mj_out = np.concatenate([M0_a_from_b @ w0_b, M0_b_from_a @ w0_a])
+                            mu1_mj_out = np.concatenate([M1_a_from_b @ w1_b, M1_b_from_a @ w1_a])
                         if is_bin:
                             mu0_mj_out = np.clip(mu0_mj_out, 1e-5, 1.0 - 1e-5)
                             mu1_mj_out = np.clip(mu1_mj_out, 1e-5, 1.0 - 1e-5)
@@ -10863,10 +11115,14 @@ def _fit_outer_fold_universe(
                     idx_mj = np.where(in_folds != j_f)[0]
                     idx_j = np.where(in_folds == j_f)[0]
                     A_mj = A_tr[idx_mj]
+                    if crossfit_aux:
+                        sf = sub_calibration[int(j_f)].folds
+                        mu0_mj_out, mu1_mj_out = _auxiliary_arm_means(A_mj, Y_tr_s[idx_mj], sf)
                     if min(int(np.sum(A_mj < 0.5)), int(np.sum(A_mj >= 0.5))) >= 4 and len(idx_mj) >= 16:
                         # Strictly sub-split-clean base bundle + canonical MIL-aligned 2-fold partition (A8C-4)
                         bf_mj_j = bf_tr_base.slice_rows(idx_mj) if bf_tr_base is not None else _get_mj_bundle(int(j_f), idx_mj)
-                        sf = _get_mj_subsplit(int(j_f), idx_mj, seed + 419 + fold_k * 19 + int(j_f))
+                        if not crossfit_aux:
+                            sf = _get_mj_subsplit(int(j_f), idx_mj, seed + 419 + fold_k * 19 + int(j_f))
                         M0_s = {nm: np.full(len(idx_mj), np.nan, dtype=np.float64) for nm in m_names}
                         M1_s = {nm: np.full(len(idx_mj), np.nan, dtype=np.float64) for nm in m_names}
                         for s_k in (0, 1):
@@ -10892,7 +11148,16 @@ def _fit_outer_fold_universe(
                         w0_j, w1_j = _arm_weights_from_mats(
                             M0_s_mat, M1_s_mat, A_mj, Y_tr_s[idx_mj], w0_obs=w0_mj_obs, w1_obs=w1_mj_obs
                         )
-                        if v34_hardened:
+                        if crossfit_aux:
+                            # Apply the four-per-arm availability rule to the
+                            # source alone. Otherwise the scored half can move
+                            # a forecast across the preceding fallback boundary.
+                            for sk in (0, 1):
+                                src_a = A_mj[sf != sk]
+                                if min(np.sum(src_a < 0.5), np.sum(src_a >= 0.5)) >= 4:
+                                    mu0_mj_out[sf == sk] = np.mean(M0_s_mat[sf == sk], axis=1)
+                                    mu1_mj_out[sf == sk] = np.mean(M1_s_mat[sf == sk], axis=1)
+                        elif v34_hardened:
                             mu0_mj_out = np.full(len(idx_mj), np.nan, dtype=np.float64)
                             mu1_mj_out = np.full(len(idx_mj), np.nan, dtype=np.float64)
                             for s_k in (0, 1):
@@ -10908,7 +11173,7 @@ def _fit_outer_fold_universe(
                     else:
                         w0_j = np.full(len(m_names), 1.0 / len(m_names), dtype=np.float64)
                         w1_j = w0_j.copy()
-                        if v34_hardened:
+                        if v34_hardened and not crossfit_aux:
                             m0_c = float(np.mean(Y_tr_s[idx_mj][A_mj < 0.5])) if np.any(A_mj < 0.5) else float(np.mean(Y_tr_s[idx_mj]))
                             m1_c = float(np.mean(Y_tr_s[idx_mj][A_mj >= 0.5])) if np.any(A_mj >= 0.5) else float(np.mean(Y_tr_s[idx_mj]))
                             if is_bin:
@@ -10920,6 +11185,11 @@ def _fit_outer_fold_universe(
                                 np.full(len(idx_mj), m1_c, dtype=np.float64),
                                 Y_tr_s[idx_mj],
                             )
+                    if crossfit_aux:
+                        if is_bin:
+                            mu0_mj_out = np.clip(mu0_mj_out, 1e-5, 1.0 - 1e-5)
+                            mu1_mj_out = np.clip(mu1_mj_out, 1e-5, 1.0 - 1e-5)
+                        mu_mj_by_fold[int(j_f)] = (idx_mj, mu0_mj_out, mu1_mj_out, Y_tr_s[idx_mj])
                     mu0_in[idx_j] = M0_in[idx_j] @ w0_j
                     mu1_in[idx_j] = M1_in[idx_j] @ w1_j
             if is_bin:
@@ -11194,6 +11464,7 @@ def _fit_outer_fold_universe(
     if v34_hardened:
         def _fit_subfold_str_nuisances(
             s_tr_glob: np.ndarray,
+            s_va_glob: np.ndarray,
             bf_s_tr: _BlockBundle,
             bf_s_va: _BlockBundle,
             run_seed: int,
@@ -11209,9 +11480,13 @@ def _fit_outer_fold_universe(
             pi_min_s = min(float(np.mean(A_s)), 1.0 - float(np.mean(A_s)))
             eta_s = max(0.005, min(0.015, 0.10 * pi_min_s, 0.5 / math.sqrt(max(float(n_s), 1.0))))
 
-            use_2f = bool(n_s >= 12 and min(n0_s, n1_s) >= 4)
-            ss_f = _swap_symmetric_folds(A_s_int, 2, seed=run_seed + 13) if use_2f else np.zeros(n_s, dtype=np.int64)
-            if use_2f:
+            use_2f = bool(n_s >= 12 and (crossfit_aux or min(n0_s, n1_s) >= 4))
+            ss_f = _swap_symmetric_folds(A_s_int, 2, seed=run_seed + 13) if (use_2f or crossfit_aux) else np.zeros(n_s, dtype=np.int64)
+            bf_ss = bf_s_tr
+            if crossfit_aux:
+                ss_f = _auxiliary_partition(ss_f)
+                bf_ss = _drop_mil_blocks_from_bundle(bf_s_tr)
+            elif use_2f:
                 for sk in (0, 1):
                     mk = ss_f != sk
                     if min(int(np.sum(A_s_int[mk] == 0)), int(np.sum(A_s_int[mk] == 1))) < 2:
@@ -11231,12 +11506,20 @@ def _fit_outer_fold_universe(
                         l_va = np.where(ss_f == sk)[0]
                         g_tr = s_tr_glob[l_tr]
                         g_va = s_tr_glob[l_va]
+                        if crossfit_aux and min(np.sum(A_s[l_tr] == 0), np.sum(A_s[l_tr] == 1)) < 2:
+                            # Match the existing tiny-cell restricted-time proxy
+                            # using only this source's arm means.
+                            t_s = np.minimum(t_tr_norm[s_tr_glob], 1.0)
+                            m0_t, m1_t = _auxiliary_arm_means(A_s, t_s, ss_f)
+                            mu0_str[l_va], mu1_str[l_va] = m0_t[l_va], m1_t[l_va]
+                            ye_str[l_va] = t_s[l_va]
+                            continue
                         sm0_s, sm1_s = _fit_rmst_arm_pair_v34(
-                            bf_s_tr.slice_rows(l_tr), A_s[l_tr], t_tr_norm[g_tr], ev_tr[g_tr], None,
+                            bf_ss.slice_rows(l_tr), A_s[l_tr], t_tr_norm[g_tr], ev_tr[g_tr], None,
                             max_times=rmst_max_t, seed=run_seed + 17 + sk * 3,
                             v34_exact_rmst=True, use_pooled_ce=False,
                         )
-                        bf_lva = bf_s_tr.slice_rows(l_va)
+                        bf_lva = bf_ss.slice_rows(l_va)
                         mu0_str[l_va] = sm0_s.predict_mu_and_pseudo(bf_lva)[0]
                         mu1_str[l_va] = sm1_s.predict_mu_and_pseudo(bf_lva)[0]
                         for arm_v, sm_a in ((0, sm0_s), (1, sm1_s)):
@@ -11276,23 +11559,42 @@ def _fit_outer_fold_universe(
                 if use_2f:
                     m0_ss: dict[str, np.ndarray] = {}
                     m1_ss: dict[str, np.ndarray] = {}
+                    mu0_str = np.full(n_s, np.nan)
+                    mu1_str = np.full(n_s, np.nan)
                     for sk in (0, 1):
                         l_tr = np.where(ss_f != sk)[0]
                         l_va = np.where(ss_f == sk)[0]
                         l_tr0 = l_tr[A_s[l_tr] < 0.5]
                         l_tr1 = l_tr[A_s[l_tr] >= 0.5]
+                        y_fit = Y_s_str
+                        if crossfit_aux:
+                            if not len(l_tr0):
+                                l_tr0 = l_tr
+                            if not len(l_tr1):
+                                l_tr1 = l_tr
+                            if not is_bin:
+                                loc_l, sc_l = _robust_continuous_scale(Y_s_raw[l_tr])
+                                y_fit = (Y_s_raw - loc_l) / sc_l
                         r0_sk = _fit_arm_outcome_models_set(
-                            bf_s_tr.slice_rows(l_tr0), bf_s_tr.slice_rows(l_va), None, Y_s_str[l_tr0], None,
+                            bf_ss.slice_rows(l_tr0), bf_ss.slice_rows(l_va), None, y_fit[l_tr0], None,
                             is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 31 + sk * 5,
                             fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m0_s{sk}", v33_deep=False,
                             screen_highdim=True,
                         )
                         r1_sk = _fit_arm_outcome_models_set(
-                            bf_s_tr.slice_rows(l_tr1), bf_s_tr.slice_rows(l_va), None, Y_s_str[l_tr1], None,
+                            bf_ss.slice_rows(l_tr1), bf_ss.slice_rows(l_va), None, y_fit[l_tr1], None,
                             is_binary=is_bin, mode="small", is_refit=False, seed=run_seed + 31 + sk * 5,
                             fallbacks=fallbacks, stage_label=f"{lbl_prefix}_m1_s{sk}", v33_deep=False,
                             screen_highdim=True,
                         )
+                        if crossfit_aux:
+                            # Return local predictions to the common working
+                            # units only after the local fit and prediction.
+                            for fitted, out in ((r0_sk, mu0_str), (r1_sk, mu1_str)):
+                                if not is_bin:
+                                    for key, (pv, _) in fitted.items():
+                                        fitted[key] = ((pv * sc_l + loc_l - loc_s) / sc_s, None)
+                                out[l_va] = np.mean(np.column_stack([fitted[k][0] for k in sorted(fitted)]), axis=1)
                         for nm_m, (pv_m, _) in r0_sk.items():
                             if nm_m not in m0_ss:
                                 m0_ss[nm_m] = np.full(n_s, np.nan, dtype=np.float64)
@@ -11328,15 +11630,17 @@ def _fit_outer_fold_universe(
                         M1_ss = np.column_stack([m1_ss[nm_m] for nm_m in mn_ss])
                         w0_ss = _fit_simplex_weights(M0_ss[A_s < 0.5], Y_s_str[A_s < 0.5], is_binary=is_bin)
                         w1_ss = _fit_simplex_weights(M1_ss[A_s >= 0.5], Y_s_str[A_s >= 0.5], is_binary=is_bin)
-                        mu0_str = M0_ss @ w0_ss
-                        mu1_str = M1_ss @ w1_ss
+                        if not crossfit_aux:
+                            mu0_str = M0_ss @ w0_ss
+                            mu1_str = M1_ss @ w1_ss
                         mu0_sva = np.column_stack([r0_sf[nm_m][0] for nm_m in mn_ss]) @ w0_ss
                         mu1_sva = np.column_stack([r1_sf[nm_m][0] for nm_m in mn_ss]) @ w1_ss
                     else:
                         m0_c = float(np.mean(Y_s_str[A_s < 0.5])) if np.any(A_s < 0.5) else float(np.mean(Y_s_str))
                         m1_c = float(np.mean(Y_s_str[A_s >= 0.5])) if np.any(A_s >= 0.5) else float(np.mean(Y_s_str))
-                        mu0_str = np.full(n_s, m0_c, dtype=np.float64)
-                        mu1_str = np.full(n_s, m1_c, dtype=np.float64)
+                        if not crossfit_aux:
+                            mu0_str = np.full(n_s, m0_c, dtype=np.float64)
+                            mu1_str = np.full(n_s, m1_c, dtype=np.float64)
                         mu0_sva = np.full(n_sva, m0_c, dtype=np.float64)
                         mu1_sva = np.full(n_sva, m1_c, dtype=np.float64)
                     if is_bin:
@@ -11356,7 +11660,16 @@ def _fit_outer_fold_universe(
                     mu1_sva = np.full(n_sva, m1_c, dtype=np.float64)
 
             # 2. Strictly s_tr-only propensity nuisances
-            if use_2f:
+            if crossfit_aux:
+                if not use_2f:
+                    raw = y_surr_s if is_rmst else Y_s_raw
+                    m0_t, m1_t = _auxiliary_arm_means(A_s, raw, ss_f)
+                    mu0_str, mu1_str = (m0_t - loc_s) / sc_s, (m1_t - loc_s) / sc_s
+                    if is_bin:
+                        mu0_str = np.clip(mu0_str, 1e-5, 1.0 - 1e-5)
+                        mu1_str = np.clip(mu1_str, 1e-5, 1.0 - 1e-5)
+                e_str, e_sva, _ = _auxiliary_propensities(s_tr_glob, s_va_glob, run_seed, lbl_prefix)
+            elif use_2f:
                 e_ss: dict[str, np.ndarray] = {}
                 for sk in (0, 1):
                     l_tr = np.where(ss_f != sk)[0]
@@ -11438,7 +11751,7 @@ def _fit_outer_fold_universe(
                 if len(ia) >= 6 and min(int(np.sum(A_tr[ia] < 0.5)), int(np.sum(A_tr[ia] >= 0.5))) >= 2:
                     bf_ia_s, bf_oth_s = _get_single_bundles(ai, ia, oth)
                     nuis_ia = _fit_subfold_str_nuisances(
-                        ia, bf_ia_s, bf_oth_s,
+                        ia, oth, bf_ia_s, bf_oth_s,
                         run_seed=seed + 541 + fold_k * 23 + ai * 11,
                         lbl_prefix=f"fold{fold_k}_s5single{ai}",
                     )
@@ -11471,7 +11784,9 @@ def _fit_outer_fold_universe(
             if len(uniq_in) == 3:
                 sub_f_m = in_folds[itr_m]
             else:
-                sub_f_m = _get_mj_subsplit(mi, itr_m, seed + 547 + fold_k * 23 + mi)
+                sub_f_m = sub_calibration[mi].folds if crossfit_aux else _get_mj_subsplit(
+                    mi, itr_m, seed + 547 + fold_k * 23 + mi
+                )
                 stage5_sub_splits[mi] = sub_f_m.copy()
             uniq_sub_m = np.unique(sub_f_m)
             c_sub_m: dict[str, np.ndarray] = {nm: np.full(len(itr_m), np.nan, dtype=np.float64) for nm in c_names}
@@ -11498,7 +11813,7 @@ def _fit_outer_fold_universe(
                         bf_s_tr = bf_src_sub.slice_rows(s_tr_glob)
                         bf_s_va = bf_src_sub.slice_rows(s_va_glob)
                         sn = _fit_subfold_str_nuisances_ref(
-                            s_tr_glob, bf_s_tr, bf_s_va,
+                            s_tr_glob, s_va_glob, bf_s_tr, bf_s_va,
                             run_seed=seed + 541 + fold_k * 23 + mi * 11 + s_pos * 3,
                             lbl_prefix=f"fold{fold_k}_in{mi}_s5sub{s_pos}",
                         )
@@ -11728,6 +12043,7 @@ def _fit_outer_fold_universe(
                 bf_src_sub = bf_tr_base if bf_tr_base is not None else bf_tr
                 sn_u = _fit_subfold_str_nuisances_ref(
                     s_tr_glob,
+                    s_va_glob,
                     bf_src_sub.slice_rows(s_tr_glob),
                     bf_src_sub.slice_rows(s_va_glob),
                     run_seed=seed + 541 + fold_k * 23 + int(m_f) * 11 + int(sf_v) * 3,
@@ -11763,6 +12079,18 @@ def _fit_outer_fold_universe(
     recal_diag_0: dict[str, Any] = {}
     recal_diag_1: dict[str, Any] = {}
     recal_maps: list[Callable[[np.ndarray], np.ndarray]] = []
+    calibration_target_raw = None
+    initial_midpoints_raw = None
+    if crossfit_aux and continuous_midpoint_recal and not is_bnd:
+        # Keep the full-training transformed response for the final refit.
+        # Each map's held-out loss uses the ATE estimated without that fold.
+        calibration_target_raw = Y_tr_raw.astype(np.float64, copy=True)
+        for info in stage5_mj.values():
+            iva = info["iva"]
+            calibration_target_raw[iva] -= (A_tr[iva] - 0.5) * info["ate_raw"]
+        initial_midpoints_raw = {"b_arm_mid": 0.5 * (mu0_in_raw + mu1_in_raw)}
+        if extra_mid_cands and mil_tr_p is not None:
+            initial_midpoints_raw["b_mil"] = mil_tr_p["mid"]
     stage6_sub_splits = mil_inner_sub_splits if mil_sl_active else (stage5_sub_splits if stage5_sub_splits else None)
     b0_in, b0_va, b0_q = _fit_pooled_midpoint_inside_tr(
         bf_tr, bf_va, bf_q, A_tr, Y_in_eff,
@@ -11782,6 +12110,8 @@ def _fit_outer_fold_universe(
         base_bundle_tr=bf_tr_base,
         inner_sub_splits=stage6_sub_splits,
         inner_sub_ym_arm_fn=_inner_sub_ym_arm_fn,
+        calibration_target_raw=calibration_target_raw,
+        initial_midpoints_raw=initial_midpoints_raw,
     )
 
     if v35_enhanced:

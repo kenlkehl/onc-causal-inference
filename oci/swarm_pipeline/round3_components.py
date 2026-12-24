@@ -1230,6 +1230,26 @@ def _align_e_mj_to_indices(
     return np.array([e_map_m[int(ii)] for ii in target_idx], dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class CalibrationFolds:
+    """Anchors and clipping for each calibration training complement, in row order."""
+
+    folds: np.ndarray
+    training: Mapping[int, np.ndarray]
+    clip: Mapping[int, float]
+
+    def __post_init__(self) -> None:
+        for k in np.unique(self.folds):
+            p = self.training[int(k)]
+            if p.shape != (np.count_nonzero(self.folds != k),) or not np.all(np.isfinite(p)):
+                raise ValueError("Incomplete calibration training anchors")
+            if not 0.0 < self.clip[int(k)] < 0.5:
+                raise ValueError("Invalid calibration clipping threshold")
+
+    def opposite(self) -> CalibrationFolds:
+        return CalibrationFolds(self.folds, {k: 1.0 - p for k, p in self.training.items()}, self.clip)
+
+
 def fit_calibrated_riesz_sl_arm(
     X_tr_xa: np.ndarray,
     X_va_xa: np.ndarray,
@@ -1246,6 +1266,7 @@ def fit_calibrated_riesz_sl_arm(
     sent_va: SentenceSetSplit | None = None,
     e_arm_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     eta_clip_by_fold: Mapping[int, float] | None = None,
+    sub_calibration: Mapping[int, CalibrationFolds] | None = None,
     ind_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
     """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
@@ -1263,6 +1284,8 @@ def fit_calibrated_riesz_sl_arm(
       models, Tan simplex stack, ESS guard, and refit strictly on ``itr = in_folds != m``
       anchored to strictly ``I_m``-free ``e_arm_mj_by_fold[m]``). For data-adaptive
       clipping, supply ``eta_clip_by_fold[m]`` fitted on that same complement.
+      Supply ``sub_calibration[m]`` to exclude each scored subfold from its
+      own penalty-selection training anchors and clipping as well.
     - Exact A <-> 1-A mirror symmetry when called identically for arm 0 and arm 1.
     - Small-n anchor fallback (n < 40 or min(n0, n1) < 12 -> pure riesz_sl_inv).
     - Zero g < 1.0 shrinkage; Tan C^2 convex calibration stacking + tr-only ESS guard.
@@ -1287,6 +1310,15 @@ def fit_calibrated_riesz_sl_arm(
 
     t_f = np.asarray(ind_tr, dtype=np.float64)
     uniq = np.unique(in_folds)
+    if sub_calibration is not None:
+        if e_arm_mj_by_fold is None or eta_clip_by_fold is None:
+            raise ValueError("Missing outer calibration training anchors or clipping")
+        for m in uniq:
+            idx = np.sort(e_arm_mj_by_fold[int(m)][0])
+            if not np.array_equal(idx, np.flatnonzero(in_folds != m)):
+                raise ValueError("Incorrect calibration training complement")
+            if sub_calibration[int(m)].folds.shape != idx.shape:
+                raise ValueError("Incorrect calibration subfold count")
     lam_lin_grid = (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
 
@@ -1302,13 +1334,19 @@ def fit_calibrated_riesz_sl_arm(
         e_sub_mj: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
         *,
         eta_clip: float,
+        inner: CalibrationFolds | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         ns = int(len(t_s))
         a_lo = 1.0 + max(float(eta_clip), 1e-4)
         a_max = min(1.0 / max(float(eta_clip), 1e-4), 50.0)
-        e_sc = np.clip(np.asarray(e_s, dtype=np.float64), eta_clip, 1.0 - eta_clip)
+        # Strict anchors have already been clipped by their respective training
+        # sources. A second prevalence-based trim here would use the scored rows.
+        eta_loss = 1e-4 if sub_calibration is not None else eta_clip
+        train_lo = 1.0 + max(eta_loss, 1e-4)
+        train_max = min(1.0 / max(eta_loss, 1e-4), 50.0)
+        e_sc = np.clip(np.asarray(e_s, dtype=np.float64), eta_loss, 1.0 - eta_loss)
         e_evc = np.clip(np.asarray(e_ev, dtype=np.float64), eta_clip, 1.0 - eta_clip)
-        anc_s = np.clip(1.0 / e_sc, a_lo, a_max)
+        anc_s = np.clip(1.0 / e_sc, train_lo, train_max)
         anc_ev = np.clip(1.0 / e_evc, a_lo, a_max)
         n1_s = int(np.sum(t_s > 0.5))
         n0_s = ns - n1_s
@@ -1326,11 +1364,19 @@ def fit_calibrated_riesz_sl_arm(
         for sm in u_s:
             s_itr = np.where(f_s != sm)[0]
             s_iva = np.where(f_s == sm)[0]
-            e_s_itr = _align_e_mj_to_indices(e_sub_mj, int(sm), s_itr, e_sc[s_itr])
-            eta0_s_itr = logit(np.clip(e_s_itr, eta_clip, 1.0 - eta_clip))
+            if inner is not None:
+                e_s_itr = inner.training[int(sm)]
+                eta_fit = inner.clip[int(sm)]
+            else:
+                e_s_itr = _align_e_mj_to_indices(e_sub_mj, int(sm), s_itr, e_sc[s_itr])
+                eta_fit = eta_clip
+                if sub_calibration is not None and eta_clip_by_fold is not None:
+                    eta_fit = eta_clip_by_fold[int(sm)]
+            max_fit = min(1.0 / max(float(eta_fit), 1e-4), 50.0)
+            eta0_s_itr = logit(np.clip(e_s_itr, eta_loss, 1.0 - eta_loss))
             eta0_s_iva = eta0_s[s_iva]
             in_temp_s[s_iva] = _fit_tan_temp_anti_shrink(
-                eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=0.05, eta_clip=eta_clip, alpha_max=a_max
+                eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=0.05, eta_clip=eta_fit, alpha_max=max_fit
             )
             sc_s = marg_scores_fn(X_s[s_itr], t_s[s_itr]) if X_s.shape[1] > 0 else np.zeros(0, dtype=np.float64)
             Zl_t, Zl_v, Zn_t, Zn_v = _standardize_and_build_rkhs(
@@ -1345,30 +1391,30 @@ def fit_calibrated_riesz_sl_arm(
                     Zn_v = np.hstack([Zn_v, st_v]) if Zn_v.shape[1] > 0 else st_v
             for li, lam_l in enumerate(lam_lin_grid):
                 in_lin_s[li][s_iva] = _fit_tan_anchored_bal(
-                    Zl_t, Zl_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_l, eta_clip=eta_clip, alpha_max=a_max
+                    Zl_t, Zl_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_l, eta_clip=eta_fit, alpha_max=max_fit
                 )
             for ri, lam_r in enumerate(lam_rkhs_grid):
                 in_rkhs_s[ri][s_iva] = _fit_tan_anchored_bal(
-                    Zn_t, Zn_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_r, eta_clip=eta_clip, alpha_max=a_max
+                    Zn_t, Zn_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=lam_r, eta_clip=eta_fit, alpha_max=max_fit
                 )
 
-        best_li_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_clip) for arr in in_lin_s]))
-        best_ri_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_clip) for arr in in_rkhs_s]))
+        best_li_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_lin_s]))
+        best_ri_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_rkhs_s]))
         in_mat_s = np.column_stack([anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]])
         in_mat_s = np.where(np.isfinite(in_mat_s), in_mat_s, anc_s[:, None])
         w_s = solve_tan_cal_simplex(
-            in_mat_s, t_s, eta_clip=eta_clip, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn
+            in_mat_s, t_s, eta_clip=eta_loss, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn
         )
 
         # Strictly split-tr-only ESS guard
-        al_s_raw = np.clip(in_mat_s @ w_s, a_lo, a_max)
+        al_s_raw = np.clip(in_mat_s @ w_s, train_lo, train_max)
         m_pos_s = t_s > 0.5
         ess_anc_s = (float(np.sum(anc_s[m_pos_s])) ** 2) / max(float(np.sum(anc_s[m_pos_s] ** 2)), 1e-12)
         ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
         if ess_sl_s < 0.50 * ess_anc_s:
             w_s = 0.5 * w_s
             w_s[0] += 0.5
-            al_s_raw = np.clip(in_mat_s @ w_s, a_lo, a_max)
+            al_s_raw = np.clip(in_mat_s @ w_s, train_lo, train_max)
             ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
             if ess_sl_s < 0.35 * ess_anc_s:
                 w_s = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -1417,12 +1463,15 @@ def fit_calibrated_riesz_sl_arm(
         eta_m = eta_clip if eta_clip_by_fold is None else eta_clip_by_fold[int(m)]
         e_itr_m = _align_e_mj_to_indices(e_arm_mj_by_fold, int(m), itr, e_tr[itr])
         e_iva_m = e_tr[iva]
-        sub_f_m = in_folds[itr] if len(uniq) >= 3 else _swap_symmetric_two_fold_split(t_f[itr])
+        inner = sub_calibration[int(m)] if sub_calibration is not None else None
+        sub_f_m = inner.folds if inner is not None else (
+            in_folds[itr] if len(uniq) >= 3 else _swap_symmetric_two_fold_split(t_f[itr])
+        )
         s_tr_m = sent_tr.slice_rows(itr) if (has_sent and sent_tr is not None) else None
         s_va_m = sent_tr.slice_rows(iva) if (has_sent and sent_tr is not None) else None
         al_iva_m, _ = _fit_and_predict_split(
             X_tr_xa[itr], X_tr_xa[iva], e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
-            eta_clip=eta_m,
+            eta_clip=eta_m, inner=inner,
         )
         alpha_tr_in[iva] = al_iva_m
 
