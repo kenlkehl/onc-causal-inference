@@ -270,7 +270,7 @@ class _NeuralResolution:
     fallback_reason: str | None
     encoder_fingerprint: str | None = None
 
-    def to_extra(self) -> dict[str, Any]:
+    def to_extra(self, *, include_pooling: bool = True) -> dict[str, Any]:
         result: dict[str, Any] = {
             "neural_text_active": bool(self.active),
             "neural_model_path": self.model_path,
@@ -279,6 +279,8 @@ class _NeuralResolution:
             "neural_fallback_reason": self.fallback_reason,
             "neural_encoder_fingerprint": self.encoder_fingerprint,
         }
+        if not include_pooling:
+            return result
         emb_obj = self.embedder if self.active else None
         if emb_obj is not None:
             result["neural_embedder_class"] = type(emb_obj).__name__
@@ -12917,7 +12919,7 @@ class _OutsideInCausalPipelineBase:
                         None, (), (), (), self._oof_gate_margin(study.n_ctx),
                         abstained=True, abstention_reason=reason,
                     ),
-                    **neural_res.to_extra(),
+                    **neural_res.to_extra(include_pooling=self._v35_enhanced),
                 },
             )
         if ot == "rmst":
@@ -12979,7 +12981,7 @@ class _OutsideInCausalPipelineBase:
                     abstained=True,
                     abstention_reason=reason,
                 ),
-                **neural_res.to_extra(),
+                **neural_res.to_extra(include_pooling=self._v35_enhanced),
             },
         )
 
@@ -13034,7 +13036,7 @@ class _OutsideInCausalPipelineBase:
                     abstained=True,
                     abstention_reason=reason,
                 ),
-                **neural_res.to_extra(),
+                **neural_res.to_extra(include_pooling=self._v35_enhanced),
             },
         )
 
@@ -13104,7 +13106,7 @@ class _OutsideInCausalPipelineBase:
                     abstained=True,
                     abstention_reason=reason,
                 ),
-                **neural_res.to_extra(),
+                **neural_res.to_extra(include_pooling=self._v35_enhanced),
             },
         )
 
@@ -13194,8 +13196,8 @@ class _OutsideInCausalPipelineBase:
                     abstained=True,
                     abstention_reason=reason,
                 ),
-                **_numeric_cache_record(num_cache),
-                **neural_res.to_extra(),
+                **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
+                **neural_res.to_extra(include_pooling=self._v35_enhanced),
             },
         )
 
@@ -14799,8 +14801,8 @@ class _OutsideInCausalPipelineBase:
                             abstained=True,
                             abstention_reason="treatment_positivity_violation",
                         ),
-                        **_numeric_cache_record(num_cache),
-                        **neural_res.to_extra(),
+                        **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
+                        **neural_res.to_extra(include_pooling=self._v35_enhanced),
                     },
                 )
 
@@ -15124,8 +15126,8 @@ class _OutsideInCausalPipelineBase:
                     cate_nonflat_after_proj=bool(float(np.std(tau_q_out)) > 1e-8),
                     tmle_boundary_infeasible=bool(ate_res["tmle_boundary_infeasible"]),
                 ),
-                **_numeric_cache_record(num_cache),
-                **neural_res.to_extra(),
+                **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
+                **neural_res.to_extra(include_pooling=self._v35_enhanced),
             },
         )
 
