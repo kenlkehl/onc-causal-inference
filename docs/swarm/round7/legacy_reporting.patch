@@ -1,0 +1,35 @@
+--- a/oci/swarm_pipeline/unified_v3.py
++++ b/oci/swarm_pipeline/unified_v3.py
+@@ -273 +273 @@
+-    def to_extra(self) -> dict[str, Any]:
++    def to_extra(self, *, include_pooling: bool = True) -> dict[str, Any]:
+@@ -281,0 +282,2 @@
++        if not include_pooling:
++            return result
+@@ -12920 +12922 @@
+-                    **neural_res.to_extra(),
++                    **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -12982 +12984 @@
+-                **neural_res.to_extra(),
++                **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -13037 +13039 @@
+-                **neural_res.to_extra(),
++                **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -13107 +13109 @@
+-                **neural_res.to_extra(),
++                **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -13197,2 +13199,2 @@
+-                **_numeric_cache_record(num_cache),
+-                **neural_res.to_extra(),
++                **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
++                **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -14802,2 +14804,2 @@
+-                        **_numeric_cache_record(num_cache),
+-                        **neural_res.to_extra(),
++                        **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
++                        **neural_res.to_extra(include_pooling=self._v35_enhanced),
+@@ -15127,2 +15129,2 @@
+-                **_numeric_cache_record(num_cache),
+-                **neural_res.to_extra(),
++                **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
++                **neural_res.to_extra(include_pooling=self._v35_enhanced),
