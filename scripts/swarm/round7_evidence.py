@@ -373,6 +373,13 @@ def check_fitted_components(s, p, settings):
     n_phrase = 0
     numeric = 0
     for r in records:
+        require(
+            type(r.get("effect_attenuation")) in (float, int)
+            and 0 <= r["effect_attenuation"] <= 1
+            and type(r.get("numeric_columns")) is int
+            and r["numeric_columns"] >= 0,
+            "Invalid fold activity",
+        )
         is_phrase = r["e_phrase"] is not None
         n_phrase += is_phrase
         numeric += r["numeric_columns"] > 0

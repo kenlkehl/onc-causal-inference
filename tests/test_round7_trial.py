@@ -523,6 +523,7 @@ def test_receipt_checks_effective_components_even_before_postfit_suppression():
         fold_activity=[
             {
                 "numeric_columns": 0,
+                "effect_attenuation": 0.0,
                 "e_phrase": 0.5,
                 "m_phrase0": 0.7,
                 "m_phrase1": 0.6,
@@ -533,6 +534,15 @@ def test_receipt_checks_effective_components_even_before_postfit_suppression():
         ],
     )
     ev.check_fitted_components(s, p, opts)
+    for bad in (None, True, -0.5, 1.1, float("nan")):
+        r = p.extra["fold_activity"][1]
+        r["effect_attenuation"] = bad
+        with pytest.raises(ValueError, match="activity"):
+            ev.check_fitted_components(s, p, opts)
+        del r["effect_attenuation"]
+        with pytest.raises(ValueError, match="activity"):
+            ev.check_fitted_components(s, p, opts)
+        r["effect_attenuation"] = 1.0
     p.extra["fold_activity"][3]["sparse_prior_r"] = None
     with pytest.raises(ValueError, match="weights"):
         ev.check_fitted_components(s, p, opts)
@@ -593,3 +603,49 @@ def test_score_error_decomposition_is_algebra_and_uses_the_recorded_weights(outc
     assert sc._drift(study(True), p, t) == {}
     t.metadata["identifiable"] = False
     assert sc._drift(s, p, t) == {}
+
+
+@pytest.mark.parametrize("survival", [False, True])
+def test_feasibility_of_reference_labels_and_conditional_means(survival):
+    s = study(survival)
+    t = replace(truth(s), horizon=s.rmst_horizon)
+    tr.validate_case(s, t, "fiction", 0)
+    shifted = replace(t, mu0_q=t.mu0_q + 2.0, mu1_q=t.mu1_q + 2.0)
+    with pytest.raises(ValueError, match="bounded target"):
+        tr.validate_case(s, shifted, "fiction", 0)
+    for k, bad in (
+        ("true_prop_ctx", -0.25),
+        ("true_prop_ctx", 1.01),
+        ("true_y0_ctx", -1.0),
+        ("true_y1_ctx", 2.03),
+    ):
+        y = np.full(s.n_ctx, 0.5)
+        y[-1] = bad
+        with pytest.raises(ValueError, match="context"):
+            tr.validate_case(s, replace(t, metadata={**t.metadata, k: y}), "fiction", 0)
+    plain = replace(s, modality="tabular_only", histories_ctx=None, histories_q=None)
+    t = replace(truth(plain, "null"), horizon=plain.rmst_horizon)
+    t.metadata["evaluation_group"] = "control"
+    tr.validate_case(plain, t, "fiction", 0)
+    with pytest.raises(ValueError, match="control labels"):
+        tr.validate_case(plain, replace(t, is_null_cate=False), "fiction", 0)
+
+
+def test_receipt_rejects_undeclared_module_even_if_file_digest_is_null(monkeypatch):
+    s = study()
+    p = prediction(s)
+    allowed = {"oci/swarm_pipeline/unified_v3.py": "x", ev.WORKER: "y"}
+    seal = {"files": allowed, "lock": {"encoder": {}}}
+    monkeypatch.setattr(tr, "read_prediction", lambda *a: (p, 0.2))
+    monkeypatch.setattr(tr, "activation_check", lambda *a: None)
+    monkeypatch.setattr(tr, "check_fitted_components", lambda *a: None)
+    for value in (None, "x"):
+        with pytest.raises(ValueError, match="Foreign worker imports"):
+            tr._receipt(
+                {"imports": {**allowed, "oci/fake.py": value}},
+                {},
+                "reference",
+                s,
+                None,
+                seal,
+            )

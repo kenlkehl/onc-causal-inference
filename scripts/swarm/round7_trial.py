@@ -108,17 +108,42 @@ def validate_case(s, t, law, draw):
         require(
             s.histories_ctx is None and s.histories_q is None, "Unexpected histories"
         )
+    if group == "control":
+        require(
+            bool(t.is_null_cate) == bool(t.is_exact_zero_effect),
+            "Inconsistent control labels",
+        )
+    limit = {"binary": 1.0, "rmst": s.rmst_horizon}.get(s.outcome_type)
+
+    def feasible(values, high):
+        v = np.asarray(values)
+        return bool(np.all((v >= -1e-10) & (v <= high + 1e-10)))
+
     for k in ("true_prop_ctx", "true_y0_ctx", "true_y1_ctx"):
         if k in md:
             require(
                 np.shape(md[k]) == (s.n_ctx,) and np.isfinite(md[k]).all(),
                 "Malformed context reference",
             )
+            if k == "true_prop_ctx":
+                require(
+                    np.all(np.asarray(md[k]) >= 0) and np.all(np.asarray(md[k]) <= 1),
+                    "Invalid context probability",
+                )
+            elif limit is not None:
+                require(feasible(md[k], limit), "Infeasible context mean")
     for k in ("mu0_q", "mu1_q", "cate_q", "prop_q", "sigma0_sq_q", "sigma1_sq_q"):
         x = np.asarray(getattr(t, k))
         require(
             x.shape == (s.n_q,) and np.isfinite(x).all(),
             "Invalid oracle shape or entries",
+        )
+    if limit is not None:
+        require(
+            feasible(t.mu0_q, limit)
+            and feasible(t.mu1_q, limit)
+            and abs(t.ate_pop) <= limit + 1e-10,
+            "Infeasible bounded target",
         )
     require(
         np.allclose(t.mu1_q - t.mu0_q, t.cate_q, rtol=1e-10, atol=1e-10)
@@ -417,7 +442,7 @@ def _receipt(receipt, spec, method, s, path, seal):
     require(
         "oci/swarm_pipeline/unified_v3.py" in imported
         and WORKER in imported
-        and all(allowed.get(k) == v for k, v in imported.items()),
+        and all(k in allowed and allowed[k] == v for k, v in imported.items()),
         "Foreign worker imports",
     )
     expected = {
