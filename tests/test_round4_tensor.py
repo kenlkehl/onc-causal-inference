@@ -11,9 +11,9 @@ from oci.swarm_pipeline.neural_text import FrozenClinicalNoteEmbedder
 from oci.swarm_pipeline.schema import FactualStudy, PatientHistory, PatientNote
 
 
-def _factorial(groups=2):
+def _factorial(groups=2, n=64):
     """Cross treatment, a binary structured factor and a categorical sentence."""
-    i = np.arange(64)
+    i = np.arange(n)
     a = i % 2
     x = 2 * ((i // 2) % 2) - 1
     g = (i // 4) % groups
@@ -115,7 +115,7 @@ def test_masked_product_matches_train_only_gram_and_rowwise_projection():
         np.testing.assert_allclose(ev[key][1:2], ev_single[key], atol=1e-12)
 
 
-def _pooled(a, x, y, sent, rows, binary, *, centered=True):
+def _pooled(a, x, y, sent, rows, binary, *, centered=True, signed=None):
     bf = pipeline._BlockBundle({"manual": x[:, None]}, {"manual": ["x"]}, ("manual",))
     arms = pipeline._fit_pooled_s_outcome_candidates(
         bf.slice_rows(rows),
@@ -128,6 +128,7 @@ def _pooled(a, x, y, sent, rows, binary, *, centered=True):
         is_refit=True,
         seed=18,
         use_centered_tensor=centered,
+        use_mkl_signed_interactions=signed,
         sent_sub=sent.slice_rows(rows) if sent is not None else None,
         sent_va=sent,
         sent_q=sent.slice_rows(np.arange(3)) if sent is not None else None,
@@ -238,3 +239,81 @@ def test_public_opt_in_reaches_nested_propensity_and_pooled_refits(monkeypatch):
         assert any(size <= 22 for size, _ in sizes)  # single inner fold
         assert any(40 <= size < 64 for size, _ in sizes)  # inner complement
         assert sizes.count((64, 2)) == 3  # full refits with validation and query
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_retained_signed_tie_with_row_permutation(binary, monkeypatch):
+    # Exactly balanced treatment x structured x three text groups.
+    a, x, t, s = _factorial(groups=3, n=72)
+    rows = np.arange(len(a))
+    y = (2 * a - 1) * x * t
+    if binary:
+        y = (y + 1) / 2
+    seen = []
+    fit = pipeline._fit_joint_block_ridge
+
+    def record(bf, *args, **kwargs):
+        if "s_arm_mkl" in bf.block_order:
+            seen.append(bf.blocks["s_arm_mkl"].shape[1])
+        return fit(bf, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_fit_joint_block_ridge", record)
+    pred = _pooled(a, x, y, s, rows, binary)
+    shuffled = _pooled(a, x, y, s, np.random.default_rng(53).permutation(rows), binary)
+    assert seen and min(seen) >= 2
+    np.testing.assert_allclose(pred, shuffled, atol=1e-10, rtol=0)
+
+
+def test_rank_cutoff_radial_clipping_and_mask():
+    # A deliberately sparse projector has very large normalized coordinates.
+    B = np.zeros((384, 2))
+    B[:3] = np.array([[1.0, 1.0], [-1.0, 1.0], [0.0, -2.0]]) / np.sqrt([2.0, 6.0])
+    K = B @ B.T
+    h = np.ones(len(B), bool)
+    h[-2:] = False
+    q = 20 * K[:2]
+    f, _ = kernels.spectral_features_from_centered_gram(K, [q], max_rank=1, has_tr=h)
+    assert f.shape[1] == 0
+    f, [g] = kernels.spectral_features_from_centered_gram(K, [q], max_rank=2, has_tr=h)
+    np.testing.assert_allclose(np.linalg.norm(f[:3], axis=1), 8.0)
+    np.testing.assert_allclose(np.linalg.norm(g, axis=1), 8.0)
+    np.testing.assert_array_equal(f[~h], 0.0)
+    perm = np.random.default_rng(56).permutation(len(K))
+    z, [t] = kernels.spectral_features_from_centered_gram(
+        K[np.ix_(perm, perm)], [q[:, perm]], max_rank=2, has_tr=h[perm]
+    )
+    np.testing.assert_allclose(g @ f[perm].T, t @ z.T, atol=1e-10)
+    np.testing.assert_allclose(f[perm] @ f[perm].T, z @ z.T, atol=1e-10)
+
+
+@pytest.mark.parametrize("center", [True, False])
+@pytest.mark.parametrize("signed", [True, False])
+def test_independent_options(center, signed, monkeypatch):
+    kwargs = {"use_centered_tensor": center, "use_mkl_signed_interactions": signed}
+    model = pipeline.UnifiedCausalPipelineV35(**kwargs)
+    assert (model.use_centered_tensor, model.use_mkl_signed_interactions) == (
+        center,
+        signed,
+    )
+    assert (
+        pipeline.UnifiedCausalPipelineV35(
+            use_centered_tensor=center
+        ).use_mkl_signed_interactions
+        == center
+    )
+    a, x, t, s = _factorial()
+    rows = np.arange(len(a))
+    seen = []
+    fit = pipeline._fit_joint_block_ridge
+
+    def record(bf, *args, **kw):
+        if "mkl_tset_all" in bf.block_order:
+            seen.append("s_arm_mkl" in bf.block_order)
+        return fit(bf, *args, **kw)
+
+    monkeypatch.setattr(pipeline, "_fit_joint_block_ridge", record)
+    pred = _pooled(
+        a, x, (2 * a - 1) * x * t, s, rows, False, centered=center, signed=signed
+    )
+    assert seen == [signed]
+    assert np.isfinite(pred).all()

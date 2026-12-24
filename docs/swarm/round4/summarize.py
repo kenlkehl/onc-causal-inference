@@ -14,11 +14,19 @@ import csv
 import json
 import statistics
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from scripts.swarm import round4_trial as trial
+
+# verify.md runs this file using the old trial archive on PYTHONPATH.
+# Its publication commitments must come from the current script directory.
+if __name__ == "__main__":
+    import integrity
+else:
+    from docs.swarm.round4 import integrity
 
 B, C = trial.METHODS
 TOL = 1e-10
@@ -29,7 +37,7 @@ def load(path):
 
 
 def save_csv(path, rows):
-    with path.open("w", newline="") as fp:
+    with path.open("x", newline="") as fp:
         w = csv.DictWriter(
             fp,
             lineterminator="\n",
@@ -287,34 +295,85 @@ def summarize(matched):
     }
 
 
+@lru_cache(maxsize=9)
+def _development_draw(law):
+    """Recreate only a public development draw, never fit an estimator."""
+    from benchmarks.swarm_bench_v1 import adversarial_healthcare_r4_dgps as r4
+    from benchmarks.swarm_bench_v1 import adversarial_healthcare_r5_dgps as r5
+    from scripts.swarm.round4_dev import ROSTER
+
+    if law not in ROSTER:
+        raise ValueError("Unexpected public development law")
+    if law.startswith("r4_"):
+        factory, ids = r4._get_cached_r4_law, r4.ADVERSARIAL_R4_LAW_IDS
+    else:
+        factory, ids = r5._get_cached_r5_law, r5.ADVERSARIAL_R5_LAW_IDS
+    spec = factory(ids[int(law[-2:]) - 1], "dev")
+    x, t = spec.sample_draw(0)
+    if t.metadata["split"] != "dev" or not spec.law_id.startswith(law + "_"):
+        raise ValueError("Unexpected public development draw")
+    return x, t
+
+
 def development(folder, descriptors):
-    """Verify development payload metadata and scored point values before export."""
+    """Validate every historical byte and recheck reported metrics from raw arrays."""
     from scripts.swarm.run_sealed_eval import _load_prediction_from_npz
 
+    if folder.name not in ("pilot", "corrected"):
+        raise ValueError("Expected a pilot or corrected development directory")
+    integrity.verify_tree(folder, integrity.TREES[folder.name])
     rows = []
     for d in descriptors:
-        r = load(folder / (d + ".json"))
         method, law = d.split("_", 1)
-        path = folder / r["artifact"]["file"]
+        if method not in (B, C):
+            raise ValueError("Unexpected development method")
+        x, t = _development_draw(law)
+        r = load(folder / (d + ".json"))
+        # Never follow an artifact path supplied by a result file.
+        path = folder / f"round4_dev__{x.study_id}__{method}__s0.npz"
         pred, meta = _load_prediction_from_npz(path)
+        pred.validate(x.n_q, x.outcome_type, horizon=x.rmst_horizon)
+        art = r["artifact"]
         if (
             method != r["method"]
             or not r["law_id"].startswith(law + "_")
             or r["draw_idx"] != 0
             or r["seed"] != 0
-            or meta["study_id"] != r["study_id"]
+            or x.input_digest() != r["input_digest"]
+            or x.study_id != r["study_id"]
+            or meta["study_id"] != x.study_id
             or meta["method"] != method
-            or pred.digest(r["study_id"], method) != r["prediction_sha256"]
+            or art["file"] != path.name
+            or art["prediction_sha256"] != r["prediction_sha256"]
+            or pred.digest(x.study_id, method) != r["prediction_sha256"]
             or pred.extra["abstained"] != r["abstained"]
-            or (
-                release(r)
-                and (
-                    pred.ate != r["ate_pred"]
-                    or not np.isclose(np.std(pred.cate), r["pred_cate_sd"])
-                )
-            )
         ):
-            raise ValueError(f"Mismatched pilot payload {d}")
+            raise ValueError(f"Mismatched development payload {d}")
+
+        # The original published draws all released point estimates. Hashes
+        # above also bind the remaining fields, including timing and diagnostics.
+        expected = {
+            "ate_true_pop": t.ate_pop,
+            "ate_pred": pred.ate,
+            "ate_ci_low": pred.ate_ci_low,
+            "ate_ci_high": pred.ate_ci_high,
+            "ate_cov_pop": float(pred.ate_ci_low <= t.ate_pop <= pred.ate_ci_high),
+            "pred_cate_sd": np.std(pred.cate),
+            "prop_r2": 1.0
+            - np.mean((pred.propensity_q - t.prop_q) ** 2) / np.var(t.prop_q),
+        }
+        if t.is_null_cate and x.outcome_type != "rmst":
+            e = t.metadata["true_prop_ctx"]
+            with np.load(path, allow_pickle=False) as z:
+                residuals = [
+                    (1 - prob * z[f"alpha{arm}_oof"])
+                    * (z[f"mu{arm}_oof"] - t.metadata[f"true_y{arm}_ctx"])
+                    for arm, prob in enumerate((1 - e, e))
+                ]
+            expected["empirical_remainder"] = np.mean(residuals[1] - residuals[0])
+        for k, value in expected.items():
+            if not np.isclose(value, r[k], rtol=1e-10, atol=1e-10):
+                raise ValueError(f"Mismatched development metric {d} {k}")
         r["point_estimate_withheld"] = bool(pred.extra["point_estimate_withheld"])
         r["advisory_only"] = not release(r) and not r["point_estimate_withheld"]
         rows.append(r)
@@ -336,6 +395,7 @@ def export_dev(source, dest):
 
 
 def main(source, dest):
+    integrity.verify_evidence(source)
     dest.mkdir(exist_ok=True, parents=True)
     seal = load(source / "seal.json")
     scores = load(source / "scores.json")
@@ -398,6 +458,7 @@ def main(source, dest):
     save_csv(dest / "draws.csv", detailed)
     trial.new_file(dest / "summary.json", summary)
     export_dev(source, dest)
+    integrity.verify_files(dest, integrity.SUMMARIES)
 
 
 if __name__ == "__main__":

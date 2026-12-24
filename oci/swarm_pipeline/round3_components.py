@@ -653,8 +653,9 @@ def spectral_features_from_centered_gram(
     """Deterministic spectral feature map Phi from a double-centered PSD Gram matrix.
 
     Evaluation rows project independently. Eigenvector signs are canonicalized,
-    but a repeated eigenvalue can admit rotations. A max_rank cutoff through
-    such a group can still make the retained subspace depend on row order.
+    but a repeated eigenvalue can admit rotations. Retain only complete
+    eigenspaces and clip tied groups by norm. Landmark selection in the
+    approximate map can still depend on ordering at a tie.
     Optionally report the retained eigenvalues before projection and clipping.
     """
     if eigenvalues_out is not None:
@@ -706,7 +707,7 @@ def spectral_features_from_centered_gram(
     m_eig = int(K_eig.shape[0])
     r_req = min(int(max_rank), m_eig)
     try:
-        evals, evecs = sp_eigh(K_eig, subset_by_index=[max(0, m_eig - r_req), m_eig - 1])
+        evals, evecs = sp_eigh(K_eig, subset_by_index=[max(0, m_eig - r_req - 1), m_eig - 1])
     except Exception:
         evals, evecs = np.linalg.eigh(K_eig)
     ord_e = np.argsort(evals)[::-1]
@@ -719,6 +720,11 @@ def spectral_features_from_centered_gram(
         ]
     thr = max(1e-6 * top_ev, 1e-10)
     r = min(int(max_rank), int(np.sum(evals > thr)))
+    # Inspect one extra eigenvalue to avoid retaining only an arbitrary
+    # portion of a repeated eigenspace at the rank or numerical cutoff.
+    tol = 1e-10 * top_ev
+    while 0 < r < len(evals) and evals[r - 1] - evals[r] <= tol:
+        r -= 1
     if r <= 0:
         return np.zeros((n_t, 0), dtype=np.float64), [
             np.zeros((K_e.shape[0], 0), dtype=np.float64) for K_e in Kc_evs
@@ -752,7 +758,21 @@ def spectral_features_from_centered_gram(
 
     ref_vals = Phi_tr[h_t] if np.any(h_t) else Phi_tr
     rms = max(float(np.sqrt(np.mean(ref_vals * ref_vals))), 1e-8)
-    Phi_tr_n = np.clip(Phi_tr / rms, -8.0, 8.0)
+    # Coordinate clipping is not rotation-equivariant inside a tied subspace.
+    # Generalize the scalar cap to each complete block without using query statistics.
+    edges = np.r_[0, np.flatnonzero(-np.diff(ev_r) > tol) + 1, r]
+    tied = [(lo, hi) for lo, hi in zip(edges[:-1], edges[1:], strict=True) if hi - lo > 1]
+
+    def _cap(features: np.ndarray) -> np.ndarray:
+        capped = np.clip(features, -8.0, 8.0)
+        for lo, hi in tied:
+            block = features[:, lo:hi]
+            norm = np.linalg.norm(block, axis=1, keepdims=True)
+            capped[:, lo:hi] = block * (8.0 / np.maximum(norm, 8.0))
+        return capped
+
+    Phi_tr_n = _cap(Phi_tr / rms)
+    Phi_tr_n[~h_t] = 0.0
 
     Phi_evs: list[np.ndarray] = []
     for K_pe in K_proj_evs:
@@ -765,7 +785,7 @@ def spectral_features_from_centered_gram(
         s_fac = math.sqrt(scale_n) / rms
         for i in range(n_e):
             P_e[i] = (K_pe[i] @ inv_sq) * s_fac
-        Phi_evs.append(np.clip(P_e, -8.0, 8.0))
+        Phi_evs.append(_cap(P_e))
     return Phi_tr_n, Phi_evs
 
 
@@ -943,9 +963,6 @@ def build_mkl_tensor_feature_dicts(
         if ft.shape[1] > 0:
             if spectrum is not None and sentence_spectra_out is not None:
                 sentence_spectra_out[nm] = spectrum
-            if use_centered_tensor and h_tr is not None:
-                # Eigensolver roundoff can give masked rows tiny nonzero loadings.
-                ft[~h_tr] = 0.0
             b_tr[nm] = ft
             for idx_e, fe in enumerate(fe_l):
                 b_evs[idx_e][nm] = fe
@@ -1418,14 +1435,32 @@ def fit_calibrated_riesz_sl_arm(
 # ---------------------------------------------------------------------------
 
 
+def group_km_times(t_norm: np.ndarray) -> np.ndarray:
+    """Resolve numerical ties in normalized follow-up for both KM curves.
+
+    Assign a cluster to its earliest observation. Compare against that anchor
+    so a chain of tiny gaps cannot merge genuinely distinct risk sets.
+    Resolve the horizon boundary first, using the RMST convention.
+    """
+    t = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+    t[t >= 1.0 - 1e-12] = 1.0
+    times, inverse = np.unique(t, return_inverse=True)
+    close = np.flatnonzero(np.diff(times) <= 1e-12)
+    for j in close:
+        if times[j + 1] - times[j] <= 1e-12:
+            times[j + 1] = times[j]
+    return times[inverse] if close.size else t
+
+
 def _km_censor_curve(t_norm: np.ndarray, ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return times and right limits of reverse KM before the RMST horizon.
 
     Failures precede withdrawals at a tie. At each censoring time the remaining
     risk set is everyone observed later plus those withdrawing at that time.
-    Group exact ties once, including withdrawals at time zero.
+    Group numerical ties once, including withdrawals at time zero.
     """
-    is_c = (ev == 0) & (t_norm < 1.0 - 1e-12)
+    t_norm = group_km_times(t_norm)
+    is_c = (ev == 0) & (t_norm < 1.0)
     times, counts = np.unique(t_norm[is_c], return_counts=True)
     later = len(t_norm) - np.searchsorted(np.sort(t_norm), times, side="right")
     return times, np.cumprod(1.0 - counts / (later + counts))
@@ -1445,20 +1480,21 @@ def effective_supported_horizon(
     horizon: float,
     g_thr: float = 0.06,
 ) -> float:
-    """First drop below the censoring survival floor, capped by observed follow-up."""
+    """First drop below the censoring survival floor, or H if the floor holds."""
     if len(t_norm) == 0:
         return 0.0
     times, g = _km_censor_curve(t_norm, ev)
     low = np.flatnonzero(g < g_thr)
-    cutoff = times[low[0]] if low.size else np.max(t_norm)
-    return float(cutoff) * float(horizon)
+    # An earlier last death does not itself truncate censoring support.
+    return float(times[low[0]]) * float(horizon) if low.size else float(horizon)
 
 
 def _poisson_upper_tail_p(n_c: int, e_max: float) -> float:
     """Exact one-sided Poisson survival tail P(Pois(e_max) >= n_c) (Astra 6012fbcd §2.2 / A60-5)."""
     if n_c <= 0:
         return 1.0
-    return float(sp_stats.poisson.sf(int(n_c) - 1, float(e_max)))
+    # Clamp negative roundoff without erasing tiny positive expected counts.
+    return float(sp_stats.poisson.sf(int(n_c) - 1, max(0.0, float(e_max))))
 
 
 def _lrt_one_sided_p(n_c: int, e_max: float) -> float:

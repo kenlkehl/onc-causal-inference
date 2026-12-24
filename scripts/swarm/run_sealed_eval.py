@@ -2,10 +2,9 @@
 """Reusable, auditable evaluation driver & summary builder for future frozen sealed suites (Astra 0b017be1 §5.3 / A0B-6).
 
 Governance & Reproducibility Guarantees:
-  1. Permanently Retired Suite Guard: Refuses to execute on any of the 5 consumed `sealed_eval`
-     suites (`adv_r1_sealed`, `adv_r2_sealed`, `adv_power_sealed`, `adv_r3_sealed`, `adv_r4_sealed`)
-     unless explicitly overridden with `--allow-retired-regression-only` (which stamps
-     `blind_sealed_status = "RETIRED_CONSUMED_NOT_BLIND"`).
+  1. The retirement registry excludes all consumed suites from blind evaluation.
+     Explicitly authorized regression shards carry
+     `blind_sealed_status = "RETIRED_CONSUMED_NOT_BLIND"`.
   2. Exact Wall-Time & Concurrency Accounting: Records per-shard `start_utc`, `end_utc`,
      `wall_time_sec`, `cuda_visible_devices`, `worker_concurrency_slot`, and top-level
      `calendar_wall_time_sec` separately from `sum_shard_wall_sec` (NEVER conflating summed
@@ -51,8 +50,9 @@ from scripts.swarm.eval_multimodal_mil_baseline import (
     capture_code_provenance,
 )
 
-# All six consumed sealed_eval suites permanently retired:
+# All consumed sealed_eval suites are permanently retired from blind evaluation.
 # R1..R4/Power retired at 5ba62876 / 0b017be1; R5 v1 retired at 1e9b8a84 / 6012fbcd (Entry 32, runs: 0->1).
+# R6 v1 was retired after the Round 4 trial.
 RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
     {
         "adv_r1_sealed",
@@ -61,10 +61,11 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_r3_sealed",
         "adv_r4_sealed",
         "adv_r5_sealed",
+        "adv_r6_sealed",
     }
 )
 
-# Active untouched fresh sealed suites (empty until a new locked R6+ suite is minted)
+# Active untouched fresh sealed suites (empty until a new locked suite is minted)
 ACTIVE_FRESH_SEALED_SUITES: frozenset[str] = frozenset()
 
 
@@ -437,7 +438,7 @@ def run_laws_shard(
     if suite_name in RETIRED_CONSUMED_SEALED_SUITES and not allow_retired_regression_only:
         raise RuntimeError(
             f"Refusing to run retired consumed sealed_eval suite {suite_name!r}. "
-            "All 6 consumed suites (R1..R5, Power) are permanently retired from blind evaluation. "
+            "Consumed suites are permanently retired from blind evaluation. "
             "Mint a fresh locked suite or pass --allow-retired-regression-only for explicit non-blind regression."
         )
     prov = capture_code_provenance()
@@ -577,11 +578,20 @@ def merge_sealed_shards(
                 raise ValueError(
                     f"Refusing to merge RETIRED_CONSUMED_NOT_BLIND shard {sp.name} without allow_retired_regression_only=True"
                 )
-            blind_statuses.add(bs_str)
         elif d.get("schema_version") is not None:
             raise ValueError(f"Missing blind_sealed_status in schema-stamped shard {sp.name}")
 
         st_name = str(d.get("suite") or "")
+        # A historical ACTIVE label cannot make a consumed suite blind again.
+        record_suites = {str(r.get("suite") or st_name) for r in d.get("records", [])}
+        if (record_suites | {st_name}) & RETIRED_CONSUMED_SEALED_SUITES:
+            if not allow_retired_regression_only:
+                raise ValueError(f"Refusing to merge a retired suite in {sp.name} as blind")
+            blind_statuses.add("RETIRED_CONSUMED_NOT_BLIND")
+        elif bs is not None:
+            blind_statuses.add(str(bs))
+        if st_name and record_suites - {st_name}:
+            raise ValueError(f"Inconsistent record and shard suites in {sp.name}")
         if st_name:
             suites_seen.add(st_name)
         if d.get("n_draws") is not None:
@@ -990,7 +1000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         return 0
-    raise SystemExit("Pass --dry-run-plan, --suite adv_r5_sealed --confirm-frozen-clean-head, or --merge <shards...> --json-out <path>.")
+    raise SystemExit("Pass --dry-run-plan, --suite <active-suite> --confirm-frozen-clean-head, or --merge <shards...> --json-out <path>.")
 
 
 if __name__ == "__main__":

@@ -98,6 +98,8 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_adversarial_healthcare_r5_laws",
         "get_adversarial_healthcare_r5_dev_laws",
         "get_adversarial_healthcare_r5_sealed_eval_laws",
+        "R6_SEALED_CTX_LEXICON",
+        "R6_SEALED_Q_LEXICON",
         "get_adversarial_healthcare_r6_sealed_eval_laws",
         "compute_r6_sealed_eval_manifest",
         "OCI_HELDOUT_ORACLE_ROOT",
@@ -122,6 +124,8 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "adversarial_healthcare_r4_dgps",
     "adversarial_healthcare_r5_dgps",
     "adversarial_healthcare_r6_dgps",
+    "R6_SEALED_CTX_LEXICON",
+    "R6_SEALED_Q_LEXICON",
     "eval_ledger",
 )
 

@@ -2,6 +2,8 @@
 
 R6 has been used. Keep the results as regression evidence. A fresh comparison requires fresh laws. The commands below only read the held-out predictions. The two generator checks independently inspect the finite populations and compare the cohort fingerprints to the declared development roster.
 
+For the current driver, use the [publication integrity check](integrity.md). The commands below run the archived numerical scorer in its original environment. The historical test selection at the end records the original run. See the [audit response](../round4_response/report.md) for expanded verification.
+
 ## Reproduce the scores from the frozen outputs
 
 From the swarm lab root, in Bash, use the offline environment and local TinyOncBERT directory described in the seal and `oci/swarm_pipeline/neural_text.py`. The model files are external to Git. Single-thread numerical libraries matter for byte-level fingerprints. The hashes here point to one particular execution.

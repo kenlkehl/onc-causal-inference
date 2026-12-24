@@ -2723,7 +2723,7 @@ def test_v35_round3_positivity_oof_quantile_tail_and_readonly_query_flag() -> No
 
 
 def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
-    """Round 3 harness: all 6 consumed suites (R1..R5, Power) permanently retired, frozen text controls & R5 provenance."""
+    """Check permanent retirement through R6, frozen text controls and R5 provenance."""
     import json
     import scripts.swarm.eval_multimodal_mil_baseline as ev
     import scripts.swarm.run_sealed_eval as rse
@@ -2740,6 +2740,7 @@ def test_v35_round3_r5_sealed_driver_guards_and_frozen_text_controls() -> None:
         "adv_r3_sealed",
         "adv_r4_sealed",
         "adv_r5_sealed",
+        "adv_r6_sealed",
     ):
         assert retired in rse.RETIRED_CONSUMED_SEALED_SUITES
         with pytest.raises(RuntimeError, match="permanently retired"):

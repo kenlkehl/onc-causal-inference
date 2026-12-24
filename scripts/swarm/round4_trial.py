@@ -1,7 +1,7 @@
-"""Paired Round 4 synthetic trial. Restore the frozen source archive to verify results.
+"""Read-only verification of the retired Round 4 evidence.
 
-The committed one-shot runner is closed by the presence of the published seal.
-Use 'verify' to check existing evidence without fitting another estimator.
+Use verify to authenticate the published evidence. Pass --archive to authenticate
+the original source export too. For full numerical replay see verify.md.
 """
 
 from __future__ import annotations
@@ -9,50 +9,51 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import platform
-import shutil
-import subprocess
-import sys
-import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import UTC, datetime
-from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
 
+from docs.swarm.round4 import integrity
 from scripts.swarm.round4_factual import (
     CONFIG,
     METHODS,
     SEED,
-    canonical,
     clean,
-    export_input,
-    load_input,
     read_prediction,
     sha,
     stripped,
 )
+
+# Retain the interface used by the published summary and public probes.
+__all__ = [
+    "CONFIG",
+    "METHODS",
+    "SEED",
+    "cases",
+    "model_fingerprint",
+    "name",
+    "new_file",
+    "read_prediction",
+    "roster",
+    "score",
+    "sha",
+    "stripped",
+    "verify_inventory",
+]
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "docs/swarm/round4/plan.md"
 DRAWS = (0, 1)
 
 
-def now():
-    return datetime.now(UTC).isoformat()
+RETIRED = "R6 is permanently retired. Only verification is available."
 
 
 def new_file(path, obj):
     with path.open("x") as f:
         json.dump(clean(obj), f, sort_keys=True, indent=2, allow_nan=False)
         f.write("\n")
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 def fingerprint(truth):
@@ -69,11 +70,18 @@ def fingerprint(truth):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def code_inventory():
-    files = [PLAN, *ROOT.glob("scripts/__init__.py")]
-    for folder in ("oci", "benchmarks", "scripts/swarm"):
-        files.extend((ROOT / folder).rglob("*.py"))
-    return {str(p.relative_to(ROOT)): sha(p) for p in sorted(files)}
+def code_inventory(root=ROOT):
+    """Inventory the archive scope, including tests, protocol and audit scripts.
+
+    An export from 82949bab contains no result files. In a current checkout this
+    also inventories the later reporting and verification material.
+    """
+    files = {"pyproject.toml": integrity.file_hash(root / "pyproject.toml")}
+    for name in ("oci", "benchmarks", "scripts", "tests", "docs/swarm/round4"):
+        files.update(
+            {f"{name}/{k}": v for k, v in integrity.inventory(root / name).items()}
+        )
+    return files
 
 
 def model_fingerprint():
@@ -91,24 +99,6 @@ def model_fingerprint():
     if not all(model.values()):
         raise ValueError("Missing frozen text model files")
     return model
-
-
-def environment():
-    return {
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "packages": {
-            k: version(k)
-            for k in (
-                "numpy",
-                "scipy",
-                "torch",
-                "scikit-learn",
-                "lightgbm",
-                "transformers",
-            )
-        },
-    }
 
 
 def cases():
@@ -169,50 +159,19 @@ def cases():
 
 
 def prepare(out, inputs, revision):
-    from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
+    raise RuntimeError(RETIRED)
 
-    if len(revision) != 40 or not all(c in "0123456789abcdef" for c in revision):
-        raise ValueError("Full source commit required")
-    check = audit_estimator_source(
-        [ROOT / "oci/swarm_pipeline", ROOT / "scripts/swarm/round4_factual.py"]
-    )
-    if not check.passed:
-        raise RuntimeError(check.violations)
-    manifest, items = cases()
-    out.mkdir(parents=True, exist_ok=True)
-    inputs.mkdir(parents=True, exist_ok=False)
-    for key, (_, study, _) in items.items():
-        export_input(study, inputs / f"{key}.npz")
-    new_file(
-        out / "seal.json",
-        {
-            "timestamp": now(),
-            "revision": revision,
-            "source": code_inventory(),
-            "config": CONFIG,
-            "seed": SEED,
-            "methods": METHODS,
-            "model": model_fingerprint(),
-            "environment": environment(),
-            "manifest": manifest,
-            "roster": [items[k][0] for k in sorted(items)],
-        },
-    )
-    print("Sealed", len(items), "studies", sha(out / "seal.json"))
+
+def launch(out, inputs, expected, jobs):
+    raise RuntimeError(RETIRED)
 
 
 def check_seal(out, expected):
-    if sha(out / "seal.json") != expected:
-        raise ValueError("Seal hash changed")
-    seal = json.loads((out / "seal.json").read_text())
-    if (
-        seal["source"] != code_inventory()
-        or seal["config"] != CONFIG
-        or seal["seed"] != SEED
-        or seal["methods"] != list(METHODS)
-        or seal["model"] != model_fingerprint()
-    ):
-        raise ValueError("Frozen source, model or method settings changed")
+    if expected != integrity.SEAL or integrity.file_hash(out / "seal.json") != expected:
+        raise ValueError("Unexpected historical seal")
+    seal = json.loads((out / "seal.json").read_bytes())
+    if seal["revision"] != integrity.REVISION:
+        raise ValueError("Unexpected historical revision")
     return seal
 
 
@@ -233,100 +192,6 @@ def inventory(folder, seal):
     if len(names) != 32 or {p.name for p in folder.iterdir()} != names:
         raise ValueError("Missing, duplicate or unexpected prediction artifacts")
     return {f: sha(folder / f) for f in sorted(names)}
-
-
-def launch(out, inputs, expected, jobs):
-    seal = check_seal(out, expected)
-    if environment() != seal["environment"]:
-        raise ValueError("Runtime changed")
-    if jobs < 1:
-        raise ValueError("jobs must be positive")
-    for r in seal["roster"]:
-        key = r["key"]
-        if load_input(inputs / f"{key}.npz").input_digest() != key:
-            raise ValueError("Factual inputs changed")
-    work = inputs.parent / "workers"
-    work.mkdir()
-    # No benchmark source, oracle or past evaluations in this process tree's
-    # working directory. Each subprocess sees only a single input as argument.
-    shutil.copytree(
-        ROOT / "oci", work / "oci", ignore=shutil.ignore_patterns("__pycache__")
-    )
-    runner = work / "scripts/swarm/round4_factual.py"
-    runner.parent.mkdir(parents=True)
-    shutil.copyfile(ROOT / "scripts/swarm/round4_factual.py", runner)
-    for path, checksum in seal["source"].items():
-        if (path.startswith("oci/") or path.endswith("/round4_factual.py")) and sha(
-            work / path
-        ) != checksum:
-            raise ValueError("Worker copy mismatch")
-    folder = out / "predictions"
-    folder.mkdir()
-    new_file(out / "attempt.json", {"start": now(), "jobs": jobs, "seal": expected})
-    env = {
-        k: os.environ[k]
-        for k in ("HOME", "PATH", "LANG", "LD_LIBRARY_PATH")
-        if k in os.environ
-    }
-    env.update(
-        OMP_NUM_THREADS="1",
-        MKL_NUM_THREADS="1",
-        OPENBLAS_NUM_THREADS="1",
-        CUDA_VISIBLE_DEVICES="",
-        TOKENIZERS_PARALLELISM="false",
-        HF_HUB_OFFLINE="1",
-        HF_HUB_DISABLE_PROGRESS_BARS="1",
-    )
-
-    def execute(pair):
-        k, m = pair
-        start = now()
-        t = time.monotonic()
-        with (work / (name(k, m) + ".log")).open("xb") as log:
-            run = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    str(runner),
-                    m,
-                    str(inputs / f"{k}.npz"),
-                    str(folder / name(k, m)),
-                ],
-                cwd=work,
-                check=False,
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        result = {
-            "key": k,
-            "method": m,
-            "status": run.returncode,
-            "start": start,
-            "stop": now(),
-            "elapsed": time.monotonic() - t,
-        }
-        print(result, flush=True)
-        return result
-
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        runs = list(pool.map(execute, roster(seal)))
-    new_file(out / "jobs.json", runs)
-    if any(r["status"] for r in runs):
-        raise RuntimeError("Technical failure. Inspect logs. No scores produced.")
-    check_seal(out, expected)
-    new_file(
-        out / "frozen.json",
-        {
-            "stop": now(),
-            "seal": expected,
-            "files": inventory(folder, seal),
-            "jobs": sha(out / "jobs.json"),
-            "attempt": sha(out / "attempt.json"),
-        },
-    )
-    print("Predictions frozen", sha(out / "frozen.json"))
 
 
 def verify_inventory(out, seal, expected, frozen):
@@ -365,112 +230,30 @@ def audit_release(row, p, t):
         row["ite_r"] = float(np.corrcoef(p.cate, t.cate_q)[0, 1])
 
 
-def score(out, expected, frozen, verify):
+def score(out, expected, frozen, verify, *, archive=None):
+    """Check publication bytes without running today's estimators or scorer."""
+    if not verify:
+        raise RuntimeError(RETIRED)
+    if frozen != integrity.FROZEN:
+        raise ValueError("Unexpected historical prediction index")
     seal = check_seal(out, expected)
+    integrity.verify_evidence(out)
     verify_inventory(out, seal, expected, frozen)
-    from scripts.swarm.eval_multimodal_mil_baseline import _extract_record
-
-    manifest, items = cases()
-    if (
-        manifest != seal["manifest"]
-        or [items[k][0] for k in sorted(items)] != seal["roster"]
-    ):
-        raise ValueError("Roster or target mismatch")
-    rows = []
-    for k, m in roster(seal):
-        meta, s, t = items[k]
-        x = stripped(s)
-        p, seconds = read_prediction(out / "predictions" / name(k, m), x, m)
-        row = _extract_record(
-            x,
-            p,
-            t,
-            method_name=m,
-            runtime_sec=seconds,
-            peak_vram_gib=None,
-            seed=SEED,
-            estimator_config={**CONFIG, "use_centered_tensor": m == "centered"},
-            identification_stratum=meta["stratum"],
-            extra_meta={
-                "law_id": meta["law"],
-                "original_id": s.study_id,
-                "draw_idx": meta["draw"],
-            },
-        )
-        audit_release(row, p, t)
-        bounds = t.metadata.get("manski_ate_bounds")
-        row["reference_range"] = bounds
-        row["contains_range"] = None
-        if meta["stratum"] == "partial_id_stress":
-            if (
-                bounds is None
-                or not bounds[0] - 1e-10 <= t.ate_pop <= bounds[1] + 1e-10
-            ):
-                raise ValueError("Invalid compatible range")
-            interval = (
-                row["manski_ate_bound"]
-                if row["point_estimate_withheld"]
-                else row["returned_interval"]
-            )
-            if interval is not None:
-                row["contains_range"] = bool(
-                    interval[0] <= bounds[0] + 1e-10
-                    and interval[1] >= bounds[1] - 1e-10
-                )
-        if not row["abstained"]:
-            row["width_over_scale"] = (p.ate_ci_high - p.ate_ci_low) / t.outcome_scale
-            row["abs_bias_over_scale"] = abs(p.ate - t.ate_pop) / t.outcome_scale
-            row["pehe_over_scale"] = row["pehe"] / t.outcome_scale
-        arrays = p.extra.get("_oof_audit_arrays", {})
-        if (
-            s.outcome_type != "rmst"
-            and not row["abstained"]
-            and all(
-                f"{prefix}{a}_oof" in arrays
-                for prefix in ("alpha", "mu")
-                for a in (0, 1)
-            )
-            and all(
-                key in t.metadata
-                for key in ("true_prop_ctx", "true_y1_ctx", "true_y0_ctx")
-            )
-        ):
-            e = np.asarray(t.metadata["true_prop_ctx"])
-            residual = [
-                (1 - prob * arrays[f"alpha{a}_oof"])
-                * (arrays[f"mu{a}_oof"] - t.metadata[f"true_y{a}_ctx"])
-                for a, prob in enumerate((1 - e, e))
-            ]
-            row["empirical_remainder"] = float(np.mean(residual[1] - residual[0]))
-        rows.append(row)
-    verify_inventory(out, seal, expected, frozen)
-    result = {"seal": expected, "frozen": frozen, "records": rows}
-    if verify:
-        if canonical(result) != canonical(
-            json.loads((out / "scores.json").read_text())
-        ):
-            raise ValueError("Regenerated scores differ")
-    else:
-        new_file(out / "scores.json", result)
-    print("Recomputed", len(rows), "records", sha(out / "scores.json"))
+    if archive is not None:
+        if integrity.digest(code_inventory(archive)) != integrity.ARCHIVE:
+            raise ValueError("Archive differs from the frozen trial sources")
+        print("Verified archive", integrity.REVISION)
+    print("Verified Round 4 publication", integrity.FILES["scores.json"])
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("phase", choices=("prepare", "predict", "score", "verify"))
+    ap.add_argument("phase", choices=("verify",), help=RETIRED)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--inputs", type=Path)
-    ap.add_argument("--seal")
-    ap.add_argument("--frozen")
-    ap.add_argument("--revision")
-    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--seal", default=integrity.SEAL)
+    ap.add_argument("--frozen", default=integrity.FROZEN)
+    ap.add_argument(
+        "--archive", type=Path, help="Clean source export described in verify.md"
+    )
     args = ap.parse_args()
-    if args.phase in ("prepare", "predict") and (PLAN.parent / "seal.json").exists():
-        ap.error("R6 has been consumed. Only verification remains available.")
-    out = args.out.resolve()
-    if args.phase == "prepare":
-        prepare(out, args.inputs.resolve(), args.revision or "")
-    elif args.phase == "predict":
-        launch(out, args.inputs.resolve(), args.seal, args.jobs)
-    else:
-        score(out, args.seal, args.frozen, args.phase == "verify")
+    score(args.out, args.seal, args.frozen, True, archive=args.archive)
