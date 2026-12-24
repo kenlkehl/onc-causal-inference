@@ -1,0 +1,538 @@
+[
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "assignment",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "assignment",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "assignment",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "assignment",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 3,
+    "flip": false,
+    "held": true,
+    "kind": "assignment_na",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 3,
+    "flip": false,
+    "held": true,
+    "kind": "assignment_na",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 3,
+    "flip": true,
+    "held": true,
+    "kind": "assignment_na",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": null,
+    "cells": 1,
+    "family": 3,
+    "flip": true,
+    "held": true,
+    "kind": "assignment_na",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": 0.10223042829273943,
+    "cells": 0,
+    "family": 66,
+    "flip": false,
+    "held": false,
+    "kind": "tied",
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      false,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": 0.10223042829273943,
+    "cells": 0,
+    "family": 66,
+    "flip": false,
+    "held": false,
+    "kind": "tied",
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      false,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": -0.10223042829273943,
+    "cells": 0,
+    "family": 66,
+    "flip": true,
+    "held": false,
+    "kind": "tied",
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      false,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "ate": -0.10223042829273943,
+    "cells": 0,
+    "family": 66,
+    "flip": true,
+    "held": false,
+    "kind": "tied",
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      false,
+      false,
+      false
+    ],
+    "when": null
+  },
+  {
+    "flip": false,
+    "held": true,
+    "kind": "rmst",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": false,
+    "held": true,
+    "kind": "rmst",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": true,
+    "held": true,
+    "kind": "rmst",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": true,
+    "held": true,
+    "kind": "rmst",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": false,
+    "held": false,
+    "kind": "rmst",
+    "leaves": 0,
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": false,
+    "held": false,
+    "kind": "rmst",
+    "leaves": 0,
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": true,
+    "held": false,
+    "kind": "rmst",
+    "leaves": 0,
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": true,
+    "held": false,
+    "kind": "rmst",
+    "leaves": 0,
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": false,
+    "held": true,
+    "kind": "rmst_na",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": false,
+    "held": true,
+    "kind": "rmst_na",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": true,
+    "held": true,
+    "kind": "rmst_na",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": true,
+    "held": true,
+    "kind": "rmst_na",
+    "leaves": 1,
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.4
+  },
+  {
+    "flip": false,
+    "held": false,
+    "kind": "rmst_na",
+    "leaves": 0,
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": false,
+    "held": false,
+    "kind": "rmst_na",
+    "leaves": 0,
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": true,
+    "held": false,
+    "kind": "rmst_na",
+    "leaves": 0,
+    "reason": null,
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "flip": true,
+    "held": false,
+    "kind": "rmst_na",
+    "leaves": 0,
+    "reason": null,
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ],
+    "when": 0.97
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "full",
+    "method": "reference",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "full",
+    "method": "reference",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "full",
+    "method": "candidate",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": false,
+    "held": true,
+    "kind": "full",
+    "method": "candidate",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "full",
+    "method": "reference",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "full",
+    "method": "reference",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "full",
+    "method": "candidate",
+    "reason": "treatment_positivity_violation",
+    "reverse": false,
+    "warnings": [
+      true,
+      true
+    ]
+  },
+  {
+    "ate": null,
+    "cells": 3,
+    "family": 66,
+    "flip": true,
+    "held": true,
+    "kind": "full",
+    "method": "candidate",
+    "reason": "treatment_positivity_violation",
+    "reverse": true,
+    "warnings": [
+      true,
+      true
+    ]
+  }
+]

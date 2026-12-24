@@ -1,0 +1,350 @@
+--- a/oci/swarm_pipeline/unified_v3.py
++++ b/oci/swarm_pipeline/unified_v3.py
+@@ -4191,0 +4192,40 @@
++def _direct_support_codes(
++    col: np.ndarray, query: np.ndarray | None
++) -> tuple[np.ndarray, np.ndarray | None] | None:
++    """V3.5 categorical support uses observed levels, with a separate missing group.
++
++    Never let a query invent a context cell. Code unobserved query levels
++    outside the fitted range, including query-only missingness. The original
++    numeric design remains available to the separate continuous tree screen.
++    """
++    if np.isinf(col).any():
++        raise ValueError("Infinite value in context support design")
++    levels, codes = np.unique(col, return_inverse=True, equal_nan=True)
++    if levels.size < 2 or np.isfinite(levels).sum() > 4:
++        return None
++    q_codes: np.ndarray | None = None
++    if query is not None:
++        q_codes = np.full(query.size, -1, dtype=np.int8)
++        for i, val in enumerate(levels):
++            q_codes[np.isnan(query) if np.isnan(val) else (query == val)] = i
++    return codes.astype(np.int8), q_codes
++
++
++def _support_partition_rank(codes: np.ndarray, treatment: np.ndarray) -> tuple[float, bytes]:
++    """Order candidate partitions without imposing distances on category codes.
++
++    Rank by the absolute correlation with the within-cell treatment rate
++    (correlation ratio). For two levels this equals the absolute point-biserial
++    correlation. The tie-break uses only membership in context row order.
++    """
++    _, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
++    labels = np.argsort(np.argsort(first)).astype(np.int8)
++    sizes = np.bincount(inverse)
++    treated = np.bincount(inverse, weights=treatment)
++    n = len(codes)
++    n1 = int(np.sum(treatment))
++    between = math.fsum((n * int(k) - n1 * int(m)) ** 2 / int(m) for k, m in zip(treated, sizes))
++    score = math.sqrt(between / max(n * n1 * (n - n1), 1))
++    return -round(score, 7), bytes(labels[inverse])
++
++
+@@ -4248,2 +4288,2 @@
+-      3. Identification bounds: ALWAYS emits valid assumption-free Manski (1990) RMST bounds and
+-         quarantines exact-cell standardized sensitivity bounds strictly to exact discrete cells.
++      3. After withholding, report empirical RMST completion bounds for the observed cohort.
++         The separate exact-cell sensitivity calculation makes additional assumptions.
+@@ -4329,2 +4369,3 @@
+-            fit_cols = [_scale_invariant_round_fit(Z_use[:, j]) for j in range(Z_use.shape[1])]
+-            Z_norm_round = np.column_stack([fc[0] for fc in fit_cols])
++            if not v35_enhanced:
++                fit_cols = [_scale_invariant_round_fit(Z_use[:, j]) for j in range(Z_use.shape[1])]
++                Z_norm_round = np.column_stack([fc[0] for fc in fit_cols])
+@@ -4334,8 +4375,9 @@
+-                Z_q_norm_round = np.column_stack(
+-                    [
+-                        np.round((Z_q_use[:, j] - cmin_j) / span_j, 6)
+-                        if span_j > 0.0
+-                        else np.zeros(Z_q_use.shape[0], dtype=np.float64)
+-                        for j, (_cn_j, cmin_j, span_j) in enumerate(fit_cols)
+-                    ]
+-                )
++                if not v35_enhanced:
++                    Z_q_norm_round = np.column_stack(
++                        [
++                            np.round((Z_q_use[:, j] - cmin_j) / span_j, 6)
++                            if span_j > 0.0
++                            else np.zeros(Z_q_use.shape[0], dtype=np.float64)
++                            for j, (_cn_j, cmin_j, span_j) in enumerate(fit_cols)
++                        ]
++                    )
+@@ -4371 +4413,21 @@
+-    if (Z_use is not None and Z_norm_round is not None) or ps_ctx_arr is not None:
++    # Direct strata use the supplied levels in V3.5. Tree proposals retain
++    # their own imputed covariates and block indices. A constant observed zero
++    # with missing values may define a stratum even when there is no tree view.
++    low_card_cols: list[int] = []
++    if v35_enhanced and Z_ctx is not None and Z_ctx.ndim == 2 and Z_ctx.shape[0] == n:
++        if Z_q is not None and Z_q.shape[1] != Z_ctx.shape[1]:
++            raise ValueError("Mismatched context and query support columns")
++        Z_norm_round = np.zeros(Z_ctx.shape, dtype=np.int8)
++        if Z_q is not None and n_q_sup:
++            Z_q_norm_round = np.full(Z_q.shape, -1, dtype=np.int8)
++        for j, col in enumerate(Z_ctx.T):
++            cell_codes = _direct_support_codes(col, Z_q[:, j] if Z_q is not None else None)
++            if cell_codes is not None:
++                cc, qc = cell_codes
++                low_card_cols.append(j)
++                Z_norm_round[:, j] = cc
++                if Z_q_norm_round is not None and qc is not None:
++                    Z_q_norm_round[:, j] = qc
++    elif Z_norm_round is not None:
++        low_card_cols = [j for j in range(Z_norm_round.shape[1]) if 2 <= np.unique(Z_norm_round[:, j]).size <= 4]
++    if Z_use is not None or low_card_cols or ps_ctx_arr is not None:
+@@ -4373,6 +4434,0 @@
+-        n_cols_z = Z_use.shape[1] if Z_use is not None else 0
+-        low_card_cols = (
+-            [j for j in range(n_cols_z) if 2 <= np.unique(Z_norm_round[:, j]).size <= 4]
+-            if Z_norm_round is not None
+-            else []
+-        )
+@@ -4947 +5003 @@
+-            if Z_use is None or Z_norm_round is None:
++            if Z_norm_round is None:
+@@ -4951 +5007,3 @@
+-            lc_scan = low_card_cols[:64]
++            # V3.5 counts the full family below. Taking an input prefix could
++            # hide an exhausted stratum after a column permutation.
++            lc_scan = low_card_cols if v35_enhanced else low_card_cols[:64]
+@@ -5022,0 +5081,2 @@
++            if Z_use is None:
++                continue
+@@ -5336,2 +5396,2 @@
+-    # 1. TRUE population assumption-free Manski (1990) RMST bounds (ALWAYS mathematically valid
+-    #    under ZERO exchangeability or censoring-model assumptions).
++    # Empirical Manski completion bounds for the observed context cohort.
++    # These are not confidence bounds for a superpopulation identified set.
+@@ -5347,2 +5407,2 @@
+-    # 2. V3.5 sensitivity cells use the original support design. Rounding
+-    # and replacing missing values by zero remain confined to screening.
++    # V3.5 sensitivity cells use the original support design, with their
++    # own limits on the numbers of categories, cells and variables.
+@@ -13971,0 +14032,2 @@
++            discrete_q: dict[int, np.ndarray] = {}
++            joint_pool_truncated = False
+@@ -14030,0 +14093,10 @@
++                    if self._v35_enhanced:
++                        code_pair = _direct_support_codes(
++                            X_bal_ctx[:, j_p], study.X_manual_q[:, j_p] if study.X_manual_q is not None else None
++                        )
++                        if code_pair is not None:
++                            ctx_codes, q_codes = code_pair
++                            lc_pos_cols.append((j_p, ctx_codes, np.unique(ctx_codes), 0.0, 1.0))
++                            if q_codes is not None:
++                                discrete_q[j_p] = q_codes
++                        continue
+@@ -14132,0 +14205 @@
++                    all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
+@@ -14134,0 +14208,6 @@
++                    elif self._v35_enhanced:
++                        joint_pool_truncated = True
++                        sub_pool = sorted(
++                            range(len(lc_pos_cols)),
++                            key=lambda li: _support_partition_rank(lc_pos_cols[li][1], a_int),
++                        )[:8]
+@@ -14138 +14217 @@
+-                        lc_mat_all = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
++                        lc_mat_all = all_lc_mat
+@@ -14158,2 +14237 @@
+-                    all_lc_mat = np.column_stack([cn for _, cn, _, _, _ in lc_pos_cols])
+-                    full_cell_probe: dict[tuple[float, ...], list[int]] = {}
++                    full_cell_probe: dict[bytes | tuple[float, ...], list[int]] = {}
+@@ -14161 +14239,3 @@
+-                        full_cell_probe.setdefault(tuple(float(v) for v in all_lc_mat[row_i]), []).append(row_i)
++                        row_key = (all_lc_mat[row_i].tobytes() if self._v35_enhanced
++                                   else tuple(float(v) for v in all_lc_mat[row_i]))
++                        full_cell_probe.setdefault(row_key, []).append(row_i)
+@@ -14579 +14659,3 @@
+-                        if col_idx_q < X_pos_q_clean.shape[1] and span_q > 0.0:
++                        if self._v35_enhanced:
++                            q_in_cell &= discrete_q[col_idx_q] == uv_t
++                        elif col_idx_q < X_pos_q_clean.shape[1] and span_q > 0.0:
+@@ -14639,0 +14722 @@
++                **({"joint_screen_truncated": joint_pool_truncated} if self._v35_enhanced else {}),
+--- /dev/null
++++ b/tests/test_round7_discrete_support.py
+@@ -0,0 +1,182 @@
++"""Shared V3.5 support regressions prepared before Round 7 disclosure."""
++
++from __future__ import annotations
++
++import math
++
++import numpy as np
++import pytest
++
++from oci.swarm_pipeline import unified_v3 as u
++from oci.swarm_pipeline.schema import FactualStudy
++from tests.test_round7_repairs import _stub_propensities
++
++
++def _assignment(monkeypatch, x, flip=False):
++    n = len(x)
++    a = (np.arange(n) < n // 2).astype(np.int8)
++    if flip:
++        a = 1 - a
++    study = FactualStudy(
++        "toy",
++        "continuous",
++        "tabular_only",
++        a,
++        np.cos(np.arange(n)),
++        3,
++        x,
++        x[[0, 30, 34]],
++    )
++    folds = u._swap_symmetric_folds(a, 5, seed=17)
++    _stub_propensities(monkeypatch, folds, np.full(n, 0.5), 3, [0.01] * 5)
++    est = u.UnifiedCausalPipelineV35(
++        n_folds=5, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False
++    )
++    p = est.fit_predict(study, seed=0)
++    p.validate(3, "continuous")
++    return p.extra
++
++
++@pytest.mark.parametrize("flip", [False, True])
++@pytest.mark.parametrize("last", [False, True])
++@pytest.mark.parametrize("missing", [False, True])
++def test_assignment_cells(monkeypatch, flip, last, missing):
++    i = np.arange(56)
++    if missing:
++        x = (i < 24).astype(float)[:, None]
++        x[32:38] = np.nan
++        if last:
++            x = 1 - x
++        total = 3
++    else:
++        nuisance = np.tile(
++            (((np.arange(28)[:, None] + 1) * np.arange(1, 33)[None, :]) % 37) < 18,
++            (2, 1),
++        )
++        x = np.column_stack([i < 24, nuisance]).astype(float)
++        if last:
++            x = x[:, ::-1].copy()
++        total = 66
++    e = _assignment(monkeypatch, x, flip)
++    assert e["point_estimate_withheld"]
++    assert e["abstention_reason"] == "treatment_positivity_violation"
++    assert e["query_positivity_supported"] == [False, True, True]
++    d = e["observed_support"]
++    assert d["joint_screen_truncated"] == (not missing)
++    assert d["n_1d_cells_tested"] == total
++    (cell,) = d["discrete_zero_cells"]
++    assert cell["source"] == "1d_lowcard_cell"
++    assert cell["missing_arm"] == int(flip) and cell["n_cell"] == 24
++    assert cell["col"] == (32 if last and not missing else 0)
++    assert cell["p_bonf"] == total * 0.5**24
++
++
++def _followup(x, when, flip, enhanced=True):
++    i = np.arange(48)
++    a = (i < 24).astype(np.int8)
++    if flip:
++        a = 1 - a
++    return u._check_conditional_rmst_support_and_bounds(
++        x,
++        a,
++        np.where(i < 10, when, 1.0),
++        np.zeros(48, dtype=np.int8),
++        horizon=1.0,
++        Z_q=x[[0, 12, 10]],
++        v35_enhanced=enhanced,
++    )
++
++
++@pytest.mark.parametrize("flip", [False, True])
++@pytest.mark.parametrize("when", [0.4, 0.97])
++@pytest.mark.parametrize("kind", ["wide", "recode", "missing_only"])
++def test_followup_cells(flip, when, kind):
++    i = np.arange(48)
++    flag = i % 24 < 10
++    if kind == "wide":
++        x = np.column_stack([flag] + [i % 2] * 64).astype(float)
++        z = x[:, ::-1].copy()
++    elif kind == "recode":
++        x = flag.astype(float)[:, None]
++        x[[10, 11, 34, 35]] = np.nan
++        z = 1 - x
++    else:
++        x = np.where(flag[:, None], np.nan, 0.0)
++        z = 1 - x
++    for data in (x, z):
++        d = _followup(data, when, flip)
++        assert d["followup_unsupported_query_mask"] == [True, False, False]
++        assert d["support_failed"] == (when == 0.4)
++        if when == 0.4:
++            assert d["abstention_reason"] == "insufficient_conditional_followup_support"
++            (leaf,) = d["failed_leaves"]
++            assert leaf["arm"] == 1 - int(flip)
++            assert leaf["n_pop_stratum"] == 20 and leaf["n_cens_oof"] == 10
++            assert leaf["trigger"] == "direct_risk_set_exhaustion"
++            if kind == "wide":
++                assert leaf["source"] == ("1d_col0" if data is x else "1d_col64")
++                assert leaf["p_bonf_diag"] == pytest.approx(130 * (10 / 24) ** 10)
++                assert leaf["p_cens_fisher_bonf_diag"] == pytest.approx(
++                    130 / math.comb(24, 10)
++                )
++        else:
++            assert not d["failed_leaves"]
++
++
++def test_legacy_followup_gate_is_unchanged():
++    i = np.arange(48)
++    x = np.column_stack([i % 2] * 64 + [i % 24 < 10]).astype(float)
++    assert not _followup(x, 0.4, False, enhanced=False)["support_failed"]
++
++
++def test_codes_do_not_merge_missing_nearby_or_unseen_levels():
++    x = np.array([0.0, 1e-8, 1.0, np.nan, 2.0])
++    values = np.r_[x, 3.0, -1e-8]
++    c, q = u._direct_support_codes(x, values)
++    assert len(np.unique(c)) == 5
++    np.testing.assert_array_equal(q[:5], c)
++    assert not np.isin(q[-2:], c).any()
++    _, q = u._direct_support_codes(x[:3], np.array([np.nan]))
++    assert q.tolist() == [-1]
++    assert u._direct_support_codes(np.arange(5), None) is None
++    assert u._direct_support_codes(np.full(9, np.nan), None) is None
++    with pytest.raises(ValueError, match="Infinite"):
++        u._direct_support_codes(np.array([0.0, np.inf]), None)
++
++
++def test_ranking_is_categorical_and_reduces_to_binary_correlation():
++    rng = np.random.default_rng(2412)
++    a = rng.integers(2, size=93, dtype=np.int8)
++    for k in range(2, 6):
++        code = rng.integers(k, size=len(a))
++        rate = np.array([a[code == j].mean() for j in range(k)])
++        key = u._support_partition_rank(code, a)
++        assert -key[0] == round(float(rate[code].std() / a.std()), 7)
++        if k == 2:
++            assert -key[0] == round(abs(float(np.corrcoef(code, a)[0, 1])), 7)
++        assert key == u._support_partition_rank(rng.permutation(k)[code], 1 - a)
++
++
++def test_tied_joint_cutoff_independent_of_input_order(monkeypatch):
++    front = np.arange(28) < 24
++    rhs = np.arange(28)
++    rng = np.random.default_rng(53299)
++    cols = [np.r_[front, rhs >= 14], np.r_[front, rhs < 14]]
++    for _ in range(31):
++        cols.append(
++            np.r_[front, np.isin(rhs, np.r_[0, rng.choice(27, 13, replace=False) + 1])]
++        )
++    x = np.column_stack(cols).astype(float)
++    results = []
++    for design in (x, np.roll(x, -1, axis=1), 1 - x[:, ::-1]):
++        e = _assignment(monkeypatch, design)
++        d = e["observed_support"]
++        assert d["joint_screen_truncated"]
++        results.append(
++            (
++                e["point_estimate_withheld"],
++                d["n_joint_cells_tested"],
++                e["query_positivity_supported"],
++            )
++        )
++    assert results[0] == results[1] == results[2]

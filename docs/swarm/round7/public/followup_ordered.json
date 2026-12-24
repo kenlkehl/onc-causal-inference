@@ -1,0 +1,106 @@
+[
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst",
+    "method": "reference",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst",
+    "method": "candidate",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst",
+    "method": "reference",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst",
+    "method": "candidate",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst_na",
+    "method": "reference",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst_na",
+    "method": "candidate",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": false,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst_na",
+    "method": "reference",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "ate": null,
+    "held": true,
+    "kind": "rmst_na",
+    "method": "candidate",
+    "reason": "insufficient_conditional_followup_support",
+    "reverse": true,
+    "warnings": [
+      true,
+      false,
+      false
+    ]
+  }
+]
