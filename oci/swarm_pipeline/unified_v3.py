@@ -16129,6 +16129,7 @@ class _OutsideInCausalPipelineBase:
                     t_norm_ctx=t_norm_ctx,
                     ev_ctx=ev_ctx,
                     g_at_t_oof=g_at_t_oof,
+                    X_bal_ctx=Z_adj_diag_precomputed,
                     solver_failed=False,
                 )
 
@@ -16200,16 +16201,16 @@ class _OutsideInCausalPipelineBase:
                         positivity_failed
                         and (not force_regime_a)
                         and joint_diag is not None
-                        and isinstance(joint_diag.get("univariate_monotone"), Mapping)
-                        and bool(joint_diag["univariate_monotone"].get("hard", False))
+                        and bool(joint_diag.get("hard", False))
                     ):
                         from .joint_support import fit_fold_local_positivity_partition
 
+                        # M2B-1: Strictly e_oof=None so outer folds != k NEVER leak va_k labels!
                         fp0_m, fp1_m = fit_fold_local_positivity_partition(
                             study_feat,
                             cache,
                             folds,
-                            e_oof=e_oof,
+                            e_oof=None,
                             encounter_support=encounters.support if self._v35_enhanced else None,
                             encounter_support_names=enc_sup_names,
                         )

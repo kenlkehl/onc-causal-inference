@@ -119,16 +119,89 @@ def _measurements(study, cache, *, encounter_support=None):
     return measurements[:end]
 
 
+def _axis_source_priority(source: str) -> int:
+    """Deterministic source priority for rank-identical axis dedup (M1e P1-D03)."""
+    s = str(source)
+    if s.endswith(":finite_present"):
+        return 3
+    if s == "manual":
+        return 0
+    if s in ("ts_val_stats", "text_num_val_stats"):
+        return 1
+    return 2
+
+
+def _sorted_finite_sha256(x: np.ndarray, fin: np.ndarray) -> bytes:
+    """Canonical SHA-256 of sorted finite training values for deterministic tie-breaks."""
+    xf = np.sort(np.asarray(x[fin], dtype=np.float64))
+    return hashlib.sha256(xf.tobytes()).digest()
+
+
+def _position_preserving_mask_hash(mask_tr: np.ndarray, rule_sig: str) -> str:
+    """Index-ordered position-preserving training mask SHA-256 (M1e P1-D03)."""
+    h = hashlib.sha256()
+    h.update(np.asarray(mask_tr, dtype=np.uint8).tobytes())
+    h.update(b"|")
+    h.update(str(rule_sig).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _fuse_arm_predicates(
+    predicates: list[dict],
+    n: int,
+    n_query: int,
+    *,
+    k_inc: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+    """Frozen deterministic arm localization & incremental disjoint fusion (M1e P1-D03).
+
+    Pools ALL corroborated univariate and hard joint predicates missing arm a, orders by
+    (hypergeom_p, -k_count, position_preserving_mask_sha256), sets primary wall U_a <- P_1,
+    and absorbs P_m ONLY if its disjoint increment P_m \\ U_a contains >= k_inc rows.
+    """
+    ctx_arm0 = np.zeros(n, dtype=bool)
+    ctx_arm1 = np.zeros(n, dtype=bool)
+    q_arm0 = np.zeros(n_query, dtype=bool)
+    q_arm1 = np.zeros(n_query, dtype=bool)
+    accepted: list[dict] = []
+
+    for arm in (0, 1):
+        cands = [p for p in predicates if int(p["arm_missing"]) == arm]
+        if not cands:
+            continue
+        cands.sort(
+            key=lambda p: (
+                float(p["hypergeom_p"]),
+                -int(p["k_count"]),
+                str(p["mask_hash"]),
+            )
+        )
+        u_arm = ctx_arm0 if arm == 0 else ctx_arm1
+        q_arm = q_arm0 if arm == 0 else q_arm1
+        first_taken = False
+        for p in cands:
+            m_ctx = np.asarray(p["mask_ctx"], dtype=bool)
+            m_q = np.asarray(p["mask_q"], dtype=bool)
+            if first_taken and np.any(u_arm):
+                if int(np.sum(m_ctx & (~u_arm))) < int(k_inc):
+                    continue
+            u_arm |= m_ctx
+            q_arm |= m_q
+            first_taken = True
+            accepted.append(p)
+    return ctx_arm0, ctx_arm1, q_arm0, q_arm1, accepted
+
+
 def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
-    """Non-circular, deduplicated univariate axis pool with explicit finite-presence indicators (P0-10).
+    """Non-circular, deduplicated univariate axis pool with deterministic tie-break (M1e P1-D03).
 
     Constructed strictly from context covariates BEFORE computing k_min. Includes explicit
-    binary finite-presence indicators for every partially-missing axis (catching walls
-    expressed by presence of a constant measurement!) and deduplicates identical context
-    rank signatures (saving redundant Bonferroni multiplicity without dropping unique axes).
+    binary finite-presence indicators for every partially-missing axis. Deduplicates
+    identical rank keys deterministically by ``(source_priority, canonical_sorted_finite_sha256)``
+    and retains tied same-source columns with identical training values as a group whose
+    query predicate is their conservative intersection (100% col-perm invariant!).
     """
-    seen_sigs = set()
-    pool = []
+    by_sig: dict[tuple, list[tuple[int, bytes, str, np.ndarray, np.ndarray, np.ndarray]]] = {}
     for source, x_raw, xq_raw in axes_iter:
         x = np.asarray(x_raw, dtype=float)
         xq = np.asarray(xq_raw, dtype=float)
@@ -141,16 +214,32 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
             pres_x = fin.astype(float)
             pres_q = np.isfinite(xq).astype(float)
             sig_p = _rank_key(pres_x)
-            if sig_p not in seen_sigs:
-                seen_sigs.add(sig_p)
-                pool.append((f"{source}:finite_present", pres_x, pres_q, np.ones(n, dtype=bool), sig_p[1]))
+            lbl_p = f"{source}:finite_present"
+            fin_p = np.ones(n, dtype=bool)
+            by_sig.setdefault(sig_p, []).append(
+                (_axis_source_priority(lbl_p), _sorted_finite_sha256(pres_x, fin_p), lbl_p, pres_x, pres_q, fin_p)
+            )
         # 2. Continuous / ordinal axis when genuinely varying among finite rows
         xf = x[fin]
         if float(np.min(xf)) < float(np.max(xf)):
             sig_v = _rank_key(x)
-            if sig_v not in seen_sigs:
-                seen_sigs.add(sig_v)
-                pool.append((str(source), x, xq, fin, sig_v[1]))
+            lbl_v = str(source)
+            by_sig.setdefault(sig_v, []).append(
+                (_axis_source_priority(lbl_v), _sorted_finite_sha256(x, fin), lbl_v, x, xq, fin)
+            )
+
+    pool = []
+    for sig_key in sorted(by_sig.keys()):
+        group = by_sig[sig_key]
+        group.sort(key=lambda t: (t[0], t[1], t[2]))
+        best_prio, best_val_sha, best_lbl, best_x, best_xq, best_fin = group[0]
+        # Retain all tied same-source columns with identical training values for conservative query intersection
+        tied_xqs = [best_xq]
+        for prio, v_sha, lbl, x_o, xq_o, fin_o in group[1:]:
+            if prio == best_prio and v_sha == best_val_sha and lbl == best_lbl and np.array_equal(fin_o, best_fin):
+                if np.allclose(x_o[best_fin], best_x[best_fin], rtol=0.0, atol=1e-12):
+                    tied_xqs.append(xq_o)
+        pool.append((best_lbl, best_x, tied_xqs, best_fin, sig_key[1]))
     return pool
 
 
@@ -163,7 +252,7 @@ def _scan_monotone_axis_pool(
     floor=0.08,
     level=0.025,
 ):
-    """Exact order-statistic FWER scan with pinned corroboration & incremental disjoint selection (M1c P0-R05)."""
+    """Exact order-statistic FWER scan with pinned corroboration & incremental disjoint selection (M1e P1-D03)."""
     n = len(assignment)
     warn = np.zeros(n_query, dtype=bool)
     ambig = np.zeros(n_query, dtype=bool)
@@ -182,6 +271,7 @@ def _scan_monotone_axis_pool(
                 "min_run": base_min_run,
                 "strongest": None,
                 "rules": [],
+                "predicates": [],
             },
             warn,
             ambig,
@@ -200,7 +290,7 @@ def _scan_monotone_axis_pool(
     p_bar1 = float(n1_tot) / float(max(n, 1))
     candidates_by_arm = {0: [], 1: []}
 
-    for src_lbl, x, xq, fin, axis_hash in pool:
+    for src_lbl, x, xq_list, fin, axis_hash in pool:
         fin_idx = np.flatnonzero(fin)
         order = fin_idx[np.argsort(x[fin_idx], kind="stable")]
         ctx_has_nan = bool(not fin.all())
@@ -243,16 +333,22 @@ def _scan_monotone_axis_pool(
                 if not (e_ok or p_hyp_bonf < 1e-3):
                     continue
 
-                q_fin = np.isfinite(xq)
-                # Explicit handling of entirely-missing-arm finite support (M1d P0-C04):
-                # when all finite context rows lack missing_arm, the predicate is finite presence.
-                q_hit = q_fin.copy() if all_fin_empty_arm else (q_fin & ((sign * xq) <= last_val))
-                q_amb = (~q_fin) if (not ctx_has_nan) else np.zeros(n_query, dtype=bool)
+                # Conservative query intersection across tied identical-training columns (M1e P1-D03)
+                q_hit = np.ones(n_query, dtype=bool)
+                q_amb = np.zeros(n_query, dtype=bool)
+                for xq in xq_list:
+                    q_fin = np.isfinite(xq)
+                    hit_j = q_fin.copy() if all_fin_empty_arm else (q_fin & ((sign * xq) <= last_val))
+                    q_hit &= hit_j
+                    if not ctx_has_nan:
+                        q_amb |= ~q_fin
+                rule_id = f"uni:{src_lbl}:arm{missing_arm}:{'fin' if all_fin_empty_arm else f's{sign}'}"
+                m_hash = _position_preserving_mask_hash(keep, rule_id)
                 candidates_by_arm[missing_arm].append(
                     (
                         p_hyp,
                         -size,
-                        axis_hash,
+                        m_hash,
                         src_lbl,
                         sign,
                         last_val,
@@ -262,14 +358,16 @@ def _scan_monotone_axis_pool(
                         mean_e,
                         fam_bound,
                         p_hyp_bonf,
+                        rule_id,
                     )
                 )
 
-    # Incremental disjoint multi-prefix selection (M1c P0-R05: prevents correlated-axis bleed!)
+    # Incremental disjoint multi-prefix selection using position-preserving mask SHA-256 (M1e P1-D03)
     hits = 0
     best = None
     best_key = None
     rules = []
+    predicates = []
     for missing_arm in (0, 1):
         cands = candidates_by_arm[missing_arm]
         if not cands:
@@ -279,7 +377,7 @@ def _scan_monotone_axis_pool(
         for (
             p_hyp,
             neg_size,
-            _ah,
+            m_hash,
             src_lbl,
             sign,
             last_val,
@@ -289,6 +387,7 @@ def _scan_monotone_axis_pool(
             mean_e,
             fam_bound,
             p_hyp_bonf,
+            rule_id,
         ) in cands:
             size = -int(neg_size)
             if hits > 0 and np.any(u_arm):
@@ -300,7 +399,18 @@ def _scan_monotone_axis_pool(
             ambig |= q_amb
             hits += 1
             rules.append((missing_arm, sign, last_val, keep, q_hit))
-            ck = (p_hyp, -size, _ah)
+            predicates.append(
+                {
+                    "arm_missing": int(missing_arm),
+                    "mask_ctx": keep.tolist(),
+                    "mask_q": q_hit.tolist(),
+                    "k_count": int(size),
+                    "hypergeom_p": float(p_hyp),
+                    "rule_id": rule_id,
+                    "mask_hash": m_hash,
+                }
+            )
+            ck = (p_hyp, -size, m_hash)
             if best_key is None or ck < best_key:
                 best_key = ck
                 best = {
@@ -321,6 +431,7 @@ def _scan_monotone_axis_pool(
             "min_run": int(min_run),
             "strongest": best,
             "rules": rules,
+            "predicates": predicates,
         },
         warn,
         ambig,
@@ -405,6 +516,8 @@ def _univariate_monotone_scan(
     total_tests = 0
     total_axes = 0
     total_hits = 0
+    min_run_max = base_min_run
+    uni_preds = []
 
     for pool in active_pools:
         g_res, g_w, g_amb, g_c0, g_c1 = _scan_monotone_axis_pool(
@@ -413,6 +526,8 @@ def _univariate_monotone_scan(
         total_tests += int(g_res["tests"])
         total_axes += int(g_res["n_axes"])
         total_hits += int(g_res["hits"])
+        min_run_max = max(min_run_max, int(g_res["min_run"]))
+        uni_preds.extend(g_res.get("predicates", []))
         warn |= g_w
         ambig |= g_amb
         ctx_arm0 |= g_c0
@@ -432,6 +547,7 @@ def _univariate_monotone_scan(
         tests=total_tests,
         n_axes=total_axes,
         hits=total_hits,
+        min_run=min_run_max,
         context_rows=n_hits,
         hard=bool(n_hits >= base_min_run),
         strongest=best,
@@ -439,6 +555,7 @@ def _univariate_monotone_scan(
         ambiguous_rows=int(ambig.sum()),
         query_localized=warn.tolist(),
         query_ambiguous=ambig.tolist(),
+        predicates=uni_preds,
     )
     return result, warn, ambig, ctx_arm0, ctx_arm1
 
@@ -561,24 +678,22 @@ def fit_fold_local_positivity_partition(
         a_tr = a_all[tr_idx]
 
         # 1. Fold-local univariate monotone-prefix + finite-presence screen (alpha_uni = level)
+        # Note (M2B-1): NEVER pass outer full-cohort e_oof here (would leak va_k through folds != k).
         enc_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_enc]
         oth_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_other]
         p_enc = _build_dedup_univariate_axes(enc_pair, n_tr, base_min_run=base_mr) if enc_pair else []
         p_oth = _build_dedup_univariate_axes(oth_pair, n_tr, base_min_run=base_mr) if oth_pair else []
         pools = [p for p in (p_enc, p_oth) if p]
+        fold_preds: list[dict] = []
+        k_inc_k = base_mr
         if pools:
             sub_lvl = float(level) / float(len(pools))
             for pool in pools:
                 g_res, _, _, _, _ = _scan_monotone_axis_pool(
                     pool, a_tr, n_va, e_oof=e_tr, floor=floor, level=sub_lvl
                 )
-                for miss_a, _, _, tr_hit, va_hit in g_res["rules"]:
-                    if miss_a == 0:
-                        u0_tr |= tr_hit
-                        u0_va |= va_hit
-                    else:
-                        u1_tr |= tr_hit
-                        u1_va |= va_hit
+                k_inc_k = max(k_inc_k, int(g_res["min_run"]))
+                fold_preds.extend(g_res.get("predicates", []))
 
         # 2. Fold-local deterministic joint lexical + factor fusion (total budget = joint_level)
         if include_joint and (csr_all is not None or hist_sets is not None):
@@ -608,17 +723,19 @@ def fit_fold_local_positivity_partition(
                     end -= 1
                 meas_tr = meas_tr[:end]
                 j_lvl = (0.5 * float(joint_level)) if (g_lex and g_lat) else float(joint_level)
-                for g_fam in (g_lex, g_lat):
+                for fam_lbl, g_fam in (("lexical", g_lex), ("factors", g_lat)):
                     if not g_fam:
                         continue
                     j_res, _ = _scan(
-                        g_fam, meas_tr, a_tr, n_va, floor=floor, level=j_lvl, e_oof=e_tr
+                        g_fam, meas_tr, a_tr, n_va, floor=floor, level=j_lvl, e_oof=e_tr, family_tag=fam_lbl
                     )
-                    if j_res["hits"] > 0:
-                        u0_tr |= np.asarray(j_res["context_hit_arm0"], dtype=bool)
-                        u1_tr |= np.asarray(j_res["context_hit_arm1"], dtype=bool)
-                        u0_va |= np.asarray(j_res["query_hit_arm0"], dtype=bool)
-                        u1_va |= np.asarray(j_res["query_hit_arm1"], dtype=bool)
+                    if j_res["hard"]:
+                        fold_preds.extend(j_res.get("predicates", []))
+
+        if fold_preds:
+            u0_tr, u1_tr, u0_va, u1_va, _ = _fuse_arm_predicates(
+                fold_preds, n_tr, n_va, k_inc=k_inc_k
+            )
 
         fp0[ki] = (u0_tr, u0_va)
         fp1[ki] = (u1_tr, u1_va)
@@ -635,8 +752,9 @@ def _scan(
     level=0.05,
     unknown=None,
     e_oof=None,
+    family_tag="joint",
 ):
-    """Familywise bound for empty prefixes under independent assignments."""
+    """Familywise bound for empty prefixes under independent assignments (M1e P1-D03 predicate contract)."""
     n = len(assignment)
     warn = np.zeros(n_query, dtype=bool)
     if unknown is None:
@@ -647,6 +765,7 @@ def _scan(
     hit_arm1 = np.zeros(n, dtype=bool)
     q_hit_arm0 = np.zeros(n_query, dtype=bool)
     q_hit_arm1 = np.zeros(n_query, dtype=bool)
+    predicates: list[dict] = []
     family = 2 * len(groups) * (1 + 2 * len(axes))
     result = {
         "active": bool(family),
@@ -663,6 +782,7 @@ def _scan(
         "context_hit_arm1": hit_arm1.tolist(),
         "query_hit_arm0": q_hit_arm0.tolist(),
         "query_hit_arm1": q_hit_arm1.tolist(),
+        "predicates": predicates,
     }
     if not family:
         return result, warn
@@ -671,6 +791,8 @@ def _scan(
     if min_run > max(np.count_nonzero(g[0]) for g in groups):
         return result, warn
     masks = np.column_stack([g[0] for g in groups])
+    n1_tot = int(np.sum(assignment == 1))
+    n0_tot = n - n1_tot
     best = None
 
     def record(index, rows, query, missing, source):
@@ -691,6 +813,20 @@ def _scan(
             q_hit_arm1[:] |= q_matched
         warn[:] |= q_matched
         possible[:] |= uncertain & query
+        same_tot = n1_tot if int(missing) == 0 else n0_tot
+        p_hyp = float(hypergeom.sf(size - 1, n, same_tot, size))
+        rule_id = f"{family_tag}:{source}:g{index}:arm{int(missing)}"
+        predicates.append(
+            {
+                "arm_missing": int(missing),
+                "mask_ctx": np.asarray(rows, dtype=bool).tolist(),
+                "mask_q": np.asarray(q_matched, dtype=bool).tolist(),
+                "k_count": int(size),
+                "hypergeom_p": p_hyp,
+                "rule_id": rule_id,
+                "mask_hash": _position_preserving_mask_hash(rows, rule_id),
+            }
+        )
         if best is None or size > best["n_cell"]:
             best = {
                 "n_cell": size,
@@ -809,8 +945,8 @@ def joint_assignment_screen(
     run_uni = bool(include_univariate_monotone or encounter_support is not None)
     joint_budget = float(level) if level is not None else (0.025 if run_uni else 0.05)
     level_joint = (0.5 * joint_budget) if (groups and latent) else joint_budget
-    lexical, w1 = _scan(groups, axes, study.A_ctx, study.n_q, level=level_joint, e_oof=e_oof)
-    factors, w2 = _scan(latent, axes, study.A_ctx, study.n_q, level=level_joint, e_oof=e_oof)
+    lexical, w1 = _scan(groups, axes, study.A_ctx, study.n_q, level=level_joint, e_oof=e_oof, family_tag="lexical")
+    factors, w2 = _scan(latent, axes, study.A_ctx, study.n_q, level=level_joint, e_oof=e_oof, family_tag="factors")
     if run_uni:
         uni_diag, w_uni, amb_uni, uni_c0, uni_c1 = _univariate_monotone_scan(
             study,
@@ -837,28 +973,48 @@ def joint_assignment_screen(
             "hard": False,
             "hits": 0,
             "n_axes": 0,
+            "min_run": max(24, math.ceil(0.04 * n)),
             "context_rows": 0,
             "localized_rows": 0,
             "ambiguous_rows": 0,
             "query_localized": w_uni.tolist(),
             "query_ambiguous": amb_uni.tolist(),
             "strongest": None,
+            "predicates": [],
         }
-    localized = w1 | w2 | w_uni
+    # M1e P1-D03: Deterministic pooled incremental fusion of hard joint + univariate predicates
+    all_hard_preds: list[dict] = []
+    if lexical["hard"]:
+        all_hard_preds.extend(lexical.get("predicates", []))
+    if factors["hard"]:
+        all_hard_preds.extend(factors.get("predicates", []))
+    if uni_diag["hard"]:
+        all_hard_preds.extend(uni_diag.get("predicates", []))
+
+    n_min_inc = max(24, math.ceil(0.04 * n))
+    k_inc = int(uni_diag.get("min_run", n_min_inc)) if int(uni_diag.get("n_axes", 0)) >= 1 else n_min_inc
+    if all_hard_preds:
+        ctx_arm0, ctx_arm1, fused_q0, fused_q1, accepted_preds = _fuse_arm_predicates(
+            all_hard_preds, n, study.n_q, k_inc=k_inc
+        )
+        localized = w1 | w2 | w_uni | fused_q0 | fused_q1
+    else:
+        accepted_preds = []
+        localized = w1 | w2 | w_uni
+        ctx_arm0 = (
+            np.asarray(lexical["context_hit_arm0"], bool)
+            | np.asarray(factors["context_hit_arm0"], bool)
+            | uni_c0
+        )
+        ctx_arm1 = (
+            np.asarray(lexical["context_hit_arm1"], bool)
+            | np.asarray(factors["context_hit_arm1"], bool)
+            | uni_c1
+        )
     possible = (
         np.asarray(lexical["query_ambiguous"], bool)
         | np.asarray(factors["query_ambiguous"], bool)
         | amb_uni
-    )
-    ctx_arm0 = (
-        np.asarray(lexical["context_hit_arm0"], bool)
-        | np.asarray(factors["context_hit_arm0"], bool)
-        | uni_c0
-    )
-    ctx_arm1 = (
-        np.asarray(lexical["context_hit_arm1"], bool)
-        | np.asarray(factors["context_hit_arm1"], bool)
-        | uni_c1
     )
     out = {
         "query_localized": localized.tolist(),
@@ -869,6 +1025,17 @@ def joint_assignment_screen(
         "factors": factors,
         "context_hit_arm0": ctx_arm0.tolist(),
         "context_hit_arm1": ctx_arm1.tolist(),
+        "predicates": [
+            {
+                "arm_missing": int(p["arm_missing"]),
+                "mask_ctx": list(p["mask_ctx"]),
+                "mask_q": list(p["mask_q"]),
+                "k_count": int(p["k_count"]),
+                "hypergeom_p": float(p["hypergeom_p"]),
+                "rule_id": str(p["rule_id"]),
+            }
+            for p in accepted_preds
+        ],
     }
     if run_uni:
         out["univariate_monotone"] = uni_diag

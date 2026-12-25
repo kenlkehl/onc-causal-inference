@@ -163,12 +163,17 @@ def test_gate_i1_tiny_n_global_abstention_forces_pure_manski_hg9_2():
     assert "insufficient_sample_size" in feas["ate_abstention_reasons"]
     assert pred.extra["query_structural_supported"] == [False] * study.n_q
 
-    # HG9-2: global abstention MUST force S_a = empty -> exact Manski envelope
+    # HG9-2 / M2B-3: global abstention (Regime A) MUST force S_a = empty -> pure Manski envelope
+    # with stratified_ate_bound=None and ate_bound_low/high matching manski_ate_bound!
     ib = pred.extra["identification_bounds"]
     assert ib["certified_assumption_free"] is True
     assert ib["supported_mass_arm0"] == 0.0
     assert ib["supported_mass_arm1"] == 0.0
-    assert ib["stratified_ate_bound"] == pytest.approx(ib["manski_ate_bound"], abs=1e-12)
+    assert ib["stratified_ate_bound"] is None
+    assert ib["stratified_ate_ci_bound"] is None
+    assert ib["bound_width_stratified"] is None
+    assert ib["width_reduction_vs_manski"] is None
+    assert [ib["ate_bound_low"], ib["ate_bound_high"]] == pytest.approx(ib["manski_ate_bound"], abs=1e-12)
 
 
 def test_gate_i2_hostile_dense_shape_vs_high_dim_rct_and_collinear_controls():
@@ -705,13 +710,15 @@ def test_p0_08_boundary_truth_mc_population_coverage():
                 seed=0,
             )
             m_lo, m_hi = res["manski_ate_ci_bound"]
-            s_lo, s_hi = res["stratified_ate_ci_bound"]
+            assert res["stratified_ate_bound"] is None
+            assert res["stratified_ate_ci_bound"] is None
+            set_lo, set_hi = res["identified_set_ci_bound"]
             if m_lo <= 0.5 <= m_hi:
                 cov_manski_ci += 1
-            if s_lo <= 0.5 <= s_hi:
+            if set_lo <= -0.5 and 0.5 <= set_hi:
                 cov_strat_ci += 1
         assert cov_manski_ci / n_reps >= 0.93, f"n={n}: manski CI cov={cov_manski_ci/n_reps:.3f}"
-        assert cov_strat_ci / n_reps >= 0.93, f"n={n}: strat CI cov={cov_strat_ci/n_reps:.3f}"
+        assert cov_strat_ci / n_reps >= 0.93, f"n={n}: identified-set CI cov={cov_strat_ci/n_reps:.3f}"
 
 
 def test_p0_09_training_only_local_overlap_demotion_and_zero_width_ban():
@@ -1429,5 +1436,194 @@ def test_m1d_p1_c02_astra_disjoint_correlated_blocks_and_bit_exact_swap():
             assert abs(sh["global_shared_conf_p"] - sh_sw["global_shared_conf_p"]) == 0.0
     # Nominal 0.025 -> at 60 reps, expected ~1.5 (old cosine test rejected ~16/60 = 26%!)
     assert rej <= 5, f"Astra P1-C02 counterexample FPR too high: {rej}/{n_sim}"
+
+
+def test_m1e_m2b1_m2b2_zero_val_leak_positivity_and_followup_conservative_fallback():
+    """Verify M2B-1 (zero va_k leakage in fold-local positivity) & M2B-2 (followup cut_k=None -> U_a=all)."""
+    from oci.swarm_pipeline.followup_support import _Fold, _oof_group_for_hit
+    from oci.swarm_pipeline.joint_support import fit_fold_local_positivity_partition
+
+    rng = np.random.default_rng(9801)
+    n = 400
+    x = rng.standard_normal((n, 3))
+    a = np.where(x[:, 0] > 0.35, 0, rng.binomial(1, 0.5, size=n)).astype(np.int64)
+    y = rng.binomial(1, 0.5, size=n).astype(np.float64)
+    folds = np.arange(n, dtype=np.int64) % 5
+    st1 = FactualStudy(
+        study_id="m2b1_orig", outcome_type="binary", modality="tabular_only",
+        A_ctx=a.copy(), Y_ctx=y.copy(), n_q=8, X_manual_ctx=x, X_manual_q=rng.standard_normal((8, 3)),
+    )
+    # Flip EVERY treatment & outcome inside validation fold 0 -> fold 0's partition MUST be bit-exact 0.0 diff!
+    a2 = a.copy()
+    a2[folds == 0] = 1 - a2[folds == 0]
+    y2 = y.copy()
+    y2[folds == 0] = 1.0 - y2[folds == 0]
+    st2 = FactualStudy(
+        study_id="m2b1_pert", outcome_type="binary", modality="tabular_only",
+        A_ctx=a2, Y_ctx=y2, n_q=8, X_manual_ctx=x, X_manual_q=rng.standard_normal((8, 3)),
+    )
+    fp0_1, fp1_1 = fit_fold_local_positivity_partition(st1, None, folds, e_oof=None)
+    fp0_2, fp1_2 = fit_fold_local_positivity_partition(st2, None, folds, e_oof=None)
+    assert np.array_equal(fp0_1[0][0], fp0_2[0][0]) and np.array_equal(fp0_1[0][1], fp0_2[0][1])
+    assert np.array_equal(fp1_1[0][0], fp1_2[0][0]) and np.array_equal(fp1_1[0][1], fp1_2[0][1])
+    assert int(np.sum(fp1_1[0][1])) > 0
+
+    # M2B-2: When cut_k is None in _oof_group_for_hit (insufficient eligible rows), U_a MUST be all-True!
+    n_f = 20
+    f_arr = np.arange(n_f, dtype=np.int64) % 2
+    tr0 = np.flatnonzero(f_arr != 0)
+    va0 = np.flatnonzero(f_arr == 0)
+    tr1 = np.flatnonzero(f_arr != 1)
+    va1 = np.flatnonzero(f_arr == 1)
+    x_toy = np.ones((n_f, 1), dtype=np.float64)
+    folds_data = [
+        _Fold(train=tr0, valid=va0, x_train=x_toy[tr0], x_valid=x_toy[va0], x_query=np.ones((2, 1)), n_factors=0, missing_groups=()),
+        _Fold(train=tr1, valid=va1, x_train=x_toy[tr1], x_valid=x_toy[va1], x_query=np.ones((2, 1)), n_factors=0, missing_groups=()),
+    ]
+    withdrawn = np.zeros(n_f, dtype=bool)
+    observed = np.zeros(n_f, dtype=bool)  # < 4 eligible -> inner_ok=False -> cut_k=None!
+    group_oof, fparts = _oof_group_for_hit(folds_data, f_arr, np.full(n_f, 0.5), withdrawn, observed)
+    assert np.all(group_oof)
+    for k_id, (u_tr_k, u_va_k) in fparts.items():
+        assert np.all(u_tr_k) and np.all(u_va_k), f"M2B-2 fold {k_id} fallback was not all-True!"
+
+
+def test_m1e_p1_d02_d03_d05_canonical_tie_predicates_and_sandwich_smd():
+    """Verify M1e P1-D02 (tied-feature col-rev invariance), P1-D03 (empty pool, pred contract, tie intersection), P1-D05 (Hajek sandwich)."""
+    from oci.swarm_pipeline.feasibility import compute_weighted_smd_sandwich_stats
+
+    # P1-D02: Synthetic tied-feature matrix under exact column reversal & negative affine Y
+    rng = np.random.default_rng(9802)
+    n = 60
+    base = rng.standard_normal((n, 6))
+    X_tied = np.hstack([base, base, -base])  # repeated identical & mirrored columns!
+    a = np.array([0] * 30 + [1] * 30, dtype=np.int64)
+    rng.shuffle(a)
+    y = 0.8 * base[:, 0] + 0.5 * a + rng.normal(scale=0.5, size=n)
+    sh1 = compute_shape_diagnostics(X_tied, a, y, outcome_type="continuous")
+    sh2 = compute_shape_diagnostics(X_tied[:, ::-1], 1 - a, -2.5 * y + 4.0, outcome_type="continuous")
+    assert abs(sh1["global_treat_p"] - sh2["global_treat_p"]) == 0.0
+    assert abs(sh1["global_shared_conf_p"] - sh2["global_shared_conf_p"]) == 0.0
+    # Zero-norm degenerate branch -> p_treat=p_shared=1.0 cleanly
+    sh_zero = compute_shape_diagnostics(np.ones((n, 4)), a, y, outcome_type="continuous")
+    assert sh_zero["global_treat_p"] == 1.0 and sh_zero["global_shared_conf_p"] == 1.0
+
+    # P1-D03: Empty axis pool (all constant) skips cleanly without log(1/0); tied identical manual cols intersect on query
+    st_const = FactualStudy(
+        study_id="empty_pool_d03", outcome_type="binary", modality="tabular_only",
+        A_ctx=a, Y_ctx=rng.binomial(1, 0.5, size=n).astype(np.float64), n_q=4,
+        X_manual_ctx=np.ones((n, 3)), X_manual_q=np.ones((4, 3)),
+    )
+    d_empty, loc_empty = joint_assignment_screen(st_const, None, include_univariate_monotone=True, level=0.025)
+    assert d_empty["hard"] is False and d_empty["predicates"] == [] and not np.any(loc_empty)
+
+    n_t = 320
+    x_wall = np.linspace(0.0, 1.0, n_t)
+    a_wall = np.where(x_wall <= 0.45, 0, rng.binomial(1, 0.5, size=n_t)).astype(np.int64)
+    # Two identical training columns that DISAGREE on query row 0 -> conservative intersection marks row 0 False!
+    X_ctx_dup = np.column_stack([x_wall, x_wall])
+    X_q_dup = np.array([[0.10, 0.90], [0.10, 0.10], [0.90, 0.90]])
+    st_dup = FactualStudy(
+        study_id="dup_col_inter", outcome_type="binary", modality="tabular_only",
+        A_ctx=a_wall, Y_ctx=np.zeros(n_t), n_q=3, X_manual_ctx=X_ctx_dup, X_manual_q=X_q_dup,
+    )
+    d_dup, loc_dup = joint_assignment_screen(st_dup, None, include_univariate_monotone=True, level=0.025)
+    assert d_dup["hard"] is True
+    assert len(d_dup["predicates"]) >= 1
+    assert bool(loc_dup[0]) is False and bool(loc_dup[1]) is True and bool(loc_dup[2]) is False
+    _assert_rfc8259_json(d_dup)
+
+    # P1-D05: Rare-stratum IPW counterexample (p=0.05, e=0.02 -> Hajek sandwich SE >> Kish SE!)
+    n_s = 1000
+    x_rare = (rng.random(n_s) < 0.05).astype(np.float64)
+    e_rare = np.where(x_rare > 0.5, 0.02, 0.50)
+    a_rare = rng.binomial(1, e_rare).astype(np.int64)
+    al0 = 1.0 / (1.0 - e_rare)
+    al1 = 1.0 / e_rare
+    abs_s, se_s, d_b = compute_weighted_smd_sandwich_stats(x_rare[:, None], a_rare, al0, al1, 500.0, 40.0)
+    se_kish = math.sqrt(1.0 / 500.0 + 1.0 / 40.0)
+    assert d_b == 1
+    assert float(se_s[0]) >= se_kish
+
+
+def test_m1e_p1_d09_authenticated_digest_and_cross_field_schema_contract():
+    """Verify M1e P1-D09: CausalPrediction.digest() covers all gate-critical R9 metadata fields + Regime A schema checks."""
+    n_q = 4
+    base_extra = {
+        "abstained": True,
+        "point_estimate_withheld": True,
+        "abstention_reason": "insufficient_sample_size",
+        "selected_alpha": 0.0,
+        "cate_abstained": True,
+        "cate_abstention_reason": "ate_abstained",
+        "ate_bound_low": -0.4,
+        "ate_bound_high": 0.5,
+        "manski_ate_bound": [-0.4, 0.5],
+        "query_structural_supported": [False, False, False, False],
+        "feasibility": {
+            "empirical_support_status": "operational_infeasible",
+            "ate_feasible": False,
+            "ate_abstained": True,
+            "ate_abstention_reasons": ["insufficient_sample_size"],
+            "cate_feasible": False,
+            "cate_abstained": True,
+            "cate_abstention_reason": "ate_abstained",
+        },
+        "identification_bounds": {
+            "manski_ate_bound": [-0.4, 0.5],
+            "manski_ate_ci_bound": [-0.55, 0.65],
+            "stratified_ate_bound": None,
+            "stratified_ate_ci_bound": None,
+            "identified_set_ci_bound": [-0.60, 0.70],
+            "ate_bound_low": -0.4,
+            "ate_bound_high": 0.5,
+            "bound_width_manski": 0.9,
+            "bound_width_stratified": None,
+            "bound_width_ci": 1.2,
+            "width_reduction_vs_manski": None,
+            "supported_mass_arm0": 0.0,
+            "supported_mass_arm1": 0.0,
+            "crossover_fallback": False,
+            "degenerate_fallback": False,
+        },
+        "capture_state_shift": {
+            "unseen_modality_capture_query_mask": [False, True, False, False],
+        },
+    }
+    def _mk(ex):
+        return CausalPrediction(
+            mu0=np.full(n_q, np.nan), mu1=np.full(n_q, np.nan), cate=np.full(n_q, np.nan),
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=np.full(n_q, 0.5), extra=ex,
+        )
+
+    p0 = _mk(base_extra)
+    p0.validate(n_q, "binary")
+    d0 = p0.digest("s1", "r9")
+
+    # Mutating ANY gate-critical metadata field MUST change digest()!
+    for mut_fn in (
+        lambda ex: ex.__setitem__("query_structural_supported", [True, False, False, False]),
+        lambda ex: ex["feasibility"].__setitem__("empirical_support_status", "empirical_overlap_violation"),
+        lambda ex: ex["feasibility"].__setitem__("ate_abstention_reasons", ["collapsed_ess_infeasible"]),
+        lambda ex: ex["capture_state_shift"].__setitem__("unseen_modality_capture_query_mask", [False, False, False, False]),
+        lambda ex: ex.__setitem__("cate_abstention_reason", "low_ess_for_cate"),
+    ):
+        ex_m = json.loads(json.dumps(base_extra))
+        mut_fn(ex_m)
+        assert _mk(ex_m).digest("s1", "r9") != d0
+
+    # Regime A (stratified_ate_bound=None) with non-None stratified_ate_ci_bound MUST fail validation!
+    bad_reg_a = json.loads(json.dumps(base_extra))
+    bad_reg_a["identification_bounds"]["stratified_ate_ci_bound"] = [-0.55, 0.65]
+    with pytest.raises(ValueError, match="Regime A"):
+        _mk(bad_reg_a).validate(n_q, "binary")
+
+    # Duplicate cate_abstained mismatch MUST fail validation!
+    bad_dup = json.loads(json.dumps(base_extra))
+    bad_dup["feasibility"]["cate_abstained"] = False
+    with pytest.raises(ValueError, match="cate_abstained"):
+        _mk(bad_dup).validate(n_q, "binary")
+
 
 

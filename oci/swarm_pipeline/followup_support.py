@@ -409,9 +409,9 @@ def _oof_group_for_hit(
                 break
         cut_k = _core(p_in, w_tr, o_tr) if inner_ok else None
         if cut_k is None:
-            # P0-09 conservative fallback: undetected on training fold -> empty so bounds demote S_a -> empty
-            u_tr_k = np.zeros(n_tr, dtype=bool)
-            u_va_k = np.zeros(len(f.valid), dtype=bool)
+            # P0-09 / M2B-2 conservative fallback: undetected on training fold -> U_a = all (S_a -> empty)
+            u_tr_k = np.ones(n_tr, dtype=bool)
+            u_va_k = np.ones(len(f.valid), dtype=bool)
         else:
             try:
                 b_full = _ridge(f.x_train[elig_tr], w_tr[elig_tr])
@@ -419,8 +419,8 @@ def _oof_group_for_hit(
                 u_tr_k = p_tr_rule >= float(cut_k)
                 u_va_k = p[f.valid] >= float(cut_k)
             except _Nonconvergence:
-                u_tr_k = np.zeros(n_tr, dtype=bool)
-                u_va_k = np.zeros(len(f.valid), dtype=bool)
+                u_tr_k = np.ones(n_tr, dtype=bool)
+                u_va_k = np.ones(len(f.valid), dtype=bool)
         group_oof[f.valid] = u_va_k
         fold_parts[k_id] = (u_tr_k, u_va_k)
     return group_oof, fold_parts

@@ -933,7 +933,7 @@ def _fold_local_arm_scores(
                 ess_u, _, _ = _within_arm_ess_and_leverage(1.0 / np.maximum(e_u_tr_oof[is_arm_u], eta_b))
                 if ess_u >= 8.0:
                     fold_ess_vals.append(float(ess_u) * float(n) / float(max(tr_idx.size, 1)))
-                    # Sharp conditional-horizon Peterson/KM RMST landmark DR strictly on D_{-k} (M1d P0-C06)
+                    # Sharp conditional-horizon Peterson/KM RMST landmark DR strictly on D_{-k} (M1e P1-D06)
                     t_u_arm_tr = np.clip(t_norm_ctx[u_tr_idx[is_arm_u]], 0.0, 1.0)
                     ev_u_arm_tr = ev_ctx[u_tr_idx[is_arm_u]]
                     e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0), eta_b, 1.0 - eta_b)
@@ -951,8 +951,20 @@ def _fold_local_arm_scores(
                     )
                     ind_u_va = in_a_va.astype(np.float64)
                     w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
-                    lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
-                    gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
+                    # Exhaustive row-level dispatch (M1e P1-D06):
+                    #   1. t_i* <= 1e-12 -> Case U-B row score (observed outcome + [0, 1] missing)
+                    #   2. t_i* >= 1 - 1e-12 -> point-identified full-horizon DR-RMST, zero gap
+                    #   3. interior -> DR-RMST(t_i*) + (1 - t_i*) * right-continuous DR-Surv^+(t_i*)
+                    dr_lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
+                    dr_gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
+                    is_zero_h = t_max_va <= 1e-12
+                    is_full_h = t_max_va >= 1.0 - 1e-12
+                    lo_v = np.where(is_zero_h, ub_lo_v, dr_lo_v)
+                    gap_v = np.where(
+                        is_zero_h,
+                        ub_hi_v - ub_lo_v,
+                        np.where(is_full_h, 0.0, dr_gap_v),
+                    )
                     if np.all(np.isfinite(lo_v)) and np.all(np.isfinite(gap_v)):
                         xi_u_lo[u_va_idx] = lo_v
                         xi_u_gap[u_va_idx] = gap_v
@@ -1280,6 +1292,14 @@ def compute_stratified_identification_bounds(
     width_ci = max(0.0, ci_hi - ci_lo)
     width_red = (1.0 - width_strat / manski_width) if manski_width > 1e-12 * h_scale else 0.0
 
+    # Regime A vs Regimes B/C output contract (M1e §2.5 / M2B-3):
+    #   - Pure Regime A (not any_strat and not degenerate_fallback): emit stratified_ate_bound=None,
+    #     stratified_ate_ci_bound=None, bound_width_stratified=None, width_reduction_vs_manski=None,
+    #     while keeping ate_bound_low/high equal to manski_ate_bound and bound_width_ci equal to
+    #     manski_ci_hi - manski_ci_lo.
+    #   - Tier-2 degenerate_fallback or Regimes B/C (any_strat): emit populated stratified fields.
+    is_pure_regime_a = bool((not any_strat) and (not degenerate_fallback))
+
     if not any_strat:
         method = "assumption_free_manski_global_infeasible" if is_global_fail else f"assumption_free_manski_{outcome_type}"
         assumptions = None
@@ -1301,19 +1321,19 @@ def compute_stratified_identification_bounds(
         "certified_assumption_free": not any_strat,
         "manski_ate_bound": [m_ate_lo, m_ate_hi],
         "manski_ate_ci_bound": [manski_ci_lo, manski_ci_hi],
-        "ate_bound_low": l_hat,
-        "ate_bound_high": u_hat,
-        "stratified_ate_bound": [l_hat, u_hat],
-        "stratified_ate_ci_bound": [ci_lo, ci_hi],
+        "ate_bound_low": m_ate_lo if is_pure_regime_a else l_hat,
+        "ate_bound_high": m_ate_hi if is_pure_regime_a else u_hat,
+        "stratified_ate_bound": None if is_pure_regime_a else [l_hat, u_hat],
+        "stratified_ate_ci_bound": None if is_pure_regime_a else [ci_lo, ci_hi],
         "identified_set_ci_bound": [set_ci_lo, set_ci_hi],
         "supported_mass_arm0": sup_mass[0],
         "supported_mass_arm1": sup_mass[1],
         "crossover_fallback": bool(crossover_fallback),
         "degenerate_fallback": bool(degenerate_fallback),
-        "bound_width_stratified": width_strat,
-        "bound_width_ci": width_ci,
+        "bound_width_stratified": None if is_pure_regime_a else width_strat,
+        "bound_width_ci": float(manski_ci_hi - manski_ci_lo) if is_pure_regime_a else width_ci,
         "bound_width_manski": manski_width,
-        "width_reduction_vs_manski": float(width_red),
+        "width_reduction_vs_manski": None if is_pure_regime_a else float(width_red),
         "stratified_assumptions": assumptions,
     }
     if outcome_type == "rmst":

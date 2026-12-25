@@ -124,6 +124,8 @@ def _standardize_shape_matrix(X: np.ndarray | None) -> np.ndarray:
         cols.append(z / rms)
     if not cols:
         return np.zeros((n, 0), dtype=np.float64)
+    # Canonical lexicographic column ordering prior to SVD/kernels (M1e P1-D02: bit-exact col-perm invariance)
+    cols.sort(key=lambda c: tuple(c.tolist()))
     return np.column_stack(cols)
 
 
@@ -290,7 +292,8 @@ def _kazi_aoual_score_and_p(
 
     P_perm = U_can.T @ V_perm  # (r, n_perm)
     q_perm = (gamma @ (P_perm * P_perm)) / nf
-    n_ge = int(np.sum(q_perm >= q_obs - 1e-12 * max(abs(q_obs), 1.0)))
+    eps_tie = 1e-11 * max(1.0, abs(q_obs))
+    n_ge = int(np.sum(q_perm >= q_obs - eps_tie))
     p_val = float(n_ge + 1) / float(n_perm + 1)
     return q_obs, z_obs, p_val
 
@@ -392,21 +395,21 @@ def _shared_subspace_hollow_perm_p(
     va_canon = np.full(n, val_second, dtype=np.float64)
     va_canon[p_first] = val_first
 
-    # Two independent child RNG streams strictly invariant to A <-> 1-A
-    ss_a, ss_y = np.random.SeedSequence([20260902, int(n), int(n_min)]).spawn(2)
-    rng_a = np.random.default_rng(ss_a)
-    rng_y = np.random.default_rng(ss_y)
+    # Pinned Monte Carlo draw order from SeedSequence([20260902, n, min(n0, n1)]) (M1e P1-D02):
+    # draw all B global permutations of va_canon FIRST, then paired within-physical-arm perms of vy_can.
+    ss = np.random.SeedSequence([20260902, int(n), int(n_min)])
+    rng = np.random.default_rng(ss)
 
     Va_perm = np.full((n, n_perm), val_second, dtype=np.float64)
     for b in range(n_perm):
-        Va_perm[rng_a.choice(n, size=n_first, replace=False), b] = val_first
+        Va_perm[rng.choice(n, size=n_first, replace=False), b] = val_first
 
     Vy_perm = np.zeros((n, n_perm), dtype=np.float64)
     vy_first = vy_can[p_first]
     vy_second = vy_can[p_second]
     for b in range(n_perm):
-        Vy_perm[p_first, b] = rng_y.permutation(vy_first)
-        Vy_perm[p_second, b] = rng_y.permutation(vy_second)
+        Vy_perm[p_first, b] = rng.permutation(vy_first)
+        Vy_perm[p_second, b] = rng.permutation(vy_second)
 
     g_a = U_can.T @ va_canon
     g_y = U_can.T @ vy_can
@@ -422,7 +425,8 @@ def _shared_subspace_hollow_perm_p(
         t1 = Va_perm.T @ kv_y
         t2 = Vy_perm.T @ kv_a
         t_null = np.abs(t1 + t2)
-        n_ge = int(np.sum(t_null >= obs - 1e-12 * max(obs, 1.0)))
+        eps_tie = 1e-11 * max(1.0, abs(obs))
+        n_ge = int(np.sum(t_null >= obs - eps_tie))
         p_kernels.append(float(n_ge + 1) / float(n_perm + 1))
 
     return float(min(1.0, 2.0 * min(p_kernels)))
@@ -466,6 +470,9 @@ def compute_shape_diagnostics(
         "global_shared_conf_p": None,
     }
     if d_eff == 0 or n < 4 or n_min < 2:
+        empty_out["global_confounding_p"] = 1.0
+        empty_out["global_treat_p"] = 1.0
+        empty_out["global_shared_conf_p"] = 1.0
         return empty_out
 
     # Thin SVD in O(n * d * min(n, d)): Z = U diag(s) V^T, with Z^T 1 = 0 => U^T 1 = 0
@@ -473,6 +480,9 @@ def compute_shape_diagnostics(
     lam_all = (svals * svals) / float(n)
     lam_max = float(lam_all[0]) if lam_all.size > 0 else 0.0
     if lam_max <= 1e-14:
+        empty_out["global_confounding_p"] = 1.0
+        empty_out["global_treat_p"] = 1.0
+        empty_out["global_shared_conf_p"] = 1.0
         return empty_out
 
     keep_r = lam_all > 1e-12 * lam_max
@@ -482,7 +492,10 @@ def compute_shape_diagnostics(
 
     tr1 = float(np.sum(lam))
     tr2 = float(np.sum(lam * lam))
-    if tr1 <= 1e-14 or tr2 <= 1e-24:
+    if r_cnt == 0 or tr1 <= 1e-14 or tr2 <= 1e-24:
+        empty_out["global_confounding_p"] = 1.0
+        empty_out["global_treat_p"] = 1.0
+        empty_out["global_shared_conf_p"] = 1.0
         return empty_out
 
     r_eff = min(float(min(n - 1, d_eff)), (tr1 * tr1) / tr2)
@@ -494,6 +507,14 @@ def compute_shape_diagnostics(
     gamma_ridge = lam / (lam + lam_bar)
 
     v_a = a - float(np.mean(a))
+    if math.sqrt(float(np.dot(v_a, v_a))) <= 1e-12:
+        empty_out["effective_rank"] = float(r_eff)
+        empty_out["p_eff_over_n_min"] = float(r_eff) / float(max(n_min, 1))
+        empty_out["condition_number"] = float(kappa)
+        empty_out["global_confounding_p"] = 1.0
+        empty_out["global_treat_p"] = 1.0
+        empty_out["global_shared_conf_p"] = 1.0
+        return empty_out
     q_raw_a, z_raw_a, p_raw_a = _kazi_aoual_score_and_p(
         U, gamma_raw, v_a, is_binary_treatment=True, n_min_arm=n_min, n_perm=2000, kernel_tag=0
     )
@@ -614,17 +635,79 @@ def _calibrated_smd_threshold(
     d_bal: int,
     base_thr: float,
 ) -> float:
-    """(n, d)-calibrated Bonferroni upper null envelope for weighted max |SMD| (M1d P0-C05).
-
-    Under zero population covariate imbalance with effective sample sizes (ess0, ess1) across
-    d_bal standardized features, each weighted SMD has SE ~ sqrt(1/ess0 + 1/ess1). Scaling the
-    corroboration threshold by z_{1 - 0.005/d_bal} * sqrt(1/ess0 + 1/ess1) prevents spurious
-    small-n or wide-d max-coordinate noise from falsely triggering Gate I3 or Gate I2.
-    """
+    """Kish-SE fallback Bonferroni corroboration threshold when coordinate matrix is omitted."""
     d_use = max(1, int(d_bal))
     se_smd = math.sqrt(1.0 / max(float(ess0), 1.0) + 1.0 / max(float(ess1), 1.0))
     z_bonf = float(sp_stats.norm.ppf(1.0 - 0.005 / float(d_use)))
     return max(float(base_thr), z_bonf * se_smd)
+
+
+def compute_weighted_smd_sandwich_stats(
+    X_bal: np.ndarray | None,
+    a_int: np.ndarray,
+    al0: np.ndarray,
+    al1: np.ndarray,
+    ess0: float,
+    ess1: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Coordinate-wise Hajek sandwich SE floored by Kish SE for weighted SMD (M1e P1-D05).
+
+    Empirically calibrated asymptotic corroboration heuristic (NOT claimed as an exact
+    finite-sample null theorem under X-dependent IPW weights). Uses pooled unweighted
+    sample SD (ddof=1) denominator matching unified_v3 balance diagnostics.
+    Returns ``(abs_smd_vec, se_smd_vec, d_bal)``.
+    """
+    if X_bal is None:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
+    arr = np.asarray(X_bal, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != len(a_int) or arr.shape[1] == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
+    m0 = a_int == 0
+    m1 = a_int == 1
+    if int(np.sum(m0)) < 2 or int(np.sum(m1)) < 2:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
+
+    w0 = np.where(np.isfinite(al0[m0]) & (al0[m0] > 0.0), al0[m0], 0.0)
+    w1 = np.where(np.isfinite(al1[m1]) & (al1[m1] > 0.0), al1[m1], 0.0)
+    s0 = float(np.sum(w0))
+    s1 = float(np.sum(w1))
+    if s0 <= 1e-12 or s1 <= 1e-12:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
+    wt0 = w0 / s0
+    wt1 = w1 / s1
+    se_kish = math.sqrt(1.0 / max(float(ess0), 1.0) + 1.0 / max(float(ess1), 1.0))
+
+    abs_smds: list[float] = []
+    se_smds: list[float] = []
+    for j in range(arr.shape[1]):
+        col = arr[:, j]
+        fin = np.isfinite(col)
+        if not np.any(fin):
+            continue
+        med = float(np.median(col[fin]))
+        x = np.where(fin, col, med)
+        if float(np.std(x)) <= 1e-12:
+            continue
+        x0 = x[m0]
+        x1 = x[m1]
+        v0 = float(np.var(x0, ddof=1))
+        v1 = float(np.var(x1, ddof=1))
+        s_pool = math.sqrt(0.5 * (v0 + v1))
+        if (not math.isfinite(s_pool)) or s_pool <= 1e-12:
+            continue
+        mu0_w = float(np.dot(wt0, x0))
+        mu1_w = float(np.dot(wt1, x1))
+        smd_j = abs(mu1_w - mu0_w) / s_pool
+        var_h0 = float(np.sum((wt0 * wt0) * ((x0 - mu0_w) ** 2)))
+        var_h1 = float(np.sum((wt1 * wt1) * ((x1 - mu1_w) ** 2)))
+        se_sand_j = math.sqrt(max(var_h0 + var_h1, 0.0)) / s_pool
+        abs_smds.append(smd_j)
+        se_smds.append(max(se_sand_j, se_kish))
+    return (
+        np.asarray(abs_smds, dtype=np.float64),
+        np.asarray(se_smds, dtype=np.float64),
+        len(abs_smds),
+    )
 
 
 @dataclass(frozen=True)
@@ -654,9 +737,10 @@ def evaluate_postfit_ate_feasibility(
     t_norm_ctx: np.ndarray | None = None,
     ev_ctx: np.ndarray | None = None,
     g_at_t_oof: np.ndarray | None = None,
+    X_bal_ctx: np.ndarray | None = None,
     solver_failed: bool = False,
 ) -> PostfitATEFeasibilityResult:
-    """Evaluate Gates I2 (hostile data shape) and I3 (collapsed Kish ESS, M1b P0-11/P1-05)."""
+    """Evaluate Gates I2 (hostile data shape) and I3 (collapsed Kish ESS, M1e P1-D02/P1-D05)."""
     n = int(len(a_int))
     m0 = a_int == 0
     m1 = a_int == 1
@@ -706,7 +790,7 @@ def evaluate_postfit_ate_feasibility(
         t_c = np.clip(np.asarray(t_norm_ctx, dtype=np.float64), 0.0, 1.0)
         ev = np.asarray(ev_ctx, dtype=np.int8)
         resolved = (ev == 1) | (t_c >= 1.0 - 1e-12)
-        g_safe = np.maximum(np.asarray(g_at_t_oof, dtype=np.float64), 0.03)
+        g_safe = np.maximum(np.asarray(g_at_t_oof, dtype=np.float64), 0.05)
         res0 = m0 & resolved
         res1 = m1 & resolved
         n_res0 = int(np.sum(res0))
@@ -730,17 +814,23 @@ def evaluate_postfit_ate_feasibility(
     p_treat_f = float(p_treat) if p_treat is not None and math.isfinite(float(p_treat)) else 1.0
     p_shared_f = float(p_shared) if p_shared is not None and math.isfinite(float(p_shared)) else 1.0
 
-    # (n, d)-calibrated SMD corroboration thresholds (M1d P0-C05)
-    d_bal = max(1, d_eff)
-    smd_thr_25 = _calibrated_smd_threshold(ess0, ess1, d_bal, 0.25)
-    smd_thr_30 = _calibrated_smd_threshold(ess0, ess1, d_bal, 0.30)
-    smd_thr_35 = _calibrated_smd_threshold(ess0, ess1, d_bal, 0.35)
-    smd_thr_50 = _calibrated_smd_threshold(ess0, ess1, d_bal, 0.50)
+    # Coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic (M1e P1-D05)
+    abs_smd_vec, se_smd_vec, d_bal_sand = compute_weighted_smd_sandwich_stats(
+        X_bal_ctx, a_int, al0, al1, ess0, ess1
+    )
+    d_bal = max(1, d_bal_sand if d_bal_sand > 0 else d_eff)
+    z_bonf_smd = float(sp_stats.norm.ppf(1.0 - 0.005 / float(d_bal)))
+
+    def _weighted_smd_exceeds(tau0: float) -> bool:
+        if d_bal_sand > 0:
+            thrs = np.maximum(float(tau0), z_bonf_smd * se_smd_vec)
+            return bool(np.any(abs_smd_vec > thrs))
+        return bool(max_smd > _calibrated_smd_threshold(ess0, ess1, d_bal, tau0))
 
     reasons: list[str] = []
     warnings_ate: list[str] = []
 
-    # Gate I2 (M1d P1-C02): Unscreened dense high-dim confounding requires treatment association
+    # Gate I2 (M1e P1-D02): Unscreened dense high-dim confounding requires treatment association
     # AND hollow-kernel dual-permutation shared-subspace alignment (p_shared < 0.025, retaining
     # both marginal IV and prognostic associations!) AND finite-sample inability to adjust.
     high_dim_unscreened = bool(
@@ -750,7 +840,7 @@ def evaluate_postfit_ate_feasibility(
     shared_assoc = bool(p_shared_f < 0.025)
     inability_to_adjust = bool(
         (n < 80 and p_eff_over_n_min >= 0.80)
-        or max_smd > smd_thr_35
+        or _weighted_smd_exceeds(0.35)
         or rbf_mmd2_z > 4.0
         or min(ess_r0, ess_r1) < 0.25
         or prop_ll_worse
@@ -760,18 +850,17 @@ def evaluate_postfit_ate_feasibility(
         d_eff >= 20
         and r_eff < 0.05 * float(d_eff)
         and kappa > 1e8
-        and (max_smd > smd_thr_50 or solver_failed)
+        and (_weighted_smd_exceeds(0.50) or solver_failed)
     )
     if cond_dense_conf or cond_collinear:
         reasons.append("hostile_data_shape_infeasible")
     elif (not wide_screen_reduced) and d_eff >= 0.9 * float(n):
         warnings_ate.append("high_dim_unscreened_warning")
 
-    # Gate I3 (M1d P0-C05): Ratio-guarded targeting ESS + pre-clipping LOO-1 raw ESS +
-    # (n, d)-calibrated SMD corroboration so balanced small-n and wide strong-IV controls
-    # pass with 0% false abstentions while genuine ESS collapse triggers cleanly.
+    # Gate I3 (M1e P1-D05): Ratio-guarded targeting ESS + pre-clipping LOO-1 raw ESS +
+    # coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic.
     ess_collapsed = False
-    tail_corroborated = bool(clip_rate >= 0.05 or max_smd > smd_thr_25 or rbf_mmd2_z > 3.0)
+    tail_corroborated = bool(clip_rate >= 0.05 or _weighted_smd_exceeds(0.25) or rbf_mmd2_z > 3.0)
     for ess_a, ess_r_a, ess_rl_a, ess_rl_r_a, ess_rmst_a, n_res_a in (
         (ess0, ess_r0, ess_raw_loo0, ess_raw_loo_r0, ess_rmst0, n_res0),
         (ess1, ess_r1, ess_raw_loo1, ess_raw_loo_r1, ess_rmst1, n_res1),
@@ -783,14 +872,14 @@ def evaluate_postfit_ate_feasibility(
             or ess_rmst_a < 5.0
         ):
             ess_collapsed = True
-        elif ess_r_a < 0.12 and ess_a < 30.0 and (clip_rate >= 0.10 or max_smd > smd_thr_30):
+        elif ess_r_a < 0.12 and ess_a < 30.0 and (clip_rate >= 0.10 or _weighted_smd_exceeds(0.30)):
             ess_collapsed = True
         elif (
             ((ess_rl_a < 12.0 and ess_rl_r_a < 0.12) or (ess_rl_r_a < 0.05 and ess_rl_a < 30.0))
             and tail_corroborated
         ):
             ess_collapsed = True
-        elif ess_r_a < 0.18 and max_smd > smd_thr_50 and rbf_mmd2_z > 5.0:
+        elif ess_r_a < 0.18 and _weighted_smd_exceeds(0.50) and rbf_mmd2_z > 5.0:
             ess_collapsed = True
     if ess_collapsed:
         reasons.append("collapsed_ess_infeasible")

@@ -510,6 +510,10 @@ class CausalPrediction:
                         "identified_set_ci_bound",
                         "ate_bound_low",
                         "ate_bound_high",
+                        "bound_width_stratified",
+                        "bound_width_ci",
+                        "bound_width_manski",
+                        "width_reduction_vs_manski",
                     ):
                         if ib.get(k_forb) is not None:
                             raise ValueError(
@@ -600,15 +604,48 @@ class CausalPrediction:
                                 raise ValueError(
                                     "identification_bounds.ate_bound_low/high inconsistent with manski_ate_bound"
                                 )
-                    # Width consistency checks (§2.5 item 3)
+                    # Width, mass, fallback, and Regime A vs B/C consistency checks (M1e §2.5 / P1-D09)
+                    for km in ("supported_mass_arm0", "supported_mass_arm1"):
+                        if ib.get(km) is not None:
+                            mv = float(ib[km])
+                            if (not math.isfinite(mv)) or mv < -1e-9 or mv > 1.0 + 1e-9:
+                                raise ValueError(f"identification_bounds.{km} out of [0, 1]: {mv}")
+                    for kf in ("crossover_fallback", "degenerate_fallback"):
+                        if ib.get(kf) is not None and not isinstance(ib[kf], bool):
+                            raise ValueError(f"identification_bounds.{kf} must be bool")
                     if ib.get("bound_width_manski") is not None and ib.get("manski_ate_bound") is not None:
                         w_m = float(ib["manski_ate_bound"][1]) - float(ib["manski_ate_bound"][0])
                         if abs(float(ib["bound_width_manski"]) - w_m) > 1e-9:
                             raise ValueError("identification_bounds.bound_width_manski inconsistent with manski_ate_bound")
-                    if ib.get("bound_width_stratified") is not None and ib.get("stratified_ate_bound") is not None:
+                    if ib.get("stratified_ate_bound") is not None:
                         w_s = float(ib["stratified_ate_bound"][1]) - float(ib["stratified_ate_bound"][0])
-                        if abs(float(ib["bound_width_stratified"]) - w_s) > 1e-9:
-                            raise ValueError("identification_bounds.bound_width_stratified inconsistent with stratified_ate_bound")
+                        if ib.get("bound_width_stratified") is not None:
+                            if abs(float(ib["bound_width_stratified"]) - w_s) > 1e-9:
+                                raise ValueError("identification_bounds.bound_width_stratified inconsistent with stratified_ate_bound")
+                        if ib.get("bound_width_ci") is not None and ib.get("stratified_ate_ci_bound") is not None:
+                            w_ci = float(ib["stratified_ate_ci_bound"][1]) - float(ib["stratified_ate_ci_bound"][0])
+                            if abs(float(ib["bound_width_ci"]) - w_ci) > 1e-9:
+                                raise ValueError("identification_bounds.bound_width_ci inconsistent with stratified_ate_ci_bound")
+                        if (
+                            ib.get("width_reduction_vs_manski") is not None
+                            and ib.get("manski_ate_bound") is not None
+                        ):
+                            w_m = float(ib["manski_ate_bound"][1]) - float(ib["manski_ate_bound"][0])
+                            exp_red = (w_m - w_s) / max(w_m, 1e-12) if w_m > 1e-12 * h_ref else 0.0
+                            if abs(float(ib["width_reduction_vs_manski"]) - exp_red) > 1e-7:
+                                raise ValueError("identification_bounds.width_reduction_vs_manski inconsistent with widths")
+                    else:
+                        # Regime A (stratified_ate_bound is None): dependent stratified fields MUST be None
+                        if ib.get("stratified_ate_ci_bound") is not None:
+                            raise ValueError("Regime A (stratified_ate_bound=None) requires stratified_ate_ci_bound=None")
+                        if ib.get("bound_width_stratified") is not None:
+                            raise ValueError("Regime A (stratified_ate_bound=None) requires bound_width_stratified=None")
+                        if ib.get("width_reduction_vs_manski") is not None:
+                            raise ValueError("Regime A (stratified_ate_bound=None) requires width_reduction_vs_manski=None")
+                        if ib.get("bound_width_ci") is not None and ib.get("manski_ate_ci_bound") is not None:
+                            w_mci = float(ib["manski_ate_ci_bound"][1]) - float(ib["manski_ate_ci_bound"][0])
+                            if abs(float(ib["bound_width_ci"]) - w_mci) > 1e-9:
+                                raise ValueError("Regime A bound_width_ci inconsistent with manski_ate_ci_bound")
                     # Top-level duplicated fields must match identification_bounds when both are set
                     if self.extra.get("manski_ate_bound") is not None and ib.get("manski_ate_bound") is not None:
                         t_lo, t_hi = _check_pair(self.extra["manski_ate_bound"], "extra.manski_ate_bound", is_ate=True)
@@ -633,18 +670,40 @@ class CausalPrediction:
                     if mv is not None:
                         if not isinstance(mv, (list, tuple)) or len(mv) != n_q or not all(isinstance(v, bool) for v in mv):
                             raise ValueError(f"capture_state_shift.{mk} must be a list of {n_q} bools")
-            # Feasibility cross-field consistency (§2.5 item 2)
+            # Feasibility, CATE-opening, and duplicate-field cross-field consistency (M1e §2.5 / P1-D09)
             feas = self.extra.get("feasibility")
             if isinstance(feas, Mapping):
                 if "ate_abstained" in feas and bool(feas["ate_abstained"]) != bool(abstained):
                     raise ValueError("feasibility.ate_abstained inconsistent with extra.abstained")
                 if "ate_feasible" in feas and bool(feas["ate_feasible"]) == bool(abstained):
                     raise ValueError("feasibility.ate_feasible inconsistent with extra.abstained")
+                if "cate_abstained" in self.extra and "cate_abstained" in feas:
+                    if bool(self.extra["cate_abstained"]) != bool(feas["cate_abstained"]):
+                        raise ValueError("extra.cate_abstained inconsistent with feasibility.cate_abstained")
+                if "cate_abstention_reason" in self.extra and "cate_abstention_reason" in feas:
+                    if self.extra["cate_abstention_reason"] != feas["cate_abstention_reason"]:
+                        raise ValueError("extra.cate_abstention_reason inconsistent with feasibility.cate_abstention_reason")
+                if "cate_feasible" in feas and (not bool(feas["cate_feasible"])):
+                    if "cate_abstained" in self.extra and not bool(self.extra["cate_abstained"]):
+                        raise ValueError("feasibility.cate_feasible=False requires extra.cate_abstained=True")
+                sel_a = self.extra.get("selected_alpha")
                 if abstained:
                     if "cate_abstained" in self.extra and not bool(self.extra["cate_abstained"]):
                         raise ValueError("extra.abstained=True requires extra.cate_abstained=True")
                     if "ate_abstention_reasons" in feas and len(feas["ate_abstention_reasons"]) < 1:
                         raise ValueError("extra.abstained=True requires >= 1 ate_abstention_reasons")
+                    if sel_a is not None and abs(float(sel_a)) > 1e-12:
+                        raise ValueError(f"extra.abstained=True requires selected_alpha in (None, 0.0), got {sel_a}")
+                else:
+                    if sel_a is not None:
+                        sa_f = float(sel_a)
+                        if (not math.isfinite(sa_f)) or sa_f < 0.0:
+                            raise ValueError(f"Released prediction requires finite selected_alpha >= 0.0, got {sel_a}")
+                    if bool(self.extra.get("cate_abstained", False)):
+                        if sel_a is not None and abs(float(sel_a)) > 1e-12:
+                            raise ValueError(f"cate_abstained=True requires selected_alpha == 0.0, got {sel_a}")
+                        if float(np.ptp(self.cate)) > 1e-9:
+                            raise ValueError("cate_abstained=True requires flat CATE (ptp == 0.0)")
                 emp_st = feas.get("empirical_support_status")
                 if emp_st is not None:
                     if (emp_st == "supported_point_identified") != (not bool(abstained)):
@@ -678,6 +737,33 @@ class CausalPrediction:
                 import json as _json
 
                 h.update(_json.dumps(ib, sort_keys=True, default=str).encode())
+            # Authenticated M1e §2.5 item 4 gate-critical metadata coverage (backward-compatible
+            # with legacy archived R1..R8 predictions that lack Round 9 feasibility/support keys).
+            if any(
+                rk in self.extra
+                for rk in ("feasibility", "query_structural_supported", "cate_abstained", "capture_state_shift")
+            ):
+                import json as _json
+
+                feas = self.extra.get("feasibility")
+                css = self.extra.get("capture_state_shift")
+                gate_meta = {
+                    "cate_abstained": self.extra.get("cate_abstained"),
+                    "cate_abstention_reason": self.extra.get("cate_abstention_reason"),
+                    "selected_alpha": self.extra.get("selected_alpha"),
+                    "query_structural_supported": self.extra.get("query_structural_supported"),
+                    "empirical_support_status": (
+                        feas.get("empirical_support_status") if isinstance(feas, Mapping) else None
+                    ),
+                    "ate_abstention_reasons": (
+                        list(feas.get("ate_abstention_reasons", ())) if isinstance(feas, Mapping) else None
+                    ),
+                    "unseen_modality_capture_query_mask": (
+                        css.get("unseen_modality_capture_query_mask") if isinstance(css, Mapping) else None
+                    ),
+                }
+                h.update(b"|r9meta=")
+                h.update(_json.dumps(gate_meta, sort_keys=True, default=str).encode())
         return h.hexdigest()
 
 
