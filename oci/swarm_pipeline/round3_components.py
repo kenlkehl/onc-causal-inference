@@ -56,7 +56,9 @@ class SentenceSetSplit:
     n_rows: int
     embed_dim: int
     active: bool
-    pat_late_intra: tuple[tuple[int, ...], ...] | None = None  # single-visit long-note second-half novel IDs
+    pat_late_intra: tuple[tuple[int, ...], ...] | None = None  # long-note second-half novel IDs
+    pat_novel_weights: tuple[tuple[float, ...], ...] | None = None  # recency weights (tau=30d) for pat_novel
+    pat_late_intra_weights: tuple[tuple[float, ...], ...] | None = None  # recency weights for pat_late_intra
 
     def slice_rows(self, idx: np.ndarray) -> SentenceSetSplit:
         ii = np.asarray(idx, dtype=np.int64)
@@ -69,6 +71,14 @@ class SentenceSetSplit:
             active=self.active,
             pat_late_intra=(
                 tuple(self.pat_late_intra[int(i)] for i in ii) if self.pat_late_intra is not None else None
+            ),
+            pat_novel_weights=(
+                tuple(self.pat_novel_weights[int(i)] for i in ii) if self.pat_novel_weights is not None else None
+            ),
+            pat_late_intra_weights=(
+                tuple(self.pat_late_intra_weights[int(i)] for i in ii)
+                if self.pat_late_intra_weights is not None
+                else None
             ),
         )
 
@@ -85,22 +95,28 @@ class SentenceSetStudyCache:
 
 def _extract_canonical_sentences_split(
     histories: Sequence[Any] | None,
-) -> tuple[list[str], tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
-    """Extract canonical day-grouped deduplicated ALL, cross-visit NOVEL, and long-note LATE_INTRA IDs.
+    *,
+    return_weights: bool = False,
+) -> Any:
+    """Extract canonical day-grouped deduplicated ALL, recency-weighted NOVEL, and long-note LATE_INTRA IDs.
 
     Guarantees exact 0.0 invariance to same-day note permutation and duplicate-note bursts
     because sentences are deduplicated per day with normalized lowercase markdown-cleaned keys
-    and cross-visit NOVEL is computed strictly across sorted unique pre-index days (day <= 0, finite).
+    and cross-visit NOVEL is computed strictly across sorted unique pre-index days (day <= 0, finite),
+    weighted by continuous index-anchored recency exp((d - d_max) / 30.0) (bit-identical to uniform
+    on all 2-visit cohorts where all novel sentences share one day!).
     """
     if histories is None:
-        return [], (), (), ()
+        return ([], (), (), (), (), ()) if return_weights else ([], (), (), ())
     from .neural_text import _clean_markdown_text as _clean_md_s
 
     uniq: list[str] = []
     u2i: dict[str, int] = {}
     pat_all: list[tuple[int, ...]] = []
     pat_nov: list[tuple[int, ...]] = []
+    pat_nov_w: list[tuple[float, ...]] = []
     pat_late_intra: list[tuple[int, ...]] = []
+    pat_late_w: list[tuple[float, ...]] = []
     for h in histories:
         by_day: dict[float, set[str]] = {}
         for nt in (getattr(h, "notes", ()) or ()):
@@ -113,13 +129,15 @@ def _extract_canonical_sentences_split(
         if not by_day:
             pat_all.append(())
             pat_nov.append(())
+            pat_nov_w.append(())
             pat_late_intra.append(())
+            pat_late_w.append(())
             continue
         days = sorted(by_day.keys())
         seen_prev_norm: set[str] = set()
         all_ids: set[int] = set()
-        nov_ids: set[int] = set()
-        late_intra_ids: set[int] = set()
+        nov_uid_day: dict[int, float] = {}
+        late_uid_day: dict[int, float] = {}
         for i_d, d in enumerate(days):
             day_norm_to_rep: dict[str, str] = {}
             for txt in sorted(by_day[d]):
@@ -132,10 +150,10 @@ def _extract_canonical_sentences_split(
                         prev_rep = day_norm_to_rep.get(nk)
                         if prev_rep is None or s < prev_rep:
                             day_norm_to_rep[nk] = s
-                if len(days) == 1 and len(ordered_segs) >= 12:
+                if len(ordered_segs) >= 12:
                     m_s = len(ordered_segs) // 2
                     early_nks = {nk for _, nk in ordered_segs[:m_s]}
-                    for s, nk in ordered_segs[m_s:]:
+                    for _, nk in ordered_segs[m_s:]:
                         if nk not in early_nks:
                             rep = day_norm_to_rep[nk]
                             uid = u2i.get(rep)
@@ -143,7 +161,9 @@ def _extract_canonical_sentences_split(
                                 uid = len(uniq)
                                 u2i[rep] = uid
                                 uniq.append(rep)
-                            late_intra_ids.add(uid)
+                            prev_ld = late_uid_day.get(uid)
+                            if prev_ld is None or d > prev_ld:
+                                late_uid_day[uid] = d
             for nk in sorted(day_norm_to_rep.keys()):
                 s = day_norm_to_rep[nk]
                 uid = u2i.get(s)
@@ -153,11 +173,35 @@ def _extract_canonical_sentences_split(
                     uniq.append(s)
                 all_ids.add(uid)
                 if i_d > 0 and nk not in seen_prev_norm:
-                    nov_ids.add(uid)
+                    prev_nd = nov_uid_day.get(uid)
+                    if prev_nd is None or d > prev_nd:
+                        nov_uid_day[uid] = d
             seen_prev_norm.update(day_norm_to_rep.keys())
         pat_all.append(tuple(sorted(all_ids)))
-        pat_nov.append(tuple(sorted(nov_ids)))
-        pat_late_intra.append(tuple(sorted(late_intra_ids)))
+
+        if nov_uid_day:
+            nov_sorted = tuple(sorted(nov_uid_day.keys()))
+            max_nd_p = max(nov_uid_day.values())
+            w_raw_n = [math.exp(max((nov_uid_day[u] - max_nd_p) / 30.0, -50.0)) for u in nov_sorted]
+            s_wn = max(sum(w_raw_n), 1e-12)
+            pat_nov.append(nov_sorted)
+            pat_nov_w.append(tuple(w / s_wn for w in w_raw_n))
+        else:
+            pat_nov.append(())
+            pat_nov_w.append(())
+
+        if late_uid_day:
+            late_sorted = tuple(sorted(late_uid_day.keys()))
+            max_ld_p = max(late_uid_day.values())
+            w_raw_l = [math.exp(max((late_uid_day[u] - max_ld_p) / 30.0, -50.0)) for u in late_sorted]
+            s_wl = max(sum(w_raw_l), 1e-12)
+            pat_late_intra.append(late_sorted)
+            pat_late_w.append(tuple(w / s_wl for w in w_raw_l))
+        else:
+            pat_late_intra.append(())
+            pat_late_w.append(())
+    if return_weights:
+        return uniq, tuple(pat_all), tuple(pat_nov), tuple(pat_late_intra), tuple(pat_nov_w), tuple(pat_late_w)
     return uniq, tuple(pat_all), tuple(pat_nov), tuple(pat_late_intra)
 
 
@@ -256,7 +300,9 @@ def prepare_sentence_set_cache(
     if not has_ctx_notes:
         return SentenceSetStudyCache(ctx=None, q=None, active=False, encoder_fingerprint=None)
 
-    u_ctx, pall_ctx, pnov_ctx, plate_ctx = _extract_canonical_sentences_split(h_ctx)
+    u_ctx, pall_ctx, pnov_ctx, plate_ctx, pnovw_ctx, platew_ctx = _extract_canonical_sentences_split(
+        h_ctx, return_weights=True
+    )
     E_ctx = _encode_unique_sentences_fixed(u_ctx, note_embedder)
     if E_ctx.shape[1] == 0:
         return SentenceSetStudyCache(ctx=None, q=None, active=False, encoder_fingerprint=None)
@@ -269,11 +315,15 @@ def prepare_sentence_set_cache(
         embed_dim=d,
         active=True,
         pat_late_intra=plate_ctx,
+        pat_novel_weights=pnovw_ctx,
+        pat_late_intra_weights=platew_ctx,
     )
 
     q_split: SentenceSetSplit | None = None
     if h_q is not None:
-        u_q, pall_q, pnov_q, plate_q = _extract_canonical_sentences_split(h_q)
+        u_q, pall_q, pnov_q, plate_q, pnovw_q, platew_q = _extract_canonical_sentences_split(
+            h_q, return_weights=True
+        )
         if u_q:
             E_q = _encode_unique_sentences_fixed(u_q, note_embedder)
             if E_q.shape[1] != d:
@@ -281,6 +331,8 @@ def prepare_sentence_set_cache(
                 pall_q = tuple(() for _ in h_q)
                 pnov_q = tuple(() for _ in h_q)
                 plate_q = tuple(() for _ in h_q)
+                pnovw_q = tuple(() for _ in h_q)
+                platew_q = tuple(() for _ in h_q)
         else:
             E_q = np.zeros((0, d), dtype=np.float64)
         q_split = SentenceSetSplit(
@@ -291,6 +343,8 @@ def prepare_sentence_set_cache(
             embed_dim=d,
             active=True,
             pat_late_intra=plate_q,
+            pat_novel_weights=pnovw_q,
+            pat_late_intra_weights=platew_q,
         )
     fp = getattr(note_embedder, "encoder_fingerprint", None)
     return SentenceSetStudyCache(ctx=ctx_split, q=q_split, active=True, encoder_fingerprint=fp)
@@ -341,6 +395,7 @@ def _build_sparse_sentence_membership(
     pat_lists: Sequence[tuple[int, ...]],
     u2idx: Mapping[int, int],
     n_cols: int,
+    pat_weights: Sequence[tuple[float, ...]] | None = None,
 ) -> sp_sparse.csr_matrix:
     """Build row-normalized CSR patient-by-sentence membership matrix (O(nnz) memory)."""
     n_rows = len(pat_lists)
@@ -349,11 +404,18 @@ def _build_sparse_sentence_membership(
     vals: list[float] = []
     for i, p in enumerate(pat_lists):
         if p:
-            w = 1.0 / float(len(p))
-            for u in p:
-                rows.append(i)
-                cols.append(u2idx[u])
-                vals.append(w)
+            pw = pat_weights[i] if (pat_weights is not None and i < len(pat_weights) and len(pat_weights[i]) == len(p)) else None
+            if pw is not None:
+                for u, w in zip(p, pw, strict=True):
+                    rows.append(i)
+                    cols.append(u2idx[u])
+                    vals.append(float(w))
+            else:
+                w = 1.0 / float(len(p))
+                for u in p:
+                    rows.append(i)
+                    cols.append(u2idx[u])
+                    vals.append(w)
     if not rows:
         return sp_sparse.csr_matrix((n_rows, n_cols), dtype=np.float64)
     return sp_sparse.csr_matrix(
@@ -414,6 +476,7 @@ def compute_set_rbf_gram_cross(
     - Rows with ``|S_i| == 0`` have ``has_mask[i] = False`` and receive exact 0.0 entries.
     """
     pl_tr = tr_split.pat_novel if use_novel else tr_split.pat_all
+    pw_tr = tr_split.pat_novel_weights if use_novel else None
     has_tr = np.array([len(p) > 0 for p in pl_tr], dtype=bool)
     if int(np.sum(has_tr)) < int(min_tr_with_notes):
         return None
@@ -426,7 +489,7 @@ def compute_set_rbf_gram_cross(
     n_tr = len(pl_tr)
     m_tr = len(tr_uids)
     a2_t = np.sum(E_tr * E_tr, axis=1)  # (m_tr,)
-    P_tr_csr = _build_sparse_sentence_membership(pl_tr, u2tr, m_tr)
+    P_tr_csr = _build_sparse_sentence_membership(pl_tr, u2tr, m_tr, pat_weights=pw_tr)
     inv_g = 1.0 / float(len(gammas))
     bs = max(64, int(block_size))
     use_sent_nystrom = bool(m_tr > int(max_exact_sentences))
@@ -525,7 +588,12 @@ def compute_set_rbf_gram_cross(
                         B_ct[i0:i1] += K_blk @ Pj.T
                 for i in pat_idxs:
                     locs = [u2c[u] for u in pl_ev[i]]
-                    K_ev[i] = np.mean(B_ct[locs], axis=0)
+                    pw_ev = ev.pat_novel_weights if use_novel else None
+                    if pw_ev is not None and i < len(pw_ev) and len(pw_ev[i]) == len(locs):
+                        w_ev = np.asarray(pw_ev[i], dtype=np.float64)
+                        K_ev[i] = np.sum(B_ct[locs] * w_ev[:, None], axis=0)
+                    else:
+                        K_ev[i] = np.mean(B_ct[locs], axis=0)
             K_evs.append(K_ev)
         return K_tt, K_evs, has_tr, has_evs
 
@@ -621,7 +689,12 @@ def compute_set_rbf_gram_cross(
                 Phi_c[i0:i1] = K_eL @ W_L
             for i in pat_idxs:
                 locs = [u2c[u] for u in pl_ev[i]]
-                z_i = np.mean(Phi_c[locs], axis=0)
+                pw_ev = ev.pat_novel_weights if use_novel else None
+                if pw_ev is not None and i < len(pw_ev) and len(pw_ev[i]) == len(locs):
+                    w_ev = np.asarray(pw_ev[i], dtype=np.float64)
+                    z_i = np.sum(Phi_c[locs] * w_ev[:, None], axis=0)
+                else:
+                    z_i = np.mean(Phi_c[locs], axis=0)
                 K_ev[i] = Z_pat_tr @ z_i
         K_evs.append(K_ev)
 
@@ -868,7 +941,7 @@ def fit_transform_sentence_set_blocks(
                 for idx_e, pne in enumerate(pne_list):
                     parts_ev[idx_e].append(pne)
                 names.extend(f"tset_nov__{j:02d}" for j in range(pnt.shape[1]))
-        elif tr_split.pat_late_intra is not None and sum(len(p) > 0 for p in tr_split.pat_late_intra) >= 10:
+        if tr_split.pat_late_intra is not None and sum(len(p) > 0 for p in tr_split.pat_late_intra) >= 10:
             tr_li = SentenceSetSplit(
                 unique_embeds=tr_split.unique_embeds,
                 pat_all=tr_split.pat_all,
@@ -876,6 +949,7 @@ def fit_transform_sentence_set_blocks(
                 n_rows=tr_split.n_rows,
                 embed_dim=tr_split.embed_dim,
                 active=tr_split.active,
+                pat_novel_weights=tr_split.pat_late_intra_weights,
             )
             ev_lis = [
                 (
@@ -886,6 +960,7 @@ def fit_transform_sentence_set_blocks(
                         n_rows=ev.n_rows,
                         embed_dim=ev.embed_dim,
                         active=ev.active,
+                        pat_novel_weights=ev.pat_late_intra_weights,
                     )
                     if ev is not None
                     else None
@@ -896,7 +971,9 @@ def fit_transform_sentence_set_blocks(
             if res_li is not None:
                 Kl_tt, Kl_evs, hl_tr, hl_evs = res_li
                 Klc_tt, Klc_evs = double_center_masked_kernel(Kl_tt, Kl_evs, hl_tr, hl_evs)
-                plt, ple_list = spectral_features_from_centered_gram(Klc_tt, Klc_evs, has_tr=hl_tr, max_rank=max_rank_novel)
+                plt, ple_list = spectral_features_from_centered_gram(
+                    Klc_tt, Klc_evs, has_tr=hl_tr, max_rank=min(12, max_rank_novel)
+                )
                 if plt.shape[1] > 0:
                     parts_tr.append(plt)
                     for idx_e, ple in enumerate(ple_list):

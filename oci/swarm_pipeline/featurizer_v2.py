@@ -941,7 +941,7 @@ class _ParsedPatientV2:
     note_rec_weights_long: tuple[float, ...]   # index-anchored exp(d_last/tau_l) * softmax
     note_is_late: tuple[bool, ...]
     has_temporal_span: bool
-    novel_late_token_counts: dict[str, int] = field(default_factory=dict)
+    novel_late_token_counts: dict[str, float] = field(default_factory=dict)
     intra_early_token_counts: dict[str, int] = field(default_factory=dict)
     intra_late_token_counts: dict[str, int] = field(default_factory=dict)
     has_long_intra_span: bool = False
@@ -2086,21 +2086,22 @@ def _parse_single_patient_v2(
     note_rec_weights_long = tuple(w * inv_wl_sum for w in raw_wl)
 
     has_temporal_span = span_nd > 1e-9
-    novel_late_token_counts: dict[str, int] = {}
+    novel_late_token_counts: dict[str, float] = {}
     intra_early_token_counts: dict[str, int] = {}
     intra_late_token_counts: dict[str, int] = {}
     has_long_intra_span = False
     if has_temporal_span:
         t_mid = 0.5 * (min_nd + max_nd)
         note_is_late = tuple(d > t_mid for d in note_days)
-        # Sequential cross-day copy-forward deduplication (fixes 3+ visit t_mid bug, #812):
-        # group strictly by distinct ascending days d_1 < ... < d_L <= 0, canonicalize
-        # same-day note strings, and isolate clauses on d_l > d_1 absent from all d_r < d_l.
+        # Recency-weighted sequential cross-day copy-forward deduplication (tau = 30.0d, #812/#823):
+        # group strictly by distinct ascending days d_1 < ... < d_L <= 0, isolate novel clauses
+        # on d_l > d_1 absent from all d_r < d_l, and weight each novel day by exp((d_l - d_max_nov)/30)
+        # (bit-identical to unweighted on 2-visit cohorts where w_d == 1.0!).
         by_day_cf: dict[float, set[str]] = {}
         for nt in valid_notes:
             by_day_cf.setdefault(float(nt.day), set()).add(_clean_md_cf(str(nt.text)))
         seen_prev_cl: set[str] = set()
-        novel_clauses_set: set[str] = set()
+        nov_by_day: list[tuple[float, list[str]]] = []
         for d_pos_cf, d_cf in enumerate(sorted(by_day_cf.keys())):
             day_cl: set[str] = set()
             for clean_t in sorted(by_day_cf[d_cf]):
@@ -2109,19 +2110,26 @@ def _parse_single_patient_v2(
                     if norm_cl:
                         day_cl.add(norm_cl)
             if d_pos_cf > 0:
-                novel_clauses_set.update(day_cl - seen_prev_cl)
+                day_nov = sorted(day_cl - seen_prev_cl)
+                if day_nov:
+                    nov_by_day.append((d_cf, day_nov))
             seen_prev_cl.update(day_cl)
-        novel_clauses = sorted(novel_clauses_set)
-        if novel_clauses:
-            novel_late_token_counts, _, _, _ = tokenize_clinical_scope(
-                "; ".join(novel_clauses),
-                include_prefix_tokens=include_prefix_tokens,
-                max_pre_scope=max_pre_scope,
-                max_post_scope=max_post_scope,
-            )
+        if nov_by_day:
+            max_nov_d = nov_by_day[-1][0]
+            for d_cf, day_nov in nov_by_day:
+                w_d = math.exp(max((d_cf - max_nov_d) / 30.0, -50.0))
+                day_toks, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(day_nov),
+                    include_prefix_tokens=include_prefix_tokens,
+                    max_pre_scope=max_pre_scope,
+                    max_post_scope=max_post_scope,
+                )
+                for tok, cnt in day_toks.items():
+                    if cnt > 0:
+                        novel_late_token_counts[tok] = novel_late_token_counts.get(tok, 0.0) + w_d * float(cnt)
     else:
         note_is_late = ()
-        # Within-note midpoint split for single-visit long copy-forward notes (>= 20 clauses;
+        # Within-note midpoint split for single-visit long copy-forward notes (>= 12 clauses;
         # zero trigger on short single-visit notes!). Exact same-day note-order & burst invariant.
         uniq_clean_single = sorted({_clean_md_cf(str(nt.text)) for nt in valid_notes})
         early_cl_single: set[str] = set()
@@ -2132,7 +2140,7 @@ def _parse_single_patient_v2(
                 for raw_cl in _split_clauses_smart_colon(clean_t)
                 if raw_cl.strip()
             ]
-            if len(cl_list) >= 20:
+            if len(cl_list) >= 12:
                 has_long_intra_span = True
                 m_cl = len(cl_list) // 2
                 early_cl_single.update(cl_list[:m_cl])
@@ -2154,12 +2162,13 @@ def _parse_single_patient_v2(
                 )
             nov_single = sorted(late_cl_single - early_cl_single)
             if nov_single:
-                novel_late_token_counts, _, _, _ = tokenize_clinical_scope(
+                nov_s_toks, _, _, _ = tokenize_clinical_scope(
                     "; ".join(nov_single),
                     include_prefix_tokens=include_prefix_tokens,
                     max_pre_scope=max_pre_scope,
                     max_post_scope=max_post_scope,
                 )
+                novel_late_token_counts = {tok: float(cnt) for tok, cnt in nov_s_toks.items() if cnt > 0}
 
     return _ParsedPatientV2(
         ts_val_stats=ts_val_stats,

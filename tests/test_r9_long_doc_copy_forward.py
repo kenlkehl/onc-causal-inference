@@ -56,6 +56,7 @@ def test_long_doc_static_hygiene_and_legacy_defaults_preserved() -> None:
         repo / "oci" / "swarm_pipeline" / "neural_numeric.py",
         repo / "oci" / "swarm_pipeline" / "featurizer_v2.py",
         repo / "oci" / "swarm_pipeline" / "round3_components.py",
+        repo / "oci" / "swarm_pipeline" / "phrase_adjustment.py",
     ]
     for f in files:
         assert "np.empty(" not in f.read_text(encoding="utf-8")
@@ -368,3 +369,177 @@ def test_tinyoncbert_long_copy_forward_positional_pooling_separates_contradictio
     clf = LogisticRegression(C=1.0, max_iter=500).fit(bf.concat(), labels[:12])
     preds = clf.predict(bf_va.concat())
     assert int(np.sum(preds == np.array(labels[12:]))) == 4, f"Expected 4/4 held-out recovery on long copy-forward notes, got {preds} vs {labels[12:]}"
+
+
+def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() -> None:
+    """Rev 2 multi-note longitudinal charts (#821/#822/#823): 6-9 messy notes/patient with
+    3-4x cascading verbatim copy-forward (incl. pure copy-forward interim note), disjoint K_cur
+    at -7d, and randomized {0, 1, 2} trailing neutral admin/nursing notes defeating notes[-1]/[-2]."""
+    from oci.swarm_pipeline.phrase_adjustment import prepare_phrase_inputs
+
+    rng = np.random.default_rng(2026)
+    enc_fn = _make_bag_embed_fn(("progression", "refractory", "enlarging"), ("remission", "responding", "resolved"))
+
+    shell_sents = [
+        "Administrative intake summary confirmed demographic contact preferences and schedule.",
+        "Standard clinic checklist reviewed without clerical holds or scheduling conflicts.",
+        "Archival visit registry verified routine supportive logistics for outpatient care.",
+        "General communication preferences and routine clinic reminders documented today.",
+    ]
+    interim_neutral = [
+        "Routine outpatient infusion center check completed smoothly with standard observation.",
+        "Scheduling desk updated upcoming appointment calendar and transportation voucher.",
+        "Clinic triage call confirmed routine supply refill request processed normally.",
+    ]
+    footer_sents = [
+        "Standard closing instructions provided regarding routine phone hours and office location.",
+        "Electronic signature verified and routine after-visit handout delivered at departure.",
+    ]
+
+    hists: list[PatientHistory] = []
+    y_cur: list[int] = []
+    v_early_all: list[float] = []
+    v_recent_all: list[float] = []
+    for i in range(48):
+        z_s = (i // 2) % 2
+        z_c = i % 2
+        n_trail = i % 3  # randomized {0, 1, 2} trailing neutral notes independent of (z_s, z_c)!
+        v_e = round(10.0 + float(rng.uniform(0.0, 5.0)), 1)
+        v_r = round(25.0 + float(z_c) * 15.0 + float(rng.uniform(-1.0, 1.0)), 1)
+        v_early_all.append(v_e)
+        v_recent_all.append(v_r)
+
+        k_stale = (
+            (
+                f"Baseline assessment documented progression with refractory enlarging lesions and analyte {v_e:.1f} mg/L. "
+                "Earlier evaluation noted persistent refractory progression requiring closer review."
+            )
+            if z_s == 1
+            else (
+                f"Baseline assessment documented remission with responding resolved lesions and analyte {v_e:.1f} mg/L. "
+                "Earlier evaluation noted durable responding remission on prior review."
+            )
+        )
+        # Disjoint K_cur phrasing even when z_c == z_s (PG-9 #2!)
+        k_cur = (
+            (
+                f"Today interval restaging revealed new progression and enlarging refractory burden with analyte {v_r:.1f} mg/L. "
+                "Current visit confirms active enlarging progression despite ongoing management."
+            )
+            if z_c == 1
+            else (
+                f"Today interval restaging revealed clear remission and resolved responding status with analyte {v_r:.1f} mg/L. "
+                "Current visit confirms ongoing responding remission with stable interval findings."
+            )
+        )
+
+        v1_txt = " ".join(shell_sents * 3) + " " + k_stale + " " + " ".join(footer_sents * 2)
+        notes = [
+            PatientNote(day=-150.0, note_type="clinic", text=v1_txt),
+            PatientNote(day=-120.0, note_type="nursing", text=" ".join(interim_neutral) + f" Routine log entry {i}a."),
+            # Pure 100% verbatim copy-forward interim note (zero new sentences!)
+            PatientNote(day=-90.0, note_type="clinic", text=v1_txt),
+            PatientNote(day=-60.0, note_type="clinic", text=v1_txt + f" Interim neutral note {i}b without clinical change."),
+            PatientNote(day=-35.0, note_type="infusion", text=" ".join(interim_neutral) + f" Routine log entry {i}c."),
+            PatientNote(
+                day=-7.0,
+                note_type="clinic",
+                text=" ".join(shell_sents * 3) + " " + k_stale + " " + " ".join(shell_sents * 2) + " " + k_cur + " " + " ".join(footer_sents * 3),
+            ),
+        ]
+        if n_trail >= 1:
+            notes.append(PatientNote(day=-3.0, note_type="nursing", text=" ".join(interim_neutral) + f" Trailing neutral note {i}d."))
+        if n_trail >= 2:
+            notes.append(PatientNote(day=-1.0, note_type="admin", text=" ".join(footer_sents * 2) + f" Trailing scheduling check {i}e."))
+        hists.append(PatientHistory(notes=tuple(notes)))
+        y_cur.append(z_c)
+
+    y_arr = np.asarray(y_cur, dtype=np.int64)
+
+    # 1. Pure copy-forward interim note (-90d) MUST be omitted (never restored!) and exact numeric delta recovered
+    for idx_chk in (0, 1, 2, 5):
+        h0 = hists[idx_chk]
+        stripped = strip_copy_forward_blocks_for_numeric([(n.day, n.text) for n in h0.notes])
+        days_out = [round(d, 1) for d, _ in stripped]
+        assert -90.0 not in days_out, f"Pure copy-forward interim note (-90d) should be stripped, got {days_out}"
+        ms = parse_patient_numeric_mentions(h0)
+        conc = [m for m in ms if m.unit_family == "mass_conc"]
+        by_d = {round(m.note_day, 1): m.value for m in conc}
+        assert set(by_d.keys()) == {-150.0, -7.0}, f"Expected exact (-150d, -7d) series, got {by_d}"
+        assert abs(by_d[-150.0] - v_early_all[idx_chk] * 1e-4) < 1e-7
+        assert abs(by_d[-7.0] - v_recent_all[idx_chk] * 1e-4) < 1e-7
+
+    # 2. Neural embedder (dedup + tau_nov=30d + positional chunk pooling) recovers Z_cur cleanly despite {0,1,2} trailing neutral notes
+    emb = FrozenClinicalNoteEmbedder(
+        encode_fn=enc_fn,
+        encode_fn_id="test_multi6_9",
+        novel_svd_dim=4,
+        enable_positional_chunk_pooling=True,
+        use_copy_forward_dedup=True,
+        use_global_cache=False,
+    )
+    bf_tr = emb.fit_transform(hists[:32])
+    bf_va = emb.transform(hists[32:])
+    clf = LogisticRegression(C=2.0, max_iter=500).fit(bf_tr.concat(), y_arr[:32])
+    auc_neural = roc_auc_score(y_arr[32:], clf.predict_proba(bf_va.concat())[:, 1])
+    assert auc_neural >= 0.95, f"Expected neural multi-note AUROC >= 0.95 despite trailing neutral notes, got {auc_neural:.3f}"
+
+    # 3. Exact 0.0 HG9-LD4 invariances: note permutation + same-day & cross-day pure-copy-forward bursts + query-batch indep
+    h_base = hists[2]  # has 2 trailing neutral notes (8 notes total)
+    h_perm = PatientHistory(notes=tuple(reversed(h_base.notes)))
+    h_burst = PatientHistory(
+        notes=h_base.notes
+        + (
+            h_base.notes[0],  # same-day duplicate of Visit 1 (-150d)
+            h_base.notes[5],  # same-day duplicate of -7d note
+            PatientNote(day=-45.0, note_type="clinic", text=h_base.notes[0].text),  # cross-day pure copy-forward burst!
+        )
+    )
+    b_base = emb.embed_histories([h_base])
+    b_perm = emb.embed_histories([h_perm])
+    b_burst = emb.embed_histories([h_burst])
+    assert b_base.novel_embeds is not None and b_perm.novel_embeds is not None and b_burst.novel_embeds is not None
+    assert float(np.max(np.abs(b_base.novel_embeds - b_perm.novel_embeds))) == 0.0
+    assert float(np.max(np.abs(b_base.novel_embeds - b_burst.novel_embeds))) == 0.0
+    assert b_base.chunk_late_embeds is not None and b_perm.chunk_late_embeds is not None
+    assert float(np.max(np.abs(b_base.chunk_late_embeds - b_perm.chunk_late_embeds))) == 0.0
+    assert float(np.max(np.abs(b_base.chunk_intra_drift_embeds - b_perm.chunk_intra_drift_embeds))) == 0.0
+    # Query-batch independence (exact 0.0)
+    bf_va1 = emb.transform(hists[32:33])
+    assert float(np.max(np.abs(bf_va.concat()[:1] - bf_va1.concat()))) == 0.0
+
+    # 4. Sentence-set recency weights (tau=30d) + featurizer_v2 recency-weighted M_novel + phrase_adjustment novel view
+    study_m = FactualStudy(
+        study_id="test_multi6_9",
+        outcome_type="binary",
+        modality="multimodal",
+        A_ctx=np.array([i % 2 for i in range(32)], dtype=np.int64),
+        Y_ctx=y_arr[:32].astype(np.float64),
+        n_q=16,
+        X_manual_ctx=np.zeros((32, 1), dtype=np.float64),
+        X_manual_q=np.zeros((16, 1), dtype=np.float64),
+        histories_ctx=tuple(hists[:32]),
+        histories_q=tuple(hists[32:]),
+    )
+    scache = prepare_sentence_set_cache(study_m, emb)
+    assert scache.active and scache.ctx is not None and scache.ctx.pat_novel_weights is not None
+    Z_s_tr, Z_s_evs, s_names = fit_transform_sentence_set_blocks(scache.ctx, [scache.q])
+    assert any(nm.startswith("tset_nov__") for nm in s_names)
+    assert any(nm.startswith("tset_late__") for nm in s_names)
+    clf_s = LogisticRegression(C=2.0, max_iter=500).fit(Z_s_tr, y_arr[:32])
+    auc_set = roc_auc_score(y_arr[32:], clf_s.predict_proba(Z_s_evs[0])[:, 1])
+    assert auc_set >= 0.95, f"Expected recency-weighted sentence-set AUROC >= 0.95, got {auc_set:.3f}"
+
+    pi_base = prepare_phrase_inputs([h_base], None)
+    pi_perm = prepare_phrase_inputs([h_perm], None)
+    assert pi_base.rows[0].novel == pi_perm.rows[0].novel
+    assert len(pi_base.rows[0].novel) > 0  # captures -7d K_cur even with 2 trailing neutral notes at -3d/-1d!
+    assert any("enlarging" in s or "resolved" in s or "responding" in s or "progression" in s for s in pi_base.rows[0].novel)
+    assert pi_base.rows[0].series == pi_perm.rows[0].series
+
+    f2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+    f2_tr = f2.fit_transform(study_m.X_manual_ctx, study_m.histories_ctx)
+    f2_q = f2.transform(study_m.X_manual_q, study_m.histories_q)
+    clf_f2 = LogisticRegression(C=2.0, max_iter=500).fit(f2_tr.blocks["text_temporal"], y_arr[:32])
+    auc_f2 = roc_auc_score(y_arr[32:], clf_f2.predict_proba(f2_q.blocks["text_temporal"])[:, 1])
+    assert auc_f2 >= 0.95, f"Expected featurizer_v2 recency-weighted M_novel AUROC >= 0.95, got {auc_f2:.3f}"
