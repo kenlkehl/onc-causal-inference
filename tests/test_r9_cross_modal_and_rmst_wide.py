@@ -9,6 +9,8 @@ from scipy.special import expit
 from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
 from oci.swarm_pipeline.round3_components import (
     _build_multipool_cross_modal_riesz_blocks,
+    _canonical_physical_arm_directions,
+    _cross_modal_num_uncertainty_bound,
     fit_calibrated_riesz_sl_arm,
 )
 from oci.swarm_pipeline.schema import FactualStudy, PatientEncounter, PatientHistory
@@ -821,3 +823,144 @@ def test_p1_f01_crossfit_null_calibration_and_p1_d08_reversal_symmetry() -> None
         assert n_fired <= 8, (
             f"P1-F01 null inflation on d={d_tied}: fired {n_fired}/{n_trials} (expected ~1-2%, <= 8)"
         )
+
+
+def test_p1_d08_m1i_canonical_physical_arm_and_32768row_fixture() -> None:
+    """M1i P1-D08 mandatory regression fixtures (Astra #1h):
+    1. Canonical physical-arm orientation A_phys[i] = 1{A_tr[i] != A_tr[0]} with propensity
+       fitted directly on A_phys yields EXACT 0.0 ULP swap invariance on both the 128-row
+       fixture (Q = 6.97125567322) AND Astra #1h's extreme-conditioning 32,768-row fixture
+       (sigma_r = 1.203e-4 right at chi2.isf(0.01, 1) = 6.634896601021217).
+    2. Conditioning-aware uncertainty bound Delta_num(Q_B) strictly covers the externally
+       complemented fl(1 - e_hat) straddle on the 32,768-row fixture (~8.61e-8 vs ~2.14e-10).
+    3. End-to-end UnifiedCausalPipelineV35(use_cross_modal_riesz=True) is swap-symmetric
+       when A[0] == 0 vs A_sw[0] == 1.
+    """
+    from scipy import stats as sp_stats
+
+    grid = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], dtype=np.float64)
+    pools_ab = [("tab", 0, 2), ("ts", 2, 3)]
+    q_crit_1 = float(sp_stats.chi2.isf(0.01, df=1))
+
+    # 1. Exact 128-row fixture: verify exact Q = 6.97125567322 and 0.0 ULP under canonical orientation
+    XYZ_128 = np.vstack([grid] * 16)
+    g128 = XYZ_128[:, 0] * XYZ_128[:, 1] * XYZ_128[:, 2]
+    A_128 = (XYZ_128[:, 0] + 1.0) / 2.0
+    e_128 = 0.4 + 0.12 * g128
+    dirs_128 = _canonical_physical_arm_directions(A_128, e_128)
+    assert dirs_128 is not None and dirs_128[3] is not None
+    q_128 = float(len(g128)) * float(np.dot(g128 / np.linalg.norm(g128), dirs_128[3]) ** 2)
+    assert abs(q_128 - 6.97125567322) < 1e-9, f"Expected Q=6.97125567322, got {q_128}"
+    A_phys_128_a = (A_128 != A_128[0]).astype(np.float64)
+    A_phys_128_b = ((1.0 - A_128) != (1.0 - A_128)[0]).astype(np.float64)
+    assert np.array_equal(A_phys_128_a, A_phys_128_b)
+    _, _, nf_128a, zb_128a, zeb_128a, nb_128a = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_ab, None, None, A_128, e_tr=e_128,
+        t_phys_tr=A_phys_128_a, e_phys_tr=e_128,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    _, _, nf_128b, zb_128b, zeb_128b, nb_128b = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_ab, None, None, 1.0 - A_128, e_tr=1.0 - e_128,
+        t_phys_tr=A_phys_128_b, e_phys_tr=e_128,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_128a == nf_128b == 1 and nb_128a == nb_128b == 1
+    assert np.array_equal(zb_128a, zb_128b) and np.array_equal(zeb_128a, zeb_128b)
+
+    # 2. Exact Astra #1h 32,768-row extreme-conditioning reversal fixture
+    XYZ_32k = np.vstack([grid] * 4096)  # (32768, 3)
+    x, y, z = XYZ_32k[:, 0], XYZ_32k[:, 1], XYZ_32k[:, 2]
+    g_32k = x * y * z
+    g_unit = g_32k / float(np.linalg.norm(g_32k))
+    A_32k = (x + 1.0) / 2.0
+    e_32k = A_32k - 0.00012031 * x * (1.0 + 0.014231021826119149 * y * z)
+
+    # (2a) End-to-end canonical physical-arm orientation: fit e_phys directly on A_phys (zero 1-e complement!)
+    def _fit_e_phys_direct(A_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        a_p = (A_in != A_in[0]).astype(np.float64)
+        # Physical x-sign is uniquely determined by a_p (identical for A and 1-A!)
+        x_p = 2.0 * a_p - 1.0
+        e_p = a_p - 0.00012031 * x_p * (1.0 + 0.014231021826119149 * y * z)
+        return a_p, e_p
+
+    ap_orig, ep_orig = _fit_e_phys_direct(A_32k)
+    ap_rev, ep_rev = _fit_e_phys_direct(1.0 - A_32k)
+    assert np.array_equal(ap_orig, ap_rev) and np.array_equal(ep_orig, ep_rev)
+
+    d_orig = _canonical_physical_arm_directions(A_32k, e_32k, t_phys_tr=ap_orig, e_phys_tr=ep_orig)
+    d_rev = _canonical_physical_arm_directions(1.0 - A_32k, 1.0 - e_32k, t_phys_tr=ap_rev, e_phys_tr=ep_rev)
+    assert d_orig is not None and d_rev is not None and d_orig[3] is not None and d_rev[3] is not None
+    assert np.array_equal(d_orig[1], d_rev[1]) and np.array_equal(d_orig[3], d_rev[3])
+    q_phys_orig = float(len(g_32k)) * float(np.dot(g_unit, d_orig[3]) ** 2)
+    q_phys_rev = float(len(g_32k)) * float(np.dot(g_unit, d_rev[3]) ** 2)
+    assert q_phys_orig == q_phys_rev  # exact 0.0 ULP!
+
+    _, _, nf_32a, zb_32a, zeb_32a, nb_32a = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_32k, grid, pools_ab, None, None, A_32k, e_tr=e_32k,
+        t_phys_tr=ap_orig, e_phys_tr=ep_orig,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    _, _, nf_32b, zb_32b, zeb_32b, nb_32b = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_32k, grid, pools_ab, None, None, 1.0 - A_32k, e_tr=1.0 - e_32k,
+        t_phys_tr=ap_rev, e_phys_tr=ep_rev,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_32a == nf_32b and nb_32a == nb_32b
+    assert np.array_equal(zb_32a, zb_32b) and np.array_equal(zeb_32a, zeb_32b)
+
+    # (2b) Standalone externally complemented fl(1.0 - e_32k) falls strictly inside Delta_num(Q_B)
+    d_ext_o = _canonical_physical_arm_directions(A_32k, e_32k)
+    d_ext_r = _canonical_physical_arm_directions(1.0 - A_32k, 1.0 - e_32k)
+    assert d_ext_o is not None and d_ext_r is not None
+    assert d_ext_o[2] is not None and d_ext_o[3] is not None and d_ext_r[3] is not None
+    q_ext_o = float(len(g_32k)) * float(np.dot(g_unit, d_ext_o[3]) ** 2)
+    q_ext_r = float(len(g_32k)) * float(np.dot(g_unit, d_ext_r[3]) ** 2)
+    sigma_r = float(np.std(d_ext_o[2]))
+    assert abs(sigma_r - 0.0001203221821) < 1e-11
+    delta_num = _cross_modal_num_uncertainty_bound(q_ext_o, len(g_32k), sigma_r, kappa_perp=1.0)
+    assert 8.0e-8 <= delta_num <= 9.2e-8, f"Expected Delta_num ~8.61e-8, got {delta_num}"
+    assert abs(q_ext_o - q_crit_1) < delta_num and abs(q_ext_r - q_crit_1) < delta_num
+    assert abs(q_ext_o - q_ext_r) < delta_num
+
+    # 3. End-to-end UnifiedCausalPipelineV35(use_cross_modal_riesz=True) swap symmetry
+    rng = np.random.default_rng(20260908)
+    n_c, n_q = 120, 24
+    X_c = rng.normal(size=(n_c, 6))
+    X_q = rng.normal(size=(n_q, 6))
+    A_c = (rng.uniform(size=n_c) < expit(0.7 * X_c[:, 0] * X_c[:, 3])).astype(np.int64)
+    A_c[0] = 0  # guarantee A[0] == 0 vs A_sw[0] == 1 so flip_prop_phys differs!
+    Y_c = 1.0 + 0.6 * X_c[:, 0] + (0.8 + 0.5 * X_c[:, 1]) * A_c + rng.normal(scale=0.4, size=n_c)
+    st_a = FactualStudy(
+        study_id="p1_d08_swap_a",
+        modality="tabular_only",
+        outcome_type="continuous",
+        X_manual_ctx=X_c,
+        X_manual_q=X_q,
+        A_ctx=A_c.astype(np.int8),
+        Y_ctx=Y_c,
+        n_q=n_q,
+    )
+    st_b = FactualStudy(
+        study_id="p1_d08_swap_b",
+        modality="tabular_only",
+        outcome_type="continuous",
+        X_manual_ctx=X_c,
+        X_manual_q=X_q,
+        A_ctx=(1 - A_c).astype(np.int8),
+        Y_ctx=Y_c,
+        n_q=n_q,
+    )
+    est_kw = dict(
+        use_cross_modal_riesz=True,
+        use_neural_text=False,
+        use_neural_mil=False,
+        n_folds=2,
+        n_fold_jobs=1,
+        neural_device="cpu",
+    )
+    p_a = UnifiedCausalPipelineV35(**est_kw).fit_predict(st_a, seed=42)
+    p_b = UnifiedCausalPipelineV35(**est_kw).fit_predict(st_b, seed=42)
+    assert abs(float(p_a.ate) + float(p_b.ate)) < 1e-9, f"Swap ATE mismatch: {p_a.ate} vs {p_b.ate}"
+    assert float(np.max(np.abs(np.asarray(p_a.cate) + np.asarray(p_b.cate)))) < 1e-9
+    assert float(np.max(np.abs(np.asarray(p_a.mu0) - np.asarray(p_b.mu1)))) < 1e-9
+    assert float(np.max(np.abs(np.asarray(p_a.mu1) - np.asarray(p_b.mu0)))) < 1e-9

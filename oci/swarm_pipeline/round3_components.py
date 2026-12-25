@@ -1414,6 +1414,79 @@ def _fallback_canonical_col_keys(X: np.ndarray) -> list[tuple[float, ...]]:
     ]
 
 
+def _cross_modal_num_uncertainty_bound(
+    q_stat: float,
+    n_tr: int,
+    sigma_r: float | None,
+    kappa_perp: float = 1.0,
+) -> float:
+    """Conditioning-aware float64 uncertainty bound Delta_num(Q_B) for externally rounded 1-e inputs (P1-D08)."""
+    eps_f64 = float(np.finfo(np.float64).eps)
+    q_pos = max(float(q_stat), 1.0)
+    k_pos = max(float(kappa_perp), 1.0)
+    inv_sr = (
+        math.sqrt(float(max(int(n_tr), 1)) * q_pos) / float(sigma_r)
+        if (sigma_r is not None and math.isfinite(float(sigma_r)) and float(sigma_r) > 0.0)
+        else 0.0
+    )
+    return 100.0 * eps_f64 * (inv_sr + k_pos * q_pos)
+
+
+def _canonical_physical_arm_directions(
+    t_tr: np.ndarray,
+    e_tr: np.ndarray | None,
+    *,
+    t_phys_tr: np.ndarray | None = None,
+    e_phys_tr: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None] | None:
+    """Canonical physical-arm orientation A_phys[i] = 1{A_tr[i] != A_tr[0]} & scaled residual guard (P1-D08).
+
+    When ``(t_phys_tr, e_phys_tr)`` are passed from a pipeline that fitted propensity directly on
+    ``A_phys``, both ``t_u`` and ``r_u`` are bit-for-bit identical (0.0 ULP) under ``A <-> 1 - A``
+    regardless of residual conditioning or critical-value proximity. When invoked standalone with
+    raw ``(t_tr, e_tr)``, maps to ``A_phys`` and ``e_phys = e_tr if t_tr[0] == 0 else 1 - e_tr``
+    before computing ``r_raw = (A_phys - 0.5) - (e_phys - 0.5)``.
+    """
+    t_raw = np.asarray(t_tr, dtype=np.float64)
+    n_t = int(t_raw.size)
+    if n_t == 0:
+        return None
+    if t_phys_tr is not None:
+        t_arr = np.asarray(t_phys_tr, dtype=np.float64)
+        flip_phys = False
+        use_direct_e_phys = e_phys_tr is not None
+    elif bool(np.all((t_raw == 0.0) | (t_raw == 1.0))):
+        flip_phys = bool(float(t_raw[0]) > 0.5)
+        t_arr = (t_raw != t_raw[0]).astype(np.float64)
+        use_direct_e_phys = False
+    else:
+        flip_phys = False
+        t_arr = t_raw
+        use_direct_e_phys = False
+
+    tc = t_arr - float(np.mean(t_arr))
+    tn = float(np.linalg.norm(tc))
+    if not math.isfinite(tn) or tn < 1e-12:
+        return None
+    t_u = tc / tn
+
+    res_arr: np.ndarray | None = None
+    r_u: np.ndarray | None = None
+    e_src = e_phys_tr if use_direct_e_phys else e_tr
+    if e_src is not None:
+        e_arr = np.asarray(e_src, dtype=np.float64)
+        if e_arr.shape == t_arr.shape and np.all(np.isfinite(e_arr)):
+            e_phys = (1.0 - e_arr) if (flip_phys and not use_direct_e_phys) else e_arr
+            if float(np.std(e_phys)) > 1e-8:
+                res = (t_arr - 0.5) - (e_phys - 0.5)
+                rc = res - float(np.mean(res))
+                rn = float(np.linalg.norm(rc))
+                if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
+                    res_arr = res
+                    r_u = rc / rn
+    return t_arr, t_u, res_arr, r_u
+
+
 def _build_cross_modal_riesz_blocks(
     X_tr: np.ndarray,
     X_ev: np.ndarray,
@@ -1422,6 +1495,8 @@ def _build_cross_modal_riesz_blocks(
     t_tr: np.ndarray,
     *,
     e_tr: np.ndarray | None = None,
+    t_phys_tr: np.ndarray | None = None,
+    e_phys_tr: np.ndarray | None = None,
     marg_scores_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     canonical_keys_fn: Callable[[np.ndarray], list[tuple[float, ...]]] | None = None,
     max_sent_axes: int = 8,
@@ -1485,24 +1560,10 @@ def _build_cross_modal_riesz_blocks(
     St_t = np.where(np.isfinite(st_tr[:, :r_s]), np.asarray(st_tr[:, :r_s], dtype=np.float64), 0.0)
     St_e = np.where(np.isfinite(st_ev[:, :r_s]), np.asarray(st_ev[:, :r_s], dtype=np.float64), 0.0)
 
-    t_arr = np.asarray(t_tr, dtype=np.float64)
-    tc = t_arr - float(np.mean(t_arr))
-    tn = float(np.linalg.norm(tc))
-    if not math.isfinite(tn) or tn < 1e-12:
+    phys_dirs = _canonical_physical_arm_directions(t_tr, e_tr, t_phys_tr=t_phys_tr, e_phys_tr=e_phys_tr)
+    if phys_dirs is None:
         return empty_res
-    t_u = tc / tn
-
-    res_arr: np.ndarray | None = None
-    r_u: np.ndarray | None = None
-    if e_tr is not None:
-        e_arr = np.asarray(e_tr, dtype=np.float64)
-        if np.all(np.isfinite(e_arr)) and float(np.std(e_arr)) > 1e-8:
-            res = (t_arr - 0.5) - (e_arr - 0.5)
-            rc = res - float(np.mean(res))
-            rn = float(np.linalg.norm(rc))
-            if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
-                res_arr = res
-                r_u = rc / rn
+    t_arr, t_u, res_arr, r_u = phys_dirs
 
     ckeys = canonical_keys_fn(Zx_t) if canonical_keys_fn is not None else _fallback_canonical_col_keys(Zx_t)
 
@@ -1645,6 +1706,8 @@ def _build_multipool_cross_modal_riesz_blocks(
     t_tr: np.ndarray,
     *,
     e_tr: np.ndarray | None = None,
+    t_phys_tr: np.ndarray | None = None,
+    e_phys_tr: np.ndarray | None = None,
     marg_scores_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     canonical_keys_fn: Callable[[np.ndarray], list[tuple[float, ...]]] | None = None,
     max_pool_axes: int = 10,
@@ -1667,24 +1730,10 @@ def _build_multipool_cross_modal_riesz_blocks(
     if n_t < 8:
         return empty_res
 
-    t_arr = np.asarray(t_tr, dtype=np.float64)
-    tc = t_arr - float(np.mean(t_arr))
-    tn = float(np.linalg.norm(tc))
-    if not math.isfinite(tn) or tn < 1e-12:
+    phys_dirs = _canonical_physical_arm_directions(t_tr, e_tr, t_phys_tr=t_phys_tr, e_phys_tr=e_phys_tr)
+    if phys_dirs is None:
         return empty_res
-    t_u = tc / tn
-
-    res_arr: np.ndarray | None = None
-    r_u: np.ndarray | None = None
-    if e_tr is not None:
-        e_arr = np.asarray(e_tr, dtype=np.float64)
-        if np.all(np.isfinite(e_arr)) and float(np.std(e_arr)) > 1e-8:
-            res = (t_arr - 0.5) - (e_arr - 0.5)
-            rc = res - float(np.mean(res))
-            rn = float(np.linalg.norm(rc))
-            if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
-                res_arr = res
-                r_u = rc / rn
+    t_arr, t_u, res_arr, r_u = phys_dirs
 
     def _prep_pool_raw(
         mat_t: np.ndarray, mat_e: np.ndarray, *, already_scaled: bool = False
@@ -2476,13 +2525,14 @@ def _build_multipool_cross_modal_riesz_blocks(
 
     # Rotation-safe group-chi2 degree-2 cross-pool interactions for complete tied eigenspaces
     # (2 <= dim <= 20: tied x scalar & tied x tied) and large tied eigenspaces (dim > 20, P1-D08).
-    # Each entry: (p_val, q_stat, tie_key, payload, scalar_parents, tied_parents)
+    # Each entry: (p_val_raw, q_stat_raw, df_test, tie_key, payload, scalar_parents, tied_parents)
     tied_d2_hits: list[
         tuple[
             float,
             float,
+            int,
             tuple[Any, ...],
-            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+            tuple[Any, ...],
             list[tuple[int, int]],
             list[tuple[int, int]],
         ]
@@ -2511,10 +2561,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                     if res_b is None:
                         continue
                     n_valid_tied_d2 += 1
-                    q_st, p_vl, _, pay = res_b
+                    q_st, p_vl, df_t, pay = res_b
                     if p_vl <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_vl, 14), round(q_st, 7), ("D2_ts", (pa, pb), (bi, jb), sv_ka, keys_b[jb]), pay, [(pb, jb)], [(pa, bi)])
+                            (p_vl, q_st, df_t, ("D2_ts", (pa, pb), (bi, jb), sv_ka, keys_b[jb]), pay, [(pb, jb)], [(pa, bi)])
                         )
             for pb in range(pa + 1, n_pools):
                 for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
@@ -2528,10 +2578,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                         if res_bb is None:
                             continue
                         n_valid_tied_d2 += 1
-                        q_st, p_vl, _, pay = res_bb
+                        q_st, p_vl, df_t, pay = res_bb
                         if p_vl <= 0.05:
                             tied_d2_hits.append(
-                                (round(p_vl, 14), round(q_st, 7), ("D2_tt", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
+                                (p_vl, q_st, df_t, ("D2_tt", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
                             )
                     else:
                         # Cross-fitted O(d_a) x O(d_b) 1D bilinear fallback when d_a * d_b > 25 (P1-F01)
@@ -2547,10 +2597,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                         if res_fb is None:
                             continue
                         n_valid_tied_d2 += 1
-                        q_st, p_vl, _, pay = res_fb
+                        q_st, p_vl, df_t, pay = res_fb
                         if p_vl <= 0.05:
                             tied_d2_hits.append(
-                                (round(p_vl, 14), round(q_st, 7), ("D2_tt_cf", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
+                                (p_vl, q_st, df_t, ("D2_tt_cf", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
                             )
 
         for li, (U_tb, Vt_tb, sv_mid, zt_c_a, ze_c_a) in enumerate(pool_large_tied[pa]):
@@ -2578,10 +2628,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                     if res_lt is None:
                         continue
                     n_valid_tied_d2 += 1
-                    q_lt, p_lt, _, pay_lt = res_lt
+                    q_lt, p_lt, df_lt, pay_lt = res_lt
                     if p_lt <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_lt, 14), round(q_lt, 7), ("D2_ls", (pa, pb), (li, jb), round(sv_mid, 5), keys_b[jb]), pay_lt, [(pb, jb)], [])
+                            (p_lt, q_lt, df_lt, ("D2_ls", (pa, pb), (li, jb), round(sv_mid, 5), keys_b[jb]), pay_lt, [(pb, jb)], [])
                         )
                 for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
                     res_ltb = _crossfit_adaptive_1d_projector(
@@ -2596,10 +2646,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                     if res_ltb is None:
                         continue
                     n_valid_tied_d2 += 1
-                    q_ltb, p_ltb, _, pay_ltb = res_ltb
+                    q_ltb, p_ltb, df_ltb, pay_ltb = res_ltb
                     if p_ltb <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_ltb, 14), round(q_ltb, 7), ("D2_bi", (pa, pb), (li, bj), round(sv_mid, 5), sv_kb), pay_ltb, [], [(pb, bj)])
+                            (p_ltb, q_ltb, df_ltb, ("D2_bi", (pa, pb), (li, bj), round(sv_mid, 5), sv_kb), pay_ltb, [], [(pb, bj)])
                         )
             for pb in range(pa + 1, n_pools):
                 for lj, (U_tb_b, Vt_tb_b, sv_mid_b, zt_c_b, ze_c_b) in enumerate(pool_large_tied[pb]):
@@ -2617,10 +2667,10 @@ def _build_multipool_cross_modal_riesz_blocks(
                     if res_lt2 is None:
                         continue
                     n_valid_tied_d2 += 1
-                    q_lt2, p_lt2, _, pay_lt2 = res_lt2
+                    q_lt2, p_lt2, df_lt2, pay_lt2 = res_lt2
                     if p_lt2 <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_lt2, 14), round(q_lt2, 7), ("D2_bi_ll", (pa, pb), (li, lj), round(sv_mid, 5), round(sv_mid_b, 5)), pay_lt2, [], [])
+                            (p_lt2, q_lt2, df_lt2, ("D2_bi_ll", (pa, pb), (li, lj), round(sv_mid, 5), round(sv_mid_b, 5)), pay_lt2, [], [])
                         )
 
     # Strictly (X, A)-only complete rotation-invariant cross-modal degree-3 cubic route (P1-D08):
@@ -2878,11 +2928,11 @@ def _build_multipool_cross_modal_riesz_blocks(
                 chi2 = np.maximum(chi2, float(n_t) * (r2 * r2))
             for pos_a in np.flatnonzero(valid):
                 ja_i = idx_a_sub[int(pos_a)]
-                sc_r = round(float(chi2[int(pos_a)]), 7)
-                if math.isfinite(sc_r) and sc_r >= 6.63:
+                sc_raw = float(chi2[int(pos_a)])
+                if math.isfinite(sc_raw) and sc_raw >= 6.63:
                     ka, kb, kc = keys_a_p[ja_i], key_b, key_c
                     tkey = tuple(sorted((ka, kb, kc)))
-                    all_scalar_triples.append((sc_r, (tkey[0], tkey[1], tkey[2]), pa_i, ja_i, pb_i, jb_i, pc_i, jc_i))
+                    all_scalar_triples.append((sc_raw, (tkey[0], tkey[1], tkey[2]), pa_i, ja_i, pb_i, jb_i, pc_i, jc_i))
 
         def _eval_3way_block_tensor(
             pa_i: int,
@@ -2917,8 +2967,8 @@ def _build_multipool_cross_modal_riesz_blocks(
             if p_vl <= 0.05:
                 all_block_cubics.append(
                     (
-                        round(p_vl, 14),
-                        round(q_st, 7),
+                        p_vl,
+                        q_st,
                         df_t,
                         (tag, (pa_i, pb_i, pc_i), (ua[1], ub[1], uc[1]), ka, kb, kc),
                         pay,
@@ -2992,8 +3042,8 @@ def _build_multipool_cross_modal_riesz_blocks(
                             if p_vl <= 0.05:
                                 all_block_cubics.append(
                                     (
-                                        round(p_vl, 14),
-                                        round(q_st, 7),
+                                        p_vl,
+                                        q_st,
                                         df_t,
                                         ("T2a", (pa, pb), (bi_a, ub[1]), sv_ka, kb),
                                         pay,
@@ -3037,8 +3087,8 @@ def _build_multipool_cross_modal_riesz_blocks(
                             if p_vl <= 0.05:
                                 all_block_cubics.append(
                                     (
-                                        round(p_vl, 14),
-                                        round(q_st, 7),
+                                        p_vl,
+                                        q_st,
                                         df_t,
                                         ("D3_cf", (pa, pb), (ua[1], ub[1]), sv_ka, kb),
                                         pay,
@@ -3103,24 +3153,36 @@ def _build_multipool_cross_modal_riesz_blocks(
     focused_pairs = [item for item in all_pairs if item[0] >= thr_univ or (item[2] and item[0] >= 2.71)][: int(max_cross)]
     broad_pairs = all_pairs[: int(max_cross)]
 
-    # Unified exact FWER=0.01 Bonferroni cutoff across ALL valid degree-3 blocks (M_blocks)
+    # Unified exact FWER=0.01 Bonferroni cutoff across ALL valid degree-3 blocks (M_blocks):
+    # strict unrounded IEEE-754 Q_B > q_crit for admission; deterministic near-tie total order
+    # (round(p_val, 14), -round(Q_B, 7), injective_block_tie_key) for ranking (P1-D08).
     m_blocks_cub = float(max(n_valid_cubic_blocks, 1))
     thr_3way_df1 = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=1))
     passing_cubics: list[tuple[float, float, int, tuple[Any, ...], str, Any]] = []
-    for sc_r, tkey, pa, ja, pb, jb, pc, jc in all_scalar_triples:
-        if sc_r > thr_3way_df1:
-            pv = round(float(sp_stats.chi2.sf(sc_r, df=1)), 14)
-            passing_cubics.append((pv, -sc_r, 1, (0, tkey, pa, ja, pb, jb, pc, jc), "scalar", (pa, ja, pb, jb, pc, jc)))
+    for sc_raw, tkey, pa, ja, pb, jb, pc, jc in all_scalar_triples:
+        if sc_raw > thr_3way_df1:
+            pv = round(float(sp_stats.chi2.sf(sc_raw, df=1)), 14)
+            passing_cubics.append(
+                (pv, -round(sc_raw, 7), 1, ("T1_s", tkey, pa, ja, pb, jb, pc, jc), "scalar", (pa, ja, pb, jb, pc, jc))
+            )
     for p_vl, q_st, df_t, tkey, pay, sc_pars, td_pars in all_block_cubics:
         thr_df = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=df_t))
         if q_st > thr_df:
-            passing_cubics.append((p_vl, -q_st, int(pay[1].shape[1]), (1, tkey), "block", (pay, sc_pars, td_pars)))
+            passing_cubics.append(
+                (round(p_vl, 14), -round(q_st, 7), int(pay[1].shape[1]), tkey, "block", (pay, sc_pars, td_pars))
+            )
     passing_cubics.sort(key=lambda item: (item[0], item[1], item[3]))
 
     # Exact Bonferroni cutoff for rotation-invariant degree-2 tied-eigenspace group interactions
-    p_bonf_d2 = 0.01 / float(max(n_valid_tied_d2, 1))
-    tied_d2_hits.sort(key=lambda item: (item[0], -item[1], item[2]))
-    focused_tied_d2 = [item for item in tied_d2_hits if item[0] <= p_bonf_d2][:4]
+    m_blocks_d2 = float(max(n_valid_tied_d2, 1))
+    focused_tied_d2 = sorted(
+        (
+            (round(p_vl, 14), -round(q_st, 7), tkey, pay, sc_pars, td_pars)
+            for p_vl, q_st, df_t, tkey, pay, sc_pars, td_pars in tied_d2_hits
+            if q_st > float(sp_stats.chi2.isf(0.01 / m_blocks_d2, df=df_t))
+        ),
+        key=lambda item: (item[0], item[1], item[2]),
+    )[:4]
 
     def _build_orth_multi(
         pairs: Sequence[tuple[float, tuple[tuple[float, ...], tuple[float, ...]], bool, int, int, int, int]],
@@ -3336,6 +3398,10 @@ def fit_calibrated_riesz_sl_arm(
     include_cross_modal_interactions: bool = False,
     pool_slices: Sequence[tuple[str, int, int]] | None = None,
     pool_pair: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, list[tuple[str, int, int]]]] | None = None,
+    t_phys_tr: np.ndarray | None = None,
+    e_phys_tr_in: np.ndarray | None = None,
+    e_phys_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    sub_calibration_phys: Mapping[int, CalibrationFolds] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
     """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
 
@@ -3422,6 +3488,10 @@ def fit_calibrated_riesz_sl_arm(
         inner: CalibrationFolds | None = None,
         parent: np.ndarray | None = None,
         s_pool_slices: Sequence[tuple[str, int, int]] | None = None,
+        t_phys_s: np.ndarray | None = None,
+        e_phys_s: np.ndarray | None = None,
+        e_phys_sub_mj: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+        inner_phys: CalibrationFolds | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         ns = int(len(t_s))
         a_lo = 1.0 + max(float(eta_clip), 1e-4)
@@ -3514,6 +3584,16 @@ def fit_calibrated_riesz_sl_arm(
                     len({str(p_nm) for p_nm, s0, s1 in sub_pools if int(s1) > int(s0)}) >= 2
                     or (st_t is not None and st_t.shape[1] > 0 and len(sub_pools) >= 1)
                 )
+                t_phys_itr = t_phys_s[s_itr] if t_phys_s is not None else None
+                e_phys_itr_c: np.ndarray | None = None
+                if t_phys_itr is not None and e_phys_s is not None:
+                    if inner_phys is not None:
+                        e_phys_itr_raw = inner_phys.training[int(sm)]
+                    else:
+                        e_phys_itr_raw = _align_e_mj_to_indices(
+                            e_phys_sub_mj, int(sm), s_itr, e_phys_s[s_itr]
+                        )
+                    e_phys_itr_c = np.clip(np.asarray(e_phys_itr_raw, dtype=np.float64), eta_loss, 1.0 - eta_loss)
                 if use_multi_sub and sub_pools is not None:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_multipool_cross_modal_riesz_blocks(
                         x_fit,
@@ -3523,6 +3603,8 @@ def fit_calibrated_riesz_sl_arm(
                         st_v,
                         t_s[s_itr],
                         e_tr=e_s_itr_c,
+                        t_phys_tr=t_phys_itr,
+                        e_phys_tr=e_phys_itr_c,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
@@ -3534,6 +3616,8 @@ def fit_calibrated_riesz_sl_arm(
                         st_v,
                         t_s[s_itr],
                         e_tr=e_s_itr_c,
+                        t_phys_tr=t_phys_itr,
+                        e_phys_tr=e_phys_itr_c,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
@@ -3644,6 +3728,11 @@ def fit_calibrated_riesz_sl_arm(
                     len({str(p_nm) for p_nm, s0, s1 in s_pool_slices if int(s1) > int(s0)}) >= 2
                     or (st_tf is not None and st_tf.shape[1] > 0 and len(s_pool_slices) >= 1)
                 )
+                e_phys_sc = (
+                    np.clip(np.asarray(e_phys_s, dtype=np.float64), eta_loss, 1.0 - eta_loss)
+                    if (t_phys_s is not None and e_phys_s is not None)
+                    else None
+                )
                 if use_multi_f and s_pool_slices is not None:
                     Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_multipool_cross_modal_riesz_blocks(
                         X_s,
@@ -3653,6 +3742,8 @@ def fit_calibrated_riesz_sl_arm(
                         st_vf,
                         t_s,
                         e_tr=e_sc,
+                        t_phys_tr=t_phys_s,
+                        e_phys_tr=e_phys_sc,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
@@ -3664,6 +3755,8 @@ def fit_calibrated_riesz_sl_arm(
                         st_vf,
                         t_s,
                         e_tr=e_sc,
+                        t_phys_tr=t_phys_s,
+                        e_phys_tr=e_phys_sc,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
@@ -3697,6 +3790,7 @@ def fit_calibrated_riesz_sl_arm(
     alpha_va, w_sl = _fit_and_predict_split(
         X_tr_xa, X_va_xa, e_tr, e_arm_va, t_f, in_folds, sent_tr, sent_va, e_arm_mj_by_fold,
         eta_clip=eta_clip, s_pool_slices=pool_slices,
+        t_phys_s=t_phys_tr, e_phys_s=e_phys_tr_in, e_phys_sub_mj=e_phys_mj_by_fold,
     )
 
     # 2. Strictly I_m-free nested itr-only inner-OOF weights alpha_tr_in (Astra 6012fbcd §3.2 / A60-2):
@@ -3726,9 +3820,17 @@ def fit_calibrated_riesz_sl_arm(
         else:
             x_fit, x_eval = X_tr_xa[itr], X_tr_xa[iva]
             m_pools = pool_slices
+        t_phys_m = t_phys_tr[itr] if t_phys_tr is not None else None
+        e_phys_itr_m = (
+            _align_e_mj_to_indices(e_phys_mj_by_fold, int(m), itr, e_phys_tr_in[itr])
+            if (e_phys_tr_in is not None)
+            else None
+        )
+        inner_phys_m = sub_calibration_phys[int(m)] if sub_calibration_phys is not None else None
         al_iva_m, _ = _fit_and_predict_split(
             x_fit, x_eval, e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
             eta_clip=eta_m, inner=inner, parent=itr, s_pool_slices=m_pools,
+            t_phys_s=t_phys_m, e_phys_s=e_phys_itr_m, inner_phys=inner_phys_m,
         )
         alpha_tr_in[iva] = al_iva_m
 

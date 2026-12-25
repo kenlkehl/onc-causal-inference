@@ -11038,12 +11038,22 @@ def _fit_outer_fold_universe(
     # half. Never train a calibrator using predictions from the opposite fit.
     e_aux_cache: dict[tuple[bytes, bytes, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
+    # Canonical physical-arm orientation for propensity fitting when cross-modal Riesz is active (P1-D08):
+    # A_phys[i] = 1{A_tr[i] != A_tr[0]} is bit-for-bit invariant under A <-> 1 - A, yielding exact 0.0 ULP
+    # swap invariance for propensity and cross-modal Riesz screening regardless of residual conditioning.
+    flip_prop_phys = bool(use_cross_modal_riesz and n_tr > 0 and float(A_tr[0]) > 0.5)
+    A_prop_tr = (1.0 - A_tr) if flip_prop_phys else A_tr
+    A_prop_int = (1 - A_tr_int) if flip_prop_phys else A_tr_int
+
+    def _orient_prop_pred(p_arr: np.ndarray) -> np.ndarray:
+        return (1.0 - p_arr) if flip_prop_phys else p_arr
+
     def _screen_outcome(rows: np.ndarray | slice) -> np.ndarray:
         """Keep the propensity screen on the same scale at every fit depth."""
         y = y_surr_tr[rows]
         if not v35_enhanced or is_bnd:
             return y
-        treated = A_tr[rows] >= 0.5
+        treated = A_prop_tr[rows] >= 0.5
         y0 = float(np.mean(y[~treated])) if np.any(~treated) else 0.0
         y1 = float(np.mean(y[treated])) if np.any(treated) else 0.0
         centered = y - np.where(treated, y1, y0)
@@ -11059,7 +11069,7 @@ def _fit_outer_fold_universe(
             return e_aux_cache[key]
         # A supervised representation on src can depend on both halves of src.
         bf_base = bf_tr_base if bf_tr_base is not None else bf_tr
-        a_src = A_tr[src]
+        a_src = A_prop_tr[src]
         eta_src = _auxiliary_clip(a_src)
         e_source = np.full(len(src), 0.5)
         cols: dict[str, np.ndarray] = {}
@@ -11068,14 +11078,14 @@ def _fit_outer_fold_universe(
             y = _screen_outcome(rows)
             train_sf, ev_sf = _subpair(bf_base, rows, ev)
             fitted = _fit_propensity_models_set(
-                train_sf, ev_sf, None, A_tr[rows], y, None,
+                train_sf, ev_sf, None, A_prop_tr[rows], y, None,
                 mode="small", is_refit=False, seed=run_seed + offset, screen_highdim=True,
                 fallbacks=prop_fb, stage_label=f"{label}_e_{suffix}",
             )
             return {nm: v[0] for nm, v in fitted.items()}
 
         if len(src) >= 2:
-            sf = _auxiliary_partition(_swap_symmetric_folds(A_tr_int[src], 2, seed=run_seed + 13))
+            sf = _auxiliary_partition(_swap_symmetric_folds(A_prop_int[src], 2, seed=run_seed + 13))
             for sk in (0, 1):
                 tr, va = sf != sk, sf == sk
                 floor = _auxiliary_clip(a_src[tr])
@@ -11131,17 +11141,17 @@ def _fit_outer_fold_universe(
                     label = f"fold{fold_k}_in{mi}_s5sub{pos}"
                 e_src, _, held_cols = _auxiliary_propensities(src, hold, run_seed, label)
                 training[int(g)] = e_src
-                floor = clips[int(g)] = _auxiliary_clip(A_tr[src])
+                floor = clips[int(g)] = _auxiliary_clip(A_prop_tr[src])
                 if len(uniq_in) != 3:
                     # Equal weights on the small refits, plus the existing
                     # source-only phrase and MIL columns where available.
                     parts = [held_cols]
                     if phrase_data is not None:
-                        parts.append(_phrase_fit(src, hold).propensity)
+                        parts.append(_orient_prop_pred(_phrase_fit(src, hold).propensity))
                     if sparse_data is not None:
-                        parts.append(sparse_propensity_fold(sparse_data, A_tr, src, hold)[0])
+                        parts.append(sparse_propensity_fold(sparse_data, A_prop_tr, src, hold)[0])
                     if mil_sl_active and mi in mil_in_p:
-                        parts.append(mil_in_p[mi][0]["e"][sub == g])
+                        parts.append(_orient_prop_pred(mil_in_p[mi][0]["e"][sub == g]))
                     e_aux[sub == g] = np.clip(np.mean(np.column_stack(parts), axis=1), floor, 1.0 - floor)
             sub_calibration[mi] = CalibrationFolds(sub, training, clips)
             if len(uniq_in) != 3:
@@ -11155,7 +11165,7 @@ def _fit_outer_fold_universe(
         bf_itr_m, bf_iva_m = _get_inner_bundles(int(m), itr, iva)
         res_em = _fit_propensity_models_set(
             bf_itr_m, bf_iva_m, None,
-            A_tr[itr], _screen_outcome(itr), None,
+            A_prop_tr[itr], _screen_outcome(itr), None,
             mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
             use_centered_tensor=use_centered_tensor,
@@ -11163,9 +11173,9 @@ def _fit_outer_fold_universe(
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
         if phrase_data is not None:
-            res_em["e_phrase"] = (_phrase_fit(itr, iva).propensity, None)
+            res_em["e_phrase"] = (_orient_prop_pred(_phrase_fit(itr, iva).propensity), None)
         if sparse_data is not None:
-            res_em["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, itr, iva)
+            res_em["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_prop_tr, itr, iva)
         for nm, (pv, _) in res_em.items():
             if nm not in e_in_base:
                 e_in_base[nm] = np.full(n_tr, np.nan, dtype=np.float64)
@@ -11173,7 +11183,7 @@ def _fit_outer_fold_universe(
         if mil_sl_active and mil_tr_p is not None:
             if "e_mil" not in e_in_base:
                 e_in_base["e_mil"] = np.full(n_tr, np.nan, dtype=np.float64)
-            e_in_base["e_mil"][iva] = mil_tr_p["e"][iva]
+            e_in_base["e_mil"][iva] = _orient_prop_pred(mil_tr_p["e"][iva])
     if not np.all(writes_e == 1):
         raise RuntimeError(f"[fold {fold_k}] Propensity inner-CV write count violation")
     e_names = sorted(e_in_base)
@@ -11193,7 +11203,7 @@ def _fit_outer_fold_universe(
                 bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
                 res_s = _fit_propensity_models_set(
                     bf_ia_s, bf_oth_s, None,
-                    A_tr[ia], _screen_outcome(ia), None,
+                    A_prop_tr[ia], _screen_outcome(ia), None,
                     mode=mode, is_refit=False, seed=seed + 311 + fold_k * 17 + int(a_f),
                     v33_deep=True, enable_d5_lgb=v35_enhanced,
                     use_centered_tensor=use_centered_tensor,
@@ -11201,12 +11211,12 @@ def _fit_outer_fold_universe(
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
                 if phrase_data is not None:
-                    res_s["e_phrase"] = (_phrase_fit(ia, oth).propensity, None)
+                    res_s["e_phrase"] = (_orient_prop_pred(_phrase_fit(ia, oth).propensity), None)
                 if sparse_data is not None:
-                    res_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, ia, oth)
+                    res_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_prop_tr, ia, oth)
                 es_map = {nm: res_s[nm][0] for nm in res_s}
                 if mil_sl_active and int(a_f) in mil_sg_p:
-                    es_map["e_mil"] = mil_sg_p[int(a_f)][1]["e"]
+                    es_map["e_mil"] = _orient_prop_pred(mil_sg_p[int(a_f)][1]["e"])
                 e_single[int(a_f)] = (oth, {nm: es_map[nm] for nm in e_names})
             for j_f in uniq_in:
                 a_f, b_f = [int(u) for u in uniq_in if u != j_f]
@@ -11221,7 +11231,7 @@ def _fit_outer_fold_universe(
                 E_b_from_a = np.column_stack([map_a[nm][pos_b_in_oa] for nm in e_names])
                 E_mj = np.vstack([E_a_from_b, E_b_from_a])
                 idx_mj = np.concatenate([idx_a, idx_b])
-                A_mj = A_tr[idx_mj]
+                A_mj = A_prop_tr[idx_mj]
                 f_mj = in_folds[idx_mj]
                 w_ej = _fit_simplex_weights(E_mj, A_mj, is_binary=True)
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
@@ -11239,8 +11249,8 @@ def _fit_outer_fold_universe(
                         e_mj_raw, A_mj[order], cal.folds, eta_mj, calibration=cal
                     )
                 else:
-                    w_ea = _fit_simplex_weights(E_a_from_b, A_tr[idx_a], is_binary=True)
-                    w_eb = _fit_simplex_weights(E_b_from_a, A_tr[idx_b], is_binary=True)
+                    w_ea = _fit_simplex_weights(E_a_from_b, A_prop_tr[idx_a], is_binary=True)
+                    w_eb = _fit_simplex_weights(E_b_from_a, A_prop_tr[idx_b], is_binary=True)
                     e_mj_raw = np.concatenate(
                         [
                             np.clip(E_a_from_b @ w_eb, 1e-5, 1.0 - 1e-5),
@@ -11260,7 +11270,7 @@ def _fit_outer_fold_universe(
             for j_f in uniq_in:
                 idx_mj = np.where(in_folds != j_f)[0]
                 idx_j = np.where(in_folds == j_f)[0]
-                A_mj = A_tr[idx_mj]
+                A_mj = A_prop_tr[idx_mj]
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
                 eta_mj = max(0.005, min(0.015, 0.10 * pi_min_mj, 0.5 / math.sqrt(max(float(len(A_mj)), 1.0))))
                 eta_mj_by_fold[int(j_f)] = eta_mj
@@ -11277,7 +11287,7 @@ def _fit_outer_fold_universe(
                         bf_st, bf_sv = _subpair(bf_mj_j, loc_tr, loc_va, idx_mj)
                         r_s = _fit_propensity_models_set(
                             bf_st, bf_sv, None,
-                            A_tr[s_tr], _screen_outcome(s_tr), None,
+                            A_prop_tr[s_tr], _screen_outcome(s_tr), None,
                             mode=mode, is_refit=False, seed=seed + 317 + fold_k * 17 + int(j_f) * 3 + s_k,
                             v33_deep=True, enable_d5_lgb=v35_enhanced,
                             use_centered_tensor=use_centered_tensor,
@@ -11286,13 +11296,13 @@ def _fit_outer_fold_universe(
                         )
                         if phrase_data is not None:
                             pred = _phrase_fit(s_tr, idx_mj[loc_va])
-                            r_s["e_phrase"] = (pred.propensity, None)
+                            r_s["e_phrase"] = (_orient_prop_pred(pred.propensity), None)
                         if sparse_data is not None:
-                            r_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, s_tr, idx_mj[loc_va])
+                            r_s["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_prop_tr, s_tr, idx_mj[loc_va])
                         for nm in r_s:
                             E_sub[nm][sf == s_k] = r_s[nm][0]
                     if mil_sl_active and int(j_f) in mil_in_p and "e_mil" in E_sub:
-                        E_sub["e_mil"][:] = mil_in_p[int(j_f)][0]["e"]
+                        E_sub["e_mil"][:] = _orient_prop_pred(mil_in_p[int(j_f)][0]["e"])
                     E_mj_mat = np.column_stack([E_sub[nm] for nm in e_names])
                     w_ej = _fit_simplex_weights(E_mj_mat, A_mj, is_binary=True)
                     if v34_hardened and not crossfit_aux:
@@ -11320,26 +11330,26 @@ def _fit_outer_fold_universe(
         else:
             for m in uniq_in:
                 itr_m, iva_m = in_folds != m, in_folds == m
-                w_em = _fit_simplex_weights(E_in_mat[itr_m], A_tr[itr_m], is_binary=True)
+                w_em = _fit_simplex_weights(E_in_mat[itr_m], A_prop_tr[itr_m], is_binary=True)
                 e_in_raw[iva_m] = np.clip(E_in_mat[iva_m] @ w_em, 1e-5, 1.0 - 1e-5)
-        w_e_k = _fit_simplex_weights(E_in_mat, A_tr, is_binary=True)
+        w_e_k = _fit_simplex_weights(E_in_mat, A_prop_tr, is_binary=True)
         use_platt, platt_a, platt_b, _ = _fit_inner_platt_gate(
-            e_in_raw, A_tr, in_folds, eta_clip_k, calibration=outer_calibration
+            e_in_raw, A_prop_tr, in_folds, eta_clip_k, calibration=outer_calibration
         )
     else:
         # Strictly inner-nested propensity stack on tr (each inner fold m weighted from in_folds != m)
         e_in_raw = np.full(n_tr, np.nan, dtype=np.float64)
         for m in uniq_in:
             itr_m, iva_m = in_folds != m, in_folds == m
-            w_em = _fit_simplex_weights(E_in_mat[itr_m], A_tr[itr_m], is_binary=True)
+            w_em = _fit_simplex_weights(E_in_mat[itr_m], A_prop_tr[itr_m], is_binary=True)
             e_in_raw[iva_m] = np.clip(E_in_mat[iva_m] @ w_em, 1e-5, 1.0 - 1e-5)
-        w_e_k = _fit_simplex_weights(E_in_mat, A_tr, is_binary=True)
-        use_platt, platt_a, platt_b, e_in = _fit_inner_platt_gate(e_in_raw, A_tr, in_folds, eta_clip_k)
+        w_e_k = _fit_simplex_weights(E_in_mat, A_prop_tr, is_binary=True)
+        use_platt, platt_a, platt_b, e_in = _fit_inner_platt_gate(e_in_raw, A_prop_tr, in_folds, eta_clip_k)
 
     # Refit propensity models once on ALL of tr -> predict ONCE onto va & q
     ref_cv = in_folds if mode == "full" else None
     e_ref = _fit_propensity_models_set(
-        bf_tr, bf_va, bf_q, A_tr, _screen_outcome(slice(None)), ref_cv,
+        bf_tr, bf_va, bf_q, A_prop_tr, _screen_outcome(slice(None)), ref_cv,
         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
         use_centered_tensor=use_centered_tensor,
@@ -11349,7 +11359,7 @@ def _fit_outer_fold_universe(
     phrase_basis: dict[str, Any] = {}
     if phrase_data is not None:
         ph_ref = _phrase_fit(np.arange(n_tr, dtype=np.int64), None)
-        e_phrase = ph_ref.propensity
+        e_phrase = _orient_prop_pred(ph_ref.propensity)
         transported = ph_ref.transported
         phrase_basis = {
             "transfer_enabled": phrase_encoder is not None,
@@ -11362,9 +11372,9 @@ def _fit_outer_fold_universe(
         }
         e_ref["e_phrase"] = (e_phrase[:n_va], e_phrase[n_va:])
     if sparse_data is not None:
-        e_ref["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_tr, np.arange(n_tr), None)
+        e_ref["e_sparse_propensity"] = sparse_propensity_fold(sparse_data, A_prop_tr, np.arange(n_tr), None)
     if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
-        e_ref["e_mil"] = (mil_va_p["e"], mil_q_p["e"])
+        e_ref["e_mil"] = (_orient_prop_pred(mil_va_p["e"]), _orient_prop_pred(mil_q_p["e"]))
     e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
     e_q_raw = np.clip(_row_indep_matvec(np.column_stack([e_ref[nm][1] for nm in e_names]), w_e_k), 1e-5, 1.0 - 1e-5)
     if use_platt:
@@ -11373,6 +11383,20 @@ def _fit_outer_fold_universe(
     else:
         e_va = np.clip(e_va_raw, eta_clip_k, 1.0 - eta_clip_k)
         e_q = np.clip(e_q_raw, eta_clip_k, 1.0 - eta_clip_k)
+
+    e_phys_in = e_in
+    e_phys_va = e_va
+    e_phys_mj_by_fold = e_mj_by_fold
+    sub_calibration_phys = sub_calibration
+    if flip_prop_phys:
+        e_in = 1.0 - e_phys_in
+        e_va = 1.0 - e_phys_va
+        e_q = 1.0 - e_q
+        e_mj_by_fold = {
+            int(kf): (idx_j, 1.0 - np.asarray(arr_j, dtype=np.float64))
+            for kf, (idx_j, arr_j) in e_phys_mj_by_fold.items()
+        }
+        sub_calibration = {int(kf): cal.opposite() for kf, cal in sub_calibration_phys.items()}
 
     # 2b. Round 3 Target 1B: Arm-specific Calibrated Riesz Representer SuperLearner (A60-2/A60-3):
     #     Direct balancing basis Phi(X) uses strictly (X,A)-only features (MIL blocks dropped,
@@ -11437,9 +11461,31 @@ def _fit_outer_fold_universe(
 
         e_mj_arm1 = e_mj_by_fold if e_mj_by_fold else None
         e_mj_arm0 = (
-            {int(kf): (idx_j, 1.0 - np.asarray(arr_j, dtype=np.float64)) for kf, (idx_j, arr_j) in e_mj_by_fold.items()}
-            if e_mj_by_fold
-            else None
+            e_phys_mj_by_fold
+            if (flip_prop_phys and e_phys_mj_by_fold)
+            else (
+                {int(kf): (idx_j, 1.0 - np.asarray(arr_j, dtype=np.float64)) for kf, (idx_j, arr_j) in e_mj_by_fold.items()}
+                if e_mj_by_fold
+                else None
+            )
+        )
+        sub_cal_arm1 = sub_calibration or None
+        sub_cal_arm0 = (
+            (sub_calibration_phys or None)
+            if flip_prop_phys
+            else ({k: cal.opposite() for k, cal in sub_calibration.items()} or None)
+        )
+        e_arm0_in = e_phys_in if flip_prop_phys else (1.0 - e_in)
+        e_arm0_va = e_phys_va if flip_prop_phys else (1.0 - e_va)
+        phys_kw = (
+            {
+                "t_phys_tr": A_prop_tr,
+                "e_phys_tr_in": e_phys_in,
+                "e_phys_mj_by_fold": e_phys_mj_by_fold or None,
+                "sub_calibration_phys": sub_calibration_phys or None,
+            }
+            if use_cross_modal_riesz
+            else {}
         )
         alpha1_va_k, alpha1_in_k, riesz_w1_k, riesz_ess1_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
@@ -11463,14 +11509,15 @@ def _fit_outer_fold_universe(
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm1,
             eta_clip_by_fold=eta_mj_by_fold or None,
-            sub_calibration=sub_calibration or None,
+            sub_calibration=sub_cal_arm1,
             include_cross_modal_interactions=use_cross_modal_riesz,
+            **phys_kw,
         )
         alpha0_va_k, alpha0_in_k, riesz_w0_k, riesz_ess0_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
             X_va_xa_r,
-            1.0 - e_in,
-            1.0 - e_va,
+            e_arm0_in,
+            e_arm0_va,
             1.0 - A_tr,
             in_folds,
             eta_clip=eta_clip_k,
@@ -11488,8 +11535,9 @@ def _fit_outer_fold_universe(
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm0,
             eta_clip_by_fold=eta_mj_by_fold or None,
-            sub_calibration={k: cal.opposite() for k, cal in sub_calibration.items()} or None,
+            sub_calibration=sub_cal_arm0,
             include_cross_modal_interactions=use_cross_modal_riesz,
+            **phys_kw,
         )
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
@@ -12584,6 +12632,9 @@ def _fit_outer_fold_universe(
                         mu0_str = np.clip(mu0_str, 1e-5, 1.0 - 1e-5)
                         mu1_str = np.clip(mu1_str, 1e-5, 1.0 - 1e-5)
                 e_str, e_sva, _ = _auxiliary_propensities(s_tr_glob, s_va_glob, run_seed, lbl_prefix)
+                if flip_prop_phys:
+                    e_str = 1.0 - e_str
+                    e_sva = 1.0 - e_sva
             elif use_2f:
                 e_ss: dict[str, np.ndarray] = {}
                 for sk in (0, 1):
