@@ -220,6 +220,33 @@ def _fit_predict_rmst_fold_dr(
     return mu_va, y_out
 
 
+def _raw_km_supported_horizon(
+    t_arm: np.ndarray,
+    ev_arm: np.ndarray,
+    *,
+    g_thr: float = 0.05,
+    min_at_risk: int = 5,
+) -> float:
+    """Training-only raw KM horizon t in [0, 1] with G_KM(t^-) >= g_thr AND n_risk(t) >= min_at_risk (M1f P1-D06)."""
+    t = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
+    ev = np.where(t >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
+    n_a = int(t.size)
+    if n_a < int(min_at_risk):
+        return 0.0
+    t_km = float(effective_supported_horizon(t, ev, horizon=1.0, g_thr=g_thr))
+    if t_km <= 1e-12:
+        return 0.0
+    # Enforce min_at_risk >= 5: largest time <= t_km with at least min_at_risk rows at risk (t >= u)
+    t_sorted = np.sort(t)
+    t_risk_cap = float(t_sorted[n_a - int(min_at_risk)])
+    t_eff = min(t_km, t_risk_cap)
+    if t_eff <= 1e-12:
+        return 0.0
+    if t_eff >= 1.0 - 1e-12:
+        return 1.0
+    return float(t_eff)
+
+
 def _fit_predict_rmst_cond_horizon_dr(
     Zt_arm: np.ndarray,
     t_arm: np.ndarray,
@@ -229,28 +256,25 @@ def _fit_predict_rmst_cond_horizon_dr(
     ev_va_all: np.ndarray,
     arm_mask_va: np.ndarray,
     *,
+    Zt_u_all: np.ndarray | None = None,
+    t_str_tr_cap: np.ndarray | None = None,
+    t_str_va_cap: np.ndarray | None = None,
     g_thr: float = 0.05,
     max_bins: int = 16,
     eta_g: float = 0.03,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Training-only conditional-horizon DR RMST(t_max(X)) & S(t_max(X)) on [0, 1] (M1d P0-C06).
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Training-only conditional-horizon DR RMST(t_max(X)) & S^+(t_max(X)) on [0, 1] (M1f P1-D06).
 
     Fits discrete event/censoring hazards strictly on U_a^{(k)} cap D_{-k} cap {A=a}.
-    For each validation row i (using ONLY covariate Zv_all[i] and training statistics):
-      - Determines its conditional supported last bin b*(X_i) as the largest bin b such that
-        for every l <= b: training at-risk count n_risk_tr[l] >= 5, training marginal KM
-        censoring survival G_marg_tr(e_{l-1}) >= g_thr, AND training-fitted conditional
-        censoring survival entering bin l satisfies G_hat(e_{l-1} | X_i) >= g_thr.
-      - Sets t_max(X_i) = edges[b*(X_i)] in [0, 1] (with b*=0 -> t_max=0, exact [0, 1] bound;
-        and b*=M -> t_max=1, full horizon).
-      - Evaluates exact division-free truncated DR-RMST(t_max(X_i)) and DR-Surv(t_max(X_i))
-        summing strictly over supported bins l <= b*(X_i) where G_hat >= g_thr.
-    Handles homogeneous walls, heterogeneous sub-cell walls, empty support, and full-horizon
-    cleanly with ZERO validation outcome/censoring leakage into t_max(X_i).
+    Combines non-circular stratum/fallback caps ``t_str_tr_cap`` / ``t_str_va_cap`` with
+    the strictly covariate-only conditional censoring survival horizon G_hat(t^- | X) >= g_thr
+    on BOTH training I_tr (for Step 2c all-full demotion) and validation rows (for exhaustive
+    row-level dispatch: zero -> Case U-B, full -> zero-gap DR-RMST, interior -> DR-RMST + DR-Surv^+).
     """
     from .unified_v3 import _build_fold_rmst_grid_and_locs
 
     n_va = int(Zv_all.shape[0])
+    n_u_tr = int(Zt_u_all.shape[0]) if Zt_u_all is not None else 0
     t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
     ev_tr_c = np.where(
         t_tr_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)
@@ -258,7 +282,7 @@ def _fit_predict_rmst_cond_horizon_dr(
     if t_tr_c.size < 5 or n_va == 0:
         z0 = np.zeros(n_va, dtype=np.float64)
         z1 = np.ones(n_va, dtype=np.float64)
-        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0
+        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0, np.zeros(n_u_tr, dtype=np.float64)
 
     edges, bin_locs = _build_fold_rmst_grid_and_locs(
         t_tr_c, ev_tr_c, max_bins=max_bins, exact_unrounded_edges=True
@@ -267,10 +291,12 @@ def _fit_predict_rmst_cond_horizon_dr(
     if m_bins <= 0:
         z0 = np.zeros(n_va, dtype=np.float64)
         z1 = np.ones(n_va, dtype=np.float64)
-        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0
+        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0, np.zeros(n_u_tr, dtype=np.float64)
 
+    Z_eval_both = np.vstack((Zv_all, Zt_u_all)) if (Zt_u_all is not None and n_u_tr > 0) else Zv_all
+    n_both = int(Z_eval_both.shape[0])
     h_va = np.zeros((n_va, m_bins), dtype=np.float64)
-    lc_va = np.zeros((n_va, m_bins), dtype=np.float64)
+    lc_both = np.zeros((n_both, m_bins), dtype=np.float64)
     n_risk_tr = np.zeros(m_bins, dtype=np.int64)
     g_marg_enter = np.ones(m_bins, dtype=np.float64)
 
@@ -300,31 +326,53 @@ def _fit_predict_rmst_cond_horizon_dr(
             g_m_cur *= max(0.0, 1.0 - p_ce_m)
             if np.any(y_ce_b > 0.5):
                 if n_cr >= 12 and int(np.sum(y_ce_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
-                    lc_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[ce_risk], y_ce_b, Zv_all, l2=6.0)
+                    lc_both[:, b - 1] = _fit_ridge_logistic(Zt_arm[ce_risk], y_ce_b, Z_eval_both, l2=6.0)
                 else:
-                    lc_va[:, b - 1] = p_ce_m
+                    lc_both[:, b - 1] = p_ce_m
 
     h_c = np.clip(h_va, 0.0, 1.0 - 1e-9)
-    lc_c = np.clip(lc_va, 0.0, 1.0 - 1e-9)
-    g_enter = np.ones((n_va, m_bins), dtype=np.float64)
+    lc_c_both = np.clip(lc_both, 0.0, 1.0 - 1e-9)
+    g_enter_both = np.ones((n_both, m_bins), dtype=np.float64)
     if m_bins >= 2:
-        g_enter[:, 1:] = np.cumprod(1.0 - lc_c[:, :-1], axis=1)
+        g_enter_both[:, 1:] = np.cumprod(1.0 - lc_c_both[:, :-1], axis=1)
+    g_enter = g_enter_both[:n_va]
+    g_enter_tr = g_enter_both[n_va:]
 
-    # Strictly training-only marginal KM horizon cap on U_a^{(k)} cap D_{-k}
-    t_km_cap = float(effective_supported_horizon(t_tr_c, ev_tr_c, horizon=1.0, g_thr=g_thr))
-    # Per-row strictly covariate-only conditional supported last bin b_star[i] in {0..m_bins}
-    # A bin b (1-indexed) is supported for row i iff all l <= b satisfy n_risk_tr >= 5,
-    # g_marg_enter >= g_thr, g_enter[i] >= g_thr, and edges[b] <= t_km_cap + 1e-12.
+    t_pool_cap = _raw_km_supported_horizon(t_tr_c, ev_tr_c, g_thr=g_thr, min_at_risk=5)
+    cap_va = (
+        np.asarray(t_str_va_cap, dtype=np.float64).reshape(-1)
+        if t_str_va_cap is not None
+        else np.full(n_va, t_pool_cap, dtype=np.float64)
+    )
+    cap_tr = (
+        np.asarray(t_str_tr_cap, dtype=np.float64).reshape(-1)
+        if t_str_tr_cap is not None
+        else np.full(n_u_tr, t_pool_cap, dtype=np.float64)
+    )
+
     bin_right_edges = edges[1:]
-    bin_ok = (
+    bin_ok_va = (
         (n_risk_tr[None, :] >= 5)
         & (g_marg_enter[None, :] >= float(g_thr))
         & (g_enter >= float(g_thr))
-        & (bin_right_edges[None, :] <= t_km_cap + 1e-12)
+        & (bin_right_edges[None, :] <= cap_va[:, None] + 1e-12)
     )
-    prefix_ok = np.cumprod(bin_ok.astype(np.int8), axis=1) > 0
-    b_star = np.sum(prefix_ok, axis=1).astype(np.int64)  # 0..m_bins
+    prefix_ok_va = np.cumprod(bin_ok_va.astype(np.int8), axis=1) > 0
+    b_star = np.sum(prefix_ok_va, axis=1).astype(np.int64)
     t_max_va = edges[b_star]
+
+    if n_u_tr > 0:
+        bin_ok_tr = (
+            (n_risk_tr[None, :] >= 5)
+            & (g_marg_enter[None, :] >= float(g_thr))
+            & (g_enter_tr >= float(g_thr))
+            & (bin_right_edges[None, :] <= cap_tr[:, None] + 1e-12)
+        )
+        prefix_ok_tr = np.cumprod(bin_ok_tr.astype(np.int8), axis=1) > 0
+        b_star_tr = np.sum(prefix_ok_tr, axis=1).astype(np.int64)
+        t_max_tr = edges[b_star_tr]
+    else:
+        t_max_tr = np.zeros(0, dtype=np.float64)
 
     # Validation event times & bin locations (used strictly in outcome evaluation, NEVER in b_star!)
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
@@ -404,7 +452,7 @@ def _fit_predict_rmst_cond_horizon_dr(
 
     phi_rmst = np.where(arm_mask_va, phi_rmst_all, 0.0)
     phi_surv = np.where(arm_mask_va, phi_surv_all, 0.0)
-    return mu_rmst, phi_rmst, mu_surv, phi_surv, t_max_va
+    return mu_rmst, phi_rmst, mu_surv, phi_surv, t_max_va, t_max_tr
 
 
 def _fit_predict_rmst_landmark_dr(
@@ -773,6 +821,78 @@ def _manski_per_row_scores(
     return m0_lo_i, m0_hi_i, m1_lo_i, m1_hi_i, y_lo, y_hi, h
 
 
+def _compute_noncircular_case_ua_leaf_caps(
+    u_tr: np.ndarray,
+    u_va: np.ndarray,
+    is_arm_u: np.ndarray,
+    t_u_tr: np.ndarray,
+    ev_u_tr: np.ndarray,
+    e_u_tr_oof: np.ndarray,
+    leaves_fold: Sequence[tuple[np.ndarray, np.ndarray]] | None,
+    *,
+    g_thr: float = 0.05,
+    eta_b: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Non-circular M1f P1-D06 Step 2a/2b raw training leaf horizons & fallback assignment.
+
+    - Computes t_pool on ALL arm-a rows in I_tr = U_a^{(k)} cap D_{-k}.
+    - Marks each leaf W_l eligible iff W_l cap I_tr has >= 10 arm-a rows AND ESS_a >= 8.0.
+    - Computes raw training KM horizon ONLY for eligible leaves (never runs KM on sparse/0-row leaves).
+    - Sets t_fb = min(t_pool, min_{l in G_elig} t_raw[l]) (equals t_pool when G_elig is empty,
+      e.g., overall n=12 split into two n=6 sub-strata!).
+    - Assigns every row x in I_tr and U_va the conservative minimum over its eligible leaves,
+      including t_fb whenever uncovered or hitting any ineligible leaf.
+    """
+    n_u_tr = int(np.sum(u_tr))
+    n_u_va = int(np.sum(u_va))
+    t_pool = _raw_km_supported_horizon(
+        t_u_tr[is_arm_u], ev_u_tr[is_arm_u], g_thr=g_thr, min_at_risk=5
+    )
+    if not leaves_fold:
+        return (
+            np.full(n_u_tr, t_pool, dtype=np.float64),
+            np.full(n_u_va, t_pool, dtype=np.float64),
+            t_pool,
+        )
+
+    elig_raw: list[tuple[np.ndarray, np.ndarray, float]] = []
+    inelig_masks: list[tuple[np.ndarray, np.ndarray]] = []
+    for w_tr_full, w_va_full in leaves_fold:
+        w_tr_u = np.asarray(w_tr_full, dtype=bool).reshape(-1)[u_tr]
+        w_va_u = np.asarray(w_va_full, dtype=bool).reshape(-1)[u_va]
+        in_l_arm = w_tr_u & is_arm_u
+        n_l_arm = int(np.sum(in_l_arm))
+        if n_l_arm >= 10:
+            ess_l, _, _ = _within_arm_ess_and_leverage(
+                1.0 / np.maximum(np.clip(e_u_tr_oof[in_l_arm], eta_b, 1.0 - eta_b), eta_b)
+            )
+            if ess_l >= 8.0:
+                t_raw_l = _raw_km_supported_horizon(
+                    t_u_tr[in_l_arm], ev_u_tr[in_l_arm], g_thr=g_thr, min_at_risk=5
+                )
+                elig_raw.append((w_tr_u, w_va_u, t_raw_l))
+                continue
+        inelig_masks.append((w_tr_u, w_va_u))
+
+    t_fb = min([t_pool] + [tr_h for _, _, tr_h in elig_raw]) if elig_raw else t_pool
+
+    def _assign(n_rows: int, is_tr: bool) -> np.ndarray:
+        caps = np.full(n_rows, np.inf, dtype=np.float64)
+        covered_elig = np.zeros(n_rows, dtype=bool)
+        for w_tr_u, w_va_u, t_raw_l in elig_raw:
+            m = w_tr_u if is_tr else w_va_u
+            caps = np.where(m, np.minimum(caps, t_raw_l), caps)
+            covered_elig |= m
+        hits_inelig = np.zeros(n_rows, dtype=bool)
+        for w_tr_u, w_va_u in inelig_masks:
+            hits_inelig |= w_tr_u if is_tr else w_va_u
+        need_fb = (~covered_elig) | hits_inelig
+        caps = np.where(need_fb, np.minimum(caps, t_fb), caps)
+        return np.where(np.isfinite(caps), caps, t_fb)
+
+    return _assign(n_u_tr, True), _assign(n_u_va, False), t_fb
+
+
 def _fold_local_arm_scores(
     arm_val: int,
     folds: np.ndarray,
@@ -787,15 +907,14 @@ def _fold_local_arm_scores(
     outcome_type: str,
     is_global_fail: bool,
     positivity_failed: bool,
+    withdrawal_leaves: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
     eta_b: float = 0.03,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool, bool, float]:
-    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1c P0-R06).
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool, bool, float, np.ndarray]:
+    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1f P1-D06 / P1-D09).
 
     Zero full-context gate leakage and zero validation-fold contact in partitioning, local
-    support checks, demotion, or estimator choice. In Regime C Case U-A, uses sharp
-    Peterson/KM landmark DR scores on [0, t_max^{(k)}] fitted strictly on U_a^{(k)} cap D_{-k}.
-
-    Returns ``(xi_lo, xi_hi, xi_lo_ub, xi_hi_ub, sup_mass, used_s, used_ua, n_eff_arm)``.
+    support checks, demotion, or estimator choice. Returns exact validation-row supported mask
+    ``ctx_sup_mask`` so ``supported_mass_arm_a == mean(ctx_sup_mask)`` identically.
     """
     n = len(a_int)
     xi_s = np.zeros(n, dtype=np.float64)
@@ -804,8 +923,8 @@ def _fold_local_arm_scores(
     # Conservative Case U-B scores on U_a (and pure Manski when S_a demoted)
     xi_ub_lo = np.zeros(n, dtype=np.float64)
     xi_ub_hi = np.zeros(n, dtype=np.float64)
+    ctx_sup_mask = np.zeros(n, dtype=bool)
 
-    n_sup_va_total = 0
     used_s_any = False
     used_ua_any = False
     fold_ess_vals: list[float] = []
@@ -889,7 +1008,7 @@ def _fold_local_arm_scores(
                                 xi_s[s_va_idx] = xi_s_va
                                 xi_ub_lo[s_va_idx] = xi_s_va
                                 xi_ub_hi[s_va_idx] = xi_s_va
-                                n_sup_va_total += int(s_va_idx.size)
+                                ctx_sup_mask[s_va_idx] = True
                                 used_s_any = True
                                 s_valid = True
                         else:
@@ -926,6 +1045,7 @@ def _fold_local_arm_scores(
             is_arm_u = a_u_tr == arm_val
             n_arm_u = int(np.sum(is_arm_u))
             n_oth_u = int(u_tr_idx.size - n_arm_u)
+            # Step 1 (M1f P1-D06): Overall training eligibility checked ONCE up front
             if n_arm_u >= 10 and n_oth_u >= 5:
                 Zt_u, Zv_u = _prep_fold_x(X_ctx, u_tr_idx, u_va_idx)
                 y_pu_tr = is_arm_u.astype(np.float64)
@@ -933,12 +1053,33 @@ def _fold_local_arm_scores(
                 ess_u, _, _ = _within_arm_ess_and_leverage(1.0 / np.maximum(e_u_tr_oof[is_arm_u], eta_b))
                 if ess_u >= 8.0:
                     fold_ess_vals.append(float(ess_u) * float(n) / float(max(tr_idx.size, 1)))
-                    # Sharp conditional-horizon Peterson/KM RMST landmark DR strictly on D_{-k} (M1e P1-D06)
-                    t_u_arm_tr = np.clip(t_norm_ctx[u_tr_idx[is_arm_u]], 0.0, 1.0)
-                    ev_u_arm_tr = ev_ctx[u_tr_idx[is_arm_u]]
+                    # Steps 2a & 2b (M1f P1-D06): Raw training leaf horizons BEFORE fallback + conservative min
+                    t_u_tr_all = np.clip(t_norm_ctx[u_tr_idx], 0.0, 1.0)
+                    ev_u_tr_all = ev_ctx[u_tr_idx]
+                    leaves_k = withdrawal_leaves.get(ki) if withdrawal_leaves is not None else None
+                    t_str_tr_cap, t_str_va_cap, _ = _compute_noncircular_case_ua_leaf_caps(
+                        u_tr,
+                        u_va,
+                        is_arm_u,
+                        t_u_tr_all,
+                        ev_u_tr_all,
+                        e_u_tr_oof,
+                        leaves_k,
+                        g_thr=0.05,
+                        eta_b=eta_b,
+                    )
+                    t_u_arm_tr = t_u_tr_all[is_arm_u]
+                    ev_u_arm_tr = ev_u_tr_all[is_arm_u]
                     e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0), eta_b, 1.0 - eta_b)
                     Zt_u_arm = Zt_u[is_arm_u]
-                    mu_rmst_va, phi_rmst_va, mu_surv_va, phi_surv_va, t_max_va = _fit_predict_rmst_cond_horizon_dr(
+                    (
+                        mu_rmst_va,
+                        phi_rmst_va,
+                        mu_surv_va,
+                        phi_surv_va,
+                        t_max_va,
+                        t_max_tr,
+                    ) = _fit_predict_rmst_cond_horizon_dr(
                         Zt_u_arm,
                         t_u_arm_tr,
                         ev_u_arm_tr,
@@ -946,30 +1087,56 @@ def _fold_local_arm_scores(
                         t_norm_ctx[u_va_idx],
                         ev_ctx[u_va_idx],
                         in_a_va,
+                        Zt_u_all=Zt_u,
+                        t_str_tr_cap=t_str_tr_cap,
+                        t_str_va_cap=t_str_va_cap,
                         g_thr=0.05,
                         eta_g=0.03,
                     )
                     ind_u_va = in_a_va.astype(np.float64)
                     w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
-                    # Exhaustive row-level dispatch (M1e P1-D06):
-                    #   1. t_i* <= 1e-12 -> Case U-B row score (observed outcome + [0, 1] missing)
-                    #   2. t_i* >= 1 - 1e-12 -> point-identified full-horizon DR-RMST, zero gap
-                    #   3. interior -> DR-RMST(t_i*) + (1 - t_i*) * right-continuous DR-Surv^+(t_i*)
-                    dr_lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
-                    dr_gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
-                    is_zero_h = t_max_va <= 1e-12
-                    is_full_h = t_max_va >= 1.0 - 1e-12
-                    lo_v = np.where(is_zero_h, ub_lo_v, dr_lo_v)
-                    gap_v = np.where(
-                        is_zero_h,
-                        ub_hi_v - ub_lo_v,
-                        np.where(is_full_h, 0.0, dr_gap_v),
-                    )
-                    if np.all(np.isfinite(lo_v)) and np.all(np.isfinite(gap_v)):
-                        xi_u_lo[u_va_idx] = lo_v
-                        xi_u_gap[u_va_idx] = gap_v
-                        used_ua_any = True
-                        ua_ok = True
+                    # Step 2c (M1f P1-D06): Training-only fold-level all-full demotion checked ONCE AFTER fallback
+                    all_full_tr = bool(t_max_tr.size > 0 and float(np.min(t_max_tr)) >= 1.0 - 1e-12)
+                    if all_full_tr:
+                        mu_full_va, y_full_va = _fit_predict_rmst_fold_dr(
+                            Zt_u_arm,
+                            t_u_arm_tr,
+                            ev_u_arm_tr,
+                            Zv_u,
+                            t_norm_ctx[u_va_idx],
+                            ev_ctx[u_va_idx],
+                            in_a_va,
+                            eta_g=0.03,
+                        )
+                        mu_full_va = np.clip(mu_full_va, 0.0, 1.0)
+                        xi_full_va = mu_full_va + w_inv * (y_full_va - mu_full_va)
+                        if np.all(np.isfinite(xi_full_va)):
+                            xi_s[u_va_idx] = xi_full_va
+                            xi_ub_lo[u_va_idx] = xi_full_va
+                            xi_ub_hi[u_va_idx] = xi_full_va
+                            ctx_sup_mask[u_va_idx] = True
+                            used_s_any = True
+                            ua_ok = True
+                    else:
+                        # Exhaustive validation row-level dispatch (M1f P1-D06):
+                        #   1. t_i* <= 1e-12 -> Case U-B row score (observed outcome + [0, 1] missing)
+                        #   2. t_i* >= 1 - 1e-12 -> point-identified full-horizon DR-RMST, zero gap
+                        #   3. interior -> DR-RMST(t_i*) + (1 - t_i*) * right-continuous DR-Surv^+(t_i*)
+                        dr_lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
+                        dr_gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
+                        is_zero_h = t_max_va <= 1e-12
+                        is_full_h = t_max_va >= 1.0 - 1e-12
+                        lo_v = np.where(is_zero_h, ub_lo_v, dr_lo_v)
+                        gap_v = np.where(
+                            is_zero_h,
+                            ub_hi_v - ub_lo_v,
+                            np.where(is_full_h, 0.0, dr_gap_v),
+                        )
+                        if np.all(np.isfinite(lo_v)) and np.all(np.isfinite(gap_v)):
+                            xi_u_lo[u_va_idx] = lo_v
+                            xi_u_gap[u_va_idx] = gap_v
+                            used_ua_any = True
+                            ua_ok = True
 
         if not ua_ok:
             xi_u_lo[u_va_idx] = ub_lo_v
@@ -977,14 +1144,14 @@ def _fold_local_arm_scores(
 
     xi_lo = xi_s + xi_u_lo
     xi_hi = xi_s + xi_u_lo + xi_u_gap
-    sup_mass = float(n_sup_va_total) / float(max(n, 1))
+    sup_mass = float(np.mean(ctx_sup_mask)) if n > 0 else 0.0
     # Explicit empty/demoted arm n_eff = float(max(n, 1)), always floored >= 1.0 (M1d P0-C07)
     n_eff_arm = (
         max(1.0, min(float(max(n, 1)), float(np.mean(fold_ess_vals))))
         if fold_ess_vals
         else float(max(n, 1))
     )
-    return xi_lo, xi_hi, xi_ub_lo, xi_ub_hi, sup_mass, used_s_any, used_ua_any, n_eff_arm
+    return xi_lo, xi_hi, xi_ub_lo, xi_ub_hi, sup_mass, used_s_any, used_ua_any, n_eff_arm, ctx_sup_mask
 
 
 def compute_stratified_identification_bounds(
@@ -1000,6 +1167,8 @@ def compute_stratified_identification_bounds(
     unsupported_mask_arm1: np.ndarray | None = None,
     fold_partitions_arm0: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     fold_partitions_arm1: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    withdrawal_leaf_partitions_arm0: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
+    withdrawal_leaf_partitions_arm1: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
     wall_detected_arm0: bool | None = None,
     wall_detected_arm1: bool | None = None,
     abstention_reasons: Sequence[str] = (),
@@ -1086,11 +1255,11 @@ def compute_stratified_identification_bounds(
                 for k in np.unique(folds_use)
             }
             z_dummy = np.zeros(n, dtype=np.float64)
-            xi0_lo, _, _, _, sm0, ok0, _, _ = _fold_local_arm_scores(
+            xi0_lo, _, _, _, sm0, ok0, _, _, _ = _fold_local_arm_scores(
                 0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
-            xi1_lo, _, _, _, sm1, ok1, _, _ = _fold_local_arm_scores(
+            xi1_lo, _, _, _, sm1, ok1, _, _, _ = _fold_local_arm_scores(
                 1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
@@ -1099,7 +1268,11 @@ def compute_stratified_identification_bounds(
                 if diff_ov.size >= 10 and np.all(np.isfinite(diff_ov)):
                     ov_ate = float(np.mean(diff_ov))
                     ov_se = float(np.std(diff_ov, ddof=1) / math.sqrt(float(diff_ov.size)))
+        cont_regime = "A" if is_global_fail else "B"
+        sup0_c = (~u0_comb) if not is_global_fail else np.zeros(n, dtype=bool)
+        sup1_c = (~u1_comb) if not is_global_fail else np.zeros(n, dtype=bool)
         return {
+            "regime": cont_regime,
             "method": "continuous_domain_unknown_to_estimator_withheld",
             "certified_assumption_free": False,
             "manski_ate_bound": None,
@@ -1109,9 +1282,13 @@ def compute_stratified_identification_bounds(
             "stratified_ate_bound": None,
             "stratified_ate_ci_bound": None,
             "identified_set_ci_bound": None,
-            "supported_mass_arm0": float(np.mean(~u0_comb)) if n > 0 else 0.0,
-            "supported_mass_arm1": float(np.mean(~u1_comb)) if n > 0 else 0.0,
+            "supported_mass_arm0": float(np.mean(sup0_c)) if n > 0 else 0.0,
+            "supported_mass_arm1": float(np.mean(sup1_c)) if n > 0 else 0.0,
+            "ctx_supported_mask_arm0": sup0_c.tolist(),
+            "ctx_supported_mask_arm1": sup1_c.tolist(),
+            "ctx_fold_ids": folds_use.astype(int).tolist(),
             "crossover_fallback": False,
+            "degenerate_fallback": False,
             "bound_width_stratified": None,
             "bound_width_ci": None,
             "bound_width_manski": None,
@@ -1153,28 +1330,37 @@ def compute_stratified_identification_bounds(
     )
 
     # Fold-local stratified scores (or exact Manski on global abstention / degenerate folds)
+    regime_lbl = (
+        "A"
+        if is_global_fail
+        else ("C" if (outcome_type == "rmst" and not positivity_failed) else "B")
+    )
     if is_global_fail or np.unique(folds_use).size < 2:
         arm_lo = {0: m0_lo_i, 1: m1_lo_i}
         arm_hi = {0: m0_hi_i, 1: m1_hi_i}
         arm_ub_lo = {0: m0_lo_i, 1: m1_lo_i}
         arm_ub_hi = {0: m0_hi_i, 1: m1_hi_i}
+        ctx_sup = {0: np.zeros(n, dtype=bool), 1: np.zeros(n, dtype=bool)}
         sup_mass = {0: 0.0, 1: 0.0}
         used_s = {0: False, 1: False}
         used_ua = {0: False, 1: False}
         n_eff_strat = float(max(n, 1))
     else:
-        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0 = _fold_local_arm_scores(
+        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0 = _fold_local_arm_scores(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
+            withdrawal_leaves=withdrawal_leaf_partitions_arm0,
         )
-        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1 = _fold_local_arm_scores(
+        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
+            withdrawal_leaves=withdrawal_leaf_partitions_arm1,
         )
         arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
         arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}
         arm_ub_lo = {0: a0_ub_lo * h_scale, 1: a1_ub_lo * h_scale}
         arm_ub_hi = {0: a0_ub_hi * h_scale, 1: a1_ub_hi * h_scale}
+        ctx_sup = {0: cm0, 1: cm1}
         sup_mass = {0: sm0, 1: sm1}
         used_s = {0: us0, 1: us1}
         used_ua = {0: ua0, 1: ua1}
@@ -1217,44 +1403,65 @@ def compute_stratified_identification_bounds(
     raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h_scale
     raw_hi = float(np.mean(zeta_hi)) if n > 0 else h_scale
 
-    # M1d P0-C06 / #780 / #781: Unconditional post-projection non-degeneracy guard on ANY
-    # abstained bounded study (including when all K training folds yielded empty U_a^(k)!):
-    # Tier-1 (Case U-B if U_0 union U_1 non-empty) -> Tier-2 (Terminal Full Manski, or [-H, +H]
-    # if single-arm degenerate). Guarantees strict post-projection width > 1e-12 * H ALWAYS!
-    has_u_mass = bool(sup_mass[0] < 1.0 - 1e-12 or sup_mass[1] < 1.0 - 1e-12)
+    # M1f P1-D09 & P0-C06: Regime A is ALWAYS pure assumption-free Manski (no stratified fallback flags).
+    # In Regimes B/C, enforce unconditional post-projection non-degeneracy:
+    #   - If all folds yielded empty U_0 union U_1 -> immediate Tier-2 degenerate_fallback=True!
+    #   - If Regime C Case U-A is post-projection degenerate -> Tier-1 Case U-B (crossover_fallback=True);
+    #     if still degenerate -> Tier-2 degenerate_fallback=True (Manski / [-H, +H]).
+    #   - If Regime B is post-projection degenerate -> Tier-2 degenerate_fallback=True directly
+    #     (guaranteeing crossover_fallback and not degenerate_fallback => regime == "C"!).
+    all_rows_supported = bool(n > 0 and bool(np.all(ctx_sup[0])) and bool(np.all(ctx_sup[1])))
     crossover_fallback = False
     degenerate_fallback = False
-    if _is_post_proj_degenerate(zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True):
-        crossover_fallback = True
-        if has_u_mass:
-            zeta_lo = arm_ub_lo[1] - arm_ub_hi[0]
-            zeta_hi = arm_ub_hi[1] - arm_ub_lo[0]
-            raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h_scale
-            raw_hi = float(np.mean(zeta_hi)) if n > 0 else h_scale
-            arm_lo = arm_ub_lo
-            arm_hi = arm_ub_hi
-            used_ua = {0: False, 1: False}
-        if (not has_u_mass) or _is_post_proj_degenerate(zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True):
-            # Tier-2 terminal conservative full-cohort Manski fallback (guaranteed width >= H > 0!)
-            degenerate_fallback = True
-            if min(n0, n1) >= 1 and m_ate_hi > m_ate_lo + 1e-12 * h_scale:
-                zeta_lo = zeta_m_lo
-                zeta_hi = zeta_m_hi
-                raw_lo = m_ate_lo
-                raw_hi = m_ate_hi
-                arm_lo = {0: m0_lo_i, 1: m1_lo_i}
-                arm_hi = {0: m0_hi_i, 1: m1_hi_i}
-            else:
-                zeta_lo = np.full(max(n, 1), -h_scale, dtype=np.float64)
-                zeta_hi = np.full(max(n, 1), +h_scale, dtype=np.float64)
-                raw_lo = -h_scale
-                raw_hi = +h_scale
-                arm_lo = {0: np.zeros(max(n, 1), dtype=np.float64), 1: np.zeros(max(n, 1), dtype=np.float64)}
-                arm_hi = {0: np.full(max(n, 1), h_scale, dtype=np.float64), 1: np.full(max(n, 1), h_scale, dtype=np.float64)}
-            sup_mass = {0: 0.0, 1: 0.0}
-            used_s = {0: False, 1: False}
-            used_ua = {0: False, 1: False}
-            n_eff_strat = float(max(n, 1))
+    if not is_global_fail:
+        needs_guard = all_rows_supported or _is_post_proj_degenerate(
+            zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True
+        )
+        if needs_guard:
+            if (not all_rows_supported) and regime_lbl == "C" and (used_ua[0] or used_ua[1]):
+                crossover_fallback = True
+                zeta_lo = arm_ub_lo[1] - arm_ub_hi[0]
+                zeta_hi = arm_ub_hi[1] - arm_ub_lo[0]
+                raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h_scale
+                raw_hi = float(np.mean(zeta_hi)) if n > 0 else h_scale
+                arm_lo = arm_ub_lo
+                arm_hi = arm_ub_hi
+                used_ua = {0: False, 1: False}
+            if all_rows_supported or _is_post_proj_degenerate(
+                zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True
+            ):
+                # Tier-2 terminal conservative full-cohort Manski fallback (guaranteed width >= H > 0!)
+                degenerate_fallback = True
+                if min(n0, n1) >= 1 and m_ate_hi > m_ate_lo + 1e-12 * h_scale:
+                    zeta_lo = zeta_m_lo
+                    zeta_hi = zeta_m_hi
+                    raw_lo = m_ate_lo
+                    raw_hi = m_ate_hi
+                    arm_lo = {0: m0_lo_i, 1: m1_lo_i}
+                    arm_hi = {0: m0_hi_i, 1: m1_hi_i}
+                else:
+                    zeta_lo = np.full(max(n, 1), -h_scale, dtype=np.float64)
+                    zeta_hi = np.full(max(n, 1), +h_scale, dtype=np.float64)
+                    raw_lo = -h_scale
+                    raw_hi = +h_scale
+                    arm_lo = {
+                        0: np.zeros(max(n, 1), dtype=np.float64),
+                        1: np.zeros(max(n, 1), dtype=np.float64),
+                    }
+                    arm_hi = {
+                        0: np.full(max(n, 1), h_scale, dtype=np.float64),
+                        1: np.full(max(n, 1), h_scale, dtype=np.float64),
+                    }
+                used_s = {0: False, 1: False}
+                used_ua = {0: False, 1: False}
+                n_eff_strat = float(max(n, 1))
+    else:
+        if min(n0, n1) < 1 or m_ate_hi <= m_ate_lo + 1e-12 * h_scale:
+            m_ate_lo, m_ate_hi = -h_scale, +h_scale
+            manski_width = 2.0 * h_scale
+            manski_ci_lo, manski_ci_hi = -h_scale, +h_scale
+            manski_set_lo, manski_set_hi = -h_scale, +h_scale
+        raw_lo, raw_hi = m_ate_lo, m_ate_hi
 
     # Clamp plug-in stratified endpoints ONLY to deterministic domain [-H, +H]
     l_hat = float(np.clip(raw_lo, -h_scale, h_scale))
@@ -1272,7 +1479,7 @@ def compute_stratified_identification_bounds(
 
     # Valid sparse-boundary-safe Imbens-Manski 95% CI + simultaneous identified-set 95% CI (P0-C07)
     any_strat = bool(used_s[0] or used_s[1] or used_ua[0] or used_ua[1])
-    if not any_strat:
+    if is_global_fail or degenerate_fallback or (not any_strat):
         if degenerate_fallback and (min(n0, n1) < 1 or m_ate_hi <= m_ate_lo + 1e-12 * h_scale):
             ci_lo, ci_hi = -h_scale, +h_scale
             set_ci_lo, set_ci_hi = -h_scale, +h_scale
@@ -1290,20 +1497,22 @@ def compute_stratified_identification_bounds(
 
     width_strat = max(0.0, u_hat - l_hat)
     width_ci = max(0.0, ci_hi - ci_lo)
-    width_red = (1.0 - width_strat / manski_width) if manski_width > 1e-12 * h_scale else 0.0
+    width_red = ((manski_width - width_strat) / max(manski_width, 1e-12)) if manski_width > 1e-12 * h_scale else 0.0
 
-    # Regime A vs Regimes B/C output contract (M1e §2.5 / M2B-3):
-    #   - Pure Regime A (not any_strat and not degenerate_fallback): emit stratified_ate_bound=None,
-    #     stratified_ate_ci_bound=None, bound_width_stratified=None, width_reduction_vs_manski=None,
-    #     while keeping ate_bound_low/high equal to manski_ate_bound and bound_width_ci equal to
-    #     manski_ci_hi - manski_ci_lo.
-    #   - Tier-2 degenerate_fallback or Regimes B/C (any_strat): emit populated stratified fields.
-    is_pure_regime_a = bool((not any_strat) and (not degenerate_fallback))
+    # Regime A vs Regimes B/C output contract (M1f §2.5 / P1-D09):
+    #   - Regime A (is_global_fail): emit stratified_ate_bound=None, stratified_ate_ci_bound=None,
+    #     bound_width_stratified=None, width_reduction_vs_manski=None, ctx_supported_mask_arm0/1
+    #     all False, supported_mass_arm0/1 == 0.0, crossover_fallback=False, degenerate_fallback=False.
+    #   - Regimes B/C (not is_global_fail): emit populated stratified fields + mask-authenticated masses!
+    is_pure_regime_a = bool(is_global_fail)
 
-    if not any_strat:
-        method = "assumption_free_manski_global_infeasible" if is_global_fail else f"assumption_free_manski_{outcome_type}"
+    if is_pure_regime_a:
+        method = "assumption_free_manski_global_infeasible"
         assumptions = None
-    elif outcome_type == "rmst" and (not positivity_failed):
+    elif not any_strat:
+        method = f"assumption_free_manski_{outcome_type}"
+        assumptions = None
+    elif regime_lbl == "C":
         method = "fold_local_covariate_stratified_rmst_bounds_regime_c"
         assumptions = (
             "regime_c: conditional_exchangeability_on_S_union_U_and_independent_censoring_on_S_and_pre_wall_U_"
@@ -1317,6 +1526,7 @@ def compute_stratified_identification_bounds(
         )
 
     out: dict[str, Any] = {
+        "regime": regime_lbl,
         "method": method,
         "certified_assumption_free": not any_strat,
         "manski_ate_bound": [m_ate_lo, m_ate_hi],
@@ -1326,8 +1536,11 @@ def compute_stratified_identification_bounds(
         "stratified_ate_bound": None if is_pure_regime_a else [l_hat, u_hat],
         "stratified_ate_ci_bound": None if is_pure_regime_a else [ci_lo, ci_hi],
         "identified_set_ci_bound": [set_ci_lo, set_ci_hi],
-        "supported_mass_arm0": sup_mass[0],
-        "supported_mass_arm1": sup_mass[1],
+        "supported_mass_arm0": float(np.mean(ctx_sup[0])) if n > 0 else 0.0,
+        "supported_mass_arm1": float(np.mean(ctx_sup[1])) if n > 0 else 0.0,
+        "ctx_supported_mask_arm0": ctx_sup[0].tolist(),
+        "ctx_supported_mask_arm1": ctx_sup[1].tolist(),
+        "ctx_fold_ids": folds_use.astype(int).tolist(),
         "crossover_fallback": bool(crossover_fallback),
         "degenerate_fallback": bool(degenerate_fallback),
         "bound_width_stratified": None if is_pure_regime_a else width_strat,

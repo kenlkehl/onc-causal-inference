@@ -13789,7 +13789,10 @@ class _OutsideInCausalPipelineBase:
                     "cate_weights": {},
                     "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": reason}],
                     **(
-                        {"query_structural_supported": [False] * n_q}
+                        {
+                            "query_structural_supported": [False] * n_q,
+                            "ctx_ate_coherence_err": None,
+                        }
                         if feasibility_extra is not None
                         else {}
                     ),
@@ -14011,6 +14014,7 @@ class _OutsideInCausalPipelineBase:
             id_bounds.update(stratified_bounds)
         q_struct_fu: dict[str, Any] = {}
         if feasibility_extra is not None:
+            q_struct_fu["ctx_ate_coherence_err"] = None
             if bool(support_diag.get("marginal_failed", False)):
                 q_struct_fu["query_structural_supported"] = [False] * n_q
             else:
@@ -14424,26 +14428,38 @@ class _OutsideInCausalPipelineBase:
                 if use_strat_bnds:
                     from .stratified_bounds import compute_stratified_identification_bounds
 
-                    # Assemble strictly fold-local partitions (P0-09) whenever followup_support hit
+                    # Assemble strictly fold-local partitions & individual withdrawal leaves (M1f P1-D06)
                     fp_rmst_0: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
                     fp_rmst_1: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                    wl_rmst_0: dict[int, list[tuple[np.ndarray, np.ndarray]]] | None = None
+                    wl_rmst_1: dict[int, list[tuple[np.ndarray, np.ndarray]]] | None = None
                     if not bool(support_diag.get("marginal_failed", False)):
                         if 0 in fu_fp_map:
                             fp_rmst_0 = {}
+                            wl_rmst_0 = {}
                             for kf, (ut_f, uv_f) in fu_fp_map[0].items():
                                 tr_m = folds != int(kf)
                                 va_m = folds == int(kf)
                                 base_tr = u0_non_fu[tr_m] if u0_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
                                 base_va = u0_non_fu[va_m] if u0_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
                                 fp_rmst_0[int(kf)] = (base_tr | ut_f, base_va | uv_f)
+                                leaves_k0 = [(ut_f, uv_f)]
+                                if bool(np.any(base_tr)):
+                                    leaves_k0.append((base_tr, base_va))
+                                wl_rmst_0[int(kf)] = leaves_k0
                         if 1 in fu_fp_map:
                             fp_rmst_1 = {}
+                            wl_rmst_1 = {}
                             for kf, (ut_f, uv_f) in fu_fp_map[1].items():
                                 tr_m = folds != int(kf)
                                 va_m = folds == int(kf)
                                 base_tr = u1_non_fu[tr_m] if u1_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
                                 base_va = u1_non_fu[va_m] if u1_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
                                 fp_rmst_1[int(kf)] = (base_tr | ut_f, base_va | uv_f)
+                                leaves_k1 = [(ut_f, uv_f)]
+                                if bool(np.any(base_tr)):
+                                    leaves_k1.append((base_tr, base_va))
+                                wl_rmst_1[int(kf)] = leaves_k1
 
                     strat_b_rmst = compute_stratified_identification_bounds(
                         outcome_type="rmst",
@@ -14457,6 +14473,8 @@ class _OutsideInCausalPipelineBase:
                         unsupported_mask_arm1=u1_rmst_sup,
                         fold_partitions_arm0=fp_rmst_0,
                         fold_partitions_arm1=fp_rmst_1,
+                        withdrawal_leaf_partitions_arm0=wl_rmst_0,
+                        withdrawal_leaf_partitions_arm1=wl_rmst_1,
                         abstention_reasons=[rmst_reason],
                         positivity_failed=False,
                         seed=seed,
@@ -16275,6 +16293,7 @@ class _OutsideInCausalPipelineBase:
                                 fu_q_unsup = np.asarray(fu_m_raw, dtype=bool)
                         q_struct_pos = (~(q_unsup_mask | fu_q_unsup)).tolist() if n_q > 0 else []
                     feas_ex_pos["query_structural_supported"] = q_struct_pos
+                    feas_ex_pos["ctx_ate_coherence_err"] = None
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -16440,6 +16459,29 @@ class _OutsideInCausalPipelineBase:
             )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
+        out_scale = rmst_H if is_rmst else 1.0
+        ctx_outcome_scale_ref = (
+            rmst_H if is_rmst else (1.0 if ot == "binary" else max(float(np.std(y_raw)), 1e-12))
+        )
+
+        def _project_pair(u0_c: np.ndarray, u1_c: np.ndarray, u0_e: np.ndarray, u1_e: np.ndarray, a_sel: float):
+            if self._v35_enhanced and a_sel <= 0.0:
+                return project_constant_contrast_box_and_moments(
+                    u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+                )
+            if self._v34_hardened:
+                return project_midpoint_preserving_arms(
+                    u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0,
+                    relative_continuous=self._v35_enhanced,
+                )
+            if self._v33_deep and a_sel <= 0.0:
+                return project_constant_contrast_box_and_moments(
+                    u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+                )
+            return project_joint_box_and_moments(
+                u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+            )
+
         u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
         u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
         u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
@@ -16479,26 +16521,26 @@ class _OutsideInCausalPipelineBase:
                 if is_bnd:
                     u0_q_sel = np.clip(u0_q_sel, 1e-4, 1.0 - 1e-4)
                     u1_q_sel = np.clip(u1_q_sel, 1e-4, 1.0 - 1e-4)
-        if self._v35_enhanced and alpha_star <= 0.0:
-            mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
-            )
-        elif self._v34_hardened:
-            mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0,
-                relative_continuous=self._v35_enhanced,
-            )
-        elif self._v33_deep and alpha_star <= 0.0:
-            mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
-            )
-        else:
-            mu0_q_out, mu1_q_out, tau_q_out = project_joint_box_and_moments(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
+
+        mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
+            u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
+        )
+        collapsed_flat_cate = False
+        # M1f §2.5 (#820): Context-only degenerate-flat-CATE S2 self-enforcement (exact 0.0 batch indep!)
+        if use_feas_gates and alpha_star > 0.0 and float(np.ptp(tau_ctx_proj * out_scale)) <= 1e-7 * ctx_outcome_scale_ref:
+            alpha_star = 0.0
+            collapsed_flat_cate = True
+            u0_ctx_sel, u1_ctx_sel = deployed_oof[0.0]
+            u0_q_sel = np.mean(deployed_qf[0.0][0], axis=0)
+            u1_q_sel = np.mean(deployed_qf[0.0][1], axis=0)
+            mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
+                u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, 0.0
             )
 
-        # Scale RMST back to horizon units (continuous is already unscaled; binary has scale 1.0)
-        out_scale = rmst_H if is_rmst else 1.0
+        mu0_q_out, mu1_q_out, tau_q_out = _project_pair(
+            u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, alpha_star
+        )
+        ctx_ate_coherence_err = float(abs(float(np.mean(mu1_ctx_proj - mu0_ctx_proj)) - ate_s) * out_scale)
         e_q_out = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
 
         # Aggregate propensity, arm-outcome, and CATE simplex weights across folds cleanly.
@@ -16726,6 +16768,8 @@ class _OutsideInCausalPipelineBase:
             cate_ab_flag = bool(alpha_star <= 0.0)
             if cate_feas is not None and not cate_feas.cate_feasible:
                 cate_ab_reason: str | None = cate_feas.cate_structural_reasons[0]
+            elif collapsed_flat_cate:
+                cate_ab_reason = "degenerate_flat_cate"
             elif cate_ab_flag:
                 cate_ab_reason = "null_or_underpowered_hte_gate_closed"
             else:
@@ -16744,6 +16788,8 @@ class _OutsideInCausalPipelineBase:
                 metrics=met_all,
                 extra_warnings=extra_w_rel,
             )
+            feas_rel_extra["point_estimate_withheld"] = False
+            feas_rel_extra["ctx_ate_coherence_err"] = ctx_ate_coherence_err
             q_pos_ok = np.ones(n_q, dtype=bool)
             q_pos_raw = pos_diag_extra.get("query_positivity_supported")
             if q_pos_raw is not None and len(q_pos_raw) == n_q:

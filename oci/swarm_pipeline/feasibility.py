@@ -88,7 +88,15 @@ def _leave_top1_out_ess(w: np.ndarray) -> tuple[float, float]:
 
 
 def _standardize_shape_matrix(X: np.ndarray | None) -> np.ndarray:
-    """Impute finite context column means and standardize varying columns to unit RMS."""
+    """Frozen M1f P1-D02 Gate I2 float64 preprocessing: median impute, scale-relative filter, canonical sort.
+
+    Strictly operates on imputed value columns (zero appended missingness indicators):
+      1. Drop all-nonfinite columns.
+      2. Impute remaining nonfinite entries to exact sorted finite median (float64).
+      3. Retain column j iff s_j = std(x_imp, ddof=0) > 0 and s_j > 1e-12 * max|x_imp|.
+      4. Standardize z_j = (x_imp - mu_j) / s_j and sort columns lexicographically.
+    Scale-safe across nonzero multiplicative rescalings in [1e-100, 1e100].
+    """
     if X is None:
         return np.zeros((0, 0), dtype=np.float64)
     arr = np.asarray(X, dtype=np.float64)
@@ -103,28 +111,25 @@ def _standardize_shape_matrix(X: np.ndarray | None) -> np.ndarray:
     for j in np.flatnonzero(has_fin):
         col = arr[:, j]
         fin_j = finite[:, j]
-        obs = col[fin_j]
-        if obs.size < 2:
+        obs_sorted = np.sort(col[fin_j])
+        if obs_sorted.size < 2:
             continue
-        c_max = float(np.max(obs))
-        c_min = float(np.min(obs))
-        if not (math.isfinite(c_max) and math.isfinite(c_min)) or c_max <= c_min:
+        med_j = float(np.median(obs_sorted))
+        x_imp = np.where(fin_j, col, med_j).astype(np.float64, copy=False)
+        max_abs = float(np.max(np.abs(x_imp)))
+        if (not math.isfinite(max_abs)) or max_abs <= 0.0:
             continue
-        scale = max(abs(c_max), abs(c_min))
-        if scale <= 0.0:
+        # Scale by max_abs prior to squaring so [1e-100, 1e100] rescalings never under/overflow
+        x_s = x_imp / max_abs
+        mu_s = float(np.mean(x_s))
+        xc_s = x_s - mu_s
+        sd_s = math.sqrt(float(np.mean(xc_s * xc_s)))
+        if (not math.isfinite(sd_s)) or sd_s <= 0.0 or sd_s <= 1e-12:
             continue
-        obs_s = obs / scale
-        mean_s = float(np.mean(obs_s))
-        z = np.zeros(n, dtype=np.float64)
-        z[fin_j] = obs_s - mean_s
-        z -= float(np.mean(z))
-        rms = math.sqrt(float(np.mean(z * z)))
-        if not math.isfinite(rms) or rms <= 1e-12:
-            continue
-        cols.append(z / rms)
+        cols.append((xc_s / sd_s).astype(np.float64, copy=False))
     if not cols:
         return np.zeros((n, 0), dtype=np.float64)
-    # Canonical lexicographic column ordering prior to SVD/kernels (M1e P1-D02: bit-exact col-perm invariance)
+    # Canonical lexicographic column ordering prior to SVD/kernels (M1f P1-D02)
     cols.sort(key=lambda c: tuple(c.tolist()))
     return np.column_stack(cols)
 
@@ -191,21 +196,24 @@ def _arm_centered_outcome_vector(
     else:
         return None
 
-    # Arm-center strictly so treatment main effect never leaks into outcome confounding test
-    v_y = np.zeros(n, dtype=np.float64)
+    # Global center then arm-center with scale-relative degeneracy guard (M1f P1-D02):
+    # ||y_arm||_2 == 0 or ||y_arm||_2 <= 1e-12 * sqrt(n) * max|Y - Y_bar| -> degenerate (None).
+    # Divide by y0_max before squaring for exact scale invariance across [1e-100, 1e100].
+    y0 = y_vec - float(np.mean(y_vec))
+    y0_max = float(np.max(np.abs(y0)))
+    if (not math.isfinite(y0_max)) or y0_max <= 0.0:
+        return None
+    y0_s = y0 / y0_max
+    y_arm_s = np.zeros(n, dtype=np.float64)
     for arm_v in (0, 1):
         ma = a_int == arm_v
         if np.any(ma):
-            ya = y_vec[ma]
-            sc = float(np.max(np.abs(ya)))
-            if sc > 0.0:
-                ya_s = ya / sc
-                v_y[ma] = (ya_s - float(np.mean(ya_s))) * sc
-    v_y -= float(np.mean(v_y))
-    rms = math.sqrt(float(np.mean(v_y * v_y)))
-    if not math.isfinite(rms) or rms <= 1e-12:
+            ya_s = y0_s[ma]
+            y_arm_s[ma] = ya_s - float(np.mean(ya_s))
+    norm_s = math.sqrt(float(np.dot(y_arm_s, y_arm_s)))
+    if (not math.isfinite(norm_s)) or norm_s == 0.0 or norm_s <= 1e-12 * math.sqrt(float(n)):
         return None
-    return v_y / rms
+    return (y_arm_s / norm_s).astype(np.float64, copy=False)
 
 
 def _kazi_aoual_score_and_p(
@@ -234,10 +242,14 @@ def _kazi_aoual_score_and_p(
 
     nf = float(n)
     v_c = np.asarray(v, dtype=np.float64) - float(np.mean(v))
-    s2_raw = float(np.dot(v_c, v_c))
-    if not math.isfinite(s2_raw) or s2_raw <= 1e-18:
+    v_peak = float(np.max(np.abs(v_c))) if v_c.size > 0 else 0.0
+    if (not math.isfinite(v_peak)) or v_peak <= 0.0:
         return 0.0, 0.0, 1.0
-    v_unit = v_c / math.sqrt(s2_raw)
+    v_s_sc = v_c / v_peak
+    s2_sc = float(np.dot(v_s_sc, v_s_sc))
+    if (not math.isfinite(s2_sc)) or s2_sc <= 0.0:
+        return 0.0, 0.0, 1.0
+    v_unit = v_s_sc / math.sqrt(s2_sc)
     s2 = 1.0
     s4 = float(np.sum(v_unit * v_unit * v_unit * v_unit))
 
@@ -352,10 +364,14 @@ def _shared_subspace_hollow_perm_p(
         return 1.0
 
     vy_c = np.asarray(v_y, dtype=np.float64) - float(np.mean(v_y))
-    ny = math.sqrt(float(np.dot(vy_c, vy_c)))
-    if (not math.isfinite(ny)) or ny <= 1e-12:
+    vy_peak = float(np.max(np.abs(vy_c))) if vy_c.size > 0 else 0.0
+    if (not math.isfinite(vy_peak)) or vy_peak <= 0.0:
         return 1.0
-    vy_u = _canonicalize_vector_sign(vy_c / ny)
+    vy_sc = vy_c / vy_peak
+    ny_sc = math.sqrt(float(np.dot(vy_sc, vy_sc)))
+    if (not math.isfinite(ny_sc)) or ny_sc == 0.0 or ny_sc <= 1e-12 * math.sqrt(float(n)):
+        return 1.0
+    vy_u = _canonicalize_vector_sign(vy_sc / ny_sc)
 
     # Canonical row order strictly invariant to row perm, col perm, A <-> 1-A, and Y -> cY + d
     diag_raw = (U * U) @ gamma_raw
@@ -419,9 +435,6 @@ def _shared_subspace_hollow_perm_p(
         kv_y = U_can @ (gamma * g_y) - diag_k * vy_can
         kv_a = U_can @ (gamma * g_a) - diag_k * va_canon
         obs = abs(float(np.dot(va_canon, kv_y)))
-        if obs <= 1e-15:
-            p_kernels.append(1.0)
-            continue
         t1 = Va_perm.T @ kv_y
         t2 = Vy_perm.T @ kv_a
         t_null = np.abs(t1 + t2)
@@ -475,20 +488,22 @@ def compute_shape_diagnostics(
         empty_out["global_shared_conf_p"] = 1.0
         return empty_out
 
-    # Thin SVD in O(n * d * min(n, d)): Z = U diag(s) V^T, with Z^T 1 = 0 => U^T 1 = 0
+    # Thin SVD in O(n * d * min(n, d)) with M1f P1-D02 LAPACK scale-relative rank tolerance
     U_full, svals, _ = np.linalg.svd(Z, full_matrices=False)
-    lam_all = (svals * svals) / float(n)
-    lam_max = float(lam_all[0]) if lam_all.size > 0 else 0.0
-    if lam_max <= 1e-14:
+    s_max = float(svals[0]) if svals.size > 0 else 0.0
+    if (not math.isfinite(s_max)) or s_max <= 0.0:
         empty_out["global_confounding_p"] = 1.0
         empty_out["global_treat_p"] = 1.0
         empty_out["global_shared_conf_p"] = 1.0
         return empty_out
 
-    keep_r = lam_all > 1e-12 * lam_max
+    eps_f64 = float(np.finfo(np.float64).eps)
+    keep_r = svals > float(max(n, d_eff)) * eps_f64 * s_max
     U = U_full[:, keep_r]
-    lam = lam_all[keep_r]
+    s_keep = svals[keep_r]
+    lam = (s_keep * s_keep) / float(n)
     r_cnt = int(lam.size)
+    lam_max = float(lam[0]) if r_cnt > 0 else 0.0
 
     tr1 = float(np.sum(lam))
     tr2 = float(np.sum(lam * lam))
@@ -649,12 +664,16 @@ def compute_weighted_smd_sandwich_stats(
     al1: np.ndarray,
     ess0: float,
     ess1: float,
+    *,
+    active_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Coordinate-wise Hajek sandwich SE floored by Kish SE for weighted SMD (M1e P1-D05).
+    """Coordinate-wise Hajek sandwich SE floored by Kish SE for weighted SMD (M1f P1-D05).
 
     Empirically calibrated asymptotic corroboration heuristic (NOT claimed as an exact
-    finite-sample null theorem under X-dependent IPW weights). Uses pooled unweighted
-    sample SD (ddof=1) denominator matching unified_v3 balance diagnostics.
+    finite-sample null theorem under X-dependent IPW weights). Uses full-cohort unweighted
+    population SD (ddof=0) denominator matching unified_v3.py:8191-8197 verbatim (zero
+    div-by-0 when X == A, clean singleton-arm and all-missing branches, explicit resolved-row
+    active_mask support for RMST compound weights).
     Returns ``(abs_smd_vec, se_smd_vec, d_bal)``.
     """
     if X_bal is None:
@@ -662,9 +681,15 @@ def compute_weighted_smd_sandwich_stats(
     arr = np.asarray(X_bal, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] != len(a_int) or arr.shape[1] == 0:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
-    m0 = a_int == 0
-    m1 = a_int == 1
-    if int(np.sum(m0)) < 2 or int(np.sum(m1)) < 2:
+    if active_mask is not None:
+        act = np.asarray(active_mask, dtype=bool).reshape(-1)
+        if act.size != len(a_int):
+            return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
+    else:
+        act = np.ones(len(a_int), dtype=bool)
+    m0 = (a_int == 0) & act
+    m1 = (a_int == 1) & act
+    if int(np.sum(m0)) < 1 or int(np.sum(m1)) < 1:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
 
     w0 = np.where(np.isfinite(al0[m0]) & (al0[m0] > 0.0), al0[m0], 0.0)
@@ -675,7 +700,9 @@ def compute_weighted_smd_sandwich_stats(
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), 0
     wt0 = w0 / s0
     wt1 = w1 / s1
-    se_kish = math.sqrt(1.0 / max(float(ess0), 1.0) + 1.0 / max(float(ess1), 1.0))
+    ess0_act = _within_arm_ess_and_leverage(w0)[0]
+    ess1_act = _within_arm_ess_and_leverage(w1)[0]
+    se_kish = math.sqrt(1.0 / max(float(ess0_act), 1.0) + 1.0 / max(float(ess1_act), 1.0))
 
     abs_smds: list[float] = []
     se_smds: list[float] = []
@@ -684,23 +711,20 @@ def compute_weighted_smd_sandwich_stats(
         fin = np.isfinite(col)
         if not np.any(fin):
             continue
-        med = float(np.median(col[fin]))
-        x = np.where(fin, col, med)
-        if float(np.std(x)) <= 1e-12:
+        med = float(np.median(np.sort(col[fin])))
+        x = np.where(fin, col, med).astype(np.float64, copy=False)
+        mu_all = float(np.mean(x))
+        s_all = float(np.std(x, ddof=0))
+        if (not math.isfinite(s_all)) or s_all <= 1e-8 * max(1.0, abs(mu_all)):
             continue
         x0 = x[m0]
         x1 = x[m1]
-        v0 = float(np.var(x0, ddof=1))
-        v1 = float(np.var(x1, ddof=1))
-        s_pool = math.sqrt(0.5 * (v0 + v1))
-        if (not math.isfinite(s_pool)) or s_pool <= 1e-12:
-            continue
         mu0_w = float(np.dot(wt0, x0))
         mu1_w = float(np.dot(wt1, x1))
-        smd_j = abs(mu1_w - mu0_w) / s_pool
+        smd_j = abs(mu1_w - mu0_w) / s_all
         var_h0 = float(np.sum((wt0 * wt0) * ((x0 - mu0_w) ** 2)))
         var_h1 = float(np.sum((wt1 * wt1) * ((x1 - mu1_w) ** 2)))
-        se_sand_j = math.sqrt(max(var_h0 + var_h1, 0.0)) / s_pool
+        se_sand_j = math.sqrt(max(var_h0 + var_h1, 0.0)) / s_all
         abs_smds.append(smd_j)
         se_smds.append(max(se_sand_j, se_kish))
     return (
@@ -778,8 +802,9 @@ def evaluate_postfit_ate_feasibility(
 
     ess_rmst0: float | None = None
     ess_rmst1: float | None = None
-    n_res0 = n0
-    n_res1 = n1
+    smd_active_mask: np.ndarray | None = None
+    al0_smd = al0
+    al1_smd = al1
     if (
         outcome_type == "rmst"
         and t_norm_ctx is not None
@@ -793,10 +818,11 @@ def evaluate_postfit_ate_feasibility(
         g_safe = np.maximum(np.asarray(g_at_t_oof, dtype=np.float64), 0.05)
         res0 = m0 & resolved
         res1 = m1 & resolved
-        n_res0 = int(np.sum(res0))
-        n_res1 = int(np.sum(res1))
         ess_rmst0 = _within_arm_ess_and_leverage(al0[res0] / g_safe[res0])[0] if np.any(res0) else 0.0
         ess_rmst1 = _within_arm_ess_and_leverage(al1[res1] / g_safe[res1])[0] if np.any(res1) else 0.0
+        smd_active_mask = resolved
+        al0_smd = al0 / g_safe
+        al1_smd = al1 / g_safe
 
     # Propensity log-loss vs null marginal prevalence (strictly swap-symmetric)
     a_f = a_int.astype(np.float64)
@@ -814,15 +840,17 @@ def evaluate_postfit_ate_feasibility(
     p_treat_f = float(p_treat) if p_treat is not None and math.isfinite(float(p_treat)) else 1.0
     p_shared_f = float(p_shared) if p_shared is not None and math.isfinite(float(p_shared)) else 1.0
 
-    # Coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic (M1e P1-D05)
+    # Coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic (M1f P1-D05)
     abs_smd_vec, se_smd_vec, d_bal_sand = compute_weighted_smd_sandwich_stats(
-        X_bal_ctx, a_int, al0, al1, ess0, ess1
+        X_bal_ctx, a_int, al0_smd, al1_smd, ess0, ess1, active_mask=smd_active_mask
     )
     d_bal = max(1, d_bal_sand if d_bal_sand > 0 else d_eff)
     z_bonf_smd = float(sp_stats.norm.ppf(1.0 - 0.005 / float(d_bal)))
 
     def _weighted_smd_exceeds(tau0: float) -> bool:
-        if d_bal_sand > 0:
+        if X_bal_ctx is not None:
+            if d_bal_sand == 0:
+                return False
             thrs = np.maximum(float(tau0), z_bonf_smd * se_smd_vec)
             return bool(np.any(abs_smd_vec > thrs))
         return bool(max_smd > _calibrated_smd_threshold(ess0, ess1, d_bal, tau0))
@@ -830,7 +858,7 @@ def evaluate_postfit_ate_feasibility(
     reasons: list[str] = []
     warnings_ate: list[str] = []
 
-    # Gate I2 (M1e P1-D02): Unscreened dense high-dim confounding requires treatment association
+    # Gate I2 (M1f P1-D02): Unscreened dense high-dim confounding requires treatment association
     # AND hollow-kernel dual-permutation shared-subspace alignment (p_shared < 0.025, retaining
     # both marginal IV and prognostic associations!) AND finite-sample inability to adjust.
     high_dim_unscreened = bool(
@@ -857,18 +885,18 @@ def evaluate_postfit_ate_feasibility(
     elif (not wide_screen_reduced) and d_eff >= 0.9 * float(n):
         warnings_ate.append("high_dim_unscreened_warning")
 
-    # Gate I3 (M1e P1-D05): Ratio-guarded targeting ESS + pre-clipping LOO-1 raw ESS +
+    # Gate I3 (M1f P1-D05): Ratio-guarded targeting ESS + pre-clipping LOO-1 raw ESS +
     # coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic.
     ess_collapsed = False
     tail_corroborated = bool(clip_rate >= 0.05 or _weighted_smd_exceeds(0.25) or rbf_mmd2_z > 3.0)
-    for ess_a, ess_r_a, ess_rl_a, ess_rl_r_a, ess_rmst_a, n_res_a in (
-        (ess0, ess_r0, ess_raw_loo0, ess_raw_loo_r0, ess_rmst0, n_res0),
-        (ess1, ess_r1, ess_raw_loo1, ess_raw_loo_r1, ess_rmst1, n_res1),
+    for ess_a, ess_r_a, ess_rl_a, ess_rl_r_a, ess_rmst_a, n_arm_a in (
+        (ess0, ess_r0, ess_raw_loo0, ess_raw_loo_r0, ess_rmst0, n0),
+        (ess1, ess_r1, ess_raw_loo1, ess_raw_loo_r1, ess_rmst1, n1),
     ):
         if (ess_a < 10.0 and ess_r_a < 0.50) or ess_a < 6.0:
             ess_collapsed = True
         elif ess_rmst_a is not None and (
-            (ess_rmst_a < 8.0 and (ess_rmst_a / float(max(n_res_a, 1))) < 0.50)
+            (ess_rmst_a < 8.0 and (ess_rmst_a / float(max(n_arm_a, 1))) < 0.50)
             or ess_rmst_a < 5.0
         ):
             ess_collapsed = True
@@ -893,8 +921,8 @@ def evaluate_postfit_ate_feasibility(
                 and ess_rmst1 is not None
                 and min(ess_rmst0, ess_rmst1) < 20.0
                 and min(
-                    ess_rmst0 / float(max(n_res0, 1)),
-                    ess_rmst1 / float(max(n_res1, 1)),
+                    ess_rmst0 / float(max(n0, 1)),
+                    ess_rmst1 / float(max(n1, 1)),
                 )
                 < 0.50
             )

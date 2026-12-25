@@ -89,18 +89,32 @@ def _axes(study, cache, *, encounter_support=None, encounter_support_names=None,
                 )
 
 
-def _rank_key(x):
-    """Canonical missing-safe sign-invariant rank key (M1c P0-R05: NaN -> -1 fixed in both dirs)."""
+def _rank_key_with_orientation(x):
+    """Canonical missing-safe sign-invariant rank key + orientation (M1f P1-D03).
+
+    Maps finite values to dense ranks 0..m-1 and NaN/nonfinite to -1 in both directions.
+    Returns ``((neg_n_fin, sha256_digest), ori)`` where ``ori in (+1, -1)`` aligns ``x``
+    to the canonical orientation so sign-reversed rank ties (e.g. x_2 = -x_1) share the
+    exact same key and opposite canonical orientation.
+    """
     keep = np.isfinite(x)
     if not np.any(keep):
-        return 0, hashlib.sha256(b"").digest()
+        return (0, hashlib.sha256(b"").digest()), 1
     _, inverse = np.unique(x[keep], return_inverse=True)
     rank = np.full(len(x), -1, dtype=np.int64)
     rank[keep] = inverse
     reverse = np.full(len(x), -1, dtype=np.int64)
     reverse[keep] = inverse.max() - inverse
-    key = min(rank.tobytes(), reverse.tobytes())
-    return -int(keep.sum()), hashlib.sha256(key).digest()
+    r_b = rank.tobytes()
+    rev_b = reverse.tobytes()
+    if r_b <= rev_b:
+        return (-int(keep.sum()), hashlib.sha256(r_b).digest()), 1
+    return (-int(keep.sum()), hashlib.sha256(rev_b).digest()), -1
+
+
+def _rank_key(x):
+    """Canonical missing-safe sign-invariant rank key (M1c P0-R05: NaN -> -1 fixed in both dirs)."""
+    return _rank_key_with_orientation(x)[0]
 
 
 def _measurements(study, cache, *, encounter_support=None):
@@ -137,13 +151,15 @@ def _sorted_finite_sha256(x: np.ndarray, fin: np.ndarray) -> bytes:
     return hashlib.sha256(xf.tobytes()).digest()
 
 
-def _position_preserving_mask_hash(mask_tr: np.ndarray, rule_sig: str) -> str:
-    """Index-ordered position-preserving training mask SHA-256 (M1e P1-D03)."""
-    h = hashlib.sha256()
-    h.update(np.asarray(mask_tr, dtype=np.uint8).tobytes())
-    h.update(b"|")
-    h.update(str(rule_sig).encode("utf-8"))
-    return h.hexdigest()
+def _position_preserving_mask_hash(mask_tr: np.ndarray, rule_sig: str = "") -> str:
+    """Index-ordered position-preserving training mask SHA-256 (M1f P1-D03).
+
+    Hashes ONLY ``mask_tr.astype(np.uint8).tobytes()`` so complete ordering ties with
+    identical ``(hypergeom_p, -k_count, mask_tr)`` across families or axes collapse cleanly
+    into one equivalence class for conservative query intersection.
+    """
+    _ = rule_sig
+    return hashlib.sha256(np.asarray(mask_tr, dtype=np.uint8).tobytes()).hexdigest()
 
 
 def _fuse_arm_predicates(
@@ -153,11 +169,14 @@ def _fuse_arm_predicates(
     *,
     k_inc: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict]]:
-    """Frozen deterministic arm localization & incremental disjoint fusion (M1e P1-D03).
+    """Frozen deterministic arm localization & complete-tie equivalence-class fusion (M1f P1-D03).
 
-    Pools ALL corroborated univariate and hard joint predicates missing arm a, orders by
-    (hypergeom_p, -k_count, position_preserving_mask_sha256), sets primary wall U_a <- P_1,
-    and absorbs P_m ONLY if its disjoint increment P_m \\ U_a contains >= k_inc rows.
+    - Empty per-arm candidate list -> empty unsupported region (all False).
+    - Groups candidates sharing identical ``(exact_hypergeom_p, -k_count, mask_tr_sha256)``
+      into one equivalence class whose query mask is the conservative intersection across
+      all tied members (invariant to column order, axis sign flips, and family order!).
+    - Processes equivalence classes in strictly ascending lexicographic order of that key:
+      sets U_a <- E_1, and absorbs E_m (m >= 2) iff |M_tr^(m) \\ U_a| >= k_inc.
     """
     ctx_arm0 = np.zeros(n, dtype=bool)
     ctx_arm1 = np.zeros(n, dtype=bool)
@@ -169,39 +188,56 @@ def _fuse_arm_predicates(
         cands = [p for p in predicates if int(p["arm_missing"]) == arm]
         if not cands:
             continue
-        cands.sort(
-            key=lambda p: (
-                float(p["hypergeom_p"]),
-                -int(p["k_count"]),
-                str(p["mask_hash"]),
+        equiv: dict[tuple[float, int, str], list[dict]] = {}
+        for p in cands:
+            m_hash = str(
+                p.get("mask_hash")
+                or _position_preserving_mask_hash(np.asarray(p["mask_ctx"], dtype=bool))
             )
-        )
+            key = (float(p["hypergeom_p"]), -int(p["k_count"]), m_hash)
+            equiv.setdefault(key, []).append(p)
         u_arm = ctx_arm0 if arm == 0 else ctx_arm1
         q_arm = q_arm0 if arm == 0 else q_arm1
         first_taken = False
-        for p in cands:
-            m_ctx = np.asarray(p["mask_ctx"], dtype=bool)
-            m_q = np.asarray(p["mask_q"], dtype=bool)
+        for key in sorted(equiv.keys()):
+            grp = equiv[key]
+            m_ctx = np.asarray(grp[0]["mask_ctx"], dtype=bool)
+            q_masks = [np.asarray(p["mask_q"], dtype=bool) for p in grp]
+            m_q_inter = q_masks[0].copy()
+            for qm in q_masks[1:]:
+                m_q_inter &= qm
             if first_taken and np.any(u_arm):
                 if int(np.sum(m_ctx & (~u_arm))) < int(k_inc):
                     continue
             u_arm |= m_ctx
-            q_arm |= m_q
+            q_arm |= m_q_inter
             first_taken = True
-            accepted.append(p)
+            rule_ids = sorted({str(p.get("rule_id", "")) for p in grp})
+            accepted.append(
+                {
+                    "arm_missing": int(arm),
+                    "mask_ctx": m_ctx.tolist(),
+                    "mask_q": m_q_inter.tolist(),
+                    "k_count": int(-key[1]),
+                    "hypergeom_p": float(key[0]),
+                    "rule_id": "|".join(rule_ids),
+                    "mask_hash": key[2],
+                }
+            )
     return ctx_arm0, ctx_arm1, q_arm0, q_arm1, accepted
 
 
 def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
-    """Non-circular, deduplicated univariate axis pool with deterministic tie-break (M1e P1-D03).
+    """Non-circular, deduplicated univariate axis pool with sign-reversed rank-tie groups (M1f P1-D03).
 
     Constructed strictly from context covariates BEFORE computing k_min. Includes explicit
-    binary finite-presence indicators for every partially-missing axis. Deduplicates
-    identical rank keys deterministically by ``(source_priority, canonical_sorted_finite_sha256)``
-    and retains tied same-source columns with identical training values as a group whose
-    query predicate is their conservative intersection (100% col-perm invariant!).
+    binary finite-presence indicators for every partially-missing axis. Among columns sharing
+    ``k_rank``, keeps ONLY the highest-priority source (0: manual < 1: longitudinal_ts <
+    2: encounter < 3: finite_present) and retains ALL columns within that winning source
+    (including sign-reversed rank ties x_2 = -x_1!) as ONE indivisible rank-tied axis group
+    whose query predicate is their conservative aligned intersection.
     """
-    by_sig: dict[tuple, list[tuple[int, bytes, str, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    by_sig: dict[tuple, list[tuple[int, bytes, int, str, np.ndarray, np.ndarray, np.ndarray]]] = {}
     for source, x_raw, xq_raw in axes_iter:
         x = np.asarray(x_raw, dtype=float)
         xq = np.asarray(xq_raw, dtype=float)
@@ -213,33 +249,47 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
         if base_min_run <= n_fin <= n - base_min_run:
             pres_x = fin.astype(float)
             pres_q = np.isfinite(xq).astype(float)
-            sig_p = _rank_key(pres_x)
+            sig_p, ori_p = _rank_key_with_orientation(pres_x)
             lbl_p = f"{source}:finite_present"
             fin_p = np.ones(n, dtype=bool)
             by_sig.setdefault(sig_p, []).append(
-                (_axis_source_priority(lbl_p), _sorted_finite_sha256(pres_x, fin_p), lbl_p, pres_x, pres_q, fin_p)
+                (
+                    _axis_source_priority(lbl_p),
+                    _sorted_finite_sha256(pres_x, fin_p),
+                    int(ori_p),
+                    lbl_p,
+                    pres_x,
+                    pres_q,
+                    fin_p,
+                )
             )
         # 2. Continuous / ordinal axis when genuinely varying among finite rows
         xf = x[fin]
         if float(np.min(xf)) < float(np.max(xf)):
-            sig_v = _rank_key(x)
+            sig_v, ori_v = _rank_key_with_orientation(x)
             lbl_v = str(source)
             by_sig.setdefault(sig_v, []).append(
-                (_axis_source_priority(lbl_v), _sorted_finite_sha256(x, fin), lbl_v, x, xq, fin)
+                (
+                    _axis_source_priority(lbl_v),
+                    _sorted_finite_sha256(x, fin),
+                    int(ori_v),
+                    lbl_v,
+                    x,
+                    xq,
+                    fin,
+                )
             )
 
     pool = []
     for sig_key in sorted(by_sig.keys()):
         group = by_sig[sig_key]
-        group.sort(key=lambda t: (t[0], t[1], t[2]))
-        best_prio, best_val_sha, best_lbl, best_x, best_xq, best_fin = group[0]
-        # Retain all tied same-source columns with identical training values for conservative query intersection
-        tied_xqs = [best_xq]
-        for prio, v_sha, lbl, x_o, xq_o, fin_o in group[1:]:
-            if prio == best_prio and v_sha == best_val_sha and lbl == best_lbl and np.array_equal(fin_o, best_fin):
-                if np.allclose(x_o[best_fin], best_x[best_fin], rtol=0.0, atol=1e-12):
-                    tied_xqs.append(xq_o)
-        pool.append((best_lbl, best_x, tied_xqs, best_fin, sig_key[1]))
+        min_prio = min(t[0] for t in group)
+        winners = [t for t in group if t[0] == min_prio]
+        winners.sort(key=lambda t: (t[1], t[2], t[3]))
+        best_lbl = winners[0][3]
+        # Retain ALL winning-source columns sharing k_rank (incl. sign-reversed rank ties!)
+        members = [(t[4], t[5], t[6], int(t[2])) for t in winners]
+        pool.append((best_lbl, members, sig_key[1]))
     return pool
 
 
@@ -252,7 +302,7 @@ def _scan_monotone_axis_pool(
     floor=0.08,
     level=0.025,
 ):
-    """Exact order-statistic FWER scan with pinned corroboration & incremental disjoint selection (M1e P1-D03)."""
+    """Exact order-statistic FWER scan with closed-interval query rules & complete-tie fusion (M1f P1-D03)."""
     n = len(assignment)
     warn = np.zeros(n_query, dtype=bool)
     ambig = np.zeros(n_query, dtype=bool)
@@ -288,16 +338,20 @@ def _scan_monotone_axis_pool(
     n0_tot = n - n1_tot
     p_bar0 = float(n0_tot) / float(max(n, 1))
     p_bar1 = float(n1_tot) / float(max(n, 1))
-    candidates_by_arm = {0: [], 1: []}
+    raw_preds: list[dict] = []
+    meta_by_key: dict[tuple[int, float, int, str], dict] = {}
+    amb_by_key: dict[tuple[int, float, int, str], np.ndarray] = {}
 
-    for src_lbl, x, xq_list, fin, axis_hash in pool:
-        fin_idx = np.flatnonzero(fin)
-        order = fin_idx[np.argsort(x[fin_idx], kind="stable")]
-        ctx_has_nan = bool(not fin.all())
-        for sign in (1, -1):
-            ids = order if sign == 1 else order[::-1]
-            sx = sign * x
-            sx_ord = sx[ids]
+    for src_lbl, members, axis_hash in pool:
+        x_rep, _, fin_rep, ori_rep = members[0]
+        fin_idx = np.flatnonzero(fin_rep)
+        order_rep = fin_idx[np.argsort(ori_rep * x_rep[fin_idx], kind="stable")]
+        ctx_has_nan = bool(not fin_rep.all())
+        for scan_dir in (1, -1):
+            ids = order_rep if scan_dir == 1 else order_rep[::-1]
+            s_rep = scan_dir * ori_rep
+            sx_rep = s_rep * x_rep
+            sx_ord = sx_rep[ids]
             for missing_arm in (0, 1):
                 opp = assignment[ids] == missing_arm
                 all_fin_empty_arm = not bool(np.any(opp))
@@ -306,17 +360,17 @@ def _scan_monotone_axis_pool(
                     if first < min_run:
                         continue
                     v_stop = float(sx_ord[first])
-                    keep = fin & (sx < v_stop)
+                    keep = fin_rep & (sx_rep < v_stop)
                 else:
-                    if int(fin.sum()) >= n:
+                    if int(fin_rep.sum()) >= n:
                         continue
-                    keep = fin.copy()
+                    keep = fin_rep.copy()
                 size = int(keep.sum())
                 if size < min_run or size >= n:
                     continue
-                last_val = float(np.max(sx[keep]))
-                rem_fin = fin & (~keep)
-                if np.any(rem_fin) and float(np.min(sx[rem_fin])) <= last_val:
+                last_val_rep = float(np.max(sx_rep[keep]))
+                rem_fin = fin_rep & (~keep)
+                if np.any(rem_fin) and float(np.min(sx_rep[rem_fin])) <= last_val_rep:
                     continue
 
                 same_tot = n1_tot if missing_arm == 0 else n0_tot
@@ -333,101 +387,82 @@ def _scan_monotone_axis_pool(
                 if not (e_ok or p_hyp_bonf < 1e-3):
                     continue
 
-                # Conservative query intersection across tied identical-training columns (M1e P1-D03)
+                # Closed training-support query predicate intersected across ALL aligned tied members:
+                #   s_g = +1 -> isfinite(xq) & (xq <= x_(k))
+                #   s_g = -1 -> isfinite(xq) & (xq >= x_(n_fin-k+1))   [exact sign-flip mirror!]
+                #   finite exhaustion -> isfinite(xq)
+                #   NaN query -> False (except finite-presence P_miss where pres_q=0.0 <= 0.0 -> True!)
                 q_hit = np.ones(n_query, dtype=bool)
                 q_amb = np.zeros(n_query, dtype=bool)
-                for xq in xq_list:
-                    q_fin = np.isfinite(xq)
-                    hit_j = q_fin.copy() if all_fin_empty_arm else (q_fin & ((sign * xq) <= last_val))
+                for x_g, xq_g, fin_g, ori_g in members:
+                    q_fin = np.isfinite(xq_g)
+                    if all_fin_empty_arm:
+                        hit_j = q_fin.copy()
+                    else:
+                        s_g = scan_dir * ori_g
+                        last_val_g = float(np.max((s_g * x_g)[keep]))
+                        hit_j = q_fin & ((s_g * xq_g) <= last_val_g)
                     q_hit &= hit_j
                     if not ctx_has_nan:
                         q_amb |= ~q_fin
-                rule_id = f"uni:{src_lbl}:arm{missing_arm}:{'fin' if all_fin_empty_arm else f's{sign}'}"
-                m_hash = _position_preserving_mask_hash(keep, rule_id)
-                candidates_by_arm[missing_arm].append(
-                    (
-                        p_hyp,
-                        -size,
-                        m_hash,
-                        src_lbl,
-                        sign,
-                        last_val,
-                        keep,
-                        q_hit,
-                        q_amb,
-                        mean_e,
-                        fam_bound,
-                        p_hyp_bonf,
-                        rule_id,
-                    )
-                )
 
-    # Incremental disjoint multi-prefix selection using position-preserving mask SHA-256 (M1e P1-D03)
-    hits = 0
+                rule_id = f"uni:{src_lbl}:arm{missing_arm}:{'fin' if all_fin_empty_arm else f'd{scan_dir}'}"
+                m_hash = _position_preserving_mask_hash(keep)
+                raw_preds.append(
+                    {
+                        "arm_missing": int(missing_arm),
+                        "mask_ctx": keep.tolist(),
+                        "mask_q": q_hit.tolist(),
+                        "k_count": int(size),
+                        "hypergeom_p": float(p_hyp),
+                        "rule_id": rule_id,
+                        "mask_hash": m_hash,
+                    }
+                )
+                ck = (int(missing_arm), float(p_hyp), -int(size), m_hash)
+                if ck not in meta_by_key:
+                    meta_by_key[ck] = {
+                        "n_cell": int(size),
+                        "missing_arm": int(missing_arm),
+                        "measurement": f"univariate_monotone:{src_lbl}",
+                        "mean_e_oof": mean_e,
+                        "family_bound": float(fam_bound),
+                        "p_hypergeom_bonf": float(p_hyp_bonf),
+                    }
+                    amb_by_key[ck] = q_amb.copy()
+                else:
+                    amb_by_key[ck] |= q_amb
+
+    # Complete-tie equivalence-class incremental disjoint fusion (M1f P1-D03)
+    ctx_arm0, ctx_arm1, fused_q0, fused_q1, predicates = _fuse_arm_predicates(
+        raw_preds, n, n_query, k_inc=min_run
+    )
+    warn |= fused_q0 | fused_q1
     best = None
     best_key = None
     rules = []
-    predicates = []
-    for missing_arm in (0, 1):
-        cands = candidates_by_arm[missing_arm]
-        if not cands:
-            continue
-        cands.sort(key=lambda t: (t[0], t[1], t[2]))
-        u_arm = ctx_arm0 if missing_arm == 0 else ctx_arm1
-        for (
-            p_hyp,
-            neg_size,
-            m_hash,
-            src_lbl,
-            sign,
-            last_val,
-            keep,
-            q_hit,
-            q_amb,
-            mean_e,
-            fam_bound,
-            p_hyp_bonf,
-            rule_id,
-        ) in cands:
-            size = -int(neg_size)
-            if hits > 0 and np.any(u_arm):
-                disjoint_inc = int(np.sum(keep & (~u_arm)))
-                if disjoint_inc < min_run:
-                    continue
-            u_arm |= keep
-            warn |= q_hit
-            ambig |= q_amb
-            hits += 1
-            rules.append((missing_arm, sign, last_val, keep, q_hit))
-            predicates.append(
-                {
-                    "arm_missing": int(missing_arm),
-                    "mask_ctx": keep.tolist(),
-                    "mask_q": q_hit.tolist(),
-                    "k_count": int(size),
-                    "hypergeom_p": float(p_hyp),
-                    "rule_id": rule_id,
-                    "mask_hash": m_hash,
-                }
+    for p in predicates:
+        ck = (int(p["arm_missing"]), float(p["hypergeom_p"]), -int(p["k_count"]), str(p["mask_hash"]))
+        if ck in amb_by_key:
+            ambig |= amb_by_key[ck]
+        rules.append(
+            (
+                int(p["arm_missing"]),
+                np.asarray(p["mask_ctx"], dtype=bool),
+                np.asarray(p["mask_q"], dtype=bool),
             )
-            ck = (p_hyp, -size, m_hash)
-            if best_key is None or ck < best_key:
-                best_key = ck
-                best = {
-                    "n_cell": int(size),
-                    "missing_arm": int(missing_arm),
-                    "measurement": f"univariate_monotone:{src_lbl}",
-                    "mean_e_oof": mean_e,
-                    "family_bound": float(fam_bound),
-                    "p_hypergeom_bonf": float(p_hyp_bonf),
-                }
+        )
+        ord_k = (float(p["hypergeom_p"]), -int(p["k_count"]), str(p["mask_hash"]))
+        if best_key is None or ord_k < best_key:
+            best_key = ord_k
+            best = meta_by_key.get(ck)
 
     return (
         {
             "active": True,
             "tests": int(family),
             "n_axes": int(d_var),
-            "hits": int(hits),
+            "hits": int(len(predicates)),
             "min_run": int(min_run),
             "strongest": best,
             "rules": rules,
@@ -997,7 +1032,7 @@ def joint_assignment_screen(
         ctx_arm0, ctx_arm1, fused_q0, fused_q1, accepted_preds = _fuse_arm_predicates(
             all_hard_preds, n, study.n_q, k_inc=k_inc
         )
-        localized = w1 | w2 | w_uni | fused_q0 | fused_q1
+        localized = fused_q0 | fused_q1
     else:
         accepted_preds = []
         localized = w1 | w2 | w_uni

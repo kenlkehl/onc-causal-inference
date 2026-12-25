@@ -775,14 +775,15 @@ def test_p0_09_training_only_local_overlap_demotion_and_zero_width_ban():
         k: ((X[folds != k, 0] > 0.65), (X[folds == k, 0] > 0.65))
         for k in range(5)
     }
-    xi_orig, _, _, _, _, _, _, _ = stratified_bounds._fold_local_arm_scores(
+    xi_orig, _, _, _, _, _, _, _, cm_orig = stratified_bounds._fold_local_arm_scores(
         1, folds, fp1, A, Y, Y, None, None, X,
         outcome_type="binary", is_global_fail=False, positivity_failed=True,
     )
-    xi_pert, _, _, _, _, _, _, _ = stratified_bounds._fold_local_arm_scores(
+    xi_pert, _, _, _, _, _, _, _, cm_pert = stratified_bounds._fold_local_arm_scores(
         1, folds, fp1, A, Y_pert, Y_pert, None, None, X,
         outcome_type="binary", is_global_fail=False, positivity_failed=True,
     )
+    assert np.array_equal(cm_orig, cm_pert)
     # On fold-0 rows where A == 0, xi_s == mu_hat_1^{(0)}(X_i) depends ONLY on D_{-0}!
     f0_arm0_sup = fold0 & (A == 0) & (X[:, 0] <= 0.65)
     assert np.any(f0_arm0_sup)
@@ -1300,7 +1301,8 @@ def test_m1d_p0_c06_post_projection_non_degeneracy_and_cond_horizon():
     )
     lo, hi = b["stratified_ate_bound"]
     assert hi > lo + 1e-6, f"Post-projection zero-width collapse not prevented: [{lo}, {hi}]"
-    assert b["crossover_fallback"] is True
+    assert b["regime"] == "B"
+    assert b["crossover_fallback"] is False
     assert b["degenerate_fallback"] is True
     assert b["certified_assumption_free"] is True
 
@@ -1554,8 +1556,10 @@ def test_m1e_p1_d09_authenticated_digest_and_cross_field_schema_contract():
         "point_estimate_withheld": True,
         "abstention_reason": "insufficient_sample_size",
         "selected_alpha": 0.0,
+        "ctx_ate_coherence_err": None,
         "cate_abstained": True,
         "cate_abstention_reason": "ate_abstained",
+        "warnings": [],
         "ate_bound_low": -0.4,
         "ate_bound_high": 0.5,
         "manski_ate_bound": [-0.4, 0.5],
@@ -1570,6 +1574,7 @@ def test_m1e_p1_d09_authenticated_digest_and_cross_field_schema_contract():
             "cate_abstention_reason": "ate_abstained",
         },
         "identification_bounds": {
+            "regime": "A",
             "manski_ate_bound": [-0.4, 0.5],
             "manski_ate_ci_bound": [-0.55, 0.65],
             "stratified_ate_bound": None,
@@ -1583,6 +1588,9 @@ def test_m1e_p1_d09_authenticated_digest_and_cross_field_schema_contract():
             "width_reduction_vs_manski": None,
             "supported_mass_arm0": 0.0,
             "supported_mass_arm1": 0.0,
+            "ctx_supported_mask_arm0": [False, False, False, False, False, False],
+            "ctx_supported_mask_arm1": [False, False, False, False, False, False],
+            "ctx_fold_ids": [0, 1, 0, 1, 0, 1],
             "crossover_fallback": False,
             "degenerate_fallback": False,
         },
@@ -1624,6 +1632,401 @@ def test_m1e_p1_d09_authenticated_digest_and_cross_field_schema_contract():
     bad_dup["feasibility"]["cate_abstained"] = False
     with pytest.raises(ValueError, match="cate_abstained"):
         _mk(bad_dup).validate(n_q, "binary")
+
+
+def test_m1f_p1_d02_scale_relative_and_median_imputation_invariance():
+    """Verify M1f P1-D02: exact invariance across 1e-16..1e16 outcome/X rescaling, pure-A degeneracy, median imputation."""
+    rng = np.random.default_rng(9902)
+    n, d = 64, 90
+    X = rng.standard_normal((n, d))
+    X[0:6, 0] = np.nan
+    X[10:15, 1] = np.nan
+    X[:, 2] = np.nan  # all-missing column MUST be dropped cleanly
+    a = (rng.random(n) < expit(0.6 * np.nan_to_num(X[:, 0]) + 0.5 * X[:, 3])).astype(np.int64)
+    y = 0.8 * np.nan_to_num(X[:, 0]) + 0.6 * X[:, 3] + 0.5 * a + rng.normal(scale=0.5, size=n)
+
+    sh_ref = compute_shape_diagnostics(X, a, y, outcome_type="continuous")
+    assert sh_ref["d_manual_varying"] == d - 1  # zero appended missingness indicators!
+
+    # Scale-relative invariance across extreme outcome & covariate rescalings (1e-16, 1e-100, -1e-16, 1e+16)
+    for y_scale in (1e-16, -1e-16, 1e-100, 1e16, -1e16):
+        sh_y = compute_shape_diagnostics(X, a, y * y_scale, outcome_type="continuous")
+        assert abs(sh_y["global_treat_p"] - sh_ref["global_treat_p"]) == 0.0
+        assert abs(sh_y["global_shared_conf_p"] - sh_ref["global_shared_conf_p"]) == 0.0
+    for x_scale in (1e-16, -1e-16, 1e-100, 1e16):
+        sh_x = compute_shape_diagnostics(X * x_scale, a, y, outcome_type="continuous")
+        assert abs(sh_x["global_treat_p"] - sh_ref["global_treat_p"]) == 0.0
+        assert abs(sh_x["global_shared_conf_p"] - sh_ref["global_shared_conf_p"]) == 0.0
+
+    # Pure-A degenerate outcome (zero within-arm variation) -> p_shared == 1.0 even at 1e-16 / 1e+16!
+    for s_pa in (1.0, 1e-16, 1e16):
+        sh_pa = compute_shape_diagnostics(X, a, (3.0 * a + 1.0) * s_pa, outcome_type="continuous")
+        assert sh_pa["global_shared_conf_p"] == 1.0
+        assert sh_pa["global_treat_p"] == pytest.approx(sh_ref["global_treat_p"], abs=1e-12)
+
+
+def test_m1f_p1_d03_interior_boundary_sign_reversed_ties_and_complete_tie_fusion():
+    """Verify M1f P1-D03: closed-interval boundary (x=0.5 False), empty arm, sign-reversed rank tie, complete tie fusion."""
+    from oci.swarm_pipeline.joint_support import _fuse_arm_predicates
+
+    # 1. Astra's 200-row interior-boundary counterexample (80 at 0 all A=0; 120 at 1 balanced)
+    n = 200
+    x = np.array([0.0] * 80 + [1.0] * 120, dtype=np.float64)
+    a = np.array([0] * 80 + [0, 1] * 60, dtype=np.int64)
+    xq = np.array([-0.5, 0.0, 0.5, 1.0, 1.5, np.nan], dtype=np.float64)
+    st = FactualStudy(
+        study_id="p1d03_interior", outcome_type="binary", modality="tabular_only",
+        A_ctx=a, Y_ctx=np.zeros(n), n_q=len(xq), X_manual_ctx=x[:, None], X_manual_q=xq[:, None],
+    )
+    diag, loc = joint_assignment_screen(st, None, include_univariate_monotone=True, level=0.025)
+    assert diag["hard"] is True
+    # Closed-interval left tail x_q <= 0.0: True at -0.5 and 0.0; STRICTLY False at interior 0.5, 1.0, 1.5, NaN!
+    assert loc.tolist() == [True, True, False, False, False, False]
+    # Unaffected arm 0 has empty unsupported region while affected arm 1 has 80 rows!
+    assert int(np.sum(diag["context_hit_arm0"])) == 0
+    assert int(np.sum(diag["context_hit_arm1"])) == 80
+
+    # Exact sign-flip mirror (-x, -xq -> right tail x_q >= 0.0): bit-identical query mask!
+    st_neg = FactualStudy(
+        study_id="p1d03_interior_neg", outcome_type="binary", modality="tabular_only",
+        A_ctx=a, Y_ctx=np.zeros(n), n_q=len(xq), X_manual_ctx=(-x)[:, None], X_manual_q=(-xq)[:, None],
+    )
+    diag_n, loc_n = joint_assignment_screen(st_neg, None, include_univariate_monotone=True, level=0.025)
+    assert diag_n["hard"] is True
+    assert loc_n.tolist() == loc.tolist()
+
+    # 2. Sign-reversed rank tie (x2 = -x1 on training, divergent on query): exact col-perm & sign-flip invariance!
+    X_tr_tie = np.column_stack([x, -x])
+    X_q_tie = np.array([[0.0, 0.0], [0.0, -1.0], [1.0, 0.0], [np.nan, 0.0]], dtype=np.float64)
+    st_t1 = FactualStudy(
+        study_id="p1d03_rev_tie_1", outcome_type="binary", modality="tabular_only",
+        A_ctx=a, Y_ctx=np.zeros(n), n_q=4, X_manual_ctx=X_tr_tie, X_manual_q=X_q_tie,
+    )
+    st_t2 = FactualStudy(
+        study_id="p1d03_rev_tie_2", outcome_type="binary", modality="tabular_only",
+        A_ctx=a, Y_ctx=np.zeros(n), n_q=4, X_manual_ctx=X_tr_tie[:, ::-1], X_manual_q=X_q_tie[:, ::-1],
+    )
+    _, loc_t1 = joint_assignment_screen(st_t1, None, include_univariate_monotone=True, level=0.025)
+    _, loc_t2 = joint_assignment_screen(st_t2, None, include_univariate_monotone=True, level=0.025)
+    # Row 0: x1<=0 & x2>=0 -> True; Row 1: x1<=0 & x2=-1<0 -> False; Row 2: x1=1>0 -> False; Row 3: NaN -> False
+    assert loc_t1.tolist() == [True, False, False, False]
+    assert loc_t2.tolist() == loc_t1.tolist()
+
+    # 3. Complete ordering tie across distinct rule families in _fuse_arm_predicates -> conservative intersection!
+    mask_tr = [i < 80 for i in range(n)]
+    p_a = {"arm_missing": 1, "mask_ctx": mask_tr, "mask_q": [True, True, False], "k_count": 80, "hypergeom_p": 1e-30, "rule_id": "famA"}
+    p_b = {"arm_missing": 1, "mask_ctx": mask_tr, "mask_q": [True, False, True], "k_count": 80, "hypergeom_p": 1e-30, "rule_id": "famB"}
+    c0_1, c1_1, q0_1, q1_1, _ = _fuse_arm_predicates([p_a, p_b], n, 3, k_inc=24)
+    c0_2, c1_2, q0_2, q1_2, _ = _fuse_arm_predicates([p_b, p_a], n, 3, k_inc=24)
+    assert not np.any(c0_1) and not np.any(q0_1)
+    assert np.array_equal(c1_1, c1_2)
+    assert q1_1.tolist() == [True, False, False]
+    assert q1_2.tolist() == q1_1.tolist()
+
+
+def test_m1f_p1_d05_smd_x_equals_a_singleton_all_missing_and_rmst_resolved():
+    """Verify M1f P1-D05: X==A zero div-by-zero (full-cohort ddof=0 SD=0.5), singleton arm, all-missing, RMST active mask."""
+    from oci.swarm_pipeline.feasibility import compute_weighted_smd_sandwich_stats
+
+    # 1. Astra's exact X == A counterexample (20 control, 20 treated -> within-arm SD=0, full-cohort SD=0.5)
+    a = np.array([0] * 20 + [1] * 20, dtype=np.int64)
+    X_eq_a = np.column_stack([a.astype(np.float64), np.full(40, np.nan), np.ones(40)])
+    al = np.full(40, 2.0)
+    abs_s, se_s, d_b = compute_weighted_smd_sandwich_stats(X_eq_a, a, al, al, 20.0, 20.0)
+    assert d_b == 1  # all-missing & constant dropped; X==A retained cleanly!
+    assert abs_s[0] == pytest.approx(2.0, abs=1e-12)
+    assert se_s[0] == pytest.approx(math.sqrt(1.0 / 20.0 + 1.0 / 20.0), abs=1e-12)
+
+    # 2. Singleton arm (n0 = 1, n1 = 20) -> zero crash, finite sandwich floored by Kish SE
+    a_sing = np.array([0] + [1] * 20, dtype=np.int64)
+    x_sing = np.linspace(0.0, 1.0, 21)[:, None]
+    abs_sg, se_sg, d_sg = compute_weighted_smd_sandwich_stats(
+        x_sing, a_sing, np.ones(21), np.ones(21), 1.0, 20.0
+    )
+    assert d_sg == 1 and math.isfinite(float(abs_sg[0])) and float(se_sg[0]) >= math.sqrt(1.0 + 1.0 / 20.0) - 1e-12
+
+    # 3. RMST active_mask selects strictly resolved rows with compound weights
+    res_mask = np.zeros(40, dtype=bool)
+    res_mask[:10] = True
+    res_mask[20:30] = True
+    abs_r, se_r, d_r = compute_weighted_smd_sandwich_stats(
+        X_eq_a, a, al * 2.0, al * 2.0, 20.0, 20.0, active_mask=res_mask
+    )
+    assert d_r == 1 and abs_r[0] == pytest.approx(2.0, abs=1e-12)
+    # Resolved arm ESS is 10 per arm -> Kish SE = sqrt(1/10 + 1/10)
+    assert se_r[0] == pytest.approx(math.sqrt(0.2), abs=1e-12)
+
+
+def test_m1f_p1_d06_noncircular_sparse_substratum_and_overlapping_leaves():
+    """Verify M1f P1-D06: overall n=12 split into two n=6 sparse leaves -> t_fb == t_pool (non-circular!), plus overlapping leaves."""
+    from oci.swarm_pipeline.stratified_bounds import _compute_noncircular_case_ua_leaf_caps, _raw_km_supported_horizon
+
+    # 1. Astra's exact sparse sub-stratum counterexample: overall n=12 arm-1 rows, two n=6 sub-strata (both < 10!)
+    n_tr = 24
+    u_tr = np.ones(n_tr, dtype=bool)
+    u_va = np.ones(6, dtype=bool)
+    is_arm = np.array([True] * 12 + [False] * 12)
+    t_u = np.array([0.45] * 6 + [0.75] * 6 + [1.0] * 12, dtype=np.float64)
+    ev_u = np.zeros(n_tr, dtype=np.int8)  # censored at 0.45 and 0.75
+    e_oof = np.full(n_tr, 0.5, dtype=np.float64)
+    leaf1_tr = np.array([True] * 6 + [False] * 18)
+    leaf2_tr = np.array([False] * 6 + [True] * 6 + [False] * 12)
+    leaf1_va = np.array([True, True, True, False, False, False])
+    leaf2_va = np.array([False, False, False, True, True, True])
+    t_pool_exp = _raw_km_supported_horizon(t_u[is_arm], ev_u[is_arm], g_thr=0.05, min_at_risk=5)
+    cap_tr, cap_va, t_fb = _compute_noncircular_case_ua_leaf_caps(
+        u_tr, u_va, is_arm, t_u, ev_u, e_oof, [(leaf1_tr, leaf1_va), (leaf2_tr, leaf2_va)]
+    )
+    assert t_fb == pytest.approx(t_pool_exp, abs=1e-12)
+    assert np.allclose(cap_tr, t_pool_exp)
+    assert np.allclose(cap_va, t_pool_exp)
+
+    # 2. Overlapping eligible & ineligible leaves -> exact conservative minimum
+    n_tr2 = 60
+    u_tr2 = np.ones(n_tr2, dtype=bool)
+    u_va2 = np.ones(4, dtype=bool)
+    is_arm2 = np.array([True] * 30 + [False] * 30)
+    # First 15 arm rows censored at 0.30 (W1 eligible, t_raw=0.30); next 15 censored at 0.70 (W2 eligible, t_raw=0.70)
+    t_u2 = np.array([0.30] * 15 + [0.70] * 15 + [1.0] * 30, dtype=np.float64)
+    ev_u2 = np.zeros(n_tr2, dtype=np.int8)
+    e_oof2 = np.full(n_tr2, 0.5, dtype=np.float64)
+    w1_tr = np.array([i < 15 for i in range(n_tr2)])
+    w2_tr = np.array([15 <= i < 30 for i in range(n_tr2)])
+    w3_inelig_tr = np.array([i < 4 for i in range(n_tr2)])  # n=4 < 10 -> ineligible!
+    # Validation rows: [W1 only, W2 only, W1 & W2 overlap, W2 & W3_inelig overlap]
+    w1_va = np.array([True, False, True, False])
+    w2_va = np.array([False, True, True, True])
+    w3_va = np.array([False, False, False, True])
+    _, cap_va2, t_fb2 = _compute_noncircular_case_ua_leaf_caps(
+        u_tr2, u_va2, is_arm2, t_u2, ev_u2, e_oof2,
+        [(w1_tr, w1_va), (w2_tr, w2_va), (w3_inelig_tr, w3_va)],
+    )
+    assert cap_va2[0] == pytest.approx(0.30, abs=1e-12)  # W1 only
+    assert cap_va2[1] == pytest.approx(0.70, abs=1e-12)  # W2 only
+    assert cap_va2[2] == pytest.approx(0.30, abs=1e-12)  # W1 cap W2 -> min(0.30, 0.70) = 0.30
+    assert cap_va2[3] == pytest.approx(min(0.70, t_fb2), abs=1e-12)  # W2 cap W3_inelig -> min(0.70, t_fb)
+
+
+def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest_mutations():
+    """Verify M1f P1-D09: exhaustive {S1,S2,S3} schema truth table, mask-authenticated masses, & 40-field r9_pred_digest_v2."""
+    n_q = 4
+    n_ctx = 6
+
+    # 1. Valid State S2 (ATE released, CATE closed) & State S3 (ATE & CATE released)
+    ex_s2 = {
+        "abstained": False,
+        "point_estimate_withheld": False,
+        "abstention_reason": None,
+        "selected_alpha": 0.0,
+        "ctx_ate_coherence_err": 1e-14,
+        "cate_abstained": True,
+        "cate_abstention_reason": "null_or_underpowered_hte_gate_closed",
+        "warnings": ["small_sample_size_warning"],
+        "query_structural_supported": [True, True, True, True],
+        "neural_numeric_active": True,
+        "n_text_num_neural_cols_mean": 4.0,
+        "feasibility": {
+            "empirical_support_status": "supported_point_identified",
+            "ate_feasible": True,
+            "ate_abstained": False,
+            "ate_abstention_reasons": [],
+            "cate_feasible": True,
+            "cate_abstained": True,
+            "cate_abstention_reason": "null_or_underpowered_hte_gate_closed",
+        },
+        "capture_state_shift": {
+            "unseen_modality_capture_query_mask": [False, False, False, False],
+            "unseen_joint_pattern_query_mask": [False, False, False, False],
+            "any_unseen_query_capture_state": False,
+            "cohort_shift_warning": False,
+        },
+    }
+    p_s2 = CausalPrediction(
+        mu0=np.array([0.2, 0.3, 0.4, 0.5]),
+        mu1=np.array([0.3, 0.4, 0.5, 0.6]),
+        cate=np.full(n_q, 0.1),
+        ate=0.1,
+        ate_se=0.05,
+        propensity_q=np.full(n_q, 0.5),
+        extra=ex_s2,
+    )
+    p_s2.validate(n_q, "binary", n_ctx=n_ctx)
+
+    # Illegal hybrid: released, cate_abstained=False, but selected_alpha=0.0 -> MUST fail!
+    bad_s3_a0 = json.loads(json.dumps(ex_s2))
+    bad_s3_a0["cate_abstained"] = False
+    bad_s3_a0["cate_abstention_reason"] = None
+    bad_s3_a0["feasibility"]["cate_abstained"] = False
+    bad_s3_a0["feasibility"]["cate_abstention_reason"] = None
+    with pytest.raises(ValueError, match="State S3"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
+            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_a0,
+        ).validate(n_q, "binary")
+
+    # Illegal hybrid: State S3 with flat CATE (n_q >= 2) -> MUST fail!
+    bad_s3_flat = json.loads(json.dumps(bad_s3_a0))
+    bad_s3_flat["selected_alpha"] = 0.5
+    with pytest.raises(ValueError, match="non-flat CATE"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.full(n_q, 0.1),
+            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_flat,
+        ).validate(n_q, "binary")
+
+    # Valid State S3 passes cleanly!
+    CausalPrediction(
+        mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
+        ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_flat,
+    ).validate(n_q, "binary")
+
+    # 2. Mask-authenticated Regime B prediction + exhaustive field-by-field r9_pred_digest_v2 mutation test!
+    ex_s1 = {
+        "abstained": True,
+        "point_estimate_withheld": True,
+        "abstention_reason": "treatment_positivity_violation",
+        "selected_alpha": 0.0,
+        "ctx_ate_coherence_err": None,
+        "cate_abstained": True,
+        "cate_abstention_reason": "ate_abstained",
+        "warnings": ["low_ess_warning"],
+        "query_structural_supported": [True, False, True, False],
+        "neural_numeric_active": False,
+        "n_text_num_neural_cols_mean": 0.0,
+        "ate_bound_low": -0.2,
+        "ate_bound_high": 0.3,
+        "manski_ate_bound": [-0.5, 0.5],
+        "feasibility": {
+            "empirical_support_status": "empirical_overlap_violation",
+            "ate_feasible": False,
+            "ate_abstained": True,
+            "ate_abstention_reasons": ["treatment_positivity_violation"],
+            "cate_feasible": False,
+            "cate_abstained": True,
+            "cate_abstention_reason": "ate_abstained",
+        },
+        "identification_bounds": {
+            "regime": "B",
+            "manski_ate_bound": [-0.5, 0.5],
+            "manski_ate_ci_bound": [-0.6, 0.6],
+            "stratified_ate_bound": [-0.2, 0.3],
+            "stratified_ate_ci_bound": [-0.3, 0.4],
+            "identified_set_ci_bound": [-0.35, 0.45],
+            "ate_bound_low": -0.2,
+            "ate_bound_high": 0.3,
+            "bound_width_manski": 1.0,
+            "bound_width_stratified": 0.5,
+            "bound_width_ci": 0.7,
+            "width_reduction_vs_manski": 0.5,
+            "supported_mass_arm0": 0.5,
+            "supported_mass_arm1": 1.0,
+            "ctx_supported_mask_arm0": [True, True, True, False, False, False],
+            "ctx_supported_mask_arm1": [True, True, True, True, True, True],
+            "ctx_fold_ids": [0, 1, 0, 1, 0, 1],
+            "crossover_fallback": False,
+            "degenerate_fallback": False,
+            "overlap_ate_estimate": 0.05,
+            "overlap_ate_se": 0.08,
+            "overlap_population_mass": 0.5,
+        },
+        "capture_state_shift": {
+            "unseen_modality_capture_query_mask": [False, True, False, False],
+            "unseen_joint_pattern_query_mask": [False, False, True, False],
+            "any_unseen_query_capture_state": True,
+            "cohort_shift_warning": False,
+        },
+    }
+
+    def _mk_s1(ex):
+        return CausalPrediction(
+            mu0=np.full(n_q, np.nan), mu1=np.full(n_q, np.nan), cate=np.full(n_q, np.nan),
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=np.full(n_q, 0.5), extra=ex,
+        )
+
+    p_s1 = _mk_s1(ex_s1)
+    p_s1.validate(n_q, "binary", n_ctx=n_ctx)
+    d_ref = p_s1.digest("study_x", "r9_unified")
+
+    # Mask-recomputed mass mismatch MUST fail validation!
+    bad_mass = json.loads(json.dumps(ex_s1))
+    bad_mass["identification_bounds"]["supported_mass_arm0"] = 0.75
+    with pytest.raises(ValueError, match="supported_mass_arm0"):
+        _mk_s1(bad_mass).validate(n_q, "binary", n_ctx=n_ctx)
+
+    # All-supported masks on abstained Regime B without degenerate_fallback=True MUST fail!
+    bad_allsup = json.loads(json.dumps(ex_s1))
+    bad_allsup["identification_bounds"]["ctx_supported_mask_arm0"] = [True] * n_ctx
+    bad_allsup["identification_bounds"]["supported_mass_arm0"] = 1.0
+    with pytest.raises(ValueError, match="degenerate_fallback"):
+        _mk_s1(bad_allsup).validate(n_q, "binary", n_ctx=n_ctx)
+
+    # crossover_fallback=True without degenerate_fallback=True on Regime B MUST fail!
+    bad_cross = json.loads(json.dumps(ex_s1))
+    bad_cross["identification_bounds"]["crossover_fallback"] = True
+    with pytest.raises(ValueError, match="regime == 'C'"):
+        _mk_s1(bad_cross).validate(n_q, "binary", n_ctx=n_ctx)
+
+    # Exhaustive field-by-field r9_pred_digest_v2 mutation checks: EVERY listed field changes digest!
+    mutations = [
+        ("abstained", lambda e: e.__setitem__("abstained", False)),
+        ("point_estimate_withheld", lambda e: e.__setitem__("point_estimate_withheld", False)),
+        ("abstention_reason", lambda e: e.__setitem__("abstention_reason", "collapsed_ess_infeasible")),
+        ("cate_abstained", lambda e: e.__setitem__("cate_abstained", False)),
+        ("cate_abstention_reason", lambda e: e.__setitem__("cate_abstention_reason", "other")),
+        ("selected_alpha", lambda e: e.__setitem__("selected_alpha", 0.25)),
+        ("ctx_ate_coherence_err", lambda e: e.__setitem__("ctx_ate_coherence_err", 0.001)),
+        ("query_structural_supported", lambda e: e.__setitem__("query_structural_supported", [False, False, True, False])),
+        ("neural_numeric_active", lambda e: e.__setitem__("neural_numeric_active", True)),
+        ("n_text_num_neural_cols_mean", lambda e: e.__setitem__("n_text_num_neural_cols_mean", 3.5)),
+        ("warnings", lambda e: e.__setitem__("warnings", ["low_ess_warning", "extra_warn"])),
+        ("feas.empirical_support_status", lambda e: e["feasibility"].__setitem__("empirical_support_status", "operational_infeasible")),
+        ("feas.ate_feasible", lambda e: e["feasibility"].__setitem__("ate_feasible", True)),
+        ("feas.ate_abstained", lambda e: e["feasibility"].__setitem__("ate_abstained", False)),
+        ("feas.ate_abstention_reasons", lambda e: e["feasibility"].__setitem__("ate_abstention_reasons", ["collapsed_ess_infeasible"])),
+        ("feas.cate_feasible", lambda e: e["feasibility"].__setitem__("cate_feasible", True)),
+        ("feas.cate_abstained", lambda e: e["feasibility"].__setitem__("cate_abstained", False)),
+        ("feas.cate_abstention_reason", lambda e: e["feasibility"].__setitem__("cate_abstention_reason", "low_ess")),
+        ("ib.regime", lambda e: e["identification_bounds"].__setitem__("regime", "C")),
+        ("ib.manski_ate_bound", lambda e: e["identification_bounds"].__setitem__("manski_ate_bound", [-0.4, 0.5])),
+        ("ib.manski_ate_ci_bound", lambda e: e["identification_bounds"].__setitem__("manski_ate_ci_bound", [-0.65, 0.6])),
+        ("ib.stratified_ate_bound", lambda e: e["identification_bounds"].__setitem__("stratified_ate_bound", [-0.15, 0.3])),
+        ("ib.stratified_ate_ci_bound", lambda e: e["identification_bounds"].__setitem__("stratified_ate_ci_bound", [-0.31, 0.4])),
+        ("ib.identified_set_ci_bound", lambda e: e["identification_bounds"].__setitem__("identified_set_ci_bound", [-0.36, 0.45])),
+        ("ib.ate_bound_low", lambda e: e["identification_bounds"].__setitem__("ate_bound_low", -0.21)),
+        ("ib.ate_bound_high", lambda e: e["identification_bounds"].__setitem__("ate_bound_high", 0.31)),
+        ("ib.bound_width_manski", lambda e: e["identification_bounds"].__setitem__("bound_width_manski", 0.99)),
+        ("ib.bound_width_stratified", lambda e: e["identification_bounds"].__setitem__("bound_width_stratified", 0.49)),
+        ("ib.bound_width_ci", lambda e: e["identification_bounds"].__setitem__("bound_width_ci", 0.71)),
+        ("ib.width_reduction_vs_manski", lambda e: e["identification_bounds"].__setitem__("width_reduction_vs_manski", 0.49)),
+        ("ib.supported_mass_arm0", lambda e: e["identification_bounds"].__setitem__("supported_mass_arm0", 0.49)),
+        ("ib.supported_mass_arm1", lambda e: e["identification_bounds"].__setitem__("supported_mass_arm1", 0.99)),
+        ("ib.ctx_supported_mask_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm0", [False, True, True, False, False, False])),
+        ("ib.ctx_supported_mask_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm1", [False, True, True, True, True, True])),
+        ("ib.ctx_fold_ids", lambda e: e["identification_bounds"].__setitem__("ctx_fold_ids", [1, 0, 0, 1, 0, 1])),
+        ("ib.crossover_fallback", lambda e: e["identification_bounds"].__setitem__("crossover_fallback", True)),
+        ("ib.degenerate_fallback", lambda e: e["identification_bounds"].__setitem__("degenerate_fallback", True)),
+        ("ib.overlap_ate_estimate", lambda e: e["identification_bounds"].__setitem__("overlap_ate_estimate", 0.06)),
+        ("ib.overlap_ate_se", lambda e: e["identification_bounds"].__setitem__("overlap_ate_se", 0.09)),
+        ("ib.overlap_population_mass", lambda e: e["identification_bounds"].__setitem__("overlap_population_mass", 0.51)),
+        ("css.unseen_modality_capture_query_mask", lambda e: e["capture_state_shift"].__setitem__("unseen_modality_capture_query_mask", [True, True, False, False])),
+        ("css.unseen_joint_pattern_query_mask", lambda e: e["capture_state_shift"].__setitem__("unseen_joint_pattern_query_mask", [False, False, False, False])),
+        ("css.any_unseen_query_capture_state", lambda e: e["capture_state_shift"].__setitem__("any_unseen_query_capture_state", False)),
+        ("css.cohort_shift_warning", lambda e: e["capture_state_shift"].__setitem__("cohort_shift_warning", True)),
+    ]
+    for label, fn in mutations:
+        ex_m = json.loads(json.dumps(ex_s1))
+        fn(ex_m)
+        assert _mk_s1(ex_m).digest("study_x", "r9_unified") != d_ref, f"r9_pred_digest_v2 missed mutation: {label}"
+
+    # Legacy archived R1..R8 prediction (without R9 keys) preserves v1 digest cleanly!
+    p_leg = CausalPrediction(
+        mu0=np.array([0.1, 0.2]), mu1=np.array([0.3, 0.4]), cate=np.array([0.2, 0.2]),
+        ate=0.2, ate_se=0.05, propensity_q=np.array([0.5, 0.5]),
+        extra={"abstained": False},
+    )
+    assert p_leg.digest("old_s", "v35") == p_leg.digest("old_s", "v35", version="v1")
+    assert p_leg.digest("old_s", "v35") != p_leg.digest("old_s", "v35", version="v2")
+
 
 
 
