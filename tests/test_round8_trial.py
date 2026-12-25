@@ -546,3 +546,57 @@ def test_full_fake_inventory_and_payload_mutations(tmp_path):
     cases = fixtures()
     check_wire(tmp_path, cases)
     check_publication(tmp_path / "publication", [row for row, *_ in cases])
+
+
+def test_context_reference_precision():
+    n = 8
+    a = np.arange(n) % 2
+    u = np.full(n, 0.1, dtype=np.float32)
+    v = np.where(np.arange(n) % 4 < 2, 0.89, 0.9).astype(np.float32)
+    e = np.full(n, 0.5, dtype=np.float32)
+    u64, v64 = u.astype(float), v.astype(float)
+    tau = v64 - u64
+    assert np.max(np.abs(tau - (v - u))) > 1.0e-8
+    md = {"true_y0_ctx": u, "true_y1_ctx": v, "true_prop_ctx": e, "identifiable": True}
+    t = ToyTruth(
+        "toy",
+        n,
+        n,
+        md,
+        u64,
+        v64,
+        tau,
+        e,
+        np.ones(n),
+        np.ones(n),
+        outcome_type="continuous",
+        is_null_cate=False,
+        is_exact_zero_effect=False,
+        ate_pop=float(tau.mean()),
+        ate_query=float(tau.mean()),
+    )
+    y = np.where(a, v64, u64)
+    s = SimpleNamespace(A_ctx=a, Y_ctx=y, outcome_type="continuous", n_ctx=n)
+    estimates = {
+        "e_oof": e.astype(float),
+        "mu0_oof": u64,
+        "mu1_oof": v64,
+        "alpha0_oof": np.full(n, 2.0),
+        "alpha1_oof": np.full(n, 2.0),
+    }
+    p = SimpleNamespace(extra={"_oof_audit_arrays": estimates}, ate=t.ate_pop)
+    before = wire.fingerprint(dataclasses.asdict(t))
+    promoted = score._context_for_arithmetic(t)
+    result = score.metrics._drift(s, p, promoted)
+    assert (
+        result["context_mix"]
+        == result["weight_product"]
+        == result["outcome_residual"]
+        == 0.0
+    )
+    assert (
+        t.metadata["true_y1_ctx"] is v
+        and t.metadata["true_prop_ctx"].dtype == np.float32
+    )
+    assert promoted.metadata["true_y1_ctx"].dtype == np.float64
+    assert wire.fingerprint(dataclasses.asdict(t)) == before

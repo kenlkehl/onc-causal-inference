@@ -2,6 +2,12 @@
 
 The branch entry point is [UnifiedCausalPipelineV35](../../../oci/swarm_pipeline/unified_v3.py). This is the repaired V3.5 estimator. Round numbers identify development and evaluation cycles. The following settings make both the modality and the CPU execution policy explicit.
 
+## Where the gap began
+
+The swarm benchmark introduced `PatientHistory` in `336d7f04` with notes, labs, vitals and PROs. The move into `oci/swarm_pipeline/schema.py` in `1d0a2da3` retained those four streams. At the Round 8 starting revision `60fe614d`, the separate [longitudinal PFN](../../../oci/longitudinal/multimodal_pfn.py#L1201) already had a structured temporal encoder and [encounter code handling](../../../oci/longitudinal/events.py#L365). I found no call from the unified swarm estimator to that encoder. This looks like a gap at the original interface. I found no later commit removing encounters from that interface.
+
+Round 8 adds dated records to the swarm schema and passes them through its own [fold-specific representation](representation.md). The full input can contain repeated visits, ties and missing code systems. The estimator learns features of that sequence including recency, relative position and persistence. Different sequences can map to the same features. This path does not train a visit transformer or import pretrained PFN weights.
+
 ## Supply the observation process
 
 Use [PatientHistory and PatientEncounter](../../../oci/swarm_pipeline/schema.py) for both context and query patients. Join histories to patients before constructing the study, preserving row alignment across all modalities. Keep baseline manual covariates in the two manual matrices. This illustrative patient has labs, vital signs, a patient-reported score, a narrative and two dated encounters.

@@ -72,7 +72,21 @@ def content(rows):
             values.append(v)
         edges.append(len(indices))
     x = csr_matrix((values, indices, edges), shape=(len(rows), len(keys)))
-    return center((x @ x.T).toarray())
+    # Subtracting nearly equal Gram entries can manufacture negative squared
+    # distances. Center common features *before* taking inner products. For
+    # all other columns, Cauchy-Schwarz guarantees at least half the second
+    # moment survives centering. Keep that part sparse for large vocabularies.
+    common = x.getnnz(axis=0) > len(rows) // 2
+    rare = x[:, ~common]
+    result = center((rare @ rare.T).toarray())
+    if common.any():
+        freq = x[:, common].tocsc()
+        for i in range(0, freq.shape[1], 256):
+            block = freq[:, i : i + 256].toarray()
+            block -= block[:1].copy()
+            block -= block.mean(axis=0)
+            result += block @ block.T
+    return result
 
 
 def kernels(histories):
@@ -81,18 +95,21 @@ def kernels(histories):
     obs, dx, note = zip(*(features(r) for r in histories), strict=True)
     z = np.stack(obs)
     z = z[:, np.ptp(z, axis=0) > 0]
-    z = (z - z.mean(axis=0)) / z.std(axis=0) if z.shape[1] else z
+    if z.shape[1]:
+        z = (z - z.min(axis=0)) / np.ptp(z, axis=0)
+        z = (z - z.mean(axis=0)) / z.std(axis=0)
     capture = z @ z.T
     x = content(dx)
     t = content(note)
     # Tensor of two centered feature maps, then center the products too.
-    parts = {
-        "capture": capture,
-        "recent": x,
-        "words": t,
-        "capture_words": center(capture * t),
-        "recent_words": center(x * t),
-    }
+    parts = {"capture": capture, "recent": x, "words": t}
+    for name, main in (("capture_words", capture), ("recent_words", x)):
+        raw = main * t
+        k = center(raw)
+        # A nearly constant product can be ill-conditioned even with both
+        # operands varying. Do not amplify cancellation in its Gram matrix.
+        if np.trace(k) > 1e-5 * np.trace(raw):
+            parts[name] = k
     return {
         name: k / avg
         for name, k in parts.items()
@@ -164,7 +181,7 @@ def diagnostic(s, t, p, ks):
             if not matches(r, arm, chosen):
                 return {"status": status, "missing": "Cannot verify fitted weights"}
         q = np.asarray(arrays[f"mu{arm}_oof"])
-        mu = np.asarray(t.metadata[f"true_y{arm}_ctx"])
+        mu = np.asarray(t.metadata[f"true_y{arm}_ctx"], dtype=float)
         signal = float((direct / direct.sum() - 1.0 / len(a)) @ (mu - q)) / scale
         projected += (2 * arm - 1) * signal
         if s.outcome_type != "rmst":
@@ -181,7 +198,9 @@ def diagnostic(s, t, p, ks):
                 "residual_imbalance": signal,
             }
         )
-    ctx = np.asarray(t.metadata["true_y1_ctx"]) - np.asarray(t.metadata["true_y0_ctx"])
+    ctx = np.asarray(t.metadata["true_y1_ctx"], dtype=float) - np.asarray(
+        t.metadata["true_y0_ctx"], dtype=float
+    )
     composition = (float(ctx.mean()) - t.ate_pop) / scale
     observed = (float(p.ate) - float(t.ate_pop)) / scale
     result.update(

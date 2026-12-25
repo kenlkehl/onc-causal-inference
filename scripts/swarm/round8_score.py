@@ -160,11 +160,28 @@ def _by_feed(info, s, t, pp):
     return result
 
 
+def _context_for_arithmetic(t):
+    """Promote before computing the reference arm difference, after hash checks.
+
+    NumPy may subtract two valid float32 arm means at their original
+    precision, breaking the double precision accounting identity. Keep the
+    original truth and its binding unchanged.
+    """
+    md = dict(t.metadata)
+    for name in ("true_prop_ctx", "true_y0_ctx", "true_y1_ctx"):
+        if name in md:
+            md[name] = np.asarray(md[name], dtype=np.float64)
+    return dataclasses.replace(t, metadata=md)
+
+
 def _paired(info, s, t, pp, reference, candidate):
     # Use exactly the same pairwise loss, safety and release definitions at
     # every step. The two generic slots are relabelled before publication.
     both, pair = metrics.paired(
-        info, s, t, {"reference": pp[reference], "candidate": pp[candidate]}
+        info,
+        s,
+        _context_for_arithmetic(t),
+        {"reference": pp[reference], "candidate": pp[candidate]},
     )
     pair.update(
         base=reference,

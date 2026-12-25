@@ -21,7 +21,7 @@ PANELS = {
     "tests/test_round8_isolation.py": 4,
     "tests/test_round8_safety.py": 4,
     "tests/test_round8_wide_screen.py": 16,
-    "tests/test_round8_trial.py": 8,
+    "tests/test_round8_trial.py": 9,
 }
 EXTRA = [
     "tests/test_round7_repairs.py",
@@ -63,7 +63,7 @@ def validate_safeguards(data):
         data["source"] == binding()
         and type(ids) is list
         and fingerprint(ids)
-        == "13b3c6bbc723434af8a8bed1dd9fe502c75c82fe10b37892c0f710619445078d"
+        == "20ff9737f8b9550c691ee21f16c078847552dc5b61526e1c960d13b045b3a7c7"
         and len(ids) == len(set(ids))
         and set(ids) == set(observations)
         and all(v in ("failed", "passed", "skipped") for v in observations.values())
