@@ -247,9 +247,15 @@ def load_input(path):
 
 def export_input(study, path):
     s = stripped(study)
+    if study.has_encounter_feed:
+        raise ValueError("This legacy wire format cannot represent encounters")
     arrays, meta = {}, {}
     for k, v in dataclasses.asdict(s).items():
         (arrays if isinstance(v, np.ndarray) else meta)[k] = v
+    # Retain the original four-stream payload and its public job binding.
+    for side in ("histories_ctx", "histories_q"):
+        for history in meta[side] or ():
+            del history["encounters"]
     with path.open("xb") as f:
         np.savez_compressed(f, description=canonical(meta), **arrays)
     key = s.input_digest()

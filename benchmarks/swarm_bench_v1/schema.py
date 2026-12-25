@@ -16,6 +16,7 @@ from typing import Any, Mapping
 import numpy as np
 
 from oci.swarm_pipeline.schema import (
+    ENCOUNTER_HASH_VERSION,
     STUDY_HASH_VERSION,
     CausalEstimator,
     CausalPrediction,
@@ -24,6 +25,7 @@ from oci.swarm_pipeline.schema import (
     NoteRecord,
     NumericPoint,
     OutcomeType,
+    PatientEncounter,
     PatientHistory,
     PatientNote,
 )
@@ -77,7 +79,9 @@ __all__ = [
     "NumericPoint",
     "OracleTruth",
     "OutcomeType",
+    "PatientEncounter",
     "PatientHistory",
     "PatientNote",
+    "ENCOUNTER_HASH_VERSION",
     "STUDY_HASH_VERSION",
 ]

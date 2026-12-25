@@ -730,7 +730,9 @@ def _strip_cadence_from_study(
         new_vitals = {k: v for k, v in new_vitals.items() if v}
         new_pros = {k: _dedup_series(v) for k, v in (h.pros or {}).items()}
         new_pros = {k: v for k, v in new_pros.items() if v}
-        return PatientHistory(notes=new_notes, labs=new_labs, vitals=new_vitals, pros=new_pros)
+        return PatientHistory(
+            notes=new_notes, labs=new_labs, vitals=new_vitals, pros=new_pros, encounters=h.encounters
+        )
 
     return FactualStudy(
         study_id=study.study_id,

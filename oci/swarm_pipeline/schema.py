@@ -13,12 +13,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import math
+import re
 import struct
 from typing import Any, Literal, Mapping, Protocol
 
 import numpy as np
 
 STUDY_HASH_VERSION = "v2"
+ENCOUNTER_HASH_VERSION = "v3-encounters"
 OutcomeType = Literal["binary", "continuous", "rmst"]
 ModalityType = Literal["tabular_only", "longitudinal_text_only", "multimodal"]
 
@@ -86,16 +88,106 @@ NoteRecord = PatientNote
 NumericPoint = tuple[float, float]
 
 
+def _encounter_day(day: Any, field_name: str) -> float:
+    if isinstance(day, (bool, np.bool_)) or not isinstance(day, (int, float, np.integer, np.floating)):
+        raise ValueError(f"Encounter {field_name} must be a numeric baseline day")
+    try:
+        number = float(day)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid encounter {field_name}") from exc
+    if not math.isfinite(number) or number > 0 or number != day:
+        raise ValueError(f"Invalid or post-index encounter {field_name}")
+    return number
+
+
+@dataclass(frozen=True)
+class PatientEncounter:
+    """One encounter known at the clinical decision.
+
+    Days are relative to index. Passing day zero attests that the event and
+    every supplied field were already known at decision time. available_day
+    is the last availability time of the supplied information. If omitted,
+    the caller attests to availability at service. Exclude later billing data
+    upstream. None means unobserved, () means observed with no listed codes.
+    Strings preserve leading zeros. Syntax checks do not validate a codebook.
+    """
+
+    day: float
+    setting: str | None = None
+    icd10cm: tuple[str, ...] | None = None
+    cpt: tuple[str, ...] | None = None
+    available_day: float | None = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+        object.__setattr__(self, "day", float(self.day))
+        if self.available_day is not None:
+            object.__setattr__(self, "available_day", float(self.available_day))
+
+    def validate(self) -> None:
+        day = _encounter_day(self.day, "day")
+        if self.available_day is not None and _encounter_day(self.available_day, "available_day") < day:
+            raise ValueError("Encounter availability cannot precede service")
+        if self.setting is not None and (
+            type(self.setting) is not str
+            or not self.setting
+            or not self.setting.isprintable()
+            or self.setting.strip() != self.setting
+        ):
+            raise ValueError("Encounter setting must be a trimmed, nonempty string or None")
+        for system, codes in (("icd10cm", self.icd10cm), ("cpt", self.cpt)):
+            if codes is None:
+                continue
+            if type(codes) is not tuple or any(
+                type(code) is not str or not re.fullmatch(r"[A-Za-z0-9]+(?:[.][A-Za-z0-9]+)?", code)
+                for code in codes
+            ):
+                raise ValueError(f"Encounter {system} must be a tuple of nonempty code strings or None")
+
+
+def _pack_encounters(h: "hashlib._Hash", visits: tuple[PatientEncounter, ...] | None) -> None:
+    # Bind raw visit and code order even when predictions deliberately treat
+    # a reordering as equivalent. Presence flags distinguish nulls from ().
+    h.update(bytes([visits is not None]))
+    if visits is None:
+        return
+    h.update(struct.pack("<Q", len(visits)))
+    for visit in visits:
+        h.update(struct.pack("<d??", visit.day, visit.available_day is not None, visit.setting is not None))
+        if visit.available_day is not None:
+            h.update(struct.pack("<d", visit.available_day))
+        if visit.setting is not None:
+            _pack_str(h, visit.setting)
+        for codes in (visit.icd10cm, visit.cpt):
+            h.update(bytes([codes is not None]))
+            if codes is not None:
+                h.update(struct.pack("<Q", len(codes)))
+                for code in codes:
+                    _pack_str(h, code)
+
+
 @dataclass(frozen=True)
 class PatientHistory:
-    """Pre-index longitudinal unstructured notes and timestamped clinical series."""
+    """Baseline notes, named numeric series and a dated encounter feed.
+
+    encounters=None means this patient has no observable encounter feed.
+    encounters=() means the feed was observed with no recorded visits.
+    """
 
     notes: tuple[PatientNote, ...] = ()
     labs: Mapping[str, tuple[tuple[float, float], ...]] = field(default_factory=dict)
     vitals: Mapping[str, tuple[tuple[float, float], ...]] = field(default_factory=dict)
     pros: Mapping[str, tuple[tuple[float, float], ...]] = field(default_factory=dict)
+    encounters: tuple[PatientEncounter, ...] | None = None
 
     def validate(self) -> None:
+        if self.encounters is not None:
+            if type(self.encounters) is not tuple:
+                raise ValueError("encounters must be a tuple or None")
+            for encounter in self.encounters:
+                if type(encounter) is not PatientEncounter:
+                    raise ValueError("Expected PatientEncounter records")
+                encounter.validate()
         for note in self.notes:
             if not np.isfinite(note.day) or note.day > 0.0:
                 raise ValueError(f"Post-index note day={note.day}")
@@ -232,14 +324,26 @@ class FactualStudy:
         if self.X_manual_ctx is None and self.histories_ctx is None:
             raise ValueError("Study must supply at least X_manual or histories")
 
+    @property
+    def has_encounter_feed(self) -> bool:
+        """Whether either split supplies an encounter feed, including observed emptiness."""
+        return any(
+            patient.encounters is not None
+            for histories in (self.histories_ctx, self.histories_q)
+            if histories is not None
+            for patient in histories
+        )
+
     def input_digest(self) -> str:
         """Complete canonical SHA-256 over ALL factual inputs (deterministic audit trail).
 
         Hashes study metadata, A_ctx, Y_ctx, X_manual_ctx/q, manual_feature_names,
-        all notes (exact IEEE-754 float64 days), labs, vitals, pros, and RMST fields.
+        all notes (exact IEEE-754 float64 days), labs, vitals, pros, encounter feeds, and RMST fields. Inputs
+        without a supplied encounter feed retain their exact historical v2 digest.
         """
         h = hashlib.sha256()
-        _pack_str(h, STUDY_HASH_VERSION)
+        encounters = self.has_encounter_feed
+        _pack_str(h, ENCOUNTER_HASH_VERSION if encounters else STUDY_HASH_VERSION)
         _pack_str(h, self.study_id)
         _pack_str(h, self.outcome_type)
         _pack_str(h, self.modality)
@@ -284,6 +388,8 @@ class FactualStudy:
                             h.update(struct.pack("<Q", len(pts)))
                             for day, val in pts:
                                 h.update(struct.pack("<dd", float(day), float(val)))
+                    if encounters:
+                        _pack_encounters(h, pat.encounters)
         else:
             h.update(b"\x00")
 
@@ -484,7 +590,9 @@ __all__ = [
     "NoteRecord",
     "NumericPoint",
     "OutcomeType",
+    "PatientEncounter",
     "PatientHistory",
     "PatientNote",
+    "ENCOUNTER_HASH_VERSION",
     "STUDY_HASH_VERSION",
 ]

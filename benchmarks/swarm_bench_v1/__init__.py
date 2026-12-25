@@ -30,6 +30,7 @@ from .schema import (
     FactualStudy,
     ModalityType,
     OutcomeType,
+    PatientEncounter,
     PatientHistory,
     PatientNote,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "FactualStudy",
     "ModalityType",
     "OutcomeType",
+    "PatientEncounter",
     "PatientHistory",
     "PatientNote",
     "ProbeResult",

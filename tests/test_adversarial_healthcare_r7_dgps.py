@@ -20,7 +20,7 @@ from benchmarks.swarm_bench_v1.content_free_text_controls import (
     _evaluate_within_ctx_oof,
     extract_surface_control_features,
 )
-from benchmarks.swarm_bench_v1.schema import FactualStudy, PatientHistory, PatientNote
+from benchmarks.swarm_bench_v1.schema import FactualStudy, PatientNote
 from benchmarks.swarm_bench_v1.tokenizer_surface_controls import (
     TOKENIZER_SURFACE_CONTROL_FAMILIES,
     _evaluate_within_ctx_oof_tokenizer,
@@ -495,13 +495,15 @@ _RESERVED = re.compile(
     re.IGNORECASE,
 )
 _STUDY_FIELDS = {f.name for f in fields(FactualStudy)}
-_HISTORY_FIELDS = {f.name for f in fields(PatientHistory)}
+# Frozen Round 7 payload. A new field in the live API must not change that format.
+_HISTORY_FIELDS = {"notes", "labs", "vitals", "pros"}
 _NOTE_FIELDS = {f.name for f in fields(PatientNote)}
 _SURVIVAL = {"horizon", "rmst_horizon", "event_time_ctx", "event_ctx", "event_indicator_ctx"}
 
 
 def _strict_wire(path, original):
     """Check anonymous bytes before reconstruction can fill in aliases or discard extra fields."""
+    assert not original.has_encounter_feed
     assert set(vars(original)) == _STUDY_FIELDS
     assert all(not _RESERVED.search(k) for k in original.manual_feature_names)
     with np.load(path, allow_pickle=False) as archive:

@@ -71,12 +71,18 @@ def export_input(study, path):
     """Write only schema fields. Preserve missing numeric cells as IEEE floats."""
     stripped_study = stripped(study)
     stripped_study.validate()
+    if study.has_encounter_feed:
+        raise ValueError("This legacy wire format cannot represent encounters")
     arrays, description = {}, {}
     for key, value in dataclasses.asdict(stripped_study).items():
         if isinstance(value, np.ndarray):
             arrays[key] = value
         else:
             description[key] = value
+    # Retain the original four-stream payload and its public job binding.
+    for side in ("histories_ctx", "histories_q"):
+        for history in description[side] or ():
+            del history["encounters"]
     with path.open("xb") as f:
         np.savez_compressed(f, description=canonical(description), **arrays)
     if load_input(path).input_digest() != stripped_study.input_digest():
@@ -84,6 +90,9 @@ def export_input(study, path):
 
 
 def _history(row):
+    if set(row) != {"notes", "labs", "vitals", "pros"}:
+        raise ValueError("Unexpected history fields")
+
     def series(values):
         return {k: tuple(tuple(pair) for pair in v) for k, v in values.items()}
 

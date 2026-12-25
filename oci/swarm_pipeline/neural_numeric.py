@@ -794,6 +794,7 @@ def canonicalize_study_notes_units(study: FactualStudy) -> FactualStudy:
                     labs=h.labs,
                     vitals=h.vitals,
                     pros=h.pros,
+                    encounters=h.encounters,
                 )
             )
         return tuple(out)
