@@ -47,7 +47,7 @@ GLOBAL_ATE_ABSTENTION_REASONS = frozenset(
     }
 )
 
-R9_EXPANDED_ALPHA_GRID: tuple[float, ...] = (0.0, 0.10, 0.15, 0.22, 0.32, 0.48, 0.70, 1.00, 1.25)
+R9_EXPANDED_ALPHA_GRID: tuple[float, ...] = (0.0, 0.10, 0.15, 0.22, 0.32, 0.48, 0.70, 1.00)
 
 
 def _finite_or_none(val: float | None) -> float | None:

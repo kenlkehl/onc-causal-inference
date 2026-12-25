@@ -13791,6 +13791,8 @@ class _OutsideInCausalPipelineBase:
                     **(
                         {
                             "query_structural_supported": [False] * n_q,
+                            "ctx_mu0_proj": None,
+                            "ctx_mu1_proj": None,
                             "ctx_ate_coherence_err": None,
                         }
                         if feasibility_extra is not None
@@ -14014,6 +14016,8 @@ class _OutsideInCausalPipelineBase:
             id_bounds.update(stratified_bounds)
         q_struct_fu: dict[str, Any] = {}
         if feasibility_extra is not None:
+            q_struct_fu["ctx_mu0_proj"] = None
+            q_struct_fu["ctx_mu1_proj"] = None
             q_struct_fu["ctx_ate_coherence_err"] = None
             if bool(support_diag.get("marginal_failed", False)):
                 q_struct_fu["query_structural_supported"] = [False] * n_q
@@ -14218,6 +14222,12 @@ class _OutsideInCausalPipelineBase:
             if use_strat_bnds:
                 from .stratified_bounds import compute_stratified_identification_bounds
 
+                k_pf = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
+                folds_pf = (
+                    _swap_symmetric_folds(a_int, k_pf, seed=seed + 17)
+                    if n_min_arm >= 2
+                    else np.zeros(n, dtype=np.int64)
+                )
                 strat_b = compute_stratified_identification_bounds(
                     outcome_type=ot,
                     a_int=a_int,
@@ -14229,6 +14239,7 @@ class _OutsideInCausalPipelineBase:
                     abstention_reasons=reasons_list,
                     positivity_failed=False,
                     seed=seed,
+                    folds=folds_pf,
                 )
             if use_feas_gates:
                 from .feasibility import build_feasibility_extra, compute_shape_diagnostics
@@ -16293,6 +16304,8 @@ class _OutsideInCausalPipelineBase:
                                 fu_q_unsup = np.asarray(fu_m_raw, dtype=bool)
                         q_struct_pos = (~(q_unsup_mask | fu_q_unsup)).tolist() if n_q > 0 else []
                     feas_ex_pos["query_structural_supported"] = q_struct_pos
+                    feas_ex_pos["ctx_mu0_proj"] = None
+                    feas_ex_pos["ctx_mu1_proj"] = None
                     feas_ex_pos["ctx_ate_coherence_err"] = None
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
@@ -16413,15 +16426,6 @@ class _OutsideInCausalPipelineBase:
                     "skipped_by_cate_feasibility": list(cate_feas.cate_structural_reasons),
                 }
             else:
-                max_a_cap = (
-                    float(cate_feas.dr_blp_slope)
-                    if (
-                        cate_feas.allow_alpha_above_one
-                        and cate_feas.dr_blp_slope is not None
-                        and cate_feas.dr_blp_slope > 1.0
-                    )
-                    else 1.0
-                )
                 alpha_star, select_diag = _select_deployed_rule_oof(
                     alpha_grid_use,
                     deployed_oof,
@@ -16438,7 +16442,7 @@ class _OutsideInCausalPipelineBase:
                     oof_folds=folds if self._v35_enhanced else None,
                     relative_continuous=self._v35_enhanced,
                     select_best_once_gate_passes=True,
-                    max_alpha_allowed=max_a_cap,
+                    max_alpha_allowed=1.0,
                 )
         else:
             alpha_star, select_diag = _select_deployed_rule_oof(
@@ -16540,7 +16544,11 @@ class _OutsideInCausalPipelineBase:
         mu0_q_out, mu1_q_out, tau_q_out = _project_pair(
             u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, alpha_star
         )
-        ctx_ate_coherence_err = float(abs(float(np.mean(mu1_ctx_proj - mu0_ctx_proj)) - ate_s) * out_scale)
+        ctx_mu0_scaled = (mu0_ctx_proj * out_scale).astype(np.float64, copy=False)
+        ctx_mu1_scaled = (mu1_ctx_proj * out_scale).astype(np.float64, copy=False)
+        ctx_ate_coherence_err = float(
+            abs(float(np.mean(ctx_mu1_scaled - ctx_mu0_scaled)) - float(ate_s * out_scale))
+        )
         e_q_out = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
 
         # Aggregate propensity, arm-outcome, and CATE simplex weights across folds cleanly.
@@ -16769,7 +16777,7 @@ class _OutsideInCausalPipelineBase:
             if cate_feas is not None and not cate_feas.cate_feasible:
                 cate_ab_reason: str | None = cate_feas.cate_structural_reasons[0]
             elif collapsed_flat_cate:
-                cate_ab_reason = "degenerate_flat_cate"
+                cate_ab_reason = "degenerate_flat_ctx_cate"
             elif cate_ab_flag:
                 cate_ab_reason = "null_or_underpowered_hte_gate_closed"
             else:
@@ -16789,6 +16797,8 @@ class _OutsideInCausalPipelineBase:
                 extra_warnings=extra_w_rel,
             )
             feas_rel_extra["point_estimate_withheld"] = False
+            feas_rel_extra["ctx_mu0_proj"] = ctx_mu0_scaled.tolist()
+            feas_rel_extra["ctx_mu1_proj"] = ctx_mu1_scaled.tolist()
             feas_rel_extra["ctx_ate_coherence_err"] = ctx_ate_coherence_err
             q_pos_ok = np.ones(n_q, dtype=bool)
             q_pos_raw = pos_diag_extra.get("query_positivity_supported")

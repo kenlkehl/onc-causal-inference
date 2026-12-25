@@ -775,11 +775,11 @@ def test_p0_09_training_only_local_overlap_demotion_and_zero_width_ban():
         k: ((X[folds != k, 0] > 0.65), (X[folds == k, 0] > 0.65))
         for k in range(5)
     }
-    xi_orig, _, _, _, _, _, _, _, cm_orig = stratified_bounds._fold_local_arm_scores(
+    xi_orig, _, _, _, _, _, _, _, cm_orig, _ = stratified_bounds._fold_local_arm_scores(
         1, folds, fp1, A, Y, Y, None, None, X,
         outcome_type="binary", is_global_fail=False, positivity_failed=True,
     )
-    xi_pert, _, _, _, _, _, _, _, cm_pert = stratified_bounds._fold_local_arm_scores(
+    xi_pert, _, _, _, _, _, _, _, cm_pert, _ = stratified_bounds._fold_local_arm_scores(
         1, folds, fp1, A, Y_pert, Y_pert, None, None, X,
         outcome_type="binary", is_global_fail=False, positivity_failed=True,
     )
@@ -1818,7 +1818,9 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "point_estimate_withheld": False,
         "abstention_reason": None,
         "selected_alpha": 0.0,
-        "ctx_ate_coherence_err": 1e-14,
+        "ctx_mu0_proj": [0.2, 0.3, 0.4, 0.5, 0.2, 0.3],
+        "ctx_mu1_proj": [0.3, 0.4, 0.5, 0.6, 0.3, 0.4],
+        "ctx_ate_coherence_err": 0.0,
         "cate_abstained": True,
         "cate_abstention_reason": "null_or_underpowered_hte_gate_closed",
         "warnings": ["small_sample_size_warning"],
@@ -1862,22 +1864,43 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         CausalPrediction(
             mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
             ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_a0,
-        ).validate(n_q, "binary")
+        ).validate(n_q, "binary", n_ctx=n_ctx)
 
-    # Illegal hybrid: State S3 with flat CATE (n_q >= 2) -> MUST fail!
-    bad_s3_flat = json.loads(json.dumps(bad_s3_a0))
-    bad_s3_flat["selected_alpha"] = 0.5
-    with pytest.raises(ValueError, match="non-flat CATE"):
+    # Illegal hybrid (M1g P0-F01): State S3 with flat CONTEXT CATE -> MUST fail!
+    bad_s3_flat_ctx = json.loads(json.dumps(bad_s3_a0))
+    bad_s3_flat_ctx["selected_alpha"] = 0.5
+    with pytest.raises(ValueError, match="non-flat context CATE"):
         CausalPrediction(
-            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.full(n_q, 0.1),
-            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_flat,
-        ).validate(n_q, "binary")
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
+            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_flat_ctx,
+        ).validate(n_q, "binary", n_ctx=n_ctx)
 
-    # Valid State S3 passes cleanly!
+    # Illegal selected_alpha > 1.0 (M1g P1-D09 cap at 1.00) -> MUST fail!
+    bad_s3_gt1 = json.loads(json.dumps(bad_s3_flat_ctx))
+    bad_s3_gt1["selected_alpha"] = 1.25
+    bad_s3_gt1["ctx_mu1_proj"] = [0.25, 0.45, 0.45, 0.65, 0.25, 0.45]
+    with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
+            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_gt1,
+        ).validate(n_q, "binary", n_ctx=n_ctx)
+
+    # Valid State S3 (M1g P0-F01): non-flat context CATE passes EVEN ON flat/homogeneous query batch OR singleton n_q=1!
+    ok_s3 = json.loads(json.dumps(bad_s3_flat_ctx))
+    ok_s3["ctx_mu0_proj"] = [0.2, 0.3, 0.4, 0.5, 0.2, 0.3]
+    ok_s3["ctx_mu1_proj"] = [0.25, 0.45, 0.45, 0.65, 0.25, 0.45]
     CausalPrediction(
-        mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
-        ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_s3_flat,
-    ).validate(n_q, "binary")
+        mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.full(n_q, 0.1),  # homogeneous query batch!
+        ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=ok_s3,
+    ).validate(n_q, "binary", n_ctx=n_ctx)
+    ok_s3_single = json.loads(json.dumps(ok_s3))
+    ok_s3_single["query_structural_supported"] = [True]
+    ok_s3_single["capture_state_shift"]["unseen_modality_capture_query_mask"] = [False]
+    ok_s3_single["capture_state_shift"]["unseen_joint_pattern_query_mask"] = [False]
+    CausalPrediction(
+        mu0=np.array([0.2]), mu1=np.array([0.35]), cate=np.array([0.15]),  # singleton n_q=1!
+        ate=0.1, ate_se=0.05, propensity_q=np.array([0.5]), extra=ok_s3_single,
+    ).validate(1, "binary", n_ctx=n_ctx)
 
     # 2. Mask-authenticated Regime B prediction + exhaustive field-by-field r9_pred_digest_v2 mutation test!
     ex_s1 = {
@@ -1885,6 +1908,8 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "point_estimate_withheld": True,
         "abstention_reason": "treatment_positivity_violation",
         "selected_alpha": 0.0,
+        "ctx_mu0_proj": None,
+        "ctx_mu1_proj": None,
         "ctx_ate_coherence_err": None,
         "cate_abstained": True,
         "cate_abstention_reason": "ate_abstained",
@@ -1911,6 +1936,10 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "stratified_ate_bound": [-0.2, 0.3],
             "stratified_ate_ci_bound": [-0.3, 0.4],
             "identified_set_ci_bound": [-0.35, 0.45],
+            "pre_fallback_ate_bound": [-0.2, 0.3],
+            "pre_fallback_arm0_bound": [0.2, 0.5],
+            "pre_fallback_arm1_bound": [0.3, 0.5],
+            "tier1_ub_ate_bound": None,
             "ate_bound_low": -0.2,
             "ate_bound_high": 0.3,
             "bound_width_manski": 1.0,
@@ -1922,6 +1951,8 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "ctx_supported_mask_arm0": [True, True, True, False, False, False],
             "ctx_supported_mask_arm1": [True, True, True, True, True, True],
             "ctx_fold_ids": [0, 1, 0, 1, 0, 1],
+            "fold_arm_supported_counts": [[2, 3], [1, 3]],
+            "fold_demoted_arms": [[False, False], [False, False]],
             "crossover_fallback": False,
             "degenerate_fallback": False,
             "overlap_ate_estimate": 0.05,
@@ -1957,14 +1988,41 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     bad_allsup = json.loads(json.dumps(ex_s1))
     bad_allsup["identification_bounds"]["ctx_supported_mask_arm0"] = [True] * n_ctx
     bad_allsup["identification_bounds"]["supported_mass_arm0"] = 1.0
+    bad_allsup["identification_bounds"]["fold_arm_supported_counts"] = [[3, 3], [3, 3]]
     with pytest.raises(ValueError, match="degenerate_fallback"):
         _mk_s1(bad_allsup).validate(n_q, "binary", n_ctx=n_ctx)
 
-    # crossover_fallback=True without degenerate_fallback=True on Regime B MUST fail!
+    # crossover_fallback=True without tier1_ub_ate_bound or on Regime B MUST fail!
     bad_cross = json.loads(json.dumps(ex_s1))
     bad_cross["identification_bounds"]["crossover_fallback"] = True
-    with pytest.raises(ValueError, match="regime == 'C'"):
+    bad_cross["identification_bounds"]["tier1_ub_ate_bound"] = [-0.2, 0.3]
+    with pytest.raises(ValueError, match="crossover_fallback"):
         _mk_s1(bad_cross).validate(n_q, "binary", n_ctx=n_ctx)
+
+    # Joint inconsistency: fold_arm_supported_counts mismatch, fold_demoted_arms=True on nonzero count,
+    # pre_fallback_ate_bound mismatch, ctx_ate_coherence_err mismatch!
+    bad_fc = json.loads(json.dumps(ex_s1))
+    bad_fc["identification_bounds"]["fold_arm_supported_counts"] = [[1, 3], [2, 3]]
+    with pytest.raises(ValueError, match="fold_arm_supported_counts"):
+        _mk_s1(bad_fc).validate(n_q, "binary", n_ctx=n_ctx)
+
+    bad_fd = json.loads(json.dumps(ex_s1))
+    bad_fd["identification_bounds"]["fold_demoted_arms"] = [[True, False], [False, False]]
+    with pytest.raises(ValueError, match="fold_demoted_arms"):
+        _mk_s1(bad_fd).validate(n_q, "binary", n_ctx=n_ctx)
+
+    bad_pf = json.loads(json.dumps(ex_s1))
+    bad_pf["identification_bounds"]["pre_fallback_ate_bound"] = [-0.1, 0.3]
+    with pytest.raises(ValueError, match="pre_fallback_ate_bound"):
+        _mk_s1(bad_pf).validate(n_q, "binary", n_ctx=n_ctx)
+
+    bad_coh = json.loads(json.dumps(ok_s3))
+    bad_coh["ctx_ate_coherence_err"] = 0.05
+    with pytest.raises(ValueError, match="ctx_ate_coherence_err"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=np.array([0.05, 0.1, 0.15, 0.2]),
+            ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=bad_coh,
+        ).validate(n_q, "binary", n_ctx=n_ctx)
 
     # Exhaustive field-by-field r9_pred_digest_v2 mutation checks: EVERY listed field changes digest!
     mutations = [
@@ -1974,11 +2032,16 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("cate_abstained", lambda e: e.__setitem__("cate_abstained", False)),
         ("cate_abstention_reason", lambda e: e.__setitem__("cate_abstention_reason", "other")),
         ("selected_alpha", lambda e: e.__setitem__("selected_alpha", 0.25)),
+        ("ctx_mu0_proj", lambda e: e.__setitem__("ctx_mu0_proj", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])),
+        ("ctx_mu1_proj", lambda e: e.__setitem__("ctx_mu1_proj", [0.2, 0.3, 0.4, 0.5, 0.6, 0.7])),
         ("ctx_ate_coherence_err", lambda e: e.__setitem__("ctx_ate_coherence_err", 0.001)),
         ("query_structural_supported", lambda e: e.__setitem__("query_structural_supported", [False, False, True, False])),
         ("neural_numeric_active", lambda e: e.__setitem__("neural_numeric_active", True)),
         ("n_text_num_neural_cols_mean", lambda e: e.__setitem__("n_text_num_neural_cols_mean", 3.5)),
         ("warnings", lambda e: e.__setitem__("warnings", ["low_ess_warning", "extra_warn"])),
+        ("ate_bound_low_alias", lambda e: e.__setitem__("ate_bound_low", -0.19)),
+        ("ate_bound_high_alias", lambda e: e.__setitem__("ate_bound_high", 0.31)),
+        ("manski_ate_bound_alias", lambda e: e.__setitem__("manski_ate_bound", [-0.49, 0.5])),
         ("feas.empirical_support_status", lambda e: e["feasibility"].__setitem__("empirical_support_status", "operational_infeasible")),
         ("feas.ate_feasible", lambda e: e["feasibility"].__setitem__("ate_feasible", True)),
         ("feas.ate_abstained", lambda e: e["feasibility"].__setitem__("ate_abstained", False)),
@@ -1992,6 +2055,10 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("ib.stratified_ate_bound", lambda e: e["identification_bounds"].__setitem__("stratified_ate_bound", [-0.15, 0.3])),
         ("ib.stratified_ate_ci_bound", lambda e: e["identification_bounds"].__setitem__("stratified_ate_ci_bound", [-0.31, 0.4])),
         ("ib.identified_set_ci_bound", lambda e: e["identification_bounds"].__setitem__("identified_set_ci_bound", [-0.36, 0.45])),
+        ("ib.pre_fallback_ate_bound", lambda e: e["identification_bounds"].__setitem__("pre_fallback_ate_bound", [-0.19, 0.3])),
+        ("ib.pre_fallback_arm0_bound", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", [0.21, 0.5])),
+        ("ib.pre_fallback_arm1_bound", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm1_bound", [0.31, 0.5])),
+        ("ib.tier1_ub_ate_bound", lambda e: e["identification_bounds"].__setitem__("tier1_ub_ate_bound", [-0.25, 0.35])),
         ("ib.ate_bound_low", lambda e: e["identification_bounds"].__setitem__("ate_bound_low", -0.21)),
         ("ib.ate_bound_high", lambda e: e["identification_bounds"].__setitem__("ate_bound_high", 0.31)),
         ("ib.bound_width_manski", lambda e: e["identification_bounds"].__setitem__("bound_width_manski", 0.99)),
@@ -2003,6 +2070,8 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("ib.ctx_supported_mask_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm0", [False, True, True, False, False, False])),
         ("ib.ctx_supported_mask_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm1", [False, True, True, True, True, True])),
         ("ib.ctx_fold_ids", lambda e: e["identification_bounds"].__setitem__("ctx_fold_ids", [1, 0, 0, 1, 0, 1])),
+        ("ib.fold_arm_supported_counts", lambda e: e["identification_bounds"].__setitem__("fold_arm_supported_counts", [[1, 3], [2, 3]])),
+        ("ib.fold_demoted_arms", lambda e: e["identification_bounds"].__setitem__("fold_demoted_arms", [[True, False], [False, False]])),
         ("ib.crossover_fallback", lambda e: e["identification_bounds"].__setitem__("crossover_fallback", True)),
         ("ib.degenerate_fallback", lambda e: e["identification_bounds"].__setitem__("degenerate_fallback", True)),
         ("ib.overlap_ate_estimate", lambda e: e["identification_bounds"].__setitem__("overlap_ate_estimate", 0.06)),
@@ -2016,7 +2085,55 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     for label, fn in mutations:
         ex_m = json.loads(json.dumps(ex_s1))
         fn(ex_m)
-        assert _mk_s1(ex_m).digest("study_x", "r9_unified") != d_ref, f"r9_pred_digest_v2 missed mutation: {label}"
+        assert _mk_s1(ex_m).digest("study_x", "r9_unified", strict=True) != d_ref, f"r9_pred_digest_v2 missed mutation: {label}"
+
+    # Byte-level canonicalization & strict type-tag checks (M1g P1-D09):
+    # -0.0 == +0.0, distinct quiet NaN payloads equal, +/-inf rejected, int in mask rejected, missing key rejected!
+    p_neg0 = CausalPrediction(
+        mu0=np.array([-0.0, 0.3, 0.4, 0.5]), mu1=np.array([0.3, 0.4, 0.5, 0.6]),
+        cate=np.full(n_q, 0.1), ate=0.1, ate_se=0.05, propensity_q=np.full(n_q, 0.5), extra=ex_s2,
+    )
+    p_pos0 = CausalPrediction(
+        mu0=np.array([+0.0, 0.3, 0.4, 0.5]), mu1=np.array([0.3, 0.4, 0.5, 0.6]),
+        cate=np.full(n_q, 0.1), ate=0.1, ate_se=0.05, propensity_q=np.full(n_q, 0.5), extra=ex_s2,
+    )
+    assert p_neg0.digest("s0", "r9", strict=True) == p_pos0.digest("s0", "r9", strict=True)
+
+    alt_nan = np.array([0x7FF8000000000007] * n_q, dtype="<u8").view("<f8")
+    p_alt_nan = CausalPrediction(
+        mu0=alt_nan, mu1=alt_nan, cate=alt_nan,
+        ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.full(n_q, 0.5), extra=ex_s1,
+    )
+    assert p_alt_nan.digest("study_x", "r9_unified", strict=True) == d_ref
+
+    ex_bad_mask = json.loads(json.dumps(ex_s2))
+    ex_bad_mask["query_structural_supported"] = [1, 1, 1, 1]  # int instead of bool -> rejected!
+    with pytest.raises(ValueError, match="strictly bool"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=p_s2.cate, ate=0.1, ate_se=0.05,
+            propensity_q=p_s2.propensity_q, extra=ex_bad_mask,
+        ).digest("s0", "r9", strict=True)
+
+    ex_bad_bool_alpha = json.loads(json.dumps(ex_s2))
+    ex_bad_bool_alpha["selected_alpha"] = True  # bool instead of float -> rejected!
+    with pytest.raises(ValueError, match="expected float"):
+        CausalPrediction(
+            mu0=p_s2.mu0, mu1=p_s2.mu1, cate=p_s2.cate, ate=0.1, ate_se=0.05,
+            propensity_q=p_s2.propensity_q, extra=ex_bad_bool_alpha,
+        ).digest("s0", "r9", strict=True)
+
+    ex_missing_key = json.loads(json.dumps(ex_s1))
+    del ex_missing_key["identification_bounds"]["regime"]
+    with pytest.raises(ValueError, match="Missing required"):
+        _mk_s1(ex_missing_key).digest("study_x", "r9_unified", strict=True)
+
+    p_inf = CausalPrediction(
+        mu0=np.array([np.inf, 0.3, 0.4, 0.5]), mu1=p_s2.mu1, cate=p_s2.cate,
+        ate=0.1, ate_se=0.05, propensity_q=p_s2.propensity_q, extra=ex_s2,
+    )
+    with pytest.raises(ValueError, match="forbids"):
+        p_inf.digest("s0", "r9", strict=True)
 
     # Legacy archived R1..R8 prediction (without R9 keys) preserves v1 digest cleanly!
     p_leg = CausalPrediction(
@@ -2026,6 +2143,310 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     )
     assert p_leg.digest("old_s", "v35") == p_leg.digest("old_s", "v35", version="v1")
     assert p_leg.digest("old_s", "v35") != p_leg.digest("old_s", "v35", version="v2")
+
+
+def test_m1g_p0_f01_e2e_singleton_duplicated_subset_permuted_s3_batch_invariance():
+    """Verify M1g P0-F01 end-to-end: S3 predictor preserves singleton/duplicated/subset/permuted batch invariance!"""
+    rng = np.random.default_rng(20260909)
+    n_ctx = 200
+    X_ctx = rng.standard_normal((n_ctx, 3))
+    A_ctx = rng.binomial(1, 0.5, size=n_ctx).astype(np.int64)
+    # Strong genuine HTE so pipeline reliably enters State S3
+    Y_ctx = 0.4 * X_ctx[:, 0] + (0.2 + 1.4 * X_ctx[:, 0]) * A_ctx + rng.normal(scale=0.3, size=n_ctx)
+    X_q_full = np.array(
+        [
+            [-1.5, 0.1, -0.2],
+            [1.5, -0.3, 0.4],
+            [0.0, 0.5, -0.1],
+            [1.2, 0.2, 0.3],
+            [-0.8, -0.4, 0.5],
+        ],
+        dtype=np.float64,
+    )
+    est = UnifiedCausalPipelineV35(
+        use_feasibility_gates=True, use_stratified_bounds=True, n_fold_jobs=1
+    )
+
+    def _run(xq):
+        st = FactualStudy(
+            study_id="p0f01_batch",
+            outcome_type="continuous",
+            modality="tabular_only",
+            A_ctx=A_ctx,
+            Y_ctx=Y_ctx,
+            n_q=len(xq),
+            X_manual_ctx=X_ctx,
+            X_manual_q=xq,
+        )
+        p = est.fit_predict(st, seed=0)
+        p.validate(st.n_q, st.outcome_type, n_ctx=st.n_ctx)
+        return p
+
+    p_full = _run(X_q_full)
+    assert p_full.extra["abstained"] is False
+    assert p_full.extra["cate_abstained"] is False
+    assert 0.0 < float(p_full.extra["selected_alpha"]) <= 1.0
+    assert float(np.ptp(p_full.cate)) > 0.5
+
+    # Singleton [x_1], duplicated [x_1, x_1], subset [x_0, x_1], and reversed Q[::-1]
+    p_single = _run(X_q_full[[1]])
+    p_dup = _run(X_q_full[[1, 1]])
+    p_sub = _run(X_q_full[[0, 1]])
+    p_rev = _run(X_q_full[::-1])
+
+    for p_var in (p_single, p_dup, p_sub, p_rev):
+        assert p_var.extra["cate_abstained"] is False
+        assert p_var.extra["selected_alpha"] == p_full.extra["selected_alpha"]
+        assert abs(p_var.ate - p_full.ate) <= 1e-12
+    # Singleton & duplicated rows stay equal to full-batch row 1 (zero S2 collapse!)
+    assert abs(float(p_single.cate[0]) - float(p_full.cate[1])) <= 1e-6
+    assert abs(float(p_dup.cate[0]) - float(p_full.cate[1])) <= 1e-6
+    assert abs(float(p_dup.cate[1]) - float(p_full.cate[1])) <= 1e-6
+    assert float(np.ptp(p_dup.cate)) <= 1e-12  # homogeneous query batch validly in S3!
+    assert float(np.max(np.abs(p_sub.cate - p_full.cate[[0, 1]]))) <= 1e-6
+    assert float(np.max(np.abs(p_rev.cate - p_full.cate[::-1]))) <= 1e-6
+
+
+def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
+    """Freeze 4 golden byte-exact SHA-256 test vectors (S1-A, S1-B, S2, S3) for r9_pred_digest_v2 (M1g P1-D09)."""
+    import hashlib
+    import struct
+    from oci.swarm_pipeline.schema import encode_r9_digest_payload_v2
+
+    def _ref_enc(v, kind):
+        if kind.endswith("|N"):
+            if v is None:
+                return b"N"
+            kind = kind[:-2]
+        if kind == "B":
+            return b"B\x01" if v else b"B\x00"
+        if kind == "I":
+            return b"I" + struct.pack("<q", v)
+        if kind == "F":
+            if math.isnan(v):
+                return b"F\x01" + (b"\x00" * 8)
+            return b"F\x00" + struct.pack("<d", 0.0 if v == 0.0 else float(v))
+        if kind == "S":
+            b = v.encode("utf-8")
+            return b"S" + struct.pack("<Q", len(b)) + b
+        if kind == "A":
+            a = np.ascontiguousarray(v, dtype="<f8").copy()
+            a[a == 0.0] = 0.0
+            a.view("<u8")[np.isnan(a)] = np.uint64(0x7FF8000000000000)
+            return (
+                b"A"
+                + struct.pack("<Q", a.ndim)
+                + b"".join(struct.pack("<Q", d) for d in a.shape)
+                + a.tobytes()
+            )
+        if kind == "K":
+            return (
+                b"K"
+                + struct.pack("<Q", len(v))
+                + np.packbits(np.asarray(v, dtype=np.uint8), bitorder="big").tobytes()
+            )
+        if kind.startswith("L["):
+            inner = kind[2:-1]
+            return b"L" + struct.pack("<Q", len(v)) + b"".join(_ref_enc(x, inner) for x in v)
+        raise AssertionError(kind)
+
+    def _ref_map(d, spec):
+        ks = sorted(spec)
+        assert set(d) == set(ks)
+        return (
+            b"M"
+            + struct.pack("<Q", len(ks))
+            + b"".join(
+                _ref_enc(k, "S")
+                + (_ref_map(d[k], spec[k]) if isinstance(spec[k], dict) else _ref_enc(d[k], spec[k]))
+                for k in ks
+            )
+        )
+
+    spec = {
+        "schema_version": "S",
+        "core": {
+            "method_name": "S", "study_id": "S", "mu0": "A", "mu1": "A", "cate": "A",
+            "propensity_q": "A|N", "ate": "F", "ate_se": "F", "ate_ci_low": "F", "ate_ci_high": "F",
+        },
+        "extra_top": {
+            "abstained": "B", "point_estimate_withheld": "B", "abstention_reason": "S|N",
+            "cate_abstained": "B", "cate_abstention_reason": "S|N", "selected_alpha": "F",
+            "ctx_mu0_proj": "A|N", "ctx_mu1_proj": "A|N", "ctx_ate_coherence_err": "F|N",
+            "query_structural_supported": "K", "neural_numeric_active": "B",
+            "n_text_num_neural_cols_mean": "F", "warnings": "L[S]",
+            "ate_bound_low_alias": "F|N", "ate_bound_high_alias": "F|N", "manski_ate_bound_alias": "L[F]|N",
+        },
+        "feasibility": {
+            "empirical_support_status": "S", "ate_feasible": "B", "ate_abstained": "B",
+            "ate_abstention_reasons": "L[S]", "cate_feasible": "B", "cate_abstained": "B",
+            "cate_abstention_reason": "S|N",
+        },
+        "identification_bounds": {
+            "regime": "S|N", "manski_ate_bound": "L[F]|N", "manski_ate_ci_bound": "L[F]|N",
+            "stratified_ate_bound": "L[F]|N", "stratified_ate_ci_bound": "L[F]|N",
+            "identified_set_ci_bound": "L[F]|N", "ate_bound_low": "F|N", "ate_bound_high": "F|N",
+            "bound_width_manski": "F|N", "bound_width_stratified": "F|N", "bound_width_ci": "F|N",
+            "width_reduction_vs_manski": "F|N", "pre_fallback_ate_bound": "L[F]|N",
+            "pre_fallback_arm0_bound": "L[F]|N", "pre_fallback_arm1_bound": "L[F]|N",
+            "tier1_ub_ate_bound": "L[F]|N", "supported_mass_arm0": "F", "supported_mass_arm1": "F",
+            "ctx_supported_mask_arm0": "K|N", "ctx_supported_mask_arm1": "K|N",
+            "ctx_fold_ids": "L[I]|N", "fold_arm_supported_counts": "L[L[I]]|N",
+            "fold_demoted_arms": "L[L[B]]|N", "crossover_fallback": "B", "degenerate_fallback": "B",
+            "overlap_ate_estimate": "F|N", "overlap_ate_se": "F|N", "overlap_population_mass": "F|N",
+        },
+        "capture_state_shift": {
+            "unseen_modality_capture_query_mask": "K", "unseen_joint_pattern_query_mask": "K",
+            "any_unseen_query_capture_state": "B", "cohort_shift_warning": "B",
+        },
+    }
+
+    fixtures = {
+        "S1_A": (
+            CausalPrediction(
+                mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+                ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+                propensity_q=np.array([0.5, 0.5]),
+                extra={
+                    "abstained": True, "point_estimate_withheld": True, "abstention_reason": "insufficient_sample_size",
+                    "cate_abstained": True, "cate_abstention_reason": "ate_abstained", "selected_alpha": 0.0,
+                    "ctx_mu0_proj": None, "ctx_mu1_proj": None, "ctx_ate_coherence_err": None,
+                    "query_structural_supported": [False, False], "neural_numeric_active": False,
+                    "n_text_num_neural_cols_mean": 0.0, "warnings": [],
+                    "ate_bound_low": -0.5, "ate_bound_high": 0.5, "manski_ate_bound": [-0.5, 0.5],
+                    "feasibility": {
+                        "empirical_support_status": "operational_infeasible", "ate_feasible": False,
+                        "ate_abstained": True, "ate_abstention_reasons": ["insufficient_sample_size"],
+                        "cate_feasible": False, "cate_abstained": True, "cate_abstention_reason": "ate_abstained",
+                    },
+                    "identification_bounds": {
+                        "regime": "A", "manski_ate_bound": [-0.5, 0.5], "manski_ate_ci_bound": [-0.75, 0.75],
+                        "stratified_ate_bound": None, "stratified_ate_ci_bound": None,
+                        "identified_set_ci_bound": [-0.8, 0.8], "ate_bound_low": -0.5, "ate_bound_high": 0.5,
+                        "bound_width_manski": 1.0, "bound_width_stratified": None, "bound_width_ci": 1.5,
+                        "width_reduction_vs_manski": None, "pre_fallback_ate_bound": None,
+                        "pre_fallback_arm0_bound": None, "pre_fallback_arm1_bound": None, "tier1_ub_ate_bound": None,
+                        "supported_mass_arm0": 0.0, "supported_mass_arm1": 0.0,
+                        "ctx_supported_mask_arm0": [False, False, False, False],
+                        "ctx_supported_mask_arm1": [False, False, False, False],
+                        "ctx_fold_ids": [0, 1, 0, 1], "fold_arm_supported_counts": [[0, 0], [0, 0]],
+                        "fold_demoted_arms": [[True, True], [True, True]],
+                        "crossover_fallback": False, "degenerate_fallback": False,
+                        "overlap_ate_estimate": None, "overlap_ate_se": None, "overlap_population_mass": None,
+                    },
+                    "capture_state_shift": {
+                        "unseen_modality_capture_query_mask": [False, False],
+                        "unseen_joint_pattern_query_mask": [False, False],
+                        "any_unseen_query_capture_state": False, "cohort_shift_warning": False,
+                    },
+                },
+            ),
+            "a0ab860659713bf7430622960159e5bdeebbe469032832f52bca4d5808c53568",
+        ),
+        "S1_B": (
+            CausalPrediction(
+                mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+                ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+                propensity_q=np.array([0.5, 0.25]),
+                extra={
+                    "abstained": True, "point_estimate_withheld": True, "abstention_reason": "treatment_positivity_violation",
+                    "cate_abstained": True, "cate_abstention_reason": "ate_abstained", "selected_alpha": 0.0,
+                    "ctx_mu0_proj": None, "ctx_mu1_proj": None, "ctx_ate_coherence_err": None,
+                    "query_structural_supported": [True, False], "neural_numeric_active": False,
+                    "n_text_num_neural_cols_mean": 0.0, "warnings": ["low_ess_warning"],
+                    "ate_bound_low": -0.25, "ate_bound_high": 0.25, "manski_ate_bound": [-0.5, 0.5],
+                    "feasibility": {
+                        "empirical_support_status": "empirical_overlap_violation", "ate_feasible": False,
+                        "ate_abstained": True, "ate_abstention_reasons": ["treatment_positivity_violation"],
+                        "cate_feasible": False, "cate_abstained": True, "cate_abstention_reason": "ate_abstained",
+                    },
+                    "identification_bounds": {
+                        "regime": "B", "manski_ate_bound": [-0.5, 0.5], "manski_ate_ci_bound": [-0.625, 0.625],
+                        "stratified_ate_bound": [-0.25, 0.25], "stratified_ate_ci_bound": [-0.375, 0.375],
+                        "identified_set_ci_bound": [-0.5, 0.5], "ate_bound_low": -0.25, "ate_bound_high": 0.25,
+                        "bound_width_manski": 1.0, "bound_width_stratified": 0.5, "bound_width_ci": 0.75,
+                        "width_reduction_vs_manski": 0.5, "pre_fallback_ate_bound": [-0.25, 0.25],
+                        "pre_fallback_arm0_bound": [0.25, 0.5], "pre_fallback_arm1_bound": [0.25, 0.5],
+                        "tier1_ub_ate_bound": None, "supported_mass_arm0": 0.5, "supported_mass_arm1": 1.0,
+                        "ctx_supported_mask_arm0": [True, False, True, False],
+                        "ctx_supported_mask_arm1": [True, True, True, True],
+                        "ctx_fold_ids": [0, 1, 0, 1], "fold_arm_supported_counts": [[2, 2], [0, 2]],
+                        "fold_demoted_arms": [[False, False], [True, False]],
+                        "crossover_fallback": False, "degenerate_fallback": False,
+                        "overlap_ate_estimate": 0.0, "overlap_ate_se": 0.125, "overlap_population_mass": 0.5,
+                    },
+                    "capture_state_shift": {
+                        "unseen_modality_capture_query_mask": [False, True],
+                        "unseen_joint_pattern_query_mask": [False, True],
+                        "any_unseen_query_capture_state": True, "cohort_shift_warning": False,
+                    },
+                },
+            ),
+            "5c5685596e245684e77aa6200fd86eadb52add7a42c1ee835b355757946afaa2",
+        ),
+        "S2": (
+            CausalPrediction(
+                mu0=np.array([0.25, 0.5]), mu1=np.array([0.375, 0.625]), cate=np.array([0.125, 0.125]),
+                ate=0.125, ate_se=0.0625, ate_ci_low=0.0, ate_ci_high=0.25, propensity_q=np.array([0.5, 0.5]),
+                extra={
+                    "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+                    "cate_abstained": True, "cate_abstention_reason": "oof_gate_closed", "selected_alpha": 0.0,
+                    "ctx_mu0_proj": [0.25, 0.5, 0.25, 0.5], "ctx_mu1_proj": [0.375, 0.625, 0.375, 0.625],
+                    "ctx_ate_coherence_err": 0.0, "query_structural_supported": [True, True],
+                    "neural_numeric_active": True, "n_text_num_neural_cols_mean": 4.0, "warnings": [],
+                    "ate_bound_low": None, "ate_bound_high": None, "manski_ate_bound": None,
+                    "feasibility": {
+                        "empirical_support_status": "supported_point_identified", "ate_feasible": True,
+                        "ate_abstained": False, "ate_abstention_reasons": [], "cate_feasible": True,
+                        "cate_abstained": True, "cate_abstention_reason": "oof_gate_closed",
+                    },
+                    "capture_state_shift": {
+                        "unseen_modality_capture_query_mask": [False, False],
+                        "unseen_joint_pattern_query_mask": [False, False],
+                        "any_unseen_query_capture_state": False, "cohort_shift_warning": False,
+                    },
+                },
+            ),
+            "40f86fd7034c5570365071a2b20e94c9e47f90aebf6ba92daec0c56214695bd8",
+        ),
+        "S3": (
+            CausalPrediction(
+                mu0=np.array([0.25, 0.5]), mu1=np.array([0.375, 0.75]), cate=np.array([0.125, 0.25]),
+                ate=0.1875, ate_se=0.0625, ate_ci_low=0.0625, ate_ci_high=0.3125, propensity_q=np.array([0.5, 0.5]),
+                extra={
+                    "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+                    "cate_abstained": False, "cate_abstention_reason": None, "selected_alpha": 0.75,
+                    "ctx_mu0_proj": [0.25, 0.5, 0.25, 0.5], "ctx_mu1_proj": [0.375, 0.75, 0.375, 0.75],
+                    "ctx_ate_coherence_err": 0.0, "query_structural_supported": [True, True],
+                    "neural_numeric_active": True, "n_text_num_neural_cols_mean": 4.0, "warnings": [],
+                    "ate_bound_low": None, "ate_bound_high": None, "manski_ate_bound": None,
+                    "feasibility": {
+                        "empirical_support_status": "supported_point_identified", "ate_feasible": True,
+                        "ate_abstained": False, "ate_abstention_reasons": [], "cate_feasible": True,
+                        "cate_abstained": False, "cate_abstention_reason": None,
+                    },
+                    "capture_state_shift": {
+                        "unseen_modality_capture_query_mask": [False, False],
+                        "unseen_joint_pattern_query_mask": [False, False],
+                        "any_unseen_query_capture_state": False, "cohort_shift_warning": False,
+                    },
+                },
+            ),
+            "c5ed18993d9bcb41543078a323f101b93155d0e5950ec59915f75dbdcbf99d4e",
+        ),
+    }
+
+    for lbl, (pred, expected_sha) in fixtures.items():
+        pred.validate(2, "binary", n_ctx=4)
+        pl = pred.build_r9_digest_payload_v2(f"golden_{lbl}", "r9_unified", strict=True)
+        b_prod = encode_r9_digest_payload_v2(pl)
+        b_ref = _ref_map(pl, spec)
+        assert b_prod == b_ref, f"Byte-level mismatch on {lbl}"
+        got = pred.digest(f"golden_{lbl}", "r9_unified", strict=True)
+        assert got == expected_sha, f"Golden SHA-256 mismatch on {lbl}: {got} != {expected_sha}"
+        assert got == hashlib.sha256(b_ref).hexdigest()
+
+
 
 
 
