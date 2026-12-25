@@ -1,47 +1,17 @@
-"""V3 Outside-In Strictly Cross-Fitted Causal Pipelines & Lean Nested Control.
+"""NestedSmallBaseline and the UnifiedCausalPipeline V3 research estimators.
 
-Implements two clean, strictly outer-fold-isolated ``CausalEstimator`` classes
-importing shared factual contracts solely from ``oci.swarm_pipeline.schema``
-(ZERO ``benchmarks`` dependency):
+The shared interface uses factual studies and returns arm predictions, a
+conditional contrast and a population estimate with diagnostics. For each
+outer fold, nuisance fitting and model selection use its training complement.
+Later stages use the pooled out-of-fold records for targeting and for choosing
+the effect rule. Individual estimator versions differ in their inner splits,
+survival handling, support checks and release semantics.
 
-1. ``NestedSmallBaseline`` (name ``"nested_small_baseline"``):
-   Lean, strictly outside-in nested cross-fitted control with a 3-family
-   library (Exact Joint Block-Ridge/Logistic, Shallow LightGBM, and
-   Unscreened ExtraTrees + Isotropic-RBF), exact TMLE ATE with boundary-aware
-   rare-event variance, convex-simplex nested DR/R CATE + null anchor,
-   unclipped continuous-time-consistent RMST, and exact joint box+moment
-   coherence.
-
-2. ``UnifiedCausalPipelineV3`` (name ``"unified_causal_pipeline_v3"``):
-   Full multi-family outside-in nested causal pipeline fixing all structural
-   and statistical audit defects:
-   - True outer-fold isolation: every outer fold ``k`` runs inside a
-     hermetically sealed training universe ``tr = (folds != k)`` that NEVER
-     receives validation outcomes ``Y_ctx[va]``. Featurization, continuous
-     scaling, inner CV, base nuisances, stacking weights, Platt calibration,
-     cadence weights, small-arm pooling, RMST grids/hazards, CATE experts
-     (including inner-OOF ``t_plug_stack``), convex-simplex CATE stacking,
-     midpoints, and binary counterfactual recalibration all run strictly on
-     ``tr``, guaranteeing exact ``0.0`` pre-targeting perturbation invariance.
-   - Complete fold integrity: zero ``np.empty`` allocations (NaN sentinels +
-     write-once assertions), explicit raw-input & sparse-support validation,
-     declared per-fold fallbacks logged transparently in ``extra["fallbacks"]``.
-   - Exact joint block-penalized ridge LOO-CV via exact joint hat diagonal
-     for ALL block widths ``p_0`` and block correlations (no width cutoff).
-   - Separate true raw ``ate_se`` and Student-t ``t_crit``, binary Jeffreys
-     boundary-aware variance floor for sparse arms, exact TMLE score residual
-     & boundary diagnostics over ``[-20, 20]``, unscreened nonlinear nuisances,
-     and linear + nonlinear weighted balance diagnostics.
-   - Unclipped continuous-time-consistent RMST with strictly inner-CV hazard
-     stacking, adaptive jump-time-aligned grid, empirical within-bin event
-     locations, and logged ``rmst_g_floor_rate``.
-   - Unified deployed-rule outer-OOF selection (scoring the exact complete
-     deployed arm rule against a separately fitted constant-effect path, with
-     zero unverified ``bag_deatten`` and zero exploding ``1/sd`` CATE scaling)
-     and exact 2-Lagrange-multiplier joint box + moment coherence projection.
-   - Explicit neural text embedder provenance (``neural_text_active``,
-     ``neural_model_path``, ``neural_weights_sha256``, ``neural_device_used``,
-     ``neural_fallback_reason``) with zero silent fallbacks.
+Cross-fitting does not establish that the measured history suffices to
+adjust for confounding. Examine support, model activity and fallback records
+before interpreting numerical estimates. A withheld V3.5 estimate has
+missing arm, effect and interval values. An empirical completion range is
+distinct from a confidence interval. See docs/swarm/round7/using_v35.md.
 """
 from __future__ import annotations
 
@@ -4207,7 +4177,26 @@ def _direct_support_codes(
     if query is not None:
         q_codes = np.full(query.size, -1, dtype=np.int8)
         for i, val in enumerate(levels):
-            q_codes[np.isnan(query) if np.isnan(val) else (query == val)] = i
+            if np.isnan(val):
+                q_codes[np.isnan(query)] = i
+                continue
+            # NumPy can promote a mixed comparison to float64. Two adjacent
+            # large integer categories could then match the same query. For
+            # mixed numeric dtypes require an exact level in the query dtype.
+            if query.dtype.kind in "iu" and query.dtype != levels.dtype:
+                if levels.dtype.kind == "f" and np.trunc(val) != val:
+                    continue
+                limits = np.iinfo(query.dtype)
+                if not limits.min <= int(val) <= limits.max:
+                    continue
+                val = query.dtype.type(int(val))
+            elif levels.dtype.kind in "iu" and query.dtype.kind == "f":
+                with np.errstate(over="ignore"):
+                    converted = query.dtype.type(int(val))
+                if not np.isfinite(converted) or int(converted) != int(val):
+                    continue
+                val = converted
+            q_codes[query == val] = i
     return codes.astype(np.int8), q_codes
 
 
@@ -15609,24 +15598,18 @@ class UnifiedCausalPipelineV34(UnifiedCausalPipelineV33):
 
 
 class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
-    """V3.5: Longitudinal TinyOncBERT chunk-max + patient mean+max pooling & calibrated R-loss guard.
+    """V3.5 research estimator with longitudinal pooling and a residual-loss check.
 
-    Preserves V3.4 control-flow branches while adding three research enhancements (currently kept
-    research-only / opt-in for Clinical SPLADE pending fresh-cohort confirmation):
-    1. **Multi-level TinyOncBERT pooling**: Keeps token-level ``mean`` pooling (matching
-       ``TinyOncBERT``'s contrastive mean-pool distillation), upgrades long-note chunk
-       aggregation to ``chunk_pooling="max"`` (preserving peak clinical findings in any
-       note section), and upgrades longitudinal history aggregation to
-       ``patient_pooling="mean_max"`` (32d mean SVD + 24d L2-normalized max SVD across
-       pre-index notes, burst-invariant and suppressed on single-note cohorts).
-    2. **Unweighted propensity-orthogonalized R-loss guard**: Drops the 40x inverse-variance
-       leverage weights in the binary outer-OOF R-loss check and uses a directional guard
-       (``orth_rloss_z_ratio=0.5`` once factual loss clears full ``z_margin`` + ``arms_ok``),
-       preserving exact rejection of misspecified-prognosis confounding while restoring binary
-       CATE power on noisy clinical text cohorts.
-    3. **Exact ``alpha == 0`` flatness at Stage 4**: Routes ``alpha_star <= 0.0`` directly to
-       ``project_constant_contrast_box_and_moments``, eliminating ``1e-4`` cross-fold ATE
-       jitter and guaranteeing exact ``std(cate) == 0.0`` whenever the gate stays closed.
+    The usual frozen TinyOncBERT settings pool token embeddings by mean,
+    long-note chunks by maximum and longitudinal histories by mean and
+    maximum. Multiple-instance learning is optional and off by default.
+
+    The gate requires factual and arm checks and uses an unweighted
+    propensity-residualized loss with half the factual margin. A closed
+    gate uses the constant-contrast projection. Equal array entries can
+    still produce a tiny nonzero floating-point standard deviation.
+    With either decision, outcome and assignment misspecification can
+    leave residual bias, and nominal interval coverage can fail.
 
     Opt in with ``use_centered_tensor=True`` to center the structured and sentence
     kernel factors on training rows with notes in the propensity and pooled outcome

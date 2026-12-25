@@ -7,6 +7,7 @@ No trial preparation, private launch, recovery or new scoring is available.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import shutil
 import subprocess
@@ -63,10 +64,15 @@ def _public_input_only(spec):
         raise RuntimeError(RETIRED)
     for name, digest in PUBLIC_ROSTERS.items():
         path = ROOT / DOC / "public" / name
-        if sha(path) != digest:
+        if not path.is_file() or path.is_symlink():
             raise ValueError("Changed public roster")
-        if spec in json.loads(path.read_bytes())["roster"]:
-            return
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Changed public roster")
+        for record in json.loads(data)["roster"]:
+            if spec == record:
+                # Use the verified copy even if the caller mutates its own.
+                return record
     raise RuntimeError(RETIRED)
 
 
@@ -351,7 +357,9 @@ def copy_worker(src, files):
 
 def run_one(spec, method, work, job):
     """Use an empty directory, a constant payload name and only the method argument."""
-    _public_input_only(spec)
+    spec = _public_input_only(spec)
+    if type(method) is not str or method not in METHODS:
+        raise RuntimeError(RETIRED)
     job.mkdir(parents=True, exist_ok=False)
     started = now()
     with tempfile.TemporaryDirectory(dir=work) as folder:
