@@ -65,6 +65,8 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         # Permanently closed in this legacy API. The dedicated Round 7
         # protocol alone authorizes one prospective launch and no reruns.
         "adv_r7_sealed",
+        # Round 8 has a separate worker, authorization and evidence format.
+        "adv_r8_sealed",
     }
 )
 
@@ -438,6 +440,8 @@ def run_laws_shard(
     variants_override: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute one auditable shard with UTC start/stop timing, concurrency metadata, and optional `.npz` export."""
+    if suite_name == "adv_r8_sealed":
+        raise RuntimeError("Round 8 is permanently retired in the shared launcher, including regression runs")
     if suite_name in RETIRED_CONSUMED_SEALED_SUITES and not allow_retired_regression_only:
         raise RuntimeError(
             f"Refusing to run retired consumed sealed_eval suite {suite_name!r}. "
@@ -454,6 +458,8 @@ def run_laws_shard(
     for law in laws:
         for d in range(int(n_draws)):
             study, truth = law.sample_draw(d)
+            if getattr(truth, "tier", None) == "adv_r8_sealed":
+                raise RuntimeError("Round 8 is permanently retired in the shared launcher")
             has_notes = _study_has_ctx_notes(study)
             if include_text_controls and has_notes:
                 text_controls.append(
@@ -587,6 +593,8 @@ def merge_sealed_shards(
         st_name = str(d.get("suite") or "")
         # A historical ACTIVE label cannot make a consumed suite blind again.
         record_suites = {str(r.get("suite") or st_name) for r in d.get("records", [])}
+        if "adv_r8_sealed" in record_suites | {st_name}:
+            raise ValueError("Round 8 is permanently retired in the shared merger")
         if (record_suites | {st_name}) & RETIRED_CONSUMED_SEALED_SUITES:
             if not allow_retired_regression_only:
                 raise ValueError(f"Refusing to merge a retired suite in {sp.name} as blind")

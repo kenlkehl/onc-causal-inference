@@ -40,6 +40,7 @@ FORBIDDEN_IMPORT_SUBSTRINGS = (
     "adversarial_healthcare_r5_dgps",
     "adversarial_healthcare_r6_dgps",
     "adversarial_healthcare_r7_dgps",
+    "adversarial_healthcare_r8_dgps",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -104,8 +105,11 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_adversarial_healthcare_r6_sealed_eval_laws",
         "compute_r6_sealed_eval_manifest",
         "get_adversarial_healthcare_r7_sealed_eval_laws",
+        "get_adversarial_healthcare_r8_sealed_eval_laws",
         "compute_r7_sealed_eval_manifest",
+        "compute_r8_sealed_eval_manifest",
         "R7_SEALED_LEXICON",
+        "R8_SEALED_LEXICON",
         "OCI_HELDOUT_ORACLE_ROOT",
     }
 )
@@ -129,12 +133,17 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "adversarial_healthcare_r5_dgps",
     "adversarial_healthcare_r6_dgps",
     "adversarial_healthcare_r7_dgps",
+    "adversarial_healthcare_r8_dgps",
     "R6_SEALED_CTX_LEXICON",
     "R6_SEALED_Q_LEXICON",
     "R7_SEALED_",
+    "R8_SEALED_",
     "adv_r7_sealed",
+    "adv_r8_sealed",
     "get_adversarial_healthcare_r7_sealed_eval_laws",
+    "get_adversarial_healthcare_r8_sealed_eval_laws",
     "compute_r7_sealed_eval_manifest",
+    "compute_r8_sealed_eval_manifest",
     "eval_ledger",
 )
 
@@ -174,7 +183,7 @@ class ProbeSuiteReport:
 
 
 def _forbidden_name(name: str) -> bool:
-    return name in FORBIDDEN_IDENTIFIERS or name.startswith("R7_SEALED_")
+    return name in FORBIDDEN_IDENTIFIERS or name.startswith(("R7_SEALED_", "R8_SEALED_"))
 
 
 def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
