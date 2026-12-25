@@ -1497,7 +1497,7 @@ def _build_cross_modal_riesz_blocks(
     if e_tr is not None:
         e_arr = np.asarray(e_tr, dtype=np.float64)
         if np.all(np.isfinite(e_arr)) and float(np.std(e_arr)) > 1e-8:
-            res = t_arr - e_arr
+            res = (t_arr - 0.5) - (e_arr - 0.5)
             rc = res - float(np.mean(res))
             rn = float(np.linalg.norm(rc))
             if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
@@ -1679,7 +1679,7 @@ def _build_multipool_cross_modal_riesz_blocks(
     if e_tr is not None:
         e_arr = np.asarray(e_tr, dtype=np.float64)
         if np.all(np.isfinite(e_arr)) and float(np.std(e_arr)) > 1e-8:
-            res = t_arr - e_arr
+            res = (t_arr - 0.5) - (e_arr - 0.5)
             rc = res - float(np.mean(res))
             rn = float(np.linalg.norm(rc))
             if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
@@ -1872,8 +1872,9 @@ def _build_multipool_cross_modal_riesz_blocks(
             return None
         d_a = int(Ba_t.shape[1])
         d_b = 0 if Bb_t is None else int(Bb_t.shape[1])
+        d_b_seed = 1 if mode == "lin" else d_b
         perm = np.random.default_rng(
-            np.random.SeedSequence([20260908, int(n_t), int(d_a), int(d_b)])
+            np.random.SeedSequence([20260908, int(n_t), int(d_a), int(d_b_seed)])
         ).permutation(n_t)
         I0 = np.sort(perm[::2])
         I1 = np.sort(perm[1::2])
@@ -1885,18 +1886,28 @@ def _build_multipool_cross_modal_riesz_blocks(
             screen_vecs.append(res_arr)
 
         best_q = -1.0
-        best_halves: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        best_out: tuple[np.ndarray, np.ndarray] | None = None
 
         for v_raw in screen_vecs:
+            usable = [False, False]
             z_vals = [0.0, 0.0]
             q_val_list: list[np.ndarray | None] = [None, None]
             q_ev_list: list[np.ndarray | None] = [None, None]
+            s_val_list = [0.0, 0.0]
             for h_idx, (idx_val, idx_fit) in enumerate(((I0, I1), (I1, I0))):
                 vf = v_raw[idx_fit] - float(np.mean(v_raw[idx_fit]))
                 vfn = float(np.linalg.norm(vf))
-                if not math.isfinite(vfn) or vfn <= 1e-12:
+                vv = v_raw[idx_val] - float(np.mean(v_raw[idx_val]))
+                vvn = float(np.linalg.norm(vv))
+                # Centered-variance guards on both fit and held-out halves (P1-F01)
+                if (
+                    not (math.isfinite(vfn) and math.isfinite(vvn))
+                    or vfn <= 1e-12 * math.sqrt(float(len(idx_fit)))
+                    or vvn <= 1e-12 * math.sqrt(float(len(idx_val)))
+                ):
                     continue
                 vf_u = vf / vfn
+                vv_u = vv / vvn
                 Ba_f = Ba_t[idx_fit]
                 Ba_v = Ba_t[idx_val]
                 if mode == "lin":
@@ -1959,41 +1970,52 @@ def _build_multipool_cross_modal_riesz_blocks(
                 w_low = Vthk.T @ (utq / shk)
                 q_perp_e = q_raw_e - _row_matvec_proj(He_low, w_low[:, None])[:, 0]
 
-                vv = v_raw[idx_val] - float(np.mean(v_raw[idx_val]))
-                qpn = float(np.linalg.norm(q_perp_v))
-                vvn = float(np.linalg.norm(vv))
-                if not (math.isfinite(qpn) and math.isfinite(vvn)) or qpn <= 1e-12 or vvn <= 1e-12:
+                # Centered-variance guard on held-out q_c (blocks constant nonzero vectors!)
+                q_c = q_perp_v - float(np.mean(q_perp_v))
+                qcn = float(np.linalg.norm(q_c))
+                n_val_h = float(len(idx_val))
+                if not math.isfinite(qcn) or qcn <= 1e-12 * math.sqrt(n_val_h):
                     continue
-                z_vals[h_idx] = math.sqrt(float(len(idx_val))) * float(np.dot(q_perp_v, vv)) / (qpn * vvn)
-                q_val_list[h_idx] = q_perp_v
+                s_h = qcn / math.sqrt(n_val_h)
+                usable[h_idx] = True
+                z_vals[h_idx] = math.sqrt(n_val_h) * float(np.dot(q_c / qcn, vv_u))
+                q_val_list[h_idx] = q_c
                 q_ev_list[h_idx] = q_perp_e
+                s_val_list[h_idx] = s_h
 
-            z_cf = 0.5 * (z_vals[0] + z_vals[1])
-            q_stat = z_cf * z_cf
-            if (
-                math.isfinite(q_stat)
-                and q_val_list[0] is not None
-                and q_val_list[1] is not None
-                and q_ev_list[0] is not None
-                and q_ev_list[1] is not None
-                and q_stat > best_q
-            ):
-                best_q = q_stat
-                best_halves = (q_val_list[0], q_val_list[1], q_ev_list[0], q_ev_list[1])
+            # Exact 0 / 1 / 2 usable-half branch (P1-F01)
+            if usable[0] and usable[1]:
+                assert q_val_list[0] is not None and q_val_list[1] is not None
+                assert q_ev_list[0] is not None and q_ev_list[1] is not None
+                z_cf = 0.5 * (z_vals[0] + z_vals[1])
+                q_stat = z_cf * z_cf
+                if math.isfinite(q_stat) and q_stat > best_q:
+                    q_tr_c = np.zeros(n_t, dtype=np.float64)
+                    q_tr_c[I0] = q_val_list[0] / s_val_list[0]
+                    q_tr_c[I1] = q_val_list[1] / s_val_list[1]
+                    q_ev_c = 0.5 * (q_ev_list[0] / s_val_list[0] + q_ev_list[1] / s_val_list[1])
+                    if np.all(np.isfinite(q_tr_c)) and np.all(np.isfinite(q_ev_c)):
+                        best_q = q_stat
+                        best_out = (q_tr_c, q_ev_c)
+            elif usable[0] or usable[1]:
+                h_u = 0 if usable[0] else 1
+                idx_u = I0 if h_u == 0 else I1
+                q_vu = q_val_list[h_u]
+                q_eu = q_ev_list[h_u]
+                assert q_vu is not None and q_eu is not None
+                z_cf = z_vals[h_u]
+                q_stat = z_cf * z_cf
+                if math.isfinite(q_stat) and q_stat > best_q:
+                    q_tr_c = np.zeros(n_t, dtype=np.float64)
+                    q_tr_c[idx_u] = q_vu / s_val_list[h_u]
+                    q_ev_c = q_eu / s_val_list[h_u]
+                    if np.all(np.isfinite(q_tr_c)) and np.all(np.isfinite(q_ev_c)):
+                        best_q = q_stat
+                        best_out = (q_tr_c, q_ev_c)
 
-        if best_halves is None or best_q < 0.0:
+        if best_out is None or best_q < 0.0:
             return None
-        q0_v, q1_v, q0_e, q1_e = best_halves
-        s0 = float(np.std(q0_v))
-        s1 = float(np.std(q1_v))
-        if not (math.isfinite(s0) and math.isfinite(s1)) or s0 <= 1e-12 or s1 <= 1e-12:
-            return None
-        q_cf_tr = np.zeros(n_t, dtype=np.float64)
-        q_cf_tr[I0] = q0_v / s0
-        q_cf_tr[I1] = q1_v / s1
-        q_cf_ev = 0.5 * (q0_e / s0 + q1_e / s1)
-        if not (np.all(np.isfinite(q_cf_tr)) and np.all(np.isfinite(q_cf_ev))):
-            return None
+        q_cf_tr, q_cf_ev = best_out
         sgn_cf = _canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn_cf * q_cf_tr, -6.0, 6.0)[:, None]
         q_cf_ev = np.clip(sgn_cf * q_cf_ev, -6.0, 6.0)[:, None]
@@ -2492,7 +2514,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                     q_st, p_vl, _, pay = res_b
                     if p_vl <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_vl, 14), round(q_st, 7), (0, sv_ka, keys_b[jb], pa, bi, pb, jb), pay, [(pb, jb)], [(pa, bi)])
+                            (round(p_vl, 14), round(q_st, 7), ("D2_ts", (pa, pb), (bi, jb), sv_ka, keys_b[jb]), pay, [(pb, jb)], [(pa, bi)])
                         )
             for pb in range(pa + 1, n_pools):
                 for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
@@ -2509,7 +2531,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                         q_st, p_vl, _, pay = res_bb
                         if p_vl <= 0.05:
                             tied_d2_hits.append(
-                                (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
+                                (round(p_vl, 14), round(q_st, 7), ("D2_tt", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
                             )
                     else:
                         # Cross-fitted O(d_a) x O(d_b) 1D bilinear fallback when d_a * d_b > 25 (P1-F01)
@@ -2528,7 +2550,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                         q_st, p_vl, _, pay = res_fb
                         if p_vl <= 0.05:
                             tied_d2_hits.append(
-                                (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
+                                (round(p_vl, 14), round(q_st, 7), ("D2_tt_cf", (pa, pb), (bi, bj), sv_ka, sv_kb), pay, [], [(pa, bi), (pb, bj)])
                             )
 
         for li, (U_tb, Vt_tb, sv_mid, zt_c_a, ze_c_a) in enumerate(pool_large_tied[pa]):
@@ -2559,7 +2581,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                     q_lt, p_lt, _, pay_lt = res_lt
                     if p_lt <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_lt, 14), round(q_lt, 7), (2, round(sv_mid, 5), keys_b[jb], pa, li, pb, jb), pay_lt, [(pb, jb)], [])
+                            (round(p_lt, 14), round(q_lt, 7), ("D2_ls", (pa, pb), (li, jb), round(sv_mid, 5), keys_b[jb]), pay_lt, [(pb, jb)], [])
                         )
                 for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
                     res_ltb = _crossfit_adaptive_1d_projector(
@@ -2577,7 +2599,28 @@ def _build_multipool_cross_modal_riesz_blocks(
                     q_ltb, p_ltb, _, pay_ltb = res_ltb
                     if p_ltb <= 0.05:
                         tied_d2_hits.append(
-                            (round(p_ltb, 14), round(q_ltb, 7), (3, round(sv_mid, 5), sv_kb, pa, li, pb, bj), pay_ltb, [], [(pb, bj)])
+                            (round(p_ltb, 14), round(q_ltb, 7), ("D2_bi", (pa, pb), (li, bj), round(sv_mid, 5), sv_kb), pay_ltb, [], [(pb, bj)])
+                        )
+            for pb in range(pa + 1, n_pools):
+                for lj, (U_tb_b, Vt_tb_b, sv_mid_b, zt_c_b, ze_c_b) in enumerate(pool_large_tied[pb]):
+                    Bb_lt_t = _row_matvec_proj(zt_c_b, Vt_tb_b.T) / max(sv_mid_b, 1e-12)
+                    Bb_lt_e = _row_matvec_proj(ze_c_b, Vt_tb_b.T) / max(sv_mid_b, 1e-12)
+                    res_lt2 = _crossfit_adaptive_1d_projector(
+                        "bilin",
+                        Ba_lt_t,
+                        Ba_lt_e,
+                        Bb_lt_t,
+                        Bb_lt_e,
+                        ones_t_grp,
+                        ones_e_grp,
+                    )
+                    if res_lt2 is None:
+                        continue
+                    n_valid_tied_d2 += 1
+                    q_lt2, p_lt2, _, pay_lt2 = res_lt2
+                    if p_lt2 <= 0.05:
+                        tied_d2_hits.append(
+                            (round(p_lt2, 14), round(q_lt2, 7), ("D2_bi_ll", (pa, pb), (li, lj), round(sv_mid, 5), round(sv_mid_b, 5)), pay_lt2, [], [])
                         )
 
     # Strictly (X, A)-only complete rotation-invariant cross-modal degree-3 cubic route (P1-D08):
@@ -2848,7 +2891,7 @@ def _build_multipool_cross_modal_riesz_blocks(
             ub: tuple[str, int, int, int],
             pc_i: int,
             uc: tuple[str, int, int, int],
-            tag: int,
+            tag: str,
         ) -> None:
             nonlocal n_valid_cubic_blocks
             ma = _unit_matrices(pa_i, ua)
@@ -2877,7 +2920,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                         round(p_vl, 14),
                         round(q_st, 7),
                         df_t,
-                        (tag, ka, kb, kc, pa_i, ua[1], pb_i, ub[1], pc_i, uc[1]),
+                        (tag, (pa_i, pb_i, pc_i), (ua[1], ub[1], uc[1]), ka, kb, kc),
                         pay,
                         sp_a + sp_b + sp_c,
                         tp_a + tp_b + tp_c,
@@ -2919,7 +2962,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                                 for uc in pool_units[pc]:
                                     if ua[0] == "scalar" and ub[0] == "scalar" and uc[0] == "scalar":
                                         continue
-                                    _eval_3way_block_tensor(pa, ua, pb, ub, pc, uc, tag=1)
+                                    _eval_3way_block_tensor(pa, ua, pb, ub, pc, uc, tag="T1")
 
         # Type 2a: repeated tied/large-tied block in pa x distinct pool pb (pb != pa)
         for pa in range(n_pools):
@@ -2952,7 +2995,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                                         round(p_vl, 14),
                                         round(q_st, 7),
                                         df_t,
-                                        (2, sv_ka, kb, pa, bi_a, pb, ub[1]),
+                                        ("T2a", (pa, pb), (bi_a, ub[1]), sv_ka, kb),
                                         pay,
                                         sp_b,
                                         [(pa, bi_a)] + tp_b,
@@ -2997,7 +3040,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                                         round(p_vl, 14),
                                         round(q_st, 7),
                                         df_t,
-                                        (3, sv_ka, kb, pa, ua[1], pb, ub[1]),
+                                        ("D3_cf", (pa, pb), (ua[1], ub[1]), sv_ka, kb),
                                         pay,
                                         sp_b,
                                         tp_a + tp_b,
@@ -3050,7 +3093,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                         for ub in ub_list:
                             if ua_list[i1][0] == "scalar" and ua_list[i2][0] == "scalar" and ub[0] == "scalar":
                                 continue
-                            _eval_3way_block_tensor(pa, ua_list[i1], pa, ua_list[i2], pb, ub, tag=4)
+                            _eval_3way_block_tensor(pa, ua_list[i1], pa, ua_list[i2], pb, ub, tag="T2b")
 
     if not all_pairs and not all_scalar_triples and not all_block_cubics and not tied_d2_hits:
         return empty_res
