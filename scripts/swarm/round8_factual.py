@@ -1,4 +1,4 @@
-"""Round 8 factual wire format, prediction receipts and one offline fit.
+"""Round 8 factual wire format, prediction receipts and offline fit validators.
 
 No generator, score, law name or original study ID reaches this worker.
 The prior round supplies shared numerical/JSON primitives, never its launcher.
@@ -9,7 +9,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -360,89 +359,13 @@ def _permitted_path(name, worker, scratch):
 
 
 def run(method):
-    require(
-        sys.flags.isolated
-        and sys.dont_write_bytecode
-        and all(os.environ.get(k) == v for k, v in ENV.items()),
-        "Nonisolated worker",
+    """Only the historical prediction lock used this one-input worker."""
+    raise RuntimeError(
+        "Round 8 is permanently retired. Use scripts/swarm/verify_round8.py."
     )
-    require(
-        method in METHODS
-        and (ROOT / "oci").is_dir()
-        and not (ROOT / "benchmarks").exists(),
-        "Unexpected worker context",
-    )
-    source, dest = Path("x.npz"), Path("p.npz")
-    require(
-        Path.cwd() != ROOT and set(Path.cwd().iterdir()) == {source.resolve()},
-        "Unexpected initial worker files",
-    )
-
-    scratch = Path.cwd().parent
-    require(
-        scratch.parent == ROOT.parent
-        and scratch != ROOT
-        and Path(os.environ["HOME"]).resolve() == scratch / "home"
-        and Path(os.environ["TMPDIR"]).resolve() == scratch / "tmp",
-        "Wrong isolated scratch layout",
-    )
-    forbidden = []
-
-    def audit(event, args):
-        if event in {"socket.connect", "socket.getaddrinfo"}:
-            forbidden.append(event)
-            raise RuntimeError("Network access in offline worker")
-        if event == "import" and str(args[0]).split(".")[0] == "benchmarks":
-            forbidden.append(event)
-            raise RuntimeError("Evaluation import")
-        if (
-            event in {"open", "os.listdir", "os.scandir", "os.chdir"}
-            and args
-            and isinstance(args[0], (bytes, str))
-            and not _permitted_path(args[0], ROOT, scratch)
-        ):
-            forbidden.append(event)
-            raise RuntimeError("Evaluation or sibling job access")
-
-    sys.addaudithook(audit)
-    from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
-
-    raw = sha(source)
-    s = load_input(source)
-    key = s.input_digest()
-    estimator = UnifiedCausalPipelineV35(**SETTINGS[method])
-    require(
-        all(getattr(estimator, k) == v for k, v in SETTINGS[method].items()),
-        "Estimator settings not applied",
-    )
-    before = time.monotonic()
-    p = estimator.fit_predict(s, seed=SEED)
-    seconds = time.monotonic() - before
-    require(sha(source) == raw and s.input_digest() == key, "Factual input modified")
-    write_prediction(dest, s, method, p, seconds)
-    p2, dt = read_prediction(dest, s, method)
-    require(
-        dt == seconds and p.digest(s.study_id, method) == p2.digest(s.study_id, method),
-        "Output round trip",
-    )
-    imports = _imports()
-    require(not forbidden, "Forbidden access during estimator execution")
-    receipt = {
-        "input": key,
-        "payload": raw,
-        "method": method,
-        "settings": SETTINGS[method],
-        "seed": SEED,
-        "prediction": sha(dest),
-        "seconds": seconds,
-        "activation": activity(p2),
-        "imports": imports,
-        "executed": sha(Path(__file__)),
-        "forbidden_events": forbidden,
-    }
-    with Path("receipt.json").open("x") as f:
-        f.write(canonical(receipt) + "\n")
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    raise SystemExit(
+        "Round 8 is permanently retired. Use scripts/swarm/verify_round8.py."
+    )

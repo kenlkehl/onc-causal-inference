@@ -1,23 +1,17 @@
-"""Coordinator for a single prospectively locked Round 8 comparison.
+"""Round 8 is retired. Use verify_round8.py to check the committed record.
 
-Prepare and launch require consecutive clean commits. No simulation modules
-are loaded by the launch path, and no estimator runs during scoring. Run from
-a clean scoped Git archive with an isolated interpreter (-I -B).
+Only schema, schedule and receipt validators remain active in this module.
+The complete pre-disclosure worker checks belong to the original snapshot.
 """
 
 from __future__ import annotations
 
-import argparse
 import base64
 import dataclasses
 import json
 import lzma
-import shutil
-import subprocess
 import sys
-import tempfile
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,31 +22,22 @@ if __name__ == "__main__":
 
 from scripts.swarm.round8_evidence import (
     DOC,
-    EVIDENCE,
-    LAUNCH,
     SUITE,
     WORKER,
     activation_check,
     additions,
     check_fitted_components,
-    check_imports,
-    dump,
+    dump,  # noqa: F401 - used by the synthetic inventory checks
     git_files,
     inventory,
-    live_head,
-    locked,
     match,
     worker_files,
 )
 from scripts.swarm.round8_factual import (
-    ENV,
-    METHODS,
-    ROOT,
     SEED,
     SETTINGS,
     activity,
     canonical,
-    export_input,
     fingerprint,
     load_input,
     planned_methods,
@@ -61,6 +46,8 @@ from scripts.swarm.round8_factual import (
     sha,
     stripped,
 )
+
+RETIRED = "Round 8 is permanently retired. Use scripts/swarm/verify_round8.py."
 
 GROUPS = {"null": 3, "powered": 4, "weak": 1, "structural": 2, "control": 2}
 DRAWS = tuple(range(8))
@@ -276,31 +263,7 @@ def validate_case(s, t, law, draw):
 
 
 def cases(manifest):
-    """Materialize only in the preflight or read-only scoring process."""
-    from benchmarks.swarm_bench_v1.adversarial_healthcare_r8_dgps import (
-        compute_r8_sealed_eval_manifest,
-        get_adversarial_healthcare_r8_sealed_eval_laws,
-    )
-
-    require(
-        compute_r8_sealed_eval_manifest()["manifest_sha256"] == manifest,
-        "Changed generator manifest",
-    )
-    laws = list(get_adversarial_healthcare_r8_sealed_eval_laws())
-    require(
-        len(laws) == len({law.law_id for law in laws}) == sum(GROUPS.values()),
-        "Unexpected law roster",
-    )
-    population = []
-    for law in sorted(laws, key=lambda r: r.law_id):
-        for draw in DRAWS:
-            study, truth = law.sample_draw(draw)
-            info = validate_case(study, truth, law.law_id, draw)
-            population.append((info, study, truth))
-    check_imports(ROOT)
-    validate_roster([i for i, _, _ in population])
-    validate_population(population)
-    return population
+    raise RuntimeError(RETIRED)
 
 
 def validate_population(population):
@@ -404,42 +367,7 @@ def authorization(seal):
 
 
 def prepare(repo, work):
-    from scripts.swarm.round8_probes import validate_public
-    from scripts.swarm.round8_safeguards import validate_safeguards
-
-    revision = live_head(repo)
-    sources = locked(repo, revision, check_runtime=True)
-    # A public failure blocks promotion, never recording of the comparison.
-    # Missing, corrupt or inapplicable public evidence must stop launch.
-    validate_public(
-        json.loads((ROOT / DOC / "public/probes.json").read_bytes()), sources["lock"]
-    )
-    validate_safeguards(
-        json.loads((ROOT / DOC / "public/safeguards.json").read_bytes())
-    )
-    out = repo / EVIDENCE
-    require(
-        not out.exists() and not work.exists(),
-        "Launch already prepared or scratch in use",
-    )
-    studies = cases(sources["lock"]["manifest"])
-    inputs = work / "inputs"
-    inputs.mkdir(parents=True, mode=0o700)
-    roster = []
-    for info, s, _ in studies:
-        path = inputs / (info["key"] + ".npz")
-        require(export_input(s, path) == info["key"], "Changed input identity")
-        roster.append({**info, "payload": sha(path)})
-    seal = {**sources, "prepared_utc": now(), "roster": roster}
-    authorization_record = authorization(seal)
-    require(live_head(repo) == revision, "Source moved during preparation")
-    out.mkdir(parents=True, exist_ok=False)
-    dump(out / "seal.json", seal)
-    dump(out / "authorization.json", authorization_record)
-    print(
-        f"Prepared {len(roster)} factual inputs. Commit the two launch records together.",
-        flush=True,
-    )
+    raise RuntimeError(RETIRED)
 
 
 def input_record(root, spec):
@@ -452,79 +380,15 @@ def input_record(root, spec):
 
 
 def load_launch(repo, commit, out, *, check_runtime):
-    revision = additions(repo, commit, LAUNCH)
-    files = git_files(repo, commit, EVIDENCE)
-    require(set(files) == LAUNCH, "Unexpected launch publication")
-    match({f: sha(out / Path(f).name) for f in LAUNCH}, files, "launch bytes")
-    sources = locked(repo, revision, check_runtime=check_runtime)
-    seal = json.loads((out / "seal.json").read_text())
-    require(
-        set(seal) == set(sources) | {"roster", "prepared_utc"}
-        and all(canonical(seal[k]) == canonical(v) for k, v in sources.items()),
-        "Wrong revision or launch inventory",
-    )
-    auth = json.loads((out / "authorization.json").read_text())
-    require(canonical(auth) == canonical(authorization(seal)), "Invalid authorization")
-    return seal
+    raise RuntimeError(RETIRED)
 
 
 def copy_worker(src, files):
-    src.mkdir(exist_ok=False)
-    subset = worker_files(files)
-    for name, digest in subset.items():
-        target = src / name
-        target.parent.mkdir(exist_ok=True, parents=True)
-        shutil.copyfile(ROOT / name, target)
-        require(sha(target) == digest, "Wrong source for worker")
-    match(inventory(src), subset, "worker tree")
+    raise RuntimeError(RETIRED)
 
 
 def run_one(spec, method, work, job):
-    """Use an empty directory, a constant payload name and only the method argument."""
-    require(
-        method in METHODS and method in planned_methods(spec["group"]),
-        "Unexpected comparison",
-    )
-    job.mkdir(parents=True, exist_ok=False)
-    started = now()
-    with tempfile.TemporaryDirectory(dir=work) as folder:
-        w = Path(folder)
-        for d in ("home", "tmp", "cwd"):
-            (w / d).mkdir()
-        source = work / "inputs" / (spec["key"] + ".npz")
-        payload = w / "cwd" / "x.npz"
-        shutil.copyfile(source, payload)
-        require(sha(payload) == spec["payload"], "Changed private worker payload")
-        env = {**ENV, "HOME": str(w / "home"), "TMPDIR": str(w / "tmp")}
-        with (job / "process.log").open("xb") as f:
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", str(work / "worker" / WORKER), method],
-                cwd=w / "cwd",
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        require(sha(payload) == spec["payload"], "Worker mutated payload")
-        for filename in ("p.npz", "receipt.json"):
-            artifact = w / "cwd" / filename
-            if artifact.exists():
-                require(
-                    artifact.is_file() and not artifact.is_symlink(),
-                    "Bad worker artifact",
-                )
-                shutil.copyfile(artifact, job / filename)
-    entry = {
-        "key": spec["key"],
-        "method": method,
-        "started_utc": started,
-        "ended_utc": now(),
-        "status": result.returncode,
-        "files": inventory(job),
-    }
-    dump(job / "job.json", entry)
-    return entry
+    raise RuntimeError(RETIRED)
 
 
 def _receipt(receipt, spec, method, s, path, seal):
@@ -586,16 +450,7 @@ def _check_attempt(entry, key, method):
 
 
 def claim(out, commit, workers):
-    require(1 <= workers <= 16, "Invalid worker count")
-    dump(
-        out / "started.json",
-        {
-            "launch": commit,
-            "authorization": sha(out / "authorization.json"),
-            "workers": workers,
-            "started_utc": now(),
-        },
-    )
+    raise RuntimeError(RETIRED)
 
 
 def _start_matches(out, commit):
@@ -609,171 +464,11 @@ def _start_matches(out, commit):
 
 
 def execute(repo, work, workers, *, recovery=None):
-    require(type(workers) is int and 1 <= workers <= 16, "Invalid worker count")
-    commit = live_head(repo)
-    out = repo / EVIDENCE
-    seal = load_launch(repo, commit, out, check_runtime=True)
-    inputs = work / "inputs"
-    roster = seal["roster"]
-    jobs = schedule(roster)
-    match(
-        inventory(inputs),
-        {r["key"] + ".npz": r["payload"] for r in roster},
-        "anonymous inputs",
-    )
-    for r in roster:
-        input_record(inputs, r)
-    missing = set(range(N_JOBS))
-    folder = "first"
-    if recovery is None:
-        require(
-            {f.name for f in out.iterdir()} == {"authorization.json", "seal.json"},
-            "Prior launch or unexpected evidence",
-        )
-        copy_worker(work / "worker", seal["files"])
-        claim(out, commit, workers)
-    else:
-        # A single documented infrastructure recovery is possible before
-        # prediction publication. A completed file always rules out refitting.
-        _start_matches(out, commit)
-        require(
-            recovery.strip()
-            and 1 <= workers <= 16
-            and {p.name for p in out.iterdir()}
-            == {"authorization.json", "seal.json", "started.json"},
-            "Recovery not available",
-        )
-        match(
-            inventory(work / "worker"),
-            worker_files(seal["files"]),
-            "worker before recovery",
-        )
-        missing = set()
-        for j, (key, method) in enumerate(jobs):
-            old = _attempt(work / "first" / str(j))
-            _check_attempt(old, key, method)
-            if old["status"]:
-                require(
-                    set(old["files"]) == {"process.log"},
-                    "No retry with a saved prediction or receipt",
-                )
-                missing.add(j)
-        require(missing, "No failed jobs to recover")
-        folder = "retry"
-        dump(
-            out / "recovery.json",
-            {
-                "reason": recovery,
-                "indices": sorted(missing),
-                "started_utc": now(),
-                "workers": workers,
-            },
-        )
-    require(live_head(repo) == commit, "Launch moved")
-    by_key = {r["key"]: r for r in roster}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(
-                run_one, by_key[jobs[j][0]], jobs[j][1], work, work / folder / str(j)
-            )
-            for j in sorted(missing)
-        ]
-        failed = 0
-        for n, f in enumerate(as_completed(futures), 1):
-            entry = f.result()
-            failed += int(entry["status"] != 0)
-            print(f"Workers finished {n}/{len(futures)}, failures {failed}", flush=True)
-    require(not failed, "Worker failures preserved. Do not score incomplete output.")
-    collect(repo, work)
+    raise RuntimeError(RETIRED)
 
 
 def collect(repo, work):
-    """Publish previously finished jobs only. Does not invoke an estimator."""
-    commit = live_head(repo)
-    out = repo / EVIDENCE
-    seal = load_launch(repo, commit, out, check_runtime=True)
-    _start_matches(out, commit)
-    match(inventory(work / "worker"), worker_files(seal["files"]), "final worker tree")
-    rows = seal["roster"]
-    jobs = schedule(rows)
-    retries = set()
-    if (out / "recovery.json").is_file():
-        retries = set(json.loads((out / "recovery.json").read_bytes())["indices"])
-    for folder, expected in (("first", set(range(N_JOBS))), ("retry", retries)):
-        place = work / folder
-        actual = {p.name for p in place.iterdir()} if place.is_dir() else set()
-        require(
-            actual == set(map(str, expected)), "Missing or unexpected job directory"
-        )
-    index = []
-    by_key = {r["key"]: r for r in rows}
-    logs = []
-    predictions = {}
-    for j, (key, method) in enumerate(jobs):
-        first = work / "first" / str(j)
-        old = _attempt(first)
-        _check_attempt(old, key, method)
-        require(bool(old["status"]) == (j in retries), "Wrong recovery roster")
-        folder = work / "retry" / str(j) if j in retries else first
-        entry = _attempt(folder)
-        _check_attempt(entry, key, method)
-        require(
-            entry["status"] == 0
-            and set(entry["files"]) == {"receipt.json", "p.npz", "process.log"},
-            "Incomplete job",
-        )
-        receipt = json.loads((folder / "receipt.json").read_bytes())
-        logs.append(
-            [
-                base64.b64encode((place / "process.log").read_bytes()).decode("ascii")
-                for place in ([first, folder] if j in retries else [first])
-            ]
-        )
-        spec = by_key[key]
-        _receipt(
-            receipt,
-            spec,
-            method,
-            input_record(work / "inputs", spec),
-            folder / "p.npz",
-            seal,
-        )
-        index.append(
-            {
-                "job": entry,
-                "receipt": receipt,
-                "failed_first": old if j in retries else None,
-            }
-        )
-        predictions[_filename(j, method)] = folder / "p.npz"
-    require(live_head(repo) == commit, "Launch changed during fitting")
-    for name, path in predictions.items():
-        target = out / "predictions" / name
-        target.parent.mkdir(exist_ok=True)
-        if target.exists():
-            require(sha(path) == sha(target), "Cannot replace a publication")
-        else:
-            with path.open("rb") as f, target.open("xb") as g:
-                shutil.copyfileobj(f, g)
-    if not (out / "jobs.json").exists():
-        dump(out / "jobs.json", index)
-    require(
-        canonical(json.loads((out / "jobs.json").read_bytes())) == canonical(index),
-        "Existing jobs disagree",
-    )
-    log_file = out / "process_logs.json.xz"
-    if not log_file.exists():
-        with lzma.open(log_file, "xt") as f:
-            f.write(canonical(logs))
-    with lzma.open(log_file, "rt") as f:
-        require(json.load(f) == logs, "Changed logs")
-    frozen = {"launch": commit, "files": inventory(out), "frozen_utc": now()}
-    dump(out / "frozen.json", frozen)
-    verify_inventory(out, seal, commit)
-    print(
-        "All worker receipts checked. Commit prediction bytes and evidence before scoring.",
-        flush=True,
-    )
+    raise RuntimeError(RETIRED)
 
 
 def verify_inventory(out, seal, commit):
@@ -842,42 +537,7 @@ def verify_inventory(out, seal, commit):
 
 
 def verified_pairs(repo, prediction_commit, out):
-    """Recreate every target and pair, with no estimator calls."""
-    inventory_map = inventory(out)
-    published = {f"{EVIDENCE}/{k}": v for k, v in inventory_map.items()}
-    match(published, git_files(repo, prediction_commit, EVIDENCE), "committed evidence")
-    launch = additions(repo, prediction_commit, set(published) - LAUNCH)
-    seal = load_launch(repo, launch, out, check_runtime=False)
-    index = verify_inventory(out, seal, launch)
-    population = cases(seal["lock"]["manifest"])
-    pairs = []
-    offset = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        for i, ((info, study, truth), spec) in enumerate(
-            zip(population, seal["roster"], strict=True)
-        ):
-            path = Path(tmp) / f"{i}.npz"
-            export_input(study, path)
-            require(
-                canonical({**info, "payload": sha(path)}) == canonical(spec),
-                "Changed regenerated target or input",
-            )
-            s = input_record_from_regenerated(path, spec)
-            pp = {}
-            count = len(planned_methods(info["group"]))
-            for j in range(offset, offset + count):
-                rec = index[j]["receipt"]
-                m = rec["method"]
-                pp[m] = _receipt(
-                    rec, spec, m, s, out / "predictions" / _filename(j, m), seal
-                )
-            require(
-                set(pp) == set(planned_methods(info["group"])),
-                "Missing paired estimate",
-            )
-            offset += count
-            pairs.append((info, s, truth, pp))
-    return seal, pairs
+    raise RuntimeError(RETIRED)
 
 
 def input_record_from_regenerated(path, spec):
@@ -897,67 +557,15 @@ def verify_score_commit(repo, prediction_commit, score_commit, files):
 
 
 def score(repo, prediction_commit, *, verify=None):
-    from scripts.swarm.round8_score import render
-
-    out = repo / EVIDENCE
-    seal, pairs = verified_pairs(repo, prediction_commit, out)
-    results = out.parent / "results"
-    if verify is None:
-        require(
-            live_head(repo) == prediction_commit and not results.exists(),
-            "Score only once after prediction lock",
-        )
-    with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp) / "results"
-        render(
-            pairs,
-            folder,
-            prediction_commit=prediction_commit,
-            freeze=sha(out / "frozen.json"),
-            source=seal["source"],
-        )
-        if verify is None:
-            shutil.copytree(folder, results)
-        else:
-            expected = inventory(folder)
-            match(inventory(results), expected, "recomputed results")
-            verify_score_commit(repo, prediction_commit, verify, expected)
-    print("Verified scores." if verify else "Saved scores.", flush=True)
+    raise RuntimeError(RETIRED)
 
 
 def main():
-    require(
-        sys.flags.isolated and sys.dont_write_bytecode,
-        "Use python -I -B in an exact export",
-    )
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, type=Path)
-    modes = parser.add_subparsers(dest="mode", required=True)
-    for action in ("prepare", "run", "collect", "recover"):
-        p = modes.add_parser(action)
-        p.add_argument("work", type=Path)
-        if action in ("run", "recover"):
-            p.add_argument("--workers", type=int, default=10)
-        if action == "recover":
-            p.add_argument("--reason", required=True)
-    modes.add_parser("score")
-    p = modes.add_parser("verify")
-    p.add_argument("prediction_commit")
-    p.add_argument("score_commit")
-    args = parser.parse_args()
-    repo = args.repo.resolve()
-    require(ROOT != repo, "Run from the committed archive")
-    work = args.work.resolve() if hasattr(args, "work") else None
-    if args.mode == "prepare":
-        prepare(repo, work)
-    elif args.mode == "collect":
-        collect(repo, work)
-    elif args.mode in {"run", "recover"}:
-        execute(repo, work, args.workers, recovery=getattr(args, "reason", None))
-    elif args.mode == "score":
-        score(repo, live_head(repo))
-    else:
-        score(repo, args.prediction_commit, verify=args.score_commit)
+    if sys.argv[1:2] != ["verify"]:
+        raise SystemExit(RETIRED)
+    from scripts.swarm import verify_round8
+
+    verify_round8.main(sys.argv[2:])
 
 
 if __name__ == "__main__":
