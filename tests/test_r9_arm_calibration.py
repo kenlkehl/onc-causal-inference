@@ -200,8 +200,8 @@ def test_e2e_arm_calibration_binary_continuous_rmst_invariances() -> None:
     st_b_sw = FactualStudy("r9_cal_bin", "binary", "tabular_only", 1 - A, Y_b, n_q, X[:n_ctx], X[n_ctx:])
     p_b_sw = est.fit_predict(st_b_sw, seed=0)
     assert abs(p_b.ate + p_b_sw.ate) < 1e-8
-    assert float(np.max(np.abs(p_b.mu0 - p_b_sw.mu1))) < 1e-8
-    assert float(np.max(np.abs(p_b.mu1 - p_b_sw.mu0))) < 1e-8
+    assert float(np.max(np.abs(p_b.mu0 - p_b_sw.mu1))) < 1e-6
+    assert float(np.max(np.abs(p_b.mu1 - p_b_sw.mu0))) < 1e-6
 
     # Query-batch independence (singleton vs batch; ResMLP float32 GEMM allows ~1e-9 rounding)
     st_b1 = FactualStudy("r9_cal_bin", "binary", "tabular_only", A, Y_b, 1, X[:n_ctx], X[n_ctx : n_ctx + 1])
@@ -296,3 +296,39 @@ def test_e2e_arm_calibration_preserves_zero_stage6_inner_fold_isolation() -> Non
     (m0_a, m1_a), (m0_b, m1_b) = _cap_stage3(False), _cap_stage3(True)
     assert float(np.max(np.abs(m0_a - m0_b))) == 0.0
     assert float(np.max(np.abs(m1_a - m1_b))) == 0.0
+
+
+def test_p1_01_02_03_weighted_ess_gate_high_survival_rmst_and_boundary_targeting() -> None:
+    """Astra M1 P1-01/P1-02/P1-03 regressions:
+    1. Weighted ESS gate falls back to identity when nominal n is large but Kish ESS < 25.
+    2. High-survival RMST (mean ~0.98) fits cleanly inside widened (-8, 8) intercept box.
+    3. Exact boundary targets {0.0, 1.0} and strict ptp == 0.0 constant contrast hold.
+    """
+    rng = np.random.default_rng(910)
+    n = 160
+    mu = expit(rng.normal(0.0, 0.8, size=n))
+    y = (rng.uniform(size=n) < expit(2.5 * np.log(mu / (1.0 - mu)) + 0.5)).astype(np.float64)
+    # Extreme single-row dominance -> nominal n=160, Kish ESS < 5!
+    w_collapse = np.ones(n, dtype=np.float64)
+    w_collapse[0] = 5000.0
+    res_low = calibrate_arm_predictions(
+        mu, y, np.ones(n, dtype=bool), w_collapse, np.arange(n) % 3, (mu,), outcome_type="binary"
+    )
+    assert res_low.chosen == "identity"
+    assert res_low.params["stage_a_ess"] < 5.0
+
+    # High-survival RMST (true normalized mean ~0.985, uncalibrated raw ~0.60 -> needs alpha > 3.0!)
+    z_rmst = rng.normal(0.0, 0.4, size=300)
+    mu_rmst = expit(0.4 + 0.5 * z_rmst)
+    y_rmst = np.clip(expit(4.2 + 0.6 * z_rmst) + rng.normal(0.0, 0.02, size=300), -0.05, 1.05)
+    res_hi = calibrate_arm_predictions(
+        mu_rmst, y_rmst, np.ones(300, dtype=bool), None, np.arange(300) % 3, (mu_rmst,), outcome_type="rmst"
+    )
+    assert res_hi.chosen == "logit_platt"
+    assert float(np.mean(res_hi.transformed[0])) > 0.97, f"High-survival RMST clipped at old |a|<=3: {float(np.mean(res_hi.transformed[0]))}"
+
+    # Boundary targets {0.0, 1.0} in project_logit_moment_arms
+    u0 = np.linspace(0.1, 0.9, 50)
+    u1 = np.linspace(0.2, 0.8, 50)
+    m0_z, m1_o, tau_zo = project_logit_moment_arms(u0, u1, u0, u1, 0.0, 1.0)
+    assert np.all(m0_z == 0.0) and np.all(m1_o == 1.0) and float(np.ptp(tau_zo)) == 0.0

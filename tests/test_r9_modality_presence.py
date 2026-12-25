@@ -152,6 +152,13 @@ def test_encounter_rich_partial_missingness_cap_and_observed_rate() -> None:
     # With 4.0 cap: log1p(1 * 4.0) = log1p(4) = 1.6094 instead of log1p(20) = 3.0445!
     assert abs(float(supp[0, i10_col]) - np.log1p(4.0)) < 1e-10
     assert abs(float(supp[1, i10_col]) - np.log1p(20.0)) < 1e-10
+    # Verify EB-shrunk observed rate stabilizes obs=1 toward training prevalence prior (m0 = 2.0)
+    i10_rate_col = fmap.names.index(f"encounter__bag__rate_{i10_slot}")
+    # Across (h_sparse_sys: 1/1, h_all_obs: 20/20, h_all_obs_older: 5/5, h_zero: 0/5): tot_counts=26, tot_obs=31
+    p_bar_i10 = 26.0 / 31.0
+    assert abs(float(supp[0, i10_rate_col]) - (1.0 + 2.0 * p_bar_i10) / 3.0) < 1e-10
+    assert abs(float(supp[1, i10_rate_col]) - (20.0 + 2.0 * p_bar_i10) / 22.0) < 1e-10
+    assert abs(float(supp[3, i10_rate_col]) - (0.0 + 2.0 * p_bar_i10) / 7.0) < 1e-10
     # age3 column exists and captures 3rd-most-recent occurrence cleanly for any continuous window
     age3_cols = [j for j, nm in enumerate(fmap.names) if f"age3_{i10_slot}" in nm]
     assert len(age3_cols) == 1

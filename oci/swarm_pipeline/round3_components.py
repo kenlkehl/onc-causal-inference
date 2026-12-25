@@ -1501,7 +1501,7 @@ def _build_multipool_cross_modal_riesz_blocks(
     e_tr: np.ndarray | None = None,
     marg_scores_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     canonical_keys_fn: Callable[[np.ndarray], list[tuple[float, ...]]] | None = None,
-    max_pool_axes: int = 8,
+    max_pool_axes: int = 10,
     max_cross: int = 16,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray, int]:
     """Strictly (X, A)-only multi-pool cross-modal Riesz interaction blocks across all active modalities.
@@ -1573,15 +1573,112 @@ def _build_multipool_cross_modal_riesz_blocks(
         m2 = np.where(np.isfinite(m2), m2, 0.0)
         m_comb = np.maximum(m1, m2)
         p_raw = int(zt.shape[1])
-        ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[: int(max_pool_axes)]
-        zt = zt[:, ord_cols]
-        ze = ze[:, ord_cols]
-        m_comb = m_comb[ord_cols]
-        m_res = (m2 if r_u is not None else m1)[ord_cols]
-        keys_sel = [keys[jj] for jj in ord_cols]
         thr_her = round(max(3.84, 1.5 * math.log(max(p_raw, 2))), 7)
-        her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb[idx]), 7) >= thr_her}
-        return zt, ze, m_comb, m_res, keys_sel, her_set
+        if p_raw <= int(max_pool_axes):
+            ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))
+            zt_out = zt[:, ord_cols]
+            ze_out = ze[:, ord_cols]
+            m_comb_out = m_comb[ord_cols]
+            m_res_out = (m2 if r_u is not None else m1)[ord_cols]
+            keys_out = [keys[jj] for jj in ord_cols]
+            her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb_out[idx]), 7) >= thr_her}
+            return zt_out, ze_out, m_comb_out, m_res_out, keys_out, her_set
+
+        # Wide pool (> max_pool_axes): union of top-half treatment-marginal axes
+        # AND top-half unsupervised principal components (strictly tr-fitted SVD
+        # sign-oriented by left singular vector u_k -> exact column-permutation &
+        # treatment-swap invariance, rescuing pure zero-marginal-signal interactions!).
+        k_marg = max(1, int(max_pool_axes) // 2)
+        k_pc = max(0, int(max_pool_axes) - k_marg)
+        ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[:k_marg]
+        zt_m = zt[:, ord_cols]
+        ze_m = ze[:, ord_cols]
+        m_comb_list = [float(m_comb[jj]) for jj in ord_cols]
+        m_res_src = m2 if r_u is not None else m1
+        m_res_list = [float(m_res_src[jj]) for jj in ord_cols]
+        keys_list = [keys[jj] for jj in ord_cols]
+        her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb[ord_cols[idx]]), 7) >= thr_her}
+
+        pc_t_cols: list[np.ndarray] = []
+        pc_e_cols: list[np.ndarray] = []
+        if k_pc > 0 and n_t >= 6:
+            zt_c = zt - np.mean(zt, axis=0, keepdims=True)
+            ze_c = ze - np.mean(zt, axis=0, keepdims=True)
+            try:
+                U_s, s_s, Vt_s = np.linalg.svd(zt_c, full_matrices=False)
+            except np.linalg.LinAlgError:
+                U_s = np.zeros((n_t, 0), dtype=np.float64)
+                s_s = np.zeros(0, dtype=np.float64)
+                Vt_s = np.zeros((0, p_raw), dtype=np.float64)
+            # Build orthonormal basis of selected marginal cols to skip duplicate PCs
+            Zm_c = zt_m - np.mean(zt_m, axis=0, keepdims=True)
+            try:
+                Qm, _ = np.linalg.qr(Zm_c, mode="reduced")
+            except np.linalg.LinAlgError:
+                Qm = np.zeros((n_t, 0), dtype=np.float64)
+            for r_i in range(min(int(len(s_s)), k_pc + k_marg)):
+                if len(pc_t_cols) >= k_pc:
+                    break
+                if not math.isfinite(float(s_s[r_i])) or float(s_s[r_i]) <= 1e-6:
+                    break
+                u_vec = U_s[:, r_i]
+                # Canonical row-space sign (100% column-permutation & swap invariant!)
+                imax = int(np.argmax(np.abs(u_vec)))
+                sgn = 1.0 if float(u_vec[imax]) >= 0.0 else -1.0
+                v_vec = sgn * Vt_s[r_i, :]
+                pt = zt_c @ v_vec
+                pe = ze_c @ v_vec
+                sd_pc = float(np.std(pt))
+                if not math.isfinite(sd_pc) or sd_pc <= 1e-8:
+                    continue
+                pt_n = np.clip((pt - float(np.mean(pt))) / sd_pc, -6.0, 6.0)
+                pe_n = np.clip((pe - float(np.mean(pt))) / sd_pc, -6.0, 6.0)
+                # Skip PCs already collinear with selected marginal axes
+                if Qm.shape[1] > 0:
+                    pc_c = pt_n - float(np.mean(pt_n))
+                    pc_norm = float(np.linalg.norm(pc_c))
+                    if pc_norm > 1e-8:
+                        proj_r = pc_c - Qm @ (Qm.T @ pc_c)
+                        if float(np.linalg.norm(proj_r)) <= 0.15 * pc_norm:
+                            continue
+                pc_t_cols.append(pt_n)
+                pc_e_cols.append(pe_n)
+
+        if pc_t_cols:
+            Zpc_t = np.column_stack(pc_t_cols)
+            Zpc_e = np.column_stack(pc_e_cols)
+            pc_keys = canonical_keys_fn(Zpc_t) if canonical_keys_fn is not None else _fallback_canonical_col_keys(Zpc_t)
+            if marg_scores_fn is not None:
+                pm1 = np.asarray(marg_scores_fn(Zpc_t, t_arr), dtype=np.float64)
+                pm2 = np.asarray(marg_scores_fn(Zpc_t, res_arr), dtype=np.float64) if res_arr is not None else np.zeros(Zpc_t.shape[1], dtype=np.float64)
+            else:
+                pzc = Zpc_t - np.mean(Zpc_t, axis=0, keepdims=True)
+                pzn = np.maximum(np.linalg.norm(pzc, axis=0), 1e-12)
+                pm1 = float(n_t) * ((pzc.T @ t_u) / pzn) ** 2
+                pm2 = float(n_t) * ((pzc.T @ r_u) / pzn) ** 2 if r_u is not None else np.zeros(Zpc_t.shape[1], dtype=np.float64)
+            pm1 = np.where(np.isfinite(pm1), pm1, 0.0)
+            pm2 = np.where(np.isfinite(pm2), pm2, 0.0)
+            pm_comb = np.maximum(pm1, pm2)
+            pm_res = pm2 if r_u is not None else pm1
+            base_len = len(keys_list)
+            for pk in range(Zpc_t.shape[1]):
+                m_comb_list.append(float(pm_comb[pk]))
+                m_res_list.append(float(pm_res[pk]))
+                keys_list.append(pc_keys[pk])
+                if round(float(pm_comb[pk]), 7) >= thr_her:
+                    her_set.add(base_len + pk)
+            zt_out = np.hstack([zt_m, Zpc_t])
+            ze_out = np.hstack([ze_m, Zpc_e])
+        else:
+            zt_out, ze_out = zt_m, ze_m
+        return (
+            zt_out,
+            ze_out,
+            np.asarray(m_comb_list, dtype=np.float64),
+            np.asarray(m_res_list, dtype=np.float64),
+            keys_list,
+            her_set,
+        )
 
     grouped_idx: dict[str, list[int]] = {}
     p_x = int(X_tr.shape[1]) if X_tr.ndim == 2 else 0

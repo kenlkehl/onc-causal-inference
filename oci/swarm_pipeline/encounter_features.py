@@ -56,6 +56,7 @@ _RICH_MAX_PAIRS = 16
 _RICH_MAX_ORDER_TERMS = 10
 _RICH_MAX_RATE_TERMS = 16
 _RICH_MAX_OBS_MULT = 4.0
+_RICH_RATE_EB_M0 = 2.0
 _RECENCY_WINDOWS = (
     ("w30", 30.0),
     ("w90", 90.0),
@@ -323,6 +324,42 @@ def _presence(
     return row, obs_visits, both_observed
 
 
+def _fit_rate_priors(
+    histories: Sequence[PatientHistory],
+    terms: tuple[_Term, ...],
+) -> tuple[float, ...]:
+    """Training-split observed-visit prevalence priors for EB-shrunk rich rates."""
+    n_rates = min(len(terms), _RICH_MAX_RATE_TERMS)
+    if n_rates == 0:
+        return ()
+    indices = {terms[j]: j for j in range(n_rates)}
+    tot_counts = [0] * n_rates
+    tot_obs = [0, 0, 0]
+    for history in histories:
+        if not history.encounters:
+            continue
+        for visit in history.encounters:
+            if visit.setting is not None:
+                tot_obs[0] += 1
+            if visit.icd10cm is not None:
+                tot_obs[1] += 1
+            if visit.cpt is not None:
+                tot_obs[2] += 1
+            for source, values in enumerate(_channels(visit)):
+                for value in values:
+                    j = indices.get((source, value))
+                    if j is not None:
+                        tot_counts[j] += 1
+    priors: list[float] = []
+    for j in range(n_rates):
+        source = terms[j][0]
+        sys_idx = 1 if source == 3 else source
+        obs = tot_obs[sys_idx]
+        p_bar = (tot_counts[j] / obs) if obs > 0 else 0.0
+        priors.append(min(1.0, max(0.0, float(p_bar))))
+    return tuple(priors)
+
+
 def _raw(
     histories: Sequence[PatientHistory],
     mode: EncounterMode,
@@ -330,6 +367,7 @@ def _raw(
     *,
     rich: bool = False,
     pairs: tuple[_Pair, ...] = (),
+    rate_priors: tuple[float, ...] = (),
 ) -> np.ndarray:
     """Build a bounded dense view. Undefined cells receive neutral fold means later."""
     content = mode in ("bag", "sequence")
@@ -500,7 +538,10 @@ def _raw(
                 mult_j = min(n / obs, _RICH_MAX_OBS_MULT) if rich else (n / obs)
                 raw[i, first + j] = math.log1p(counts[j] * mult_j)
                 if rich and j < n_rates:
-                    raw[i, pairs_end + j] = counts[j] / obs
+                    p_prior = rate_priors[j] if j < len(rate_priors) else 0.0
+                    raw[i, pairs_end + j] = (counts[j] + _RICH_RATE_EB_M0 * p_prior) / (
+                        obs + _RICH_RATE_EB_M0
+                    )
             if timed and counts[j]:
                 raw[i, seq_order + j] = order[j] / (max(1, n - 1) * counts[j])
                 raw[i, seq_age + j] = math.log1p(-last[j])
@@ -591,6 +632,7 @@ class EncounterFeatureMap:
     _scales: tuple[float, ...] = field(repr=False)
     _rich: bool = field(default=False, repr=False)
     _pairs: tuple[_Pair, ...] = field(default=(), repr=False)
+    _rate_priors: tuple[float, ...] = field(default=(), repr=False)
 
     def vocabulary_metadata(self) -> dict[str, tuple[str, str]]:
         """Ordered slot_name -> (source_name, code) mapping for cross-fold auditing."""
@@ -613,6 +655,7 @@ class EncounterFeatureMap:
                 self._terms,
                 rich=self._rich,
                 pairs=self._pairs,
+                rate_priors=self._rate_priors,
             )[:, self._keep]
         )
 
@@ -656,8 +699,15 @@ def fit_encounter_features(
         if (rich and mode in ("bag", "sequence"))
         else ()
     )
+    rate_priors = (
+        _fit_rate_priors(train, terms)
+        if (rich and mode in ("bag", "sequence"))
+        else ()
+    )
     columns = _layout(mode, terms, rich=rich, pairs=pairs)
-    raw = _raw(train, mode, terms, rich=rich, pairs=pairs)
+    raw = _raw(
+        train, mode, terms, rich=rich, pairs=pairs, rate_priors=rate_priors
+    )
     n_defined = np.maximum(1, np.isfinite(raw).sum(axis=0))
     means = np.nansum(raw, axis=0) / n_defined
     sd = np.sqrt(np.nansum((raw - means) ** 2, axis=0) / n_defined)
@@ -681,4 +731,5 @@ def fit_encounter_features(
         tuple(float(scales[j]) for j in keep),
         _rich=rich,
         _pairs=pairs,
+        _rate_priors=rate_priors,
     )

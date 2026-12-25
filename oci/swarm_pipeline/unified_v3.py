@@ -11354,8 +11354,8 @@ def _fit_outer_fold_universe(
             "manual": "tab",
             "modality_presence": "tab",
             "longitudinal_ts": "ts",
-            "text_numeric": "ts",
-            "text_num_neural": "ts",
+            "text_numeric": "tnum",
+            "text_num_neural": "tnum",
             "encounter": "enc",
             "text_embed_sem": "txt",
             "text_embed_drift": "txt",
@@ -15674,8 +15674,20 @@ class _OutsideInCausalPipelineBase:
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
             )
         elif bool(getattr(self, "use_arm_calibration", False)) and alpha_star > 0.0 and is_bnd:
+            u0_q_logit = expit(
+                np.mean(
+                    logit(np.clip(np.asarray(deployed_qf[alpha_star][0], dtype=np.float64), 1e-5, 1.0 - 1e-5)),
+                    axis=0,
+                )
+            )
+            u1_q_logit = expit(
+                np.mean(
+                    logit(np.clip(np.asarray(deployed_qf[alpha_star][1], dtype=np.float64), 1e-5, 1.0 - 1e-5)),
+                    axis=0,
+                )
+            )
             mu0_q_out, mu1_q_out, tau_q_out = project_logit_moment_arms(
-                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1
+                u0_ctx_sel, u1_ctx_sel, u0_q_logit, u1_q_logit, psi0, psi1
             )
         elif self._v34_hardened:
             mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(

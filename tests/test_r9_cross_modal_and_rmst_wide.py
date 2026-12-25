@@ -167,3 +167,59 @@ def test_e2e_rmst_wide_screen_active_not_bypassed() -> None:
     assert len(ws_rep) == 3
     assert all(r["reason"] != "survival" for r in ws_rep), f"RMST wide_screen should no longer bypass: {ws_rep}"
     assert any(r["reason"] == "reduced" and r["selected"] < r["input"] for r in ws_rep), f"Expected reduction: {ws_rep}"
+
+
+def test_p1_08_zero_marginal_cross_modal_interaction_and_p1_09_rmst_edge_cases() -> None:
+    """Astra M1 P1-08 (pure zero-marginal cross-pool interaction rescued via unsupervised PCs
+    with exact column-permutation invariance) & P1-09 (covariate-dependent censoring, ties,
+    and zero-censoring RMST wide_screen)."""
+    rng = np.random.default_rng(818)
+    n_tr, n_va = 500, 150
+    n = n_tr + n_va
+    # Wide pools (>10 cols each!): 16 cols in pool A, 16 cols in pool B.
+    # Latent factor f_a drives 6 correlated cols in pool A; latent factor f_b drives 6 in pool B.
+    # Treatment depends ONLY on the PURE zero-marginal interaction f_a * f_b (plus weak unrelated noise cols)!
+    f_a = rng.choice([-1.0, 1.0], size=n)
+    f_b = rng.choice([-1.0, 1.0], size=n)
+    X_a = np.hstack([f_a[:, None] + 0.25 * rng.normal(size=(n, 6)), rng.normal(size=(n, 10))])
+    X_b = np.hstack([f_b[:, None] + 0.25 * rng.normal(size=(n, 6)), rng.normal(size=(n, 10))])
+    # Add weak marginal noise on cols 6..11 so top-5 marginal picks noise, while unsupervised PC1 catches f_a, f_b!
+    A = (rng.uniform(size=n) < expit(1.4 * (f_a * f_b) + 0.15 * X_a[:, 6] + 0.15 * X_b[:, 6])).astype(np.float64)
+    X = np.hstack([X_a, X_b])
+    pools = [("tab", 0, 16), ("ts", 16, 32)]
+    z_f1, _, nf1, z_b1, _, nb1 = _build_multipool_cross_modal_riesz_blocks(
+        X[:n_tr], X[n_tr:], pools, None, None, A[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf1 > 0 and nb1 > 0, "Unsupervised PC pool axes must rescue pure zero-marginal cross-modal interaction"
+
+    # Exact column-permutation invariance within each pool!
+    perm_a = rng.permutation(16)
+    perm_b = 16 + rng.permutation(16)
+    X_perm = np.hstack([X[:, perm_a], X[:, perm_b]])
+    z_f2, _, nf2, _, _, nb2 = _build_multipool_cross_modal_riesz_blocks(
+        X_perm[:n_tr], X_perm[n_tr:], pools, None, None, A[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf1 == nf2 and nb1 == nb2
+    assert float(np.max(np.abs(z_f1 - z_f2))) < 1e-10
+
+    # P1-09: RMST wide_screen with zero censoring (M^C == 0 channel dropped cleanly) AND tied event/censor times
+    n_s = 400
+    Xs = np.hstack([rng.normal(size=(n_s, 3)), rng.normal(size=(n_s, 90))])
+    As = (rng.uniform(size=n_s) < expit(0.9 * Xs[:, 0])).astype(np.int8)
+    Hs = 100.0
+    # Zero censoring: everyone either fails on discrete grid or completes at Hs
+    t_disc = np.clip(np.round(50.0 - 20.0 * Xs[:, 1] + 10.0 * As + rng.normal(0, 8, size=n_s)), 5.0, Hs)
+    ev_all = (t_disc < Hs).astype(np.int8)
+    m_zc, r_zc = select_columns(Xs, As, t_disc, event=ev_all, horizon=Hs)
+    assert r_zc == "reduced" and bool(m_zc[0]) and bool(m_zc[1]) and int(m_zc.sum()) < 20
+
+    # Astra P1-09 covariate-dependent censoring + shared event/censoring predictor + censoring-only decoy + exact ties!
+    g_bin = (Xs[:, 1] > 0.0).astype(float)  # shared prognosis & censoring driver
+    t_fail = np.where(g_bin > 0.5, Hs, 0.5 * Hs)
+    c_early = rng.uniform(size=n_s) < np.where(g_bin > 0.5, 0.1 + 0.2 * (Xs[:, 2] > 0.5), 0.85)
+    t_tied = np.where(c_early, 0.5 * Hs, t_fail)  # exact ties at 0.5 * Hs!
+    ev_tied = np.where(c_early, 0, (t_fail < Hs).astype(np.int8)).astype(np.int8)
+    m_cd, r_cd = select_columns(Xs, As, t_tied, event=ev_tied, horizon=Hs)
+    assert r_cd == "reduced" and bool(m_cd[0]) and bool(m_cd[1]) and int(m_cd.sum()) < 25
