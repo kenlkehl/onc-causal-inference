@@ -1500,7 +1500,7 @@ def _build_cross_modal_riesz_blocks(
             res = t_arr - e_arr
             rc = res - float(np.mean(res))
             rn = float(np.linalg.norm(rc))
-            if math.isfinite(rn) and rn > 1e-12:
+            if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
                 res_arr = res
                 r_u = rc / rn
 
@@ -1682,7 +1682,7 @@ def _build_multipool_cross_modal_riesz_blocks(
             res = t_arr - e_arr
             rc = res - float(np.mean(res))
             rn = float(np.linalg.norm(rc))
-            if math.isfinite(rn) and rn > 1e-12:
+            if math.isfinite(rn) and rn > 1e-12 * math.sqrt(float(n_t)):
                 res_arr = res
                 r_u = rc / rn
 
@@ -1827,9 +1827,15 @@ def _build_multipool_cross_modal_riesz_blocks(
         return q_stat, p_val, df_test, (W_h, U_pk, s_pk, Vt_pk, Be, He)
 
     def _materialize_invariant_block(
-        payload: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        payload: tuple[Any, ...],
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Exact whitened O(df_eff)-equivariant OOS transform with radial row clipping."""
+        if len(payload) == 3 and payload[0] == "premat":
+            Phi_t = np.asarray(payload[1], dtype=np.float64)
+            Phi_e = np.asarray(payload[2], dtype=np.float64)
+            if not (np.all(np.isfinite(Phi_t)) and np.all(np.isfinite(Phi_e))):
+                return None
+            return Phi_t, Phi_e
         W_h, U_pk, s_pk, Vt_pk, Be, He = payload
         df_eff = int(U_pk.shape[1])
         scale_t = math.sqrt(float(n_t))
@@ -1845,6 +1851,156 @@ def _build_multipool_cross_modal_riesz_blocks(
         Phi_t = Phi_t * (cap / np.maximum(nt_r, cap))
         Phi_e = Phi_e * (cap / np.maximum(ne_r, cap))
         return Phi_t, Phi_e
+
+    def _crossfit_adaptive_1d_projector(
+        mode: str,
+        Ba_t: np.ndarray,
+        Ba_e: np.ndarray,
+        Bb_t: np.ndarray | None,
+        Bb_e: np.ndarray | None,
+        Ht_low: np.ndarray,
+        He_low: np.ndarray,
+    ) -> tuple[float, float, int, tuple[str, np.ndarray, np.ndarray]] | None:
+        """Strictly out-of-fold 2-fold internal cross-fitted O(d_a) x O(d_b) 1D projector (P1-F01).
+
+        Eliminates adaptive self-screening bias on large tied blocks (dim > 20 deg-2 linear/bilinear
+        and dim > min(k3, 6) deg-3 quadratic form) via deterministic treatment- & rotation-independent
+        splitting SeedSequence([20260908, n_tr, d_a, d_b]), unit-normalized fit-half projectors,
+        held-out unsupervised H_low residualization, and cross-fitted Tan balancing features.
+        """
+        if n_t < 8:
+            return None
+        d_a = int(Ba_t.shape[1])
+        d_b = 0 if Bb_t is None else int(Bb_t.shape[1])
+        perm = np.random.default_rng(
+            np.random.SeedSequence([20260908, int(n_t), int(d_a), int(d_b)])
+        ).permutation(n_t)
+        I0 = np.sort(perm[::2])
+        I1 = np.sort(perm[1::2])
+        if I0.size < 4 or I1.size < 4:
+            return None
+
+        screen_vecs: list[np.ndarray] = [t_arr]
+        if res_arr is not None:
+            screen_vecs.append(res_arr)
+
+        best_q = -1.0
+        best_halves: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        for v_raw in screen_vecs:
+            z_vals = [0.0, 0.0]
+            q_val_list: list[np.ndarray | None] = [None, None]
+            q_ev_list: list[np.ndarray | None] = [None, None]
+            for h_idx, (idx_val, idx_fit) in enumerate(((I0, I1), (I1, I0))):
+                vf = v_raw[idx_fit] - float(np.mean(v_raw[idx_fit]))
+                vfn = float(np.linalg.norm(vf))
+                if not math.isfinite(vfn) or vfn <= 1e-12:
+                    continue
+                vf_u = vf / vfn
+                Ba_f = Ba_t[idx_fit]
+                Ba_v = Ba_t[idx_val]
+                if mode == "lin":
+                    w_f = Ba_f.T @ vf_u
+                    wn = float(np.linalg.norm(w_f))
+                    if not math.isfinite(wn) or wn <= 1e-12:
+                        continue
+                    w_f = w_f / wn
+                    q_raw_v = Ba_v @ w_f
+                    q_raw_e = _row_matvec_proj(Ba_e, w_f[:, None])[:, 0]
+                elif mode == "bilin":
+                    assert Bb_t is not None and Bb_e is not None
+                    Bb_f = Bb_t[idx_fit]
+                    Bb_v = Bb_t[idx_val]
+                    W_f = (Ba_f * vf_u[:, None]).T @ Bb_f
+                    wn = float(np.linalg.norm(W_f))
+                    if not math.isfinite(wn) or wn <= 1e-12:
+                        continue
+                    W_f = W_f / wn
+                    q_raw_v = np.sum((Ba_v @ W_f) * Bb_v, axis=1)
+                    q_raw_e = np.sum(_row_matvec_proj(Ba_e, W_f) * Bb_e, axis=1)
+                elif mode == "quad":
+                    assert Bb_t is not None and Bb_e is not None
+                    Bb_f = Bb_t[idx_fit]
+                    Bb_v = Bb_t[idx_val]
+                    H_list: list[np.ndarray] = []
+                    fn2 = 0.0
+                    for lb in range(d_b):
+                        H_l = (Ba_f * (vf_u * Bb_f[:, lb])[:, None]).T @ Ba_f
+                        H_list.append(H_l)
+                        fn2 += float(np.sum(H_l * H_l))
+                    fn = math.sqrt(max(fn2, 0.0))
+                    if not math.isfinite(fn) or fn <= 1e-12:
+                        continue
+                    q_raw_v = np.zeros(len(idx_val), dtype=np.float64)
+                    q_raw_e = np.zeros(n_e, dtype=np.float64)
+                    for lb in range(d_b):
+                        H_ln = H_list[lb] / fn
+                        q_raw_v += np.sum((Ba_v @ H_ln) * Ba_v, axis=1) * Bb_v[:, lb]
+                        q_raw_e += np.sum(_row_matvec_proj(Ba_e, H_ln) * Ba_e, axis=1) * Bb_e[:, lb]
+                else:
+                    continue
+
+                # Residualize strictly against unsupervised H_low[idx_val] via SVD
+                Hv = Ht_low[idx_val]
+                try:
+                    Uh, sh, Vth = np.linalg.svd(Hv, full_matrices=False)
+                except np.linalg.LinAlgError:
+                    continue
+                if sh.size == 0 or not math.isfinite(float(sh[0])) or float(sh[0]) <= 1e-10:
+                    continue
+                keep_h = sh > max(1e-8 * float(sh[0]), 1e-10)
+                if not np.any(keep_h):
+                    continue
+                Uhk = Uh[:, keep_h]
+                shk = sh[keep_h]
+                Vthk = Vth[keep_h, :]
+                utq = Uhk.T @ q_raw_v
+                q_perp_v = q_raw_v - Uhk @ utq
+                w_low = Vthk.T @ (utq / shk)
+                q_perp_e = q_raw_e - _row_matvec_proj(He_low, w_low[:, None])[:, 0]
+
+                vv = v_raw[idx_val] - float(np.mean(v_raw[idx_val]))
+                qpn = float(np.linalg.norm(q_perp_v))
+                vvn = float(np.linalg.norm(vv))
+                if not (math.isfinite(qpn) and math.isfinite(vvn)) or qpn <= 1e-12 or vvn <= 1e-12:
+                    continue
+                z_vals[h_idx] = math.sqrt(float(len(idx_val))) * float(np.dot(q_perp_v, vv)) / (qpn * vvn)
+                q_val_list[h_idx] = q_perp_v
+                q_ev_list[h_idx] = q_perp_e
+
+            z_cf = 0.5 * (z_vals[0] + z_vals[1])
+            q_stat = z_cf * z_cf
+            if (
+                math.isfinite(q_stat)
+                and q_val_list[0] is not None
+                and q_val_list[1] is not None
+                and q_ev_list[0] is not None
+                and q_ev_list[1] is not None
+                and q_stat > best_q
+            ):
+                best_q = q_stat
+                best_halves = (q_val_list[0], q_val_list[1], q_ev_list[0], q_ev_list[1])
+
+        if best_halves is None or best_q < 0.0:
+            return None
+        q0_v, q1_v, q0_e, q1_e = best_halves
+        s0 = float(np.std(q0_v))
+        s1 = float(np.std(q1_v))
+        if not (math.isfinite(s0) and math.isfinite(s1)) or s0 <= 1e-12 or s1 <= 1e-12:
+            return None
+        q_cf_tr = np.zeros(n_t, dtype=np.float64)
+        q_cf_tr[I0] = q0_v / s0
+        q_cf_tr[I1] = q1_v / s1
+        q_cf_ev = 0.5 * (q0_e / s0 + q1_e / s1)
+        if not (np.all(np.isfinite(q_cf_tr)) and np.all(np.isfinite(q_cf_ev))):
+            return None
+        sgn_cf = _canonical_sign(q_cf_tr)
+        q_cf_tr = np.clip(sgn_cf * q_cf_tr, -6.0, 6.0)[:, None]
+        q_cf_ev = np.clip(sgn_cf * q_cf_ev, -6.0, 6.0)[:, None]
+        p_val = float(sp_stats.chi2.sf(best_q, df=1))
+        if not math.isfinite(p_val):
+            return None
+        return best_q, p_val, 1, ("premat", q_cf_tr, q_cf_ev)
 
     def _partition_svd_blocks(s_s: np.ndarray, max_blocks: int | None = None) -> list[tuple[int, int]]:
         n_sv = int(len(s_s))
@@ -2084,23 +2240,26 @@ def _build_multipool_cross_modal_riesz_blocks(
                                 tied_axes_used += dim_b
                         _try_add_scalar_pc(pt_rad, pe_rad)
                     else:
-                        # P1-D08: large tied eigenspace (dim > 20): emit BOTH rotation-invariant
-                        # signed linear projector direction V_tied^T U_tied^T t_u (preserving sign
-                        # & direction, omitted if ||P_G t_u|| <= 1e-12) AND isotropic norm
-                        # ||P_tied x||_2^2, plus retain projector for cross-pool bilinear/Sym^2.
+                        # P1-D08 / P1-F01: large tied eigenspace (dim > 20): emit unsupervised
+                        # isotropic norm ||P_tied x||_2^2 + cross-fitted out-of-fold signed
+                        # linear projector (zero adaptive self-screening!), plus retain projector
+                        # for cross-fitted cross-pool bilinear / Sym^2 quadratic-form fallbacks.
                         U_tb = np.ascontiguousarray(U_s[:, lo_b:hi_b], dtype=np.float64)
                         Vt_tb = np.ascontiguousarray(Vt_s[lo_b:hi_b, :], dtype=np.float64)
                         large_tied.append((U_tb, Vt_tb, sv_mid, zt_c, ze_c))
-                        g_t = U_tb.T @ t_u
-                        if float(np.linalg.norm(g_t)) > 1e-12:
-                            w_dir = (Vt_tb.T @ g_t) / max(sv_mid, 1e-12)
-                            pt_dir = np.sum(zt_c * w_dir[None, :], axis=1)
-                            if float(np.std(pt_dir)) > 1e-8:
-                                sgn_d = _canonical_sign(pt_dir)
-                                w_dir = np.ascontiguousarray(sgn_d * w_dir, dtype=np.float64)
-                                pt_dir = sgn_d * pt_dir
-                                pe_dir = np.sum(ze_c * w_dir[None, :], axis=1)
-                                _try_add_scalar_pc(pt_dir, pe_dir)
+                        Ba_lt_t = _row_matvec_proj(zt_c, Vt_tb.T) / max(sv_mid, 1e-12)
+                        Ba_lt_e = _row_matvec_proj(ze_c, Vt_tb.T) / max(sv_mid, 1e-12)
+                        cf_lin = _crossfit_adaptive_1d_projector(
+                            "lin",
+                            Ba_lt_t,
+                            Ba_lt_e,
+                            None,
+                            None,
+                            np.ones((n_t, 1), dtype=np.float64),
+                            np.ones((n_e, 1), dtype=np.float64),
+                        )
+                        if cf_lin is not None and cf_lin[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                            _try_add_scalar_pc(cf_lin[3][1][:, 0], cf_lin[3][2][:, 0])
                         _try_add_scalar_pc(pt_rad, pe_rad)
 
         n_pc_added = len(pc_t_cols)
@@ -2353,106 +2512,73 @@ def _build_multipool_cross_modal_riesz_blocks(
                                 (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
                             )
                     else:
-                        # Exact O(d_a) x O(d_b) 1D bilinear fallback when d_a * d_b > 25
-                        best_fb = None
-                        for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
-                            H_ab = (Bt_a * u_vec[:, None]).T @ Bt_b
-                            qt_ab = np.sum((Bt_a @ H_ab) * Bt_b, axis=1, keepdims=True)
-                            qe_ab = np.sum(_row_matvec_proj(Be_a, H_ab) * Be_b, axis=1, keepdims=True)
-                            res_fb = _eval_invariant_block(
-                                qt_ab,
-                                qe_ab,
-                                np.hstack([ones_t_grp, Bt_a, Bt_b]),
-                                np.hstack([ones_e_grp, Be_a, Be_b]),
-                                override_df=d_a * d_b,
-                            )
-                            if res_fb is not None and (best_fb is None or res_fb[0] > best_fb[0]):
-                                best_fb = res_fb
-                        if best_fb is None:
+                        # Cross-fitted O(d_a) x O(d_b) 1D bilinear fallback when d_a * d_b > 25 (P1-F01)
+                        res_fb = _crossfit_adaptive_1d_projector(
+                            "bilin",
+                            Bt_a,
+                            Be_a,
+                            Bt_b,
+                            Be_b,
+                            np.hstack([ones_t_grp, Bt_a, Bt_b]),
+                            np.hstack([ones_e_grp, Be_a, Be_b]),
+                        )
+                        if res_fb is None:
                             continue
                         n_valid_tied_d2 += 1
-                        q_st, p_vl, _, pay = best_fb
+                        q_st, p_vl, _, pay = res_fb
                         if p_vl <= 0.05:
                             tied_d2_hits.append(
                                 (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
                             )
 
         for li, (U_tb, Vt_tb, sv_mid, zt_c_a, ze_c_a) in enumerate(pool_large_tied[pa]):
-            dim_lt = int(U_tb.shape[1])
+            Ba_lt_t = _row_matvec_proj(zt_c_a, Vt_tb.T) / max(sv_mid, 1e-12)
+            Ba_lt_e = _row_matvec_proj(ze_c_a, Vt_tb.T) / max(sv_mid, 1e-12)
             for pb in range(n_pools):
                 if pb == pa:
                     continue
                 zc_b, ze_b = centered_t[pb], centered_e[pb]
                 keys_b = pools[pb][5]
                 for jb in range(int(zc_b.shape[1])):
-                    v = zc_b[:, jb]
-                    ve = ze_b[:, jb]
-                    if float(np.linalg.norm(v)) <= 1e-8:
+                    vt = zc_b[:, jb : jb + 1]
+                    if float(np.linalg.norm(vt)) <= 1e-8:
+                        continue
+                    ve = ze_b[:, jb : jb + 1]
+                    res_lt = _crossfit_adaptive_1d_projector(
+                        "bilin",
+                        Ba_lt_t,
+                        Ba_lt_e,
+                        vt,
+                        ve,
+                        np.hstack([ones_t_grp, vt]),
+                        np.hstack([ones_e_grp, ve]),
+                    )
+                    if res_lt is None:
                         continue
                     n_valid_tied_d2 += 1
-                    g_t = U_tb.T @ (t_u * v)
-                    g_use = g_t
-                    c_lt = float(n_t) * float(np.sum(g_t * g_t)) / max(float(np.mean(v * v)), 1e-8)
-                    if r_u is not None:
-                        g_r = U_tb.T @ (r_u * v)
-                        c_lt_r = float(n_t) * float(np.sum(g_r * g_r)) / max(float(np.mean(v * v)), 1e-8)
-                        if c_lt_r > c_lt:
-                            c_lt = c_lt_r
-                            g_use = g_r
-                    p_lt = float(sp_stats.chi2.sf(c_lt, df=dim_lt))
-                    if math.isfinite(p_lt) and p_lt <= 0.05:
-                        w_bv = (Vt_tb.T @ g_use) / max(sv_mid, 1e-12)
-                        pt_dir = np.sum(zt_c_a * w_bv[None, :], axis=1)
-                        if float(np.std(pt_dir)) > 1e-8:
-                            sgn_bv = _canonical_sign(pt_dir)
-                            w_bv = np.ascontiguousarray(sgn_bv * w_bv, dtype=np.float64)
-                            pt_prod = ((sgn_bv * pt_dir) * v)[:, None]
-                            pe_prod = (np.sum(ze_c_a * w_bv[None, :], axis=1) * ve)[:, None]
-                            res_lt = _eval_invariant_block(
-                                pt_prod,
-                                pe_prod,
-                                np.hstack([ones_t_grp, v[:, None]]),
-                                np.hstack([ones_e_grp, ve[:, None]]),
-                                override_df=dim_lt,
-                            )
-                            if res_lt is not None:
-                                tied_d2_hits.append(
-                                    (round(p_lt, 14), round(c_lt, 7), (2, round(sv_mid, 5), keys_b[jb], pa, li, pb, jb), res_lt[3], [(pb, jb)], [])
-                                )
-                for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
-                    n_valid_tied_d2 += 1
-                    best_c = -1.0
-                    best_pt = None
-                    best_pe = None
-                    for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
-                        c_acc = 0.0
-                        pt_acc = np.zeros(n_t, dtype=np.float64)
-                        pe_acc = np.zeros(n_e, dtype=np.float64)
-                        for lb in range(d_b):
-                            vl = Bt_b[:, lb]
-                            vel = Be_b[:, lb]
-                            gl = U_tb.T @ (u_vec * vl)
-                            c_acc += float(n_t) * float(np.sum(gl * gl)) / max(float(np.mean(vl * vl)), 1e-8)
-                            wl = np.ascontiguousarray((Vt_tb.T @ gl) / max(sv_mid, 1e-12), dtype=np.float64)
-                            pt_acc += np.sum(zt_c_a * wl[None, :], axis=1) * vl
-                            pe_acc += np.sum(ze_c_a * wl[None, :], axis=1) * vel
-                        if c_acc > best_c:
-                            best_c = c_acc
-                            best_pt = pt_acc
-                            best_pe = pe_acc
-                    p_ltb = float(sp_stats.chi2.sf(best_c, df=dim_lt * d_b))
-                    if best_pt is not None and best_pe is not None and math.isfinite(p_ltb) and p_ltb <= 0.05:
-                        res_ltb = _eval_invariant_block(
-                            best_pt[:, None],
-                            best_pe[:, None],
-                            np.hstack([ones_t_grp, Bt_b]),
-                            np.hstack([ones_e_grp, Be_b]),
-                            override_df=dim_lt * d_b,
+                    q_lt, p_lt, _, pay_lt = res_lt
+                    if p_lt <= 0.05:
+                        tied_d2_hits.append(
+                            (round(p_lt, 14), round(q_lt, 7), (2, round(sv_mid, 5), keys_b[jb], pa, li, pb, jb), pay_lt, [(pb, jb)], [])
                         )
-                        if res_ltb is not None:
-                            tied_d2_hits.append(
-                                (round(p_ltb, 14), round(best_c, 7), (3, round(sv_mid, 5), sv_kb, pa, li, pb, bj), res_ltb[3], [], [(pb, bj)])
-                            )
+                for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
+                    res_ltb = _crossfit_adaptive_1d_projector(
+                        "bilin",
+                        Ba_lt_t,
+                        Ba_lt_e,
+                        Bt_b,
+                        Be_b,
+                        np.hstack([ones_t_grp, Bt_b]),
+                        np.hstack([ones_e_grp, Be_b]),
+                    )
+                    if res_ltb is None:
+                        continue
+                    n_valid_tied_d2 += 1
+                    q_ltb, p_ltb, _, pay_ltb = res_ltb
+                    if p_ltb <= 0.05:
+                        tied_d2_hits.append(
+                            (round(p_ltb, 14), round(q_ltb, 7), (3, round(sv_mid, 5), sv_kb, pa, li, pb, bj), pay_ltb, [], [(pb, bj)])
+                        )
 
     # Strictly (X, A)-only complete rotation-invariant cross-modal degree-3 cubic route (P1-D08):
     # Type 1 (3 distinct pools pa < pb < pc), Type 2a (Frobenius-isometric Sym^2(B_a) x B_b for
@@ -2581,32 +2707,31 @@ def _build_multipool_cross_modal_riesz_blocks(
             pe_1d: np.ndarray | None = None
             key_1d: tuple[Any, ...] = (u_kind, p, u_idx)
             if u_kind == "tied_fb":
-                Bt_f, Be_f, d_f, sv_kf = pool_tied_blocks[p][u_idx]
+                Bt_f, Be_f, _, sv_kf = pool_tied_blocks[p][u_idx]
                 key_1d = ("tfb", sv_kf)
-                g_dir = Bt_f.T @ t_u
-                if float(np.linalg.norm(g_dir)) <= 1e-12 and r_u is not None:
-                    g_dir = Bt_f.T @ r_u
-                if float(np.linalg.norm(g_dir)) > 1e-12:
-                    pt_1d = Bt_f @ g_dir
-                    pe_1d = _row_matvec_proj(Be_f, g_dir[:, None])[:, 0]
-                else:
-                    pt_1d = np.sum(Bt_f * Bt_f, axis=1)
-                    pe_1d = np.sum(Be_f * Be_f, axis=1)
+                cf_f = _crossfit_adaptive_1d_projector(
+                    "lin", Bt_f, Be_f, None, None, ones_t_grp, ones_e_grp
+                )
+                if cf_f is not None and cf_f[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                    res_1d = (cf_f[3][1], cf_f[3][2], key_1d)
+                    fb_1d_cache[ck] = res_1d
+                    return res_1d
+                pt_1d = np.sum(Bt_f * Bt_f, axis=1)
+                pe_1d = np.sum(Be_f * Be_f, axis=1)
             elif u_kind == "large_fb":
                 U_tb, Vt_tb, sv_mid, zt_c_f, ze_c_f = pool_large_tied[p][u_idx]
                 key_1d = ("lfb", round(sv_mid, 5), int(U_tb.shape[1]))
-                g_dir = U_tb.T @ t_u
-                if float(np.linalg.norm(g_dir)) <= 1e-12 and r_u is not None:
-                    g_dir = U_tb.T @ r_u
-                if float(np.linalg.norm(g_dir)) > 1e-12:
-                    w_dir = np.ascontiguousarray((Vt_tb.T @ g_dir) / max(sv_mid, 1e-12), dtype=np.float64)
-                    pt_1d = np.sum(zt_c_f * w_dir[None, :], axis=1)
-                    pe_1d = np.sum(ze_c_f * w_dir[None, :], axis=1)
-                else:
-                    Bt_l = _row_matvec_proj(zt_c_f, Vt_tb.T)
-                    Be_l = _row_matvec_proj(ze_c_f, Vt_tb.T)
-                    pt_1d = np.sum(Bt_l * Bt_l, axis=1)
-                    pe_1d = np.sum(Be_l * Be_l, axis=1)
+                Ba_lf_t = _row_matvec_proj(zt_c_f, Vt_tb.T) / max(sv_mid, 1e-12)
+                Ba_lf_e = _row_matvec_proj(ze_c_f, Vt_tb.T) / max(sv_mid, 1e-12)
+                cf_f = _crossfit_adaptive_1d_projector(
+                    "lin", Ba_lf_t, Ba_lf_e, None, None, ones_t_grp, ones_e_grp
+                )
+                if cf_f is not None and cf_f[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                    res_1d = (cf_f[3][1], cf_f[3][2], key_1d)
+                    fb_1d_cache[ck] = res_1d
+                    return res_1d
+                pt_1d = np.sum(Ba_lf_t * Ba_lf_t, axis=1)
+                pe_1d = np.sum(Ba_lf_e * Ba_lf_e, axis=1)
             res_1d: tuple[np.ndarray, np.ndarray, tuple[Any, ...]] | None = None
             if pt_1d is not None and pe_1d is not None:
                 sd_1 = float(np.std(pt_1d))
@@ -2834,7 +2959,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                                     )
                                 )
                 elif ua[0] in ("tied_fb", "large_fb"):
-                    # Exact O(d_a) x O(d_b) 1D quadratic-form projector fallback (dim > min(k3, 6))
+                    # Strictly cross-fitted O(d_a) x O(d_b) 1D quadratic-form fallback (P1-F01)
                     if ua[0] == "tied_fb":
                         bi_a = ua[1]
                         Ba_t, Ba_e, d_a, sv_ka = pool_tied_blocks[pa][bi_a]
@@ -2849,7 +2974,6 @@ def _build_multipool_cross_modal_riesz_blocks(
                         tp_a = []
                     rad2_t = np.sum(Ba_t * Ba_t, axis=1, keepdims=True)
                     rad2_e = np.sum(Ba_e * Ba_e, axis=1, keepdims=True)
-                    d_sym_a = (d_a * (d_a + 1)) // 2
                     for pb in range(n_pools):
                         if pb == pa:
                             continue
@@ -2858,30 +2982,15 @@ def _build_multipool_cross_modal_riesz_blocks(
                             if mb is None:
                                 continue
                             Bb_t, Bb_e, kb, sp_b, tp_b = mb
-                            d_b = int(Bb_t.shape[1])
                             Ht_q = np.hstack([ones_t_grp, Bb_t, rad2_t, rad2_t * Bb_t])
                             He_q = np.hstack([ones_e_grp, Bb_e, rad2_e, rad2_e * Bb_e])
-                            best_q = None
-                            for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
-                                qt_acc = np.zeros(n_t, dtype=np.float64)
-                                qe_acc = np.zeros(n_e, dtype=np.float64)
-                                for lb in range(d_b):
-                                    H_l = (Ba_t * (u_vec * Bb_t[:, lb])[:, None]).T @ Ba_t
-                                    qt_acc += np.sum((Ba_t @ H_l) * Ba_t, axis=1) * Bb_t[:, lb]
-                                    qe_acc += np.sum(_row_matvec_proj(Ba_e, H_l) * Ba_e, axis=1) * Bb_e[:, lb]
-                                res_q = _eval_invariant_block(
-                                    qt_acc[:, None],
-                                    qe_acc[:, None],
-                                    Ht_q,
-                                    He_q,
-                                    override_df=d_b * d_sym_a,
-                                )
-                                if res_q is not None and (best_q is None or res_q[0] > best_q[0]):
-                                    best_q = res_q
-                            if best_q is None:
+                            res_q = _crossfit_adaptive_1d_projector(
+                                "quad", Ba_t, Ba_e, Bb_t, Bb_e, Ht_q, He_q
+                            )
+                            if res_q is None:
                                 continue
                             n_valid_cubic_blocks += 1
-                            q_st, p_vl, df_t, pay = best_q
+                            q_st, p_vl, df_t, pay = res_q
                             if p_vl <= 0.05:
                                 all_block_cubics.append(
                                     (

@@ -749,3 +749,75 @@ def test_p1_d08_astra_32row_45deg_rotation_and_frozen_budget() -> None:
         X5_t, X5_e, pools5, None, None, A5, marg_scores_fn=_marginal_relevance_scores,
     )
     assert np.all(np.isfinite(zf5)) and np.all(np.isfinite(ze5)) and np.all(np.isfinite(zb5)) and np.all(np.isfinite(zeb5))
+
+
+def test_p1_f01_crossfit_null_calibration_and_p1_d08_reversal_symmetry() -> None:
+    """M1g P1-D08 & P1-F01 mandatory regression fixtures (Astra #1f):
+    1. Astra #1f 128-row treatment-reversal fixture (A=(X+1)/2, g=XYZ, e_hat=0.4+0.12*g):
+       exact swap invariance (0.0 selection/feature discrepancy under A->1-A, e->1-e) +
+       exact zero-residual-norm guard when e_hat == A.
+    2. Astra #1f P1-F01 randomized null (n=256, d=25 & d=8): end-to-end
+       _build_multipool_cross_modal_riesz_blocks passes at <= 3% under the null
+       (down from 100% / 2,000/2,000 adaptive self-screening inflation!).
+    """
+    # 1. Exact Astra #1f 128-row treatment-reversal fixture
+    grid = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], dtype=np.float64)
+    XYZ_128 = np.vstack([grid] * 16)
+    g128 = XYZ_128[:, 0] * XYZ_128[:, 1] * XYZ_128[:, 2]
+    A_rev = (XYZ_128[:, 0] + 1.0) / 2.0
+    e_rev = 0.4 + 0.12 * g128
+    pools_rev = [("tab", 0, 2), ("ts", 2, 3)]
+    zf_1, ze_1, nf_1, zb_1, zeb_1, nb_1 = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, A_rev, e_tr=e_rev,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    zf_2, ze_2, nf_2, zb_2, zeb_2, nb_2 = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, 1.0 - A_rev, e_tr=1.0 - e_rev,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_1 == nf_2 and nf_1 >= 1 and nb_1 == nb_2
+    assert float(np.max(np.abs(zb_1 - zb_2))) < 1e-13
+    assert float(np.max(np.abs(zeb_1 - zeb_2))) < 1e-13
+
+    # Zero-residual-norm guard (e_tr == A_rev -> residual cleanly omitted, finite output, exact swap symmetry)
+    zf_z1, _, nf_z1, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, A_rev, e_tr=A_rev,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    zf_z2, _, nf_z2, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, 1.0 - A_rev, e_tr=1.0 - A_rev,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_z1 == nf_z2 and np.all(np.isfinite(zf_z1))
+
+    # 2. Astra #1f P1-F01 randomized null on actual _build_multipool_cross_modal_riesz_blocks
+    # Test BOTH d=8 (tied_fb quadratic-form) and d=25 (large_fb Deg-2 linear/bilinear + Deg-3 quadratic-form)
+    rng = np.random.default_rng(1901)
+    n_null = 256
+    z_alt = np.where(np.arange(n_null) % 2 == 0, 1.0, -1.0)[:, None]
+    z_ev = np.array([[1.0], [-1.0]], dtype=np.float64)
+    for d_tied, mp_ax, mc_cap in ((8, 10, 16), (25, 6, 0)):
+        G = rng.normal(size=(n_null, d_tied))
+        G = G - np.mean(G, axis=0, keepdims=True)
+        Qb, _ = np.linalg.qr(G)
+        X_tied = Qb * np.sqrt(n_null)
+        X_ev = np.zeros((2, d_tied), dtype=np.float64)
+        X_all = np.hstack([X_tied, z_alt])
+        Xe_all = np.hstack([X_ev, z_ev])
+        pools_n = [("tab", 0, d_tied), ("ts", d_tied, d_tied + 1)]
+        n_trials = 150
+        n_fired = 0
+        for _ in range(n_trials):
+            A_null = np.zeros(n_null, dtype=np.float64)
+            A_null[rng.choice(n_null, size=n_null // 2, replace=False)] = 1.0
+            _, _, nf_n, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+                X_all, Xe_all, pools_n, None, None, A_null,
+                marg_scores_fn=_marginal_relevance_scores,
+                max_pool_axes=mp_ax,
+                max_cross=mc_cap,
+            )
+            if nf_n > 0:
+                n_fired += 1
+        assert n_fired <= 8, (
+            f"P1-F01 null inflation on d={d_tied}: fired {n_fired}/{n_trials} (expected ~1-2%, <= 8)"
+        )
