@@ -40,7 +40,7 @@ def test_unrelated_diffuse_topics_keep_missing_axis_ambiguous():
             diag, warning = _scan(groups, [], treatment, len(query))
             assert diag["hard"] and diag["context_rows"] == 112
             assert diag["query_ambiguous"] == [True, True, True, True, False, True]
-            assert warning.all()
+            assert warning.tolist() == [False, False, False, False, True, False]
 
 
 def test_context_order_does_not_toggle_hard_absence_for_independent_topics():
@@ -92,4 +92,5 @@ def test_context_order_does_not_toggle_hard_absence_for_independent_topics():
                 False,
                 True,
             ]
-            assert warn.tolist() == [True, True, True, True, False, True]
+            assert not warn.any()
+            assert diag["query_ambiguous"] == [True, True, True, True, False, True]

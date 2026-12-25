@@ -51,6 +51,24 @@ def _incidence(rows: Sequence[frozenset[str]], vocab: dict[str, int]) -> np.ndar
     return x
 
 
+def _projector_axes(basis: np.ndarray) -> np.ndarray:
+    """Orient a repeated eigenspace by projections of vocabulary coordinates.
+
+    Individual eigenvectors can rotate arbitrarily. Their projector is unique.
+    Repeatedly project the best remaining anchor and remove that direction.
+    Resolve numerical ties in the training vocabulary's fixed lexical order.
+    """
+    projection = basis @ basis.T
+    columns = []
+    for _ in range(basis.shape[1]):
+        pivot = int(np.argmax(np.round(np.diag(projection), 12)))
+        col = projection[:, pivot].copy()
+        col /= np.linalg.norm(col)
+        projection -= np.outer(col, col)
+        columns.append(col)
+    return np.column_stack(columns)
+
+
 def _pca_directions(correlation: np.ndarray, n_observed: int) -> np.ndarray:
     """Block PCA on groups of conditionally associated statements.
 
@@ -75,17 +93,24 @@ def _pca_directions(correlation: np.ndarray, n_observed: int) -> np.ndarray:
         w, v = eigh(correlation[np.ix_(indices, indices)], check_finite=False)
         edge = (1.0 + np.sqrt(len(indices) / n_observed)) ** 2
         added = False
-        for j in np.flatnonzero(w > edge + 1e-10)[::-1]:
-            # A repeated eigenvalue has no individually identified axes.
-            if (j > 0 and w[j] - w[j - 1] < 1e-9 * w[j]) or (
-                j + 1 < len(w) and w[j + 1] - w[j] < 1e-9 * w[j]
-            ):
-                continue
-            weights: np.ndarray = np.zeros(p, dtype=np.float64)
-            sign = np.sign(v[np.argmax(np.abs(v[:, j])), j])
-            weights[indices] = sign * v[:, j] / np.sqrt(w[j])
-            axes.append((float(w[j] / edge), weights))
-            added = True
+        stop = len(w)
+        while stop and w[stop - 1] > edge + 1e-10:
+            start = stop - 1
+            while start and w[stop - 1] - w[start - 1] < 1e-9 * w[stop - 1]:
+                start -= 1
+            # Keep a tied block intact at the noise threshold and dimension cap.
+            if w[start] > edge + 1e-10 and stop - start <= 16:
+                block = v[:, start:stop]
+                if stop - start == 1:
+                    block = block * np.sign(block[np.argmax(np.abs(block)), 0])
+                else:
+                    block = _projector_axes(block)
+                eigenvalue = float(np.mean(w[start:stop]))
+                weights = np.zeros((p, stop - start), dtype=np.float64)
+                weights[indices] = block / np.sqrt(eigenvalue)
+                axes.append((eigenvalue / edge, weights))
+                added = True
+            stop = start
         return added
 
     # A diffuse topic can appear in global co-occurrence without any strong
@@ -98,10 +123,13 @@ def _pca_directions(correlation: np.ndarray, n_observed: int) -> np.ndarray:
     if np.any(unused) and len(np.unique(groups[unused])) >= 2:
         add_axes(np.flatnonzero(unused))
     axes.sort(key=lambda pair: -pair[0])
-    if not axes:
-        return np.zeros((p, 0))
-    directions: np.ndarray = np.column_stack([v for _, v in axes[:16]])
-    return directions
+    keep = []
+    room = 16
+    for _, block in axes:
+        if block.shape[1] <= room:
+            keep.append(block)
+            room -= block.shape[1]
+    return np.column_stack(keep) if keep else np.zeros((p, 0))
 
 
 def fit_sentence_factors(

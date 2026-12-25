@@ -22,6 +22,9 @@ def _groups(cache, n, nq, *, min_group):
         return []
     ctx = cache.ctx_csr.all_log_tf.tocsc()
     q = cache.q_csr.all_log_tf.tocsc() if cache.q_csr is not None else None
+    observed = (
+        np.diff(q.tocsr().indptr) > 0 if q is not None else np.zeros(nq, dtype=bool)
+    )
     counts = np.diff(ctx.indptr)
     use = np.flatnonzero((counts >= min_group) & (n - counts >= min_group))
     groups = {}
@@ -37,9 +40,12 @@ def _groups(cache, n, nq, *, min_group):
         for cg, eg in ((tr, qr), (~tr, ~qr)):
             tag = np.packbits(cg).tobytes()
             if tag in groups:
+                # A missing or contradictory synonym is evidence of
+                # uncertainty when the context predicates coincide.
+                groups[tag][2][:] |= groups[tag][1] != eg
                 groups[tag][1][:] &= eg
             elif len(groups) < 256:
-                groups[tag] = (cg, eg.copy())
+                groups[tag] = (cg, eg.copy(), ~observed)
     return list(groups.values())
 
 
@@ -132,6 +138,10 @@ def _scan(
         "level": level,
         "hard": False,
         "hits": 0,
+        "localized_rows": 0,
+        "ambiguous_rows": 0,
+        "query_localized": warn.tolist(),
+        "query_ambiguous": possible.tolist(),
     }
     if not family:
         return result, warn
@@ -198,7 +208,8 @@ def _scan(
     result["localized_rows"] = int(warn.sum())
     result["ambiguous_rows"] = int(possible.sum())
     result["query_ambiguous"] = possible.tolist()
-    return result, warn | possible
+    result["query_localized"] = warn.tolist()
+    return result, warn
 
 
 def _factor_groups(z, zq, ctx_present, q_present, *, min_group):
@@ -224,19 +235,18 @@ def _factor_groups(z, zq, ctx_present, q_present, *, min_group):
         cs = np.cumsum(v - np.mean(v))[cuts - 1]
         power = cs**2 / (cuts * (n - cuts))
         chosen = cuts[np.isclose(power, power.max(), rtol=1e-10, atol=1e-12)]
-        # An arbitrary choice between equivalent splits can change on reflection.
-        if len(chosen) != 1:
-            continue
-        k = chosen[0]
-        split = (v[k - 1] + v[k]) / 2
-        for low in (False, True):
-            groups.append(
-                (
-                    present & ((x <= split) == low),
-                    known & ((xq <= split) == low),
-                    ~known,
+        # Keep both tails for every maximizing split. The family size in
+        # _scan includes all of them, also when the split is tied.
+        for k in chosen:
+            split = (v[k - 1] + v[k]) / 2
+            for low in (False, True):
+                groups.append(
+                    (
+                        present & ((x <= split) == low),
+                        known & ((xq <= split) == low),
+                        ~known,
+                    )
                 )
-            )
     return groups
 
 
@@ -259,9 +269,17 @@ def joint_assignment_screen(study, cache, *, e_oof=None):
     level = 0.025 if groups and latent else 0.05
     lexical, w1 = _scan(groups, axes, study.A_ctx, study.n_q, level=level, e_oof=e_oof)
     factors, w2 = _scan(latent, axes, study.A_ctx, study.n_q, level=level, e_oof=e_oof)
+    # A possible match is useful for manual review, but does not establish
+    # that a particular patient belongs to an unsupported context cell.
+    localized = w1 | w2
+    possible = np.asarray(lexical["query_ambiguous"], bool) | np.asarray(
+        factors["query_ambiguous"], bool
+    )
     return {
+        "query_localized": localized.tolist(),
+        "query_ambiguous": (possible & ~localized).tolist(),
         "active": bool(groups or latent),
         "hard": lexical["hard"] or factors["hard"],
         "lexical": lexical,
         "factors": factors,
-    }, w1 | w2
+    }, localized

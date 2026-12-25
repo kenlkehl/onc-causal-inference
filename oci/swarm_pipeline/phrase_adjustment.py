@@ -19,6 +19,7 @@ from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit
 
+from oci.swarm_pipeline.neural_numeric import _extract_masked_clause_mentions_full
 from oci.swarm_pipeline.observed_variation import scale_observed
 from oci.swarm_pipeline.phrase_balance import assignment_curvature, bounded_products
 from oci.swarm_pipeline.phrase_factors import (
@@ -30,7 +31,8 @@ from oci.swarm_pipeline.schema import PatientHistory
 
 # Keep numeric values separate from word incidence. Learn the useful channels
 # from their occurrence in the fitting rows, without a clinical vocabulary.
-_TOKEN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[^\W\d_]+\w*")
+_LENGTH = re.compile(r"(?<=\d)\s*(centi|milli)?met(?:er|re)s?\b", re.IGNORECASE)
+_WORD = re.compile(r"[^\W\d_]+\w*")
 _KEY = tuple[str, str]
 
 
@@ -40,6 +42,7 @@ class _Baseline:
     latest: frozenset[str]
     repeated: frozenset[str]
     series: dict[_KEY, tuple[float, ...]]
+    earlier: frozenset[str] = frozenset()
 
 
 def _series_summary(values: Sequence[tuple[float, float]]) -> tuple[float, ...]:
@@ -60,30 +63,48 @@ def _series_summary(values: Sequence[tuple[float, float]]) -> tuple[float, ...]:
     )
 
 
+def _numeric_channels(segment: str):
+    """Contextual aliases for a measured quantity, in canonical physical units.
+
+    Preserve unit family and censoring comparator. Include nearby words as
+    candidate anchors only for a single known-unit reading. A unit alone
+    cannot tell which quantity a clause measured.
+    """
+    if not any(c.isdigit() for c in segment):
+        return
+
+    def length(match):
+        prefix = (match.group(1) or "").casefold()
+        return " " + {"centi": "cm", "milli": "mm", "": "m"}[prefix]
+
+    segment = _LENGTH.sub(length, segment)
+    marker = "\u241e"
+    masked, vals, families, ops = _extract_masked_clause_mentions_full(
+        segment, mask_token=marker
+    )
+    parts = [_WORD.findall(part.casefold()) for part in masked.split(marker)]
+    for j, (value, family, op) in enumerate(zip(vals, families, ops, strict=True)):
+        left, right = parts[j], parts[j + 1]
+        tag = f"{family}/{op}"
+        if left:
+            yield ("before/" + tag, " ".join(left[-2:])), value
+        if right or not left:
+            yield ("after/" + tag, " ".join(right[:2])), value
+        if len(vals) == 1 and family != "unknown":
+            for word in sorted(set(left[-4:])):
+                if len(word) >= 3:
+                    yield ("anchor/" + tag, word), value
+
+
 def _parse_row(history: PatientHistory, exclude_cadence: bool) -> _Baseline:
+    history.validate()
     numeric: dict[_KEY, list[tuple[float, float]]] = defaultdict(list)
     statements: dict[float, set[str]] = defaultdict(set)
     for note in sorted(set(history.notes), key=lambda n: (n.day, n.text, n.note_type)):
-        if note.day > 0 or not np.isfinite(note.day):
-            continue
         statements[note.day].update(sentence_set(PatientHistory(notes=(note,))))
-        for segment in _SENTENCE.split(str(note.text or "").casefold()):
-            tokens = _TOKEN.findall(segment)
-            for j, word in enumerate(tokens):
-                if word[0].isalpha():
-                    continue
-                try:
-                    value = float(word)
-                except ValueError:
-                    continue
-                if not np.isfinite(value):
-                    continue
-                left = [w for w in tokens[max(j - 2, 0) : j] if w[0].isalpha()]
-                right = [w for w in tokens[j + 1 : j + 3] if w[0].isalpha()]
-                if left:
-                    numeric["before", " ".join(left)].append((note.day, value))
-                if right or not left:
-                    numeric["after", " ".join(right)].append((note.day, value))
+        for segment in _SENTENCE.split(str(note.text or "")):
+            for key, value in _numeric_channels(segment):
+                numeric[key].append((note.day, value))
     series = {k: _series_summary(v) for k, v in numeric.items()}
     for stream in ("labs", "vitals", "pros"):
         for channel, points in getattr(history, stream).items():
@@ -97,6 +118,9 @@ def _parse_row(history: PatientHistory, exclude_cadence: bool) -> _Baseline:
         else frozenset(),
         frozenset(s for s, n in counts.items() if n > 1 and not exclude_cadence),
         series,
+        frozenset(s for d in sorted(statements)[:-1] for s in statements[d])
+        if not exclude_cadence
+        else frozenset(),
     )
 
 
@@ -217,18 +241,30 @@ def _base_matrix(
             # Context ties can disagree on a new row. Avoid implicitly
             # trusting the first indicator or using evaluation agreement.
             columns[n:, j] = np.sort(a[n:, group], axis=1).mean(axis=1)
-    axes = [row.statements for row in rows]
-    tr, va, known, seen = fit_sentence_factors(
-        axes[:n], axes[n:], return_known=True, axis_known=True
-    )
-    if encode is not None:
-        from .phrase_transport import project_unseen_factors
-
-        va = project_unseen_factors(
-            axes[:n], axes[n:], tr, va, known, seen, encode=encode
+    # Keep the undated membership view. Additional views use visit dates
+    # only if an earlier visit exists in this training complement. Pool
+    # statements tied on a day and ignore duplicate training views.
+    blocks = [columns]
+    changed = np.zeros(len(rows) - n, bool)
+    views = [[row.statements for row in rows]]
+    if any(row.earlier for row in rows[:n]):
+        for attr in ("latest", "earlier"):
+            seq = [getattr(row, attr) for row in rows]
+            if all(seq[:n] != other[:n] for other in views):
+                views.append(seq)
+    for axes in views:
+        tr, va, known, seen = fit_sentence_factors(
+            axes[:n], axes[n:], return_known=True, axis_known=True
         )
-    base: np.ndarray = np.column_stack((columns, np.vstack((tr, va))))
-    return base, np.any(~seen & (va != 0), axis=1)
+        if encode is not None:
+            from .phrase_transport import project_unseen_factors
+
+            va = project_unseen_factors(
+                axes[:n], axes[n:], tr, va, known, seen, encode=encode
+            )
+        blocks.append(np.vstack((tr, va)))
+        changed |= np.any(~seen & (va != 0), axis=1)
+    return np.column_stack(blocks), changed
 
 
 def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:

@@ -76,8 +76,8 @@ def test_ambiguous_history_keeps_the_measurement_constraint():
     diag, warn = _scan(groups, axes, a, 7, unknown=np.ones(7, dtype=bool))
     assert diag["localized_rows"] == 0
     assert diag["ambiguous_rows"] == 3
-    assert warn.tolist() == [True, True, True, False, False, False, False]
-    assert diag["query_ambiguous"] == warn.tolist()
+    assert not warn.any()
+    assert diag["query_ambiguous"] == [True, True, True, False, False, False, False]
 
 
 def test_missing_rows_and_reflected_factors():
@@ -128,7 +128,8 @@ def test_factors_on_novel_text_keep_clinical_restriction():
     s = _crossed()
     a, q = _screen(s)
     assert a["hard"] and a["factors"]["hard"]
-    assert q.tolist() == [True, False, True, False, False]
+    assert q.tolist() == [True, False, False, False, False]
+    assert a["query_ambiguous"] == [False, False, True, False, False]
     for i in range(s.n_q):
         b, w = _screen(
             replace(
@@ -144,6 +145,7 @@ def test_factors_on_novel_text_keep_clinical_restriction():
             assert b[j]["strongest"] == a[j]["strongest"]
             assert b[j]["level"] == 0.025
         assert w[0] == q[i]
+        assert b["query_ambiguous"][0] == a["query_ambiguous"][i]
     mirrored, m = _screen(replace(s, A_ctx=1 - s.A_ctx))
     assert np.all(m == q) and mirrored["hard"]
 
@@ -185,7 +187,7 @@ def test_unrelated_known_topic_is_not_evidence_about_missing_axis():
     assert diag["hard"]
     assert diag["localized_rows"] == 1
     assert diag["query_ambiguous"] == [False, False, True, True, False]
-    assert warning.tolist() == [True, False, True, True, False]
+    assert warning.tolist() == [True, False, False, False, False]
     for rows in ([], train[:4]):
         x, xq, present, qpresent = fit_sentence_factors(
             rows, query, return_known=True, axis_known=True

@@ -14942,6 +14942,7 @@ class _OutsideInCausalPipelineBase:
             if joint_diag is not None:
                 pos_diag_extra["support_screen"] = joint_diag
                 pos_diag_extra["query_joint_warning"] = joint_warning.tolist()
+                pos_diag_extra["query_joint_advisory"] = joint_diag["query_ambiguous"]
             if support_diag is not None:
                 pos_diag_extra["conditional_support_diag"] = {
                     "marginal_failed": bool(support_diag.get("marginal_failed", False)),
