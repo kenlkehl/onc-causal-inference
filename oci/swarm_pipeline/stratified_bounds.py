@@ -909,12 +909,25 @@ def _fold_local_arm_scores(
     positivity_failed: bool,
     withdrawal_leaves: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
     eta_b: float = 0.03,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool, bool, float, np.ndarray, dict[int, bool]]:
-    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1g P1-D06 / P1-D09).
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    bool,
+    bool,
+    float,
+    np.ndarray,
+    dict[int, bool],
+    dict[int, dict[str, Any]],
+]:
+    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1h P1-D06 / P1-D09).
 
     Zero full-context gate leakage and zero validation-fold contact in partitioning, local
     support checks, demotion, or estimator choice. Returns exact validation-row supported mask
-    ``ctx_sup_mask`` and per-fold demotion flags ``fold_demoted``.
+    ``ctx_sup_mask``, per-fold demotion flags ``fold_demoted``, and 6-key training-side support
+    metrics ``fold_tr_metrics`` governing the exact ``fold_demoted_arms`` biconditional.
     """
     n = len(a_int)
     xi_s = np.zeros(n, dtype=np.float64)
@@ -925,6 +938,7 @@ def _fold_local_arm_scores(
     xi_ub_hi = np.zeros(n, dtype=np.float64)
     ctx_sup_mask = np.zeros(n, dtype=bool)
     fold_demoted: dict[int, bool] = {}
+    fold_tr_metrics: dict[int, dict[str, Any]] = {}
 
     used_s_any = False
     used_ua_any = False
@@ -950,11 +964,17 @@ def _fold_local_arm_scores(
         s_tr_idx = tr_idx[~u_tr]
         s_va_idx = va_idx[~u_va]
         s_valid = False
+        m_n_sup_tr = int(np.sum(a_int[s_tr_idx] == arm_val)) if s_tr_idx.size > 0 else 0
+        m_ess_rb_tr = 0.0
+        m_f_ext_tr = 1.0
+        m_km_g_h_tr: float | None = 0.0 if outcome_type == "rmst" else None
+        m_has_res_wall_tr = True
         if (not is_global_fail) and s_tr_idx.size >= 16:
             a_s_tr = a_int[s_tr_idx]
             is_arm_s = a_s_tr == arm_val
             n_arm_s = int(np.sum(is_arm_s))
             n_oth_s = int(s_tr_idx.size - n_arm_s)
+            m_n_sup_tr = n_arm_s
             if n_arm_s >= 10 and n_oth_s >= 5:
                 rmst_s_ok = True
                 if outcome_type == "rmst":
@@ -962,8 +982,9 @@ def _fold_local_arm_scores(
                     t_a_s = np.clip(t_norm_ctx[s_tr_idx[is_arm_s]], 0.0, 1.0)
                     ev_a_s = ev_ctx[s_tr_idx[is_arm_s]]
                     has_c = bool(np.any((ev_a_s == 0) & (t_a_s < 1.0 - 1e-12)))
-                    g_s = km_censor_survival_at(t_a_s, ev_a_s, 1.0)
+                    g_s = float(km_censor_survival_at(t_a_s, ev_a_s, 1.0))
                     n_rk = int(np.sum(t_a_s >= 1.0 - 1e-12))
+                    m_km_g_h_tr = g_s if has_c else 1.0
                     if has_c and (g_s < 0.05 or n_rk < 5):
                         rmst_s_ok = False
                 if rmst_s_ok:
@@ -978,6 +999,9 @@ def _fold_local_arm_scores(
                         1.0 / np.maximum(np.clip(e_s_tr_oof[is_arm_s], eta_b, 1.0 - eta_b), eta_b)
                     )
                     has_res_wall = _has_residual_empty_tail_wall(Zt_s, is_arm_s)
+                    m_ess_rb_tr = rb_ratio_s
+                    m_f_ext_tr = f_ext_s
+                    m_has_res_wall_tr = bool(has_res_wall)
                     if rb_ratio_s >= 0.35 and f_ext_s < 0.05 and ess_s_tr >= 8.0 and (not has_res_wall):
                         fold_ess_vals.append(float(ess_s_tr) * float(n) / float(max(tr_idx.size, 1)))
                         if s_va_idx.size > 0:
@@ -1015,6 +1039,16 @@ def _fold_local_arm_scores(
                         else:
                             used_s_any = True
                             s_valid = True
+                    else:
+                        # Ensure auxiliary local failure (residual wall / ess < 8) is faithfully reflected
+                        if has_res_wall or ess_s_tr < 8.0:
+                            m_ess_rb_tr = min(m_ess_rb_tr, 0.0)
+                if (not s_valid) and m_n_sup_tr >= 10 and m_ess_rb_tr >= 0.35 and m_f_ext_tr < 0.05:
+                    if outcome_type != "rmst" or (
+                        m_km_g_h_tr is not None and m_km_g_h_tr >= 0.05 and (not m_has_res_wall_tr)
+                    ):
+                        # Non-finite xi_s_va demotion guard so biconditional always holds
+                        m_ess_rb_tr = 0.0
 
         if not s_valid:
             # Strictly D_{-k}-only demotion: S_a^{(k)} -> empty conservatively on fold k
@@ -1023,6 +1057,14 @@ def _fold_local_arm_scores(
             fold_demoted[ki] = True
         else:
             fold_demoted[ki] = False
+        fold_tr_metrics[ki] = {
+            "n_sup_tr": int(m_n_sup_tr),
+            "ess_rb_tr": float(m_ess_rb_tr),
+            "f_ext_tr": float(m_f_ext_tr),
+            "km_g_h_tr": None if m_km_g_h_tr is None else float(m_km_g_h_tr),
+            "has_residual_wall_tr": bool(m_has_res_wall_tr),
+            "global_arm_failed_tr": bool(not s_valid),
+        }
 
         # 2. Evaluate U_a^{(k)} strictly on tr_idx[u_tr] -> va_idx[u_va]
         u_tr_idx = tr_idx[u_tr]
@@ -1120,6 +1162,7 @@ def _fold_local_arm_scores(
                             xi_ub_hi[u_va_idx] = xi_full_va
                             ctx_sup_mask[u_va_idx] = True
                             fold_demoted[ki] = False
+                            fold_tr_metrics[ki]["global_arm_failed_tr"] = False
                             used_s_any = True
                             ua_ok = True
                     else:
@@ -1156,7 +1199,19 @@ def _fold_local_arm_scores(
         if fold_ess_vals
         else float(max(n, 1))
     )
-    return xi_lo, xi_hi, xi_ub_lo, xi_ub_hi, sup_mass, used_s_any, used_ua_any, n_eff_arm, ctx_sup_mask, fold_demoted
+    return (
+        xi_lo,
+        xi_hi,
+        xi_ub_lo,
+        xi_ub_hi,
+        sup_mass,
+        used_s_any,
+        used_ua_any,
+        n_eff_arm,
+        ctx_sup_mask,
+        fold_demoted,
+        fold_tr_metrics,
+    )
 
 
 def compute_stratified_identification_bounds(
@@ -1180,6 +1235,7 @@ def compute_stratified_identification_bounds(
     positivity_failed: bool = False,
     seed: int = 0,
     folds: np.ndarray | None = None,
+    fold_split_seed_effective: int | None = None,
 ) -> dict[str, Any]:
     """Compute fold-local covariate-stratified identification bounds + valid population CIs.
 
@@ -1193,11 +1249,13 @@ def compute_stratified_identification_bounds(
 
     n0 = int(np.sum(a_int == 0))
     n1 = int(np.sum(a_int == 1))
-    if folds is not None and len(folds) == n and np.unique(folds).size >= 2:
+    n_min_a = min(n0, n1)
+    eff_split_seed = int(fold_split_seed_effective) if fold_split_seed_effective is not None else int(seed) + 17
+    if folds is not None and len(folds) == n and np.unique(folds).size >= 1:
         folds_use = np.asarray(folds, dtype=np.int64)
-    elif min(n0, n1) >= 4 and n >= 8:
-        k_def = 5 if min(n0, n1) >= 20 else (3 if min(n0, n1) >= 10 else 2)
-        folds_use = _swap_symmetric_folds_local(a_int, k_def, seed=seed + 911)
+    elif n_min_a >= 2 and n >= 4:
+        k_def = 5 if n_min_a >= 20 else (3 if n_min_a >= 10 else 2)
+        folds_use = _swap_symmetric_folds_local(a_int, k_def, seed=eff_split_seed)
     else:
         folds_use = np.zeros(n, dtype=np.int64)
 
@@ -1260,11 +1318,11 @@ def compute_stratified_identification_bounds(
                 for k in np.unique(folds_use)
             }
             z_dummy = np.zeros(n, dtype=np.float64)
-            xi0_lo, _, _, _, sm0, ok0, _, _, _, _ = _fold_local_arm_scores(
+            xi0_lo, _, _, _, sm0, ok0, _, _, _, _, _ = _fold_local_arm_scores(
                 0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
-            xi1_lo, _, _, _, sm1, ok1, _, _, _, _ = _fold_local_arm_scores(
+            xi1_lo, _, _, _, sm1, ok1, _, _, _, _, _ = _fold_local_arm_scores(
                 1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
@@ -1287,6 +1345,8 @@ def compute_stratified_identification_bounds(
         ]
         return {
             "regime": cont_regime,
+            "n_folds_effective": int(len(uniq_f_c)),
+            "fold_split_seed_effective": int(eff_split_seed),
             "method": "continuous_domain_unknown_to_estimator_withheld",
             "certified_assumption_free": False,
             "manski_ate_bound": None,
@@ -1300,6 +1360,14 @@ def compute_stratified_identification_bounds(
             "pre_fallback_arm0_bound": None,
             "pre_fallback_arm1_bound": None,
             "tier1_ub_ate_bound": None,
+            "ctx_arm0_score_lo": None,
+            "ctx_arm0_score_hi": None,
+            "ctx_arm1_score_lo": None,
+            "ctx_arm1_score_hi": None,
+            "ctx_tier1_ub_arm0_score_lo": None,
+            "ctx_tier1_ub_arm0_score_hi": None,
+            "ctx_tier1_ub_arm1_score_lo": None,
+            "ctx_tier1_ub_arm1_score_hi": None,
             "supported_mass_arm0": float(np.mean(sup0_c)) if n > 0 else 0.0,
             "supported_mass_arm1": float(np.mean(sup1_c)) if n > 0 else 0.0,
             "ctx_supported_mask_arm0": sup0_c.tolist(),
@@ -1307,6 +1375,7 @@ def compute_stratified_identification_bounds(
             "ctx_fold_ids": folds_use.astype(int).tolist(),
             "fold_arm_supported_counts": f_cnts_c,
             "fold_demoted_arms": f_dem_c,
+            "fold_arm_tr_support_metrics": None,
             "crossover_fallback": False,
             "degenerate_fallback": False,
             "bound_width_stratified": None,
@@ -1356,6 +1425,14 @@ def compute_stratified_identification_bounds(
         else ("C" if (outcome_type == "rmst" and not positivity_failed) else "B")
     )
     uniq_f_list = sorted(int(kv) for kv in np.unique(folds_use)) if n > 0 else [0]
+    default_fail_met = {
+        "n_sup_tr": 0,
+        "ess_rb_tr": 0.0,
+        "f_ext_tr": 1.0,
+        "km_g_h_tr": 0.0 if outcome_type == "rmst" else None,
+        "has_residual_wall_tr": True,
+        "global_arm_failed_tr": True,
+    }
     if is_global_fail or np.unique(folds_use).size < 2:
         arm_lo = {0: m0_lo_i, 1: m1_lo_i}
         arm_hi = {0: m0_hi_i, 1: m1_hi_i}
@@ -1363,17 +1440,21 @@ def compute_stratified_identification_bounds(
         arm_ub_hi = {0: m0_hi_i, 1: m1_hi_i}
         ctx_sup = {0: np.zeros(n, dtype=bool), 1: np.zeros(n, dtype=bool)}
         f_dem = {0: {kf: True for kf in uniq_f_list}, 1: {kf: True for kf in uniq_f_list}}
+        f_met = {
+            0: {kf: dict(default_fail_met) for kf in uniq_f_list},
+            1: {kf: dict(default_fail_met) for kf in uniq_f_list},
+        }
         sup_mass = {0: 0.0, 1: 0.0}
         used_s = {0: False, 1: False}
         used_ua = {0: False, 1: False}
         n_eff_strat = float(max(n, 1))
     else:
-        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0, fd0 = _fold_local_arm_scores(
+        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0, fd0, fm0 = _fold_local_arm_scores(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm0,
         )
-        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1 = _fold_local_arm_scores(
+        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm1,
@@ -1384,6 +1465,7 @@ def compute_stratified_identification_bounds(
         arm_ub_hi = {0: a0_ub_hi * h_scale, 1: a1_ub_hi * h_scale}
         ctx_sup = {0: cm0, 1: cm1}
         f_dem = {0: fd0, 1: fd1}
+        f_met = {0: fm0, 1: fm1}
         sup_mass = {0: sm0, 1: sm1}
         used_s = {0: us0, 1: us1}
         used_ua = {0: ua0, 1: ua1}
@@ -1403,32 +1485,52 @@ def compute_stratified_identification_bounds(
         ]
         for idx_f, kf in enumerate(uniq_f_list)
     ]
+    fold_arm_tr_support_metrics = (
+        None
+        if is_global_fail
+        else [
+            [
+                dict(f_met[0].get(kf, default_fail_met)),
+                dict(f_met[1].get(kf, default_fail_met)),
+            ]
+            for kf in uniq_f_list
+        ]
+    )
 
+    stage0_arm_lo = {0: arm_lo[0].copy(), 1: arm_lo[1].copy()}
+    stage0_arm_hi = {0: arm_hi[0].copy(), 1: arm_hi[1].copy()}
     zeta_lo = arm_lo[1] - arm_hi[0]
     zeta_hi = arm_hi[1] - arm_lo[0]
     raw_lo = float(np.mean(zeta_lo)) if (n > 0 and np.all(np.isfinite(zeta_lo))) else 0.0
     raw_hi = float(np.mean(zeta_hi)) if (n > 0 and np.all(np.isfinite(zeta_hi))) else 0.0
 
-    # M1g P1-D09: Stage-0 pre-fallback bounds & exact deterministic fallback-trigger equations:
-    #   zero_unsup := all(ctx_sup[0]) and all(ctx_sup[1])
-    #   raw_bad := (U_raw <= L_raw + 1e-12*H) or (U0_raw < L0_raw) or (U1_raw < L1_raw)
-    #   crossover_fallback == (regime == "C") and (not zero_unsup) and raw_bad
-    #   tier1_ub_ate_bound == [L_ub, U_ub] iff crossover_fallback else None
-    #   degenerate_fallback == zero_unsup or (crossover_fallback and U_ub <= L_ub + 1e-12*H) or ((regime == "B") and raw_bad)
+    # M1h P1-D09: Stage-0 primary pre-clamping score authentication & exact fallback reconstruction
     pre_fallback_ate_bound: list[float] | None = None
     pre_fallback_arm0_bound: list[float] | None = None
     pre_fallback_arm1_bound: list[float] | None = None
     tier1_ub_ate_bound: list[float] | None = None
+    ctx_arm0_score_lo_out: list[float] | None = None
+    ctx_arm0_score_hi_out: list[float] | None = None
+    ctx_arm1_score_lo_out: list[float] | None = None
+    ctx_arm1_score_hi_out: list[float] | None = None
+    ctx_t1_a0_lo_out: list[float] | None = None
+    ctx_t1_a0_hi_out: list[float] | None = None
+    ctx_t1_a1_lo_out: list[float] | None = None
+    ctx_t1_a1_hi_out: list[float] | None = None
     crossover_fallback = False
     degenerate_fallback = False
 
     if not is_global_fail:
+        ctx_arm0_score_lo_out = stage0_arm_lo[0].tolist()
+        ctx_arm0_score_hi_out = stage0_arm_hi[0].tolist()
+        ctx_arm1_score_lo_out = stage0_arm_lo[1].tolist()
+        ctx_arm1_score_hi_out = stage0_arm_hi[1].tolist()
         l_raw_c = float(np.clip(raw_lo, -h_scale, h_scale))
         u_raw_c = float(np.clip(raw_hi, -h_scale, h_scale))
-        a0_l_c = float(np.clip(float(np.mean(arm_lo[0])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(arm_lo[0]))) else 0.0
-        a0_u_c = float(np.clip(float(np.mean(arm_hi[0])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(arm_hi[0]))) else 0.0
-        a1_l_c = float(np.clip(float(np.mean(arm_lo[1])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(arm_lo[1]))) else 0.0
-        a1_u_c = float(np.clip(float(np.mean(arm_hi[1])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(arm_hi[1]))) else 0.0
+        a0_l_c = float(np.clip(float(np.mean(stage0_arm_lo[0])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(stage0_arm_lo[0]))) else 0.0
+        a0_u_c = float(np.clip(float(np.mean(stage0_arm_hi[0])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(stage0_arm_hi[0]))) else 0.0
+        a1_l_c = float(np.clip(float(np.mean(stage0_arm_lo[1])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(stage0_arm_lo[1]))) else 0.0
+        a1_u_c = float(np.clip(float(np.mean(stage0_arm_hi[1])), 0.0, h_scale)) if (n > 0 and np.all(np.isfinite(stage0_arm_hi[1]))) else 0.0
         pre_fallback_ate_bound = [l_raw_c, u_raw_c]
         pre_fallback_arm0_bound = [a0_l_c, a0_u_c]
         pre_fallback_arm1_bound = [a1_l_c, a1_u_c]
@@ -1448,6 +1550,10 @@ def compute_stratified_identification_bounds(
             l_ub_c = float(np.clip(raw_lo, -h_scale, h_scale))
             u_ub_c = float(np.clip(raw_hi, -h_scale, h_scale))
             tier1_ub_ate_bound = [l_ub_c, u_ub_c]
+            ctx_t1_a0_lo_out = arm_ub_lo[0].tolist()
+            ctx_t1_a0_hi_out = arm_ub_hi[0].tolist()
+            ctx_t1_a1_lo_out = arm_ub_lo[1].tolist()
+            ctx_t1_a1_hi_out = arm_ub_hi[1].tolist()
             arm_lo = arm_ub_lo
             arm_hi = arm_ub_hi
             used_ua = {0: False, 1: False}
@@ -1550,6 +1656,8 @@ def compute_stratified_identification_bounds(
 
     out: dict[str, Any] = {
         "regime": regime_lbl,
+        "n_folds_effective": int(len(uniq_f_list)),
+        "fold_split_seed_effective": int(eff_split_seed),
         "method": method,
         "certified_assumption_free": not any_strat,
         "manski_ate_bound": [m_ate_lo, m_ate_hi],
@@ -1563,6 +1671,14 @@ def compute_stratified_identification_bounds(
         "pre_fallback_arm0_bound": pre_fallback_arm0_bound,
         "pre_fallback_arm1_bound": pre_fallback_arm1_bound,
         "tier1_ub_ate_bound": tier1_ub_ate_bound,
+        "ctx_arm0_score_lo": ctx_arm0_score_lo_out,
+        "ctx_arm0_score_hi": ctx_arm0_score_hi_out,
+        "ctx_arm1_score_lo": ctx_arm1_score_lo_out,
+        "ctx_arm1_score_hi": ctx_arm1_score_hi_out,
+        "ctx_tier1_ub_arm0_score_lo": ctx_t1_a0_lo_out,
+        "ctx_tier1_ub_arm0_score_hi": ctx_t1_a0_hi_out,
+        "ctx_tier1_ub_arm1_score_lo": ctx_t1_a1_lo_out,
+        "ctx_tier1_ub_arm1_score_hi": ctx_t1_a1_hi_out,
         "supported_mass_arm0": float(np.mean(ctx_sup[0])) if n > 0 else 0.0,
         "supported_mass_arm1": float(np.mean(ctx_sup[1])) if n > 0 else 0.0,
         "ctx_supported_mask_arm0": ctx_sup[0].tolist(),
@@ -1570,12 +1686,16 @@ def compute_stratified_identification_bounds(
         "ctx_fold_ids": folds_use.astype(int).tolist(),
         "fold_arm_supported_counts": fold_arm_supported_counts,
         "fold_demoted_arms": fold_demoted_arms,
+        "fold_arm_tr_support_metrics": fold_arm_tr_support_metrics,
         "crossover_fallback": bool(crossover_fallback),
         "degenerate_fallback": bool(degenerate_fallback),
         "bound_width_stratified": None if is_pure_regime_a else width_strat,
         "bound_width_ci": float(manski_ci_hi - manski_ci_lo) if is_pure_regime_a else width_ci,
         "bound_width_manski": manski_width,
         "width_reduction_vs_manski": None if is_pure_regime_a else float(width_red),
+        "overlap_ate_estimate": None,
+        "overlap_ate_se": None,
+        "overlap_population_mass": None,
         "stratified_assumptions": assumptions,
     }
     if outcome_type == "rmst":

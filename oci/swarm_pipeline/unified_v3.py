@@ -13794,6 +13794,19 @@ class _OutsideInCausalPipelineBase:
                             "ctx_mu0_proj": None,
                             "ctx_mu1_proj": None,
                             "ctx_ate_coherence_err": None,
+                            "balance_max_smd": None,
+                            "propensity_clip_rate": None,
+                            "mil_active": False,
+                            "mil_inner_folds": None,
+                            "mil_encoder_weights_sha256": None,
+                            "mil_encoder_tokenizer_sha256": None,
+                            "mil_weight_summary": None,
+                            "capture_state_shift": {
+                                "unseen_modality_capture_query_mask": [False] * n_q,
+                                "unseen_joint_pattern_query_mask": [False] * n_q,
+                                "any_unseen_query_capture_state": False,
+                                "cohort_shift_warning": False,
+                            },
                         }
                         if feasibility_extra is not None
                         else {}
@@ -14019,6 +14032,18 @@ class _OutsideInCausalPipelineBase:
             q_struct_fu["ctx_mu0_proj"] = None
             q_struct_fu["ctx_mu1_proj"] = None
             q_struct_fu["ctx_ate_coherence_err"] = None
+            q_struct_fu["balance_max_smd"] = None
+            q_struct_fu["mil_active"] = False
+            q_struct_fu["mil_inner_folds"] = None
+            q_struct_fu["mil_encoder_weights_sha256"] = None
+            q_struct_fu["mil_encoder_tokenizer_sha256"] = None
+            q_struct_fu["mil_weight_summary"] = None
+            q_struct_fu["capture_state_shift"] = {
+                "unseen_modality_capture_query_mask": [False] * n_q,
+                "unseen_joint_pattern_query_mask": [False] * n_q,
+                "any_unseen_query_capture_state": False,
+                "cohort_shift_warning": False,
+            }
             if bool(support_diag.get("marginal_failed", False)):
                 q_struct_fu["query_structural_supported"] = [False] * n_q
             else:
@@ -14240,6 +14265,7 @@ class _OutsideInCausalPipelineBase:
                     positivity_failed=False,
                     seed=seed,
                     folds=folds_pf,
+                    fold_split_seed_effective=int(seed) + 17,
                 )
             if use_feas_gates:
                 from .feasibility import build_feasibility_extra, compute_shape_diagnostics
@@ -14490,6 +14516,7 @@ class _OutsideInCausalPipelineBase:
                         positivity_failed=False,
                         seed=seed,
                         folds=folds,
+                        fold_split_seed_effective=int(seed) + 17,
                     )
                 if use_feas_gates:
                     from .feasibility import build_feasibility_extra, compute_shape_diagnostics
@@ -16140,6 +16167,22 @@ class _OutsideInCausalPipelineBase:
                             skill_arms.append(1.0 - mse_a / v_null)
                 out_oof_skill = float(np.mean(skill_arms)) if skill_arms else 0.0
                 has_r_pf = bool(np.all(np.isfinite(alpha0_oof)) and np.all(np.isfinite(alpha1_oof)))
+                raw_smd_pf = bal_diag_precomputed.get("balance_max_smd_all")
+                smd_pf_num = (
+                    float(raw_smd_pf)
+                    if isinstance(raw_smd_pf, (int, float, np.integer, np.floating))
+                    and not isinstance(raw_smd_pf, (bool, np.bool_))
+                    and math.isfinite(float(raw_smd_pf))
+                    else None
+                )
+                raw_mmd_pf = bal_diag_precomputed.get("balance_rbf_mmd2_z")
+                mmd_pf_num = (
+                    float(raw_mmd_pf)
+                    if isinstance(raw_mmd_pf, (int, float, np.integer, np.floating))
+                    and not isinstance(raw_mmd_pf, (bool, np.bool_))
+                    and math.isfinite(float(raw_mmd_pf))
+                    else 0.0
+                )
                 postfit_feas = evaluate_postfit_ate_feasibility(
                     a_int=a_int,
                     outcome_type=ot,
@@ -16152,8 +16195,8 @@ class _OutsideInCausalPipelineBase:
                     wide_screen_reduced=wide_reduced_maj,
                     prop_auroc=pos_auroc,
                     clip_rate=clip_rate_pos,
-                    max_smd=float(bal_diag_precomputed.get("balance_max_smd_all", 0.0)),
-                    rbf_mmd2_z=float(bal_diag_precomputed.get("balance_rbf_mmd2_z", 0.0)),
+                    max_smd=0.0 if smd_pf_num is None else smd_pf_num,
+                    rbf_mmd2_z=mmd_pf_num,
                     outcome_oof_skill=out_oof_skill,
                     t_norm_ctx=t_norm_ctx,
                     ev_ctx=ev_ctx,
@@ -16272,6 +16315,7 @@ class _OutsideInCausalPipelineBase:
                             positivity_failed=positivity_failed,
                             seed=seed,
                             folds=folds,
+                            fold_split_seed_effective=int(seed) + 17,
                         )
                     )
                 else:
@@ -16307,6 +16351,18 @@ class _OutsideInCausalPipelineBase:
                     feas_ex_pos["ctx_mu0_proj"] = None
                     feas_ex_pos["ctx_mu1_proj"] = None
                     feas_ex_pos["ctx_ate_coherence_err"] = None
+                    feas_ex_pos["balance_max_smd"] = smd_pf_num
+                    feas_ex_pos["mil_active"] = False
+                    feas_ex_pos["mil_inner_folds"] = None
+                    feas_ex_pos["mil_encoder_weights_sha256"] = None
+                    feas_ex_pos["mil_encoder_tokenizer_sha256"] = None
+                    feas_ex_pos["mil_weight_summary"] = None
+                    feas_ex_pos["capture_state_shift"] = {
+                        "unseen_modality_capture_query_mask": [False] * n_q,
+                        "unseen_joint_pattern_query_mask": [False] * n_q,
+                        "any_unseen_query_capture_state": False,
+                        "cohort_shift_warning": False,
+                    }
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -16530,8 +16586,15 @@ class _OutsideInCausalPipelineBase:
             u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
         )
         collapsed_flat_cate = False
-        # M1f §2.5 (#820): Context-only degenerate-flat-CATE S2 self-enforcement (exact 0.0 batch indep!)
-        if use_feas_gates and alpha_star > 0.0 and float(np.ptp(tau_ctx_proj * out_scale)) <= 1e-7 * ctx_outcome_scale_ref:
+        # M1h §2.5 (P0-F01 / P1-D09): Context-only degenerate-flat-CATE S2 self-enforcement
+        ctx_arm_mag_pre = max(
+            float(np.max(np.abs(mu0_ctx_proj * out_scale))),
+            float(np.max(np.abs(mu1_ctx_proj * out_scale))),
+            ctx_outcome_scale_ref,
+            1e-12,
+        )
+        s3_ctx_ptp_floor = max(1e-7 * ctx_outcome_scale_ref, 1e-12 * ctx_arm_mag_pre)
+        if use_feas_gates and alpha_star > 0.0 and float(np.ptp((mu1_ctx_proj - mu0_ctx_proj) * out_scale)) <= s3_ctx_ptp_floor:
             alpha_star = 0.0
             collapsed_flat_cate = True
             u0_ctx_sel, u1_ctx_sel = deployed_oof[0.0]
@@ -16800,6 +16863,25 @@ class _OutsideInCausalPipelineBase:
             feas_rel_extra["ctx_mu0_proj"] = ctx_mu0_scaled.tolist()
             feas_rel_extra["ctx_mu1_proj"] = ctx_mu1_scaled.tolist()
             feas_rel_extra["ctx_ate_coherence_err"] = ctx_ate_coherence_err
+            raw_smd_rel = bal_diag.get("balance_max_smd_all")
+            feas_rel_extra["balance_max_smd"] = (
+                float(raw_smd_rel)
+                if isinstance(raw_smd_rel, (int, float, np.integer, np.floating))
+                and not isinstance(raw_smd_rel, (bool, np.bool_))
+                and math.isfinite(float(raw_smd_rel))
+                else None
+            )
+            feas_rel_extra["mil_active"] = bool(v33_extra.get("neural_mil_active", False))
+            feas_rel_extra["mil_inner_folds"] = v33_extra.get("neural_mil_inner_folds")
+            feas_rel_extra["mil_encoder_weights_sha256"] = v33_extra.get("neural_mil_weights_sha256")
+            feas_rel_extra["mil_encoder_tokenizer_sha256"] = v33_extra.get("neural_mil_tokenizer_sha256")
+            feas_rel_extra["mil_weight_summary"] = None
+            feas_rel_extra["capture_state_shift"] = {
+                "unseen_modality_capture_query_mask": [False] * n_q,
+                "unseen_joint_pattern_query_mask": [False] * n_q,
+                "any_unseen_query_capture_state": False,
+                "cohort_shift_warning": False,
+            }
             q_pos_ok = np.ones(n_q, dtype=bool)
             q_pos_raw = pos_diag_extra.get("query_positivity_supported")
             if q_pos_raw is not None and len(q_pos_raw) == n_q:
