@@ -9002,8 +9002,16 @@ def _select_deployed_rule_oof(
         no_spread = float(np.std(change)) <= 1e-9
         if no_spread or (groups and all(float(np.std(change[g])) <= 1e-9 for g in groups)):
             diag["alpha_scores"][str(alpha)] = {
-                "mean_diff": 0.0, "z_improv": 0.0, "accepted": False,
+                "mean_diff": 0.0,
+                "se_diff": None,
+                "z_improv": 0.0,
+                "arms_ok": None,
+                "accepted": False,
                 "skip_reason": "constant_change" if no_spread else "fold_offsets_only",
+                "orth_rloss_mean_diff": None,
+                "orth_rloss_se_diff": None,
+                "orth_rloss_z_improv": None,
+                "orth_rloss_ok": None,
             }
             oof_loss_by_alpha.append(l0_mean_out)
             oof_r_loss_gain_by_alpha.append(0.0)
@@ -9057,26 +9065,22 @@ def _select_deployed_rule_oof(
         elif arms_ok and orth_ok and mean_diff < 0.0 and alpha_within_cap:
             candidates_ok.append((mean_diff, float(alpha)))
         score_rec: dict[str, Any] = {
-            "mean_diff": mean_diff,
-            "se_diff": se_diff,
-            "z_improv": z_improv,
-            "arms_ok": arms_ok,
-            "accepted": gate_hit,
+            "mean_diff": float(mean_diff),
+            "se_diff": float(se_diff),
+            "z_improv": float(z_improv),
+            "arms_ok": bool(arms_ok),
+            "accepted": bool(gate_hit),
+            "skip_reason": None,
+            "orth_rloss_mean_diff": float(orth_mean_diff) if use_orth else None,
+            "orth_rloss_se_diff": float(orth_se_diff) if use_orth else None,
+            "orth_rloss_z_improv": float(orth_z_improv) if use_orth else None,
+            "orth_rloss_ok": bool(orth_ok) if use_orth else None,
         }
-        if use_orth:
-            score_rec.update(
-                {
-                    "orth_rloss_mean_diff": orth_mean_diff,
-                    "orth_rloss_se_diff": orth_se_diff,
-                    "orth_rloss_z_improv": orth_z_improv,
-                    "orth_rloss_ok": orth_ok,
-                }
-            )
         if scaled:
             # Retain the historical diagnostics in squared outcome units.
             for key in ("mean_diff", "se_diff", "orth_rloss_mean_diff", "orth_rloss_se_diff"):
-                if key in score_rec:
-                    score_rec[key] *= unit * unit
+                if score_rec.get(key) is not None:
+                    score_rec[key] = float(score_rec[key]) * unit * unit
         diag["alpha_scores"][str(alpha)] = score_rec
         oof_loss_by_alpha.append(float(np.mean(la)) * scale_loss_out)
         oof_r_loss_gain_by_alpha.append(float(-orth_mean_diff) * scale_loss_out if use_orth else 0.0)
@@ -9084,7 +9088,9 @@ def _select_deployed_rule_oof(
     # Once heterogeneity passes the outer-OOF gate, choose the arms-ok alpha minimizing OOF risk
     best_alpha = min(candidates_ok, key=lambda t: t[0])[1] if (any_gate_passed and candidates_ok) else 0.0
     diag["alpha_grid"] = alpha_grid_list
+    diag["selected_alpha_pre_collapse"] = float(best_alpha)
     diag["selected_alpha"] = float(best_alpha)
+    diag["collapsed_to_s2"] = False
     diag["oof_loss_by_alpha"] = oof_loss_by_alpha
     diag["oof_r_loss_gain_by_alpha"] = oof_r_loss_gain_by_alpha
     diag["opened"] = bool(best_alpha > 0.0)
@@ -16550,7 +16556,9 @@ class _OutsideInCausalPipelineBase:
                     "require_orthogonal_rloss": bool(self._v34_hardened),
                     "alpha_scores": {},
                     "alpha_grid": [float(a) for a in alpha_grid_use],
+                    "selected_alpha_pre_collapse": 0.0,
                     "selected_alpha": 0.0,
+                    "collapsed_to_s2": False,
                     "oof_loss_by_alpha": [0.0 for _ in alpha_grid_use],
                     "oof_r_loss_gain_by_alpha": [0.0 for _ in alpha_grid_use],
                     "opened": False,
@@ -16664,10 +16672,13 @@ class _OutsideInCausalPipelineBase:
         # M1i §2.5 (P0-F01 / P1-D09): Translation-invariant centered-dispersion S2/S3 opening check
         # separated strictly from float64 arm-subtraction coherence!
         if use_feas_gates and alpha_star > 0.0 and float(np.ptp(tau_ctx_proj * out_scale)) <= 1e-7 * ctx_outcome_scale_ref:
+            alpha_pre_col = float(alpha_star)
             alpha_star = 0.0
             collapsed_flat_cate = True
             if isinstance(select_diag, dict):
+                select_diag["selected_alpha_pre_collapse"] = alpha_pre_col
                 select_diag["selected_alpha"] = 0.0
+                select_diag["collapsed_to_s2"] = True
                 select_diag["opened"] = False
             u0_ctx_sel, u1_ctx_sel = deployed_oof[0.0]
             u0_q_sel = np.mean(deployed_qf[0.0][0], axis=0)
