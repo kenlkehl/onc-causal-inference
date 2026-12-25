@@ -1,0 +1,80 @@
+Round 8 independent synthetic truth audit
+Manifest SHA-256 6a739636a65ad0be922a2172ff3a9f898bcc6c37d36c3ffa1af17d858701124f
+Population values, rounded for display. Fractions use the full census.
+z is the one-direction design signal. Undefined values are marked NA.
+
+winter_window   cells=90   e=[0.02200000, 0.78000000]
+  treated=0.415002221   m0=0.341130500   m1=0.341130500   ate=0.000000000   cate_sd=0.000000000
+  randomized_sd=0.474089107   naive_bias=-0.162183601   kappa=0.321795481
+  EIF variance=2.693289587   SE=0.051285140   z=0.000000000
+
+home_register   cells=24   e=[0.16000000, 0.79000000]   min G=0.04810000
+  treated=0.468328000   m0=234.906199416   m1=234.906199416   ate=0.000000000   cate_sd=0.000000000
+  randomized_sd=130.643420406   naive_bias=-31.732661078   kappa=0.849190560
+  EIF variance=142856.514552572   SE=11.811363807   z=0.000000000
+
+daily_function   cells=18   e=[0.09500000, 0.83500000]
+  treated=0.493271680   m0=39.876576000   m1=39.876576000   ate=0.000000000   cate_sd=0.000000000
+  randomized_sd=8.734152549   naive_bias=-5.582231206   kappa=0.726953193
+  EIF variance=172.994610915   SE=0.411023174   z=0.000000000
+
+knee_course   cells=18   e=[0.15500000, 0.73000000]
+  treated=0.524796000   m0=44.794600000   m1=45.686251200   ate=0.891651200   cate_sd=5.549599433
+  randomized_sd=7.218870588   naive_bias=-2.220277437   kappa=0.867155477
+  EIF variance=146.438201581   SE=0.378161416   z=13.160768461
+  effect RMSE without sign, retaining magnitude = 4.929764997
+
+sugar_chart   cells=270   e=[0.10442827, 0.83999310]
+  treated=0.400400144   m0=0.488370000   m1=0.489190000   ate=0.000820000   cate_sd=0.319561360
+  randomized_sd=0.499874096   naive_bias=-0.001909208   kappa=0.680034280
+  EIF variance=1.427419143   SE=0.037335827   z=8.465227687
+
+clinic_link   cells=396   e=[0.05166667, 0.92666667]
+  treated=0.448945026   m0=18.256777524   m1=17.817427025   ate=-0.439350499   cate_sd=3.459692814
+  randomized_sd=5.850501132   naive_bias=2.781570153   kappa=0.840666199
+  EIF variance=61.341750951   SE=0.244753046   z=9.260380571
+
+balance_training   cells=18   e=[0.08500000, 0.73500000]   min G=0.50700000
+  treated=0.502118000   m0=192.063747488   m1=191.559724230   ate=-0.504023257   cate_sd=105.784708730
+  randomized_sd=138.196242696   naive_bias=-8.933023104   kappa=0.785949463
+  EIF variance=104961.767510832   SE=10.124313611   z=9.720369152
+  effect RMSE without sign, retaining magnitude = 100.010109207
+
+knee_margin   cells=18   e=[0.15500000, 0.73000000]
+  treated=0.524796000   m0=44.794600000   m1=45.466036800   ate=0.671436800   cate_sd=0.492303175
+  randomized_sd=8.151141370   naive_bias=-3.087907730   kappa=0.867155477
+  EIF variance=115.882510132   SE=0.336402309   z=1.471994146
+  effect RMSE without sign, retaining magnitude = 0.437317863
+
+winter_policy   cells=90   e=[0.00000000, 0.78000000]
+  treated=0.410919114   m0=0.341130500   m1=0.254123822   ate=-0.087006678   cate_sd=0.070281499
+  randomized_sd=0.457214648   naive_bias=-0.178114921   kappa=0.000000000
+  EIF variance=inf   SE=inf   z=NA
+  gap mass=0.185595765170   compatible ATE=[-0.202825266720, -0.017229501551]
+  mask error without the last coordinate = 0.148304743
+
+home_transfer   cells=24   e=[0.16000000, 0.79000000]   min G=0.00000000
+  treated=0.468328000   m0=234.906199416   m1=245.478165507   ate=10.571966091   cate_sd=15.613397766
+  randomized_sd=129.428292695   naive_bias=-27.395826037   kappa=0.849190560
+  EIF variance=inf   SE=inf   z=NA
+  gap mass=0.339212885000   compatible ATE=[-27.209532548445, 33.759824414793]
+  mask error without the last coordinate = 0.210787115
+
+primary_events   cells=1692   e=[0.12000000, 0.89000000]
+  treated=0.391936773   m0=0.321394737   m1=0.321394737   ate=0.000000000   cate_sd=0.000000000
+  randomized_sd=0.467011949   naive_bias=0.099744889   kappa=0.842265174
+  EIF variance=0.861059076   SE=0.028997897   z=0.000000000
+
+primary_score   cells=1692   e=[0.12000000, 0.89000000]
+  treated=0.391936773   m0=41.040430278   m1=42.369683841   ate=1.329253563   cate_sd=3.909094897
+  randomized_sd=8.791158111   naive_bias=3.531750755   kappa=0.842265174
+  EIF variance=164.715505766   SE=0.401067309   z=8.997956368
+
+PASS   4350 census rows and 8700 arm distributions
+PASS   two chart fixtures per census row, reordering, ties and capture boundaries
+PASS   changing assignment, outcome, follow-up and ID streams preserves baselines
+PASS   1016 distinct stream starts and all 96 studies
+PASS   98,304 context and 24,576 query records decoded from factual data
+PASS   assignments, responses, follow-up, masks, truth arrays, metadata and references
+PASS   96 reverse-order replays, all factual digests and truth fields matched
+PASS   manifest unchanged after generation
