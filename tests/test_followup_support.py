@@ -260,7 +260,7 @@ def test_nonconvergence_skips_the_whole_candidate(monkeypatch):
     assert r.diagnostics["fallback_reason"] == "skipped_nonconverged_arm_landmarks"
 
 
-def test_observed_tail_keeps_a_warning_without_triggering_withholding():
+def test_observed_tail_keeps_an_advisory_only():
     s = _joint_fixture()
     t = s.Y_ctx.copy()
     t[np.flatnonzero(t < 1.0)[0]] = 1.0
@@ -269,7 +269,17 @@ def test_observed_tail_keeps_a_warning_without_triggering_withholding():
     peak = screen.diagnostics["strongest_warning_by_arm"]["arm1"]
     assert peak["interior_n_resolved_after_landmark"] == 1
     assert not peak["withhold"]
-    assert not screen.hits and screen.warning.any()
+    assert not screen.hits and not screen.warning.any()
+    assert screen.diagnostics["query_advisory"] == [
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert screen.diagnostics["n_advisory_queries"] == 2
+    assert screen.diagnostics["n_warning_queries"] == 0
     d = uv._check_conditional_rmst_support_and_bounds(
         None,
         s.A_ctx,
@@ -281,6 +291,9 @@ def test_observed_tail_keeps_a_warning_without_triggering_withholding():
     )
     assert not d["support_failed"]
     assert d["followup_unsupported_query_mask"] == screen.warning.tolist()
+    assert (
+        d["followup_support"]["query_advisory"] == screen.diagnostics["query_advisory"]
+    )
 
 
 def test_held_out_status_cannot_change_own_fold_scores():

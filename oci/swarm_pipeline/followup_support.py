@@ -1,9 +1,9 @@
 """Conditional withdrawal-timing screen for RMST follow-up.
 
-The subgroup learner sees only coarse status at each fixed landmark. Conditional
-on those statuses, test the still-unseen times of the withdrawals in one selected
-subgroup per arm and landmark. A rejection is evidence against a smooth reference
-hazard. It cannot establish a structural zero in follow-up probability.
+The subgroup learner sees only coarse status at each fixed landmark. For
+continuous times, test the timing conditional on that status. For tied
+withdrawals, test for excess losses during a fixed visit interval in held-out
+patients. Neither test establishes a structural zero in follow-up probability.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit
-from scipy.stats import ksone
+from scipy.stats import hypergeom, ksone
 
 from .observed_variation import observed_variation
 from .phrase_factors import fit_sentence_factors, sentence_set
@@ -24,6 +24,9 @@ from .schema import FactualStudy
 # Cover the interior of [0, H] at the existing 32-bin RMST resolution.
 _LANDMARKS = tuple(i / 32 for i in range(1, 32))
 _MULTIPLICITY = 2 * len(_LANDMARKS)
+# Two grid steps cover one full bin before a visit falling between landmarks.
+_VISIT_WINDOW = 2 / 32
+_MAX_LEVELS = 8
 _ALPHA = 0.05
 # Retain the existing V3.5 absolute support, near-exhaustion and impact scales.
 _MIN_COUNT = 12
@@ -47,10 +50,13 @@ class _Fold:
     x_query: np.ndarray
     n_factors: int
     missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...]
+    unknown_manual: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
 
 
 def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
     """Group queries with identical missing axes once for all landmarks."""
+    if not missing.any():
+        return ()
     patterns, inverse = np.unique(missing, axis=0, return_inverse=True)
     return tuple(
         (mask, np.flatnonzero(inverse == j))
@@ -60,22 +66,54 @@ def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray],
 
 
 def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
-    """Training location and scale. Preserve missingness distinct from zero."""
+    """Return the training-fitted manual predictors."""
+    return _manual_design(x, train)[0]
+
+
+def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fit numeric scales, discrete levels and missing indicators on training rows.
+
+    Use a symmetric ridge penalty on all indicators of a repeated, low-cardinality
+    column. A single contrast suffices for two levels. A new level has no fitted
+    effect, so return a mask for query sensitivity as well as the neutral code.
+    """
     obs = np.isfinite(x)
     present = obs[train]
     count = present.sum(axis=0)
-    mean = np.where(present, x[train], 0.0).sum(axis=0) / np.maximum(count, 1)
-    centered = np.where(obs, x - mean, 0.0)
-    centered = centered[:, observed_variation(x[train])]
+    blocks = []
+    unknown = []
+    for j in np.flatnonzero(observed_variation(x[train])):
+        col = x[:, j]
+        fitted = col[train[present[:, j]]]
+        levels, first = np.unique(fitted, return_index=True)
+        if len(levels) <= _MAX_LEVELS and len(levels) < len(fitted):
+            levels = levels[np.argsort(first)]
+            seen = np.isin(col, levels)
+            if len(levels) == 2:
+                levels = levels[1:]
+            values = col[:, None] == levels
+            mean = values[train].sum(axis=0) / len(fitted)
+            block = np.where(seen[:, None], values - mean, 0.0)
+        else:
+            seen = obs[:, j]
+            block = np.where(seen, col - fitted.mean(), 0.0)[:, None]
+        # Missingness observed during training has its own fitted indicator.
+        unseen = ~seen & (obs[:, j] | (count[j] == len(train)))
+        blocks.append(block)
+        unknown.append(np.broadcast_to(unseen[:, None], block.shape))
     missing = (count > 0) & (count < len(train))
     if np.any(missing):
-        centered = np.column_stack(
-            (centered, obs[:, missing] - count[missing] / len(train))
-        )
+        blocks.append(obs[:, missing] - count[missing] / len(train))
+        unknown.append(np.zeros_like(blocks[-1], dtype=bool))
+    if not blocks:
+        return np.empty((len(x), 0)), np.empty((len(x), 0), dtype=bool)
+    centered = np.column_stack(blocks)
     scale = np.sqrt(np.mean(np.square(centered[train]), axis=0))
     varying = np.isfinite(scale) & (scale > 0)
-    result: np.ndarray = np.clip(centered[:, varying] / scale[varying], -5.0, 5.0)
-    return result
+    # Stable summation order for the optimizer, even under column permutations.
+    order = sorted(np.flatnonzero(varying), key=lambda j: centered[train, j].tobytes())
+    result: np.ndarray = np.clip(centered[:, order] / scale[order], -5.0, 5.0)
+    return result, np.column_stack(unknown)[:, order]
 
 
 def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
@@ -91,7 +129,7 @@ def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
     for k in np.unique(folds):
         train = np.flatnonzero(folds != k)
         valid = np.flatnonzero(folds == k)
-        z = _structured(x, train)
+        z, unknown = _manual_design(x, train)
         zt, zv, zq = z[train], z[valid], z[n:]
         missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         p = 0
@@ -111,7 +149,18 @@ def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
                 missing = ~known[len(valid) :]
                 zq = np.column_stack((zq, np.where(missing, 0.0, fe[len(valid) :])))
                 missing_groups = _missing_groups(missing)
-        result.append(_Fold(train, valid, zt, zv, zq, p, missing_groups))
+        result.append(
+            _Fold(
+                train,
+                valid,
+                zt,
+                zv,
+                zq,
+                p,
+                missing_groups,
+                _missing_groups(unknown[n:]),
+            )
+        )
     return result
 
 
@@ -147,9 +196,9 @@ def _scores(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Learn from coarse status only. Deaths are neither class.
 
-    Keep the observed query contributions fixed. Bracket the sum over missing
-    text axes by its empirical range on that fold's training rows, including
-    zero. The resulting scores measure sensitivity to the missing topics.
+    Keep observed query contributions fixed. Bracket the sum over unknown
+    manual axes and the sum over missing text axes separately by their training
+    ranges, including zero. These are sensitivity calculations.
     """
     p = np.zeros(len(withdrawn))
     lower = np.zeros(len(data[0].x_query))
@@ -162,6 +211,11 @@ def _scores(
         # Fixed summation order makes the singleton and batched query equal.
         q = np.einsum("ij,j->i", f.x_query, b[1:], optimize=False) + b[0]
         lo, hi = q.copy(), q.copy()
+        for missing, rows in f.unknown_manual:
+            d = len(missing)
+            contributions = f.x_train[:, :d] @ (b[1 : d + 1] * missing)
+            lo[rows] += min(0.0, float(contributions.min()))
+            hi[rows] += max(0.0, float(contributions.max()))
         for missing, rows in f.missing_groups:
             contributions = f.x_train[:, -f.n_factors :] @ (b[-f.n_factors :] * missing)
             lo[rows] += min(0.0, float(contributions.min()))
@@ -210,9 +264,53 @@ def _timing_p(times: np.ndarray, landmark: float) -> float:
     """
     if not len(times):
         return 1.0
-    z = np.sort(times / landmark) ** 4
+    ratios = np.sort(times / landmark)
+    if np.any(np.diff(ratios) <= 1e-12):
+        raise ValueError("The continuous timing reference requires untied times")
+    z = ratios**4
     d = float(np.max(z - np.arange(len(z)) / len(z)))
     return float(ksone.sf(d, len(z)))
+
+
+def _visit_p(
+    data: list[_Fold],
+    scores: np.ndarray,
+    cut: float,
+    new_losses: np.ndarray,
+    observed: np.ndarray,
+) -> tuple[float, list[float]]:
+    """Test enrichment of withdrawals in a fixed interval, allowing visit ties.
+
+    In a held-out fold, condition on training data, covariates and the set of
+    patients either withdrawing in the interval or observed past its end.
+    Under exchangeability of the two labels given their totals, the upper
+    hypergeometric tail is exact for a fixed score prefix. The global cut can
+    use validation labels, so pay for *every* eligible prefix in that fold.
+
+    Require evidence in a strict majority of folds. For the r-th smallest
+    adjusted p among K folds, P(p_(r) <= t) <= K t / r by Markov's inequality.
+    This permits overlap of the training sets. Uninformative folds count as 1.
+    """
+    eligible = new_losses | observed
+    tails = []
+    for fold in data:
+        rows = fold.valid[eligible[fold.valid]]
+        s = scores[rows]
+        n_cuts = len(np.unique(s[s >= 0.5]))
+        inside = s >= cut
+        losses = new_losses[rows]
+        if not inside.any() or inside.all() or not losses.any() or losses.all():
+            tails.append(1.0)
+            continue
+        p = hypergeom.sf(
+            int((inside & losses).sum()) - 1,
+            len(rows),
+            int(losses.sum()),
+            int(inside.sum()),
+        )
+        tails.append(min(1.0, n_cuts * float(p)))
+    required = len(data) // 2 + 1
+    return min(1.0, len(data) * sorted(tails)[required - 1] / required), tails
 
 
 def screen_followup_support(
@@ -228,8 +326,10 @@ def screen_followup_support(
     t = np.clip(t_norm, 0.0, 1.0)
     t[t >= 1.0 - 1e-12] = 1.0
     censored = (event == 0) & (t < 1.0)
+    tied = bool(np.any(np.diff(np.sort(t[censored])) <= 1e-12))
     warning = np.zeros(study.n_q, dtype=bool)
     definite = np.zeros_like(warning)
+    advisory = np.zeros_like(warning)
     diag: dict[str, Any] = {
         "active": False,
         "fallback_reason": None,
@@ -239,9 +339,16 @@ def screen_followup_support(
         "n_timing_tests": 0,
         "family_size": _MULTIPLICITY,
         "alpha": _ALPHA,
-        "calibration": "continuous_independent_timing_smooth_shape_4_reference",
-        "withdrawal_ties": len(np.unique(t[censored])) < int(censored.sum()),
+        "calibration": (
+            "held_out_visit_enrichment_exchangeable_labels"
+            if tied
+            else "continuous_independent_timing_smooth_shape_4_reference"
+        ),
+        "withdrawal_ties": tied,
         "query_ambiguous": warning.tolist(),
+        "query_localized": warning.tolist(),
+        "query_advisory": warning.tolist(),
+        "n_advisory_queries": 0,
         "n_warning_queries": 0,
         "n_warning_landmarks": 0,
         "n_hits": 0,
@@ -259,7 +366,10 @@ def screen_followup_support(
         return result
     unfamiliar = np.zeros_like(warning)
     partial = np.zeros_like(warning)
+    unfamiliar_manual = np.zeros_like(warning)
     for f in data:
+        for _, rows in f.unknown_manual:
+            unfamiliar_manual[rows] = True
         for missing, rows in f.missing_groups:
             if missing.all():
                 unfamiliar[rows] = True
@@ -267,14 +377,14 @@ def screen_followup_support(
                 partial[rows] = True
     diag["n_queries_unfamiliar_any_fold"] = int(unfamiliar.sum())
     diag["n_queries_partial_axes_any_fold"] = int(partial.sum())
+    diag["n_queries_unknown_manual_any_fold"] = int(unfamiliar_manual.sum())
 
     for arm in (0, 1):
         ma = a == arm
         n_arm = int(ma.sum())
         strongest = None
         for fraction in _LANDMARKS:
-            # Treat numerical ties at the boundary consistently. No grouping by
-            # *other* subjects' precise times before the conditional timing test.
+            # Keep precise withdrawal times out of the subgroup learner.
             v = fraction + 1e-12
             withdrawn = ma & (t <= v) & censored
             observed = ma & (t > v)
@@ -291,12 +401,35 @@ def screen_followup_support(
                 continue
             group = p >= cut
             cell = group & ma
-            p_adj = min(1.0, _MULTIPLICITY * _timing_p(t[group & withdrawn], v))
+            mass = float(group.mean())
+            evidence: dict[str, Any] = {}
+            if tied:
+                # With scheduled visits, a jump in the empirical CDF alone is
+                # uninformative. Look for a local excess over same-arm peers.
+                start = fraction - _VISIT_WINDOW
+                recent = withdrawn if start <= 0 else withdrawn & (t > start + 1e-12)
+                n_recent = int((recent & group).sum())
+                impact = mass * float(np.mean(recent[cell] * (1.0 - t[cell])))
+                raw, tails = _visit_p(data, p, cut, recent, observed)
+                evidence = {
+                    "timing_test": "held_out_visit_enrichment",
+                    "visit_start_fraction": max(0.0, start),
+                    "n_visit_withdrawals": n_recent,
+                    "visit_impact_fraction": impact,
+                    "visit_fold_p_after_cut_search": tails,
+                    "visit_folds_required": len(data) // 2 + 1,
+                }
+                sufficient = n_recent >= _MIN_COUNT and impact >= _MIN_IMPACT
+            else:
+                raw = _timing_p(t[group & withdrawn], v)
+                evidence = {"timing_test": "continuous_shape_4_ks"}
+                sufficient = True
+            p_adj = min(1.0, _MULTIPLICITY * raw)
             diag["n_timing_tests"] += 1
             g = km_censor_survival_at(t[cell], event[cell], fraction)
             width = float(np.mean(censored[cell] * (1.0 - t[cell])))
-            mass = float(group.mean())
             summary = {
+                **evidence,
                 "arm": arm,
                 "landmark_fraction": fraction,
                 "score_cut": cut,
@@ -309,21 +442,24 @@ def screen_followup_support(
             best = diag["best_by_arm"][f"arm{arm}"]
             if best is None or p_adj < best["adjusted_timing_p"]:
                 diag["best_by_arm"][f"arm{arm}"] = summary
-            if p_adj >= _ALPHA or g >= _G_FLOOR or mass * width < _MIN_IMPACT:
+            if (
+                not sufficient
+                or p_adj >= _ALPHA
+                or g >= _G_FLOOR
+                or mass * width < _MIN_IMPACT
+            ):
                 continue
             diag["n_warning_landmarks"] += 1
-            warning |= upper >= cut
-            definite |= lower >= cut
 
             # Do not keep searching other overlapping landmarks for a smaller
             # set of survivors. Choose the strongest timing evidence per arm,
             # with the first (earliest) landmark breaking an exact tie.
             if strongest is None or p_adj < strongest[0]["adjusted_timing_p"]:
-                strongest = summary, group, p, withdrawn, observed
+                strongest = summary, group, p, withdrawn, observed, lower, upper
 
         if strongest is None:
             continue
-        summary, group, p, withdrawn, observed = strongest
+        summary, group, p, withdrawn, observed, lower, upper = strongest
         cell = group & ma
         # Corroborate the loss in the higher-risk half, away from the score
         # boundary. One person cannot supply an empirical tail variance. A
@@ -345,8 +481,14 @@ def screen_followup_support(
             "withhold": withhold,
         }
         diag["strongest_warning_by_arm"][f"arm{arm}"] = corroboration
+        # Only the retained subgroup can localize warnings. A rejected
+        # proposal remains auditable without changing the V3.5 support mask.
+        possible = upper >= summary["score_cut"]
         if not withhold:
+            advisory |= possible
             continue
+        warning |= possible
+        definite |= lower >= summary["score_cut"]
 
         # The raw bounded-outcome width is a materiality diagnostic. Never
         # substitute these score-defined groups into identification bounds.
@@ -388,6 +530,10 @@ def screen_followup_support(
         diag["fallback_reason"] = "skipped_nonconverged_arm_landmarks"
     elif not diag["active"]:
         diag["fallback_reason"] = "no_eligible_arm_landmarks"
+    advisory &= ~warning
+    diag["query_advisory"] = advisory.tolist()
+    diag["n_advisory_queries"] = int(advisory.sum())
+    diag["query_localized"] = definite.tolist()
     diag["query_ambiguous"] = (warning & ~definite).tolist()
     diag["n_warning_queries"] = int(warning.sum())
     diag["n_hits"] = len(result.hits)
