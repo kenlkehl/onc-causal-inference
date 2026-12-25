@@ -36,20 +36,23 @@ CLI usage (CPU-only, single-threaded BLAS):
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
 import math
 import os
-from pathlib import Path
 import time
-from typing import Any, Literal, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import parse_qsl
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from benchmarks.swarm_bench_v1.baselines import BASELINE_REGISTRY, get_baseline
@@ -67,6 +70,7 @@ from benchmarks.swarm_bench_v1.schema import (
     PatientNote,
 )
 from oci.longitudinal.note_types import classify_note_title, note_title
+from oci.swarm_pipeline.schema import PatientEncounter
 from oci.tabular_pfn.preprocessing import TabularPreprocessor
 
 SWARM_REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -106,6 +110,21 @@ _VITAL_KEYS: tuple[str, ...] = (
     "respirations_per_min",
     "spo2_pct",
 )
+
+_HISTORY_FEEDS = ("notes", "labs", "vitals", "pros", "encounters")
+_TIME_FIELDS = {"day_from_index", "available_day_from_index", "delta_years"}
+_CODE_SYSTEMS = {"icd10cm", "cpt"}
+# Projecting a parent list with PyArrow also reads *all* its children. Check
+# these names against the footer before reading any history values.
+_RECORD_FIELDS = {
+    "encounters": _TIME_FIELDS | {"setting", *_CODE_SYSTEMS},
+    "notes": _TIME_FIELDS | {"text", "note_type", "event_type", "title", "note_title"},
+    "labs": _TIME_FIELDS | {"panel", "results"},
+    "results": {"component", "unit", "value"},
+    "vitals": _TIME_FIELDS | set(_VITAL_KEYS),
+    "pros": _TIME_FIELDS | {"instrument", "recall_days", "responses"},
+    "responses": {"symptom", "attribute", "score"},
+}
 
 # Tail clipping ONLY for EIF variance denominator when external unclipped logistic
 # generators draw rare extreme logit tails (raw prop_q is preserved untouched).
@@ -494,37 +513,164 @@ def _classify_note_type_safe(text: str) -> str:
         return "clinical_other"
 
 
+def _check_record_fields(name: str, keys: Sequence[str]) -> None:
+    names = set(keys)
+    if len(keys) != len(names) or not names <= _RECORD_FIELDS[name]:
+        _assert_no_oracle_columns(keys, name)
+        raise ValueError(f"Unexpected or duplicate nested field in {name}")
+
+
+def _check_projected_type(name: str, dtype: pa.DataType) -> None:
+    """Reject hidden fields, including timing aliases, before decoding the column."""
+    if pa.types.is_null(dtype):
+        return  # all-null column, including unobserved encounter feeds
+    if name in _RECORD_FIELDS or name in _CODE_SYSTEMS:
+        if not (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        ):
+            raise ValueError(f"Expected a list for {name}")
+        item = dtype.value_type
+        if pa.types.is_null(item):
+            return  # a list of null type can encode an observed empty feed
+        if name in _CODE_SYSTEMS:
+            if pa.types.is_dictionary(item):
+                item = item.value_type
+            if not (pa.types.is_string(item) or pa.types.is_large_string(item)):
+                raise ValueError(f"Expected string codes for {name}")
+            return
+        if not pa.types.is_struct(item):
+            raise ValueError(f"Expected {name} records")
+        _check_record_fields(name, [child.name for child in item])
+        for child in item:
+            _check_projected_type(child.name, child.type)
+        return
+    if pa.types.is_dictionary(dtype):
+        dtype = dtype.value_type
+    if pa.types.is_nested(dtype):
+        raise ValueError(f"Expected scalar field {name}")
+
+
+def _check_projection(schema: pa.Schema, columns: Sequence[str], context: str) -> None:
+    _assert_no_oracle_columns(columns, context)
+    for name in columns:
+        if schema.get_field_index(name) < 0:
+            raise ValueError(f"Missing or duplicate {name} column in {context}")
+        _check_projected_type(name, schema.field(name).type)
+
+
+def _records(raw: Any, name: str) -> Iterator[Mapping[str, Any]]:
+    if raw is None:
+        return
+    if type(raw) not in (list, tuple):
+        raise ValueError(f"Expected a list of {name} records")
+    for item in raw:
+        if type(item) is not dict:
+            raise ValueError(f"Invalid {name} record")
+        _check_record_fields(name, list(item))
+        for key, value in item.items():
+            if (
+                key not in _RECORD_FIELDS
+                and key not in _CODE_SYSTEMS
+                and isinstance(value, (Mapping, list, tuple))
+            ):
+                raise ValueError(f"Expected scalar field {name}.{key}")
+        yield item
+
+
+def _time_number(raw: Any, field: str) -> float:
+    if isinstance(raw, np.generic) and raw.dtype.kind in "iuf":
+        raw = raw.item()
+    if type(raw) not in (int, float):  # excludes booleans and numeric strings
+        raise ValueError(f"Expected numeric {field}")
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"Invalid {field}") from exc
+    if not math.isfinite(value) or value != raw:
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def _timed_events(
+    raw: Any, name: str
+) -> Iterator[tuple[Mapping[str, Any], float, float | None]]:
+    """Validate even empty notes and panels before filtering unavailable measurements."""
+    previous = None
+    has_gap = out_of_order = False
+    for item in _records(raw, name):
+        day = _time_number(item.get("day_from_index"), f"{name}.day_from_index")
+        if day > 0:
+            raise ValueError(f"Post-index day_from_index in {name}")
+        available = item.get("available_day_from_index")
+        if available is not None:
+            available = _time_number(available, f"{name}.available_day_from_index")
+            if not day <= available <= 0:
+                raise ValueError(f"Invalid available_day_from_index in {name}")
+        # OCI delta_years is the gap since the preceding visible event in this feed.
+        # Unordered events are fine when the feed declares no such gaps.
+        if previous is not None and day < previous:
+            out_of_order = True
+        gap = item.get("delta_years")
+        if gap is not None:
+            has_gap = True
+            years = _time_number(gap, f"{name}.delta_years")
+            if (
+                previous is None
+                or years < 0
+                or not math.isclose(years * 365.25, day - previous, rel_tol=0., abs_tol=1e-4)
+            ):
+                raise ValueError(f"Invalid delta_years in {name}")
+        if has_gap and out_of_order:
+            raise ValueError(f"Unordered {name} with delta_years")
+        previous = day
+        yield item, day, available
+
+
+def _code_tuple(codes: Any, system: str) -> tuple[str, ...] | None:
+    if codes is None:
+        return None
+    if type(codes) not in (list, tuple):
+        raise ValueError(f"Expected a list of {system} codes")
+    return tuple(codes)  # PatientEncounter validates every string without coercion.
+
+
+def _encounters(raw: Any) -> tuple[PatientEncounter, ...] | None:
+    if raw is None:
+        return None
+    return tuple(
+        PatientEncounter(
+            day=day,
+            available_day=available,
+            setting=item.get("setting"),
+            icd10cm=_code_tuple(item.get("icd10cm"), "icd10cm"),
+            cpt=_code_tuple(item.get("cpt"), "cpt"),
+        )
+        for item, day, available in _timed_events(raw, "encounters")
+    )
+
+
 def _row_to_patient_history(
     notes_raw: Any,
     labs_raw: Any,
     vitals_raw: Any,
     pros_raw: Any,
+    encounters_raw: Any = None,
 ) -> PatientHistory:
     """Convert one OCI 5-modality EHR row into a validated pre-index ``PatientHistory``."""
     notes_out: list[PatientNote] = []
-    for item in notes_raw or ():
-        if not isinstance(item, Mapping):
-            continue
+    for item, day, _ in _timed_events(notes_raw, "notes"):
         text = str(item.get("text") or "").strip()
         if not text:
             continue
-        day = float(item.get("day_from_index", 0.0))
-        if not math.isfinite(day) or day > 0.0:
-            raise ValueError(f"Post-index note detected in external cohort: day={day}")
         ntype = item.get("note_type") or item.get("event_type") or _classify_note_type_safe(text)
         notes_out.append(PatientNote(day=day, note_type=str(ntype), text=text))
     notes_out.sort(key=lambda nt: nt.day)
 
     labs_map: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for panel_ev in labs_raw or ():
-        if not isinstance(panel_ev, Mapping):
-            continue
-        day = float(panel_ev.get("day_from_index", 0.0))
-        if not math.isfinite(day) or day > 0.0:
-            raise ValueError(f"Post-index lab event detected: day={day}")
-        for res in panel_ev.get("results") or ():
-            if not isinstance(res, Mapping):
-                continue
+    for panel_ev, day, _ in _timed_events(labs_raw, "labs"):
+        for res in _records(panel_ev.get("results"), "results"):
             comp = res.get("component")
             val = res.get("value")
             if comp is None or val is None:
@@ -534,12 +680,7 @@ def _row_to_patient_history(
                 labs_map[str(comp).strip().lower()].append((day, fval))
 
     vitals_map: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for v_ev in vitals_raw or ():
-        if not isinstance(v_ev, Mapping):
-            continue
-        day = float(v_ev.get("day_from_index", 0.0))
-        if not math.isfinite(day) or day > 0.0:
-            raise ValueError(f"Post-index vital event detected: day={day}")
+    for v_ev, day, _ in _timed_events(vitals_raw, "vitals"):
         for k in _VITAL_KEYS:
             val = v_ev.get(k)
             if val is None:
@@ -549,15 +690,8 @@ def _row_to_patient_history(
                 vitals_map[k].append((day, fval))
 
     pros_map: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for p_ev in pros_raw or ():
-        if not isinstance(p_ev, Mapping):
-            continue
-        day = float(p_ev.get("day_from_index", 0.0))
-        if not math.isfinite(day) or day > 0.0:
-            raise ValueError(f"Post-index PRO event detected: day={day}")
-        for resp in p_ev.get("responses") or ():
-            if not isinstance(resp, Mapping):
-                continue
+    for p_ev, day, _ in _timed_events(pros_raw, "pros"):
+        for resp in _records(p_ev.get("responses"), "responses"):
             sym = resp.get("symptom")
             attr = resp.get("attribute")
             score = resp.get("score")
@@ -573,15 +707,16 @@ def _row_to_patient_history(
         labs={k: tuple(sorted(v, key=lambda kv: kv[0])) for k, v in sorted(labs_map.items())},
         vitals={k: tuple(sorted(v, key=lambda kv: kv[0])) for k, v in sorted(vitals_map.items())},
         pros={k: tuple(sorted(v, key=lambda kv: kv[0])) for k, v in sorted(pros_map.items())},
+        encounters=_encounters(encounters_raw),
     )
 
 
-def _clinical_text_to_history(clinical_text: str, note_separator: str) -> PatientHistory:
-    """Split a chronologically ordered multi-note narrative string into pre-index notes."""
+def _clinical_text_to_history(
+    clinical_text: str, note_separator: str, encounters_raw: Any = None
+) -> PatientHistory:
+    """Use legacy 14-day ordinal spacing for an attested pre-index narrative only."""
     raw = str(clinical_text or "")
     parts = [p.strip() for p in raw.split(note_separator) if p.strip()]
-    if not parts:
-        return PatientHistory(notes=())
     n_parts = len(parts)
     notes = tuple(
         PatientNote(
@@ -591,7 +726,7 @@ def _clinical_text_to_history(clinical_text: str, note_separator: str) -> Patien
         )
         for idx, chunk in enumerate(parts)
     )
-    return PatientHistory(notes=notes)
+    return PatientHistory(notes=notes, encounters=_encounters(encounters_raw))
 
 
 def _select_continuous_cohort_slice(
@@ -624,76 +759,114 @@ def _select_heldout_episode_ids(
 # STAGE 1: STRICT FACTUAL-ONLY LOADER (ZERO ORACLE COLUMNS LOADED)
 # ---------------------------------------------------------------------------
 
+
+def _history_columns(schema: pa.Schema) -> list[str]:
+    columns = [name for name in _HISTORY_FEEDS if name in schema.names]
+    if not columns:
+        raise ValueError("No recognized history columns")
+    return columns
+
+
+def _histories(table: pa.Table) -> tuple[PatientHistory, ...]:
+    return tuple(
+        _row_to_patient_history(*(row.get(name) for name in _HISTORY_FEEDS))
+        for row in table.to_pylist()
+    )
+
+
+def _read_split_parquet(
+    spec: ExternalCohortSpec, schema: pa.Schema, columns: list[str]
+) -> tuple[pa.Table, pa.Table, pa.Table]:
+    """Use file-order row numbers for both baseline rows and context-only labels."""
+    labels = ["treatment_indicator", "outcome_indicator"]
+    _check_projection(schema, [*columns, *labels], spec.study_id)
+    baseline = pq.read_table(spec.path, columns=columns)
+    ctx, query = _split_indices(
+        baseline.num_rows, spec.n_ctx, spec.n_q, int(spec.extra["split_seed"])
+    )
+    # Arrow may scan shared row groups, but returns only the requested context
+    # labels. No query treatment or outcome array is handed to Python.
+    ctx_labels = ds.dataset(spec.path, format="parquet").take(ctx, columns=labels)
+    return baseline.take(ctx), baseline.take(query), ctx_labels
+
+
+def _read_patients(
+    path: Path, schema: pa.Schema, columns: list[str], ids: list[str]
+) -> pa.Table:
+    """Filter before gathering, then restore episode order with a one-to-one join."""
+    projection = ["patient_id", *columns]
+    _check_projection(schema, projection, path.name)
+    keys = (
+        [int(pid) for pid in ids]
+        if pa.types.is_integer(schema.field("patient_id").type)
+        else ids
+    )
+    table = pq.read_table(
+        path, columns=projection, filters=[("patient_id", "in", keys)]
+    )
+    positions = {str(pid): i for i, pid in enumerate(table["patient_id"].to_pylist())}
+    if (
+        len(positions) != table.num_rows
+        or set(positions) != set(ids)
+        or len(positions) != len(ids)
+    ):
+        raise ValueError(f"Missing or duplicate patient_id in {path.name} or episode")
+    return table.select(columns).take([positions[pid] for pid in ids])
+
+
 def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
     """Load strictly factual inputs for one external OCI cohort (zero oracle access)."""
     assert_safe_visible_path(spec.path)
 
     if spec.source in ("llm_eval", "llm_complex"):
-        cols = [
-            "notes",
-            "labs",
-            "vitals",
-            "pros",
-            "treatment_indicator",
-            "outcome_indicator",
-        ]
-        _assert_no_oracle_columns(cols, spec.study_id)
-        tbl = pq.read_table(spec.path, columns=cols)
-        n_total = tbl.num_rows
-        ctx_idx, q_idx = _split_indices(n_total, spec.n_ctx, spec.n_q, int(spec.extra["split_seed"]))
-
-        A_all = tbl["treatment_indicator"].to_numpy(zero_copy_only=False).astype(np.int64)
-        Y_all = tbl["outcome_indicator"].to_numpy(zero_copy_only=False).astype(np.float64)
-        notes_col = tbl["notes"].to_pylist()
-        labs_col = tbl["labs"].to_pylist()
-        vitals_col = tbl["vitals"].to_pylist()
-        pros_col = tbl["pros"].to_pylist()
-
-        histories_ctx = tuple(
-            _row_to_patient_history(notes_col[i], labs_col[i], vitals_col[i], pros_col[i])
-            for i in ctx_idx
-        )
-        histories_q = tuple(
-            _row_to_patient_history(notes_col[i], labs_col[i], vitals_col[i], pros_col[i])
-            for i in q_idx
-        )
+        schema = pq.read_schema(spec.path)
+        ctx, query, labels = _read_split_parquet(spec, schema, _history_columns(schema))
         study = FactualStudy(
             study_id=spec.study_id,
             outcome_type="binary",
             modality="longitudinal_text_only",
-            A_ctx=A_all[ctx_idx],
-            Y_ctx=Y_all[ctx_idx],
-            n_q=len(q_idx),
-            histories_ctx=histories_ctx,
-            histories_q=histories_q,
+            A_ctx=labels["treatment_indicator"].to_numpy(),
+            Y_ctx=labels["outcome_indicator"].to_numpy(),
+            n_q=query.num_rows,
+            histories_ctx=_histories(ctx),
+            histories_q=_histories(query),
         )
         study.validate()
         return study
 
     if spec.source == "example_multimodal":
-        pf = pq.ParquetFile(spec.path)
-        all_names = [f.name for f in pf.schema_arrow]
-        ex_cols = sorted(c for c in all_names if c.startswith("llm_extracted_"))
+        schema = pq.read_schema(spec.path)
+        ex_cols = sorted(c for c in schema.names if c.startswith("llm_extracted_"))
         if not ex_cols:
             raise ValueError(f"No llm_extracted_* columns found in {spec.path}")
-        cols = ["clinical_text", "treatment_indicator", "outcome_indicator", *ex_cols]
-        _assert_no_oracle_columns(cols, spec.study_id)
-        tbl = pq.read_table(spec.path, columns=cols)
-        n_total = tbl.num_rows
-        ctx_idx, q_idx = _split_indices(n_total, spec.n_ctx, spec.n_q, int(spec.extra["split_seed"]))
-
-        A_all = tbl["treatment_indicator"].to_numpy(zero_copy_only=False).astype(np.int64)
-        Y_all = tbl["outcome_indicator"].to_numpy(zero_copy_only=False).astype(np.float64)
-        texts = tbl["clinical_text"].to_pylist()
+        extracted = [c.removeprefix("llm_extracted_").lower() for c in ex_cols]
+        _assert_no_oracle_columns(extracted, spec.study_id)
+        if {"patient_id", "treatment_indicator", "outcome_indicator"}.intersection(
+            extracted
+        ):
+            raise RuntimeError(
+                "Blinding violation: identifier or label in extracted covariates"
+            )
+        hist_cols = ["clinical_text"]
+        if "encounters" in schema.names:
+            hist_cols.append("encounters")
+        ctx, query, labels = _read_split_parquet(spec, schema, [*hist_cols, *ex_cols])
         sep = str(spec.extra.get("note_separator", "\n\n<new_note>\n\n"))
 
-        histories_ctx = tuple(_clinical_text_to_history(texts[i], sep) for i in ctx_idx)
-        histories_q = tuple(_clinical_text_to_history(texts[i], sep) for i in q_idx)
+        def narrative_histories(table: pa.Table) -> tuple[PatientHistory, ...]:
+            return tuple(
+                _clinical_text_to_history(
+                    row["clinical_text"], sep, row.get("encounters")
+                )
+                for row in table.select(hist_cols).to_pylist()
+            )
 
         # Strictly context-only structured preprocessing (zero query leakage).
-        ctx_tab = tbl.select(ex_cols).take(ctx_idx.tolist())
-        q_tab = tbl.select(ex_cols).take(q_idx.tolist())
-        pre = TabularPreprocessor(keep_presence_only_columns=True, drop_reference_level=True)
+        ctx_tab = ctx.select(ex_cols)
+        q_tab = query.select(ex_cols)
+        pre = TabularPreprocessor(
+            keep_presence_only_columns=True, drop_reference_level=True
+        )
         pre.fit(ctx_tab, ex_cols)
         X_ctx, _ = pre.transform(ctx_tab)
         X_q, _ = pre.transform(q_tab)
@@ -702,14 +875,14 @@ def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
             study_id=spec.study_id,
             outcome_type="binary",
             modality="multimodal",
-            A_ctx=A_all[ctx_idx],
-            Y_ctx=Y_all[ctx_idx],
-            n_q=len(q_idx),
+            A_ctx=labels["treatment_indicator"].to_numpy(),
+            Y_ctx=labels["outcome_indicator"].to_numpy(),
+            n_q=query.num_rows,
             X_manual_ctx=np.asarray(X_ctx, dtype=np.float64),
             X_manual_q=np.asarray(X_q, dtype=np.float64),
             manual_feature_names=tuple(pre.feature_names),
-            histories_ctx=histories_ctx,
-            histories_q=histories_q,
+            histories_ctx=narrative_histories(ctx),
+            histories_q=narrative_histories(query),
         )
         study.validate()
         return study
@@ -721,49 +894,26 @@ def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
         if set(ctx_ids) & set(q_ids):
             raise RuntimeError(f"Context/query overlap in {spec.study_id}")
 
-        lbl_path = assert_safe_visible_path(corpus_dir / "labels" / f"{dgp}.parquet")
-        lbl_tbl = pq.read_table(lbl_path, columns=["patient_id", "treatment", "outcome"])
-        lbl_ids = [str(p) for p in lbl_tbl["patient_id"].to_pylist()]
-        lbl_t = lbl_tbl["treatment"].to_numpy(zero_copy_only=False).astype(np.int64)
-        lbl_y = lbl_tbl["outcome"].to_numpy(zero_copy_only=False).astype(np.float64)
-        id_to_ty = {pid: (int(t), float(y)) for pid, t, y in zip(lbl_ids, lbl_t, lbl_y, strict=True)}
-        A_ctx = np.array([id_to_ty[pid][0] for pid in ctx_ids], dtype=np.int64)
-        Y_ctx = np.array([id_to_ty[pid][1] for pid in ctx_ids], dtype=np.float64)
-
-        needed = list(set(ctx_ids) | set(q_ids))
-        pat_cols = ["patient_id", "notes", "labs", "vitals", "pros"]
-        _assert_no_oracle_columns(pat_cols, spec.study_id)
         pat_path = assert_safe_visible_path(corpus_dir / "patients.parquet")
-        pat_tbl = pq.read_table(
-            pat_path,
-            columns=pat_cols,
-            filters=[("patient_id", "in", needed)],
+        schema = pq.read_schema(pat_path)
+        patients = _read_patients(
+            pat_path, schema, _history_columns(schema), [*ctx_ids, *q_ids]
         )
-        pat_ids = [str(p) for p in pat_tbl["patient_id"].to_pylist()]
-        notes_col = pat_tbl["notes"].to_pylist()
-        labs_col = pat_tbl["labs"].to_pylist()
-        vitals_col = pat_tbl["vitals"].to_pylist()
-        pros_col = pat_tbl["pros"].to_pylist()
-        pid_to_idx = {pid: i for i, pid in enumerate(pat_ids)}
-
-        def _build_hist(pid: str) -> PatientHistory:
-            idx = pid_to_idx[pid]
-            return _row_to_patient_history(
-                notes_col[idx], labs_col[idx], vitals_col[idx], pros_col[idx]
-            )
-
-        histories_ctx = tuple(_build_hist(pid) for pid in ctx_ids)
-        histories_q = tuple(_build_hist(pid) for pid in q_ids)
+        lbl_path = assert_safe_visible_path(corpus_dir / "labels" / f"{dgp}.parquet")
+        labels = _read_patients(
+            lbl_path, pq.read_schema(lbl_path), ["treatment", "outcome"], ctx_ids
+        )
+        histories = _histories(patients)
 
         study = FactualStudy(
             study_id=spec.study_id,
             outcome_type="binary",
             modality="longitudinal_text_only",
-            A_ctx=A_ctx,
-            Y_ctx=Y_ctx,
+            A_ctx=labels["treatment"].to_numpy(),
+            Y_ctx=labels["outcome"].to_numpy(),
             n_q=len(q_ids),
-            histories_ctx=histories_ctx,
-            histories_q=histories_q,
+            histories_ctx=histories[: len(ctx_ids)],
+            histories_q=histories[len(ctx_ids) :],
         )
         study.validate()
         return study
@@ -775,7 +925,7 @@ def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
         tab_path = assert_safe_visible_path(spec.path / "tabular" / prog / f"{draw}.npz")
         data = np.load(tab_path, allow_pickle=False)
         X_ctx = np.asarray(data["X_pool"][start:stop], dtype=np.float64)
-        A_ctx = np.asarray(np.rint(data["t_pool"][start:stop]), dtype=np.int64)
+        A_ctx = data["t_pool"][start:stop]  # FactualStudy validates before casting.
         Y_ctx = np.asarray(data["y_pool"][start:stop], dtype=np.float64)
         X_q = np.asarray(data["X_query"], dtype=np.float64)
         p = int(X_ctx.shape[1])
@@ -801,9 +951,9 @@ def load_factual_study(spec: ExternalCohortSpec) -> FactualStudy:
         tab_path = assert_safe_visible_path(spec.path / "tabular" / prog / f"{draw}.npz")
         data = np.load(tab_path, allow_pickle=False)
         X_ctx = np.asarray(data["X_pool"][start:stop], dtype=np.float64)
-        A_ctx = np.asarray(np.rint(data["t_pool"][start:stop]), dtype=np.int64)
+        A_ctx = data["t_pool"][start:stop]
         T_obs_ctx = np.maximum(np.asarray(data["y_pool"][start:stop], dtype=np.float64), 0.0)
-        E_ctx = np.asarray(np.rint(data["event_pool"][start:stop]), dtype=np.int8)
+        E_ctx = data["event_pool"][start:stop]
         X_q = np.asarray(data["X_query"], dtype=np.float64)
         p = int(X_ctx.shape[1])
         study = FactualStudy(

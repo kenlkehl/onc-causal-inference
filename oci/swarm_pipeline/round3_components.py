@@ -969,7 +969,7 @@ def build_mkl_tensor_feature_dicts(
         return Kc_tt, Kc_evs
 
     struct_grams: dict[str, tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]]] = {}
-    for mnm in ("manual", "longitudinal_ts"):
+    for mnm in ("manual", "longitudinal_ts", "encounter"):
         if mnm in blocks_tr and blocks_tr[mnm].shape[1] > 0:
             ev_mats = [
                 (be[mnm] if (be is not None and mnm in be) else None)
@@ -1267,6 +1267,7 @@ def fit_calibrated_riesz_sl_arm(
     e_arm_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     eta_clip_by_fold: Mapping[int, float] | None = None,
     sub_calibration: Mapping[int, CalibrationFolds] | None = None,
+    feature_pair: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
     ind_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
     """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
@@ -1335,6 +1336,7 @@ def fit_calibrated_riesz_sl_arm(
         *,
         eta_clip: float,
         inner: CalibrationFolds | None = None,
+        parent: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         ns = int(len(t_s))
         a_lo = 1.0 + max(float(eta_clip), 1e-4)
@@ -1378,9 +1380,14 @@ def fit_calibrated_riesz_sl_arm(
             in_temp_s[s_iva] = _fit_tan_temp_anti_shrink(
                 eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=0.05, eta_clip=eta_fit, alpha_max=max_fit
             )
-            sc_s = marg_scores_fn(X_s[s_itr], t_s[s_itr]) if X_s.shape[1] > 0 else np.zeros(0, dtype=np.float64)
+            if feature_pair is not None:
+                rows, hold = (s_itr, s_iva) if parent is None else (parent[s_itr], parent[s_iva])
+                x_fit, x_eval = feature_pair(rows, hold)
+            else:
+                x_fit, x_eval = X_s[s_itr], X_s[s_iva]
+            sc_s = marg_scores_fn(x_fit, t_s[s_itr]) if x_fit.shape[1] > 0 else np.zeros(0, dtype=np.float64)
             Zl_t, Zl_v, Zn_t, Zn_v = _standardize_and_build_rkhs(
-                X_s[s_itr], X_s[s_iva], max_lin=24, max_rkhs=24, scores_tr=sc_s, canonical_keys_fn=canonical_keys_fn
+                x_fit, x_eval, max_lin=24, max_rkhs=24, scores_tr=sc_s, canonical_keys_fn=canonical_keys_fn
             )
             if has_s_sent and s_sent_tr is not None:
                 st_t, [st_v], _ = fit_transform_sentence_set_blocks(
@@ -1469,9 +1476,10 @@ def fit_calibrated_riesz_sl_arm(
         )
         s_tr_m = sent_tr.slice_rows(itr) if (has_sent and sent_tr is not None) else None
         s_va_m = sent_tr.slice_rows(iva) if (has_sent and sent_tr is not None) else None
+        x_fit, x_eval = feature_pair(itr, iva) if feature_pair is not None else (X_tr_xa[itr], X_tr_xa[iva])
         al_iva_m, _ = _fit_and_predict_split(
-            X_tr_xa[itr], X_tr_xa[iva], e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
-            eta_clip=eta_m, inner=inner,
+            x_fit, x_eval, e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
+            eta_clip=eta_m, inner=inner, parent=itr,
         )
         alpha_tr_in[iva] = al_iva_m
 
@@ -1877,7 +1885,7 @@ def run_oof_rmst_censor_support_proposals(
                     scores_q["pool_surv"][arm_v] += (-np.mean([np.log(v) for v in vals_q], axis=0)) / float(k_cf)
 
         # Clean concatenated matrices for L1 (w/ text_lexical) & LGB (compact + text_embed_set)
-        clean_keys = [k_b for k_b in ("manual", "longitudinal_ts", "text_numeric") if k_b in bf_tr.blocks and bf_tr.blocks[k_b].shape[1] > 0]
+        clean_keys = [k_b for k_b in ("manual", "longitudinal_ts", "encounter", "text_numeric") if k_b in bf_tr.blocks and bf_tr.blocks[k_b].shape[1] > 0]
         parts_lgb_tr = [bf_tr.blocks[k_b] for k_b in clean_keys] + ([tset_tr] if tset_tr.shape[1] > 0 else [])
         parts_lgb_va = [bf_va.blocks[k_b] for k_b in clean_keys] + ([tset_va] if tset_va.shape[1] > 0 else [])
         X_lgb_tr = np.hstack(parts_lgb_tr) if parts_lgb_tr else np.zeros((len(tr), 0), dtype=np.float64)
