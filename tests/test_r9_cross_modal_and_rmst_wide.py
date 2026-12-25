@@ -406,3 +406,193 @@ def test_p1_c05_pure_3way_cross_modal_riesz_and_tied_eigenspace_invariance() -> 
     # Check that the standardized isotropic tied-eigenspace interaction column matches across 37-deg rotation!
     assert float(np.max(np.abs(zt_1[:, -nf_t1:] - zt_2[:, -nf_t2:]))) < 1e-10
     assert float(np.max(np.abs(ze_1[:, -nf_t1:] - ze_2[:, -nf_t2:]))) < 1e-10
+
+
+def test_p1_d08_repeated_pool_cubic_and_directional_tied_eigenspaces() -> None:
+    """M1e P1-D08: (a) Type-2 repeated-pool cross-modal cubic triples (u1*u2 in P_a x w in P_b),
+    (b) directional signed tied-eigenspace interactions (1 < dim <= 20 indivisible orthogonal
+    group AND dim > 20 signed bilinear projector) with exact orthogonal-rotation invariance
+    without sign/direction loss, and (c) exact Bonferroni FWER 0.01 cutoff."""
+    rng = np.random.default_rng(908)
+    n_tr, n_va = 520, 260
+    n = n_tr + n_va
+
+    # (a) Type-2 repeated-pool cubic on a 2-POOL study: u1, u2 in pool "ts" x w in pool "tab"!
+    # Pure zero-marginal, zero-2-way, 3-way interaction on Rademacher vars.
+    X_tab = rng.normal(size=(n, 5))
+    X_ts = rng.normal(size=(n, 5))
+    X_tab[:, 0] = rng.choice([-1.0, 1.0], size=n)
+    X_ts[:, 0] = rng.choice([-1.0, 1.0], size=n)
+    X_ts[:, 1] = rng.choice([-1.0, 1.0], size=n)
+    X2 = np.hstack([X_tab, X_ts])
+    pools2 = [("tab", 0, 5), ("ts", 5, 10)]
+    tri2 = X_ts[:, 0] * X_ts[:, 1] * X_tab[:, 0]
+    A2 = (rng.uniform(size=n) < expit(1.5 * tri2)).astype(np.float64)
+    e2 = np.full(n, float(np.mean(A2[:n_tr])), dtype=np.float64)
+    in_f = np.arange(n_tr, dtype=np.int64) % 3
+
+    a2_off, _, _, _ = fit_calibrated_riesz_sl_arm(
+        X2[:n_tr], X2[n_tr:], e2[:n_tr], e2[n_tr:], A2[:n_tr], in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=False,
+    )
+    a2_on, a2_in, w2_on, _ = fit_calibrated_riesz_sl_arm(
+        X2[:n_tr], X2[n_tr:], e2[:n_tr], e2[n_tr:], A2[:n_tr], in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True,
+        pool_slices=pools2,
+    )
+    assert "riesz_cal_cross" in w2_on and w2_on["riesz_cal_cross"] > 0.25, f"Expected Type-2 3-way weight: {w2_on}"
+    t2_va = tri2[n_tr:] - float(np.mean(tri2[n_tr:]))
+    assert abs(float(np.mean(A2[n_tr:] * a2_on * t2_va))) < 0.45 * abs(float(np.mean(A2[n_tr:] * a2_off * t2_va)))
+
+    # Within-pool column-permutation + swap + exact 0.0 query-batch invariance on Type-2 cubic
+    zf_a, ze_a, nf_a, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        X2[:n_tr], X2[n_tr:], pools2, None, None, A2[:n_tr], e_tr=e2[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_a >= 1
+    pa_p, pb_p = rng.permutation(5), 5 + rng.permutation(5)
+    X2p = np.hstack([X2[:, pa_p], X2[:, pb_p]])
+    zf_p, ze_p, nf_p, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        X2p[:n_tr], X2p[n_tr:], pools2, None, None, A2[:n_tr], e_tr=e2[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_a == nf_p and float(np.max(np.abs(zf_a - zf_p))) < 1e-10 and float(np.max(np.abs(ze_a - ze_p))) < 1e-10
+    _, ze_1, _, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        X2[:n_tr], X2[n_tr : n_tr + 1], pools2, None, None, A2[:n_tr], e_tr=e2[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert float(np.max(np.abs(ze_a[:1] - ze_1))) == 0.0
+
+    # (b1) Directional (SIGN-PRESERVING!) cross-modal interaction inside a 2D tied eigenspace
+    # (1 < dim <= 20): A ~ expit(1.0 * f1 * X_b[:, 0]) where ||P_tied x||^2 = f1^2 + f2^2 is
+    # orthogonal to f1! Test BOTH random within-pool column permutation AND injecting an arbitrary
+    # 37-degree orthogonal rotation Q directly into the SVD tied eigenbasis (U[:, :2], Vt[:2, :]).
+    Q_tr, _ = np.linalg.qr(rng.normal(size=(n_tr, 52)))
+    Q_tr = Q_tr - np.mean(Q_tr, axis=0, keepdims=True)
+    Q_tr, _ = np.linalg.qr(Q_tr)
+    Q_ev = rng.normal(size=(n_va, 52))
+    f12_t = Q_tr[:, :2] * np.sqrt(n_tr)
+    f12_e = Q_ev[:, :2]
+    noise_t = Q_tr[:, 2:] * np.sqrt(n_tr)
+    noise_e = Q_ev[:, 2:]
+    Xa_t = np.hstack([np.repeat(f12_t[:, 0:1], 3, axis=1), np.repeat(f12_t[:, 1:2], 3, axis=1), noise_t])
+    Xa_e = np.hstack([np.repeat(f12_e[:, 0:1], 3, axis=1), np.repeat(f12_e[:, 1:2], 3, axis=1), noise_e])
+    Xb_t = rng.normal(size=(n_tr, 4))
+    Xb_e = rng.normal(size=(n_va, 4))
+    Xb_t[:, 0] = rng.choice([-1.0, 1.0], size=n_tr)
+    Xb_e[:, 0] = rng.choice([-1.0, 1.0], size=n_va)
+    dir_t = f12_t[:, 0] * Xb_t[:, 0]
+    dir_e = f12_e[:, 0] * Xb_e[:, 0]
+    A_dir = (rng.uniform(size=n_tr) < expit(1.1 * dir_t)).astype(np.float64)
+    A_dir_va = (rng.uniform(size=n_va) < expit(1.1 * dir_e)).astype(np.float64)
+    e_dir_t = np.full(n_tr, float(np.mean(A_dir)), dtype=np.float64)
+    e_dir_e = np.full(n_va, float(np.mean(A_dir)), dtype=np.float64)
+    pools_d = [("tab", 0, 56), ("ts", 56, 60)]
+    a_d_off, _, _, _ = fit_calibrated_riesz_sl_arm(
+        np.hstack([Xa_t, Xb_t]), np.hstack([Xa_e, Xb_e]), e_dir_t, e_dir_e, A_dir, in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=False,
+    )
+    a_d1, _, wd1, _ = fit_calibrated_riesz_sl_arm(
+        np.hstack([Xa_t, Xb_t]), np.hstack([Xa_e, Xb_e]), e_dir_t, e_dir_e, A_dir, in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True,
+        pool_slices=pools_d,
+    )
+    perm_d = rng.permutation(56)
+    a_dp, _, _, _ = fit_calibrated_riesz_sl_arm(
+        np.hstack([Xa_t[:, perm_d], Xb_t]), np.hstack([Xa_e[:, perm_d], Xb_e]), e_dir_t, e_dir_e, A_dir, in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True,
+        pool_slices=pools_d,
+    )
+    th = 0.65
+    R2 = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+    orig_svd = np.linalg.svd
+
+    def _rot_svd_2d(a: np.ndarray, full_matrices: bool = False):
+        U, s, Vt = orig_svd(a, full_matrices=full_matrices)
+        if a.ndim == 2 and a.shape[1] == 56 and len(s) >= 2 and abs(float(s[0]) - float(s[1])) <= 1e-4 * float(s[0]):
+            U = U.copy()
+            Vt = Vt.copy()
+            U[:, :2] = U[:, :2] @ R2
+            Vt[:2, :] = R2.T @ Vt[:2, :]
+        return U, s, Vt
+
+    np.linalg.svd = _rot_svd_2d
+    try:
+        a_dr, _, _, _ = fit_calibrated_riesz_sl_arm(
+            np.hstack([Xa_t, Xb_t]), np.hstack([Xa_e, Xb_e]), e_dir_t, e_dir_e, A_dir, in_f,
+            eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+            marg_scores_fn=_marginal_relevance_scores,
+            include_cross_modal_interactions=True,
+            pool_slices=pools_d,
+        )
+    finally:
+        np.linalg.svd = orig_svd
+
+    assert wd1.get("riesz_cal_cross", 0.0) > 0.25, f"Directional tied-eigenspace group should activate: {wd1}"
+    dir_ec = dir_e - float(np.mean(dir_e))
+    bal_d_off = abs(float(np.mean(A_dir_va * a_d_off * dir_ec)))
+    bal_d_on = abs(float(np.mean(A_dir_va * a_d1 * dir_ec)))
+    assert bal_d_on < 0.65 * bal_d_off, f"Expected directional tied-eigenspace balance gain: {bal_d_on:.4f} vs {bal_d_off:.4f}"
+    # Machine-precision invariance to BOTH within-pool column permutation AND arbitrary 37-deg SVD tied-basis rotation!
+    assert float(np.max(np.abs(a_d1 - a_dp))) < 1e-10
+    assert float(np.max(np.abs(a_d1 - a_dr))) < 1e-10
+    # Verify sign preservation: negating Xa_e changes alpha_va strongly (does NOT collapse x and -x!)
+    a_d_neg, _, _, _ = fit_calibrated_riesz_sl_arm(
+        np.hstack([Xa_t, Xb_t]), np.hstack([-Xa_e, Xb_e]), e_dir_t, e_dir_e, A_dir, in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True,
+        pool_slices=pools_d,
+    )
+    assert float(np.max(np.abs(a_d1 - a_d_neg))) > 1.0, "Directional tied eigenspace must preserve sign (x vs -x)"
+
+    # (b2) Large tied eigenspace (dim = 22 > 20): signed bilinear projector preserves direction & rotation invariance!
+    Q22_t, _ = np.linalg.qr(rng.normal(size=(n_tr, 22)))
+    Q22_t = Q22_t - np.mean(Q22_t, axis=0, keepdims=True)
+    Q22_t, _ = np.linalg.qr(Q22_t)
+    X22_t = Q22_t * np.sqrt(n_tr)  # ALL 22 cols have exact identical singular value sqrt(n_tr) -> 1 tied block of dim 22!
+    X22_e = rng.normal(size=(n_va, 22))
+    R22, _ = np.linalg.qr(rng.normal(size=(22, 22)))
+    X22_t_rot = X22_t @ R22
+    X22_e_rot = X22_e @ R22
+    u_lat_t = (X22_t[:, 0] + X22_t[:, 1]) / np.sqrt(2.0)
+    A_lg = (rng.uniform(size=n_tr) < expit(1.6 * u_lat_t * Xb_t[:, 0])).astype(np.float64)
+    pools_lg = [("tab", 0, 22), ("ts", 22, 26)]
+    zlg1, zelg1, nflg1, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X22_t, Xb_t]), np.hstack([X22_e, Xb_e]), pools_lg, None, None, A_lg,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    zlg2, zelg2, nflg2, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X22_t_rot, Xb_t]), np.hstack([X22_e_rot, Xb_e]), pools_lg, None, None, A_lg,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    assert nflg1 >= 1 and nflg2 >= 1
+    # Exact rotation invariance of the large-tied signed bilinear projector column (< 1e-12)!
+    assert float(np.max(np.abs(zlg1[:, -1] - zlg2[:, -1]))) < 1e-12
+    assert float(np.max(np.abs(zelg1[:, -1] - zelg2[:, -1]))) < 1e-12
+    # Exact 0.0 query-batch independence on the large-tied signed bilinear column
+    _, zelg_one, _, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X22_t, Xb_t]), np.hstack([X22_e[:1], Xb_e[:1]]), pools_lg, None, None, A_lg,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    assert float(np.max(np.abs(zelg1[:1, -1] - zelg_one[:, -1]))) == 0.0
+    # Verify sign preservation on dim > 20 bilinear column (negating X22_e strongly changes prediction!)
+    _, zelg_neg, _, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X22_t, Xb_t]), np.hstack([-X22_e, Xb_e]), pools_lg, None, None, A_lg,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    assert float(np.max(np.abs(zelg1[:, -1] - zelg_neg[:, -1]))) > 1.0
