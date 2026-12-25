@@ -1537,9 +1537,9 @@ def _build_multipool_cross_modal_riesz_blocks(
                 res_arr = res
                 r_u = rc / rn
 
-    def _prep_pool(
+    def _prep_pool_raw(
         mat_t: np.ndarray, mat_e: np.ndarray, *, already_scaled: bool = False
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]] | None:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]]] | None:
         if mat_t.ndim != 2 or mat_t.shape[1] == 0:
             return None
         xt = np.where(np.isfinite(mat_t), np.asarray(mat_t, dtype=np.float64), 0.0)
@@ -1572,6 +1572,17 @@ def _build_multipool_cross_modal_riesz_blocks(
         m1 = np.where(np.isfinite(m1), m1, 0.0)
         m2 = np.where(np.isfinite(m2), m2, 0.0)
         m_comb = np.maximum(m1, m2)
+        m_res = m2 if r_u is not None else m1
+        return zt, ze, m_comb, m_res, keys
+
+    def _finalize_pool(
+        zt: np.ndarray,
+        ze: np.ndarray,
+        m_comb: np.ndarray,
+        m_res: np.ndarray,
+        keys: list[tuple[float, ...]],
+        rescued_cols: Sequence[int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]]:
         p_raw = int(zt.shape[1])
         thr_her = round(max(3.84, 1.5 * math.log(max(p_raw, 2))), 7)
         if p_raw <= int(max_pool_axes):
@@ -1579,23 +1590,27 @@ def _build_multipool_cross_modal_riesz_blocks(
             zt_out = zt[:, ord_cols]
             ze_out = ze[:, ord_cols]
             m_comb_out = m_comb[ord_cols]
-            m_res_out = (m2 if r_u is not None else m1)[ord_cols]
+            m_res_out = m_res[ord_cols]
             keys_out = [keys[jj] for jj in ord_cols]
             her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb_out[idx]), 7) >= thr_her}
             return zt_out, ze_out, m_comb_out, m_res_out, keys_out, her_set
 
-        # Wide pool (> max_pool_axes): union of top-half treatment-marginal axes
-        # AND top-half unsupervised principal components (strictly tr-fitted SVD
-        # sign-oriented by left singular vector u_k -> exact column-permutation &
-        # treatment-swap invariance, rescuing pure zero-marginal-signal interactions!).
+        # Wide pool (> max_pool_axes): union of top-half treatment-marginal axes,
+        # directly rescued zero-marginal cross-pool interaction parents (P1-R08),
+        # and well-separated unsupervised PCs (skipping tied eigenspaces for exact
+        # orthogonal/permutation invariance).
         k_marg = max(1, int(max_pool_axes) // 2)
         k_pc = max(0, int(max_pool_axes) - k_marg)
         ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[:k_marg]
+        seen_c = set(ord_cols)
+        for rc in rescued_cols:
+            if rc not in seen_c:
+                ord_cols.append(rc)
+                seen_c.add(rc)
         zt_m = zt[:, ord_cols]
         ze_m = ze[:, ord_cols]
         m_comb_list = [float(m_comb[jj]) for jj in ord_cols]
-        m_res_src = m2 if r_u is not None else m1
-        m_res_list = [float(m_res_src[jj]) for jj in ord_cols]
+        m_res_list = [float(m_res[jj]) for jj in ord_cols]
         keys_list = [keys[jj] for jj in ord_cols]
         her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb[ord_cols[idx]]), 7) >= thr_her}
 
@@ -1610,19 +1625,24 @@ def _build_multipool_cross_modal_riesz_blocks(
                 U_s = np.zeros((n_t, 0), dtype=np.float64)
                 s_s = np.zeros(0, dtype=np.float64)
                 Vt_s = np.zeros((0, p_raw), dtype=np.float64)
-            # Build orthonormal basis of selected marginal cols to skip duplicate PCs
             Zm_c = zt_m - np.mean(zt_m, axis=0, keepdims=True)
             try:
                 Qm, _ = np.linalg.qr(Zm_c, mode="reduced")
             except np.linalg.LinAlgError:
                 Qm = np.zeros((n_t, 0), dtype=np.float64)
-            for r_i in range(min(int(len(s_s)), k_pc + k_marg)):
+            n_sv = int(len(s_s))
+            for r_i in range(min(n_sv, k_pc + k_marg + 2)):
                 if len(pc_t_cols) >= k_pc:
                     break
-                if not math.isfinite(float(s_s[r_i])) or float(s_s[r_i]) <= 1e-6:
+                sv_i = float(s_s[r_i])
+                if not math.isfinite(sv_i) or sv_i <= 1e-6:
                     break
+                # P1-R08: skip degenerate/tied eigenspaces so PC directions never depend on arbitrary rotations
+                if r_i > 0 and abs(float(s_s[r_i - 1]) - sv_i) <= 1e-4 * sv_i:
+                    continue
+                if r_i + 1 < n_sv and abs(sv_i - float(s_s[r_i + 1])) <= 1e-4 * sv_i:
+                    continue
                 u_vec = U_s[:, r_i]
-                # Canonical row-space sign (100% column-permutation & swap invariant!)
                 imax = int(np.argmax(np.abs(u_vec)))
                 sgn = 1.0 if float(u_vec[imax]) >= 0.0 else -1.0
                 v_vec = sgn * Vt_s[r_i, :]
@@ -1633,7 +1653,6 @@ def _build_multipool_cross_modal_riesz_blocks(
                     continue
                 pt_n = np.clip((pt - float(np.mean(pt))) / sd_pc, -6.0, 6.0)
                 pe_n = np.clip((pe - float(np.mean(pt))) / sd_pc, -6.0, 6.0)
-                # Skip PCs already collinear with selected marginal axes
                 if Qm.shape[1] > 0:
                     pc_c = pt_n - float(np.mean(pt_n))
                     pc_norm = float(np.linalg.norm(pc_c))
@@ -1688,20 +1707,76 @@ def _build_multipool_cross_modal_riesz_blocks(
         if hi > lo:
             grouped_idx.setdefault(str(p_nm), []).extend(range(lo, hi))
 
-    pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]]] = []
+    raw_pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]]]] = []
     for p_nm in sorted(grouped_idx):
         cols = grouped_idx[p_nm]
-        prep = _prep_pool(X_tr[:, cols], X_ev[:, cols], already_scaled=False)
+        prep = _prep_pool_raw(X_tr[:, cols], X_ev[:, cols], already_scaled=False)
         if prep is not None:
-            pools.append((p_nm, *prep))
+            raw_pools.append((p_nm, *prep))
 
     if st_tr is not None and st_ev is not None and st_tr.ndim == 2 and st_tr.shape[1] > 0:
-        prep_s = _prep_pool(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
+        prep_s = _prep_pool_raw(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
         if prep_s is not None:
-            pools.append(("sent", *prep_s))
+            raw_pools.append(("sent", *prep_s))
 
-    if len(pools) < 2:
+    if len(raw_pools) < 2:
         return empty_res
+
+    # Fast vectorized cross-pool rescue for low-variance zero-marginal pure interactions (P1-R08):
+    # scans up to 48 raw columns per pool in O(1) BLAS matmuls before pool axis capping.
+    rescued_by_pool: list[list[int]] = [[] for _ in range(len(raw_pools))]
+    has_wide_pool = any(rp[1].shape[1] > int(max_pool_axes) for rp in raw_pools)
+    if has_wide_pool:
+        scan_cap = 48
+        scan_sub: list[tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]] = []
+        for _, zt_r, _, mc_r, _, keys_r in raw_pools:
+            p_r = int(zt_r.shape[1])
+            if p_r <= scan_cap:
+                s_idx = list(range(p_r))
+            else:
+                s_idx = sorted(range(p_r), key=lambda jj: (-round(float(mc_r[jj]), 7), keys_r[jj]))[:scan_cap]
+            zc = zt_r[:, s_idx] - np.mean(zt_r[:, s_idx], axis=0, keepdims=True)
+            scan_sub.append((zc, zc * zc, (zc.T @ t_u), s_idx))
+        best_parent_score: list[dict[int, float]] = [{} for _ in range(len(raw_pools))]
+        for pa in range(len(raw_pools)):
+            za, za2, _, idx_a = scan_sub[pa]
+            if za.shape[1] == 0:
+                continue
+            for pb in range(pa + 1, len(raw_pools)):
+                zb, zb2, _, idx_b = scan_sub[pb]
+                if zb.shape[1] == 0:
+                    continue
+                if raw_pools[pa][1].shape[1] <= int(max_pool_axes) and raw_pools[pb][1].shape[1] <= int(max_pool_axes):
+                    continue
+                n_pairs_ab = max(za.shape[1] * zb.shape[1], 2)
+                thr_ab = max(6.63, 2.0 * math.log(float(n_pairs_ab)))
+                # Exact variance of centered product P_ij = za_i * zb_j: E[P^2] - E[P]^2
+                mean_ab = (za.T @ zb) / float(n_t)
+                var_ab = np.maximum((za2.T @ zb2) / float(n_t) - mean_ab * mean_ab, 1e-8)
+                proj_t = za.T @ (t_u[:, None] * zb)
+                chi_ab = (proj_t * proj_t) / var_ab
+                if r_u is not None:
+                    proj_r = za.T @ (r_u[:, None] * zb)
+                    chi_ab = np.maximum(chi_ab, (proj_r * proj_r) / var_ab)
+                chi_ab = np.where(np.isfinite(chi_ab), chi_ab, 0.0)
+                hits_a, hits_b = np.where(chi_ab >= thr_ab)
+                for ia, ib in zip(hits_a, hits_b, strict=True):
+                    sc_ij = round(float(chi_ab[int(ia), int(ib)]), 7)
+                    orig_a, orig_b = idx_a[int(ia)], idx_b[int(ib)]
+                    if sc_ij > best_parent_score[pa].get(orig_a, 0.0):
+                        best_parent_score[pa][orig_a] = sc_ij
+                    if sc_ij > best_parent_score[pb].get(orig_b, 0.0):
+                        best_parent_score[pb][orig_b] = sc_ij
+        for pidx, sc_map in enumerate(best_parent_score):
+            if sc_map and raw_pools[pidx][1].shape[1] > int(max_pool_axes):
+                keys_p = raw_pools[pidx][5]
+                top_r = sorted(sc_map, key=lambda jj: (-sc_map[jj], keys_p[jj]))[:4]
+                rescued_by_pool[pidx] = top_r
+
+    pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]]] = []
+    for pidx, (p_nm, zt_r, ze_r, mc_r, mr_r, keys_r) in enumerate(raw_pools):
+        fin = _finalize_pool(zt_r, ze_r, mc_r, mr_r, keys_r, rescued_by_pool[pidx])
+        pools.append((p_nm, *fin))
 
     # Pre-center each pool on tr for fast exact orthogonalization
     centered_t: list[np.ndarray] = []

@@ -106,7 +106,12 @@ def _rmst_bj_and_censor_martingale(
             later = len(ta) - np.searchsorted(ta_sorted, c_times, side="right")
             c_risk = later + c_counts
             lam_c = np.cumsum(c_counts / np.maximum(c_risk, 1))
-            c_pos = np.searchsorted(c_times, ta, side="right")
+            # Failures precede withdrawals at a tie and leave the censoring risk set before c_k
+            c_pos = np.where(
+                ea == 1,
+                np.searchsorted(c_times, ta, side="left"),
+                np.searchsorted(c_times, ta, side="right"),
+            )
             cum_haz = np.where(c_pos > 0, lam_c[np.maximum(c_pos - 1, 0)], 0.0)
             mc_a = is_c.astype(np.float64) - cum_haz
             mc_a -= float(np.mean(mc_a))

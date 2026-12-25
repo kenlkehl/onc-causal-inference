@@ -332,3 +332,14 @@ def test_p1_01_02_03_weighted_ess_gate_high_survival_rmst_and_boundary_targeting
     u1 = np.linspace(0.2, 0.8, 50)
     m0_z, m1_o, tau_zo = project_logit_moment_arms(u0, u1, u0, u1, 0.0, 1.0)
     assert np.all(m0_z == 0.0) and np.all(m1_o == 1.0) and float(np.ptp(tau_zo)) == 0.0
+
+    # Astra M1b P1-R03: 100 wt-1 negatives + 1 wt-10 positive -> separate ess_pos == 1.0 < 5 -> identity!
+    y_one = np.zeros(101, dtype=np.float64)
+    y_one[0] = 1.0
+    w_one = np.ones(101, dtype=np.float64)
+    w_one[0] = 10.0
+    mu_one = np.linspace(0.05, 0.95, 101)
+    res_one = calibrate_arm_predictions(
+        mu_one, y_one, np.ones(101, dtype=bool), w_one, np.arange(101) % 3, (mu_one,), outcome_type="binary"
+    )
+    assert res_one.chosen == "identity"

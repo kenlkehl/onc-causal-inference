@@ -1363,7 +1363,7 @@ class ExactJointBlockRidgeModel:
         pred = np.full(bf.n_rows, self.intercept, dtype=np.float64)
         for m, Bm_c in enumerate(self._centered_blocks(bf)):
             if np.isfinite(self.lambdas[m]) and self.coefs[m].size > 0:
-                pred = pred + Bm_c @ self.coefs[m]
+                pred = pred + _row_indep_matvec(Bm_c, self.coefs[m])
         return pred
 
     def build_scaled_matrix(self, bf: _BlockBundle) -> tuple[np.ndarray, float]:
@@ -1751,7 +1751,7 @@ def _fit_joint_block_logistic(
         b0, w = _fit_l2_logistic_cv(X_tr_s, y_in, inner_folds, lam_grid=grid)
         pv = np.clip(expit(np.clip(b0 + X_va_s @ w, -30.0, 30.0)), _EPS, 1.0 - _EPS)
         pq = (
-            np.clip(expit(np.clip(b0 + X_q_s @ w, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            np.clip(expit(np.clip(b0 + _row_indep_matvec(X_q_s, w), -30.0, 30.0)), _EPS, 1.0 - _EPS)
             if X_q_s is not None
             else None
         )
@@ -1831,13 +1831,21 @@ def _fit_sparse_l1_logistic(
                 b0_r, w_r = _fit_l2_logistic_exact(Xt_tr[:, sup], y_in, lam=1.5, max_iter=24, tol=1e-6)
                 pv = np.clip(expit(np.clip(b0_r + Xt_va[:, sup] @ w_r, -30.0, 30.0)), _EPS, 1.0 - _EPS)
                 pq = (
-                    np.clip(expit(np.clip(b0_r + Xt_q[:, sup] @ w_r, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+                    np.clip(expit(np.clip(b0_r + _row_indep_matvec(Xt_q[:, sup], w_r), -30.0, 30.0)), _EPS, 1.0 - _EPS)
                     if Xt_q is not None
                     else None
                 )
                 return pv, pq
             pv = np.clip(clf_f.predict_proba(Xt_va)[:, 1], _EPS, 1.0 - _EPS)
-            pq = np.clip(clf_f.predict_proba(Xt_q)[:, 1], _EPS, 1.0 - _EPS) if Xt_q is not None else None
+            pq = (
+                np.clip(
+                    expit(np.clip(float(clf_f.intercept_[0]) + _row_indep_matvec(Xt_q, clf_f.coef_[0]), -30.0, 30.0)),
+                    _EPS,
+                    1.0 - _EPS,
+                )
+                if Xt_q is not None
+                else None
+            )
             return pv, pq
 
     p1v, p1q = _fit_one(y_tr)
@@ -2072,7 +2080,7 @@ def _fit_sparse_elasticnet(
             pt_o += wc * (psi0_u + (Xt_tr[:, sel] - xm_u[sel][None, :]) @ cb)
             pv_o += wc * (psi0_u + (Xt_va[:, sel] - xm_u[sel][None, :]) @ cb)
             if pq_o is not None and Xt_q is not None:
-                pq_o += wc * (psi0_u + (Xt_q[:, sel] - xm_u[sel][None, :]) @ cb)
+                pq_o += wc * (psi0_u + _row_indep_matvec(Xt_q[:, sel] - xm_u[sel][None, :], cb))
         else:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -2082,7 +2090,7 @@ def _fit_sparse_elasticnet(
                 pt_o += wc * np.asarray(en_f.predict(Xt_tr), dtype=np.float64)
                 pv_o += wc * np.asarray(en_f.predict(Xt_va), dtype=np.float64)
                 if pq_o is not None and Xt_q is not None:
-                    pq_o += wc * np.asarray(en_f.predict(Xt_q), dtype=np.float64)
+                    pq_o += wc * (float(en_f.intercept_) + _row_indep_matvec(Xt_q, en_f.coef_))
     return pt_o, pv_o, pq_o
 
 
@@ -2441,7 +2449,7 @@ def _fit_pair_spline_model(
             b0, c = _fit_l2_logistic_cv(F_tr, y_in, inner_folds, lam_grid=grid)
             pt = np.clip(expit(np.clip(b0 + F_tr @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
             pv = np.clip(expit(np.clip(b0 + F_va @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
-            pq = np.clip(expit(np.clip(b0 + F_q @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS) if F_q is not None else None
+            pq = np.clip(expit(np.clip(b0 + _row_indep_matvec(F_q, c), -30.0, 30.0)), _EPS, 1.0 - _EPS) if F_q is not None else None
             return pt, pv, pq
 
         p1t, p1v, p1q = _one(y_tr)
@@ -2455,6 +2463,30 @@ def _fit_pair_spline_model(
         )
     jb_m = _fit_joint_block_ridge(bf_t, y_tr, sample_weight=w, allow_null_primary=allow_null)
     return jb_m.predict(bf_t), jb_m.predict(bf_v), (jb_m.predict(bf_q) if bf_q is not None else None)
+
+
+def _row_indep_matmul(A: np.ndarray, B: np.ndarray, *, chunk: int = 64) -> np.ndarray:
+    """Exact row-independent matrix multiply A @ B (zero cross-row BLAS dgemm/dgemv drift)."""
+    n_rows = int(A.shape[0])
+    n_out = int(B.shape[1])
+    if n_rows == 0 or n_out == 0:
+        return np.zeros((n_rows, n_out), dtype=np.float64)
+    BT = np.ascontiguousarray(B.T, dtype=np.float64)
+    out = np.zeros((n_rows, n_out), dtype=np.float64)
+    for s0 in range(0, n_rows, chunk):
+        s1 = min(n_rows, s0 + chunk)
+        ac = np.ascontiguousarray(A[s0:s1], dtype=np.float64)
+        out[s0:s1] = np.sum(ac[:, None, :] * BT[None, :, :], axis=2)
+    return out
+
+
+def _row_indep_matvec(A: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Exact row-independent matrix-vector multiply A @ v (zero cross-row BLAS drift)."""
+    if A.shape[0] == 0:
+        return np.zeros(0, dtype=np.float64)
+    if A.shape[1] == 0:
+        return np.zeros(A.shape[0], dtype=np.float64)
+    return np.sum(np.asarray(A, dtype=np.float64) * np.asarray(v, dtype=np.float64)[None, :], axis=1)
 
 
 class _ScalableNystromKernelMap:
@@ -2515,10 +2547,24 @@ class _ScalableNystromKernelMap:
         self.proj = U / np.sqrt(ev)[None, :]
         return self._kmat(Xw, self.L) @ self.proj
 
+    def _kmat_row_indep(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        ab = _row_indep_matmul(A, B.T)
+        if self.kind == "poly2":
+            return (1.0 + ab) ** 2
+        d2 = np.maximum(
+            np.sum(A * A, axis=1, keepdims=True)
+            + np.sum(B * B, axis=1, keepdims=True).T
+            - 2.0 * ab,
+            0.0,
+        )
+        if self.kind == "laplacian":
+            return np.exp(-self.gamma * np.sqrt(d2))
+        return np.exp(-self.gamma * d2)
+
     def transform(self, X: np.ndarray) -> np.ndarray:
         if self.proj.shape[1] == 0:
             return np.zeros((X.shape[0], 0), dtype=np.float64)
-        return self._kmat(X * self.sqrt_w[None, :], self.L) @ self.proj
+        return _row_indep_matmul(self._kmat_row_indep(X * self.sqrt_w[None, :], self.L), self.proj)
 
 
 def _fit_nystrom_kernel_model(
@@ -2591,7 +2637,7 @@ def _fit_nystrom_kernel_model(
             b0, c = _fit_l2_logistic_cv(Phi_t, y_in, in_f2, lam_grid=grid)
             pt = np.clip(expit(np.clip(b0 + Phi_t @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
             pv = np.clip(expit(np.clip(b0 + Phi_v @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
-            pq = np.clip(expit(np.clip(b0 + Phi_q @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
+            pq = np.clip(expit(np.clip(b0 + _row_indep_matvec(Phi_q, c), -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
             return pt, pv, pq
 
         p1t, p1v, p1q = _one(y_tr)
@@ -2699,7 +2745,7 @@ def _fit_multiscale_rbf_laplacian_model(
             b0, c = _fit_l2_logistic_cv(Phi_t, y_in, in_f2, lam_grid=grid)
             pt = np.clip(expit(np.clip(b0 + Phi_t @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
             pv = np.clip(expit(np.clip(b0 + Phi_v @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
-            pq = np.clip(expit(np.clip(b0 + Phi_q @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
+            pq = np.clip(expit(np.clip(b0 + _row_indep_matvec(Phi_q, c), -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
             return pt, pv, pq
 
         p1t, p1v, p1q = _one(y_tr)
@@ -2900,11 +2946,14 @@ def _fit_residual_mlp_model(
                 ot = net(torch.from_numpy(Xt_tr.astype(np.float32))).numpy().astype(np.float64)
                 fitted = True
                 ov = net(torch.from_numpy(Xt_va.astype(np.float32))).numpy().astype(np.float64)
-                oq = (
-                    net(torch.from_numpy(Xt_q.astype(np.float32))).numpy().astype(np.float64)
-                    if Xt_q is not None
-                    else None
-                )
+                if Xt_q is not None:
+                    xq_t = torch.from_numpy(Xt_q.astype(np.float32))
+                    oq = np.array(
+                        [float(net(xq_t[ri : ri + 1]).item()) for ri in range(int(xq_t.shape[0]))],
+                        dtype=np.float64,
+                    )
+                else:
+                    oq = None
             if is_binary:
                 pt = np.clip(expit(np.clip(ot, -25.0, 25.0)), _EPS, 1.0 - _EPS)
                 pv = np.clip(expit(np.clip(ov, -25.0, 25.0)), _EPS, 1.0 - _EPS)
@@ -3092,7 +3141,7 @@ def _fit_sparse_lasso_v33(
             return pt, pv, pq
         pt = np.asarray(en_f.predict(Xt_tr), dtype=np.float64)
         pv = np.asarray(en_f.predict(Xt_va), dtype=np.float64)
-        pq = np.asarray(en_f.predict(Xt_q), dtype=np.float64) if Xt_q is not None else None
+        pq = (float(en_f.intercept_) + _row_indep_matvec(Xt_q, en_f.coef_)) if Xt_q is not None else None
         return pt, pv, pq
 
 
@@ -3522,7 +3571,7 @@ def _fit_huber_r_learner(
     if hr is None:
         return jb_r.predict(bf_tr), jb_r.predict(bf_va), (jb_r.predict(bf_q) if bf_q is not None else None)
     c = np.asarray(hr.coef_, dtype=np.float64)
-    return psi_r + Xu_tr @ c, psi_r + Xu_va @ c, (psi_r + Xu_q @ c if Xu_q is not None else None)
+    return psi_r + Xu_tr @ c, psi_r + Xu_va @ c, (psi_r + _row_indep_matvec(Xu_q, c) if Xu_q is not None else None)
 
 
 # ---------------------------------------------------------------------------
@@ -9261,8 +9310,8 @@ def _fit_propensity_models_set(
             )
             pq_s = (
                 0.5 * (
-                    np.clip(expit(np.clip(b0_p + Xt_q @ w_p, -30.0, 30.0)), _EPS, 1.0 - _EPS)
-                    + (1.0 - np.clip(expit(np.clip(b0_n + Xt_q @ w_n, -30.0, 30.0)), _EPS, 1.0 - _EPS))
+                    np.clip(expit(np.clip(b0_p + _row_indep_matvec(Xt_q, w_p), -30.0, 30.0)), _EPS, 1.0 - _EPS)
+                    + (1.0 - np.clip(expit(np.clip(b0_n + _row_indep_matvec(Xt_q, w_n), -30.0, 30.0)), _EPS, 1.0 - _EPS))
                 )
                 if Xt_q is not None
                 else None
@@ -9463,7 +9512,7 @@ def _fit_arm_outcome_models_set(
             if Xt_a.shape[1] > 0:
                 b0_m, w_m = _fit_l2_logistic_cv(Xt_a, y_a, inner_cv_folds, lam_grid=(24.0, 6.0, 1.5))
                 pv_m = np.clip(expit(np.clip(b0_m + Xt_v @ w_m, -30.0, 30.0)), _EPS, 1.0 - _EPS)
-                pq_m = np.clip(expit(np.clip(b0_m + Xt_q @ w_m, -30.0, 30.0)), _EPS, 1.0 - _EPS) if Xt_q is not None else None
+                pq_m = np.clip(expit(np.clip(b0_m + _row_indep_matvec(Xt_q, w_m), -30.0, 30.0)), _EPS, 1.0 - _EPS) if Xt_q is not None else None
                 out["m_sparse_fast"] = (pv_m, pq_m)
             else:
                 out["m_sparse_fast"] = (np.full(n_va, ym), np.full(n_q, ym) if bf_q is not None else None)
@@ -9495,7 +9544,7 @@ def _fit_arm_outcome_models_set(
         )[1:]
         out["m_resmlp"] = _fit_residual_mlp_model(
             Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, is_binary=False, scores=rel_nl, is_refit=is_refit, seed=seed + 29,
-            fallbacks=fallbacks, stage_label=f"{stage_label}_m_resmlp",
+            anti_symmetrize=True, fallbacks=fallbacks, stage_label=f"{stage_label}_m_resmlp",
         )[1:]
     else:
         out["m_iso_rbf"] = _fit_nystrom_kernel_model(
@@ -9636,11 +9685,11 @@ def _fit_pooled_s_outcome_candidates(
         b0_s, w_s = _fit_l2_logistic_cv(X_tr_bs, y_sub, cv_s, lam_grid=grid_s)
         blk_0 = (
             np.clip(expit(np.clip(b0_s + X_va_0s @ w_s, -30.0, 30.0)), _EPS, 1.0 - _EPS),
-            np.clip(expit(np.clip(b0_s + X_q_0s @ w_s, -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q_0s is not None else None,
+            np.clip(expit(np.clip(b0_s + _row_indep_matvec(X_q_0s, w_s), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q_0s is not None else None,
         )
         blk_1 = (
             np.clip(expit(np.clip(b0_s + X_va_1s @ w_s, -30.0, 30.0)), _EPS, 1.0 - _EPS),
-            np.clip(expit(np.clip(b0_s + X_q_1s @ w_s, -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q_1s is not None else None,
+            np.clip(expit(np.clip(b0_s + _row_indep_matvec(X_q_1s, w_s), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q_1s is not None else None,
         )
     else:
         blk_0 = (jb_s.predict(bf_va_0), jb_s.predict(bf_q_0) if bf_q_0 is not None else None)
@@ -9843,11 +9892,11 @@ def _fit_pooled_s_outcome_candidates(
             b0_ms, w_ms = _fit_l2_logistic_cv(X_tr_ms, y_sub, inner_cv_folds if is_refit else None, lam_grid=grid_ms)
             mkl_0 = (
                 np.clip(expit(np.clip(b0_ms + X_v0_ms @ w_ms, -30.0, 30.0)), _EPS, 1.0 - _EPS),
-                np.clip(expit(np.clip(b0_ms + X_q0_ms @ w_ms, -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q0_ms is not None else None,
+                np.clip(expit(np.clip(b0_ms + _row_indep_matvec(X_q0_ms, w_ms), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q0_ms is not None else None,
             )
             mkl_1 = (
                 np.clip(expit(np.clip(b0_ms + X_v1_ms @ w_ms, -30.0, 30.0)), _EPS, 1.0 - _EPS),
-                np.clip(expit(np.clip(b0_ms + X_q1_ms @ w_ms, -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q1_ms is not None else None,
+                np.clip(expit(np.clip(b0_ms + _row_indep_matvec(X_q1_ms, w_ms), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q1_ms is not None else None,
             )
         else:
             mkl_0 = (jb_ms.predict(bf_ms_v0), jb_ms.predict(bf_ms_q0) if bf_ms_q0 is not None else None)
@@ -10570,7 +10619,7 @@ def _fit_pooled_midpoint_inside_tr(
     else:
         b_in_out = B_in @ w_mid
     b_va_out = B_va @ w_mid
-    b_q_out = B_q @ w_mid
+    b_q_out = _row_indep_matvec(B_q, w_mid)
     if continuous_recal and is_cont:
         # V3.1: strictly inside-tr inner-CV-gated monotone/linear reliability recalibration
         # of the continuous pooled midpoint (fitted on inner-OOF b_in vs ym_tr ONLY). When a
@@ -11314,7 +11363,7 @@ def _fit_outer_fold_universe(
     if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
         e_ref["e_mil"] = (mil_va_p["e"], mil_q_p["e"])
     e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
-    e_q_raw = np.clip(np.column_stack([e_ref[nm][1] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
+    e_q_raw = np.clip(_row_indep_matvec(np.column_stack([e_ref[nm][1] for nm in e_names]), w_e_k), 1e-5, 1.0 - 1e-5)
     if use_platt:
         e_va = np.clip(expit(np.clip(platt_a + platt_b * logit(e_va_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
         e_q = np.clip(expit(np.clip(platt_a + platt_b * logit(e_q_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
@@ -12009,9 +12058,9 @@ def _fit_outer_fold_universe(
             )
 
         mu0_va_s = np.column_stack([r0_f[nm][0] for nm in m_names]) @ w_m0_k
-        mu0_q_s = np.column_stack([r0_f[nm][1] for nm in m_names]) @ w_m0_k
+        mu0_q_s = _row_indep_matvec(np.column_stack([r0_f[nm][1] for nm in m_names]), w_m0_k)
         mu1_va_s = np.column_stack([r1_f[nm][0] for nm in m_names]) @ w_m1_k
-        mu1_q_s = np.column_stack([r1_f[nm][1] for nm in m_names]) @ w_m1_k
+        mu1_q_s = _row_indep_matvec(np.column_stack([r1_f[nm][1] for nm in m_names]), w_m1_k)
         if is_bin:
             mu0_va_s = np.clip(mu0_va_s, 1e-5, 1.0 - 1e-5)
             mu0_q_s = np.clip(mu0_q_s, 1e-5, 1.0 - 1e-5)
@@ -12820,7 +12869,7 @@ def _fit_outer_fold_universe(
         C_va_full = np.column_stack([np.zeros(n_va, dtype=np.float64)] + [c_ref[nm][0] for nm in active_c])
         C_q_full = np.column_stack([np.zeros(n_q, dtype=np.float64)] + [c_ref[nm][1] for nm in active_c])
         d_va_raw = C_va_full @ w_cate_k
-        d_q_raw = C_q_full @ w_cate_k
+        d_q_raw = _row_indep_matvec(C_q_full, w_cate_k)
 
         # Pure convex-simplex CATE direction strictly from tr (null_anchor in simplex
         # provides fold-local shrinkage; full-n outer-OOF deployed-rule selection provides
@@ -15674,20 +15723,8 @@ class _OutsideInCausalPipelineBase:
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
             )
         elif bool(getattr(self, "use_arm_calibration", False)) and alpha_star > 0.0 and is_bnd:
-            u0_q_logit = expit(
-                np.mean(
-                    logit(np.clip(np.asarray(deployed_qf[alpha_star][0], dtype=np.float64), 1e-5, 1.0 - 1e-5)),
-                    axis=0,
-                )
-            )
-            u1_q_logit = expit(
-                np.mean(
-                    logit(np.clip(np.asarray(deployed_qf[alpha_star][1], dtype=np.float64), 1e-5, 1.0 - 1e-5)),
-                    axis=0,
-                )
-            )
             mu0_q_out, mu1_q_out, tau_q_out = project_logit_moment_arms(
-                u0_ctx_sel, u1_ctx_sel, u0_q_logit, u1_q_logit, psi0, psi1
+                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1
             )
         elif self._v34_hardened:
             mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(
@@ -15909,6 +15946,14 @@ class _OutsideInCausalPipelineBase:
             v31_extra["midpoint_recalibration"] = fold_midpoint_recal
             v31_extra["oof_gate_margin"] = float(gate_margin)
         if bool(getattr(self, "use_arm_calibration", False)):
+            _qf0_sel = np.asarray(deployed_qf[alpha_star][0], dtype=np.float64)
+            _qf1_sel = np.asarray(deployed_qf[alpha_star][1], dtype=np.float64)
+            _fold_disp = float(
+                max(
+                    float(np.mean(np.std(_qf0_sel, axis=0))) if _qf0_sel.size > 0 else 0.0,
+                    float(np.mean(np.std(_qf1_sel, axis=0))) if _qf1_sel.size > 0 else 0.0,
+                )
+            )
             v31_extra["arm_calibration"] = {
                 "enabled": True,
                 "folds": [fk.arm_cal_diag for fk in fold_results],
@@ -15917,6 +15962,7 @@ class _OutsideInCausalPipelineBase:
                     if alpha_star <= 0.0
                     else ("logit_moment" if is_bnd else "affine_moment")
                 ),
+                "stage_b_fold_dispersion": _fold_disp,
             }
         if capture_shift_diag is not None:
             v31_extra["capture_state_shift"] = capture_shift_diag

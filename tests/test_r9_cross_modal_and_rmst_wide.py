@@ -204,6 +204,32 @@ def test_p1_08_zero_marginal_cross_modal_interaction_and_p1_09_rmst_edge_cases()
     assert nf1 == nf2 and nb1 == nb2
     assert float(np.max(np.abs(z_f1 - z_f2))) < 1e-10
 
+    # Astra M1b P1-R08: low-variance single-column pure zero-marginal cross-pool interaction
+    # (NOT in top-5 PCs AND zero marginal signal!) rescued directly by vectorized cross-pool scan!
+    f_hi_a = rng.normal(size=(n, 1))
+    f_hi_b = rng.normal(size=(n, 1))
+    Xa_lv = np.hstack([f_hi_a + 0.1 * rng.normal(size=(n, 10)), rng.normal(size=(n, 10))])
+    Xb_lv = np.hstack([f_hi_b + 0.1 * rng.normal(size=(n, 10)), rng.normal(size=(n, 10))])
+    # Pure zero-marginal interaction lives ONLY on independent noise cols 19 (pool A) and 19 (pool B)!
+    Xa_lv[:, 19] = rng.choice([-1.0, 1.0], size=n)
+    Xb_lv[:, 19] = rng.choice([-1.0, 1.0], size=n)
+    A_lv = (rng.uniform(size=n) < expit(1.5 * (Xa_lv[:, 19] * Xb_lv[:, 19]))).astype(np.float64)
+    X_lv = np.hstack([Xa_lv, Xb_lv])
+    pools_lv = [("tab", 0, 20), ("ts", 20, 40)]
+    zf_lv1, _, nf_lv1, _, _, nb_lv1 = _build_multipool_cross_modal_riesz_blocks(
+        X_lv[:n_tr], X_lv[n_tr:], pools_lv, None, None, A_lv[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_lv1 > 0 and nb_lv1 > 0, "Direct cross-pool rescue must catch low-variance zero-marginal pure interaction"
+    pa_lv, pb_lv = rng.permutation(20), 20 + rng.permutation(20)
+    zf_lv2, _, nf_lv2, _, _, nb_lv2 = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X_lv[:, pa_lv], X_lv[:, pb_lv]])[:n_tr],
+        np.hstack([X_lv[:, pa_lv], X_lv[:, pb_lv]])[n_tr:],
+        pools_lv, None, None, A_lv[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_lv1 == nf_lv2 and nb_lv1 == nb_lv2 and float(np.max(np.abs(zf_lv1 - zf_lv2))) < 1e-10
+
     # P1-09: RMST wide_screen with zero censoring (M^C == 0 channel dropped cleanly) AND tied event/censor times
     n_s = 400
     Xs = np.hstack([rng.normal(size=(n_s, 3)), rng.normal(size=(n_s, 90))])
@@ -223,3 +249,22 @@ def test_p1_08_zero_marginal_cross_modal_interaction_and_p1_09_rmst_edge_cases()
     ev_tied = np.where(c_early, 0, (t_fail < Hs).astype(np.int8)).astype(np.int8)
     m_cd, r_cd = select_columns(Xs, As, t_tied, event=ev_tied, horizon=Hs)
     assert r_cd == "reduced" and bool(m_cd[0]) and bool(m_cd[1]) and int(m_cd.sum()) < 25
+
+    # M2A-1 exact tie-martingale check: failures tied at a censoring time are NOT charged the censoring jump!
+    from oci.swarm_pipeline.wide_screen import _rmst_bj_and_censor_martingale
+    t_tie = np.array([10.0, 10.0, 20.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    ev_tie = np.array([1, 0, 1, 0, 0, 0], dtype=np.int8)
+    a_tie = np.zeros(6, dtype=np.int8)
+    _, mc_tie = _rmst_bj_and_censor_martingale(t_tie, ev_tie, a_tie, horizon=40.0)
+    # Exact censoring jumps: at t=10 c_risk=5 (all except ev=1 at 10) -> dLam=1/5;
+    # at t=20 c_risk=3 (ev=0 at 20, 30, 40) -> dLam=1/3; at t=30 c_risk=2 -> dLam=1/2; t=40 is admin horizon.
+    # Exact raw martingale M^C:
+    # i=0 (ev=1,t=10): 0 - 0 = 0
+    # i=1 (ev=0,t=10): 1 - 1/5 = 4/5
+    # i=2 (ev=1,t=20): 0 - 1/5 = -1/5
+    # i=3 (ev=0,t=20): 1 - (1/5 + 1/3) = 7/15
+    # i=4 (ev=0,t=30): 1 - (1/5 + 1/3 + 1/2) = -1/30
+    # i=5 (ev=0,t=40): 0 - (1/5 + 1/3 + 1/2) = -31/30
+    # Sum = 0 + 24/30 - 6/30 + 14/30 - 1/30 - 31/30 = 0.0 EXACTLY!
+    expected_mc = np.array([0.0, 0.8, -0.2, 7.0 / 15.0, -1.0 / 30.0, -31.0 / 30.0], dtype=np.float64)
+    assert float(np.max(np.abs(mc_tie - expected_mc))) < 1e-14

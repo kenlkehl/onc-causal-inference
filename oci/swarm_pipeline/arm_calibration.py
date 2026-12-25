@@ -126,29 +126,29 @@ def _fit_logit_quasi_binomial(
     if mode == "temperature":
         eta_bar = float(np.sum(w * eta) / max(float(np.sum(w)), 1e-12))
         d_eta = eta - eta_bar
+        b_lo, b_hi = float(beta_bounds[0]), float(beta_bounds[1])
 
-        def _obj_t(par: np.ndarray) -> tuple[float, np.ndarray]:
-            b = float(par[0])
-            th = np.clip(eta_bar + b * d_eta, -_LOGIT_CLIP, _LOGIT_CLIP)
+        def _grad_t(b: float) -> float:
+            th = eta_bar + b * d_eta
             p = expit(th)
-            val = float(np.sum(w * (np.logaddexp(0.0, th) - y * th))) * inv_n + 0.5 * lam_beta * (b - 1.0) ** 2
-            grad = float(np.sum(w * (p - y) * d_eta)) * inv_n + lam_beta * (b - 1.0)
-            return val, np.array([grad], dtype=np.float64)
+            return float(np.sum(w * (p - y) * d_eta)) * inv_n + lam_beta * (b - 1.0)
 
-        res = minimize(
-            _obj_t,
-            np.array([1.0], dtype=np.float64),
-            jac=True,
-            method="L-BFGS-B",
-            bounds=[beta_bounds],
-            options={"ftol": 1e-12, "gtol": 1e-10, "maxiter": 120},
-        )
-        b_hat = float(np.clip(res.x[0], beta_bounds[0], beta_bounds[1])) if (res.success and np.all(np.isfinite(res.x))) else 1.0
-        return eta_bar, b_hat, eta_bar
+        # Strictly increasing continuous 1D derivative -> exact global optimum via brentq
+        g_lo = _grad_t(b_lo)
+        g_hi = _grad_t(b_hi)
+        if not (math.isfinite(g_lo) and math.isfinite(g_hi)):
+            b_hat = 1.0
+        elif g_lo >= 0.0:
+            b_hat = b_lo
+        elif g_hi <= 0.0:
+            b_hat = b_hi
+        else:
+            b_hat = float(brentq(_grad_t, b_lo, b_hi, xtol=1e-14, rtol=1e-15, maxiter=128))
+        return eta_bar, float(np.clip(b_hat, b_lo, b_hi)), eta_bar
 
     def _obj_p(par: np.ndarray) -> tuple[float, np.ndarray]:
         a_v, b_v = float(par[0]), float(par[1])
-        th = np.clip(a_v + b_v * eta, -_LOGIT_CLIP, _LOGIT_CLIP)
+        th = a_v + b_v * eta
         p = expit(th)
         r_w = w * (p - y)
         val = (
@@ -160,15 +160,17 @@ def _fit_logit_quasi_binomial(
         g_b = float(np.sum(r_w * eta)) * inv_n + lam_beta * (b_v - 1.0)
         return val, np.array([g_a, g_b], dtype=np.float64)
 
+    x0_p = np.array([0.0, 1.0], dtype=np.float64)
+    v0_p = _obj_p(x0_p)[0]
     res = minimize(
         _obj_p,
-        np.array([0.0, 1.0], dtype=np.float64),
+        x0_p,
         jac=True,
         method="L-BFGS-B",
         bounds=[alpha_bounds, beta_bounds],
-        options={"ftol": 1e-12, "gtol": 1e-10, "maxiter": 160},
+        options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
     )
-    if res.success and np.all(np.isfinite(res.x)):
+    if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0_p + 1e-12)):
         a_hat = float(np.clip(res.x[0], alpha_bounds[0], alpha_bounds[1]))
         b_hat = float(np.clip(res.x[1], beta_bounds[0], beta_bounds[1]))
     else:
@@ -352,10 +354,15 @@ def calibrate_arm_predictions(
         )
 
     if outcome_type == "binary":
-        y_bar_w = float(np.sum(w_a * y_a) / max(float(np.sum(w_a)), 1e-12))
-        k_eff = float(ess_a) * min(max(y_bar_w, 0.0), max(1.0 - y_bar_w, 0.0))
-        k1 = int(np.sum(y_a > 0.5))
+        pos_m = y_a > 0.5
+        neg_m = ~pos_m
+        k1 = int(np.sum(pos_m))
         k0 = n_a - k1
+        w_pos = w_a[pos_m]
+        w_neg = w_a[neg_m]
+        ess_pos = float((np.sum(w_pos) ** 2) / max(float(np.sum(w_pos * w_pos)), 1e-12)) if k1 > 0 else 0.0
+        ess_neg = float((np.sum(w_neg) ** 2) / max(float(np.sum(w_neg * w_neg)), 1e-12)) if k0 > 0 else 0.0
+        k_eff = min(ess_pos, ess_neg)
         if n_a < 25 or min(k0, k1) < 5 or ess_a < 25.0 or k_eff < 5.0:
             return _identity_result("insufficient_binary_arm_support")
         mu_ac = np.clip(mu_a, _BIN_EPS, 1.0 - _BIN_EPS)
@@ -870,10 +877,36 @@ def calibrate_deployed_arm_pair(
     if n < 36 or min(n0, n1) < 12 or not (np.all(np.isfinite(u0_t)) and np.all(np.isfinite(u1_t)) and np.all(np.isfinite(y_arr))):
         return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "reason": "small_n"}
 
-    # Symmetric arm-stabilized covariate-shift weights (each arm sums to n_a, total mean 1.0)
+    # Uncapped arm-normalized Riesz weights (exact population target; P1-01 / M2A-3).
+    # Optional q_0.98 stabilization is evaluated strictly itr-locally via inner CV
+    # and scored on the uncapped Riesz-weighted proper loss.
+    w0_raw = None if weights0_tr is None else np.asarray(weights0_tr, dtype=np.float64)[m0]
+    w1_raw = None if weights1_tr is None else np.asarray(weights1_tr, dtype=np.float64)[m1]
     w_all = np.ones(n, dtype=np.float64)
-    w_all[m0] = _stabilize_arm_weights(None if weights0_tr is None else np.asarray(weights0_tr, dtype=np.float64)[m0], n0)
-    w_all[m1] = _stabilize_arm_weights(None if weights1_tr is None else np.asarray(weights1_tr, dtype=np.float64)[m1], n1)
+    w0_u, ess0 = _normalize_arm_weights(w0_raw, n0, cap_quantile=None)
+    w1_u, ess1 = _normalize_arm_weights(w1_raw, n1, cap_quantile=None)
+    w_all[m0] = w0_u
+    w_all[m1] = w1_u
+    if min(ess0, ess1) < 12.0:
+        return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "reason": "low_arm_ess"}
+
+    has_heavy_tail = bool(
+        (w0_raw is not None and n0 >= 20 and float(np.max(w0_u)) > float(np.quantile(w0_u, 0.98)) * 1.05)
+        or (w1_raw is not None and n1 >= 20 and float(np.max(w1_u)) > float(np.quantile(w1_u, 0.98)) * 1.05)
+    )
+    cap_opts: tuple[float | None, ...] = (None, 0.98) if has_heavy_tail else (None,)
+
+    def _arm_norm_subset(sub_mask: np.ndarray, cap_q: float | None) -> np.ndarray:
+        sub_m0 = m0[sub_mask]
+        sub_m1 = m1[sub_mask]
+        ws_sub = np.ones(int(np.sum(sub_mask)), dtype=np.float64)
+        w_src = w_all[sub_mask]
+        n0_s, n1_s = int(np.sum(sub_m0)), int(np.sum(sub_m1))
+        if n0_s > 0:
+            ws_sub[sub_m0], _ = _normalize_arm_weights(w_src[sub_m0], n0_s, cap_quantile=cap_q)
+        if n1_s > 0:
+            ws_sub[sub_m1], _ = _normalize_arm_weights(w_src[sub_m1], n1_s, cap_quantile=cap_q)
+        return ws_sub
 
     if in_folds is not None and len(in_folds) == n and len(np.unique(in_folds)) >= 2:
         cv_f = np.asarray(in_folds, dtype=np.int64)
@@ -886,8 +919,14 @@ def calibrate_deployed_arm_pair(
     if outcome_type in ("binary", "rmst"):
         eps = _BIN_EPS if outcome_type == "binary" else _RMST_EPS
         if outcome_type == "binary":
-            k1_tot = int(np.sum(y_arr > 0.5))
-            if min(k1_tot, n - k1_tot) < 8:
+            pos_tot = y_arr > 0.5
+            k1_tot = int(np.sum(pos_tot))
+            k0_tot = n - k1_tot
+            wp_tot = w_all[pos_tot]
+            wn_tot = w_all[~pos_tot]
+            ess_pos_tot = float((np.sum(wp_tot) ** 2) / max(float(np.sum(wp_tot * wp_tot)), 1e-12)) if k1_tot > 0 else 0.0
+            ess_neg_tot = float((np.sum(wn_tot) ** 2) / max(float(np.sum(wn_tot * wn_tot)), 1e-12)) if k0_tot > 0 else 0.0
+            if min(k1_tot, k0_tot) < 8 or min(ess_pos_tot, ess_neg_tot) < 8.0:
                 return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "reason": "rare_binary"}
         elif float(np.std(y_arr)) < 1e-12:
             return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "reason": "const_rmst"}
@@ -920,7 +959,7 @@ def calibrate_deployed_arm_pair(
                 def _obj3(par: np.ndarray) -> tuple[float, np.ndarray]:
                     am, ad, bb = float(par[0]), float(par[1]), float(par[2])
                     a_row = am + 0.5 * ad * sgn
-                    th = np.clip(a_row + bb * eta_s, -_LOGIT_CLIP, _LOGIT_CLIP)
+                    th = a_row + bb * eta_s
                     p = expit(th)
                     rw = w_s * (p - y_s)
                     val = (
@@ -938,15 +977,17 @@ def calibrate_deployed_arm_pair(
                     )
                     return val, g
 
+                x0_3 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                v0_3 = _obj3(x0_3)[0]
                 res = minimize(
                     _obj3,
-                    np.array([0.0, 0.0, 1.0], dtype=np.float64),
+                    x0_3,
                     jac=True,
                     method="L-BFGS-B",
                     bounds=[(-8.0, 8.0), (-16.0, 16.0), (0.40, 2.50)],
                     options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
                 )
-                if res.success and np.all(np.isfinite(res.x)):
+                if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0_3 + 1e-12)):
                     am_f, ad_f, bb_f = float(res.x[0]), float(res.x[1]), float(res.x[2])
                     return float(np.clip(am_f - 0.5 * ad_f, -8.0, 8.0)), float(np.clip(am_f + 0.5 * ad_f, -8.0, 8.0)), bb_f, 0.0
                 return 0.0, 0.0, 1.0, 0.0
@@ -955,7 +996,7 @@ def calibrate_deployed_arm_pair(
                 am, ad, bb, db = float(par[0]), float(par[1]), float(par[2]), float(par[3])
                 a_row = am + 0.5 * ad * sgn
                 b_row = bb + 0.5 * db * sgn
-                th = np.clip(a_row + b_row * eta_s, -_LOGIT_CLIP, _LOGIT_CLIP)
+                th = a_row + b_row * eta_s
                 p = expit(th)
                 rw = w_s * (p - y_s)
                 val = (
@@ -975,68 +1016,83 @@ def calibrate_deployed_arm_pair(
                 )
                 return val, g
 
+            x0_4 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+            v0_4 = _obj4(x0_4)[0]
             res = minimize(
                 _obj4,
-                np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64),
+                x0_4,
                 jac=True,
                 method="L-BFGS-B",
                 bounds=[(-8.0, 8.0), (-16.0, 16.0), (0.40, 2.50), (-0.80, 0.80)],
                 options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
             )
-            if res.success and np.all(np.isfinite(res.x)):
+            if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0_4 + 1e-12)):
                 am_f, ad_f, bb_f, db_f = float(res.x[0]), float(res.x[1]), float(res.x[2]), float(res.x[3])
                 return float(np.clip(am_f - 0.5 * ad_f, -8.0, 8.0)), float(np.clip(am_f + 0.5 * ad_f, -8.0, 8.0)), bb_f, db_f
             return 0.0, 0.0, 1.0, 0.0
 
-        oof_p: dict[str, np.ndarray] = {
-            "identity": p_f.copy(),
-            "joint_shared_slope": np.full(n, np.nan, dtype=np.float64),
-            "joint_shrunk_delta": np.full(n, np.nan, dtype=np.float64),
-        }
+        oof_p: dict[tuple[str, float | None], np.ndarray] = {("identity", None): p_f.copy()}
+        for cq in cap_opts:
+            oof_p[("joint_shared_slope", cq)] = np.full(n, np.nan, dtype=np.float64)
+            oof_p[("joint_shrunk_delta", cq)] = np.full(n, np.nan, dtype=np.float64)
         for fv in uniq:
             itr = cv_f != fv
             iva = cv_f == fv
             if int(np.sum(itr)) < 16 or min(int(np.sum(itr & m0)), int(np.sum(itr & m1))) < 4:
-                oof_p["joint_shared_slope"][iva] = p_f[iva]
-                oof_p["joint_shrunk_delta"][iva] = p_f[iva]
+                for key in oof_p:
+                    if key[0] != "identity":
+                        oof_p[key][iva] = p_f[iva]
                 continue
-            w_itr = w_all[itr].copy()
-            w_itr /= max(float(np.mean(w_itr)), 1e-12)
-            a0_3, a1_3, b_3, _ = _fit_joint_logit(eta_f[itr], a_arr[itr], y_arr[itr], w_itr, allow_delta=False)
-            th_3 = np.where(m1[iva], a1_3 + b_3 * eta_f[iva], a0_3 + b_3 * eta_f[iva])
-            oof_p["joint_shared_slope"][iva] = np.clip(expit(np.clip(th_3, -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
+            for cq in cap_opts:
+                w_itr = _arm_norm_subset(itr, cq)
+                a0_3, a1_3, b_3, _ = _fit_joint_logit(eta_f[itr], a_arr[itr], y_arr[itr], w_itr, allow_delta=False)
+                th_3 = np.where(m1[iva], a1_3 + b_3 * eta_f[iva], a0_3 + b_3 * eta_f[iva])
+                oof_p[("joint_shared_slope", cq)][iva] = np.clip(expit(np.clip(th_3, -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
 
-            a0_4, a1_4, b_4, d_4 = _fit_joint_logit(eta_f[itr], a_arr[itr], y_arr[itr], w_itr, allow_delta=True)
-            b0_4, b1_4 = b_4 - 0.5 * d_4, b_4 + 0.5 * d_4
-            th_4 = np.where(m1[iva], a1_4 + b1_4 * eta_f[iva], a0_4 + b0_4 * eta_f[iva])
-            oof_p["joint_shrunk_delta"][iva] = np.clip(expit(np.clip(th_4, -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
+                a0_4, a1_4, b_4, d_4 = _fit_joint_logit(eta_f[itr], a_arr[itr], y_arr[itr], w_itr, allow_delta=True)
+                b0_4, b1_4 = b_4 - 0.5 * d_4, b_4 + 0.5 * d_4
+                th_4 = np.where(m1[iva], a1_4 + b1_4 * eta_f[iva], a0_4 + b0_4 * eta_f[iva])
+                oof_p[("joint_shrunk_delta", cq)][iva] = np.clip(expit(np.clip(th_4, -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
 
-        loss_row: dict[str, np.ndarray] = {}
-        cv_losses: dict[str, float] = {}
-        for nm, pred_arr in oof_p.items():
+        loss_row: dict[tuple[str, float | None], np.ndarray] = {}
+        cv_losses_k: dict[tuple[str, float | None], float] = {}
+        for key, pred_arr in oof_p.items():
             pc = np.clip(pred_arr, eps, 1.0 - eps)
             if outcome_type == "binary":
-                loss_row[nm] = w_all * (-(y_arr * np.log(pc) + (1.0 - y_arr) * np.log1p(-pc)))
+                loss_row[key] = w_all * (-(y_arr * np.log(pc) + (1.0 - y_arr) * np.log1p(-pc)))
             else:
-                loss_row[nm] = w_all * (y_arr - pc) ** 2
-            cv_losses[nm] = float(np.mean(loss_row[nm]))
+                loss_row[key] = w_all * (y_arr - pc) ** 2
+            cv_losses_k[key] = float(np.mean(loss_row[key]))
+        cv_losses: dict[str, float] = {
+            (nm if cq is None else f"{nm}_cap98"): val for (nm, cq), val in cv_losses_k.items()
+        }
 
-        chosen = "identity"
-        imp3, z3 = _paired_improvement_z(loss_row["identity"], loss_row["joint_shared_slope"])
-        if imp3 > 0.0 and z3 >= 0.5:
-            chosen = "joint_shared_slope"
-        imp4, z4 = _paired_improvement_z(loss_row[chosen], loss_row["joint_shrunk_delta"])
-        z_req_4 = 1.0 if chosen == "joint_shared_slope" else 0.75
-        if imp4 > 0.0 and z4 >= z_req_4:
-            chosen = "joint_shrunk_delta"
+        chosen_key: tuple[str, float | None] = ("identity", None)
+        best_l = cv_losses_k[chosen_key]
+        for cq in cap_opts:
+            k3 = ("joint_shared_slope", cq)
+            imp3, z3 = _paired_improvement_z(loss_row[("identity", None)], loss_row[k3])
+            if imp3 > 0.0 and z3 >= 0.5 and cv_losses_k[k3] < best_l - 1e-12:
+                chosen_key = k3
+                best_l = cv_losses_k[k3]
+        base_for_4 = chosen_key
+        z_req_4 = 1.0 if base_for_4[0] == "joint_shared_slope" else 0.75
+        for cq in cap_opts:
+            k4 = ("joint_shrunk_delta", cq)
+            imp4, z4 = _paired_improvement_z(loss_row[base_for_4], loss_row[k4])
+            if imp4 > 0.0 and z4 >= z_req_4 and cv_losses_k[k4] < best_l - 1e-12:
+                chosen_key = k4
+                best_l = cv_losses_k[k4]
 
+        chosen, chosen_cap = chosen_key
         if chosen == "identity":
             return (
                 tuple(_smooth_interior_prob(e, eps=eps) for e in e0_list),
                 tuple(_smooth_interior_prob(e, eps=eps) for e in e1_list),
-                {"chosen": "identity", "cv_losses": cv_losses},
+                {"chosen": "identity", "cv_losses": cv_losses, "weight_cap_used": False},
             )
-        a0_f, a1_f, b_f, d_f = _fit_joint_logit(eta_f, a_arr, y_arr, w_all, allow_delta=(chosen == "joint_shrunk_delta"))
+        w_fit = _arm_norm_subset(np.ones(n, dtype=bool), chosen_cap)
+        a0_f, a1_f, b_f, d_f = _fit_joint_logit(eta_f, a_arr, y_arr, w_fit, allow_delta=(chosen == "joint_shrunk_delta"))
         b0_f, b1_f = b_f - 0.5 * d_f, b_f + 0.5 * d_f
         out0 = tuple(
             np.clip(expit(np.clip(a0_f + b0_f * logit(_smooth_interior_prob(e, eps=eps)), -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
@@ -1046,7 +1102,15 @@ def calibrate_deployed_arm_pair(
             np.clip(expit(np.clip(a1_f + b1_f * logit(_smooth_interior_prob(e, eps=eps)), -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
             for e in e1_list
         )
-        return out0, out1, {"chosen": chosen, "a0": a0_f, "a1": a1_f, "beta": b_f, "delta_beta": d_f, "cv_losses": cv_losses}
+        return out0, out1, {
+            "chosen": chosen,
+            "a0": a0_f,
+            "a1": a1_f,
+            "beta": b_f,
+            "delta_beta": d_f,
+            "weight_cap_used": chosen_cap is not None,
+            "cv_losses": cv_losses,
+        }
 
     # Continuous: exact signed-affine-equivariant shared-slope GLS-Huber joint calibration
     if float(np.ptp(y_arr)) == 0.0:
@@ -1121,51 +1185,72 @@ def calibrate_deployed_arm_pair(
         a1 = float(np.sum(ws[i1] * (ys[i1] - b1 * ms[i1])) / w1_s)
         return a0, a1, beta, db
 
-    oof_c: dict[str, np.ndarray] = {
-        "identity": m_f.copy(),
-        "joint_shared_gls": np.full(n, np.nan, dtype=np.float64),
-        "joint_shrunk_delta_gls": np.full(n, np.nan, dtype=np.float64),
-    }
+    oof_c: dict[tuple[str, float | None], np.ndarray] = {("identity", None): m_f.copy()}
+    for cq in cap_opts:
+        oof_c[("joint_shared_gls", cq)] = np.full(n, np.nan, dtype=np.float64)
+        oof_c[("joint_shrunk_delta_gls", cq)] = np.full(n, np.nan, dtype=np.float64)
     for fv in uniq:
         itr = cv_f != fv
         iva = cv_f == fv
         if int(np.sum(itr)) < 16 or min(int(np.sum(itr & m0)), int(np.sum(itr & m1))) < 4:
-            oof_c["joint_shared_gls"][iva] = m_f[iva]
-            oof_c["joint_shrunk_delta_gls"][iva] = m_f[iva]
+            for key in oof_c:
+                if key[0] != "identity":
+                    oof_c[key][iva] = m_f[iva]
             continue
-        w_itr = w_all[itr].copy()
-        w_itr /= max(float(np.mean(w_itr)), 1e-12)
         loc_i, sc_i = _robust_scale_relative(y_s[itr])
         mi_tr = (m_f[itr] - loc_i) / sc_i
         yi_tr = (y_s[itr] - loc_i) / sc_i
         mi_va = (m_f[iva] - loc_i) / sc_i
+        for cq in cap_opts:
+            w_itr = _arm_norm_subset(itr, cq)
+            a0_3, a1_3, b_3, _ = _fit_joint_cont(mi_tr, a_arr[itr], yi_tr, w_itr, allow_delta=False)
+            p_3 = np.where(m1[iva], a1_3 + b_3 * mi_va, a0_3 + b_3 * mi_va)
+            oof_c[("joint_shared_gls", cq)][iva] = p_3 * sc_i + loc_i
 
-        a0_3, a1_3, b_3, _ = _fit_joint_cont(mi_tr, a_arr[itr], yi_tr, w_itr, allow_delta=False)
-        p_3 = np.where(m1[iva], a1_3 + b_3 * mi_va, a0_3 + b_3 * mi_va)
-        oof_c["joint_shared_gls"][iva] = p_3 * sc_i + loc_i
+            a0_4, a1_4, b_4, d_4 = _fit_joint_cont(mi_tr, a_arr[itr], yi_tr, w_itr, allow_delta=True)
+            b0_4, b1_4 = float(np.clip(b_4 - 0.5 * d_4, 0.25, 2.5)), float(np.clip(b_4 + 0.5 * d_4, 0.25, 2.5))
+            p_4 = np.where(m1[iva], a1_4 + b1_4 * mi_va, a0_4 + b0_4 * mi_va)
+            oof_c[("joint_shrunk_delta_gls", cq)][iva] = p_4 * sc_i + loc_i
 
-        a0_4, a1_4, b_4, d_4 = _fit_joint_cont(mi_tr, a_arr[itr], yi_tr, w_itr, allow_delta=True)
-        b0_4, b1_4 = float(np.clip(b_4 - 0.5 * d_4, 0.25, 2.5)), float(np.clip(b_4 + 0.5 * d_4, 0.25, 2.5))
-        p_4 = np.where(m1[iva], a1_4 + b1_4 * mi_va, a0_4 + b0_4 * mi_va)
-        oof_c["joint_shrunk_delta_gls"][iva] = p_4 * sc_i + loc_i
+    mse_row_c = {key: w_all * (y_s - arr) ** 2 for key, arr in oof_c.items()}
+    cv_losses_ck = {key: float(np.mean(arr)) for key, arr in mse_row_c.items()}
+    cv_losses = {
+        (nm if cq is None else f"{nm}_cap98"): val for (nm, cq), val in cv_losses_ck.items()
+    }
+    chosen_key = ("identity", None)
+    best_l = cv_losses_ck[chosen_key]
+    for cq in cap_opts:
+        k3 = ("joint_shared_gls", cq)
+        imp3, z3 = _paired_improvement_z(mse_row_c[("identity", None)], mse_row_c[k3])
+        if imp3 > 0.0 and z3 >= 0.5 and cv_losses_ck[k3] < best_l - 1e-12:
+            chosen_key = k3
+            best_l = cv_losses_ck[k3]
+    base_for_4 = chosen_key
+    z_req_4 = 1.0 if base_for_4[0] == "joint_shared_gls" else 0.75
+    for cq in cap_opts:
+        k4 = ("joint_shrunk_delta_gls", cq)
+        imp4, z4 = _paired_improvement_z(mse_row_c[base_for_4], mse_row_c[k4])
+        if imp4 > 0.0 and z4 >= z_req_4 and cv_losses_ck[k4] < best_l - 1e-12:
+            chosen_key = k4
+            best_l = cv_losses_ck[k4]
 
-    mse_row = {nm: w_all * (y_s - arr) ** 2 for nm, arr in oof_c.items()}
-    cv_losses = {nm: float(np.mean(arr)) for nm, arr in mse_row.items()}
-    chosen = "identity"
-    imp3, z3 = _paired_improvement_z(mse_row["identity"], mse_row["joint_shared_gls"])
-    if imp3 > 0.0 and z3 >= 0.5:
-        chosen = "joint_shared_gls"
-    imp4, z4 = _paired_improvement_z(mse_row[chosen], mse_row["joint_shrunk_delta_gls"])
-    if imp4 > 0.0 and z4 >= (1.0 if chosen == "joint_shared_gls" else 0.75):
-        chosen = "joint_shrunk_delta_gls"
-
+    chosen, chosen_cap = chosen_key
     if chosen == "identity":
-        return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "cv_losses": cv_losses}
-    a0_f, a1_f, b_f, d_f = _fit_joint_cont(m_f, a_arr, y_s, w_all, allow_delta=(chosen == "joint_shrunk_delta_gls"))
+        return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "cv_losses": cv_losses, "weight_cap_used": False}
+    w_fit = _arm_norm_subset(np.ones(n, dtype=bool), chosen_cap)
+    a0_f, a1_f, b_f, d_f = _fit_joint_cont(m_f, a_arr, y_s, w_fit, allow_delta=(chosen == "joint_shrunk_delta_gls"))
     b0_f, b1_f = float(np.clip(b_f - 0.5 * d_f, 0.25, 2.5)), float(np.clip(b_f + 0.5 * d_f, 0.25, 2.5))
     out0 = tuple((a0_f + b0_f * ((e - loc_y) / sc_y)) * sc_y + loc_y for e in e0_list)
     out1 = tuple((a1_f + b1_f * ((e - loc_y) / sc_y)) * sc_y + loc_y for e in e1_list)
-    return out0, out1, {"chosen": chosen, "a0": a0_f, "a1": a1_f, "beta": b_f, "delta_beta": d_f, "cv_losses": cv_losses}
+    return out0, out1, {
+        "chosen": chosen,
+        "a0": a0_f,
+        "a1": a1_f,
+        "beta": b_f,
+        "delta_beta": d_f,
+        "weight_cap_used": chosen_cap is not None,
+        "cv_losses": cv_losses,
+    }
 
 
 __all__ = [
