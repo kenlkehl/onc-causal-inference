@@ -14,6 +14,39 @@ from scipy.special import logsumexp
 from oci.swarm_pipeline.observed_variation import scale_observed
 
 
+def augment_sparse_view(compact, extra):
+    """Append the fold's phrase measurements to the original compact view.
+
+    When an extra column reproduces a compact training column up to sign
+    and scale, prefer the compact predictor. New patients can disagree
+    without affecting that decision. Never screen by treatment here.
+    """
+    if extra is None:
+        return compact
+    for x, b in zip(compact, extra, strict=True):
+        if (x is None) != (b is None) or (x is not None and len(x) != len(b)):
+            raise ValueError("Compact and phrase rows must align on every split")
+
+    def keys(raw):
+        train = np.asarray(raw, float)
+        if not np.isfinite(train).all():
+            raise ValueError("Expected finite fitted features")
+        centered = train - train.mean(axis=0)
+        z = centered / np.maximum(np.linalg.norm(centered, axis=0), 1e-12)
+        # The first largest absolute loading fixes sign. Quantization only
+        # absorbs floating arithmetic from training standardization.
+        sign = np.sign(z[np.argmax(np.abs(z), axis=0), np.arange(z.shape[1])])
+        for column in np.rint(1e12 * (z * sign)).astype(np.int64).T:
+            yield column.tobytes()
+
+    represented = set(keys(compact[0]))
+    append = [j for j, key in enumerate(keys(extra[0])) if key not in represented]
+    return tuple(
+        None if x is None else np.column_stack((x, b[:, append]))
+        for x, b in zip(compact, extra, strict=True)
+    )
+
+
 def _strongest(scores, cap):
     """Do not use column order to split equal-score groups at the budget."""
     values = np.round(scores, 10)

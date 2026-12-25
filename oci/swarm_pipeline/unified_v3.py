@@ -9803,8 +9803,10 @@ def _fit_cate_experts_set(
     if mode == "small":
         return out
 
-    if (use_sparse_effect or use_sparse_prior) and sparse_view is None:
-        sparse_view = (Xc_tr, Xc_va, Xc_q)
+    if use_sparse_effect or use_sparse_prior:
+        from oci.swarm_pipeline.sparse_score import augment_sparse_view
+
+        sparse_view = augment_sparse_view((Xc_tr, Xc_va, Xc_q), sparse_view)
     if use_sparse_effect:
         assert sparse_view is not None
         # Fold-specific residuals and training-only dictionary. The returned

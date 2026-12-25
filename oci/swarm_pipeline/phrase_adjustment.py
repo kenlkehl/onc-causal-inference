@@ -12,7 +12,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
@@ -28,6 +28,7 @@ from oci.swarm_pipeline.phrase_factors import (
     sentence_set,
 )
 from oci.swarm_pipeline.schema import PatientHistory
+from oci.swarm_pipeline.sparse_score import _strongest
 
 # Keep numeric values separate from word incidence. Learn the useful channels
 # from their occurrence in the fitting rows, without a clinical vocabulary.
@@ -196,6 +197,18 @@ def _base_matrix(
     assignment: np.ndarray,
     encode: Callable[[str], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """The full outcome-free basis, before task-specific budgets."""
+    if assignment.shape != (n,):
+        raise ValueError("Unaligned assignments")
+    base, changed, _ = _basis_parts(data, n, encode)
+    return base, changed
+
+
+def _basis_parts(
+    data: PhraseInputs,
+    n: int,
+    encode: Callable[[str], np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray, int]:
     rows = data.rows
     manual = _manual_columns(data.manual, n) if data.manual is not None else []
     coverage = Counter(k for row in rows[:n] for k in row.series)
@@ -220,21 +233,6 @@ def _base_matrix(
     # All later top-score ties follow this order. It depends on training
     # values alone, never the caller's column order or an evaluation row.
     indices = [groups[key] for key in sorted(groups)]
-    if len(indices) > 96:
-        # Spend a finite budget by training association, never by caller
-        # column order. Tied blocks at the cutoff are dropped together.
-        x = a[:n, [group[0] for group in indices]]
-        score = np.abs(
-            np.einsum(
-                "ij,i->j", np.ascontiguousarray(x), assignment - assignment.mean()
-            )
-        )
-        score = np.round(score / np.maximum(np.linalg.norm(x, axis=0), 1e-10), 10)
-        order = np.argsort(-score, kind="stable")
-        k = 96
-        while k and score[order[k - 1]] == score[order[k]]:
-            k -= 1
-        indices = [indices[j] for j in order[:k]]
     columns = a[:, [group[0] for group in indices]].copy()
     for j, group in enumerate(indices):
         if len(group) > 1:
@@ -264,7 +262,7 @@ def _base_matrix(
             )
         blocks.append(np.vstack((tr, va)))
         changed |= np.any(~seen & (va != 0), axis=1)
-    return np.column_stack(blocks), changed
+    return np.column_stack(blocks), changed, columns.shape[1]
 
 
 def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:
@@ -464,6 +462,46 @@ class _Assignment:
     pairs: np.ndarray
     curved: np.ndarray | None = None
     extra_columns: int = 0
+
+
+def _select_budget(structured: np.ndarray, target: np.ndarray, cap: int) -> np.ndarray:
+    """A separate column budget per training task. Never split exact ties."""
+    if structured.shape[1] <= cap:
+        return np.arange(structured.shape[1])
+    score = np.abs(
+        np.einsum("ij,i->j", np.ascontiguousarray(structured), target - target.mean())
+    )
+    return _strongest(
+        score / np.maximum(np.linalg.norm(structured, axis=0), 1e-10), cap
+    )
+
+
+def _outcome_view(
+    base: np.ndarray,
+    n_structured: int,
+    selected: np.ndarray,
+    a: np.ndarray,
+    y: np.ndarray,
+    assignment: _Assignment,
+) -> tuple[np.ndarray, _Assignment]:
+    """Add prognostic and signed outcome screens only after assignment fitting."""
+    if len(selected) == base.shape[1]:
+        return base, assignment
+    n = len(a)
+    structured = base[:n, :n_structured]
+    centered = np.asarray(y, float).copy()
+    for k in (0, 1):
+        centered[a == k] -= centered[a == k].mean()
+    more = np.union1d(
+        _select_budget(structured, centered, 32),
+        _select_budget(structured, (a - a.mean()) * centered, 32),
+    )
+    added = np.setdiff1d(more, selected)
+    # Pair coordinates refer to [base, lexical] with -1 for an intercept.
+    # New columns enter between these two blocks. Keep already selected
+    # terms aligned so the product screen cannot select them a second time.
+    moved = assignment.pairs + len(added) * (assignment.pairs >= len(selected))
+    return base[:, np.r_[selected, added]], replace(assignment, pairs=moved)
 
 
 def _assignment(
@@ -677,14 +715,24 @@ def fit_phrase_candidates(
             ]
     else:
         data = train.append(evaluation)
-        base, transported = _base_matrix(data, n, a, encode)
+        base, transported, n_structured = _basis_parts(data, n, encode)
         text = _lexical_matrix(data.rows, n)
-        assn = _assignment(base, text, a, balance=balance)
+        # Bound the quadratic nuisance dictionaries without constraining
+        # the effect expert to covariates that predict treatment.
+        selected = np.r_[
+            _select_budget(base[:n, :n_structured], a, 96),
+            np.arange(n_structured, base.shape[1]),
+        ]
+        assignment_base = base if len(selected) == base.shape[1] else base[:, selected]
+        assn = _assignment(assignment_base, text, a, balance=balance)
         e = assn.predicted
         added = assn.extra_columns
         m0 = m1 = None
         if y is not None:
-            m0, m1 = _outcome(base, text, a, y, binary, assn)
+            outcome_base, shifted = _outcome_view(
+                base, n_structured, selected, a, y, assn
+            )
+            m0, m1 = _outcome(outcome_base, text, a, y, binary, shifted)
     if swap:
         return PhrasePredictions(1.0 - e, m1, m0, base, transported, added)
     return PhrasePredictions(e, m0, m1, base, transported, added)
