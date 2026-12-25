@@ -19,7 +19,7 @@ from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit
 
-from oci.swarm_pipeline.observed_variation import observed_variation
+from oci.swarm_pipeline.observed_variation import scale_observed
 from oci.swarm_pipeline.phrase_balance import assignment_curvature, bounded_products
 from oci.swarm_pipeline.phrase_factors import (
     _SENTENCE,
@@ -140,14 +140,9 @@ def prepare_phrase_inputs(
 
 def _standardize(x: np.ndarray, n: int) -> np.ndarray:
     """Center observed values, mean-impute and clip by training scales only."""
-    good = np.isfinite(x)
-    counts = np.maximum(good[:n].sum(axis=0), 1)
-    mean = np.where(good[:n], x[:n], 0.0).sum(axis=0) / counts
-    centered = np.where(good, x - mean, 0.0)
-    sd = np.sqrt(np.mean(centered[:n] ** 2, axis=0))
-    keep = observed_variation(x[:n]) & np.isfinite(sd) & (sd > 0.0)
-    scaled: np.ndarray = np.clip(centered[:, keep] / sd[keep], -5.0, 5.0)
-    return scaled
+    train, predicted = scale_observed(x[:n], x[n:], clip=5.0, indicators=False)
+    assert train is not None and predicted is not None
+    return np.vstack((train, predicted))
 
 
 def _manual_columns(x: np.ndarray, n: int) -> list[np.ndarray]:

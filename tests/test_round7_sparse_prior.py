@@ -8,7 +8,6 @@ import pytest
 from oci.swarm_pipeline.sparse_prior import (
     _auxiliary_support,
     _prior,
-    _residual_weight,
     sparse_prior_effect,
 )
 
@@ -90,11 +89,11 @@ def test_sparse_prior_inactive_cases(case):
 
 
 def test_sparse_prior_full_prior_and_partial_dictionary():
-    x, _, a, y, q, _, _ = _data()
+    x, _, a, y, _, _, _ = _data()
     z, side, strength = _auxiliary_support(x, a, y)
     assert side[0] > side.mean()
     assert 0 <= strength <= 0.5
-    assert 0 <= _residual_weight(z, a, q) <= 1
+    assert z.shape[0] == len(a) and np.isfinite(z).all()
     p = len(side)
     main = np.arange(p)
     i, j = np.triu_indices(p)

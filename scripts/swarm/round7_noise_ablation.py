@@ -51,10 +51,9 @@ def ablate(data):
     predictions = {"score": score()}
     with patch.object(sparse_score, "_fit_effects", sparse_prior._fit_adaptive):
         predictions["updated"] = score()
-    with patch.object(sparse_prior, "_residual_weight", lambda *args: 1.0):
-        with patch.object(sparse_prior, "_prior", uniform_prior):
-            predictions["adjusted"] = prior()
-        predictions["shared"] = prior()
+    # The revised prior uses the cross-fitted residual directly. Its
+    # previous "shared" and "adjusted" variants are now the same as "prior"
+    # and "uniform". Use the archived source to replay the original runs.
     predictions["prior"] = prior()
 
     # Checks for path dependence and a simpler model with no supplied pilots.
@@ -62,8 +61,9 @@ def ablate(data):
         predictions["uniform"] = prior()
     with patch.object(sparse_prior, "_fit_adaptive", sparse_score._fit_effects):
         predictions["fixed"] = prior()
-    with patch.object(sparse_prior, "_residual_weight", lambda *args: 0.5):
-        predictions["half"] = prior()
+    # This diagnostic changes the supplied propensity, including the
+    # prognostic control, and never changes the estimator internally.
+    predictions["half_pilot"] = prior(0.5 * w + 0.5 * (a - a.mean()))
     predictions["raw"] = prior(a - a.mean(), y - y.mean())
     result = {key: float(np.std(pred - tau)) for key, pred in predictions.items()}
 

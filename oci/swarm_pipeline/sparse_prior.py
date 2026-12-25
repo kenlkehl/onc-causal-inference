@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from oci.swarm_pipeline.observed_variation import scale_observed
 from oci.swarm_pipeline.sparse_score import _score_dictionary, _strongest
 
 
@@ -61,24 +62,6 @@ def _auxiliary_support(x, treatment, outcome):
     hits = hits[scores[hits] > 2.0 * np.log(2.0 * p * (p + 1))]
     products = z[:, i[hits]] * z[:, j[hits]]
     return np.column_stack((common, products)), side, strength
-
-
-def _residual_weight(common, treatment, propensity):
-    """Keep the residual assignment when propensity predicts beyond the controls.
-
-    The ridge toward one is the variance of one fair Bernoulli observation.
-    This is a predictive choice for one candidate only. The propensity used
-    for the causal scores and outer validation remains unchanged.
-    """
-    centered = common - common.mean(axis=0)
-    a = treatment - treatment.mean()
-    q = propensity - propensity.mean()
-    if centered.shape[1]:
-        gram = centered.T @ centered + (0.005 * len(a)) * np.eye(centered.shape[1])
-        values = np.column_stack((a, q))
-        residual = values - centered @ np.linalg.solve(gram, centered.T @ values)
-        a, q = residual.T
-    return float(np.clip((q @ a + 0.25) / (q @ q + 0.25), 0.0, 1.0))
 
 
 def _prior(main, i, j, masses, side, strength):
@@ -169,16 +152,9 @@ def sparse_prior_effect(
 
     if n < 24 or not x_train.shape[1]:
         return zeros()
-    center = np.mean(x_train, axis=0)
-    scale = np.std(x_train, axis=0)
-    keep = (np.ptp(x_train, axis=0) > 0) & (scale > 1e-10)
-    if not np.any(keep):
+    x, valid_x, query_x = scale_observed(x_train, x_valid, x_query)
+    if not x.shape[1]:
         return zeros()
-
-    def standardize(z):
-        return np.clip((z[:, keep] - center[keep]) / scale[keep], -6.0, 6.0)
-
-    x = standardize(x_train)
     a = np.asarray(treatment, dtype=float)
     y = np.asarray(outcome, dtype=float)
     e = a - treatment_residual
@@ -189,8 +165,9 @@ def sparse_prior_effect(
     sw = np.sqrt(precision)
     if np.sum(precision * treatment_residual**2) <= 1e-10:
         return zeros()
-    weight = _residual_weight(common, a, e)
-    v = sw * (weight * treatment_residual + (1.0 - weight) * (a - a.mean()))
+    # Use the supplied cross-fitted treatment residual throughout. Mixing
+    # in the marginal prevalence can restore confounding in the design.
+    v = sw * treatment_residual
     v2 = float(v @ v)
     if v2 <= 1e-10:
         return zeros()
@@ -233,6 +210,6 @@ def sparse_prior_effect(
     def apply(b):
         if b is None:
             return None
-        return expand(standardize(b))[:, valid] @ beta - offset
+        return expand(b)[:, valid] @ beta - offset
 
-    return train - offset, apply(x_valid), apply(x_query)
+    return train - offset, apply(valid_x), apply(query_x)

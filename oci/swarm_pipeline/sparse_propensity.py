@@ -5,9 +5,48 @@ from __future__ import annotations
 import numpy as np
 from scipy.special import expit, logit
 
-from oci.swarm_pipeline.observed_variation import observed_variation
+from oci.swarm_pipeline.observed_variation import scale_observed
 from oci.swarm_pipeline.sparse_prior import _fit_adaptive
-from oci.swarm_pipeline.sparse_score import _score_dictionary
+from oci.swarm_pipeline.sparse_score import _score_dictionary, _strongest
+
+
+def _fit_logistic(x: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """Regularized Bernoulli likelihood on a small standardized dictionary.
+
+    Unit ridge on slopes, unpenalized intercept. Backtracking keeps Newton
+    steps stable for a rare arm or perfect separation.
+    """
+    design = np.column_stack((np.ones(len(a)), x))
+    penalty = np.r_[0.0, np.ones(x.shape[1])]
+    coef = np.zeros(design.shape[1])
+    coef[0] = logit(a.mean())
+
+    def loss(b):
+        eta = design @ b
+        return float(
+            np.sum(np.logaddexp(0.0, (1.0 - 2.0 * a) * eta)) + 0.5 * (penalty * b) @ b
+        )
+
+    for _ in range(64):
+        prob = expit(design @ coef)
+        grad = design.T @ (prob - a) + penalty * coef
+        hess = (design.T * (prob * (1.0 - prob))) @ design + np.diag(penalty)
+        step = np.linalg.solve(hess, grad)
+        if np.max(np.abs(step)) < 1e-11:
+            break
+        initial = loss(coef)
+        slope = float(grad @ step)
+        frac = 1.0
+        while loss(coef - frac * step) > initial - 1e-4 * frac * slope + 1e-12 * (
+            1.0 + initial
+        ):
+            frac *= 0.5
+            if frac < 1e-12:
+                raise ArithmeticError("No descent step in sparse assignment likelihood")
+        coef -= frac * step
+    else:
+        raise ArithmeticError("Sparse assignment likelihood did not converge")
+    return coef
 
 
 def sparse_propensity(
@@ -22,17 +61,9 @@ def sparse_propensity(
     if n < 24 or not x_train.shape[1] or np.ptp(a) == 0:
         return np.full(len(x_eval), p)
 
-    raw = np.vstack((x_train, x_eval)).astype(float, copy=False)
-    good = np.isfinite(raw)
-    count = good[:n].sum(axis=0)
-    mean = np.where(good[:n], raw[:n], 0.0).sum(axis=0) / np.maximum(count, 1)
-    centered = np.where(good, raw - mean, 0.0)
-    scale = np.sqrt((centered[:n] ** 2).mean(axis=0))
-    keep = observed_variation(raw[:n]) & np.isfinite(scale) & (scale > 0.0)
-    z = np.clip(centered[:, keep] / scale[keep], -6.0, 6.0)
-    missing = (~good[:, (count > 0) & (count < n)]).astype(float)
-    missing -= missing[:n].mean(axis=0)
-    x = np.column_stack((z, missing))
+    tr, ev = scale_observed(x_train, x_eval)
+    assert tr is not None and ev is not None
+    x = np.vstack((tr, ev))
 
     # An intercept takes the place of the constant effect in the existing
     # regression. Neither outcomes nor evaluation rows affect the screen.
@@ -41,16 +72,25 @@ def sparse_propensity(
     if not len(main):
         return np.full(len(x_eval), p)
     features = np.column_stack((x[:, main], x[:, i] * x[:, j]))
-    design = features[:n].copy()
-    design -= design.mean(axis=0)
+    center = features[:n].mean(axis=0)
+    design = features[:n] - center
     norms = np.linalg.norm(design, axis=0)
     valid = norms > 1e-8 * np.sqrt(n)
+    # Adaptive linear coefficients screen directions only. Require at least
+    # one marginal Bernoulli noise SD on unit-norm columns. Limit the joint
+    # refit and never use column order to resolve a boundary tie.
     beta = _fit_adaptive(design[:, valid] / norms[valid], residual, mass[valid])
-    fitted = np.einsum("ij,j->i", features[:, valid], beta / norms[valid])
-    # First-order logistic link around the training mean. The existing
-    # simplex and Platt gate still run on held-out nuisance predictions.
-    deviation = fitted[n:] - fitted[:n].mean()
-    probability: np.ndarray = expit(logit(p) + deviation / (p * (1.0 - p)))
+    magnitude = np.abs(beta) / np.sqrt(p * (1.0 - p))
+    chosen = _strongest(magnitude, min(32, n // 12))
+    cols = np.flatnonzero(valid)[chosen[magnitude[chosen] >= 1.0]]
+    if not len(cols):
+        return np.full(len(x_eval), p)
+    z = (features[:, cols] - center[cols]) * (np.sqrt(n) / norms[cols])
+    coef = _fit_logistic(z[:n], a)
+    logits = coef[0] + np.einsum(
+        "ij,j->i", np.ascontiguousarray(z[n:]), coef[1:], optimize=False
+    )
+    probability: np.ndarray = expit(logits)
     clipped: np.ndarray = np.clip(probability, 1e-6, 1.0 - 1e-6)
     return clipped
 

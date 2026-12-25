@@ -11,6 +11,8 @@ from __future__ import annotations
 import numpy as np
 from scipy.special import logsumexp
 
+from oci.swarm_pipeline.observed_variation import scale_observed
+
 
 def _strongest(scores, cap):
     """Do not use column order to split equal-score groups at the budget."""
@@ -111,16 +113,9 @@ def sparse_effect(
     u = u - v * ((u @ v) / norm2)
     if float(u @ u) < 1e-18:
         return tuple(zero(a) for a in matrices)
-    keep = np.ptp(x_train, axis=0) > 0
-    if not np.any(keep):
+    x, valid_x, query_x = scale_observed(x_train, x_valid, x_query)
+    if not x.shape[1]:
         return tuple(zero(a) for a in matrices)
-    center = np.mean(x_train[:, keep], axis=0)
-    scale = np.maximum(np.std(x_train[:, keep], axis=0), 1e-10)
-
-    def standardize(a):
-        return np.clip((a[:, keep] - center) / scale, -6.0, 6.0)
-
-    x = standardize(x_train)
     main, i, j, prior = _score_dictionary(x, v, u)
     if not len(main):
         return tuple(zero(a) for a in matrices)
@@ -141,6 +136,6 @@ def sparse_effect(
     def apply(a):
         if a is None:
             return None
-        return expand(standardize(a))[:, cols] @ coef - offset
+        return expand(a)[:, cols] @ coef - offset
 
-    return tr - offset, apply(x_valid), apply(x_query)
+    return tr - offset, apply(valid_x), apply(query_x)
