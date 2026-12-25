@@ -40,6 +40,8 @@ class FollowupScreen:
     diagnostics: dict[str, Any]
     warning: np.ndarray
     hits: list[tuple[dict[str, Any], np.ndarray]] = field(default_factory=list)
+    oof_masks: dict[int, np.ndarray] = field(default_factory=dict)
+    fold_partitions: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -356,6 +358,74 @@ def _core(
     return float(p[idx[ok][-1]]) if ok.any() else None
 
 
+def _oof_group_for_hit(
+    data: list[_Fold],
+    folds: np.ndarray,
+    p: np.ndarray,
+    withdrawn: np.ndarray,
+    observed: np.ndarray,
+) -> tuple[np.ndarray, dict[int, tuple[np.ndarray, np.ndarray]]]:
+    """Strictly fold-local partition U_a^{(k)} for P0-09 (ZERO validation contamination!).
+
+    For each outer fold k, fits ONE linear score model b_k and score cut cut_k strictly
+    inside f.train (using an inner 3-fold OOF score inside f.train), then applies that
+    EXACT SAME rule (b_k, cut_k) to BOTH f.train and f.valid.
+    """
+    n_tot = len(withdrawn)
+    group_oof = np.zeros(n_tot, dtype=bool)
+    fold_parts: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    eligible = withdrawn | observed
+    for f in data:
+        k_id = int(folds[f.valid[0]])
+        n_tr = len(f.train)
+        w_tr = withdrawn[f.train]
+        o_tr = observed[f.train]
+        elig_tr = eligible[f.train]
+        p_in = np.full(n_tr, 0.5, dtype=np.float64)
+        in_fold = np.zeros(n_tr, dtype=np.int64)
+        for lbl_mask in (w_tr, o_tr, ~elig_tr):
+            idx_l = np.flatnonzero(lbl_mask)
+            if idx_l.size > 0:
+                ord_l = sorted(
+                    idx_l.tolist(),
+                    key=lambda r: f.x_train[r].round(8).tobytes() if f.x_train.shape[1] else b"",
+                )
+                for pos, r in enumerate(ord_l):
+                    in_fold[r] = pos % 3
+        inner_ok = True
+        for k_in in range(3):
+            tr_i = (in_fold != k_in) & elig_tr
+            va_i = in_fold == k_in
+            if not np.any(va_i):
+                continue
+            if int(np.sum(tr_i)) < 4:
+                inner_ok = False
+                break
+            try:
+                b_in = _ridge(f.x_train[tr_i], w_tr[tr_i])
+                p_in[va_i] = expit(f.x_train[va_i] @ b_in[1:] + b_in[0]).round(10)
+            except _Nonconvergence:
+                inner_ok = False
+                break
+        cut_k = _core(p_in, w_tr, o_tr) if inner_ok else None
+        if cut_k is None:
+            # P0-09 conservative fallback: undetected on training fold -> empty so bounds demote S_a -> empty
+            u_tr_k = np.zeros(n_tr, dtype=bool)
+            u_va_k = np.zeros(len(f.valid), dtype=bool)
+        else:
+            try:
+                b_full = _ridge(f.x_train[elig_tr], w_tr[elig_tr])
+                p_tr_rule = expit(f.x_train @ b_full[1:] + b_full[0]).round(10)
+                u_tr_k = p_tr_rule >= float(cut_k)
+                u_va_k = p[f.valid] >= float(cut_k)
+            except _Nonconvergence:
+                u_tr_k = np.zeros(n_tr, dtype=bool)
+                u_va_k = np.zeros(len(f.valid), dtype=bool)
+        group_oof[f.valid] = u_va_k
+        fold_parts[k_id] = (u_tr_k, u_va_k)
+    return group_oof, fold_parts
+
+
 def _timing_p(times: np.ndarray, landmark: float) -> float:
     """One-sided KS reference for excess *late* withdrawals.
 
@@ -644,6 +714,9 @@ def screen_followup_support(
             "arm_joint_mass": float(cell.mean()),
         }
         result.hits.append((hit, group))
+        g_oof, f_parts = _oof_group_for_hit(data, folds, p, withdrawn, observed)
+        result.oof_masks[arm] = g_oof
+        result.fold_partitions[arm] = f_parts
 
     diag["active"] = diag["n_arm_landmarks_fitted"] > 0
     if diag["n_solver_failures"]:

@@ -1,0 +1,1330 @@
+"""Fold-local covariate-stratified partial-identification bounds & boundary-valid CIs.
+
+Implements Round 9 M1d Section 2.4 (resolving External Astra Audit #1c P0-C06, P0-C07):
+  - Regime A (Global Gate I1 / I2 / I3 abstention): forces S_a^{(k)} = empty for all folds;
+    reports empirical Manski plug-in + exact finite-sample Hoeffding (1963) Chernoff-KL
+    95% population scalar ATE CI & simultaneous identified-set CI (proven >= 1 - alpha
+    uniformly over ALL n >= 1 and ALL bounded distributions on [0, H], binary and RMST).
+  - Regime B (Localized Gate I4 overlap wall — Case U-B): assumes conditional exchangeability
+    and local positivity strictly on S_a^{(k)}; zero outcome extrapolation on U_a^{(k)}.
+  - Regime C (Localized Gate I5 RMST follow-up wall without positivity failure — Sharp Case U-A):
+    uses a strictly training-only per-row conditional supported horizon t_max^{(k)}(X_i) inside
+    U_a^{(k)} cap D_{-k} (handling homogeneous, heterogeneous, empty, and full-horizon cells),
+    with ZERO post-t_max survival or censoring assumptions on U_a^{(k)}.
+
+Hard M1d invariants enforced:
+  - P0-C06: Post-projection non-degeneracy check catching Case U-B zero width, negative DR
+    survival, AND domain-clipping collapse ([1.1, 1.2] -> [1, 1]), cascading cleanly to
+    Case U-B and then to terminal conservative assumption-free full Manski (provably
+    post-projection width >= H > 0 ALWAYS).
+  - P0-C07: Exact finite-sample uniform >= 0.95 Chernoff-KL scalar & simultaneous CIs on
+    assumption-free Manski (via sign-splitting zeta_lo in [-H, 0], zeta_hi in [0, +H]);
+    cross-fitted asymptotic Imbens-Manski CI (explicit root eq) + KL boundary safeguard with
+    well-defined empty-arm n_eff = float(max(n, 1)) on stratified bounds.
+  - Exact A <-> 1-A swap equivariance ([L, U] -> [-U, -L]), exact RMST horizon scaling,
+    and exact 0.0 query-batch independence.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+from scipy.optimize import brentq, minimize
+from scipy.special import expit
+from scipy.stats import hypergeom, norm
+
+from .feasibility import GLOBAL_ATE_ABSTENTION_REASONS, _within_arm_ess_and_leverage
+from .round3_components import effective_supported_horizon, km_censor_survival_at
+
+
+def _swap_symmetric_folds_local(a_int: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
+    """Exact treatment-swap-symmetric stratified K-fold assignment."""
+    n = len(a_int)
+    k_eff = max(2, min(int(n_folds), n // 2))
+    folds = np.zeros(n, dtype=np.int64)
+    for arm_val in (0, 1):
+        idx = np.flatnonzero(a_int == arm_val)
+        if idx.size == 0:
+            continue
+        rng = np.random.default_rng(int(seed))
+        perm = rng.permutation(idx)
+        for pos, row_i in enumerate(perm):
+            folds[int(row_i)] = pos % k_eff
+    return folds
+
+
+def _fit_ridge_logistic(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_va: np.ndarray,
+    *,
+    l2: float = 2.0,
+) -> np.ndarray:
+    """Exact label-flip-symmetric L2-penalized logistic regression."""
+    n_va = X_va.shape[0]
+    p_bar = float(np.clip(np.mean(y_tr), 1e-4, 1.0 - 1e-4))
+    if X_tr.shape[1] == 0 or float(np.std(y_tr)) < 1e-12 or len(y_tr) < 4:
+        return np.full(n_va, p_bar, dtype=np.float64)
+    y_bin = np.asarray(y_tr, dtype=np.float64)
+    s_y = 2.0 * y_bin - 1.0
+    b0 = np.zeros(X_tr.shape[1] + 1, dtype=np.float64)
+    b0[0] = math.log(p_bar / (1.0 - p_bar))
+    n_f = float(len(y_bin))
+    reg = float(l2)
+
+    def obj(b: np.ndarray) -> tuple[float, np.ndarray]:
+        eta = np.clip(X_tr @ b[1:] + b[0], -25.0, 25.0)
+        loss = float(np.mean(np.logaddexp(0.0, -s_y * eta))) + 0.5 * (reg / n_f) * float(np.dot(b[1:], b[1:]))
+        prob_neg = expit(-s_y * eta)
+        g_eta = (-s_y * prob_neg) / n_f
+        grad = np.zeros_like(b)
+        grad[0] = float(np.sum(g_eta))
+        grad[1:] = X_tr.T @ g_eta + (reg / n_f) * b[1:]
+        return loss, grad
+
+    res = minimize(obj, b0, method="L-BFGS-B", jac=True, options={"ftol": 1e-10, "maxiter": 120})
+    b_hat = res.x if (res.success and np.all(np.isfinite(res.x))) else b0
+    return np.clip(expit(np.clip(X_va @ b_hat[1:] + b_hat[0], -25.0, 25.0)), 1e-4, 1.0 - 1e-4)
+
+
+def _fit_ridge_regression(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_va: np.ndarray,
+    *,
+    l2: float = 5.0,
+) -> np.ndarray:
+    """Closed-form L2-penalized ridge regression with unpenalized intercept."""
+    n_tr, d = X_tr.shape
+    y_mean = float(np.mean(y_tr))
+    if d == 0 or n_tr < 4 or float(np.std(y_tr)) < 1e-12:
+        return np.full(X_va.shape[0], y_mean, dtype=np.float64)
+    xc = X_tr - np.mean(X_tr, axis=0, keepdims=True)
+    xvc = X_va - np.mean(X_tr, axis=0, keepdims=True)
+    yc = y_tr - y_mean
+    lam = max(float(l2), 1e-3 * float(n_tr))
+    if d <= n_tr:
+        gram = xc.T @ xc + lam * np.eye(d, dtype=np.float64)
+        coef = np.linalg.solve(gram, xc.T @ yc)
+        return y_mean + xvc @ coef
+    gram = xc @ xc.T + lam * np.eye(n_tr, dtype=np.float64)
+    dual = np.linalg.solve(gram, yc)
+    return y_mean + xvc @ (xc.T @ dual)
+
+
+def _prep_fold_x(
+    X_raw: np.ndarray | None,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    *,
+    max_rank: int = 32,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly training-fold standardized, clipped, optional-SVD feature transform."""
+    n_tr, n_va = len(tr_idx), len(va_idx)
+    if X_raw is None or X_raw.ndim != 2 or X_raw.shape[1] == 0 or n_tr == 0:
+        return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
+    X_tr_raw = X_raw[tr_idx]
+    X_va_raw = X_raw[va_idx]
+    fin_tr = np.isfinite(X_tr_raw)
+    cols_tr: list[np.ndarray] = []
+    cols_va: list[np.ndarray] = []
+    for j in range(X_tr_raw.shape[1]):
+        ft = fin_tr[:, j]
+        if int(np.sum(ft)) < 2:
+            continue
+        obs = X_tr_raw[ft, j]
+        if float(np.max(obs)) <= float(np.min(obs)):
+            continue
+        mu = float(np.mean(obs))
+        z_tr = np.where(ft, X_tr_raw[:, j] - mu, 0.0)
+        sd = math.sqrt(float(np.mean(z_tr * z_tr)))
+        if not math.isfinite(sd) or sd <= 1e-10:
+            continue
+        z_va = np.where(np.isfinite(X_va_raw[:, j]), X_va_raw[:, j] - mu, 0.0)
+        cols_tr.append(np.clip(z_tr / sd, -5.0, 5.0))
+        cols_va.append(np.clip(z_va / sd, -5.0, 5.0))
+    if not cols_tr:
+        return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
+    Zt = np.column_stack(cols_tr)
+    Zv = np.column_stack(cols_va)
+    if Zt.shape[1] > max_rank and n_tr >= 8:
+        _, svals, vt = np.linalg.svd(Zt, full_matrices=False)
+        r = min(int(max_rank), int(np.sum(svals > 1e-8)))
+        if r > 0:
+            v_r = vt[:r].T
+            Zt = Zt @ v_r
+            Zv = Zv @ v_r
+            sd_r = np.maximum(np.std(Zt, axis=0), 1e-8)
+            Zt = np.clip(Zt / sd_r, -5.0, 5.0)
+            Zv = np.clip(Zv / sd_r, -5.0, 5.0)
+        else:
+            return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
+    return Zt, Zv
+
+
+def _fit_predict_rmst_fold_dr(
+    Zt_arm: np.ndarray,
+    t_arm: np.ndarray,
+    ev_arm: np.ndarray,
+    Zv_all: np.ndarray,
+    t_va_all: np.ndarray,
+    ev_va_all: np.ndarray,
+    arm_mask_va: np.ndarray,
+    *,
+    max_bins: int = 16,
+    eta_g: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast fold-local discrete-hazard RMST DR estimator on [0, 1] strictly from arm training rows."""
+    from .unified_v3 import _build_fold_rmst_grid_and_locs, compute_rmst_pseudo_outcome
+
+    n_va = Zv_all.shape[0]
+    t_tr = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
+    ev_tr = np.where(t_tr >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
+    edges, bin_locs = _build_fold_rmst_grid_and_locs(
+        t_tr, ev_tr, max_bins=max_bins, exact_unrounded_edges=True
+    )
+    m_bins = len(edges) - 1
+    h_va = np.zeros((n_va, m_bins), dtype=np.float64)
+    lc_va = np.zeros((n_va, m_bins), dtype=np.float64)
+
+    j_tr = np.where(t_tr >= 1.0, m_bins + 1, np.clip(np.searchsorted(edges, t_tr, side="left"), 1, m_bins))
+    for b in range(1, m_bins + 1):
+        at_risk = j_tr >= b
+        n_r = int(np.sum(at_risk))
+        if n_r == 0:
+            continue
+        y_ev_b = ((j_tr[at_risk] == b) & (ev_tr[at_risk] == 1)).astype(np.float64)
+        if np.any(y_ev_b > 0.5):
+            if n_r >= 12 and int(np.sum(y_ev_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                h_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[at_risk], y_ev_b, Zv_all, l2=6.0)
+            else:
+                h_va[:, b - 1] = float(np.mean(y_ev_b))
+        ce_risk = at_risk & ~((j_tr == b) & (ev_tr == 1))
+        n_cr = int(np.sum(ce_risk))
+        if n_cr > 0:
+            y_ce_b = ((j_tr[ce_risk] == b) & (ev_tr[ce_risk] == 0)).astype(np.float64)
+            if np.any(y_ce_b > 0.5):
+                if n_cr >= 12 and int(np.sum(y_ce_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                    lc_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[ce_risk], y_ce_b, Zv_all, l2=6.0)
+                else:
+                    lc_va[:, b - 1] = float(np.mean(y_ce_b))
+
+    t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
+    ev_va_c = np.where(t_va_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
+    mu_va, y_rr_va, _ = compute_rmst_pseudo_outcome(
+        t_va_c, ev_va_c, edges, h_va, lc_va, bin_locs=bin_locs, eta_g=eta_g
+    )
+    y_out = np.where(arm_mask_va, y_rr_va, 0.0)
+    return mu_va, y_out
+
+
+def _fit_predict_rmst_cond_horizon_dr(
+    Zt_arm: np.ndarray,
+    t_arm: np.ndarray,
+    ev_arm: np.ndarray,
+    Zv_all: np.ndarray,
+    t_va_all: np.ndarray,
+    ev_va_all: np.ndarray,
+    arm_mask_va: np.ndarray,
+    *,
+    g_thr: float = 0.05,
+    max_bins: int = 16,
+    eta_g: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Training-only conditional-horizon DR RMST(t_max(X)) & S(t_max(X)) on [0, 1] (M1d P0-C06).
+
+    Fits discrete event/censoring hazards strictly on U_a^{(k)} cap D_{-k} cap {A=a}.
+    For each validation row i (using ONLY covariate Zv_all[i] and training statistics):
+      - Determines its conditional supported last bin b*(X_i) as the largest bin b such that
+        for every l <= b: training at-risk count n_risk_tr[l] >= 5, training marginal KM
+        censoring survival G_marg_tr(e_{l-1}) >= g_thr, AND training-fitted conditional
+        censoring survival entering bin l satisfies G_hat(e_{l-1} | X_i) >= g_thr.
+      - Sets t_max(X_i) = edges[b*(X_i)] in [0, 1] (with b*=0 -> t_max=0, exact [0, 1] bound;
+        and b*=M -> t_max=1, full horizon).
+      - Evaluates exact division-free truncated DR-RMST(t_max(X_i)) and DR-Surv(t_max(X_i))
+        summing strictly over supported bins l <= b*(X_i) where G_hat >= g_thr.
+    Handles homogeneous walls, heterogeneous sub-cell walls, empty support, and full-horizon
+    cleanly with ZERO validation outcome/censoring leakage into t_max(X_i).
+    """
+    from .unified_v3 import _build_fold_rmst_grid_and_locs
+
+    n_va = int(Zv_all.shape[0])
+    t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
+    ev_tr_c = np.where(
+        t_tr_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)
+    ).astype(np.int8)
+    if t_tr_c.size < 5 or n_va == 0:
+        z0 = np.zeros(n_va, dtype=np.float64)
+        z1 = np.ones(n_va, dtype=np.float64)
+        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0
+
+    edges, bin_locs = _build_fold_rmst_grid_and_locs(
+        t_tr_c, ev_tr_c, max_bins=max_bins, exact_unrounded_edges=True
+    )
+    m_bins = len(edges) - 1
+    if m_bins <= 0:
+        z0 = np.zeros(n_va, dtype=np.float64)
+        z1 = np.ones(n_va, dtype=np.float64)
+        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0), z0
+
+    h_va = np.zeros((n_va, m_bins), dtype=np.float64)
+    lc_va = np.zeros((n_va, m_bins), dtype=np.float64)
+    n_risk_tr = np.zeros(m_bins, dtype=np.int64)
+    g_marg_enter = np.ones(m_bins, dtype=np.float64)
+
+    j_tr = np.where(
+        t_tr_c >= 1.0, m_bins + 1, np.clip(np.searchsorted(edges, t_tr_c, side="left"), 1, m_bins)
+    )
+    g_m_cur = 1.0
+    for b in range(1, m_bins + 1):
+        at_risk = j_tr >= b
+        n_r = int(np.sum(at_risk))
+        n_risk_tr[b - 1] = n_r
+        g_marg_enter[b - 1] = g_m_cur
+        if n_r == 0:
+            g_m_cur = 0.0
+            continue
+        y_ev_b = ((j_tr[at_risk] == b) & (ev_tr_c[at_risk] == 1)).astype(np.float64)
+        if np.any(y_ev_b > 0.5):
+            if n_r >= 12 and int(np.sum(y_ev_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                h_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[at_risk], y_ev_b, Zv_all, l2=6.0)
+            else:
+                h_va[:, b - 1] = float(np.mean(y_ev_b))
+        ce_risk = at_risk & ~((j_tr == b) & (ev_tr_c == 1))
+        n_cr = int(np.sum(ce_risk))
+        if n_cr > 0:
+            y_ce_b = ((j_tr[ce_risk] == b) & (ev_tr_c[ce_risk] == 0)).astype(np.float64)
+            p_ce_m = float(np.mean(y_ce_b))
+            g_m_cur *= max(0.0, 1.0 - p_ce_m)
+            if np.any(y_ce_b > 0.5):
+                if n_cr >= 12 and int(np.sum(y_ce_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                    lc_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[ce_risk], y_ce_b, Zv_all, l2=6.0)
+                else:
+                    lc_va[:, b - 1] = p_ce_m
+
+    h_c = np.clip(h_va, 0.0, 1.0 - 1e-9)
+    lc_c = np.clip(lc_va, 0.0, 1.0 - 1e-9)
+    g_enter = np.ones((n_va, m_bins), dtype=np.float64)
+    if m_bins >= 2:
+        g_enter[:, 1:] = np.cumprod(1.0 - lc_c[:, :-1], axis=1)
+
+    # Strictly training-only marginal KM horizon cap on U_a^{(k)} cap D_{-k}
+    t_km_cap = float(effective_supported_horizon(t_tr_c, ev_tr_c, horizon=1.0, g_thr=g_thr))
+    # Per-row strictly covariate-only conditional supported last bin b_star[i] in {0..m_bins}
+    # A bin b (1-indexed) is supported for row i iff all l <= b satisfy n_risk_tr >= 5,
+    # g_marg_enter >= g_thr, g_enter[i] >= g_thr, and edges[b] <= t_km_cap + 1e-12.
+    bin_right_edges = edges[1:]
+    bin_ok = (
+        (n_risk_tr[None, :] >= 5)
+        & (g_marg_enter[None, :] >= float(g_thr))
+        & (g_enter >= float(g_thr))
+        & (bin_right_edges[None, :] <= t_km_cap + 1e-12)
+    )
+    prefix_ok = np.cumprod(bin_ok.astype(np.int8), axis=1) > 0
+    b_star = np.sum(prefix_ok, axis=1).astype(np.int64)  # 0..m_bins
+    t_max_va = edges[b_star]
+
+    # Validation event times & bin locations (used strictly in outcome evaluation, NEVER in b_star!)
+    t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
+    ev_va_c = np.where(
+        t_va_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)
+    ).astype(np.int8)
+    j_va = np.where(
+        t_va_c >= 1.0, m_bins + 1, np.clip(np.searchsorted(edges, t_va_c, side="left"), 1, m_bins)
+    )
+
+    dt = np.diff(edges)  # length m_bins
+    mu_rmst = np.zeros(n_va, dtype=np.float64)
+    phi_rmst_all = np.zeros(n_va, dtype=np.float64)
+    mu_surv = np.ones(n_va, dtype=np.float64)
+    phi_surv_all = np.ones(n_va, dtype=np.float64)
+
+    g_safe = np.maximum(g_enter, float(eta_g))
+    # Compute exact division-free truncated DR-RMST(edges[B]) and DR-Surv(edges[B]) per unique B > 0
+    for b_end in np.unique(b_star):
+        bi = int(b_end)
+        if bi <= 0:
+            continue
+        rows = np.flatnonzero(b_star == bi)
+        h_sub = h_c[rows, :bi]
+        g_sub = g_safe[rows, :bi]
+        surv_step = 1.0 - h_sub
+        # Suffix product Q_l = prod_{r=l+1}^{bi} (1 - h_r), Q_{bi} = 1
+        q_suf = np.ones((rows.size, bi), dtype=np.float64)
+        if bi >= 2:
+            q_suf[:, :-1] = np.cumprod(surv_step[:, 1:][:, ::-1], axis=1)[:, ::-1]
+        # Survival after each bin l = 1..bi: S_l = prod_{r=1}^l (1 - h_r), S_0 = 1
+        s_after = np.cumprod(surv_step, axis=1)
+        s_prev = np.ones_like(s_after)
+        if bi >= 2:
+            s_prev[:, 1:] = s_after[:, :-1]
+        s_end = np.clip(s_after[:, -1], 0.0, 1.0)
+
+        # Conditional RMST up to t_max = edges[bi] using exact midpoint/bin_loc convention
+        # Within bin l: integral of survival on [e_{l-1}, e_l] with atom at bin_locs[l-1]
+        # = (bin_locs[l-1] - e_{l-1}) * S_{l-1} + (e_l - bin_locs[l-1]) * S_l
+        e_lo_sub = edges[:bi]
+        e_hi_sub = edges[1 : bi + 1]
+        loc_sub = bin_locs[:bi]
+        w_pre = loc_sub - e_lo_sub
+        w_post = e_hi_sub - loc_sub
+        rmst_plug = np.sum(s_prev * w_pre[None, :] + s_after * w_post[None, :], axis=1)
+
+        # Post-bin residual continuation RMST given survival past bin l:
+        # delta_m_l = E[min(T, e_{bi}) | T > e_l] - loc_l
+        # Division-free form: (S_l * delta_m_l) = (e_l - loc_l)*S_l + sum_{r=l+1}^{bi} [w_pre_r S_{r-1} + w_post_r S_r]
+        # We need C_l = (S_l / S_{l-1})? Wait: dM_l = dN_l - Y_l h_l affects RMST by:
+        #   -(E[min(T, e_{bi}) | T > e_l] - loc_l) = -R_l, where R_l is computed division-free via
+        #   Q_{l,r} = prod_{u=l+1}^{r} (1 - h_u) -> backward recursion:
+        #   rem_after[bi-1] = w_post[bi-1]
+        #   rem_after[l-1]  = w_post[l-1] + w_pre[l] + (1 - h_l) * rem_after[l]
+        # Exact telescoping check: for no censoring (G=1), rmst_plug - sum_l (at_risk_l * rem_after_l * (dN_l - h_l))
+        # equals min(T_eff, edges[bi]) identically!
+        rem_after = np.zeros((rows.size, bi), dtype=np.float64)
+        rem_after[:, bi - 1] = w_post[bi - 1]
+        for l in range(bi - 2, -1, -1):
+            rem_after[:, l] = w_post[l] + w_pre[l + 1] + surv_step[:, l + 1] * rem_after[:, l + 1]
+
+        b_idx = np.arange(1, bi + 1, dtype=np.int64)[None, :]
+        jv = j_va[rows, None]
+        evv = ev_va_c[rows, None]
+        at_risk_v = (jv >= b_idx).astype(np.float64)
+        dn_v = ((jv == b_idx) & (evv == 1)).astype(np.float64)
+        dm_v = dn_v - h_sub
+
+        aug_rmst = np.sum((at_risk_v / g_sub) * rem_after * dm_v, axis=1)
+        aug_surv = np.sum((at_risk_v / g_sub) * q_suf * dm_v, axis=1)
+
+        mu_rmst[rows] = np.clip(rmst_plug, 0.0, float(edges[bi]))
+        phi_rmst_all[rows] = rmst_plug - aug_rmst
+        mu_surv[rows] = s_end
+        phi_surv_all[rows] = s_end - aug_surv
+
+    phi_rmst = np.where(arm_mask_va, phi_rmst_all, 0.0)
+    phi_surv = np.where(arm_mask_va, phi_surv_all, 0.0)
+    return mu_rmst, phi_rmst, mu_surv, phi_surv, t_max_va
+
+
+def _fit_predict_rmst_landmark_dr(
+    Zt_arm: np.ndarray,
+    t_arm: np.ndarray,
+    ev_arm: np.ndarray,
+    Zv_all: np.ndarray,
+    t_va_all: np.ndarray,
+    ev_va_all: np.ndarray,
+    arm_mask_va: np.ndarray,
+    *,
+    t_max: float,
+    max_bins: int = 16,
+    eta_g: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cross-fitted DR RMST(t_max) and landmark survival S(t_max) on [0, t_max] (M1c P0-R06c).
+
+    Returns ``(mu_rmst, phi_rmst, mu_surv, phi_surv)`` where:
+      - ``mu_rmst, phi_rmst`` are in [0, 1] normalized horizon units targeting E[min(T(a), t_max) | X],
+      - ``mu_surv, phi_surv`` target landmark survival S_a(t_max | X) = P(T(a) > t_max | X) via
+        exact division-free suffix-product discrete-hazard AIPCW augmentation (exact telescoping
+        to 1{T > t_max} under no censoring and doubly robust under independent censoring on [0, t_max]).
+    """
+    from .unified_v3 import _build_fold_rmst_grid_and_locs, compute_rmst_pseudo_outcome
+
+    n_va = Zv_all.shape[0]
+    tm = float(np.clip(t_max, 0.0, 1.0))
+    if tm <= 1e-6:
+        z0 = np.zeros(n_va, dtype=np.float64)
+        z1 = np.ones(n_va, dtype=np.float64)
+        return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0)
+
+    # Rescale strictly onto [0, 1] representing [0, tm]
+    t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
+    ev_tr_raw = np.asarray(ev_arm, dtype=np.int8)
+    u_tr = np.minimum(t_tr_c, tm) / tm
+    ev_u_tr = np.where(t_tr_c >= tm - 1e-12, np.int8(0), ev_tr_raw).astype(np.int8)
+
+    edges, bin_locs = _build_fold_rmst_grid_and_locs(
+        u_tr, ev_u_tr, max_bins=max_bins, exact_unrounded_edges=True
+    )
+    m_bins = len(edges) - 1
+    h_va = np.zeros((n_va, m_bins), dtype=np.float64)
+    lc_va = np.zeros((n_va, m_bins), dtype=np.float64)
+
+    j_tr = np.where(u_tr >= 1.0, m_bins + 1, np.clip(np.searchsorted(edges, u_tr, side="left"), 1, m_bins))
+    for b in range(1, m_bins + 1):
+        at_risk = j_tr >= b
+        n_r = int(np.sum(at_risk))
+        if n_r == 0:
+            continue
+        y_ev_b = ((j_tr[at_risk] == b) & (ev_u_tr[at_risk] == 1)).astype(np.float64)
+        if np.any(y_ev_b > 0.5):
+            if n_r >= 12 and int(np.sum(y_ev_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                h_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[at_risk], y_ev_b, Zv_all, l2=6.0)
+            else:
+                h_va[:, b - 1] = float(np.mean(y_ev_b))
+        ce_risk = at_risk & ~((j_tr == b) & (ev_u_tr == 1))
+        n_cr = int(np.sum(ce_risk))
+        if n_cr > 0:
+            y_ce_b = ((j_tr[ce_risk] == b) & (ev_u_tr[ce_risk] == 0)).astype(np.float64)
+            if np.any(y_ce_b > 0.5):
+                if n_cr >= 12 and int(np.sum(y_ce_b > 0.5)) >= 3 and Zt_arm.shape[1] > 0:
+                    lc_va[:, b - 1] = _fit_ridge_logistic(Zt_arm[ce_risk], y_ce_b, Zv_all, l2=6.0)
+                else:
+                    lc_va[:, b - 1] = float(np.mean(y_ce_b))
+
+    t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
+    ev_va_raw = np.asarray(ev_va_all, dtype=np.int8)
+    u_va = np.minimum(t_va_c, tm) / tm
+    ev_u_va = np.where(t_va_c >= tm - 1e-12, np.int8(0), ev_va_raw).astype(np.int8)
+
+    mu_u, y_rr_u, _ = compute_rmst_pseudo_outcome(
+        u_va, ev_u_va, edges, h_va, lc_va, bin_locs=bin_locs, eta_g=eta_g
+    )
+    mu_rmst = np.clip(mu_u, 0.0, 1.0) * tm
+    phi_rmst = np.where(arm_mask_va, y_rr_u * tm, 0.0)
+
+    # Exact division-free suffix-product discrete-hazard DR survival S(t_max | X)
+    # Q_b = prod_{l=b+1}^M (1 - h_l) in [0, 1], with Q_M = 1 and Q_0 = S_M.
+    h_c = np.clip(h_va, 0.0, 1.0 - 1e-9)
+    lc_c = np.clip(lc_va, 0.0, 1.0 - 1e-9)
+    surv_step = 1.0 - h_c
+    q_suf = np.ones((n_va, m_bins), dtype=np.float64)
+    if m_bins >= 2:
+        q_suf[:, :-1] = np.cumprod(surv_step[:, 1:][:, ::-1], axis=1)[:, ::-1]
+    s_m = np.clip(q_suf[:, 0] * surv_step[:, 0], 0.0, 1.0)
+
+    # Censoring survival entering bin b (events-before-censoring convention)
+    g_enter = np.ones((n_va, m_bins), dtype=np.float64)
+    if m_bins >= 2:
+        g_enter[:, 1:] = np.cumprod(1.0 - lc_c[:, :-1], axis=1)
+    g_safe = np.maximum(g_enter, float(eta_g))
+
+    j_va = np.where(u_va >= 1.0, m_bins + 1, np.clip(np.searchsorted(edges, u_va, side="left"), 1, m_bins))
+    b_idx = np.arange(1, m_bins + 1, dtype=np.int64)[None, :]
+    at_risk_va = (j_va[:, None] >= b_idx).astype(np.float64)
+    dn_va = ((j_va[:, None] == b_idx) & (ev_u_va[:, None] == 1)).astype(np.float64)
+    aug = np.sum((at_risk_va / g_safe) * q_suf * (dn_va - h_c), axis=1)
+    phi_surv_all = s_m - aug
+    phi_surv = np.where(arm_mask_va, phi_surv_all, 0.0)
+    return mu_rmst, phi_rmst, s_m, phi_surv
+
+
+def _has_residual_empty_tail_wall(Zt_s: np.ndarray, is_arm_s: np.ndarray) -> bool:
+    """Strictly D_{-k}-only check for an undetected monotone zero-arm tail wall inside S_a^{(k)}."""
+    n_s = int(is_arm_s.size)
+    d_s = int(Zt_s.shape[1]) if Zt_s.ndim == 2 else 0
+    if n_s < 24 or d_s == 0:
+        return False
+    n_arm = int(np.sum(is_arm_s))
+    n_oth = n_s - n_arm
+    if n_arm == 0 or n_oth < 16:
+        return False
+    min_run = max(16, int(math.ceil(0.08 * float(n_s))))
+    if n_oth < min_run:
+        return False
+    fam = float(max(1, 2 * d_s))
+    for j in range(d_s):
+        col = Zt_s[:, j]
+        for sgn in (1.0, -1.0):
+            vals = sgn * col
+            order = np.argsort(vals, kind="mergesort")
+            sorted_arm = is_arm_s[order]
+            hits = np.flatnonzero(sorted_arm)
+            k_zero = int(hits[0]) if hits.size > 0 else n_s
+            if k_zero < min_run or k_zero >= n_s:
+                continue
+            # Strict tie boundary: never split tied values
+            v_sorted = vals[order]
+            boundary = float(v_sorted[k_zero])
+            while k_zero > 0 and float(v_sorted[k_zero - 1]) >= boundary - 1e-12:
+                k_zero -= 1
+            if k_zero < min_run:
+                continue
+            p_bonf = fam * float(hypergeom.sf(k_zero - 1, n_s, n_oth, k_zero))
+            if p_bonf < 1e-4:
+                return True
+    return False
+
+
+def _inner_oof_propensity(
+    Zt: np.ndarray,
+    y_bin: np.ndarray,
+    *,
+    l2: float = 3.0,
+) -> np.ndarray:
+    """Fast 3-fold strictly internal OOF propensity on D_{-k} for honest RB overlap checks."""
+    n_t = len(y_bin)
+    n1 = int(np.sum(y_bin > 0.5))
+    n0 = n_t - n1
+    if n_t < 12 or min(n0, n1) < 3 or Zt.shape[1] == 0:
+        return _fit_ridge_logistic(Zt, y_bin, Zt, l2=l2)
+    f_in = _swap_symmetric_folds_local((y_bin > 0.5).astype(np.int64), 3, seed=202619)
+    e_oof = np.zeros(n_t, dtype=np.float64)
+    for kk in np.unique(f_in):
+        tr = f_in != kk
+        va = f_in == kk
+        e_oof[va] = _fit_ridge_logistic(Zt[tr], y_bin[tr], Zt[va], l2=l2)
+    return e_oof
+
+
+def _kl_bernoulli(p: float, q: float) -> float:
+    """Binary Kullback-Leibler divergence KL(Bern(p) || Bern(q)) >= 0."""
+    p_c = min(max(float(p), 0.0), 1.0)
+    q_c = min(max(float(q), 1e-15), 1.0 - 1e-15)
+    res = 0.0
+    if p_c > 0.0:
+        res += p_c * math.log(p_c / q_c)
+    if p_c < 1.0:
+        res += (1.0 - p_c) * math.log((1.0 - p_c) / (1.0 - q_c))
+    return float(max(0.0, res))
+
+
+def _kl_upper(m: float, n_eff: float, alpha_side: float) -> float:
+    """Exact Hoeffding (1963) Chernoff-KL upper bound: sup {q in [m, 1] : KL(m || q) <= log(1/a)/n}.
+
+    Guaranteed Pr(E[W] > _kl_upper(mean(W), n, a)) <= a for ALL n >= 1 and EVERY distribution
+    supported on [0, 1] (binary, RMST, continuous, discrete). Reduces identically to exact
+    Clopper-Pearson 1 - a^(1/n) at m = 0.
+    """
+    m_c = min(max(float(m), 0.0), 1.0)
+    ne = max(float(n_eff), 1.0)
+    a_c = min(max(float(alpha_side), 1e-12), 1.0 - 1e-12)
+    if m_c >= 1.0 - 1e-15:
+        return 1.0
+    rhs = math.log(1.0 / a_c) / ne
+    if m_c <= 1e-15:
+        return float(min(1.0, max(0.0, 1.0 - math.exp(-rhs))))
+    hi = 1.0 - 1e-15
+    if _kl_bernoulli(m_c, hi) <= rhs:
+        return 1.0
+    return float(brentq(lambda q: _kl_bernoulli(m_c, q) - rhs, m_c, hi, xtol=1e-12, rtol=1e-12))
+
+
+def _kl_lower(m: float, n_eff: float, alpha_side: float) -> float:
+    """Exact Hoeffding (1963) Chernoff-KL lower bound: inf {q in [0, m] : KL(m || q) <= log(1/a)/n}."""
+    return 1.0 - _kl_upper(1.0 - float(m), n_eff, alpha_side)
+
+
+def _manski_kl_exact_ci(
+    zeta_m_lo: np.ndarray,
+    zeta_m_hi: np.ndarray,
+    m_ate_lo: float,
+    m_ate_hi: float,
+    *,
+    n: int,
+    h_scale: float,
+    alpha: float = 0.05,
+) -> tuple[float, float, float, float]:
+    """Exact uniform finite-sample >= (1-alpha) Manski scalar & simultaneous CIs (M1d P0-C07).
+
+    Because assumption-free Manski per-row scores satisfy zeta_lo_i in [-H, 0] and
+    zeta_hi_i in [0, +H] on EVERY row (binary & RMST), both -zeta_lo_i/H and +zeta_hi_i/H
+    lie in [0, 1]. Applying Hoeffding (1963) Chernoff-KL inversion gives:
+      - Scalar ATE CI: [-H * u_KL(-L_hat/H, n, alpha), +H * u_KL(U_hat/H, n, alpha)], taking
+        the outer envelope with Imbens-Manski SE bounds and clamping ONLY to [-H, +H].
+        Since L_CI <= 0 <= U_CI ALWAYS, any theta >= 0 satisfies theta >= L_CI deterministically
+        and any theta < 0 satisfies theta <= U_CI deterministically -> exact coverage >= 1 - alpha
+        for ALL n >= 1 and ALL bounded distributions on [0, H]!
+      - Simultaneous Identified-Set CI: same formula at alpha/2 and z_{1-alpha/2} -> exact
+        union-bound coverage Pr([L*, U*] subset [L_set, U_set]) >= 1 - alpha for ALL n >= 1!
+    Strictly swap-equivariant, linear in H, and clamped inside [-H, +H].
+    """
+    h = float(h_scale)
+    ne = float(max(int(n), 1))
+    a_sc = float(alpha)
+    a_sim = 0.5 * float(alpha)
+    neg_lo_m = min(max(-float(m_ate_lo) / h, 0.0), 1.0)
+    pos_hi_m = min(max(float(m_ate_hi) / h, 0.0), 1.0)
+
+    kl_lo_sc = -h * _kl_upper(neg_lo_m, ne, a_sc)
+    kl_hi_sc = +h * _kl_upper(pos_hi_m, ne, a_sc)
+    kl_lo_sim = -h * _kl_upper(neg_lo_m, ne, a_sim)
+    kl_hi_sim = +h * _kl_upper(pos_hi_m, ne, a_sim)
+
+    se_lo = float(np.std(zeta_m_lo, ddof=1) / math.sqrt(float(n))) if n > 1 else 0.0
+    se_hi = float(np.std(zeta_m_hi, ddof=1) / math.sqrt(float(n))) if n > 1 else 0.0
+    delta_m = max(0.0, float(m_ate_hi) - float(m_ate_lo))
+    c95 = imbens_manski_critical_value(delta_m, se_lo, se_hi, alpha=alpha, scale_h=h)
+    z_sim = float(norm.ppf(1.0 - 0.5 * float(alpha)))
+
+    l_cl = float(np.clip(m_ate_lo, -h, h))
+    u_cl = float(np.clip(m_ate_hi, -h, h))
+    ci_lo = float(max(-h, min(l_cl, kl_lo_sc, l_cl - c95 * se_lo)))
+    ci_hi = float(min(h, max(u_cl, kl_hi_sc, u_cl + c95 * se_hi)))
+    set_lo = float(max(-h, min(ci_lo, kl_lo_sim, l_cl - z_sim * se_lo)))
+    set_hi = float(min(h, max(ci_hi, kl_hi_sim, u_cl + z_sim * se_hi)))
+    return ci_lo, ci_hi, set_lo, set_hi
+
+
+def _sparse_boundary_valid_ci(
+    zeta_lo: np.ndarray,
+    zeta_hi: np.ndarray,
+    *,
+    n_eff: float,
+    h_scale: float,
+    alpha: float = 0.05,
+) -> tuple[float, float, float, float]:
+    """Cross-fitted asymptotic Imbens-Manski 95% scalar & simultaneous CIs with KL boundary guard.
+
+    Aligned bit-for-bit with Round 9 M1d Section 2.4 item 4:
+      - Anchors strictly around valid post-projection endpoints [l_hat, u_hat] in [-H, +H].
+      - Solves exact Imbens-Manski root equation Phi(delta/s_max + c) - Phi(-c) = 1 - alpha
+        for scalar ATE CI (alpha_c = 1 - Phi(c)) and uses z_{1-alpha/2} for simultaneous
+        identified-set CI (alpha/2 per side).
+      - Maps l_hat, u_hat to [0, 1] via (v + H)/(2H), applies Hoeffding-KL boundary bounds
+        at empty-arm-safe n_eff >= 1.0, and takes outer envelope with [l_hat - c*se_lo, u_hat + c*se_hi],
+        clamped ONLY to deterministic [-H, +H].
+    """
+    n = int(len(zeta_lo))
+    h = float(h_scale)
+    ne = max(float(n_eff), 1.0)
+    raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h
+    raw_hi = float(np.mean(zeta_hi)) if n > 0 else h
+    l_hat = float(np.clip(raw_lo, -h, h))
+    u_hat = float(np.clip(raw_hi, -h, h))
+    se_lo = float(np.std(zeta_lo, ddof=1) / math.sqrt(float(n))) if n > 1 else 0.0
+    se_hi = float(np.std(zeta_hi, ddof=1) / math.sqrt(float(n))) if n > 1 else 0.0
+    delta_hat = max(0.0, u_hat - l_hat)
+
+    c95 = imbens_manski_critical_value(delta_hat, se_lo, se_hi, alpha=alpha, scale_h=h)
+    z_sim = float(norm.ppf(1.0 - 0.5 * float(alpha)))
+
+    l_01 = min(max((l_hat + h) / (2.0 * h), 0.0), 1.0)
+    u_01 = min(max((u_hat + h) / (2.0 * h), 0.0), 1.0)
+
+    def _pair_ci(c_use: float, a_side: float) -> tuple[float, float]:
+        kl_lo = 2.0 * h * _kl_lower(l_01, ne, a_side) - h
+        kl_hi = 2.0 * h * _kl_upper(u_01, ne, a_side) - h
+        lo_c = float(max(-h, min(l_hat, kl_lo, l_hat - c_use * se_lo)))
+        hi_c = float(min(h, max(u_hat, kl_hi, u_hat + c_use * se_hi)))
+        return lo_c, hi_c
+
+    alpha_c = float(np.clip(norm.sf(c95), 0.5 * float(alpha), float(alpha)))
+    ci_lo, ci_hi = _pair_ci(c95, alpha_c)
+    set_lo, set_hi = _pair_ci(z_sim, 0.5 * float(alpha))
+    set_lo = min(set_lo, ci_lo)
+    set_hi = max(set_hi, ci_hi)
+    return ci_lo, ci_hi, set_lo, set_hi
+
+
+def imbens_manski_critical_value(
+    delta: float,
+    se_lo: float,
+    se_hi: float,
+    *,
+    alpha: float = 0.05,
+    scale_h: float = 1.0,
+) -> float:
+    """Exact Imbens-Manski (2004) / Stoye (2009) critical value (P0-08 exact bracket & scale guard)."""
+    z_one = float(norm.ppf(1.0 - float(alpha)))
+    z_two = float(norm.ppf(1.0 - 0.5 * float(alpha)))
+    sc = max(float(scale_h), 1.0)
+    se_max = max(float(se_lo), float(se_hi))
+    d_val = max(float(delta), 0.0) if math.isfinite(delta) else 0.0
+    if not math.isfinite(se_max) or se_max <= 1e-12 * sc:
+        return z_two if d_val <= 1e-12 * sc else z_one
+    if d_val <= 1e-12 * sc:
+        return z_two
+    ratio = d_val / se_max
+    if ratio >= 35.0:
+        return z_one
+    target = 1.0 - float(alpha)
+
+    def f(c: float) -> float:
+        return float(norm.cdf(ratio + c) - norm.cdf(-c) - target)
+
+    lo_b = z_one - 1e-9
+    hi_b = z_two + 1e-6
+    if f(lo_b) >= 0.0:
+        return z_one
+    if f(hi_b) <= 0.0:
+        return z_two
+    return float(np.clip(brentq(f, lo_b, hi_b, xtol=1e-12, rtol=1e-12), z_one, z_two))
+
+
+def _manski_per_row_scores(
+    outcome_type: str,
+    a_int: np.ndarray,
+    y_raw: np.ndarray,
+    t_norm_ctx: np.ndarray | None,
+    ev_ctx: np.ndarray | None,
+    horizon: float | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Return (m0_lo_i, m0_hi_i, m1_lo_i, m1_hi_i, y_lo_norm, y_hi_norm, scale_h)."""
+    if outcome_type == "rmst":
+        assert horizon is not None and t_norm_ctx is not None and ev_ctx is not None
+        h = float(horizon)
+        t_c = np.clip(np.asarray(t_norm_ctx, dtype=np.float64), 0.0, 1.0)
+        ev = np.asarray(ev_ctx, dtype=np.int8)
+        known = (ev == 1) | (t_c >= 1.0 - 1e-12)
+        y_lo = t_c
+        y_hi = np.where(known, t_c, 1.0)
+    else:
+        h = 1.0
+        y_c = np.clip(np.asarray(y_raw, dtype=np.float64), 0.0, 1.0)
+        y_lo = y_c
+        y_hi = y_c
+    is0 = a_int == 0
+    is1 = a_int == 1
+    m0_lo_i = np.where(is0, y_lo, 0.0) * h
+    m0_hi_i = np.where(is0, y_hi, 1.0) * h
+    m1_lo_i = np.where(is1, y_lo, 0.0) * h
+    m1_hi_i = np.where(is1, y_hi, 1.0) * h
+    return m0_lo_i, m0_hi_i, m1_lo_i, m1_hi_i, y_lo, y_hi, h
+
+
+def _fold_local_arm_scores(
+    arm_val: int,
+    folds: np.ndarray,
+    fold_part: Mapping[int, tuple[np.ndarray, np.ndarray]],
+    a_int: np.ndarray,
+    y_lo_norm: np.ndarray,
+    y_hi_norm: np.ndarray,
+    t_norm_ctx: np.ndarray | None,
+    ev_ctx: np.ndarray | None,
+    X_ctx: np.ndarray | None,
+    *,
+    outcome_type: str,
+    is_global_fail: bool,
+    positivity_failed: bool,
+    eta_b: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool, bool, float]:
+    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1c P0-R06).
+
+    Zero full-context gate leakage and zero validation-fold contact in partitioning, local
+    support checks, demotion, or estimator choice. In Regime C Case U-A, uses sharp
+    Peterson/KM landmark DR scores on [0, t_max^{(k)}] fitted strictly on U_a^{(k)} cap D_{-k}.
+
+    Returns ``(xi_lo, xi_hi, xi_lo_ub, xi_hi_ub, sup_mass, used_s, used_ua, n_eff_arm)``.
+    """
+    n = len(a_int)
+    xi_s = np.zeros(n, dtype=np.float64)
+    xi_u_lo = np.zeros(n, dtype=np.float64)
+    xi_u_gap = np.zeros(n, dtype=np.float64)
+    # Conservative Case U-B scores on U_a (and pure Manski when S_a demoted)
+    xi_ub_lo = np.zeros(n, dtype=np.float64)
+    xi_ub_hi = np.zeros(n, dtype=np.float64)
+
+    n_sup_va_total = 0
+    used_s_any = False
+    used_ua_any = False
+    fold_ess_vals: list[float] = []
+
+    uniq_f = np.unique(folds)
+    for k in uniq_f:
+        ki = int(k)
+        tr_idx = np.flatnonzero(folds != k)
+        va_idx = np.flatnonzero(folds == k)
+        if va_idx.size == 0:
+            continue
+
+        if is_global_fail or ki not in fold_part:
+            u_tr = np.ones(tr_idx.size, dtype=bool)
+            u_va = np.ones(va_idx.size, dtype=bool)
+        else:
+            u_tr_raw, u_va_raw = fold_part[ki]
+            u_tr = np.asarray(u_tr_raw, dtype=bool).copy()
+            u_va = np.asarray(u_va_raw, dtype=bool).copy()
+
+        # 1. Evaluate S_a^{(k)} strictly on tr_idx[~u_tr] -> va_idx[~u_va] (ZERO D_k contact!)
+        s_tr_idx = tr_idx[~u_tr]
+        s_va_idx = va_idx[~u_va]
+        s_valid = False
+        if (not is_global_fail) and s_tr_idx.size >= 16:
+            a_s_tr = a_int[s_tr_idx]
+            is_arm_s = a_s_tr == arm_val
+            n_arm_s = int(np.sum(is_arm_s))
+            n_oth_s = int(s_tr_idx.size - n_arm_s)
+            if n_arm_s >= 10 and n_oth_s >= 5:
+                rmst_s_ok = True
+                if outcome_type == "rmst":
+                    assert t_norm_ctx is not None and ev_ctx is not None
+                    t_a_s = np.clip(t_norm_ctx[s_tr_idx[is_arm_s]], 0.0, 1.0)
+                    ev_a_s = ev_ctx[s_tr_idx[is_arm_s]]
+                    has_c = bool(np.any((ev_a_s == 0) & (t_a_s < 1.0 - 1e-12)))
+                    g_s = km_censor_survival_at(t_a_s, ev_a_s, 1.0)
+                    n_rk = int(np.sum(t_a_s >= 1.0 - 1e-12))
+                    if has_c and (g_s < 0.05 or n_rk < 5):
+                        rmst_s_ok = False
+                if rmst_s_ok:
+                    # Strictly D_{-k}-internal OOF Rao-Blackwellized overlap check on S_a^{(k)}!
+                    Zt_s, Zv_s = _prep_fold_x(X_ctx, s_tr_idx, s_va_idx)
+                    y_p_tr = is_arm_s.astype(np.float64)
+                    e_s_tr_oof = np.clip(_inner_oof_propensity(Zt_s, y_p_tr, l2=3.0), 1e-4, 1.0 - 1e-4)
+                    p_arm_s = float(np.mean(is_arm_s))
+                    rb_ratio_s = float(1.0 / max(p_arm_s * float(np.mean(1.0 / e_s_tr_oof)), 1e-12))
+                    f_ext_s = float(np.mean(e_s_tr_oof < 0.05))
+                    ess_s_tr, _, _ = _within_arm_ess_and_leverage(
+                        1.0 / np.maximum(np.clip(e_s_tr_oof[is_arm_s], eta_b, 1.0 - eta_b), eta_b)
+                    )
+                    has_res_wall = _has_residual_empty_tail_wall(Zt_s, is_arm_s)
+                    if rb_ratio_s >= 0.35 and f_ext_s < 0.05 and ess_s_tr >= 8.0 and (not has_res_wall):
+                        fold_ess_vals.append(float(ess_s_tr) * float(n) / float(max(tr_idx.size, 1)))
+                        if s_va_idx.size > 0:
+                            e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0), eta_b, 1.0 - eta_b)
+                            Zt_arm = Zt_s[is_arm_s]
+                            a_s_va = a_int[s_va_idx]
+                            ind_va = (a_s_va == arm_val).astype(np.float64)
+                            if outcome_type == "binary":
+                                mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0)
+                                y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
+                            elif outcome_type == "rmst":
+                                assert t_norm_ctx is not None and ev_ctx is not None
+                                mu_va, y_eff_va = _fit_predict_rmst_fold_dr(
+                                    Zt_arm,
+                                    t_norm_ctx[s_tr_idx[is_arm_s]],
+                                    ev_ctx[s_tr_idx[is_arm_s]],
+                                    Zv_s,
+                                    t_norm_ctx[s_va_idx],
+                                    ev_ctx[s_va_idx],
+                                    a_s_va == arm_val,
+                                    eta_g=0.03,
+                                )
+                                mu_va = np.clip(mu_va, 0.0, 1.0)
+                            else:
+                                mu_va = _fit_ridge_regression(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=5.0)
+                                y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
+                            xi_s_va = mu_va + (ind_va / np.maximum(e_s_va, eta_b)) * (y_eff_va - mu_va)
+                            if np.all(np.isfinite(xi_s_va)):
+                                xi_s[s_va_idx] = xi_s_va
+                                xi_ub_lo[s_va_idx] = xi_s_va
+                                xi_ub_hi[s_va_idx] = xi_s_va
+                                n_sup_va_total += int(s_va_idx.size)
+                                used_s_any = True
+                                s_valid = True
+                        else:
+                            used_s_any = True
+                            s_valid = True
+
+        if not s_valid:
+            # Strictly D_{-k}-only demotion: S_a^{(k)} -> empty conservatively on fold k
+            u_tr = np.ones(tr_idx.size, dtype=bool)
+            u_va = np.ones(va_idx.size, dtype=bool)
+
+        # 2. Evaluate U_a^{(k)} strictly on tr_idx[u_tr] -> va_idx[u_va]
+        u_tr_idx = tr_idx[u_tr]
+        u_va_idx = va_idx[u_va]
+        if u_va_idx.size == 0:
+            continue
+
+        # Always compute exact Case U-B fallback on u_va_idx
+        in_a_va = a_int[u_va_idx] == arm_val
+        ub_lo_v = np.where(in_a_va, y_lo_norm[u_va_idx], 0.0)
+        ub_hi_v = np.where(in_a_va, y_hi_norm[u_va_idx], 1.0)
+        xi_ub_lo[u_va_idx] = ub_lo_v
+        xi_ub_hi[u_va_idx] = ub_hi_v
+
+        ua_ok = False
+        if (
+            outcome_type == "rmst"
+            and (not positivity_failed)
+            and (not is_global_fail)
+            and u_tr_idx.size >= 16
+        ):
+            assert t_norm_ctx is not None and ev_ctx is not None
+            a_u_tr = a_int[u_tr_idx]
+            is_arm_u = a_u_tr == arm_val
+            n_arm_u = int(np.sum(is_arm_u))
+            n_oth_u = int(u_tr_idx.size - n_arm_u)
+            if n_arm_u >= 10 and n_oth_u >= 5:
+                Zt_u, Zv_u = _prep_fold_x(X_ctx, u_tr_idx, u_va_idx)
+                y_pu_tr = is_arm_u.astype(np.float64)
+                e_u_tr_oof = np.clip(_inner_oof_propensity(Zt_u, y_pu_tr, l2=3.0), eta_b, 1.0 - eta_b)
+                ess_u, _, _ = _within_arm_ess_and_leverage(1.0 / np.maximum(e_u_tr_oof[is_arm_u], eta_b))
+                if ess_u >= 8.0:
+                    fold_ess_vals.append(float(ess_u) * float(n) / float(max(tr_idx.size, 1)))
+                    # Sharp conditional-horizon Peterson/KM RMST landmark DR strictly on D_{-k} (M1d P0-C06)
+                    t_u_arm_tr = np.clip(t_norm_ctx[u_tr_idx[is_arm_u]], 0.0, 1.0)
+                    ev_u_arm_tr = ev_ctx[u_tr_idx[is_arm_u]]
+                    e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0), eta_b, 1.0 - eta_b)
+                    Zt_u_arm = Zt_u[is_arm_u]
+                    mu_rmst_va, phi_rmst_va, mu_surv_va, phi_surv_va, t_max_va = _fit_predict_rmst_cond_horizon_dr(
+                        Zt_u_arm,
+                        t_u_arm_tr,
+                        ev_u_arm_tr,
+                        Zv_u,
+                        t_norm_ctx[u_va_idx],
+                        ev_ctx[u_va_idx],
+                        in_a_va,
+                        g_thr=0.05,
+                        eta_g=0.03,
+                    )
+                    ind_u_va = in_a_va.astype(np.float64)
+                    w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
+                    lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
+                    gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
+                    if np.all(np.isfinite(lo_v)) and np.all(np.isfinite(gap_v)):
+                        xi_u_lo[u_va_idx] = lo_v
+                        xi_u_gap[u_va_idx] = gap_v
+                        used_ua_any = True
+                        ua_ok = True
+
+        if not ua_ok:
+            xi_u_lo[u_va_idx] = ub_lo_v
+            xi_u_gap[u_va_idx] = ub_hi_v - ub_lo_v
+
+    xi_lo = xi_s + xi_u_lo
+    xi_hi = xi_s + xi_u_lo + xi_u_gap
+    sup_mass = float(n_sup_va_total) / float(max(n, 1))
+    # Explicit empty/demoted arm n_eff = float(max(n, 1)), always floored >= 1.0 (M1d P0-C07)
+    n_eff_arm = (
+        max(1.0, min(float(max(n, 1)), float(np.mean(fold_ess_vals))))
+        if fold_ess_vals
+        else float(max(n, 1))
+    )
+    return xi_lo, xi_hi, xi_ub_lo, xi_ub_hi, sup_mass, used_s_any, used_ua_any, n_eff_arm
+
+
+def compute_stratified_identification_bounds(
+    *,
+    outcome_type: str,
+    a_int: np.ndarray,
+    y_raw: np.ndarray,
+    t_norm_ctx: np.ndarray | None = None,
+    ev_ctx: np.ndarray | None = None,
+    horizon: float | None = None,
+    X_ctx: np.ndarray | None = None,
+    unsupported_mask_arm0: np.ndarray | None = None,
+    unsupported_mask_arm1: np.ndarray | None = None,
+    fold_partitions_arm0: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    fold_partitions_arm1: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    wall_detected_arm0: bool | None = None,
+    wall_detected_arm1: bool | None = None,
+    abstention_reasons: Sequence[str] = (),
+    positivity_failed: bool = False,
+    seed: int = 0,
+    folds: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute fold-local covariate-stratified identification bounds + valid population CIs.
+
+    Enforces P0-08 (NEVER clamps population CIs inside random empirical Manski envelope;
+    clamps ONLY to deterministic domain [-H, +H]), P0-09 (strictly fold-local partitions,
+    non-negative IPW gap safeguard, symmetric Case U-B fallback on crossover with NO
+    zero-width collapse), and exact swap / horizon / batch invariances.
+    """
+    n = int(len(a_int))
+    is_global_fail = any(str(r) in GLOBAL_ATE_ABSTENTION_REASONS for r in abstention_reasons)
+
+    n0 = int(np.sum(a_int == 0))
+    n1 = int(np.sum(a_int == 1))
+    if folds is not None and len(folds) == n and np.unique(folds).size >= 2:
+        folds_use = np.asarray(folds, dtype=np.int64)
+    elif min(n0, n1) >= 4 and n >= 8:
+        k_def = 5 if min(n0, n1) >= 20 else (3 if min(n0, n1) >= 10 else 2)
+        folds_use = _swap_symmetric_folds_local(a_int, k_def, seed=seed + 911)
+    else:
+        folds_use = np.zeros(n, dtype=np.int64)
+
+    def _build_fold_part(
+        explicit_fp: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
+        static_u: np.ndarray | None,
+    ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], np.ndarray]:
+        if is_global_fail:
+            u_all = np.ones(n, dtype=bool)
+            return {
+                int(k): (np.ones(int(np.sum(folds_use != k)), dtype=bool), np.ones(int(np.sum(folds_use == k)), dtype=bool))
+                for k in np.unique(folds_use)
+            }, u_all
+        if explicit_fp is not None:
+            fp_out: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            u_va_comb = np.zeros(n, dtype=bool)
+            for k in np.unique(folds_use):
+                ki = int(k)
+                tr_i = np.flatnonzero(folds_use != k)
+                va_i = np.flatnonzero(folds_use == k)
+                if ki in explicit_fp:
+                    ut, uv = explicit_fp[ki]
+                    ut_b = np.asarray(ut, dtype=bool).reshape(-1)
+                    uv_b = np.asarray(uv, dtype=bool).reshape(-1)
+                    if ut_b.size == tr_i.size and uv_b.size == va_i.size:
+                        fp_out[ki] = (ut_b, uv_b)
+                        u_va_comb[va_i] = uv_b
+                        continue
+                fp_out[ki] = (np.ones(tr_i.size, dtype=bool), np.ones(va_i.size, dtype=bool))
+                u_va_comb[va_i] = True
+            return fp_out, u_va_comb
+        u_arr = np.ones(n, dtype=bool) if static_u is None else np.asarray(static_u, dtype=bool).reshape(-1).copy()
+        fp_s = {
+            int(k): (u_arr[folds_use != k].copy(), u_arr[folds_use == k].copy())
+            for k in np.unique(folds_use)
+        }
+        return fp_s, u_arr
+
+    fp0, u0_comb = _build_fold_part(fold_partitions_arm0, unsupported_mask_arm0)
+    fp1, u1_comb = _build_fold_part(fold_partitions_arm1, unsupported_mask_arm1)
+    # Note: wall_detected_arm0/wall_detected_arm1 are intentionally NOT fed into fold demotion
+    # (M1c P0-R06a: zero full-context gate leakage into fold-local D_{-k} partitions!).
+    _ = (wall_detected_arm0, wall_detected_arm1)
+
+    if outcome_type == "continuous":
+        # Continuous unbounded outcome: NEVER fabricate assumption-free Manski bounds!
+        s_both = (~u0_comb) & (~u1_comb)
+        ov_mass = float(np.mean(s_both)) if n > 0 else 0.0
+        ov_ate: float | None = None
+        ov_se: float | None = None
+        if (
+            (not is_global_fail)
+            and ov_mass >= 0.20
+            and int(np.sum(s_both & (a_int == 0))) >= 10
+            and int(np.sum(s_both & (a_int == 1))) >= 10
+            and np.unique(folds_use).size >= 2
+        ):
+            fp_ov = {
+                int(k): (~s_both[folds_use != k], ~s_both[folds_use == k])
+                for k in np.unique(folds_use)
+            }
+            z_dummy = np.zeros(n, dtype=np.float64)
+            xi0_lo, _, _, _, sm0, ok0, _, _ = _fold_local_arm_scores(
+                0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
+                outcome_type="continuous", is_global_fail=False, positivity_failed=True,
+            )
+            xi1_lo, _, _, _, sm1, ok1, _, _ = _fold_local_arm_scores(
+                1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
+                outcome_type="continuous", is_global_fail=False, positivity_failed=True,
+            )
+            if ok0 and ok1 and sm0 > 0.0 and sm1 > 0.0:
+                diff_ov = xi1_lo[s_both] - xi0_lo[s_both]
+                if diff_ov.size >= 10 and np.all(np.isfinite(diff_ov)):
+                    ov_ate = float(np.mean(diff_ov))
+                    ov_se = float(np.std(diff_ov, ddof=1) / math.sqrt(float(diff_ov.size)))
+        return {
+            "method": "continuous_domain_unknown_to_estimator_withheld",
+            "certified_assumption_free": False,
+            "manski_ate_bound": None,
+            "manski_ate_ci_bound": None,
+            "ate_bound_low": None,
+            "ate_bound_high": None,
+            "stratified_ate_bound": None,
+            "stratified_ate_ci_bound": None,
+            "identified_set_ci_bound": None,
+            "supported_mass_arm0": float(np.mean(~u0_comb)) if n > 0 else 0.0,
+            "supported_mass_arm1": float(np.mean(~u1_comb)) if n > 0 else 0.0,
+            "crossover_fallback": False,
+            "bound_width_stratified": None,
+            "bound_width_ci": None,
+            "bound_width_manski": None,
+            "width_reduction_vs_manski": None,
+            "stratified_assumptions": None,
+            "overlap_population_mass": ov_mass,
+            "overlap_ate_estimate": ov_ate,
+            "overlap_ate_se": ov_se,
+            "assumption_disclosure": (
+                "Continuous outcome without estimator-supplied domain bounds: finite assumption-free "
+                "identification bounds cannot be constructed without known outcome range limits."
+            ),
+        }
+
+    # Bounded outcomes: binary ([0, 1]) or RMST ([0, H])
+    m0_lo_i, m0_hi_i, m1_lo_i, m1_hi_i, y_lo_norm, y_hi_norm, h_scale = _manski_per_row_scores(
+        outcome_type, a_int, y_raw, t_norm_ctx, ev_ctx, horizon
+    )
+    zeta_m_lo = m1_lo_i - m0_hi_i
+    zeta_m_hi = m1_hi_i - m0_lo_i
+    m_ate_lo = float(np.mean(zeta_m_lo)) if n > 0 else -h_scale
+    m_ate_hi = float(np.mean(zeta_m_hi)) if n > 0 else h_scale
+    manski_width = max(0.0, m_ate_hi - m_ate_lo)
+
+    m0_lo_h = float(np.clip(float(np.mean(m0_lo_i)) / h_scale, 0.0, 1.0)) if n > 0 else 0.0
+    m0_hi_h = float(np.clip(float(np.mean(m0_hi_i)) / h_scale, 0.0, 1.0)) if n > 0 else 1.0
+    m1_lo_h = float(np.clip(float(np.mean(m1_lo_i)) / h_scale, 0.0, 1.0)) if n > 0 else 0.0
+    m1_hi_h = float(np.clip(float(np.mean(m1_hi_i)) / h_scale, 0.0, 1.0)) if n > 0 else 1.0
+
+    # Exact uniform finite-sample >= 0.95 Chernoff-KL 95% CI for population Manski (M1d P0-C07)
+    manski_ci_lo, manski_ci_hi, manski_set_lo, manski_set_hi = _manski_kl_exact_ci(
+        zeta_m_lo,
+        zeta_m_hi,
+        m_ate_lo,
+        m_ate_hi,
+        n=n,
+        h_scale=h_scale,
+        alpha=0.05,
+    )
+
+    # Fold-local stratified scores (or exact Manski on global abstention / degenerate folds)
+    if is_global_fail or np.unique(folds_use).size < 2:
+        arm_lo = {0: m0_lo_i, 1: m1_lo_i}
+        arm_hi = {0: m0_hi_i, 1: m1_hi_i}
+        arm_ub_lo = {0: m0_lo_i, 1: m1_lo_i}
+        arm_ub_hi = {0: m0_hi_i, 1: m1_hi_i}
+        sup_mass = {0: 0.0, 1: 0.0}
+        used_s = {0: False, 1: False}
+        used_ua = {0: False, 1: False}
+        n_eff_strat = float(max(n, 1))
+    else:
+        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0 = _fold_local_arm_scores(
+            0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
+            outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
+        )
+        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1 = _fold_local_arm_scores(
+            1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
+            outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
+        )
+        arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
+        arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}
+        arm_ub_lo = {0: a0_ub_lo * h_scale, 1: a1_ub_lo * h_scale}
+        arm_ub_hi = {0: a0_ub_hi * h_scale, 1: a1_ub_hi * h_scale}
+        sup_mass = {0: sm0, 1: sm1}
+        used_s = {0: us0, 1: us1}
+        used_ua = {0: ua0, 1: ua1}
+        ne0_s = max(float(ne0), 1.0)
+        ne1_s = max(float(ne1), 1.0)
+        # Empty-arm-safe n_eff = min(n_eff_0, n_eff_1) >= 1.0 (aligned bit-for-bit with M1d #779)
+        n_eff_strat = max(1.0, min(float(max(n, 1)), min(ne0_s, ne1_s)))
+
+    def _is_post_proj_degenerate(
+        z_lo: np.ndarray,
+        z_hi: np.ndarray,
+        a_lo: Mapping[int, np.ndarray],
+        a_hi: Mapping[int, np.ndarray],
+        require_pos_width: bool,
+    ) -> bool:
+        """Check BOTH pre- and post-projection ordering & strict positive width (M1d P0-C06)."""
+        if n <= 0:
+            return True
+        if not (np.all(np.isfinite(z_lo)) and np.all(np.isfinite(z_hi))):
+            return True
+        rl = float(np.mean(z_lo))
+        rh = float(np.mean(z_hi))
+        lp = float(np.clip(rl, -h_scale, h_scale))
+        up = float(np.clip(rh, -h_scale, h_scale))
+        eps = 1e-12 * h_scale
+        a0_rev = float(np.mean(a_hi[0])) < float(np.mean(a_lo[0])) - eps
+        a1_rev = float(np.mean(a_hi[1])) < float(np.mean(a_lo[1])) - eps
+        if rl > rh or lp > up or a0_rev or a1_rev:
+            return True
+        if require_pos_width:
+            # Catches Case U-B zero width, negative DR survival, AND domain clipping [1.1, 1.2] -> [1, 1]!
+            if rh <= rl + eps or up <= lp + eps:
+                return True
+            if rl >= h_scale - eps or rh <= -h_scale + eps:
+                return True
+        return False
+
+    zeta_lo = arm_lo[1] - arm_hi[0]
+    zeta_hi = arm_hi[1] - arm_lo[0]
+    raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h_scale
+    raw_hi = float(np.mean(zeta_hi)) if n > 0 else h_scale
+
+    # M1d P0-C06 / #780 / #781: Unconditional post-projection non-degeneracy guard on ANY
+    # abstained bounded study (including when all K training folds yielded empty U_a^(k)!):
+    # Tier-1 (Case U-B if U_0 union U_1 non-empty) -> Tier-2 (Terminal Full Manski, or [-H, +H]
+    # if single-arm degenerate). Guarantees strict post-projection width > 1e-12 * H ALWAYS!
+    has_u_mass = bool(sup_mass[0] < 1.0 - 1e-12 or sup_mass[1] < 1.0 - 1e-12)
+    crossover_fallback = False
+    degenerate_fallback = False
+    if _is_post_proj_degenerate(zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True):
+        crossover_fallback = True
+        if has_u_mass:
+            zeta_lo = arm_ub_lo[1] - arm_ub_hi[0]
+            zeta_hi = arm_ub_hi[1] - arm_ub_lo[0]
+            raw_lo = float(np.mean(zeta_lo)) if n > 0 else -h_scale
+            raw_hi = float(np.mean(zeta_hi)) if n > 0 else h_scale
+            arm_lo = arm_ub_lo
+            arm_hi = arm_ub_hi
+            used_ua = {0: False, 1: False}
+        if (not has_u_mass) or _is_post_proj_degenerate(zeta_lo, zeta_hi, arm_lo, arm_hi, require_pos_width=True):
+            # Tier-2 terminal conservative full-cohort Manski fallback (guaranteed width >= H > 0!)
+            degenerate_fallback = True
+            if min(n0, n1) >= 1 and m_ate_hi > m_ate_lo + 1e-12 * h_scale:
+                zeta_lo = zeta_m_lo
+                zeta_hi = zeta_m_hi
+                raw_lo = m_ate_lo
+                raw_hi = m_ate_hi
+                arm_lo = {0: m0_lo_i, 1: m1_lo_i}
+                arm_hi = {0: m0_hi_i, 1: m1_hi_i}
+            else:
+                zeta_lo = np.full(max(n, 1), -h_scale, dtype=np.float64)
+                zeta_hi = np.full(max(n, 1), +h_scale, dtype=np.float64)
+                raw_lo = -h_scale
+                raw_hi = +h_scale
+                arm_lo = {0: np.zeros(max(n, 1), dtype=np.float64), 1: np.zeros(max(n, 1), dtype=np.float64)}
+                arm_hi = {0: np.full(max(n, 1), h_scale, dtype=np.float64), 1: np.full(max(n, 1), h_scale, dtype=np.float64)}
+            sup_mass = {0: 0.0, 1: 0.0}
+            used_s = {0: False, 1: False}
+            used_ua = {0: False, 1: False}
+            n_eff_strat = float(max(n, 1))
+
+    # Clamp plug-in stratified endpoints ONLY to deterministic domain [-H, +H]
+    l_hat = float(np.clip(raw_lo, -h_scale, h_scale))
+    u_hat = float(np.clip(raw_hi, -h_scale, h_scale))
+
+    # Per-arm bounds clamped to deterministic [0, H]
+    r0_lo = float(np.clip(float(np.mean(arm_lo[0])), 0.0, h_scale)) if n > 0 else 0.0
+    r0_hi = float(np.clip(float(np.mean(arm_hi[0])), 0.0, h_scale)) if n > 0 else h_scale
+    r1_lo = float(np.clip(float(np.mean(arm_lo[1])), 0.0, h_scale)) if n > 0 else 0.0
+    r1_hi = float(np.clip(float(np.mean(arm_hi[1])), 0.0, h_scale)) if n > 0 else h_scale
+    if r0_lo > r0_hi:
+        r0_lo, r0_hi = float(np.mean(m0_lo_i)), float(np.mean(m0_hi_i))
+    if r1_lo > r1_hi:
+        r1_lo, r1_hi = float(np.mean(m1_lo_i)), float(np.mean(m1_hi_i))
+
+    # Valid sparse-boundary-safe Imbens-Manski 95% CI + simultaneous identified-set 95% CI (P0-C07)
+    any_strat = bool(used_s[0] or used_s[1] or used_ua[0] or used_ua[1])
+    if not any_strat:
+        if degenerate_fallback and (min(n0, n1) < 1 or m_ate_hi <= m_ate_lo + 1e-12 * h_scale):
+            ci_lo, ci_hi = -h_scale, +h_scale
+            set_ci_lo, set_ci_hi = -h_scale, +h_scale
+        else:
+            ci_lo, ci_hi = manski_ci_lo, manski_ci_hi
+            set_ci_lo, set_ci_hi = manski_set_lo, manski_set_hi
+    else:
+        ci_lo, ci_hi, set_ci_lo, set_ci_hi = _sparse_boundary_valid_ci(
+            zeta_lo,
+            zeta_hi,
+            n_eff=n_eff_strat,
+            h_scale=h_scale,
+            alpha=0.05,
+        )
+
+    width_strat = max(0.0, u_hat - l_hat)
+    width_ci = max(0.0, ci_hi - ci_lo)
+    width_red = (1.0 - width_strat / manski_width) if manski_width > 1e-12 * h_scale else 0.0
+
+    if not any_strat:
+        method = "assumption_free_manski_global_infeasible" if is_global_fail else f"assumption_free_manski_{outcome_type}"
+        assumptions = None
+    elif outcome_type == "rmst" and (not positivity_failed):
+        method = "fold_local_covariate_stratified_rmst_bounds_regime_c"
+        assumptions = (
+            "regime_c: conditional_exchangeability_on_S_union_U_and_independent_censoring_on_S_and_pre_wall_U_"
+            "zero_post_wall_survival_or_censoring_assumptions_on_U"
+        )
+    else:
+        method = "fold_local_covariate_stratified_positivity_bounds_regime_b"
+        assumptions = (
+            "regime_b: conditional_exchangeability_on_supported_complement_S_only_"
+            "zero_exchangeability_or_outcome_extrapolation_on_U"
+        )
+
+    out: dict[str, Any] = {
+        "method": method,
+        "certified_assumption_free": not any_strat,
+        "manski_ate_bound": [m_ate_lo, m_ate_hi],
+        "manski_ate_ci_bound": [manski_ci_lo, manski_ci_hi],
+        "ate_bound_low": l_hat,
+        "ate_bound_high": u_hat,
+        "stratified_ate_bound": [l_hat, u_hat],
+        "stratified_ate_ci_bound": [ci_lo, ci_hi],
+        "identified_set_ci_bound": [set_ci_lo, set_ci_hi],
+        "supported_mass_arm0": sup_mass[0],
+        "supported_mass_arm1": sup_mass[1],
+        "crossover_fallback": bool(crossover_fallback),
+        "degenerate_fallback": bool(degenerate_fallback),
+        "bound_width_stratified": width_strat,
+        "bound_width_ci": width_ci,
+        "bound_width_manski": manski_width,
+        "width_reduction_vs_manski": float(width_red),
+        "stratified_assumptions": assumptions,
+    }
+    if outcome_type == "rmst":
+        out["rmst0_bound"] = [r0_lo, r0_hi]
+        out["rmst1_bound"] = [r1_lo, r1_hi]
+        out["manski_rmst0_bound"] = [float(np.mean(m0_lo_i)), float(np.mean(m0_hi_i))]
+        out["manski_rmst1_bound"] = [float(np.mean(m1_lo_i)), float(np.mean(m1_hi_i))]
+    return out
+
+
+__all__ = [
+    "compute_stratified_identification_bounds",
+    "imbens_manski_critical_value",
+]

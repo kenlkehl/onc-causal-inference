@@ -3494,6 +3494,86 @@ def _solve_simplex_slsqp(k: int, obj_fn: Any) -> np.ndarray:
     return w_hat / s if s > 1e-12 else w0
 
 
+def _fit_wide_view_balanced_gibbs(
+    P_exp: np.ndarray,
+    C_exp: np.ndarray,
+    rc: np.ndarray,
+    wp: np.ndarray,
+    active_names: Sequence[str],
+) -> np.ndarray:
+    """Two-view consensus Gibbs CATE aggregation (immune to Red-Bus/Blue-Bus & max-of-K bias).
+
+    When ``wide_2tier_r`` (the full-space unscreened CATE learner) is present alongside
+    reduced-view screened learners:
+      1. Forms a single reduced-view consensus ``c_red`` via 1D-scaled Gibbs weighting over
+         surviving reduced-view experts (averaging out max-of-K winner's curse).
+      2. Compares the single reduced-view consensus ``c_red`` 1-on-1 against the full-space
+         learner ``c_wide`` (``wide_2tier_r``) on 1D-scaled orthogonal R-loss with equal 0.5/0.5
+         view prior, returning a convex simplex weight vector over the original experts.
+    When ``wide_2tier_r`` is absent (non-wide studies), runs standard 1D-scaled Gibbs weighting.
+    Strictly swap-, affine-, permutation-, and query-batch-invariant.
+    """
+    n_exp = int(P_exp.shape[1])
+    w_out = np.zeros(n_exp + 1, dtype=np.float64)
+    if n_exp == 0 or len(rc) < 4:
+        w_out[0] = 1.0
+        return w_out
+    wp_sum = max(float(np.sum(wp)), 1e-12)
+    l0 = float(np.sum(wp * (rc * rc))) / wp_sum
+    if (not math.isfinite(l0)) or l0 <= 1e-18:
+        w_out[0] = 1.0
+        return w_out
+
+    def _loss_1d(p_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        num = (wp * rc) @ p_mat
+        den = wp @ (p_mat * p_mat)
+        b_o = np.where(den > 1e-18, np.clip(num / np.maximum(den, 1e-18), 0.0, 1.0), 0.0)
+        l_sc = l0 - (2.0 * b_o * num - (b_o * b_o) * den) / wp_sum
+        return l_sc, num, den
+
+    l_scaled, num, den = _loss_1d(P_exp)
+    valid = (den > 1e-18) & (np.std(C_exp, axis=0) > 1e-8)
+    surv = np.flatnonzero(valid & np.isfinite(l_scaled) & (num > 0.25 * den + 1e-12 * l0 * wp_sum))
+    if surv.size == 0:
+        w_out[0] = 1.0
+        return w_out
+
+    t_gibbs = max(l0 / float(max(len(rc), 1)), 1e-12 * l0)
+    wide_idx = [int(j) for j in surv if str(active_names[int(j)]) == "wide_2tier_r"]
+    red_idx = [int(j) for j in surv if str(active_names[int(j)]) != "wide_2tier_r"]
+
+    if wide_idx and red_idx:
+        # Step 1: Reduced-view within-family Gibbs weights
+        red_arr = np.asarray(red_idx, dtype=np.int64)
+        dl_r = l_scaled[red_arr] - float(np.min(l_scaled[red_arr]))
+        gw_r = np.exp(-np.clip(dl_r / t_gibbs, 0.0, 50.0))
+        gw_r /= max(float(np.sum(gw_r)), 1e-12)
+
+        # Step 2: Unbiased 1-on-1 view comparison using the unfitted equal-weight reduced-view
+        # centroid (0 tuned params on rc) vs wide_2tier_r (0 tuned params on rc), preventing
+        # in-sample 14-expert selection bias from unfairly down-weighting the full-space learner!
+        p_red_unfitted = np.mean(P_exp[:, red_arr], axis=1)
+        j_w = wide_idx[0]
+        p_pair = np.column_stack([p_red_unfitted, P_exp[:, j_w]])
+        l_pair, _, _ = _loss_1d(p_pair)
+        t_pair = max(2.0 * l0 / float(max(len(rc), 1)), 1e-12 * l0)
+        dl_p = l_pair - float(np.min(l_pair))
+        gw_p = np.exp(-np.clip(dl_p / t_pair, 0.0, 50.0))
+        gw_p /= max(float(np.sum(gw_p)), 1e-12)
+        w_out[red_arr + 1] = float(gw_p[0]) * gw_r
+        w_out[j_w + 1] = float(gw_p[1])
+        return w_out
+
+    dl = l_scaled[surv] - float(np.min(l_scaled[surv]))
+    gw = np.exp(-np.clip(dl / t_gibbs, 0.0, 50.0))
+    gw_sum = float(np.sum(gw))
+    if (not math.isfinite(gw_sum)) or gw_sum <= 1e-15:
+        w_out[0] = 1.0
+        return w_out
+    w_out[surv + 1] = gw / gw_sum
+    return w_out
+
+
 def _solve_simplex_mse_core(
     P: np.ndarray,
     y: np.ndarray,
@@ -4037,6 +4117,19 @@ class _RMSTArmModel:
             eta_g=self.eta_g,
             use_continuous_l=True,
         )
+
+    def predict_g_at_t(self, bf: _BlockBundle, t_norm: np.ndarray) -> np.ndarray:
+        """Predict left-limit censoring survival G(t_i^- | X_i) strictly OOF."""
+        assert self.jb_t is not None and self.jb_ev is not None
+        Z = self._apply_z_extractor(bf, self.jb_t, self.jb_ev, self.adapter)
+        lc = np.clip(self._pred_h(Z, self.ce_bundle), 0.0, 1.0 - 1e-8)
+        n = Z.shape[0]
+        G_raw = np.ones((n, self.M + 1), dtype=np.float64)
+        G_raw[:, 1:] = np.cumprod(1.0 - lc, axis=1)
+        t_arr = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+        J = np.where(t_arr >= 1.0, self.M + 1, np.clip(np.searchsorted(self.edges, t_arr, side="left"), 1, self.M))
+        rows = np.arange(n, dtype=np.int64)
+        return np.maximum(G_raw[rows, J - 1], self.eta_g)
 
 
 def _compute_sharp_rmst_bounds(
@@ -5580,6 +5673,7 @@ def _check_conditional_rmst_support_and_bounds(
                         }
                     )
 
+    u_mask_non_fu = {0: union_tail_by_row[0] > 0.0, 1: union_tail_by_row[1] > 0.0}
     if followup_screen is not None:
         # Each passing group independently meets the existing population
         # materiality threshold. Combine overlapping widths once per row.
@@ -5637,6 +5731,35 @@ def _check_conditional_rmst_support_and_bounds(
         out["followup_support"] = followup_screen.diagnostics
     if not support_failed:
         return out
+
+    # Track fold-honest per-arm unsupported context row masks for cross-fitted stratified bounds (HG9-2).
+    # For followup_support hits, use strictly fold-local oof_masks (zero contact with validation labels).
+    u_mask_0 = u_mask_non_fu[0].copy()
+    u_mask_1 = u_mask_non_fu[1].copy()
+    if followup_screen is not None:
+        if 0 in followup_screen.oof_masks:
+            u_mask_0 |= followup_screen.oof_masks[0]
+        if 1 in followup_screen.oof_masks:
+            u_mask_1 |= followup_screen.oof_masks[1]
+    if supported_horizon_by_arm["arm0"] < H - 1e-12 and marginal_failed:
+        ma0 = a_int == 0
+        _, _, g0_m, km_f0 = _compute_sharp_rmst_bounds(t_clip[ma0], ev[ma0], horizon=H)
+        has_c0 = bool(np.any((ev[ma0] == 0) & (t_clip[ma0] < 1.0 - 1e-12)))
+        if km_f0 or (has_c0 and g0_m < g_min_threshold) or (has_c0 and 0 < marginal_n_risk["arm0"] < min_at_risk_h):
+            u_mask_0 = np.ones(n, dtype=bool)
+    if supported_horizon_by_arm["arm1"] < H - 1e-12 and marginal_failed:
+        ma1 = a_int == 1
+        _, _, g1_m, km_f1 = _compute_sharp_rmst_bounds(t_clip[ma1], ev[ma1], horizon=H)
+        has_c1 = bool(np.any((ev[ma1] == 0) & (t_clip[ma1] < 1.0 - 1e-12)))
+        if km_f1 or (has_c1 and g1_m < g_min_threshold) or (has_c1 and 0 < marginal_n_risk["arm1"] < min_at_risk_h):
+            u_mask_1 = np.ones(n, dtype=bool)
+    out["_unsupported_mask_arm0"] = u_mask_0
+    out["_unsupported_mask_arm1"] = u_mask_1
+    out["_non_fu_mask_arm0"] = u_mask_non_fu[0]
+    out["_non_fu_mask_arm1"] = u_mask_non_fu[1]
+    out["_fu_fold_partitions"] = (
+        dict(followup_screen.fold_partitions) if followup_screen is not None else {}
+    )
 
     # Empirical Manski completion bounds for the observed context cohort.
     # These are not confidence bounds for a superpopulation identified set.
@@ -7525,6 +7648,39 @@ class _ExactTimeRMSTArmModel:
             g_rate_acc += float(i1 - i0) * float(gr_b)
         return rmst_out, y_out, g_rate_acc / float(max(n, 1))
 
+    def predict_g_at_t(self, bf: _BlockBundle, t_norm: np.ndarray) -> np.ndarray:
+        """Predict left-limit censoring survival G(t_i^- | X_i) strictly OOF."""
+        assert self.jb_t is not None and self.jb_ev is not None
+        t_til = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+        t_til = np.where(t_til >= 1.0 - 1e-12, 1.0, t_til)
+        Z_ev = self._apply_z(bf, self.jb_t, self.jb_ev, self.adapter)
+        Z_ce = self._apply_z(bf, *self.ce_z_proj) if self.ce_z_proj is not None else Z_ev
+        pm = self.ce_bundle.get("pooled_model")
+        Z_pool_ce = pm.transform_z(bf) if pm is not None else None
+        n = Z_ev.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+        if self.v34_exact_rmst:
+            ce_grid_use = self._build_ce_eval_grid()
+            L = len(ce_grid_use)
+            if L == 0:
+                return np.ones(n, dtype=np.float64)
+            G_grid = self._eval_ce_mix_on_grid(Z_ce, ce_grid_use, Z_pool_ce=Z_pool_ce)
+            G_raw = np.ones((n, L + 1), dtype=np.float64)
+            G_raw[:, 1:] = G_grid
+            G_eff = np.maximum(G_raw, self.eta_g)
+            k_ev = np.searchsorted(ce_grid_use, t_til, side="left")
+            return G_eff[np.arange(n, dtype=np.int64), k_ev]
+        L = len(self.ce_grid)
+        if L == 0:
+            return np.ones(n, dtype=np.float64)
+        h_ce = self._pred_h(Z_ce, self.ce_grid, self.ce_bundle, Z_pool=Z_pool_ce)
+        G_raw = np.ones((n, L + 1), dtype=np.float64)
+        G_raw[:, 1:] = np.cumprod(1.0 - h_ce, axis=1)
+        G_eff = np.maximum(G_raw, self.eta_g)
+        k_ev = np.searchsorted(self.ce_grid, t_til, side="left")
+        return G_eff[np.arange(n, dtype=np.int64), k_ev]
+
 
 class _PooledRMSTCensorModel:
     """Exact arm-swap-symmetric pooled censoring survival model G(u | X, A) across both arms.
@@ -8756,6 +8912,8 @@ def _select_deployed_rule_oof(
     arms_ok_z: float = 1.0,
     oof_folds: np.ndarray | None = None,
     relative_continuous: bool = False,
+    select_best_once_gate_passes: bool = False,
+    max_alpha_allowed: float | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Score the exact complete deployed arm rules on untouched outer-OOF factual observations.
 
@@ -8873,12 +9031,21 @@ def _select_deployed_rule_oof(
             orth_ok = bool(orth_mean_diff < -(float(z_margin) * float(orth_rloss_z_ratio)) * orth_se_diff)
 
         gate_hit = bool(mean_diff < -float(z_margin) * se_diff and arms_ok and orth_ok)
-        if gate_hit:
+        # Keep null-gate testing strictly on alpha <= 1.0 (zero extra multiple testing on nulls).
+        if gate_hit and (not select_best_once_gate_passes or float(alpha) <= 1.0 + 1e-12):
             any_gate_passed = True
-        if require_candidate_accepted:
-            if gate_hit:
+        alpha_within_cap = max_alpha_allowed is None or float(alpha) <= float(max_alpha_allowed) + 1e-12
+        if select_best_once_gate_passes:
+            # Once heterogeneity passes the strict outer-OOF gate, choose the risk-minimizing
+            # alpha whose factual loss, orthogonal R-loss, and arm losses all stay valid
+            # (resolving the quadratic-SE paradox at the MSE risk minimizer).
+            orth_improved = (not use_orth) or (orth_mean_diff < 0.0)
+            if alpha_within_cap and arms_ok and mean_diff < 0.0 and orth_improved:
                 candidates_ok.append((mean_diff, float(alpha)))
-        elif arms_ok and orth_ok and mean_diff < 0.0:
+        elif require_candidate_accepted:
+            if gate_hit and alpha_within_cap:
+                candidates_ok.append((mean_diff, float(alpha)))
+        elif arms_ok and orth_ok and mean_diff < 0.0 and alpha_within_cap:
             candidates_ok.append((mean_diff, float(alpha)))
         score_rec: dict[str, Any] = {
             "mean_diff": mean_diff,
@@ -8952,6 +9119,8 @@ class _OuterFoldResult:
     attached_encounter_tiers: dict[str, int] = field(default_factory=dict)
     inner_encounter_maps: int = 0
     inner_encounter_widths: tuple[dict[str, int], ...] = ()
+    e_va_raw: np.ndarray | None = None
+    cate_disj_stats: tuple[float, float] = (0.0, 0.0)
 
 
 def _attach_text_embed_set_if_active(
@@ -9775,6 +9944,222 @@ def _fit_pooled_s_outcome_candidates(
     )
 
 
+def _susie_main_effect_r_fit(
+    D: np.ndarray,
+    y: np.ndarray,
+    prior_w: np.ndarray,
+    *,
+    pi_tot: float = 0.80,
+    n_comp: int = 6,
+    g_mults: tuple[float, ...] = (0.02, 0.08, 0.30),
+    n_sweeps: int = 8,
+) -> np.ndarray:
+    """Scale-mixture Sum-of-Single-Effects (SuSiE) main-effect R-learner backfitting.
+
+    Operates on unit-Euclidean-norm columns ``D`` against orthogonal target ``y``.
+    Strictly invariant to target scaling (including negative c < 0), sign flips,
+    treatment swap A <-> 1-A, and column permutations (via canonical column ordering).
+    """
+    n, p = D.shape
+    y_norm2 = float(np.dot(y, y))
+    if p == 0 or n < 4 or not math.isfinite(y_norm2) or y_norm2 <= 1e-24:
+        return np.zeros(p, dtype=np.float64)
+    v0 = y_norm2 / float(n)
+    var = v0
+    g = float(n) * np.asarray(g_mults, dtype=np.float64)
+    shrink = g / (1.0 + g)
+    pw = np.asarray(prior_w, dtype=np.float64)
+    pw_sum = float(np.sum(pw))
+    if pw_sum <= 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    pw = pw / pw_sum
+    log_m = np.log(np.maximum(float(pi_tot) * pw[:, None] / float(len(g)), 1e-300)) - 0.5 * np.log1p(g)
+    log_0 = math.log(max(1.0 - float(pi_tot), 1e-12))
+    k = min(int(n_comp), p)
+    parts = np.zeros((k, p), dtype=np.float64)
+    fitted = np.zeros((k, n), dtype=np.float64)
+    err = y.copy()
+    for _ in range(int(n_sweeps)):
+        chg = 0.0
+        for c in range(k):
+            err += fitted[c]
+            inn = D.T @ err
+            logits = log_m + 0.5 * ((inn[:, None] ** 2) / max(var, 1e-24)) * shrink
+            sh = max(log_0, float(np.max(logits)))
+            prob = np.exp(logits - sh)
+            denom = math.exp(log_0 - sh) + float(np.sum(prob))
+            if denom > 0.0 and math.isfinite(denom):
+                prob /= denom
+            else:
+                prob[:] = 0.0
+            upd = inn * (prob @ shrink)
+            chg += float(np.sum((upd - parts[c]) ** 2))
+            parts[c] = upd
+            fitted[c] = D @ upd
+            err -= fitted[c]
+        err_v = float(np.dot(err, err)) / float(n)
+        var = 0.1 * v0 + 0.9 * max(err_v, 0.3 * v0)
+        if chg <= 1e-6 * v0:
+            break
+    return np.sum(parts, axis=0)
+
+
+def _fit_wide_two_tier_lasso_r(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    keep_mask: np.ndarray,
+    A_tr: np.ndarray,
+    W_tr: np.ndarray,
+    R_tr: np.ndarray,
+    w_prec_tr: np.ndarray,
+    inner_cv_folds: np.ndarray | None,
+    *,
+    seed: int,
+    screened_penalty_ratio: float = 0.50,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Fold-local two-stage Empirical Bayes SuSiE main-effect R-learner on full manual block.
+
+    Stage 1 applies SuSiE scale-mixture spike-and-slab backfitting on wide-screen-selected
+    columns ``S`` (shrinking non-modifier confounders/noise columns in ``S`` toward zero
+    while preserving true modifiers without L1 bias). Stage 2 applies main-effect SuSiE on
+    the complement columns ``S^c`` targeting the orthogonal Stage-1 residual, smoothly
+    recovering moderate pure CATE modifiers missed by hard screening without quadratic
+    prior dilution or winner's curse. Strictly swap-, affine-scale- (incl. c < 0),
+    column-permutation-, and exact 0.0 query-batch-invariant.
+    """
+    del A_tr, inner_cv_folds, seed, screened_penalty_ratio
+    n_tr = X_tr.shape[0]
+    n_va = X_va.shape[0]
+    n_q = 0 if X_q is None else X_q.shape[0]
+    z_tr_0 = np.zeros(n_tr, dtype=np.float64)
+    z_va_0 = np.zeros(n_va, dtype=np.float64)
+    z_q_0 = np.zeros(n_q, dtype=np.float64) if X_q is not None else None
+    if n_tr < 24 or X_tr.ndim != 2 or X_tr.shape[1] == 0:
+        return z_tr_0, z_va_0, z_q_0
+
+    sw = np.sqrt(np.maximum(w_prec_tr, 1e-12))
+    v = sw * W_tr
+    v2 = float(np.dot(v, v))
+    if not math.isfinite(v2) or v2 <= 1e-10:
+        return z_tr_0, z_va_0, z_q_0
+    u_raw = sw * R_tr
+    u = u_raw - v * (float(np.dot(v, u_raw)) / v2)
+    if float(np.dot(u, u)) <= 1e-24:
+        return z_tr_0, z_va_0, z_q_0
+
+    # Strictly training-fold standardization + constant-column removal
+    fin_tr = np.isfinite(X_tr)
+    keep_m = np.asarray(keep_mask, dtype=bool).reshape(-1)
+    if keep_m.size != X_tr.shape[1]:
+        keep_m = np.ones(X_tr.shape[1], dtype=bool)
+    cols_tr: list[np.ndarray] = []
+    cols_va: list[np.ndarray] = []
+    cols_q: list[np.ndarray] = []
+    col_is_scr: list[bool] = []
+    for j in range(X_tr.shape[1]):
+        ft = fin_tr[:, j]
+        if int(np.sum(ft)) < 4:
+            continue
+        obs = X_tr[ft, j]
+        c_lo, c_hi = float(np.min(obs)), float(np.max(obs))
+        if not (math.isfinite(c_lo) and math.isfinite(c_hi)) or c_hi <= c_lo:
+            continue
+        mu_j = float(np.mean(obs))
+        zt = np.where(ft, X_tr[:, j] - mu_j, 0.0)
+        sd_j = math.sqrt(float(np.mean(zt * zt)))
+        if not math.isfinite(sd_j) or sd_j <= 1e-10:
+            continue
+        cols_tr.append(np.clip(zt / sd_j, -5.0, 5.0))
+        zv = np.where(np.isfinite(X_va[:, j]), X_va[:, j] - mu_j, 0.0)
+        cols_va.append(np.clip(zv / sd_j, -5.0, 5.0))
+        if X_q is not None:
+            zq = np.where(np.isfinite(X_q[:, j]), X_q[:, j] - mu_j, 0.0)
+            cols_q.append(np.clip(zq / sd_j, -5.0, 5.0))
+        col_is_scr.append(bool(keep_m[j]))
+    if not cols_tr:
+        return z_tr_0, z_va_0, z_q_0
+
+    Zt = np.column_stack(cols_tr)
+    Zv = np.column_stack(cols_va)
+    Zq = np.column_stack(cols_q) if X_q is not None else None
+    scr_arr = np.asarray(col_is_scr, dtype=bool)
+    idx_s = np.flatnonzero(scr_arr)
+    idx_c = np.flatnonzero(~scr_arr)
+    v_w2 = v * v
+
+    def _fit_stage_susie(
+        idx_sub: np.ndarray,
+        target_u: np.ndarray,
+        *,
+        pi_tot: float,
+        n_comp: int,
+        g_mults: tuple[float, ...],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        if idx_sub.size == 0:
+            return z_tr_0, z_va_0, z_q_0
+        Z_t = Zt[:, idx_sub]
+        Z_v = Zv[:, idx_sub]
+        Z_q = Zq[:, idx_sub] if Zq is not None else None
+        # Canonical sign-invariant column order for bit-exact permutation invariance
+        ck = _canonical_col_keys(Z_t, sign_canonicalize=True)
+        ord_sub = sorted(range(Z_t.shape[1]), key=lambda idx: ck[idx])
+        Z_t = Z_t[:, ord_sub]
+        Z_v = Z_v[:, ord_sub]
+        if Z_q is not None:
+            Z_q = Z_q[:, ord_sub]
+
+        # Remove weighted constant contrast & normalize design columns
+        Z_cent = Z_t - (v_w2 @ Z_t) / v2
+        D = v[:, None] * Z_cent
+        norms = np.linalg.norm(D, axis=0)
+        valid = norms > 1e-8 * math.sqrt(v2)
+        if not np.any(valid):
+            return z_tr_0, z_va_0, z_q_0
+        D_v = D[:, valid] / norms[valid]
+        d_val = int(D_v.shape[1])
+        prior_w = np.full(d_val, 1.0 / float(d_val), dtype=np.float64)
+        coef_v = _susie_main_effect_r_fit(
+            D_v, target_u, prior_w, pi_tot=pi_tot, n_comp=min(n_comp, d_val), g_mults=g_mults
+        ) / norms[valid]
+        if not np.all(np.isfinite(coef_v)) or float(np.max(np.abs(coef_v))) <= 1e-15:
+            return z_tr_0, z_va_0, z_q_0
+        pt_o = Z_t[:, valid] @ coef_v
+        mu_o = float(np.mean(pt_o))
+        pt_o = pt_o - mu_o
+        pv_o = (Z_v[:, valid] @ coef_v) - mu_o
+        pq_o = (np.einsum("ij,j->i", Z_q[:, valid], coef_v) - mu_o) if Z_q is not None else None
+        return pt_o, pv_o, pq_o
+
+    # Stage 1: Empirical Bayes SuSiE on screened set S
+    pt_s, pv_s, pq_s = _fit_stage_susie(
+        idx_s,
+        u,
+        pi_tot=(0.90 if idx_c.size > 0 else 0.75),
+        n_comp=min(6 if idx_c.size > 0 else 8, max(int(idx_s.size), 1)),
+        g_mults=(0.05, 0.25, 1.0, 4.0),
+    )
+
+    # Stage 2: Empirical Bayes SuSiE on complement set S^c targeting orthogonal residual
+    if idx_c.size > 0:
+        u_rem = u - v * pt_s
+        u_rem = u_rem - v * (float(np.dot(v, u_rem)) / v2)
+        pt_c, pv_c, pq_c = _fit_stage_susie(
+            idx_c,
+            u_rem,
+            pi_tot=0.55,
+            n_comp=4,
+            g_mults=(0.015, 0.05, 0.15),
+        )
+    else:
+        pt_c, pv_c, pq_c = z_tr_0, z_va_0, z_q_0
+
+    pt = pt_s + pt_c
+    pv = pv_s + pv_c
+    pq = (pq_s + pq_c) if (pq_s is not None and pq_c is not None) else None
+    return pt, pv, pq
+
+
 def _fit_cate_experts_set(
     bf_tr: _BlockBundle,
     bf_va: _BlockBundle,
@@ -9806,6 +10191,7 @@ def _fit_cate_experts_set(
     use_sparse_effect: bool = False,
     use_sparse_prior: bool = False,
     sparse_view: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None,
+    wide_cate_view: tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray] | None = None,
     v33_deep: bool = False,
     v35_enhanced: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
@@ -9853,6 +10239,8 @@ def _fit_cate_experts_set(
         expected = (*expected, "sparse_score_r")
     if use_sparse_prior and mode == "full":
         expected = (*expected, "sparse_prior_r")
+    if wide_cate_view is not None and mode == "full":
+        expected = (*expected, "wide_2tier_r")
     zeros_pair = (np.zeros(n_va, dtype=np.float64), np.zeros(n_q, dtype=np.float64) if bf_q is not None else None)
     if n_tr < 12 or float(np.sum(W_tr * W_tr)) < 1e-8 or float(np.std(R_tr)) < 1e-12:
         fallbacks.append({"stage": stage_label, "candidate": "all_cate_experts", "reason": "insufficient_signal_or_n"})
@@ -9963,19 +10351,27 @@ def _fit_cate_experts_set(
             treatment=A_tr, outcome=Y_tr,
         )
         out["sparse_prior_r"] = (pv, pq)
+    if wide_cate_view is not None:
+        wf_tr, wf_va, wf_q, wf_keep = wide_cate_view
+        wt_t, wt_v, wt_q = _fit_wide_two_tier_lasso_r(
+            wf_tr, wf_va, wf_q, wf_keep,
+            A_tr, W_tr, R_tr, w_prec_tr, inner_cv_folds,
+            seed=seed + 131,
+        )
+        _center_store("wide_2tier_r", wt_t, wt_v, wt_q)
 
     # Full V3 CATE library
     m1_tr = A_tr > 0.5
     if int(np.sum(m1_tr)) >= 8 and int(np.sum(~m1_tr)) >= 8:
         bf_tr0 = bf_tr.slice_rows(np.where(~m1_tr)[0])
         bf_tr1 = bf_tr.slice_rows(np.where(m1_tr)[0])
-        if is_refit:
-            # On refit, mu0_tr and mu1_tr are strictly inner-OOF on tr (zero leakage from va!)
+        if is_refit and (wide_cate_view is None):
+            # On refit (legacy path), mu0_tr and mu1_tr are strictly inner-OOF on tr (zero leakage from va!)
             imp_1 = Y_tr[m1_tr] - mu0_tr[m1_tr]
             imp_0 = mu1_tr[~m1_tr] - Y_tr[~m1_tr]
         else:
-            # Inside inner CV (itr -> iva), fit disjoint cross-arm nuisances STRICTLY on itr
-            # so iva outcomes NEVER enter itr's X-learner targets!
+            # Fit disjoint cross-arm nuisances STRICTLY on opposite arm rows (zero self-row leakage
+            # and identical inner-CV vs outer-refit semantics when wide_cate_view is active!).
             m0_d = _fit_joint_block_ridge(bf_tr0, Y_tr[~m1_tr], allow_null_primary=True)
             m1_d = _fit_joint_block_ridge(bf_tr1, Y_tr[m1_tr], allow_null_primary=True)
             imp_1 = Y_tr[m1_tr] - (np.clip(m0_d.predict(bf_tr1), 1e-5, 1.0 - 1e-5) if is_bnd else m0_d.predict(bf_tr1))
@@ -10596,6 +10992,9 @@ def _fit_outer_fold_universe(
     encounter_inner: NestedEncounters | None = None,
     wide_inner: WideScreen | None = None,
     full_manual_va: np.ndarray | None = None,
+    full_manual_q: np.ndarray | None = None,
+    outer_wide_keep: np.ndarray | None = None,
+    use_wide_two_tier_cate: bool = False,
     use_cross_modal_riesz: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
@@ -10798,6 +11197,16 @@ def _fit_outer_fold_universe(
                     ),
                 )
         return bf_tr_base.slice_rows(ia_idx), bf_tr_base.slice_rows(oth_idx)
+
+    def _wide_cate_view(
+        rows: np.ndarray, hold: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray] | None:
+        if not use_wide_two_tier_cate or wide_inner is None or full_manual_va is None or outer_wide_keep is None:
+            return None
+        if hold is None:
+            return wide_inner.manual, full_manual_va, full_manual_q, outer_wide_keep
+        xm_w, xh_w, _, km_w = wide_inner.pair(rows, hold)
+        return xm_w, xh_w, None, km_w
 
     def _refit_split_views(
         rows: np.ndarray, hold: np.ndarray, train: _BlockBundle, evaluate: _BlockBundle,
@@ -11225,9 +11634,11 @@ def _fit_outer_fold_universe(
     e_va_raw = np.clip(np.column_stack([e_ref[nm][0] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
     e_q_raw = np.clip(np.column_stack([e_ref[nm][1] for nm in e_names]) @ w_e_k, 1e-5, 1.0 - 1e-5)
     if use_platt:
-        e_va = np.clip(expit(np.clip(platt_a + platt_b * logit(e_va_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
+        e_va_unclipped = np.clip(expit(np.clip(platt_a + platt_b * logit(e_va_raw), -25.0, 25.0)), 1e-4, 1.0 - 1e-4)
+        e_va = np.clip(e_va_unclipped, eta_clip_k, 1.0 - eta_clip_k)
         e_q = np.clip(expit(np.clip(platt_a + platt_b * logit(e_q_raw), -25.0, 25.0)), eta_clip_k, 1.0 - eta_clip_k)
     else:
+        e_va_unclipped = np.clip(e_va_raw, 1e-4, 1.0 - 1e-4)
         e_va = np.clip(e_va_raw, eta_clip_k, 1.0 - eta_clip_k)
         e_q = np.clip(e_q_raw, eta_clip_k, 1.0 - eta_clip_k)
 
@@ -12013,6 +12424,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 sparse_view=_sparse_view(itr, iva),
+                wide_cate_view=_wide_cate_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
                 if nm not in c_in_base:
@@ -12042,6 +12454,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 sparse_view=_sparse_view(itr, iva),
+                wide_cate_view=_wide_cate_view(itr, iva),
             )
             for nm, (pv, _) in res_cm.items():
                 if nm not in c_in_base:
@@ -12067,6 +12480,7 @@ def _fit_outer_fold_universe(
         fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
         sparse_view=_sparse_view(np.arange(n_tr, dtype=np.int64), None),
+        wide_cate_view=_wide_cate_view(np.arange(n_tr, dtype=np.int64), None),
     )
     if mil_sl_active and mil_tr_p is not None and mil_va_p is not None and mil_q_p is not None:
         c_div = y_scale_k if ((not is_bin) and (not is_rmst)) else 1.0
@@ -12402,9 +12816,13 @@ def _fit_outer_fold_universe(
                     )
                     sub_single_cache[ai] = (ia, oth, bf_ia_s, bf_oth_s, nuis_ia)
 
+    cate_disj_cov_k = 0.0
+    cate_disj_var_k = 0.0
     if v34_hardened and c_names:
         d_in_nested_v34 = np.zeros(n_tr, dtype=np.float64)
         delta_in_v34 = np.zeros(n_tr, dtype=np.float64)
+        disj_p1 = np.full(n_tr, np.nan, dtype=np.float64)
+        disj_p2 = np.full(n_tr, np.nan, dtype=np.float64)
         pen_mask_all = np.ones(len(c_names) + 1, dtype=np.float64)
         pen_mask_all[0] = 0.0
         assert _fit_subfold_str_nuisances_ref is not None
@@ -12479,6 +12897,7 @@ def _fit_outer_fold_universe(
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
                         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                         sparse_view=_sparse_view(s_tr_glob, s_va_glob),
+                        wide_cate_view=_wide_cate_view(s_tr_glob, s_va_glob),
                     )
                     sc_ratio = float(sn["sc_s"]) / float(sc_m_val)
                     for nm in c_names:
@@ -12534,9 +12953,19 @@ def _fit_outer_fold_universe(
             C_itr_m = np.column_stack(cols_itr)
             C_iva_m = np.column_stack(cols_iva)
             w2_bar_m = max(float(np.mean(wp_m_a * W_m_a * W_m_a)), 1e-4)
-            w_m = _solve_simplex_mse(
-                C_itr_m * W_m_a[:, None], rc_m_a, sample_weight=wp_m_a, l2_reg=1e-4 * w2_bar_m, penalize_mask=pen_mask_all
-            )
+            l2_m = 1e-4 * w2_bar_m
+            if use_wide_two_tier_cate:
+                w_m = _fit_wide_view_balanced_gibbs(
+                    C_itr_m[:, 1:] * W_m_a[:, None],
+                    C_itr_m[:, 1:],
+                    rc_m_a,
+                    wp_m_a,
+                    c_names,
+                )
+            else:
+                w_m = _solve_simplex_mse(
+                    C_itr_m * W_m_a[:, None], rc_m_a, sample_weight=wp_m_a, l2_reg=l2_m, penalize_mask=pen_mask_all
+                )
             w_cate_mj_all[mi] = w_m
 
             d_itr_raw_m = C_itr_m @ w_m
@@ -12559,6 +12988,32 @@ def _fit_outer_fold_universe(
             delta_in_v34[iva_m] = (gamma_eb_m * d_iva_c * sc_m_val) / y_scale_k
             delta_itr_raw_by_fold[mi] = gamma_eb_m * d_itr_c * sc_m_val
 
+            # Record strictly disjoint-training-fold out-of-sample CATE pairs inside tr_k
+            # (when M_in == 3, every row in tr_k appears in exactly two itr_m sets, predicted
+            # strictly out-of-sample by two disjoint training folds -> zero extra fits!)
+            if len(uniq_in) == 3 and float(np.sum(w_m[1:])) > 1e-6:
+                p_disj_m = ((C_itr_m @ w_m) * sc_m_val) / y_scale_k
+                p_disj_m = p_disj_m - float(np.mean(p_disj_m))
+                for loc_j, g_idx in enumerate(itr_m):
+                    if math.isnan(disj_p1[g_idx]):
+                        disj_p1[g_idx] = float(p_disj_m[loc_j])
+                    elif math.isnan(disj_p2[g_idx]):
+                        disj_p2[g_idx] = float(p_disj_m[loc_j])
+
+        if len(uniq_in) == 3:
+            both_fin = np.isfinite(disj_p1) & np.isfinite(disj_p2)
+            if int(np.sum(both_fin)) >= 12:
+                p1_f = disj_p1[both_fin]
+                p2_f = disj_p2[both_fin]
+                mu_both = 0.5 * (float(np.mean(p1_f)) + float(np.mean(p2_f)))
+                d1_f = p1_f - mu_both
+                d2_f = p2_f - mu_both
+                v12_f = 0.5 * float(np.mean(d1_f * d1_f + d2_f * d2_f))
+                c12_f = float(np.mean(d1_f * d2_f))
+                if math.isfinite(v12_f) and math.isfinite(c12_f) and v12_f > 1e-16:
+                    cate_disj_cov_k = c12_f
+                    cate_disj_var_k = v12_f
+
     def _fit_cate_simplex(sub_mask: np.ndarray) -> np.ndarray:
         if v34_hardened and w_cate_mj_all:
             for mi_chk, w_mi in w_cate_mj_all.items():
@@ -12579,6 +13034,14 @@ def _fit_outer_fold_universe(
         # Scale L2 tie-breaker to orthogonal R-loss curvature (never flattening simplex weights!)
         w2_bar = max(float(np.mean(wp_sub * W_sub * W_sub)), 1e-4)
         l2_c = 1e-4 * w2_bar
+        if use_wide_two_tier_cate:
+            return _fit_wide_view_balanced_gibbs(
+                P_r[:, 1:],
+                C_sub[:, 1:],
+                rc_sub,
+                wp_sub,
+                active_c,
+            )
         return _solve_simplex_mse(P_r, rc_sub, sample_weight=wp_sub, l2_reg=l2_c, penalize_mask=pen_mask)
 
     if active_c:
@@ -12613,7 +13076,16 @@ def _fit_outer_fold_universe(
         t_het_in = float(np.sum(s_i)) / math.sqrt(s2s) if (s2s > 1e-16 and sd_d_in > 1e-8) else 0.0
         # Physical amplitude ceiling strictly from tr (never touches va statistics!)
         max_sd = 0.45 if is_bnd else max(2.5 * _robust_spread(r_const_in), 1.5)
-        gamma_eb_in = min(1.0, max_sd / max(sd_d_in, 1e-8)) if t_het_in > 0.0 else 0.0
+        if use_wide_two_tier_cate:
+            # Avoid discontinuous per-fold zeroing (g_eb=0 on 1/5 folds inflates fold variance);
+            # rely on full-n outer-OOF gate + physical amplitude ceiling strictly from tr.
+            gamma_eb_in = (
+                (min(1.0, max_sd / max(sd_d_in, 1e-8)) if sd_d_in > 1e-8 else 1.0)
+                if float(np.sum(w_cate_k[1:])) > 1e-6
+                else 0.0
+            )
+        else:
+            gamma_eb_in = min(1.0, max_sd / max(sd_d_in, 1e-8)) if t_het_in > 0.0 else 0.0
 
         if not (v34_hardened and delta_in_v34 is not None):
             delta_in = gamma_eb_in * d_in_nested
@@ -12839,9 +13311,10 @@ def _fit_outer_fold_universe(
                     A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
                 )
             else:
-                ba_in = (1.0 - alpha) * b0_in + alpha * b1_in
-                ba_va = (1.0 - alpha) * b0_va + alpha * b1_va
-                ba_q = (1.0 - alpha) * b0_q + alpha * b1_q
+                w_b = min(1.0, float(alpha))
+                ba_in = (1.0 - w_b) * b0_in + w_b * b1_in
+                ba_va = (1.0 - w_b) * b0_va + w_b * b1_va
+                ba_q = (1.0 - w_b) * b0_q + w_b * b1_q
                 m0v, m1v, m0q, m1q = _reconstruct_deployed_arms_fold(
                     ba_in, ba_va, ba_q,
                     ate_in + alpha * delta_in,
@@ -12886,6 +13359,7 @@ def _fit_outer_fold_universe(
         inner_encounter_widths=encounter_inner.widths if encounter_inner is not None else (),
         e_va=e_va,
         e_q=e_q,
+        e_va_raw=e_va_unclipped,
         mu0_va=mu0_va_s * y_scale_k + y_loc_k,
         mu1_va=mu1_va_s * y_scale_k + y_loc_k,
         mu0_q=mu0_q_s * y_scale_k + y_loc_k,
@@ -12916,6 +13390,7 @@ def _fit_outer_fold_universe(
         riesz_ess_arm0=riesz_ess0_k,
         riesz_ess_arm1=riesz_ess1_k,
         phrase_basis=phrase_basis,
+        cate_disj_stats=(float(cate_disj_cov_k), float(cate_disj_var_k)),
     )
 
 
@@ -13272,6 +13747,8 @@ class _OutsideInCausalPipelineBase:
         neural_res: _NeuralResolution,
         *,
         reason: str = "min_arm_lt_2",
+        stratified_bounds: Mapping[str, Any] | None = None,
+        feasibility_extra: Mapping[str, Any] | None = None,
     ) -> CausalPrediction:
         """Explicit, honest sparse-support fallback when arm support cannot sustain cross-fitting."""
         ot = study.outcome_type
@@ -13282,7 +13759,7 @@ class _OutsideInCausalPipelineBase:
         if self._v35_enhanced:
             # Cross-fitting was impossible. Do not publish the legacy
             # unadjusted means (including times at withdrawal) as effects.
-            bounds = _assignment_support_bounds(study, sparse=True)
+            bounds = dict(stratified_bounds) if stratified_bounds is not None else _assignment_support_bounds(study, sparse=True)
             return CausalPrediction(
                 mu0=np.full(n_q, np.nan),
                 mu1=np.full(n_q, np.nan),
@@ -13297,9 +13774,9 @@ class _OutsideInCausalPipelineBase:
                     "point_estimate_withheld": True,
                     "abstention_reason": reason,
                     "identification_bounds": bounds,
-                    "manski_ate_bound": bounds["manski_ate_bound"],
-                    "ate_bound_low": None,
-                    "ate_bound_high": None,
+                    "manski_ate_bound": bounds.get("manski_ate_bound"),
+                    "ate_bound_low": bounds.get("ate_bound_low"),
+                    "ate_bound_high": bounds.get("ate_bound_high"),
                     "n0_ctx": n0,
                     "n1_ctx": n1,
                     "sparse_outcome_warning": True,
@@ -13311,6 +13788,12 @@ class _OutsideInCausalPipelineBase:
                     "cate_gate_evaluated": False,
                     "cate_weights": {},
                     "fallbacks": [{"stage": "root", "candidate": "pipeline", "reason": reason}],
+                    **(
+                        {"query_structural_supported": [False] * n_q}
+                        if feasibility_extra is not None
+                        else {}
+                    ),
+                    **(dict(feasibility_extra) if feasibility_extra is not None else {}),
                     **self._v32_extra_fields(
                         None, (), (), (), self._oof_gate_margin(study.n_ctx),
                         abstained=True, abstention_reason=reason,
@@ -13513,6 +13996,9 @@ class _OutsideInCausalPipelineBase:
         support_diag: Mapping[str, Any],
         neural_res: _NeuralResolution,
         num_cache: Any | None = None,
+        *,
+        stratified_bounds: Mapping[str, Any] | None = None,
+        feasibility_extra: Mapping[str, Any] | None = None,
     ) -> CausalPrediction:
         """V3.4 honest RMST abstention: withholds point estimates as NaN & quarantines standardized bounds."""
         n_q = study.n_q
@@ -13521,6 +14007,18 @@ class _OutsideInCausalPipelineBase:
         pi_hat = float(np.clip(np.mean(A), 0.01, 0.99))
         reason = str(support_diag.get("abstention_reason") or "insufficient_followup_support")
         id_bounds = dict(support_diag.get("identification_bounds") or {})
+        if stratified_bounds is not None:
+            id_bounds.update(stratified_bounds)
+        q_struct_fu: dict[str, Any] = {}
+        if feasibility_extra is not None:
+            if bool(support_diag.get("marginal_failed", False)):
+                q_struct_fu["query_structural_supported"] = [False] * n_q
+            else:
+                fu_q_m = support_diag.get("followup_unsupported_query_mask")
+                if fu_q_m is not None and len(fu_q_m) == n_q:
+                    q_struct_fu["query_structural_supported"] = [not bool(v) for v in fu_q_m]
+                else:
+                    q_struct_fu["query_structural_supported"] = [False] * n_q
         return CausalPrediction(
             mu0=np.full(n_q, np.nan, dtype=np.float64),
             mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -13583,6 +14081,8 @@ class _OutsideInCausalPipelineBase:
                 "gamma_star": 0.0,
                 "cate_weights": {"null_anchor": 1.0},
                 "fallbacks": [{"stage": "root", "candidate": "rmst_support", "reason": reason}],
+                **q_struct_fu,
+                **(dict(feasibility_extra) if feasibility_extra is not None else {}),
                 **self._v32_extra_fields(
                     None,
                     (),
@@ -13682,9 +14182,8 @@ class _OutsideInCausalPipelineBase:
         A = a_int.astype(np.float64)
         n0, n1 = int(np.sum(a_int == 0)), int(np.sum(a_int == 1))
         n_min_arm = min(n0, n1)
-        if n_min_arm < 2:
-            return self._abstain_sparse_support(study, a_int, y_raw, neural_res)
-
+        use_feas_gates = bool(self._v35_enhanced and getattr(self, "use_feasibility_gates", False))
+        use_strat_bnds = bool(self._v35_enhanced and getattr(self, "use_stratified_bounds", False))
         is_rmst = ot == "rmst"
         is_bnd = ot in ("binary", "rmst")
         rmst_H = float(study.rmst_horizon) if is_rmst and study.rmst_horizon is not None else 1.0
@@ -13708,12 +14207,67 @@ class _OutsideInCausalPipelineBase:
                 else None
             )
 
+        def _global_prefit_abstain(reason_str: str, pf_res: Any | None = None) -> CausalPrediction:
+            strat_b = None
+            feas_ex = None
+            reasons_list = list(pf_res.ate_abstention_reasons) if (pf_res is not None and pf_res.ate_abstention_reasons) else [reason_str]
+            if use_strat_bnds:
+                from .stratified_bounds import compute_stratified_identification_bounds
+
+                strat_b = compute_stratified_identification_bounds(
+                    outcome_type=ot,
+                    a_int=a_int,
+                    y_raw=y_raw,
+                    t_norm_ctx=t_norm_ctx,
+                    ev_ctx=ev_ctx,
+                    horizon=rmst_H if is_rmst else None,
+                    X_ctx=None,
+                    abstention_reasons=reasons_list,
+                    positivity_failed=False,
+                    seed=seed,
+                )
+            if use_feas_gates:
+                from .feasibility import build_feasibility_extra, compute_shape_diagnostics
+
+                sh_d = compute_shape_diagnostics(
+                    study.X_manual_ctx,
+                    a_int,
+                    y_raw,
+                    outcome_type=ot,
+                    t_norm_ctx=t_norm_ctx,
+                    ev_ctx=ev_ctx,
+                )
+                met_d = {**(pf_res.metrics if pf_res is not None else {"n_ctx": n, "n0": n0, "n1": n1}), **sh_d}
+                feas_ex = build_feasibility_extra(
+                    ate_abstained=True,
+                    ate_abstention_reasons=reasons_list,
+                    ate_warnings=pf_res.ate_warnings if pf_res is not None else (),
+                    cate_feasible=False,
+                    cate_abstained=True,
+                    cate_abstention_reason="ate_abstained",
+                    cate_warnings=(),
+                    metrics=met_d,
+                )
+            return self._abstain_sparse_support(
+                study, a_int, y_raw, neural_res, reason=reason_str,
+                stratified_bounds=strat_b, feasibility_extra=feas_ex,
+            )
+
+        prefit_feas = None
+        if use_feas_gates:
+            from .feasibility import evaluate_prefit_feasibility
+
+            prefit_feas = evaluate_prefit_feasibility(study, a_int, y_raw, t_norm_ctx, ev_ctx)
+
+        if n_min_arm < 2:
+            return _global_prefit_abstain("min_arm_lt_2", prefit_feas)
+        if prefit_feas is not None and prefit_feas.ate_abstained:
+            return _global_prefit_abstain(prefit_feas.ate_abstention_reasons[0], prefit_feas)
+
         K = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
         if self._v32_hardened:
             if n_min_arm < max(4, 2 * K):
-                return self._abstain_sparse_support(
-                    study, a_int, y_raw, neural_res, reason="insufficient_arm_support_for_cv"
-                )
+                return _global_prefit_abstain("insufficient_arm_support_for_cv", prefit_feas)
             if is_rmst and not self._v34_hardened:
                 assert t_norm_ctx is not None and ev_ctx is not None
                 if self._v33_deep:
@@ -13858,13 +14412,95 @@ class _OutsideInCausalPipelineBase:
                 ),
                 v35_enhanced=self._v35_enhanced,
             )
+            u0_rmst_sup = support_diag.pop("_unsupported_mask_arm0", None)
+            u1_rmst_sup = support_diag.pop("_unsupported_mask_arm1", None)
+            u0_non_fu = support_diag.pop("_non_fu_mask_arm0", None)
+            u1_non_fu = support_diag.pop("_non_fu_mask_arm1", None)
+            fu_fp_map = support_diag.pop("_fu_fold_partitions", {})
             if support_diag["support_failed"]:
+                strat_b_rmst = None
+                feas_ex_rmst = None
+                rmst_reason = str(support_diag.get("abstention_reason") or "insufficient_followup_support")
+                if use_strat_bnds:
+                    from .stratified_bounds import compute_stratified_identification_bounds
+
+                    # Assemble strictly fold-local partitions (P0-09) whenever followup_support hit
+                    fp_rmst_0: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                    fp_rmst_1: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                    if not bool(support_diag.get("marginal_failed", False)):
+                        if 0 in fu_fp_map:
+                            fp_rmst_0 = {}
+                            for kf, (ut_f, uv_f) in fu_fp_map[0].items():
+                                tr_m = folds != int(kf)
+                                va_m = folds == int(kf)
+                                base_tr = u0_non_fu[tr_m] if u0_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
+                                base_va = u0_non_fu[va_m] if u0_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
+                                fp_rmst_0[int(kf)] = (base_tr | ut_f, base_va | uv_f)
+                        if 1 in fu_fp_map:
+                            fp_rmst_1 = {}
+                            for kf, (ut_f, uv_f) in fu_fp_map[1].items():
+                                tr_m = folds != int(kf)
+                                va_m = folds == int(kf)
+                                base_tr = u1_non_fu[tr_m] if u1_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
+                                base_va = u1_non_fu[va_m] if u1_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
+                                fp_rmst_1[int(kf)] = (base_tr | ut_f, base_va | uv_f)
+
+                    strat_b_rmst = compute_stratified_identification_bounds(
+                        outcome_type="rmst",
+                        a_int=a_int,
+                        y_raw=y_raw,
+                        t_norm_ctx=t_norm_ctx,
+                        ev_ctx=ev_ctx,
+                        horizon=rmst_H,
+                        X_ctx=Z_support_ctx,
+                        unsupported_mask_arm0=u0_rmst_sup,
+                        unsupported_mask_arm1=u1_rmst_sup,
+                        fold_partitions_arm0=fp_rmst_0,
+                        fold_partitions_arm1=fp_rmst_1,
+                        abstention_reasons=[rmst_reason],
+                        positivity_failed=False,
+                        seed=seed,
+                        folds=folds,
+                    )
+                if use_feas_gates:
+                    from .feasibility import build_feasibility_extra, compute_shape_diagnostics
+
+                    sh_r = compute_shape_diagnostics(
+                        study.X_manual_ctx if study.X_manual_ctx is not None else Z_support_ctx,
+                        a_int,
+                        y_raw,
+                        outcome_type="rmst",
+                        t_norm_ctx=t_norm_ctx,
+                        ev_ctx=ev_ctx,
+                    )
+                    met_r = {**(prefit_feas.metrics if prefit_feas is not None else {"n_ctx": n, "n0": n0, "n1": n1}), **sh_r}
+                    feas_ex_rmst = build_feasibility_extra(
+                        ate_abstained=True,
+                        ate_abstention_reasons=[rmst_reason],
+                        ate_warnings=prefit_feas.ate_warnings if prefit_feas is not None else (),
+                        cate_feasible=False,
+                        cate_abstained=True,
+                        cate_abstention_reason="ate_abstained",
+                        cate_warnings=(),
+                        metrics=met_r,
+                        primary_reason=rmst_reason,
+                    )
                 return self._abstain_insufficient_followup_v34(
-                    study, a_int, support_diag, neural_res, num_cache
+                    study, a_int, support_diag, neural_res, num_cache,
+                    stratified_bounds=strat_b_rmst, feasibility_extra=feas_ex_rmst,
                 )
+
+        if use_feas_gates:
+            from .feasibility import R9_EXPANDED_ALPHA_GRID
+
+            alpha_grid_use: tuple[float, ...] = R9_EXPANDED_ALPHA_GRID
+        else:
+            alpha_grid_use = self._alpha_grid
 
         # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
         e_oof = np.full(n, np.nan, dtype=np.float64)
+        e_oof_raw = np.full(n, np.nan, dtype=np.float64)
+        g_at_t_oof: np.ndarray | None = np.full(n, np.nan, dtype=np.float64) if is_rmst else None
         alpha0_oof = np.full(n, np.nan, dtype=np.float64)
         alpha1_oof = np.full(n, np.nan, dtype=np.float64)
         mu0_oof = np.full(n, np.nan, dtype=np.float64)
@@ -13879,11 +14515,11 @@ class _OutsideInCausalPipelineBase:
 
         deployed_oof: dict[float, tuple[np.ndarray, np.ndarray]] = {
             a: (np.full(n, np.nan, dtype=np.float64), np.full(n, np.nan, dtype=np.float64))
-            for a in self._alpha_grid
+            for a in alpha_grid_use
         }
         deployed_qf: dict[float, tuple[np.ndarray, np.ndarray]] = {
             a: (np.full((K, n_q), np.nan, dtype=np.float64), np.full((K, n_q), np.nan, dtype=np.float64))
-            for a in self._alpha_grid
+            for a in alpha_grid_use
         }
         cate_experts_oof: dict[str, np.ndarray] = {}
         writes_outer = np.zeros(n, dtype=np.int64)
@@ -13899,6 +14535,7 @@ class _OutsideInCausalPipelineBase:
         fold_mil_sl_active: list[bool] = []
         fold_gamma_eb: list[float] = []
         fold_t_het: list[float] = []
+        fold_cate_disj_stats: list[tuple[float, float]] = []
         fold_eta_clips: list[float] = []
         rmst_floor_rates: list[float] = []
         fold_midpoint_recal: list[dict[str, Any]] = []
@@ -13960,6 +14597,8 @@ class _OutsideInCausalPipelineBase:
 
             wide_inner = None
             full_manual_va = None
+            full_manual_q = None
+            outer_wide_keep = None
             if screening is not None:
                 zm = bf_tr.blocks.get("manual")
                 width = 0 if zm is None else zm.shape[1]
@@ -13970,10 +14609,12 @@ class _OutsideInCausalPipelineBase:
                 if not is_rmst and zm is not None and study.d_manual > max(32, math.ceil(math.sqrt(len(tr)))):
                     names = tuple(bf_tr.feature_names["manual"])
                     full_manual_va = bf_va.blocks["manual"]
+                    full_manual_q = bf_q.blocks["manual"]
                     wide_inner = WideScreen(
                         zm, names, a_int[tr], y_raw[tr], np.asarray(study.X_manual_ctx[tr], dtype=np.float64)
                     )
                     keep, reason = wide_inner.outer()
+                    outer_wide_keep = keep
                     chosen = int(keep.sum())
                     bf_tr = _with_selected_manual(bf_tr, zm, names, keep)
                     bf_va = _with_selected_manual(bf_va, bf_va.blocks["manual"], names, keep)
@@ -14126,7 +14767,7 @@ class _OutsideInCausalPipelineBase:
                     "ev_tr": ev_ctx[tr] if ev_ctx is not None else None,
                     "outcome_type": ot,
                     "mode": self._mode,
-                    "alpha_grid": self._alpha_grid,
+                    "alpha_grid": alpha_grid_use,
                     "rmst_n_bins": self.rmst_n_bins,
                     "cf_trees": self.cf_trees,
                     "seed": seed,
@@ -14150,6 +14791,9 @@ class _OutsideInCausalPipelineBase:
                     "encounter_inner": encounter_inner,
                     "wide_inner": wide_inner,
                     "full_manual_va": full_manual_va,
+                    "full_manual_q": full_manual_q,
+                    "outer_wide_keep": outer_wide_keep,
+                    "use_wide_two_tier_cate": bool(use_feas_gates),
                     "use_cross_modal_riesz": bool(getattr(self, "use_cross_modal_riesz", False)),
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
@@ -14191,6 +14835,7 @@ class _OutsideInCausalPipelineBase:
 
         for (k, va, bf_va), fk in zip(fold_meta, fold_results, strict=True):
             e_oof[va], e_qf[k] = fk.e_va, fk.e_q
+            e_oof_raw[va] = fk.e_va_raw if fk.e_va_raw is not None else fk.e_va
             if fk.alpha0_va is not None and fk.alpha1_va is not None:
                 alpha0_oof[va] = fk.alpha0_va
                 alpha1_oof[va] = fk.alpha1_va
@@ -14203,7 +14848,7 @@ class _OutsideInCausalPipelineBase:
                     cate_experts_oof[nm] = np.full(n, np.nan, dtype=np.float64)
                 cate_experts_oof[nm][va] = arr_v
 
-            for a in self._alpha_grid:
+            for a in alpha_grid_use:
                 deployed_oof[a][0][va], deployed_oof[a][1][va] = fk.deployed_va[a]
                 deployed_qf[a][0][k], deployed_qf[a][1][k] = fk.deployed_q[a]
 
@@ -14222,6 +14867,7 @@ class _OutsideInCausalPipelineBase:
             fold_mil_sl_active.append(bool(fk.mil_sl_active))
             fold_gamma_eb.append(fk.gamma_eb_in)
             fold_t_het.append(fk.t_het_in)
+            fold_cate_disj_stats.append(fk.cate_disj_stats)
             fold_eta_clips.append(fk.eta_clip_k)
             all_fallbacks.extend(fk.fallbacks)
             fold_midpoint_recal.append(fk.midpoint_recal)
@@ -14233,11 +14879,14 @@ class _OutsideInCausalPipelineBase:
                     vm = (A[va] < 0.5) if arm_v == 0 else (A[va] >= 0.5)
                     if np.any(vm):
                         vi = va[vm]
+                        bf_va_arm = bf_va.slice_rows(np.where(vm)[0])
                         _, yrr_va, fl_r = sm.predict_mu_and_pseudo(
-                            bf_va.slice_rows(np.where(vm)[0]), t_norm_ctx[vi], ev_ctx[vi]
+                            bf_va_arm, t_norm_ctx[vi], ev_ctx[vi]
                         )
                         assert yrr_va is not None
                         Y_eval_oof[vi] = yrr_va  # UNCLIPPED!
+                        if g_at_t_oof is not None and hasattr(sm, "predict_g_at_t"):
+                            g_at_t_oof[vi] = sm.predict_g_at_t(bf_va_arm, t_norm_ctx[vi])
                         rmst_floor_rates.append(fl_r)
 
         # Strict completeness assertions across all outer folds
@@ -14261,6 +14910,9 @@ class _OutsideInCausalPipelineBase:
         eta_clip_eff = float(np.mean(fold_eta_clips))
         phrase_diagnostics = [r.phrase_basis for r in fold_results if r.phrase_basis]
         pos_diag_extra: dict[str, Any] = {}
+        bal_diag_precomputed: dict[str, Any] | None = None
+        Z_adj_diag_precomputed: np.ndarray | None = None
+        postfit_feas: Any | None = None
         # Stage 1.5 (V3.4+): Treatment positivity / complete & partial separation support gate!
         # Withholds full-population ATE/CATE point estimates under demonstrable zero-overlap
         # strata (removing the discontinuous 15% cliff via exact zero-counterfactual tail tests)
@@ -14392,11 +15044,15 @@ class _OutsideInCausalPipelineBase:
                         }
                     )
 
+            u0_pos = np.zeros(n, dtype=bool)
+            u1_pos = np.zeros(n, dtype=bool)
             if unrepresented_lo:
+                u1_pos |= at_lo
                 _record_observed_subgroup(
                     "oof_clipped_tail_low", n_lo_clip, n_lo_clip - n1_in_lo, n1_in_lo, float(np.mean(e_oof[at_lo]))
                 )
             if unrepresented_hi:
+                u0_pos |= at_hi
                 _record_observed_subgroup(
                     "oof_clipped_tail_high", n_hi_clip, n0_in_hi, n_hi_clip - n0_in_hi, float(np.mean(e_oof[at_hi]))
                 )
@@ -14951,6 +15607,10 @@ class _OutsideInCausalPipelineBase:
                                     detected_oof_tree_rules.append((fold_trees_d, int(miss_arm), keep_pos_c))
                                 if hard_hit:
                                     discrete_zero_cell_violation = True
+                                    if miss_arm == 0:
+                                        u0_pos |= oof_m
+                                    else:
+                                        u1_pos |= oof_m
                                     discrete_zero_cells.append(
                                         {
                                             "source": f"oof_positivity_tree_{view_nm}_d{d_pos}",
@@ -15062,14 +15722,34 @@ class _OutsideInCausalPipelineBase:
                 q_unsup_mask |= q_terms.getnnz(axis=1) > 0
 
             joint_diag = None
-            if getattr(self, "use_joint_support", False):
+            enc_sup_names = (
+                encounters.diagnostics[0].names
+                if (self._v35_enhanced and encounters.diagnostics is not None)
+                else None
+            )
+            if getattr(self, "use_joint_support", False) or use_feas_gates:
                 from .joint_support import joint_assignment_screen
 
-                joint_diag, joint_warning = joint_assignment_screen(study_feat, cache, e_oof=e_oof)
+                joint_diag, joint_warning = joint_assignment_screen(
+                    study_feat,
+                    cache,
+                    e_oof=e_oof,
+                    encounter_support=encounters.support if self._v35_enhanced else None,
+                    encounter_support_names=enc_sup_names,
+                    include_univariate_monotone=bool(use_feas_gates),
+                    level=(0.025 if use_feas_gates else 0.05),
+                )
                 q_unsup_mask |= joint_warning
                 discrete_zero_cell_violation |= joint_diag["hard"]
-                for family in ("lexical", "factors"):
-                    hit = joint_diag[family].get("strongest")
+                if "context_hit_arm0" in joint_diag:
+                    u0_pos |= np.asarray(joint_diag["context_hit_arm0"], dtype=bool)
+                if "context_hit_arm1" in joint_diag:
+                    u1_pos |= np.asarray(joint_diag["context_hit_arm1"], dtype=bool)
+                for family in ("lexical", "factors", "univariate_monotone"):
+                    fam_obj = joint_diag.get(family)
+                    if not isinstance(fam_obj, Mapping):
+                        continue
+                    hit = fam_obj.get("strongest")
                     if hit is None:
                         continue
                     n_group = hit["n_cell"]
@@ -15092,6 +15772,10 @@ class _OutsideInCausalPipelineBase:
                     ii = ((discrete_ctx[j] == vj) & (discrete_ctx[k] == vk))
                     count = int(np.sum(ii))
                     mean_e = float(np.mean(e_oof[ii]))
+                    if absent == 0:
+                        u0_pos |= ii
+                    else:
+                        u1_pos |= ii
                     _record_observed_subgroup("pair_lowcard_cell", count, count * absent, count * (1-absent), mean_e)
                     discrete_zero_cells.append({
                         "source": "pair_lowcard_cell", "cols": [int(j), int(k)], "n_cell": count,
@@ -15295,7 +15979,199 @@ class _OutsideInCausalPipelineBase:
                 or unrepresented_hi
                 or discrete_zero_cell_violation
             )
-            if positivity_failed:
+
+            # Collect full context unsupported masks (u0_pos, u1_pos) for stratified bounds
+            if positivity_failed or use_strat_bnds:
+                if pos_q_thr_hi is not None:
+                    u0_pos |= e_oof >= pos_q_thr_hi - 1e-12
+                if pos_q_thr_lo is not None:
+                    u1_pos |= e_oof <= pos_q_thr_lo + 1e-12
+                if ps_ctx_valid is not None:
+                    for dz in discrete_zero_cells:
+                        if dz.get("source") == "prespecified_stratum" and "stratum" in dz:
+                            pm_c = np.asarray([str(v) == dz["stratum"] for v in ps_ctx_valid], dtype=bool)
+                            if int(dz.get("missing_arm", -1)) == 0:
+                                u0_pos |= pm_c
+                            elif int(dz.get("missing_arm", -1)) == 1:
+                                u1_pos |= pm_c
+                if detected_discrete_cell_specs and X_pos_clean is not None:
+                    for col_orig_t, ckey, scale_t in detected_discrete_cell_specs:
+                        c_in_cell = np.ones(n, dtype=bool)
+                        for col_idx_c, uv_t, (cmin_c, span_c) in zip(col_orig_t, ckey, scale_t):
+                            if self._v35_enhanced and col_idx_c in discrete_ctx:
+                                c_in_cell &= discrete_ctx[col_idx_c] == uv_t
+                            elif col_idx_c < X_pos_clean.shape[1] and span_c > 0.0:
+                                c_in_cell &= np.round((X_pos_clean[:, col_idx_c] - cmin_c) / span_c, 6) == uv_t
+                            else:
+                                c_in_cell[:] = False
+                        if np.any(c_in_cell):
+                            if int(np.sum(a_int[c_in_cell] == 0)) == 0:
+                                u0_pos |= c_in_cell
+                            if int(np.sum(a_int[c_in_cell] == 1)) == 0:
+                                u1_pos |= c_in_cell
+                if detected_lexical_indices and cache is not None and cache.ctx_csr is not None:
+                    c_terms = cache.ctx_csr.all_log_tf[:, detected_lexical_indices]
+                    c_lex_m = c_terms.getnnz(axis=1) > 0
+                    if np.any(c_lex_m):
+                        for j_t in detected_lexical_indices:
+                            col_l = cache.ctx_csr.all_log_tf[:, j_t]
+                            rm_l = col_l.getnnz(axis=1) > 0
+                            if np.any(rm_l):
+                                if int(np.sum(a_int[rm_l] == 0)) == 0:
+                                    u0_pos |= rm_l
+                                if int(np.sum(a_int[rm_l] == 1)) == 0:
+                                    u1_pos |= rm_l
+                if overlap_mass < 0.50 or clip_rate_pos >= 0.50 or (pos_auroc >= 0.995 and clip_rate_pos >= 0.25):
+                    u1_pos |= e_oof <= ov_margin
+                    u0_pos |= e_oof >= 1.0 - ov_margin
+
+            # Precompute balance diagnostics + post-fit ATE feasibility gates (I2/I3) when enabled
+            if use_feas_gates:
+                from .feasibility import (
+                    build_feasibility_extra,
+                    compute_shape_diagnostics,
+                    evaluate_postfit_ate_feasibility,
+                )
+
+                all_idx_f = np.arange(n, dtype=np.int64)
+                b_d_all, _, b_d_q = base_feat.clone().fit_transform_fold_with_query(
+                    study_feat, all_idx_f, all_idx_f[:1], cache=cache
+                )
+                bf_d = _sanitize_blocks(b_d_all, n)
+                bf_d_q = _sanitize_blocks(b_d_q, n_q)
+                if excl_cad:
+                    bf_d = _strip_cadence_from_bundle(bf_d)
+                    bf_d_q = _strip_cadence_from_bundle(bf_d_q)
+                if num_cache is not None and num_cache.active:
+                    from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
+
+                    fn_df = fit_transform_fold_num_km(
+                        num_cache.ctx,
+                        num_cache.query,
+                        all_idx_f,
+                        all_idx_f[:1],
+                        max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
+                        sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
+                        lexical_num_tr=bf_d.blocks.get("text_numeric"),
+                        enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
+                        preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                    )
+                    bf_d, _, _ = _attach_fold_num_km_to_bundles(
+                        bf_d, bf_d.slice_rows(all_idx_f[:1]), bf_d_q,
+                        fn_df, include_cadence=(not excl_cad),
+                    )
+                if encounters.diagnostics is not None:
+                    bf_d = _with_encounters(bf_d, encounters.diagnostics[0])
+                Z_adj_diag_precomputed = bf_d.concat()
+                adj_nms_f: list[str] = []
+                for blk_k in bf_d.block_order:
+                    if bf_d.blocks[blk_k].shape[1] > 0:
+                        adj_nms_f.extend(
+                            bf_d.feature_names.get(blk_k, [f"{blk_k}__{j}" for j in range(bf_d.blocks[blk_k].shape[1])])
+                        )
+                bal_diag_precomputed = _compute_full_adjustment_balance_diagnostics(
+                    Z_adj_diag_precomputed,
+                    adj_nms_f,
+                    A,
+                    e_oof,
+                    max_mmd_n=(1500 if self._v34_hardened else None),
+                    symmetric_cap=self._v35_enhanced,
+                )
+                if study.X_manual_ctx is not None and study.X_manual_ctx.shape[1] > 0:
+                    X_shape_in: np.ndarray | None = study.X_manual_ctx
+                else:
+                    non_text_parts = [
+                        bf_d.blocks[bk]
+                        for bk in ("longitudinal_ts", "encounter", "text_numeric")
+                        if bk in bf_d.blocks and bf_d.blocks[bk].shape[1] > 0
+                    ]
+                    X_shape_in = np.hstack(non_text_parts) if non_text_parts else None
+                shape_diag_pf = compute_shape_diagnostics(
+                    X_shape_in,
+                    a_int,
+                    y_raw,
+                    outcome_type=ot,
+                    t_norm_ctx=t_norm_ctx,
+                    ev_ctx=ev_ctx,
+                )
+                n_wide_red = sum(1 for rec in (screening or []) if rec.get("reason") == "reduced")
+                wide_reduced_maj = bool(
+                    screening is not None and len(screening) > 0 and n_wide_red >= (len(screening) // 2) + 1
+                )
+                # Swap-symmetric outer-OOF arm outcome skill (R^2 / Brier skill vs arm mean)
+                skill_arms: list[float] = []
+                for arm_s in (0, 1):
+                    ms_a = a_int == arm_s
+                    if int(np.sum(ms_a)) >= 4:
+                        ya_s = Y_eval_oof[ms_a]
+                        pa_s = mu0_oof[ms_a] if arm_s == 0 else mu1_oof[ms_a]
+                        v_null = float(np.var(ya_s))
+                        if v_null > 1e-12:
+                            mse_a = float(np.mean((ya_s - pa_s) ** 2))
+                            skill_arms.append(1.0 - mse_a / v_null)
+                out_oof_skill = float(np.mean(skill_arms)) if skill_arms else 0.0
+                has_r_pf = bool(np.all(np.isfinite(alpha0_oof)) and np.all(np.isfinite(alpha1_oof)))
+                postfit_feas = evaluate_postfit_ate_feasibility(
+                    a_int=a_int,
+                    outcome_type=ot,
+                    e_oof=e_oof,
+                    e_oof_raw=e_oof_raw,
+                    alpha0_oof=alpha0_oof if has_r_pf else None,
+                    alpha1_oof=alpha1_oof if has_r_pf else None,
+                    eta_clip=eta_clip_eff,
+                    shape_diag=shape_diag_pf,
+                    wide_screen_reduced=wide_reduced_maj,
+                    prop_auroc=pos_auroc,
+                    clip_rate=clip_rate_pos,
+                    max_smd=float(bal_diag_precomputed.get("balance_max_smd_all", 0.0)),
+                    rbf_mmd2_z=float(bal_diag_precomputed.get("balance_rbf_mmd2_z", 0.0)),
+                    outcome_oof_skill=out_oof_skill,
+                    t_norm_ctx=t_norm_ctx,
+                    ev_ctx=ev_ctx,
+                    g_at_t_oof=g_at_t_oof,
+                    solver_failed=False,
+                )
+
+            postfit_ate_failed = bool(postfit_feas is not None and postfit_feas.ate_abstained)
+            if positivity_failed or postfit_ate_failed:
+                all_ate_reasons: list[str] = []
+                if positivity_failed:
+                    all_ate_reasons.append("treatment_positivity_violation")
+                if postfit_feas is not None:
+                    all_ate_reasons.extend(postfit_feas.ate_abstention_reasons)
+                all_ate_reasons = sorted(set(all_ate_reasons))
+                if use_feas_gates:
+                    from .feasibility import arbitrate_gate_i3_vs_i4
+
+                    gate_i3_hit = bool(
+                        postfit_feas is not None
+                        and "collapsed_ess_infeasible" in postfit_feas.ate_abstention_reasons
+                    )
+                    other_r = [
+                        r
+                        for r in all_ate_reasons
+                        if r not in ("collapsed_ess_infeasible", "treatment_positivity_violation")
+                    ]
+                    arb_res = arbitrate_gate_i3_vs_i4(
+                        gate_i3_triggered=gate_i3_hit,
+                        gate_i4_triggered=positivity_failed,
+                        a_int=a_int,
+                        e_oof_raw=e_oof_raw if np.all(np.isfinite(e_oof_raw)) else e_oof,
+                        unsupported_mask_arm0=u0_pos,
+                        unsupported_mask_arm1=u1_pos,
+                        other_reasons=other_r,
+                    )
+                    primary_reason = str(arb_res["primary_reason"] or all_ate_reasons[0])
+                    force_regime_a = bool(arb_res["force_regime_a"])
+                    emp_status = str(arb_res["empirical_support_status"])
+                else:
+                    primary_reason = (
+                        "treatment_positivity_violation"
+                        if positivity_failed
+                        else all_ate_reasons[0]
+                    )
+                    force_regime_a = bool(postfit_ate_failed and not positivity_failed)
+                    emp_status = None
                 id_b_pos: dict[str, Any] = {
                     "overlap_population_mass": overlap_mass,
                     "overlap_ate_estimate": ov_ate_est,
@@ -15314,7 +16190,90 @@ class _OutsideInCausalPipelineBase:
                     "modeled_support": modeled_support_diag,
                     "discrete_zero_cells": discrete_zero_cells,
                 }
-                id_b_pos.update(_assignment_support_bounds(study))
+                if use_strat_bnds:
+                    from .stratified_bounds import compute_stratified_identification_bounds
+
+                    X_bnd_in = Z_adj_diag_precomputed if Z_adj_diag_precomputed is not None else X_bal_ctx
+                    fp0_pos: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                    fp1_pos: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                    if (
+                        positivity_failed
+                        and (not force_regime_a)
+                        and joint_diag is not None
+                        and isinstance(joint_diag.get("univariate_monotone"), Mapping)
+                        and bool(joint_diag["univariate_monotone"].get("hard", False))
+                    ):
+                        from .joint_support import fit_fold_local_positivity_partition
+
+                        fp0_m, fp1_m = fit_fold_local_positivity_partition(
+                            study_feat,
+                            cache,
+                            folds,
+                            e_oof=e_oof,
+                            encounter_support=encounters.support if self._v35_enhanced else None,
+                            encounter_support_names=enc_sup_names,
+                        )
+                        # Combine fold-local monotone partitions with fixed non-monotone covariate cells
+                        u0_non_uni = u0_pos & (~np.asarray(joint_diag.get("context_hit_arm0", np.zeros(n, dtype=bool)), dtype=bool))
+                        u1_non_uni = u1_pos & (~np.asarray(joint_diag.get("context_hit_arm1", np.zeros(n, dtype=bool)), dtype=bool))
+                        fp0_pos = {
+                            kf: (u0_non_uni[folds != kf] | ut, u0_non_uni[folds == kf] | uv)
+                            for kf, (ut, uv) in fp0_m.items()
+                        }
+                        fp1_pos = {
+                            kf: (u1_non_uni[folds != kf] | ut, u1_non_uni[folds == kf] | uv)
+                            for kf, (ut, uv) in fp1_m.items()
+                        }
+                    bnd_reasons = all_ate_reasons if force_regime_a else ["treatment_positivity_violation"]
+                    id_b_pos.update(
+                        compute_stratified_identification_bounds(
+                            outcome_type=ot,
+                            a_int=a_int,
+                            y_raw=y_raw,
+                            t_norm_ctx=t_norm_ctx,
+                            ev_ctx=ev_ctx,
+                            horizon=rmst_H if is_rmst else None,
+                            X_ctx=X_bnd_in,
+                            unsupported_mask_arm0=u0_pos,
+                            unsupported_mask_arm1=u1_pos,
+                            fold_partitions_arm0=fp0_pos,
+                            fold_partitions_arm1=fp1_pos,
+                            abstention_reasons=bnd_reasons,
+                            positivity_failed=positivity_failed,
+                            seed=seed,
+                            folds=folds,
+                        )
+                    )
+                else:
+                    id_b_pos.update(_assignment_support_bounds(study))
+                feas_ex_pos: dict[str, Any] = {}
+                if use_feas_gates and postfit_feas is not None:
+                    from .feasibility import build_feasibility_extra
+
+                    pf_warns = list(prefit_feas.ate_warnings) if prefit_feas is not None else []
+                    pf_warns.extend(postfit_feas.ate_warnings)
+                    feas_ex_pos = build_feasibility_extra(
+                        ate_abstained=True,
+                        ate_abstention_reasons=all_ate_reasons,
+                        ate_warnings=pf_warns,
+                        cate_feasible=False,
+                        cate_abstained=True,
+                        cate_abstention_reason="ate_abstained",
+                        cate_warnings=(),
+                        metrics=postfit_feas.metrics,
+                        empirical_support_status=emp_status,
+                        primary_reason=primary_reason,
+                    )
+                    if force_regime_a:
+                        q_struct_pos = [False] * n_q
+                    else:
+                        fu_q_unsup = np.zeros(n_q, dtype=bool)
+                        if support_diag is not None:
+                            fu_m_raw = support_diag.get("followup_unsupported_query_mask")
+                            if fu_m_raw is not None and len(fu_m_raw) == n_q:
+                                fu_q_unsup = np.asarray(fu_m_raw, dtype=bool)
+                        q_struct_pos = (~(q_unsup_mask | fu_q_unsup)).tolist() if n_q > 0 else []
+                    feas_ex_pos["query_structural_supported"] = q_struct_pos
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -15327,22 +16286,23 @@ class _OutsideInCausalPipelineBase:
                     extra={
                         "abstained": True,
                         "point_estimate_withheld": True,
-                        "abstention_reason": "treatment_positivity_violation",
+                        "abstention_reason": primary_reason,
                         "propensity_clip_rate": clip_rate_pos,
                         "identification_bounds": id_b_pos,
                         "manski_ate_bound": id_b_pos.get("manski_ate_bound"),
-                        "ate_bound_low": None,
-                        "ate_bound_high": None,
+                        "ate_bound_low": id_b_pos.get("ate_bound_low"),
+                        "ate_bound_high": id_b_pos.get("ate_bound_high"),
                         "exclude_cadence": excl_cad,
                         "n0_ctx": n0,
                         "n1_ctx": n1,
                         **pos_diag_extra,
+                        **feas_ex_pos,
                         "eta_clip": eta_clip_eff,
                         "selected_alpha": 0.0,
                         "cate_weights": {"null_anchor": 1.0},
                         "fallbacks": [
                             *all_fallbacks,
-                            {"stage": "root", "candidate": "positivity", "reason": "treatment_positivity_violation"},
+                            {"stage": "root", "candidate": "feasibility" if not positivity_failed else "positivity", "reason": primary_reason},
                         ],
                         **self._v32_extra_fields(
                             num_cache,
@@ -15351,7 +16311,7 @@ class _OutsideInCausalPipelineBase:
                             (),
                             self._oof_gate_margin(n),
                             abstained=True,
-                            abstention_reason="treatment_positivity_violation",
+                            abstention_reason=primary_reason,
                         ),
                         **(_numeric_cache_record(num_cache) if self._v35_enhanced else {}),
                         **neural_res.to_extra(include_pooling=self._v35_enhanced),
@@ -15386,27 +16346,138 @@ class _OutsideInCausalPipelineBase:
 
         # Stage 3: Unified Deployed-Rule Outer-OOF Selection (exact deployed rule vs constant path)
         gate_margin = self._oof_gate_margin(n)
-        alpha_star, select_diag = _select_deployed_rule_oof(
-            self._alpha_grid,
-            deployed_oof,
-            A,
-            Y_eval_oof,
-            outcome_type=ot,
-            z_margin=gate_margin,
-            require_candidate_accepted=self._v32_hardened,
-            e_oof=e_oof if self._v34_hardened else None,
-            require_orthogonal_rloss=self._v34_hardened,
-            unweighted_orth_rloss=self._v35_enhanced,
-            orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
-            arms_ok_z=float(getattr(self, "arms_ok_z", 1.0)),
-            oof_folds=folds if self._v35_enhanced else None,
-            relative_continuous=self._v35_enhanced,
-        )
+        out_scale_pre = rmst_H if is_rmst else 1.0
+        cate_feas: Any | None = None
+        if use_feas_gates:
+            from .feasibility import evaluate_cate_feasibility_and_blp
+
+            mu0_c0_oof, mu1_c0_oof = deployed_oof[0.0]
+            # Exact unweighted marginal-P_X DR pseudo-outcome for P1-04 DR-BLP calibration slope
+            al0_blp = (
+                np.clip(alpha0_oof, 1.0, min(1.0 / max(eta_clip_eff, 1e-4), 50.0))
+                if has_riesz_oof
+                else (1.0 / np.clip(1.0 - e_oof, eta_clip_eff, 1.0))
+            )
+            al1_blp = (
+                np.clip(alpha1_oof, 1.0, min(1.0 / max(eta_clip_eff, 1e-4), 50.0))
+                if has_riesz_oof
+                else (1.0 / np.clip(e_oof, eta_clip_eff, 1.0))
+            )
+            phi_dr_blp_oof = (
+                (mu1_oof - mu0_oof)
+                + A * al1_blp * (Y_eval_oof - mu1_oof)
+                - (1.0 - A) * al0_blp * (Y_eval_oof - mu0_oof)
+            )
+            cate_feas = evaluate_cate_feasibility_and_blp(
+                a_int=a_int,
+                y_raw=y_raw,
+                outcome_type=ot,
+                e_oof=e_oof,
+                mu0_const_oof=mu0_c0_oof,
+                mu1_const_oof=mu1_c0_oof,
+                y_eval_oof=Y_eval_oof,
+                delta_oof=delta_oof,
+                postfit_metrics=postfit_feas.metrics if postfit_feas is not None else {},
+                phi_dr_oof=phi_dr_blp_oof,
+                out_scale=out_scale_pre,
+                t_norm_ctx=t_norm_ctx,
+                ev_ctx=ev_ctx,
+            )
+            if not cate_feas.cate_feasible:
+                alpha_star = 0.0
+                select_diag = {
+                    "z_margin": float(gate_margin),
+                    "require_orthogonal_rloss": bool(self._v34_hardened),
+                    "alpha_scores": {},
+                    "selected_alpha": 0.0,
+                    "skipped_by_cate_feasibility": list(cate_feas.cate_structural_reasons),
+                }
+            else:
+                max_a_cap = (
+                    float(cate_feas.dr_blp_slope)
+                    if (
+                        cate_feas.allow_alpha_above_one
+                        and cate_feas.dr_blp_slope is not None
+                        and cate_feas.dr_blp_slope > 1.0
+                    )
+                    else 1.0
+                )
+                alpha_star, select_diag = _select_deployed_rule_oof(
+                    alpha_grid_use,
+                    deployed_oof,
+                    A,
+                    Y_eval_oof,
+                    outcome_type=ot,
+                    z_margin=gate_margin,
+                    require_candidate_accepted=self._v32_hardened,
+                    e_oof=e_oof if self._v34_hardened else None,
+                    require_orthogonal_rloss=self._v34_hardened,
+                    unweighted_orth_rloss=self._v35_enhanced,
+                    orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
+                    arms_ok_z=float(getattr(self, "arms_ok_z", 1.0)),
+                    oof_folds=folds if self._v35_enhanced else None,
+                    relative_continuous=self._v35_enhanced,
+                    select_best_once_gate_passes=True,
+                    max_alpha_allowed=max_a_cap,
+                )
+        else:
+            alpha_star, select_diag = _select_deployed_rule_oof(
+                alpha_grid_use,
+                deployed_oof,
+                A,
+                Y_eval_oof,
+                outcome_type=ot,
+                z_margin=gate_margin,
+                require_candidate_accepted=self._v32_hardened,
+                e_oof=e_oof if self._v34_hardened else None,
+                require_orthogonal_rloss=self._v34_hardened,
+                unweighted_orth_rloss=self._v35_enhanced,
+                orth_rloss_z_ratio=(0.5 if self._v35_enhanced else 1.0),
+                arms_ok_z=float(getattr(self, "arms_ok_z", 1.0)),
+                oof_folds=folds if self._v35_enhanced else None,
+                relative_continuous=self._v35_enhanced,
+            )
 
         # Stage 4: Exact Joint Box + Moment Coherence Projection (context standardization -> query)
         u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
         u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
         u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
+        cate_bag_kappa_est = 1.0
+        if use_feas_gates and alpha_star > 0.0 and K >= 2:
+            # Context-only bag-variance de-attenuation (zero query contact, zero leakage):
+            # Single-fold OOF selection attenuates by 1/kappa_K relative to the K-fold bagged
+            # query ensemble. Recover kappa_K strictly from Stage-5 disjoint-fold out-of-sample
+            # CATE covariance inside context folds and apply around the context contrast mean.
+            sum_c_disj = float(sum(c_d for c_d, v_d in fold_cate_disj_stats if v_d > 1e-12))
+            sum_v_disj = float(sum(v_d for _, v_d in fold_cate_disj_stats if v_d > 1e-12))
+            if sum_v_disj > 1e-12:
+                rho_disj = float(np.clip(sum_c_disj / sum_v_disj, 0.25, 0.999))
+                f_sub = float(K - 1) / float(3 * K)
+                gamma_1n = f_sub * (1.0 - rho_disj) / rho_disj
+                kappa_1n = 1.0 + gamma_1n / (float(K - 1) * (1.0 + gamma_1n))
+                kappa_inst = float(K) / (1.0 + float(K - 1) * rho_disj)
+                kappa_raw = float(np.clip(math.sqrt(kappa_1n * kappa_inst), 1.0, 1.45))
+                # Never push bagged calibration slope below 1.0 when OOF slope is already < 1.0
+                if (
+                    cate_feas is not None
+                    and cate_feas.rob_blp_slope is not None
+                    and math.isfinite(cate_feas.rob_blp_slope)
+                    and cate_feas.rob_blp_slope > 0.0
+                ):
+                    sel_oof_slope = float(cate_feas.rob_blp_slope) / float(alpha_star)
+                    if sel_oof_slope < 1.0:
+                        kappa_raw = max(1.0, min(kappa_raw, kappa_raw * sel_oof_slope))
+                cate_bag_kappa_est = kappa_raw
+            if cate_bag_kappa_est > 1.0 + 1e-9:
+                t_ctx_mean = float(np.mean(u1_ctx_sel - u0_ctx_sel))
+                m_q_sel = 0.5 * (u0_q_sel + u1_q_sel)
+                t_q_sel = u1_q_sel - u0_q_sel
+                t_q_cal = t_ctx_mean + cate_bag_kappa_est * (t_q_sel - t_ctx_mean)
+                u0_q_sel = m_q_sel - 0.5 * t_q_cal
+                u1_q_sel = m_q_sel + 0.5 * t_q_cal
+                if is_bnd:
+                    u0_q_sel = np.clip(u0_q_sel, 1e-4, 1.0 - 1e-4)
+                    u1_q_sel = np.clip(u1_q_sel, 1e-4, 1.0 - 1e-4)
         if self._v35_enhanced and alpha_star <= 0.0:
             mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
@@ -15450,48 +16521,51 @@ class _OutsideInCausalPipelineBase:
         v33_extra: dict[str, Any] = {}
         if self._v33_deep:
             # Read-only post-prediction full-adjustment-set balance diagnostics (never touches predictions!)
-            all_idx = np.arange(n, dtype=np.int64)
-            b_diag_all, _, b_diag_q = base_feat.clone().fit_transform_fold_with_query(
-                study_feat, all_idx, all_idx[:1], cache=cache
-            )
-            bf_diag = _sanitize_blocks(b_diag_all, n)
-            bf_diag_q = _sanitize_blocks(b_diag_q, n_q)
-            if excl_cad:
-                bf_diag = _strip_cadence_from_bundle(bf_diag)
-                bf_diag_q = _strip_cadence_from_bundle(bf_diag_q)
-            if num_cache is not None and num_cache.active:
-                from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
+            if self._v34_hardened and bal_diag_precomputed is not None:
+                bal_diag = bal_diag_precomputed
+            else:
+                all_idx = np.arange(n, dtype=np.int64)
+                b_diag_all, _, b_diag_q = base_feat.clone().fit_transform_fold_with_query(
+                    study_feat, all_idx, all_idx[:1], cache=cache
+                )
+                bf_diag = _sanitize_blocks(b_diag_all, n)
+                bf_diag_q = _sanitize_blocks(b_diag_q, n_q)
+                if excl_cad:
+                    bf_diag = _strip_cadence_from_bundle(bf_diag)
+                    bf_diag_q = _strip_cadence_from_bundle(bf_diag_q)
+                if num_cache is not None and num_cache.active:
+                    from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
 
-                fn_d = fit_transform_fold_num_km(
-                    num_cache.ctx,
-                    num_cache.query,
-                    all_idx,
-                    all_idx[:1],
-                    max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
-                    sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
-                    lexical_num_tr=bf_diag.blocks.get("text_numeric"),
-                    enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
-                    preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                    fn_d = fit_transform_fold_num_km(
+                        num_cache.ctx,
+                        num_cache.query,
+                        all_idx,
+                        all_idx[:1],
+                        max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
+                        sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
+                        lexical_num_tr=bf_diag.blocks.get("text_numeric"),
+                        enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
+                        preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                    )
+                    bf_diag, _, _ = _attach_fold_num_km_to_bundles(
+                        bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
+                        fn_d, include_cadence=(not excl_cad),
+                    )
+                if encounters.diagnostics is not None:
+                    bf_diag = _with_encounters(bf_diag, encounters.diagnostics[0])
+                Z_adj_diag = bf_diag.concat()
+                adj_names: list[str] = []
+                for blk_k in bf_diag.block_order:
+                    if bf_diag.blocks[blk_k].shape[1] > 0:
+                        adj_names.extend(bf_diag.feature_names.get(blk_k, [f"{blk_k}__{j}" for j in range(bf_diag.blocks[blk_k].shape[1])]))
+                bal_diag = _compute_full_adjustment_balance_diagnostics(
+                    Z_adj_diag,
+                    adj_names,
+                    A,
+                    e_oof,
+                    max_mmd_n=(1500 if self._v34_hardened else None),
+                    symmetric_cap=self._v35_enhanced,
                 )
-                bf_diag, _, _ = _attach_fold_num_km_to_bundles(
-                    bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
-                    fn_d, include_cadence=(not excl_cad),
-                )
-            if encounters.diagnostics is not None:
-                bf_diag = _with_encounters(bf_diag, encounters.diagnostics[0])
-            Z_adj_diag = bf_diag.concat()
-            adj_names: list[str] = []
-            for blk_k in bf_diag.block_order:
-                if bf_diag.blocks[blk_k].shape[1] > 0:
-                    adj_names.extend(bf_diag.feature_names.get(blk_k, [f"{blk_k}__{j}" for j in range(bf_diag.blocks[blk_k].shape[1])]))
-            bal_diag = _compute_full_adjustment_balance_diagnostics(
-                Z_adj_diag,
-                adj_names,
-                A,
-                e_oof,
-                max_mmd_n=(1500 if self._v34_hardened else None),
-                symmetric_cap=self._v35_enhanced,
-            )
             se_floor_method: str | None = None
             if ot == "binary":
                 se_floor_method = "newcombe_wilson"
@@ -15627,6 +16701,58 @@ class _OutsideInCausalPipelineBase:
         if self._continuous_midpoint_recal:
             v31_extra["midpoint_recalibration"] = fold_midpoint_recal
             v31_extra["oof_gate_margin"] = float(gate_margin)
+        feas_rel_extra: dict[str, Any] = {}
+        if use_feas_gates:
+            from .feasibility import build_feasibility_extra
+
+            ate_w_all = list(prefit_feas.ate_warnings) if prefit_feas is not None else []
+            if postfit_feas is not None:
+                ate_w_all.extend(postfit_feas.ate_warnings)
+            if bool(ate_res.get("sparse_outcome_warning", False)):
+                ate_w_all.append("sparse_outcome_warning")
+            met_all = dict(postfit_feas.metrics) if postfit_feas is not None else {"n_ctx": n, "n0": n0, "n1": n1}
+            if cate_feas is not None:
+                met_all.update(
+                    {
+                        "n_eff_cate_overlap": cate_feas.n_eff_cate_overlap,
+                        "cate_mdes_oracle_1dof_lb": cate_feas.cate_mdes_oracle_1dof_lb,
+                        "cate_oof_dr_blp_slope": cate_feas.dr_blp_slope,
+                        "cate_oof_dr_blp_se": cate_feas.dr_blp_se,
+                        "cate_oof_rob_blp_slope": cate_feas.rob_blp_slope,
+                        "cate_oof_rob_blp_se": cate_feas.rob_blp_se,
+                    }
+                )
+            cate_ab_flag = bool(alpha_star <= 0.0)
+            if cate_feas is not None and not cate_feas.cate_feasible:
+                cate_ab_reason: str | None = cate_feas.cate_structural_reasons[0]
+            elif cate_ab_flag:
+                cate_ab_reason = "null_or_underpowered_hte_gate_closed"
+            else:
+                cate_ab_reason = None
+            extra_w_rel: list[str] = []
+            if getattr(self, "encounter_mode", "off") != "off" and encounters.unseen_query_feed_states():
+                extra_w_rel.append("unseen_encounter_feed_query_warning")
+            feas_rel_extra = build_feasibility_extra(
+                ate_abstained=False,
+                ate_abstention_reasons=(),
+                ate_warnings=ate_w_all,
+                cate_feasible=bool(cate_feas.cate_feasible) if cate_feas is not None else True,
+                cate_abstained=cate_ab_flag,
+                cate_abstention_reason=cate_ab_reason,
+                cate_warnings=cate_feas.cate_warnings if cate_feas is not None else (),
+                metrics=met_all,
+                extra_warnings=extra_w_rel,
+            )
+            q_pos_ok = np.ones(n_q, dtype=bool)
+            q_pos_raw = pos_diag_extra.get("query_positivity_supported")
+            if q_pos_raw is not None and len(q_pos_raw) == n_q:
+                q_pos_ok = np.asarray(q_pos_raw, dtype=bool)
+            q_fu_unsup = np.zeros(n_q, dtype=bool)
+            if support_diag is not None:
+                fu_m_rel = support_diag.get("followup_unsupported_query_mask")
+                if fu_m_rel is not None and len(fu_m_rel) == n_q:
+                    q_fu_unsup = np.asarray(fu_m_rel, dtype=bool)
+            feas_rel_extra["query_structural_supported"] = (q_pos_ok & (~q_fu_unsup)).tolist() if n_q > 0 else []
 
         return CausalPrediction(
             mu0=mu0_q_out * out_scale,
@@ -15670,6 +16796,7 @@ class _OutsideInCausalPipelineBase:
                 **pos_diag_extra,
                 **v31_extra,
                 **v33_extra,
+                **feas_rel_extra,
                 **self._v32_extra_fields(
                     num_cache,
                     fold_num_clusters,
@@ -16198,6 +17325,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         encounter_rich_features: bool = False,
         use_wide_screen: bool = False,
         use_cross_modal_riesz: bool = False,
+        use_feasibility_gates: bool = False,
+        use_stratified_bounds: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -16210,6 +17339,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.encounter_rich_features = bool(encounter_rich_features)
         self.use_wide_screen = bool(use_wide_screen)
         self.use_cross_modal_riesz = bool(use_cross_modal_riesz)
+        self.use_feasibility_gates = bool(use_feasibility_gates)
+        self.use_stratified_bounds = bool(use_stratified_bounds)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"

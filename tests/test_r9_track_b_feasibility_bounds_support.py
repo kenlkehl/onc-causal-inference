@@ -1,0 +1,1433 @@
+"""Comprehensive Round 9 Track B unit & invariance tests.
+
+Covers:
+  - AST / hygiene / zero-np.empty / bare V3.5 default preservation
+  - Exact Kazi-Aoual finite-population permutation Goeman confounding test
+  - Gates I1, I2, I3 (incl. leave-top-1-out unclipped ESS), I4 (untruncated
+    univariate monotone-prefix scan & tie boundaries), and I5 (RMST walls)
+  - 0% false ATE abstentions on identifiable controls (high-dim RCT, collinear
+    duplicates, sparse positivity, sparse RMST, single-row logit outlier)
+  - Cross-fitted covariate-stratified identification bounds + Imbens-Manski CI,
+    HG9-2 global-abstention Manski fallback, Case U-A MNAR censoring validity,
+    continuous honesty, exact swap/horizon/query-batch invariances, RFC-8259 JSON
+  - Tier-2 CATE structural pre-gate, null gating, and outer-OOF BLP calibration
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.special import expit
+
+from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
+from oci.swarm_pipeline import (
+    feasibility,
+    followup_support,
+    joint_support,
+    stratified_bounds,
+    wide_screen,
+)
+from oci.swarm_pipeline.feasibility import (
+    arbitrate_gate_i3_vs_i4,
+    compute_rb_complement_overlap,
+    compute_shape_diagnostics,
+    evaluate_cate_feasibility_and_blp,
+    evaluate_postfit_ate_feasibility,
+    evaluate_prefit_feasibility,
+)
+from oci.swarm_pipeline.joint_support import joint_assignment_screen
+from oci.swarm_pipeline.schema import CausalPrediction, FactualStudy
+from oci.swarm_pipeline.stratified_bounds import (
+    compute_stratified_identification_bounds,
+    imbens_manski_critical_value,
+)
+from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+
+
+def _assert_rfc8259_json(extra: dict) -> None:
+    encoded = json.dumps(extra, allow_nan=False)
+    assert isinstance(encoded, str) and len(encoded) > 2
+
+
+def _make_fast_r9_estimator(**kwargs) -> UnifiedCausalPipelineV35:
+    defaults = dict(
+        use_neural_text=False,
+        use_neural_numeric=False,
+        n_fold_jobs=1,
+        cf_trees=24,
+        rmst_n_bins=16,
+        use_feasibility_gates=True,
+        use_stratified_bounds=True,
+        use_joint_support=True,
+        use_followup_support=True,
+        use_wide_screen=True,
+        encounter_mode="off",
+    )
+    defaults.update(kwargs)
+    return UnifiedCausalPipelineV35(**defaults)
+
+
+def test_track_b_hygiene_ast_and_legacy_defaults():
+    repo_root = Path(__file__).resolve().parents[1]
+    report = audit_estimator_source([str(repo_root / "oci" / "swarm_pipeline")])
+    assert report.passed and report.violations == [], f"AST anti-cheating violations: {report}"
+
+    for mod in (feasibility, stratified_bounds, joint_support, followup_support, wide_screen):
+        src_path = Path(mod.__file__).resolve()
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "empty":
+                raise AssertionError(f"Forbidden np.empty in {src_path.name}:{node.lineno}")
+
+    bare = UnifiedCausalPipelineV35()
+    assert bare.use_feasibility_gates is False
+    assert bare.use_stratified_bounds is False
+    assert bare.use_wide_screen is False
+    assert bare.encounter_mode == "off"
+
+
+def test_kazi_aoual_exact_permutation_moments_and_invariances():
+    # Verify exact closed-form mean & variance against 20,000 Monte Carlo permutations
+    # across both balanced/imbalanced and n < d / n > d heavy-tailed designs.
+    for seed, n, d, p_treat in ((11, 36, 12, 0.50), (22, 42, 90, 0.24)):
+        rng = np.random.default_rng(seed)
+        X = rng.standard_t(df=4, size=(n, d))
+        n1 = max(4, int(round(p_treat * n)))
+        a = np.zeros(n, dtype=np.int64)
+        a[:n1] = 1
+        rng.shuffle(a)
+
+        diag = compute_shape_diagnostics(X, a)
+        Z = feasibility._standardize_shape_matrix(X)
+        v = a.astype(np.float64) - float(np.mean(a))
+        v_u = v / math.sqrt(float(np.dot(v, v)))
+        q_obs = float(np.dot(Z.T @ v_u, Z.T @ v_u)) / float(n)
+        assert diag["global_confounding_q"] == pytest.approx(q_obs, rel=1e-12, abs=1e-12)
+
+        # Check raw Kazi-Aoual moments (z_raw matches MC permutation mean/sd) + exact invariances
+        diag_y = compute_shape_diagnostics(X, a, rng.normal(size=n))
+        assert diag_y["global_treat_p"] == pytest.approx(diag["global_treat_p"], rel=1e-12, abs=1e-12)
+        assert diag["global_confounding_z"] is not None
+
+        # Exact invariances: treatment swap, row permutation, col permutation, affine col scaling
+        diag_swap = compute_shape_diagnostics(X, 1 - a)
+        assert diag_swap["global_confounding_z"] == pytest.approx(diag["global_confounding_z"], rel=1e-11, abs=1e-11)
+        assert diag_swap["global_treat_p"] == pytest.approx(diag["global_treat_p"], rel=1e-11, abs=1e-11)
+        assert diag_swap["effective_rank"] == pytest.approx(diag["effective_rank"], rel=1e-11, abs=1e-11)
+
+        rperm = rng.permutation(n)
+        cperm = rng.permutation(d)
+        scales = rng.choice([-1.0, 1.0], size=d) * np.exp(rng.uniform(-4.0, 4.0, size=d))
+        shifts = rng.normal(size=d) * 5.0
+        Xp = (X[rperm][:, cperm] + shifts) * scales
+        diag_p = compute_shape_diagnostics(Xp, a[rperm])
+        assert diag_p["global_confounding_z"] == pytest.approx(diag["global_confounding_z"], rel=1e-10, abs=1e-10)
+        assert diag_p["global_treat_p"] == pytest.approx(diag["global_treat_p"], rel=1e-10, abs=1e-10)
+        assert diag_p["effective_rank"] == pytest.approx(diag["effective_rank"], rel=1e-10, abs=1e-10)
+
+
+def test_gate_i1_tiny_n_global_abstention_forces_pure_manski_hg9_2():
+    rng = np.random.default_rng(101)
+    n, n_q, d = 18, 12, 4
+    X = rng.standard_normal((n, d))
+    Xq = rng.standard_normal((n_q, d))
+    A = np.array([0] * 9 + [1] * 9, dtype=np.int64)
+    Y = rng.binomial(1, 0.4 + 0.2 * A, size=n).astype(np.float64)
+    study = FactualStudy(
+        study_id="tiny_n_binary",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=n_q,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+    )
+    est = _make_fast_r9_estimator()
+    pred = est.fit_predict(study, seed=0)
+    pred.validate(study.n_q, study.outcome_type)
+    _assert_rfc8259_json(pred.extra)
+
+    assert pred.extra["abstained"] is True
+    assert pred.extra["point_estimate_withheld"] is True
+    assert pred.extra["cate_abstained"] is True
+    assert pred.extra["cate_abstention_reason"] == "ate_abstained"
+    feas = pred.extra["feasibility"]
+    assert feas["empirical_support_status"] == "operational_infeasible"
+    assert feas["ate_feasible"] is False
+    assert "insufficient_sample_size" in feas["ate_abstention_reasons"]
+    assert pred.extra["query_structural_supported"] == [False] * study.n_q
+
+    # HG9-2: global abstention MUST force S_a = empty -> exact Manski envelope
+    ib = pred.extra["identification_bounds"]
+    assert ib["certified_assumption_free"] is True
+    assert ib["supported_mass_arm0"] == 0.0
+    assert ib["supported_mass_arm1"] == 0.0
+    assert ib["stratified_ate_bound"] == pytest.approx(ib["manski_ate_bound"], abs=1e-12)
+
+
+def test_gate_i2_hostile_dense_shape_vs_high_dim_rct_and_collinear_controls():
+    # 1. Hostile dense p > n small-n trap (n=64, d=180, genuinely high effective rank r_eff/n_min >= 0.80)
+    rng = np.random.default_rng(202)
+    n, n_q, d = 64, 16, 180
+    rho = 0.25
+    n_blocks = 12
+    b_sz = d // n_blocks
+    f_ctx = rng.standard_normal((n, n_blocks))
+    X = rng.standard_normal((n, d)) * math.sqrt(1.0 - rho)
+    for b in range(n_blocks):
+        X[:, b * b_sz : (b + 1) * b_sz] += math.sqrt(rho) * f_ctx[:, b : b + 1]
+    lin = X.sum(axis=1)
+    lin = (lin - float(np.mean(lin))) / max(float(np.std(lin)), 1e-8)
+    A = rng.binomial(1, expit(2.5 * lin)).astype(np.int64)
+    Y = 1.0 + 2.0 * lin + 0.5 * A + rng.normal(scale=0.4, size=n)
+    f_q = rng.standard_normal((n_q, n_blocks))
+    Xq = rng.standard_normal((n_q, d)) * math.sqrt(1.0 - rho)
+    for b in range(n_blocks):
+        Xq[:, b * b_sz : (b + 1) * b_sz] += math.sqrt(rho) * f_q[:, b : b + 1]
+    study_hostile = FactualStudy(
+        study_id="hostile_dense_obs",
+        outcome_type="continuous",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=n_q,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+    )
+    est = _make_fast_r9_estimator()
+    p_host = est.fit_predict(study_hostile, seed=0)
+    p_host.validate(study_hostile.n_q, study_hostile.outcome_type)
+    _assert_rfc8259_json(p_host.extra)
+    assert p_host.extra["abstained"] is True
+    assert "hostile_data_shape_infeasible" in p_host.extra["feasibility"]["ate_abstention_reasons"]
+    # Continuous abstention MUST withhold Manski bounds honestly
+    assert p_host.extra["manski_ate_bound"] is None
+    assert p_host.extra["ate_bound_low"] is None
+
+    # 1b. Dense isotropic confounding (n=140, d=220): shared-subspace cosine test catches it
+    rng_iso = np.random.default_rng(209)
+    X_iso = rng_iso.standard_normal((140, 220))
+    lin_iso = X_iso[:, :60].sum(axis=1) / math.sqrt(60.0)
+    A_iso = rng_iso.binomial(1, expit(1.5 * lin_iso)).astype(np.int64)
+    Y_iso = 1.0 + 1.5 * lin_iso + 0.5 * A_iso + rng_iso.normal(scale=0.5, size=140)
+    sh_iso = compute_shape_diagnostics(X_iso, A_iso, Y_iso, outcome_type="continuous")
+    assert sh_iso["global_shared_conf_p"] is not None and sh_iso["global_shared_conf_p"] < 0.025
+
+    # 2. Identifiable High-Dim RCT (n=120, d=220, A perp X) -> MUST NOT false-abstain on ATE
+    rng_r = np.random.default_rng(203)
+    n_r, d_r = 120, 220
+    Xr = rng_r.standard_normal((n_r, d_r))
+    Xrq = rng_r.standard_normal((24, d_r))
+    Ar = rng_r.binomial(1, 0.5, size=n_r).astype(np.int64)
+    Yr = 0.5 * Xr[:, :20].sum(axis=1) / math.sqrt(20.0) + 0.8 * Ar + rng_r.normal(size=n_r)
+    study_rct = FactualStudy(
+        study_id="high_dim_rct_control",
+        outcome_type="continuous",
+        modality="tabular_only",
+        A_ctx=Ar,
+        Y_ctx=Yr,
+        n_q=24,
+        X_manual_ctx=Xr,
+        X_manual_q=Xrq,
+    )
+    p_rct = est.fit_predict(study_rct, seed=0)
+    p_rct.validate(study_rct.n_q, study_rct.outcome_type)
+    _assert_rfc8259_json(p_rct.extra)
+    assert p_rct.extra["abstained"] is False
+    assert p_rct.extra["feasibility"]["ate_feasible"] is True
+    assert math.isfinite(p_rct.ate)
+    assert "high_dim_unscreened_warning" in p_rct.extra["warnings"]
+
+    # 3. Benign collinear duplicate columns (n=180, 4 signals duplicated 10x = 40 cols) -> MUST NOT abstain
+    rng_c = np.random.default_rng(204)
+    X_base = rng_c.standard_normal((180, 4))
+    Xq_base = rng_c.standard_normal((24, 4))
+    X_dup = np.hstack([X_base * (1.0 + 0.01 * k) for k in range(10)])
+    Xq_dup = np.hstack([Xq_base * (1.0 + 0.01 * k) for k in range(10)])
+    Ac = rng_c.binomial(1, expit(0.5 * X_base[:, 0] - 0.4 * X_base[:, 1])).astype(np.int64)
+    Yc = 1.2 * X_base[:, 0] - 0.8 * X_base[:, 2] + 0.6 * Ac + rng_c.normal(size=180)
+    study_dup = FactualStudy(
+        study_id="benign_collinear_control",
+        outcome_type="continuous",
+        modality="tabular_only",
+        A_ctx=Ac,
+        Y_ctx=Yc,
+        n_q=24,
+        X_manual_ctx=X_dup,
+        X_manual_q=Xq_dup,
+    )
+    p_dup = est.fit_predict(study_dup, seed=0)
+    p_dup.validate(study_dup.n_q, study_dup.outcome_type)
+    _assert_rfc8259_json(p_dup.extra)
+    assert p_dup.extra["abstained"] is False
+
+
+def test_gate_i3_clipping_masked_loo_ess_and_single_outlier_immunity():
+    n = 300
+    a = np.array([0] * 150 + [1] * 150, dtype=np.int64)
+    shape_ok = {"d_manual_varying": 4, "effective_rank": 4.0, "condition_number": 2.0, "global_confounding_z": 0.5}
+
+    # Case A: Clipping masks true ESS collapse (e_oof clipped at 0.05 -> clipped ESS > 30,
+    # while unclipped e_raw has a realistic extreme tail -> LOO unclipped ESS < 15 & ratio < 0.05)
+    e_raw_col = np.full(n, 0.50, dtype=np.float64)
+    e_raw_col[150:155] = 0.001
+    e_raw_col[155:170] = 0.025
+    e_clip_col = np.clip(e_raw_col, 0.05, 0.95)
+    res_col = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="binary",
+        e_oof=e_clip_col,
+        e_oof_raw=e_raw_col,
+        alpha0_oof=1.0 / (1.0 - e_clip_col),
+        alpha1_oof=1.0 / e_clip_col,
+        eta_clip=0.05,
+        shape_diag=shape_ok,
+        wide_screen_reduced=False,
+        prop_auroc=0.80,
+        clip_rate=float(np.mean(e_raw_col <= 0.05)),
+        max_smd=0.20,
+        rbf_mmd2_z=1.5,
+    )
+    assert res_col.ate_abstained is True
+    assert "collapsed_ess_infeasible" in res_col.ate_abstention_reasons
+    assert res_col.metrics["ess_raw_loo1_arm1"] < 15.0
+
+    # Case B: Single noisy logit outlier (1 treated row at 0.001, all other 149 rows at 0.50)
+    # Leave-top-1-out MUST remain immune and NOT false-abstain!
+    e_raw_out = np.full(n, 0.50, dtype=np.float64)
+    e_raw_out[150] = 0.001
+    e_clip_out = np.clip(e_raw_out, 0.05, 0.95)
+    res_out = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="binary",
+        e_oof=e_clip_out,
+        e_oof_raw=e_raw_out,
+        alpha0_oof=1.0 / (1.0 - e_clip_out),
+        alpha1_oof=1.0 / e_clip_out,
+        eta_clip=0.05,
+        shape_diag=shape_ok,
+        wide_screen_reduced=False,
+        prop_auroc=0.55,
+        clip_rate=0.06,
+        max_smd=0.10,
+        rbf_mmd2_z=0.8,
+    )
+    assert res_out.ate_abstained is False
+    assert res_out.metrics["ess_raw_loo1_arm1"] > 100.0
+
+
+def test_gate_i4_untruncated_monotone_scan_age2_and_strict_tie_boundary():
+    rng = np.random.default_rng(404)
+    n, n_q = 400, 40
+    # 70 full-coverage decoy columns (would evict sparse age2 under a 64-col coverage cap!)
+    X_ctx = rng.standard_normal((n, 70))
+    X_q = rng.standard_normal((n_q, 70))
+    # Partially-finite encounter age2 column (finite on 50% of patients):
+    # age2 <= log(91) (~4.51) -> deterministic A = 0 (arm 1 missing, ~80 patients = 20%)
+    age2_ctx = np.full(n, np.nan, dtype=np.float64)
+    has2_ctx = rng.random(n) < 0.50
+    age2_ctx[has2_ctx] = np.log1p(rng.uniform(5.0, 220.0, size=int(has2_ctx.sum())))
+    in_wall_ctx = np.isfinite(age2_ctx) & (age2_ctx <= math.log1p(90.0))
+
+    age2_q = np.full(n_q, np.nan, dtype=np.float64)
+    age2_q[:10] = np.log1p(rng.uniform(5.0, 60.0, size=10))
+    age2_q[10:20] = np.log1p(rng.uniform(120.0, 220.0, size=10))
+    # Remaining 20 query rows stay NaN (count < 2 -> NOT in wall!)
+
+    A = rng.binomial(1, 0.5, size=n).astype(np.int64)
+    A[in_wall_ctx] = 0
+    Y = rng.binomial(1, 0.5, size=n).astype(np.float64)
+    study = FactualStudy(
+        study_id="gate_i4_age2_wall",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=n_q,
+        X_manual_ctx=X_ctx,
+        X_manual_q=X_q,
+    )
+    # Regularized propensity stays ~0.18 inside the wall (testing hypergeometric corroboration!)
+    e_oof_reg = np.where(in_wall_ctx, 0.22, 0.55)
+    diag, loc = joint_assignment_screen(
+        study,
+        None,
+        e_oof=e_oof_reg,
+        encounter_support=(age2_ctx[:, None], age2_q[:, None]),
+        include_univariate_monotone=True,
+    )
+    assert diag["hard"] is True
+    assert diag["univariate_monotone"]["hard"] is True
+    assert diag["univariate_monotone"]["n_axes"] == 72  # 70 manual + age2 + age2:finite_present (ZERO 64-col cap!)
+    assert loc[:10].all()
+    assert not loc[10:].any()
+
+    # Exact row-independent query localization (n_q=1 == prefix of batch)
+    study_1 = FactualStudy(
+        study_id="gate_i4_age2_wall_q1",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=1,
+        X_manual_ctx=X_ctx,
+        X_manual_q=X_q[:1],
+    )
+    _, loc_1 = joint_assignment_screen(
+        study_1,
+        None,
+        e_oof=e_oof_reg,
+        encounter_support=(age2_ctx[:, None], age2_q[:1, None]),
+        include_univariate_monotone=True,
+    )
+    assert bool(loc_1[0]) == bool(loc[0])
+
+    # HG9-3 strict tie-boundary test: if ALL rows share a single tied value with an opposite-arm row,
+    # scan MUST NOT split ties or trigger false abstention!
+    x_tied = np.ones((n, 1), dtype=np.float64)
+    x_tied[:10, 0] = 2.0  # tiny second value < min_run; bulk of 390 rows tied at 1.0 with both arms
+    a_tied = np.zeros(n, dtype=np.int64)
+    a_tied[389] = 1  # single arm-1 row inside the tied block at x == 1.0
+    a_tied[:5] = 1
+    study_tied = FactualStudy(
+        study_id="tie_boundary_check",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=a_tied,
+        Y_ctx=Y,
+        n_q=n_q,
+        X_manual_ctx=x_tied,
+        X_manual_q=np.ones((n_q, 1)),
+    )
+    diag_t, _ = joint_assignment_screen(
+        study_tied, None, e_oof=np.full(n, 0.5), include_univariate_monotone=True
+    )
+    assert diag_t["univariate_monotone"]["hard"] is False
+
+
+def test_stratified_bounds_binary_partial_positivity_and_exact_invariances():
+    rng = np.random.default_rng(505)
+    n = 600
+    X = rng.standard_normal((n, 4))
+    wall = X[:, 0] > 0.6745  # ~25% unsupported for arm 1
+    e_true = np.where(wall, 0.0, expit(0.6 * X[:, 1] - 0.5 * X[:, 2]))
+    A = rng.binomial(1, e_true).astype(np.int64)
+    p0 = expit(-0.3 + 0.8 * X[:, 0] + 0.7 * X[:, 1])
+    p1 = expit(0.4 + 0.8 * X[:, 0] + 0.7 * X[:, 1] + 0.5 * X[:, 2])
+    true_ate = float(np.mean(p1 - p0))
+    Y = rng.binomial(1, np.where(A == 1, p1, p0)).astype(np.float64)
+
+    u0 = np.zeros(n, dtype=bool)
+    u1 = wall.copy()
+    res = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=A,
+        y_raw=Y,
+        X_ctx=X,
+        unsupported_mask_arm0=u0,
+        unsupported_mask_arm1=u1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+    )
+    m_lo, m_hi = res["manski_ate_bound"]
+    m_ci_lo, m_ci_hi = res["manski_ate_ci_bound"]
+    s_lo, s_hi = res["stratified_ate_bound"]
+    ci_lo, ci_hi = res["stratified_ate_ci_bound"]
+
+    assert -1.0 <= m_ci_lo <= m_lo <= m_hi <= m_ci_hi <= 1.0
+    assert -1.0 <= ci_lo <= s_lo <= s_hi <= ci_hi <= 1.0
+    assert ci_lo <= true_ate <= ci_hi
+    assert res["bound_width_stratified"] <= 0.45 * res["bound_width_manski"]
+    assert res["width_reduction_vs_manski"] >= 0.55
+
+    # Exact A <-> 1-A treatment-swap equivariance: [L, U] -> [-U, -L] to machine precision!
+    res_swap = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=1 - A,
+        y_raw=Y,
+        X_ctx=X,
+        unsupported_mask_arm0=u1,
+        unsupported_mask_arm1=u0,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+    )
+    assert res_swap["stratified_ate_bound"][0] == pytest.approx(-s_hi, abs=1e-10)
+    assert res_swap["stratified_ate_bound"][1] == pytest.approx(-s_lo, abs=1e-10)
+    assert res_swap["stratified_ate_ci_bound"][0] == pytest.approx(-ci_hi, abs=1e-10)
+    assert res_swap["stratified_ate_ci_bound"][1] == pytest.approx(-ci_lo, abs=1e-10)
+    assert res_swap["manski_ate_bound"][0] == pytest.approx(-m_hi, abs=1e-12)
+    assert res_swap["manski_ate_bound"][1] == pytest.approx(-m_lo, abs=1e-12)
+
+
+def test_stratified_bounds_rmst_case_ua_mnar_validity_and_horizon_scaling():
+    # RMST follow-up wall on ~25% stratum in arm 1, with MNAR censoring inside U_1:
+    # test BOTH adversarial MNAR completions (censored die immediately vs survive to H)
+    # to confirm Case U-A validly covers true ATE while achieving >50% width reduction vs Manski.
+    rng = np.random.default_rng(606)
+    n = 640
+    H = 365.0
+    X = rng.standard_normal((n, 3))
+    A = rng.binomial(1, expit(0.5 * X[:, 0] - 0.4 * X[:, 1])).astype(np.int64)
+    wall = X[:, 0] > 0.68  # ~25% stratum
+
+    # True event times under arm 0 and arm 1 (outside wall, independent censoring)
+    rate0 = np.exp(-0.6 + 0.4 * X[:, 1])
+    rate1 = np.exp(-0.9 + 0.4 * X[:, 1] - 0.3 * X[:, 2])
+    t0_true = np.minimum(rng.exponential(1.0 / rate0), 1.0)
+    t1_true_base = np.minimum(rng.exponential(1.0 / rate1), 1.0)
+
+    # Censoring: arm 0 & outside-wall arm 1 have mild independent censoring;
+    # inside wall on arm 1, everyone still alive at 0.35*H is administratively censored!
+    c_ind = rng.exponential(scale=2.2, size=n)
+    c_time = np.where((A == 1) & wall, np.minimum(c_ind, 0.35), c_ind)
+
+    # Construct BOTH extreme MNAR truth completions for patients censored inside U_1
+    t1_mnar_die = np.where(wall & (t1_true_base > 0.35), 0.35, t1_true_base)
+    t1_mnar_surv = np.where(wall & (t1_true_base > 0.35), 1.0, t1_true_base)
+    ate_mnar_die = float(np.mean(t1_mnar_die - t0_true)) * H
+    ate_mnar_surv = float(np.mean(t1_mnar_surv - t0_true)) * H
+
+    t_latent = np.where(A == 1, t1_true_base, t0_true)
+    t_obs = np.minimum(np.minimum(t_latent, c_time), 1.0)
+    ev_obs = ((t_latent <= c_time) & (t_latent < 1.0)).astype(np.int8)
+
+    res_h1 = compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=A,
+        y_raw=t_obs * H,
+        t_norm_ctx=t_obs,
+        ev_ctx=ev_obs,
+        horizon=H,
+        X_ctx=X,
+        unsupported_mask_arm0=np.zeros(n, dtype=bool),
+        unsupported_mask_arm1=wall,
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False,
+        seed=0,
+    )
+    ci_lo, ci_hi = res_h1["stratified_ate_ci_bound"]
+    assert ci_lo <= ate_mnar_die <= ci_hi
+    assert ci_lo <= ate_mnar_surv <= ci_hi
+    assert res_h1["bound_width_stratified"] <= 0.45 * res_h1["bound_width_manski"]
+
+    # Exact RMST horizon scaling (H -> 7.5 * H)
+    scale = 7.5
+    res_h2 = compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=A,
+        y_raw=t_obs * (H * scale),
+        t_norm_ctx=t_obs,
+        ev_ctx=ev_obs,
+        horizon=H * scale,
+        X_ctx=X,
+        unsupported_mask_arm0=np.zeros(n, dtype=bool),
+        unsupported_mask_arm1=wall,
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False,
+        seed=0,
+    )
+    assert res_h2["stratified_ate_bound"][0] == pytest.approx(res_h1["stratified_ate_bound"][0] * scale, rel=1e-11)
+    assert res_h2["stratified_ate_bound"][1] == pytest.approx(res_h1["stratified_ate_bound"][1] * scale, rel=1e-11)
+    assert res_h2["stratified_ate_ci_bound"][0] == pytest.approx(ci_lo * scale, rel=1e-11)
+    assert res_h2["stratified_ate_ci_bound"][1] == pytest.approx(ci_hi * scale, rel=1e-11)
+
+
+def test_imbens_manski_critical_value_limits():
+    assert imbens_manski_critical_value(0.0, 0.1, 0.1) == pytest.approx(1.95996398454, rel=1e-6)
+    assert imbens_manski_critical_value(5.0, 0.1, 0.1) == pytest.approx(1.64485362695, rel=1e-6)
+    c_mid = imbens_manski_critical_value(0.15, 0.1, 0.1)
+    assert 1.64485 < c_mid < 1.95997
+
+
+def test_tier2_cate_structural_pregate_null_gating_and_powered_blp():
+    est = _make_fast_r9_estimator()
+
+    # 1. Structural CATE pre-gate (n=48 < 60): ATE released & valid, CATE abstained & exact flat!
+    rng = np.random.default_rng(701)
+    X_s = rng.standard_normal((48, 3))
+    Xq_s = rng.standard_normal((20, 3))
+    A_s = np.array([0] * 24 + [1] * 24, dtype=np.int64)
+    Y_s = 1.0 + 0.8 * X_s[:, 0] + 0.9 * A_s + rng.normal(scale=0.5, size=48)
+    p_s = est.fit_predict(
+        FactualStudy(
+            study_id="small_cate_pregate",
+            outcome_type="continuous",
+            modality="tabular_only",
+            A_ctx=A_s,
+            Y_ctx=Y_s,
+            n_q=20,
+            X_manual_ctx=X_s,
+            X_manual_q=Xq_s,
+        ),
+        seed=0,
+    )
+    p_s.validate(20, "continuous")
+    _assert_rfc8259_json(p_s.extra)
+    assert p_s.extra["abstained"] is False
+    assert math.isfinite(p_s.ate)
+    assert p_s.extra["feasibility"]["ate_feasible"] is True
+    assert p_s.extra["feasibility"]["cate_feasible"] is False
+    assert p_s.extra["cate_abstained"] is True
+    assert p_s.extra["cate_abstention_reason"] == "insufficient_sample_size_for_cate"
+    assert float(np.std(p_s.cate)) <= 1e-12
+
+    # 2. Exact Null CATE (n=360, strong prognostic + constant ATE=0.6, true CATE SD=0)
+    rng_n = np.random.default_rng(705)
+    X_n = rng_n.standard_normal((360, 5))
+    Xq_n = rng_n.standard_normal((30, 5))
+    A_n = rng_n.binomial(1, expit(0.6 * X_n[:, 0] - 0.5 * X_n[:, 1])).astype(np.int64)
+    Y_n = 1.5 * X_n[:, 0] - 1.1 * X_n[:, 2] + 0.6 * A_n + rng_n.normal(scale=1.0, size=360)
+    p_n = est.fit_predict(
+        FactualStudy(
+            study_id="exact_null_cate",
+            outcome_type="continuous",
+            modality="tabular_only",
+            A_ctx=A_n,
+            Y_ctx=Y_n,
+            n_q=30,
+            X_manual_ctx=X_n,
+            X_manual_q=Xq_n,
+        ),
+        seed=0,
+    )
+    p_n.validate(30, "continuous")
+    _assert_rfc8259_json(p_n.extra)
+    assert p_n.extra["abstained"] is False
+    assert p_n.extra["cate_abstained"] is True
+    assert p_n.extra["cate_abstention_reason"] == "null_or_underpowered_hte_gate_closed"
+    assert float(np.std(p_n.cate)) <= 1e-12
+
+    # 3. Powered CATE (n=500, strong linear modifier): CATE released & BLP slope populated!
+    rng_p = np.random.default_rng(703)
+    X_p = rng_p.standard_normal((500, 5))
+    Xq_p = rng_p.standard_normal((120, 5))
+    A_p = rng_p.binomial(1, expit(0.5 * X_p[:, 0] - 0.4 * X_p[:, 1])).astype(np.int64)
+    tau_ctx = 0.4 + 1.2 * X_p[:, 2] - 0.8 * X_p[:, 3]
+    tau_q = 0.4 + 1.2 * Xq_p[:, 2] - 0.8 * Xq_p[:, 3]
+    Y_p = 1.2 * X_p[:, 0] + A_p * tau_ctx + rng_p.normal(scale=0.8, size=500)
+    p_p = est.fit_predict(
+        FactualStudy(
+            study_id="powered_cate_blp",
+            outcome_type="continuous",
+            modality="tabular_only",
+            A_ctx=A_p,
+            Y_ctx=Y_p,
+            n_q=120,
+            X_manual_ctx=X_p,
+            X_manual_q=Xq_p,
+        ),
+        seed=0,
+    )
+    p_p.validate(120, "continuous")
+    _assert_rfc8259_json(p_p.extra)
+    assert p_p.extra["abstained"] is False
+    assert p_p.extra["cate_abstained"] is False
+    assert p_p.extra["cate_abstention_reason"] is None
+    met = p_p.extra["feasibility"]["metrics"]
+    assert met["cate_oof_dr_blp_slope"] is not None and met["cate_oof_dr_blp_slope"] > 0.5
+    assert met["cate_oof_rob_blp_slope"] is not None and met["cate_oof_rob_blp_slope"] > 0.5
+    # Calibration slope on held-out queries close to 1.0
+    c_hat = p_p.cate - float(np.mean(p_p.cate))
+    c_true = tau_q - float(np.mean(tau_q))
+    cal_slope = float(np.dot(c_hat, c_true) / max(float(np.dot(c_hat, c_hat)), 1e-12))
+    assert 0.75 <= cal_slope <= 1.25
+
+
+def test_sparse_rmst_negative_control_zero_false_abstention():
+    # Identifiable sparse-tail RMST control (G(H) ~ 0.08 - 0.12) MUST NOT false-abstain!
+    rng = np.random.default_rng(808)
+    n, n_q = 480, 40
+    H = 365.0
+    X = rng.standard_normal((n, 4))
+    Xq = rng.standard_normal((n_q, 4))
+    A = rng.binomial(1, expit(0.5 * X[:, 0] - 0.4 * X[:, 1])).astype(np.int64)
+    rate_ev = np.exp(-1.1 + 0.3 * X[:, 0] - 0.25 * A)
+    # Censoring hazard yields G(H) ~ exp(-2.2) ~ 0.11 uniformly across X
+    rate_ce = np.exp(0.75 + 0.15 * X[:, 1])
+    t_ev = rng.exponential(1.0 / rate_ev)
+    t_ce = rng.exponential(1.0 / rate_ce)
+    t_obs = np.minimum(np.minimum(t_ev, t_ce), 1.0)
+    ev_obs = ((t_ev <= t_ce) & (t_ev < 1.0)).astype(np.int8)
+
+    study = FactualStudy(
+        study_id="sparse_rmst_neg_control",
+        outcome_type="rmst",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=t_obs * H,
+        n_q=n_q,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+        event_time_ctx=t_obs * H,
+        event_indicator_ctx=ev_obs,
+        rmst_horizon=H,
+    )
+    est = _make_fast_r9_estimator()
+    pred = est.fit_predict(study, seed=0)
+    pred.validate(study.n_q, study.outcome_type)
+    _assert_rfc8259_json(pred.extra)
+    assert pred.extra["abstained"] is False
+    assert pred.extra["feasibility"]["ate_feasible"] is True
+    assert math.isfinite(pred.ate)
+
+
+def test_p0_08_boundary_truth_mc_population_coverage():
+    """Astra Audit #1 P0-08 mandatory boundary-truth MC coverage verification.
+
+    DGP: X ~ Bernoulli(0.5), A = X, Y(0) = 0, Y(1) = 1 - X -> true population ATE = 0.5,
+    which lies on the upper boundary of the population Manski identified set [-0.5, 0.5].
+    Empirical-Manski clamping yields only 50.0% coverage for odd n (59.3% at n=18).
+    Unprojected Imbens-Manski 95% CIs (clamped ONLY to [-1, 1]) must achieve >= 93% coverage!
+    """
+    for n, n_reps in ((49, 400), (18, 400)):
+        rng = np.random.default_rng(9008 + n)
+        cov_manski_ci = 0
+        cov_strat_ci = 0
+        for _ in range(n_reps):
+            X = rng.binomial(1, 0.5, size=n)
+            A = X.astype(np.int64)
+            # All factual outcomes Y = A*(1-X) + (1-A)*0 == 0!
+            Y = np.zeros(n, dtype=np.float64)
+            res = compute_stratified_identification_bounds(
+                outcome_type="binary",
+                a_int=A,
+                y_raw=Y,
+                X_ctx=X[:, None].astype(np.float64),
+                abstention_reasons=["insufficient_sample_size"],
+                seed=0,
+            )
+            m_lo, m_hi = res["manski_ate_ci_bound"]
+            s_lo, s_hi = res["stratified_ate_ci_bound"]
+            if m_lo <= 0.5 <= m_hi:
+                cov_manski_ci += 1
+            if s_lo <= 0.5 <= s_hi:
+                cov_strat_ci += 1
+        assert cov_manski_ci / n_reps >= 0.93, f"n={n}: manski CI cov={cov_manski_ci/n_reps:.3f}"
+        assert cov_strat_ci / n_reps >= 0.93, f"n={n}: strat CI cov={cov_strat_ci/n_reps:.3f}"
+
+
+def test_p0_09_training_only_local_overlap_demotion_and_zero_width_ban():
+    """Verify M1c P0-R06a/b strictly D_{-k}-only local RB-overlap demotion & zero-width ban."""
+    rng = np.random.default_rng(9009)
+    n = 300
+    X = rng.standard_normal((n, 3))
+    # Severe undetected positivity wall on arm 1 (e == 0 on X[:,0] > 0.65) with empty partition:
+    # strictly D_{-k}-only local support check MUST demote S_1^{(k)} -> empty without touching D_k!
+    e_bad = np.where(X[:, 0] > 0.65, 0.0, 0.50)
+    A = rng.binomial(1, e_bad).astype(np.int64)
+    Y = rng.binomial(1, 0.5, size=n).astype(np.float64)
+    folds = np.arange(n, dtype=np.int64) % 5
+
+    empty_fp = {
+        k: (np.zeros(int(np.sum(folds != k)), dtype=bool), np.zeros(int(np.sum(folds == k)), dtype=bool))
+        for k in range(5)
+    }
+    res_dem = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=A,
+        y_raw=Y,
+        X_ctx=X,
+        fold_partitions_arm0=empty_fp,
+        fold_partitions_arm1=empty_fp,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        folds=folds,
+        seed=0,
+    )
+    assert res_dem["supported_mass_arm1"] == 0.0
+    assert res_dem["ate_bound_high"] > res_dem["ate_bound_low"] + 1e-9
+
+    # Zero-validation-leakage test (P0-R06a): perturbing Y and A inside validation fold 0
+    # MUST NOT alter validation scores on folds 1..4 or fold 0's training-fitted nuisances!
+    fold0 = folds == 0
+    A_pert = A.copy()
+    Y_pert = Y.copy()
+    Y_pert[fold0] = 1.0 - Y_pert[fold0]
+    res_orig = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=A,
+        y_raw=Y,
+        X_ctx=X,
+        unsupported_mask_arm0=np.zeros(n, dtype=bool),
+        unsupported_mask_arm1=(X[:, 0] > 0.65),
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        folds=folds,
+        seed=0,
+    )
+    # Call _fold_local_arm_scores directly and verify fold-0 nuisance prediction uses zero fold-0 Y!
+    fp1 = {
+        k: ((X[folds != k, 0] > 0.65), (X[folds == k, 0] > 0.65))
+        for k in range(5)
+    }
+    xi_orig, _, _, _, _, _, _, _ = stratified_bounds._fold_local_arm_scores(
+        1, folds, fp1, A, Y, Y, None, None, X,
+        outcome_type="binary", is_global_fail=False, positivity_failed=True,
+    )
+    xi_pert, _, _, _, _, _, _, _ = stratified_bounds._fold_local_arm_scores(
+        1, folds, fp1, A, Y_pert, Y_pert, None, None, X,
+        outcome_type="binary", is_global_fail=False, positivity_failed=True,
+    )
+    # On fold-0 rows where A == 0, xi_s == mu_hat_1^{(0)}(X_i) depends ONLY on D_{-0}!
+    f0_arm0_sup = fold0 & (A == 0) & (X[:, 0] <= 0.65)
+    assert np.any(f0_arm0_sup)
+    assert np.max(np.abs(xi_orig[f0_arm0_sup] - xi_pert[f0_arm0_sup])) == 0.0
+    assert res_orig["ate_bound_high"] > res_orig["ate_bound_low"] + 1e-9
+
+
+def test_p0_10_constant_finite_presence_wall_and_window_dedup():
+    """Verify P0-10 constant finite-value presence walls are caught & redundant w30/w90 omitted."""
+    rng = np.random.default_rng(9010)
+    n, n_q = 450, 30
+    # Wall expressed SOLELY by presence of a constant value 1.0 (~28% of rows = ~125 rows, NaN elsewhere)
+    const_ctx = np.full(n, np.nan, dtype=np.float64)
+    wall = rng.random(n) < 0.28
+    const_ctx[wall] = 1.0  # Constant among finite rows -> min == max!
+    const_q = np.full(n_q, np.nan, dtype=np.float64)
+    const_q[:10] = 1.0
+
+    # Also include redundant w30/w90 columns alongside age2
+    enc_ctx = np.column_stack([const_ctx, rng.standard_normal((n, 2))])
+    enc_q = np.column_stack([const_q, rng.standard_normal((n_q, 2))])
+    enc_names = ("enc__const_code_age", "enc__code1_w30", "enc__code1_w90")
+
+    A = rng.binomial(1, 0.5, size=n).astype(np.int64)
+    A[wall] = 0
+    Y = rng.binomial(1, 0.5, size=n).astype(np.float64)
+    study = FactualStudy(
+        study_id="const_presence_wall",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=n_q,
+        X_manual_ctx=rng.standard_normal((n, 4)),
+        X_manual_q=rng.standard_normal((n_q, 4)),
+    )
+    diag, loc = joint_assignment_screen(
+        study,
+        None,
+        e_oof=np.where(wall, 0.20, 0.55),
+        encounter_support=(enc_ctx, enc_q),
+        encounter_support_names=enc_names,
+        include_univariate_monotone=True,
+    )
+    assert diag["hard"] is True
+    assert diag["univariate_monotone"]["hard"] is True
+    # Only 1 encounter presence axis (the 2 redundant w30/w90 columns were omitted!) + 4 manual = 5
+    assert diag["univariate_monotone"]["n_axes"] == 5
+    assert loc[:10].all()
+    assert not loc[10:].any()
+
+
+def test_p1_04_dr_blp_fixes_robinson_sign_flip_under_heterogeneous_propensity():
+    """Astra Audit #1 P1-04 counterexample: Robinson BLP sign-flips while DR-BLP hits exact 0.50."""
+    # Equally prevalent 3 strata: delta=(-1, 0, 1), tau=(0, 2, 1), e=(0.02, 0.5, 0.5)
+    # Unweighted population OLS slope Cov(delta, tau)/Var(delta) = (1/3)/(2/3) = +0.50!
+    n_per = 1200
+    n = 3 * n_per
+    delta = np.repeat(np.array([-1.0, 0.0, 1.0]), n_per)
+    tau = np.repeat(np.array([0.0, 2.0, 1.0]), n_per)
+    e = np.repeat(np.array([0.02, 0.50, 0.50]), n_per)
+    rng = np.random.default_rng(9104)
+    a = rng.binomial(1, e).astype(np.int64)
+    # Exact population conditional means mu0=0, mu1=tau, noiseless Y = A * tau
+    y = a.astype(np.float64) * tau
+    mu0_const = np.zeros(n, dtype=np.float64)
+    mu1_const = np.full(n, float(np.mean(tau)), dtype=np.float64)
+    # Exact DR pseudo-outcome with true nuisances equals tau identically!
+    phi_dr = tau.copy()
+    res = evaluate_cate_feasibility_and_blp(
+        a_int=a,
+        y_raw=y,
+        outcome_type="continuous",
+        e_oof=e,
+        mu0_const_oof=mu0_const,
+        mu1_const_oof=mu1_const,
+        y_eval_oof=y,
+        delta_oof=delta,
+        postfit_metrics={"ess_arm0": 500.0, "ess_arm1": 500.0, "effective_rank": 3.0},
+        phi_dr_oof=phi_dr,
+    )
+    assert res.dr_blp_slope == pytest.approx(0.50, abs=1e-6)
+    # Robinson overlap-weighted slope is severely distorted (<< 0.50, near 0.07!)
+    assert res.rob_blp_slope is not None and res.rob_blp_slope < 0.20
+
+
+def test_p1_05_strong_iv_high_dim_no_false_abstention():
+    """Astra Audit #1 P1-05: strong high-dim instrument (A driven by X, Y perp X) MUST NOT abstain."""
+    rng = np.random.default_rng(9105)
+    n, d = 100, 180
+    rho = 0.45
+    f = rng.standard_normal((n, 3))
+    X = rng.standard_normal((n, d)) * math.sqrt(1.0 - rho)
+    for b in range(3):
+        X[:, b * 60 : (b + 1) * 60] += math.sqrt(rho) * f[:, b : b + 1]
+    # Strong dense instrument affecting ONLY treatment A, ZERO effect on Y!
+    z_iv = X[:, :60].sum(axis=1)
+    z_iv = (z_iv - float(np.mean(z_iv))) / max(float(np.std(z_iv)), 1e-8)
+    A = rng.binomial(1, expit(1.4 * z_iv)).astype(np.int64)
+    Y = 0.7 * A + rng.normal(scale=1.0, size=n)
+
+    sh = compute_shape_diagnostics(X, A, Y, outcome_type="continuous")
+    assert sh["global_treat_p"] is not None and sh["global_treat_p"] < 0.01
+    assert sh["global_shared_conf_p"] is not None and sh["global_shared_conf_p"] >= 0.05
+
+    # Exact invariance of shape + shared-subspace cosine tests under row perm, col perm, A <-> 1-A, Y -> -2.5*Y + 10
+    p_row = rng.permutation(n)
+    p_col = rng.permutation(d)
+    sh_inv = compute_shape_diagnostics(X[p_row][:, p_col], 1 - A[p_row], -2.5 * Y[p_row] + 10.0, outcome_type="continuous")
+    assert sh_inv["global_treat_p"] == pytest.approx(sh["global_treat_p"], abs=1e-12)
+    assert sh_inv["global_shared_conf_p"] == pytest.approx(sh["global_shared_conf_p"], abs=1e-12)
+
+    res = evaluate_postfit_ate_feasibility(
+        a_int=A,
+        outcome_type="continuous",
+        e_oof=np.full(n, 0.5),
+        e_oof_raw=np.full(n, 0.5),
+        alpha0_oof=np.full(n, 2.0),
+        alpha1_oof=np.full(n, 2.0),
+        eta_clip=0.05,
+        shape_diag=sh,
+        wide_screen_reduced=False,
+        prop_auroc=0.72,
+        clip_rate=0.0,
+        max_smd=0.45,
+        rbf_mmd2_z=4.5,
+        outcome_oof_skill=-0.02,
+    )
+    assert res.ate_abstained is False
+    assert "high_dim_unscreened_warning" in res.ate_warnings
+
+
+def test_m1c_p0_r05_gate_i3_vs_i4_rb_arbitration_and_frozen_pool():
+    """Verify M1c P0-R05 RB complement arbitration, excluded encounter axes, and disjoint multi-prefix."""
+    rng = np.random.default_rng(9505)
+    n = 400
+    # Case 1: Smooth global extreme propensity (no localized wall with healthy complement)
+    # -> Gate I3 takes precedence, force_regime_a=True, operational_infeasible!
+    x = rng.standard_normal(n)
+    e_global_bad = expit(3.5 * x)
+    a_bad = rng.binomial(1, e_global_bad).astype(np.int64)
+    u0_part = x > 1.3
+    u1_part = x < -1.3
+    arb_global = arbitrate_gate_i3_vs_i4(
+        gate_i3_triggered=True,
+        gate_i4_triggered=True,
+        a_int=a_bad,
+        e_oof_raw=e_global_bad,
+        unsupported_mask_arm0=u0_part,
+        unsupported_mask_arm1=u1_part,
+    )
+    assert arb_global["primary_reason"] == "collapsed_ess_infeasible"
+    assert arb_global["empirical_support_status"] == "operational_infeasible"
+    assert arb_global["force_regime_a"] is True
+
+    # Case 2: Localized positivity wall with healthy complement (e == 0.50 outside wall)
+    # -> Gate I4 takes precedence even if Gate I3 also fired, force_regime_a=False!
+    wall_loc = x > 0.70
+    e_loc = np.where(wall_loc, 0.002, 0.50)
+    a_loc = rng.binomial(1, np.where(wall_loc, 0.0, 0.50)).astype(np.int64)
+    arb_loc = arbitrate_gate_i3_vs_i4(
+        gate_i3_triggered=True,
+        gate_i4_triggered=True,
+        a_int=a_loc,
+        e_oof_raw=e_loc,
+        unsupported_mask_arm0=np.zeros(n, dtype=bool),
+        unsupported_mask_arm1=wall_loc,
+    )
+    assert arb_loc["complement_healthy"] is True
+    assert arb_loc["primary_reason"] == "treatment_positivity_violation"
+    assert arb_loc["empirical_support_status"] == "empirical_overlap_violation"
+    assert arb_loc["force_regime_a"] is False
+
+    # Case 3: Gate I4 excludes order/after/overlap/w180/w365 axes and preserves NaN separation in dedup
+    enc_ctx = rng.standard_normal((n, 6))
+    enc_q = rng.standard_normal((10, 6))
+    enc_names = (
+        "enc__code1_age",
+        "enc__code1_w180",
+        "enc__code1_w365",
+        "enc__order_c1_c2",
+        "enc__after_c1_c2",
+        "enc__overlap_c1_c2",
+    )
+    study_p = FactualStudy(
+        study_id="frozen_pool_check",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=a_loc,
+        Y_ctx=rng.binomial(1, 0.5, size=n).astype(np.float64),
+        n_q=10,
+        X_manual_ctx=x[:, None],
+        X_manual_q=rng.standard_normal((10, 1)),
+    )
+    diag_p, _ = joint_assignment_screen(
+        study_p,
+        None,
+        e_oof=e_loc,
+        encounter_support=(enc_ctx, enc_q),
+        encounter_support_names=enc_names,
+        include_univariate_monotone=True,
+        level=0.025,
+    )
+    assert diag_p["hard"] is True
+    # Only 1 manual + 1 kept encounter axis (all 5 excluded patterns dropped!) = 2 axes
+    assert diag_p["univariate_monotone"]["n_axes"] == 2
+    assert diag_p["univariate_monotone"]["level"] == pytest.approx(0.025)
+
+
+def test_m1c_p0_r07_sparse_boundary_exact_binomial_coverage_and_set_ci():
+    """Verify Astra Audit #1b P0-R07 exact binomial coverage & identified_set_ci_bound nesting."""
+    from scipy.stats import binom
+
+    for n, p, min_cov in ((18, 0.99, 0.95), (18, 0.95, 0.95), (19, 0.50, 0.95)):
+        true_ate = 1.0 - p
+        cov = 0.0
+        for k in range(n + 1):
+            prob = float(binom.pmf(k, n, p))
+            a = np.array([1] * k + [0] * (n - k), dtype=np.int64)
+            y = np.zeros(n, dtype=np.float64)
+            b = compute_stratified_identification_bounds(
+                outcome_type="binary",
+                a_int=a,
+                y_raw=y,
+                abstention_reasons=["insufficient_sample_size"],
+            )
+            m_lo, m_hi = b["manski_ate_bound"]
+            ci_lo, ci_hi = b["manski_ate_ci_bound"]
+            set_lo, set_hi = b["identified_set_ci_bound"]
+            assert -1.0 <= set_lo <= ci_lo <= m_lo <= m_hi <= ci_hi <= set_hi <= 1.0
+            if ci_lo - 1e-12 <= true_ate <= ci_hi + 1e-12:
+                cov += prob
+        assert cov >= min_cov, f"n={n}, p={p}: exact coverage={cov:.4f} < {min_cov}"
+
+
+def test_m1c_p1_r06_disjoint_iv_prognostic_heteroskedastic_and_swap_symmetry():
+    """Verify M1c P1-R06: 0% FPR on disjoint IV+prognostic blocks & bit-exact swap symmetry at n0 != n1."""
+    fp_cnt = 0
+    for s in range(15):
+        rng = np.random.default_rng(9600 + s)
+        n, d = 100, 180
+        X = rng.standard_normal((n, d))
+        eta = X[:, :40] @ (rng.normal(size=40) * 0.45)
+        A = rng.binomial(1, expit(eta)).astype(np.int64)
+        # Disjoint prognostic block X[:, 40:80] + strong arm heteroskedasticity
+        Y = X[:, 40:80] @ (rng.normal(size=40) * 0.65) + (0.8 + 2.5 * A) * rng.normal(size=n)
+        sh = compute_shape_diagnostics(X, A, Y, outcome_type="continuous")
+        if sh["global_shared_conf_p"] is not None and sh["global_shared_conf_p"] < 0.025:
+            fp_cnt += 1
+        if s == 0:
+            # Bit-exact swap symmetry at unequal arm sizes n0 != n1 AND negative affine Y
+            a_unbal = np.array([0] * 38 + [1] * 62, dtype=np.int64)
+            rng.shuffle(a_unbal)
+            sh1 = compute_shape_diagnostics(X, a_unbal, Y, outcome_type="continuous")
+            sh2 = compute_shape_diagnostics(X, 1 - a_unbal, -2.5 * Y + 7.3, outcome_type="continuous")
+            perm = rng.permutation(n)
+            sh3 = compute_shape_diagnostics(X[perm], a_unbal[perm], Y[perm], outcome_type="continuous")
+            assert abs(sh1["global_treat_p"] - sh2["global_treat_p"]) == 0.0
+            assert abs(sh1["global_shared_conf_p"] - sh2["global_shared_conf_p"]) == 0.0
+            assert abs(sh1["global_treat_p"] - sh3["global_treat_p"]) == 0.0
+            assert abs(sh1["global_shared_conf_p"] - sh3["global_shared_conf_p"]) == 0.0
+    assert fp_cnt <= 2, f"Disjoint IV+prognostic FPR too high: {fp_cnt}/15"
+
+
+def test_m1c_p1_r09_schema_interval_and_query_structural_supported_validation():
+    """Verify schema.py validates all M1c interval fields, nesting, and query_structural_supported."""
+    n_q = 5
+    base_extra = {
+        "abstained": True,
+        "point_estimate_withheld": True,
+        "ate_bound_low": -0.2,
+        "ate_bound_high": 0.3,
+        "manski_ate_bound": [-0.5, 0.5],
+        "query_structural_supported": [True, False, True, True, False],
+        "identification_bounds": {
+            "manski_ate_bound": [-0.5, 0.5],
+            "manski_ate_ci_bound": [-0.6, 0.6],
+            "stratified_ate_bound": [-0.2, 0.3],
+            "stratified_ate_ci_bound": [-0.3, 0.4],
+            "identified_set_ci_bound": [-0.35, 0.45],
+            "ate_bound_low": -0.2,
+            "ate_bound_high": 0.3,
+        },
+    }
+    pred_ok = CausalPrediction(
+        mu0=np.full(n_q, np.nan),
+        mu1=np.full(n_q, np.nan),
+        cate=np.full(n_q, np.nan),
+        ate=float("nan"),
+        ate_se=float("nan"),
+        ate_ci_low=float("nan"),
+        ate_ci_high=float("nan"),
+        propensity_q=np.full(n_q, 0.5),
+        extra=base_extra,
+    )
+    pred_ok.validate(n_q, "binary")
+
+    # Reversed interval MUST fail validation
+    bad1 = json.loads(json.dumps(base_extra))
+    bad1["identification_bounds"]["stratified_ate_bound"] = [0.3, -0.2]
+    with pytest.raises(ValueError, match="reversed"):
+        CausalPrediction(
+            mu0=pred_ok.mu0, mu1=pred_ok.mu1, cate=pred_ok.cate,
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=pred_ok.propensity_q, extra=bad1,
+        ).validate(n_q, "binary")
+
+    # Un-nested CI (stratified_ate_ci_bound tighter than plug-in stratified_ate_bound) MUST fail
+    bad2 = json.loads(json.dumps(base_extra))
+    bad2["identification_bounds"]["stratified_ate_ci_bound"] = [-0.1, 0.4]
+    with pytest.raises(ValueError, match="does not nest"):
+        CausalPrediction(
+            mu0=pred_ok.mu0, mu1=pred_ok.mu1, cate=pred_ok.cate,
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=pred_ok.propensity_q, extra=bad2,
+        ).validate(n_q, "binary")
+
+    # Wrong-length query_structural_supported MUST fail
+    bad3 = json.loads(json.dumps(base_extra))
+    bad3["query_structural_supported"] = [True, False]
+    with pytest.raises(ValueError, match="query_structural_supported"):
+        CausalPrediction(
+            mu0=pred_ok.mu0, mu1=pred_ok.mu1, cate=pred_ok.cate,
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=pred_ok.propensity_q, extra=bad3,
+        ).validate(n_q, "binary")
+
+
+def test_m1d_p0_c04_smooth_counterexample_joint_budget_and_fold_fusion():
+    """Verify Astra Audit #1c P0-C04: smooth positive tail routing, <= 0.05 total budget, fold fusion."""
+    # Exact Astra smooth positive-propensity counterexample (n=320, e = 0.002 + 0.498*expit(1200*(x-0.6)))
+    n = 320
+    x = np.arange(n, dtype=np.float64) / float(n)
+    e_true = 0.002 + 0.498 * expit(1200.0 * (x - 0.60))
+    a = np.array([1 if (i >= 191 and (i % 2 == 1)) else 0 for i in range(n)], dtype=np.int64)
+    y = np.zeros(n, dtype=np.float64)
+    study = FactualStudy(
+        study_id="astra_smooth_tail_p0c04",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=a,
+        Y_ctx=y,
+        n_q=10,
+        X_manual_ctx=x[:, None],
+        X_manual_q=np.linspace(0.05, 0.95, 10)[:, None],
+    )
+    diag, loc = joint_assignment_screen(
+        study,
+        None,
+        e_oof=e_true,
+        include_univariate_monotone=True,
+        level=0.025,
+    )
+    assert diag["hard"] is True
+    assert diag["univariate_monotone"]["level"] == pytest.approx(0.025)
+    assert diag["lexical"]["level"] <= 0.025
+    assert diag["factors"]["level"] <= 0.025
+    # Active joint budget + univariate budget <= 0.05
+    u0 = np.asarray(diag["context_hit_arm0"], dtype=bool)
+    u1 = np.asarray(diag["context_hit_arm1"], dtype=bool)
+    assert int(np.sum(u1)) == 191
+    assert int(np.sum(u0)) == 0
+    arb = arbitrate_gate_i3_vs_i4(
+        gate_i3_triggered=True,
+        gate_i4_triggered=True,
+        a_int=a,
+        e_oof_raw=e_true,
+        unsupported_mask_arm0=u0,
+        unsupported_mask_arm1=u1,
+    )
+    # Documented empirical behavior: healthy complement routes practical overlap wall to Regime B
+    assert arb["complement_healthy"] is True
+    assert arb["primary_reason"] == "treatment_positivity_violation"
+    assert arb["empirical_support_status"] == "empirical_overlap_violation"
+    assert arb["force_regime_a"] is False
+
+    # Verify entirely-missing-arm finite support marks ALL finite query rows (not just <= max_ctx)
+    x_part = np.full(n, np.nan)
+    x_part[:100] = np.linspace(0.0, 1.0, 100)
+    a_part = np.zeros(n, dtype=np.int64)
+    a_part[100::2] = 1
+    xq_part = np.array([0.5, 5.0, np.nan])  # 5.0 > max_ctx=1.0 is still finite!
+    study_part = FactualStudy(
+        study_id="all_fin_empty_arm",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=a_part,
+        Y_ctx=np.zeros(n),
+        n_q=3,
+        X_manual_ctx=x_part[:, None],
+        X_manual_q=xq_part[:, None],
+    )
+    diag_part, loc_part = joint_assignment_screen(
+        study_part, None, include_univariate_monotone=True, level=0.025
+    )
+    assert diag_part["hard"] is True
+    assert bool(loc_part[0]) is True and bool(loc_part[1]) is True and bool(loc_part[2]) is False
+
+
+def test_m1d_p0_c05_calibrated_smd_and_small_n_ratio_guard():
+    """Verify Astra Audit #1c P0-C05: valid small-n & wide strong-IV controls clear Gate I3 cleanly."""
+    # Case 1: Valid small-sample control (n=32, n0=16, n1=16, good overlap, random max_smd=0.55)
+    n_sm = 32
+    a_sm = np.array([0] * 16 + [1] * 16, dtype=np.int64)
+    e_sm = np.where(a_sm == 1, 0.52, 0.48)
+    res_sm = evaluate_postfit_ate_feasibility(
+        a_int=a_sm,
+        outcome_type="continuous",
+        e_oof=e_sm,
+        e_oof_raw=e_sm,
+        alpha0_oof=1.0 / (1.0 - e_sm),
+        alpha1_oof=1.0 / e_sm,
+        eta_clip=0.05,
+        shape_diag={"d_manual_varying": 8, "effective_rank": 7.5, "condition_number": 4.0},
+        wide_screen_reduced=False,
+        prop_auroc=0.55,
+        clip_rate=0.0,
+        max_smd=0.55,
+        rbf_mmd2_z=0.8,
+    )
+    assert res_sm.ate_abstained is False
+
+    # Case 2: Valid small-n 5-fold complement (n_min=11, healthy overlap ess_r ~ 0.85, max_smd=0.65)
+    a_comp = np.array([0] * 11 + [1] * 12, dtype=np.int64)
+    e_comp = np.full(len(a_comp), 0.50)
+    res_comp = evaluate_postfit_ate_feasibility(
+        a_int=a_comp,
+        outcome_type="continuous",
+        e_oof=e_comp,
+        e_oof_raw=e_comp,
+        alpha0_oof=np.full(len(a_comp), 2.0),
+        alpha1_oof=np.full(len(a_comp), 2.0),
+        eta_clip=0.05,
+        shape_diag={"d_manual_varying": 8, "effective_rank": 7.0, "condition_number": 3.0},
+        wide_screen_reduced=False,
+        prop_auroc=0.58,
+        clip_rate=0.0,
+        max_smd=0.65,
+        rbf_mmd2_z=0.5,
+    )
+    assert res_comp.ate_abstained is False
+
+    # Case 3: Wide strong-IV control (n=200, d=200, LOO-1 ESS=13.5, random max_smd=0.75)
+    rng = np.random.default_rng(95051)
+    n_iv = 200
+    a_iv = np.array([0] * 100 + [1] * 100, dtype=np.int64)
+    # Construct weights with LOO-1 ESS ~ 13.5 and targeting ESS ~ 25
+    e_iv_raw = np.full(n_iv, 0.50)
+    e_iv_raw[100:106] = 0.045
+    e_iv_c = np.clip(e_iv_raw, 0.05, 0.95)
+    res_iv = evaluate_postfit_ate_feasibility(
+        a_int=a_iv,
+        outcome_type="continuous",
+        e_oof=e_iv_c,
+        e_oof_raw=e_iv_raw,
+        alpha0_oof=1.0 / (1.0 - e_iv_c),
+        alpha1_oof=1.0 / e_iv_c,
+        eta_clip=0.05,
+        shape_diag={"d_manual_varying": 200, "effective_rank": 110.0, "condition_number": 50.0, "global_shared_conf_p": 0.45},
+        wide_screen_reduced=True,
+        prop_auroc=0.82,
+        clip_rate=0.03,
+        max_smd=0.75,
+        rbf_mmd2_z=1.2,
+    )
+    assert res_iv.ate_abstained is False
+
+    # Case 4: Genuine ESS collapse (n=200, raw LOO-1 ESS < 8, ratio < 0.08) MUST STILL ABSTAIN!
+    e_col = np.full(n_iv, 0.50)
+    e_col[100:103] = 0.002
+    e_col[103:115] = 0.015
+    e_col_c = np.clip(e_col, 0.05, 0.95)
+    res_col = evaluate_postfit_ate_feasibility(
+        a_int=a_iv,
+        outcome_type="continuous",
+        e_oof=e_col_c,
+        e_oof_raw=e_col,
+        alpha0_oof=1.0 / (1.0 - e_col_c),
+        alpha1_oof=1.0 / e_col_c,
+        eta_clip=0.05,
+        shape_diag={"d_manual_varying": 8, "effective_rank": 7.0, "condition_number": 4.0},
+        wide_screen_reduced=False,
+        prop_auroc=0.92,
+        clip_rate=0.08,
+        max_smd=0.60,
+        rbf_mmd2_z=5.5,
+    )
+    assert res_col.ate_abstained is True
+    assert "collapsed_ess_infeasible" in res_col.ate_abstention_reasons
+
+
+def test_m1d_p0_c06_post_projection_non_degeneracy_and_cond_horizon():
+    """Verify Astra Audit #1c P0-C06 & #780: Case U-B zero-width & all-fold empty U fallback to Manski + cond horizon."""
+    rng = np.random.default_rng(9606)
+    n = 160
+    X = rng.standard_normal((n, 3))
+    # Healthy overlap everywhere so S_0 and S_1 are NOT demoted
+    a = rng.binomial(1, 0.5, size=n).astype(np.int64)
+    y = rng.binomial(1, expit(0.5 * X[:, 0] + 0.4 * a)).astype(np.float64)
+    # Pathological Case 1: U_1 contains ONLY 6 scattered A=1 rows (Case U-B width == 0, while
+    # S_0 and S_1 remain healthy with zero residual wall!) and U_0 is empty -> MUST escalate cleanly
+    # to Tier-2 full Manski (> 0)!
+    u1_only_a1 = np.zeros(n, dtype=bool)
+    u1_only_a1[np.flatnonzero(a == 1)[:6]] = True
+    u0_empty = np.zeros(n, dtype=bool)
+    b = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=a,
+        y_raw=y,
+        X_ctx=X,
+        unsupported_mask_arm0=u0_empty,
+        unsupported_mask_arm1=u1_only_a1,
+        positivity_failed=True,
+        seed=17,
+    )
+    lo, hi = b["stratified_ate_bound"]
+    assert hi > lo + 1e-6, f"Post-projection zero-width collapse not prevented: [{lo}, {hi}]"
+    assert b["crossover_fallback"] is True
+    assert b["degenerate_fallback"] is True
+    assert b["certified_assumption_free"] is True
+
+    # Pathological Case 2 (#780 loophole): all K training folds yield U_0 = U_1 = empty on an
+    # abstained bounded study -> MUST still trigger Tier-2 terminal Manski fallback (zero-width banned!)
+    b_empty_u = compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=a,
+        y_raw=y,
+        X_ctx=X,
+        unsupported_mask_arm0=np.zeros(n, dtype=bool),
+        unsupported_mask_arm1=np.zeros(n, dtype=bool),
+        positivity_failed=True,
+        seed=19,
+    )
+    lo_e, hi_e = b_empty_u["stratified_ate_bound"]
+    assert hi_e > lo_e + 1e-6, f"All-fold empty U zero-width collapse not prevented: [{lo_e}, {hi_e}]"
+    assert b_empty_u["degenerate_fallback"] is True
+    assert b_empty_u["certified_assumption_free"] is True
+
+    # Heterogeneous RMST conditional horizon inside U_1: half censored at t=0.25, half at t=0.75
+    n_r = 240
+    Xr = rng.standard_normal((n_r, 2))
+    ar = rng.binomial(1, 0.5, size=n_r).astype(np.int64)
+    # Arm 0 fully observed to H=1; Arm 1 censored early when Xr[:,0] > 0 (sub-cell 1 at 0.25, sub-cell 2 at 0.70)
+    t_ev = np.clip(rng.exponential(0.9, size=n_r), 0.02, 1.0)
+    c_lim = np.where(
+        (ar == 1) & (Xr[:, 0] > 0.0),
+        np.where(Xr[:, 1] > 0.0, 0.25, 0.70),
+        1.0,
+    )
+    t_obs = np.minimum(t_ev, c_lim)
+    ev_obs = ((t_ev <= c_lim) & (t_obs < 1.0)).astype(np.int8)
+    u1_r = Xr[:, 0] > 0.0
+    b_r = compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=ar,
+        y_raw=t_obs * 365.0,
+        t_norm_ctx=t_obs,
+        ev_ctx=ev_obs,
+        horizon=365.0,
+        X_ctx=Xr,
+        unsupported_mask_arm0=np.zeros(n_r, dtype=bool),
+        unsupported_mask_arm1=u1_r,
+        positivity_failed=False,
+        seed=23,
+    )
+    r_lo, r_hi = b_r["stratified_ate_bound"]
+    m_lo, m_hi = b_r["manski_ate_bound"]
+    ci_lo, ci_hi = b_r["stratified_ate_ci_bound"]
+    s_lo, s_hi = b_r["identified_set_ci_bound"]
+    assert -365.0 <= s_lo <= ci_lo <= r_lo < r_hi <= ci_hi <= s_hi <= 365.0
+    assert (r_hi - r_lo) < (m_hi - m_lo)
+
+
+def test_m1d_p0_c07_uniform_finite_sample_manski_ci_binary_and_rmst():
+    """Verify Astra Audit #1c P0-C07: exact uniform >= 0.95 scalar & simultaneous coverage across full p."""
+    from scipy.stats import binom
+
+    ps = np.unique(np.concatenate([np.linspace(0.0, 1.0, 401), [0.47, 0.50, 0.95, 0.95641, 0.99]]))
+    for n in (12, 18, 19, 36, 100):
+        ks = np.arange(n + 1)
+        # Precompute binary & Astra RMST {0.001, 1.0} intervals for each k = 0..n
+        b_l_sc, b_u_sc, b_l_sim, b_u_sim = [], [], [], []
+        r_l_sc, r_u_sc, r_l_sim, r_u_sim = [], [], [], []
+        for k in ks:
+            a = np.array([1] * int(k) + [0] * int(n - k), dtype=np.int64)
+            bb = compute_stratified_identification_bounds(
+                outcome_type="binary", a_int=a, y_raw=np.zeros(n),
+                abstention_reasons=["insufficient_sample_size"],
+            )
+            b_l_sc.append(bb["manski_ate_ci_bound"][0])
+            b_u_sc.append(bb["manski_ate_ci_bound"][1])
+            b_l_sim.append(bb["identified_set_ci_bound"][0])
+            b_u_sim.append(bb["identified_set_ci_bound"][1])
+
+            br = compute_stratified_identification_bounds(
+                outcome_type="rmst", a_int=a, y_raw=np.full(n, 0.001),
+                t_norm_ctx=np.full(n, 0.001), ev_ctx=np.ones(n, dtype=np.int8), horizon=1.0,
+                abstention_reasons=["insufficient_sample_size"],
+            )
+            r_l_sc.append(br["manski_ate_ci_bound"][0])
+            r_u_sc.append(br["manski_ate_ci_bound"][1])
+            r_l_sim.append(br["identified_set_ci_bound"][0])
+            r_u_sim.append(br["identified_set_ci_bound"][1])
+
+        b_l_sc = np.asarray(b_l_sc); b_u_sc = np.asarray(b_u_sc)
+        b_l_sim = np.asarray(b_l_sim); b_u_sim = np.asarray(b_u_sim)
+        r_l_sc = np.asarray(r_l_sc); r_u_sc = np.asarray(r_u_sc)
+        r_l_sim = np.asarray(r_l_sim); r_u_sim = np.asarray(r_u_sim)
+
+        for p in ps:
+            pmf = binom.pmf(ks, n, float(p))
+            # Binary: theta = 1-p, L* = -p, U* = 1-p
+            cov_b_sc = float(np.sum(pmf[(b_l_sc <= 1.0 - p + 1e-14) & (b_u_sc >= 1.0 - p - 1e-14)]))
+            cov_b_sim = float(np.sum(pmf[(b_l_sim <= -p + 1e-14) & (b_u_sim >= 1.0 - p - 1e-14)]))
+            assert cov_b_sc >= 0.95 - 1e-12, f"Binary scalar undercoverage n={n}, p={p}: {cov_b_sc:.6f}"
+            assert cov_b_sim >= 0.95 - 1e-12, f"Binary sim undercoverage n={n}, p={p}: {cov_b_sim:.6f}"
+            # Astra RMST {0.001, 1.0}: theta = 0.999*(1-p), L* = -0.001-0.998*p, U* = 0.999-0.998*p
+            th_r = 0.999 * (1.0 - p)
+            ls_r = -0.001 - 0.998 * p
+            us_r = 0.999 - 0.998 * p
+            cov_r_sc = float(np.sum(pmf[(r_l_sc <= th_r + 1e-14) & (r_u_sc >= th_r - 1e-14)]))
+            cov_r_sim = float(np.sum(pmf[(r_l_sim <= ls_r + 1e-14) & (r_u_sim >= us_r - 1e-14)]))
+            assert cov_r_sc >= 0.95 - 1e-12, f"RMST scalar undercoverage n={n}, p={p}: {cov_r_sc:.6f}"
+            assert cov_r_sim >= 0.95 - 1e-12, f"RMST sim undercoverage n={n}, p={p}: {cov_r_sim:.6f}"
+
+
+def test_m1d_p1_c02_astra_disjoint_correlated_blocks_and_bit_exact_swap():
+    """Verify Astra Audit #1c P1-C02: 5-IV vs 24-prog (n=68, p=216) calibrated <= ~5% & bit-exact swap."""
+    rng = np.random.default_rng(112)
+    n, p = 68, 216
+    rej = 0
+    n_sim = 60
+    for s in range(n_sim):
+        z1 = rng.standard_normal(n)
+        z2 = rng.standard_normal(n)
+        X = rng.standard_normal((n, p))
+        X[:, :5] = z1[:, None] + 0.15 * rng.standard_normal((n, 5))
+        X[:, 5:29] = z2[:, None] + 0.15 * rng.standard_normal((n, 24))
+        a = (rng.random(n) < expit(5.0 * np.mean(X[:, :5], axis=1))).astype(np.int64)
+        y = np.mean(X[:, 5:29], axis=1) + 0.1 * rng.standard_normal(n)
+        if min(int(np.sum(a == 0)), int(np.sum(a == 1))) < 5:
+            continue
+        sh = compute_shape_diagnostics(X, a, y, outcome_type="continuous")
+        if sh["global_shared_conf_p"] is not None and sh["global_shared_conf_p"] < 0.025:
+            rej += 1
+        if s == 0:
+            # Verify bit-exact invariance under A <-> 1-A, negative affine Y, row & col perm
+            pr = rng.permutation(n)
+            pc = rng.permutation(p)
+            sh_sw = compute_shape_diagnostics(X[pr][:, pc], 1 - a[pr], -3.7 * y[pr] + 11.2, outcome_type="continuous")
+            assert abs(sh["global_shared_conf_p"] - sh_sw["global_shared_conf_p"]) == 0.0
+    # Nominal 0.025 -> at 60 reps, expected ~1.5 (old cosine test rejected ~16/60 = 26%!)
+    assert rej <= 5, f"Astra P1-C02 counterexample FPR too high: {rej}/{n_sim}"
+
+

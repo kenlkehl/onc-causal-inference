@@ -447,10 +447,9 @@ class CausalPrediction:
         *,
         horizon: float | None = None,
     ) -> None:
+        abstained = bool(isinstance(self.extra, Mapping) and self.extra.get("abstained"))
         withheld = bool(
-            isinstance(self.extra, Mapping)
-            and self.extra.get("abstained")
-            and self.extra.get("point_estimate_withheld")
+            abstained and self.extra.get("point_estimate_withheld")
         )
         for name in ("mu0", "mu1", "cate"):
             arr = getattr(self, name)
@@ -500,49 +499,158 @@ class CausalPrediction:
         if isinstance(self.extra, Mapping):
             ib = self.extra.get("identification_bounds")
             if isinstance(ib, Mapping):
-                def _check_pair(pair_val: Any, label: str, *, is_ate: bool) -> tuple[float, float]:
-                    if not isinstance(pair_val, (list, tuple)) or len(pair_val) != 2:
-                        raise ValueError(f"{label} must be a 2-element [lo, hi] bound, got {pair_val!r}")
-                    lo_v, hi_v = float(pair_val[0]), float(pair_val[1])
-                    if not (math.isfinite(lo_v) and math.isfinite(hi_v)):
-                        raise ValueError(f"{label} contains non-finite bound: [{lo_v}, {hi_v}]")
-                    if lo_v > hi_v + 1e-12:
-                        raise ValueError(f"{label} reversed: lo={lo_v} > hi={hi_v}")
-                    if outcome_type == "binary":
-                        r_lo = -1.0 - 1e-6 if is_ate else -1e-6
-                        r_hi = 1.0 + 1e-6
-                        if lo_v < r_lo or hi_v > r_hi:
-                            raise ValueError(f"Binary {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
-                    elif outcome_type == "rmst" and horizon is not None:
-                        h_f = float(horizon)
-                        r_lo = (-h_f if is_ate else 0.0) - 1e-6 * h_f
-                        r_hi = h_f * (1.0 + 1e-6)
-                        if lo_v < r_lo or hi_v > r_hi:
-                            raise ValueError(f"RMST {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
-                    return lo_v, hi_v
+                h_ref = 1.0 if outcome_type == "binary" else (float(horizon) if (outcome_type == "rmst" and horizon is not None) else 1.0)
+                if outcome_type == "continuous":
+                    # Section 2.5 item 3: Continuous outcomes MUST NOT emit fabricated bounded ATE intervals
+                    for k_forb in (
+                        "manski_ate_bound",
+                        "manski_ate_ci_bound",
+                        "stratified_ate_bound",
+                        "stratified_ate_ci_bound",
+                        "identified_set_ci_bound",
+                        "ate_bound_low",
+                        "ate_bound_high",
+                    ):
+                        if ib.get(k_forb) is not None:
+                            raise ValueError(
+                                f"Continuous outcome must withhold identification_bounds.{k_forb}"
+                            )
+                else:
+                    def _check_pair(pair_val: Any, label: str, *, is_ate: bool) -> tuple[float, float]:
+                        if not isinstance(pair_val, (list, tuple)) or len(pair_val) != 2:
+                            raise ValueError(f"{label} must be a 2-element [lo, hi] bound, got {pair_val!r}")
+                        lo_v, hi_v = float(pair_val[0]), float(pair_val[1])
+                        if not (math.isfinite(lo_v) and math.isfinite(hi_v)):
+                            raise ValueError(f"{label} contains non-finite bound: [{lo_v}, {hi_v}]")
+                        if lo_v > hi_v + 1e-12:
+                            raise ValueError(f"{label} reversed: lo={lo_v} > hi={hi_v}")
+                        if outcome_type == "binary":
+                            r_lo = -1.0 - 1e-6 if is_ate else -1e-6
+                            r_hi = 1.0 + 1e-6
+                            if lo_v < r_lo or hi_v > r_hi:
+                                raise ValueError(f"Binary {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
+                        elif outcome_type == "rmst" and horizon is not None:
+                            h_f = float(horizon)
+                            r_lo = (-h_f if is_ate else 0.0) - 1e-6 * h_f
+                            r_hi = h_f * (1.0 + 1e-6)
+                            if lo_v < r_lo or hi_v > r_hi:
+                                raise ValueError(f"RMST {label} out of [{r_lo}, {r_hi}]: [{lo_v}, {hi_v}]")
+                        return lo_v, hi_v
 
-                for k_ate in ("manski_ate_bound", "exact_cell_standardized_sensitivity_bound"):
-                    if ib.get(k_ate) is not None:
-                        _check_pair(ib[k_ate], f"identification_bounds.{k_ate}", is_ate=True)
-                for k_arm in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
-                    if ib.get(k_arm) is not None:
-                        _check_pair(ib[k_arm], f"identification_bounds.{k_arm}", is_ate=False)
-                ib_lo = ib.get("ate_bound_low")
-                ib_hi = ib.get("ate_bound_high")
-                if (ib_lo is None) != (ib_hi is None):
-                    raise ValueError("identification_bounds ate_bound_low/high must both be None or both set")
-                if ib_lo is not None and ib_hi is not None:
-                    _check_pair((ib_lo, ib_hi), "identification_bounds.ate_bound", is_ate=True)
-                # Top-level duplicated fields must match identification_bounds when both are set
-                if self.extra.get("manski_ate_bound") is not None and ib.get("manski_ate_bound") is not None:
-                    t_lo, t_hi = _check_pair(self.extra["manski_ate_bound"], "extra.manski_ate_bound", is_ate=True)
-                    i_lo, i_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
-                    if abs(t_lo - i_lo) > 1e-9 or abs(t_hi - i_hi) > 1e-9:
-                        raise ValueError("extra.manski_ate_bound inconsistent with identification_bounds.manski_ate_bound")
-                for k_dup in ("ate_bound_low", "ate_bound_high"):
-                    if self.extra.get(k_dup) is not None and ib.get(k_dup) is not None:
-                        if abs(float(self.extra[k_dup]) - float(ib[k_dup])) > 1e-9:
-                            raise ValueError(f"extra.{k_dup} inconsistent with identification_bounds.{k_dup}")
+                    for k_ate in (
+                        "manski_ate_bound",
+                        "manski_ate_ci_bound",
+                        "stratified_ate_bound",
+                        "stratified_ate_ci_bound",
+                        "identified_set_ci_bound",
+                        "exact_cell_standardized_sensitivity_bound",
+                    ):
+                        if ib.get(k_ate) is not None:
+                            _check_pair(ib[k_ate], f"identification_bounds.{k_ate}", is_ate=True)
+                    # Nesting checks: ci_lo <= plug_lo <= plug_hi <= ci_hi (P1-C07 / §2.5)
+                    for k_plug, k_ci in (
+                        ("manski_ate_bound", "manski_ate_ci_bound"),
+                        ("stratified_ate_bound", "stratified_ate_ci_bound"),
+                        ("stratified_ate_bound", "identified_set_ci_bound"),
+                        ("stratified_ate_ci_bound", "identified_set_ci_bound"),
+                    ):
+                        if ib.get(k_plug) is not None and ib.get(k_ci) is not None:
+                            p_lo, p_hi = float(ib[k_plug][0]), float(ib[k_plug][1])
+                            c_lo, c_hi = float(ib[k_ci][0]), float(ib[k_ci][1])
+                            if c_lo > p_lo + 1e-9 or c_hi < p_hi - 1e-9:
+                                raise ValueError(
+                                    f"identification_bounds.{k_ci} [{c_lo}, {c_hi}] does not nest "
+                                    f"{k_plug} [{p_lo}, {p_hi}]"
+                                )
+                    # Regime A (stratified_ate_bound is None): check identified_set_ci_bound against manski_ate_bound
+                    if (
+                        ib.get("stratified_ate_bound") is None
+                        and ib.get("manski_ate_bound") is not None
+                        and ib.get("identified_set_ci_bound") is not None
+                    ):
+                        m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
+                        s_lo, s_hi = float(ib["identified_set_ci_bound"][0]), float(ib["identified_set_ci_bound"][1])
+                        if s_lo > m_lo + 1e-9 or s_hi < m_hi - 1e-9:
+                            raise ValueError(
+                                f"identification_bounds.identified_set_ci_bound [{s_lo}, {s_hi}] does not nest "
+                                f"manski_ate_bound [{m_lo}, {m_hi}]"
+                            )
+                    for k_arm in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
+                        if ib.get(k_arm) is not None:
+                            _check_pair(ib[k_arm], f"identification_bounds.{k_arm}", is_ate=False)
+                    ib_lo = ib.get("ate_bound_low")
+                    ib_hi = ib.get("ate_bound_high")
+                    if (ib_lo is None) != (ib_hi is None):
+                        raise ValueError("identification_bounds ate_bound_low/high must both be None or both set")
+                    if ib_lo is not None and ib_hi is not None:
+                        _check_pair((ib_lo, ib_hi), "identification_bounds.ate_bound", is_ate=True)
+                        if abstained and float(ib_hi) <= float(ib_lo) + 1e-12 * h_ref:
+                            raise ValueError(
+                                f"Abstained bounded study has degenerate zero-width ATE bound [{ib_lo}, {ib_hi}]"
+                            )
+                        if ib.get("stratified_ate_bound") is not None:
+                            s_lo, s_hi = float(ib["stratified_ate_bound"][0]), float(ib["stratified_ate_bound"][1])
+                            if abs(float(ib_lo) - s_lo) > 1e-9 or abs(float(ib_hi) - s_hi) > 1e-9:
+                                raise ValueError(
+                                    "identification_bounds.ate_bound_low/high inconsistent with stratified_ate_bound"
+                                )
+                        elif ib.get("manski_ate_bound") is not None:
+                            m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
+                            if abs(float(ib_lo) - m_lo) > 1e-9 or abs(float(ib_hi) - m_hi) > 1e-9:
+                                raise ValueError(
+                                    "identification_bounds.ate_bound_low/high inconsistent with manski_ate_bound"
+                                )
+                    # Width consistency checks (§2.5 item 3)
+                    if ib.get("bound_width_manski") is not None and ib.get("manski_ate_bound") is not None:
+                        w_m = float(ib["manski_ate_bound"][1]) - float(ib["manski_ate_bound"][0])
+                        if abs(float(ib["bound_width_manski"]) - w_m) > 1e-9:
+                            raise ValueError("identification_bounds.bound_width_manski inconsistent with manski_ate_bound")
+                    if ib.get("bound_width_stratified") is not None and ib.get("stratified_ate_bound") is not None:
+                        w_s = float(ib["stratified_ate_bound"][1]) - float(ib["stratified_ate_bound"][0])
+                        if abs(float(ib["bound_width_stratified"]) - w_s) > 1e-9:
+                            raise ValueError("identification_bounds.bound_width_stratified inconsistent with stratified_ate_bound")
+                    # Top-level duplicated fields must match identification_bounds when both are set
+                    if self.extra.get("manski_ate_bound") is not None and ib.get("manski_ate_bound") is not None:
+                        t_lo, t_hi = _check_pair(self.extra["manski_ate_bound"], "extra.manski_ate_bound", is_ate=True)
+                        i_lo, i_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
+                        if abs(t_lo - i_lo) > 1e-9 or abs(t_hi - i_hi) > 1e-9:
+                            raise ValueError("extra.manski_ate_bound inconsistent with identification_bounds.manski_ate_bound")
+                    for k_dup in ("ate_bound_low", "ate_bound_high"):
+                        if self.extra.get(k_dup) is not None and ib.get(k_dup) is not None:
+                            if abs(float(self.extra[k_dup]) - float(ib[k_dup])) > 1e-9:
+                                raise ValueError(f"extra.{k_dup} inconsistent with identification_bounds.{k_dup}")
+            q_sup = self.extra.get("query_structural_supported")
+            if q_sup is not None:
+                if not isinstance(q_sup, (list, tuple)) or len(q_sup) != n_q or not all(isinstance(v, bool) for v in q_sup):
+                    raise ValueError(
+                        f"extra.query_structural_supported must be a list of {n_q} bools"
+                    )
+            # Capture-state shift query mask checks (§2.5 item 1)
+            css = self.extra.get("capture_state_shift")
+            if isinstance(css, Mapping):
+                for mk in ("unseen_modality_capture_query_mask", "unseen_joint_pattern_query_mask"):
+                    mv = css.get(mk)
+                    if mv is not None:
+                        if not isinstance(mv, (list, tuple)) or len(mv) != n_q or not all(isinstance(v, bool) for v in mv):
+                            raise ValueError(f"capture_state_shift.{mk} must be a list of {n_q} bools")
+            # Feasibility cross-field consistency (§2.5 item 2)
+            feas = self.extra.get("feasibility")
+            if isinstance(feas, Mapping):
+                if "ate_abstained" in feas and bool(feas["ate_abstained"]) != bool(abstained):
+                    raise ValueError("feasibility.ate_abstained inconsistent with extra.abstained")
+                if "ate_feasible" in feas and bool(feas["ate_feasible"]) == bool(abstained):
+                    raise ValueError("feasibility.ate_feasible inconsistent with extra.abstained")
+                if abstained:
+                    if "cate_abstained" in self.extra and not bool(self.extra["cate_abstained"]):
+                        raise ValueError("extra.abstained=True requires extra.cate_abstained=True")
+                    if "ate_abstention_reasons" in feas and len(feas["ate_abstention_reasons"]) < 1:
+                        raise ValueError("extra.abstained=True requires >= 1 ate_abstention_reasons")
+                emp_st = feas.get("empirical_support_status")
+                if emp_st is not None:
+                    if (emp_st == "supported_point_identified") != (not bool(abstained)):
+                        raise ValueError(
+                            f"feasibility.empirical_support_status={emp_st!r} inconsistent with abstained={abstained}"
+                        )
         if self.propensity_q is not None:
             if self.propensity_q.shape != (n_q,) or not np.all(np.isfinite(self.propensity_q)):
                 raise ValueError("propensity_q invalid shape or non-finite")
