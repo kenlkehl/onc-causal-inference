@@ -4360,13 +4360,22 @@ def _direct_support_codes(
         q_codes = np.full(query.size, -1, dtype=np.int8)
         near_codes = np.full(query.size, -1, dtype=np.int8)
         # Exact matches always win. For floating queries allow a few units
-        # of roundoff at an isolated nonzero level. No absolute tolerance
-        # around zero, merging of fitted levels, or rounding of integers.
+        # of roundoff at an isolated level (scaled by minimum nonzero level
+        # magnitude around zero). No merging of fitted levels or rounding of
+        # integers.
         floating = query.dtype.kind == "f"
+        zero_sep: Any = 0.0
+        zero_tol: Any = 0.0
         if floating:
             q_work = query.astype(np.result_type(query.dtype, levels.dtype, np.float64), copy=False)
             eps = np.finfo(query.dtype).eps
             tol = 4.0 * eps if query.dtype == levels.dtype else min(4.0 * eps, 1e-12)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                levels_f = levels.astype(q_work.dtype, copy=False)
+                nz = np.abs(levels_f[np.isfinite(levels_f) & (levels_f != 0)])
+                if nz.size:
+                    zero_sep = nz.min()
+                    zero_tol = min(q_work.dtype.type(tol) * zero_sep, q_work.dtype.type(1e-12))
         for i, val in enumerate(levels):
             if np.isnan(val):
                 q_codes[np.isnan(query)] = i
@@ -4388,13 +4397,19 @@ def _direct_support_codes(
                     continue
                 val = converted
             q_codes[query == val] = i
-            if floating and val != 0:
+            if floating:
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     center = q_work.dtype.type(val)
                     delta = np.abs(q_work - center)
-                    near = (delta <= tol * np.abs(center)) & (delta < 0.5)
-                # A second possible level makes a non-exact match ambiguous.
-                near_codes[near] = np.where(near_codes[near] == -1, i, -2)
+                    if val != 0:
+                        near = (delta <= tol * np.abs(center)) & (delta < 0.5)
+                    elif zero_tol > 0:
+                        near = (delta <= zero_tol) & (delta < q_work.dtype.type(0.5) * zero_sep)
+                    else:
+                        near = None
+                if near is not None:
+                    # A second possible level makes a non-exact match ambiguous.
+                    near_codes[near] = np.where(near_codes[near] == -1, i, -2)
         fill = (q_codes < 0) & (near_codes >= 0)
         q_codes[fill] = near_codes[fill]
     return codes.astype(np.int8), q_codes
@@ -4848,9 +4863,10 @@ def _check_conditional_rmst_support_and_bounds(
                     n_risk_l == 0
                     and n_cens_l == n_ef_l
                     and n_ef_l >= 6
+                    and g_l < max(2.5 * g_min_threshold, 0.08)
                     and t_max_l < 0.98 * H
                     and tail_width_l >= 0.02 * H
-                    and (n_ef_l >= 10 or p_bonf < 0.01 or p_cens_fish_bonf < 0.01)
+                    and (p_bonf < 0.01 or p_cens_fish_bonf < 0.01)
                 )
             else:
                 p_g_floor_dir = float(max(1, n_strata_tested)) * float(
@@ -4932,10 +4948,10 @@ def _check_conditional_rmst_support_and_bounds(
                     )
                     if p_g_floor_bonf >= 0.05:
                         return
-                    if g_l >= max(2.5 * g_min_threshold, 0.08):
-                        return
+                if not is_prespec_stratum and g_l >= max(2.5 * g_min_threshold, 0.08):
+                    return
             worst_leaf_g[f"arm{arm_v}"] = min(worst_leaf_g[f"arm{arm_v}"], float(g_l))
-            risk_exhausted = bool(n_risk_l == 0 and (is_fixed_stratum or g_l < max(2.5 * g_min_threshold, 0.08)))
+            risk_exhausted = bool(n_risk_l == 0 and (is_prespec_stratum or g_l < max(2.5 * g_min_threshold, 0.08)))
             if admin_wall_hit or g_l < g_min_threshold or risk_exhausted:
                 conditional_failed = True
                 union_tail_by_row[arm_v][full_m_bool] = np.maximum(
@@ -10580,6 +10596,7 @@ def _fit_outer_fold_universe(
     encounter_inner: NestedEncounters | None = None,
     wide_inner: WideScreen | None = None,
     full_manual_va: np.ndarray | None = None,
+    use_cross_modal_riesz: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -11276,6 +11293,7 @@ def _fit_outer_fold_universe(
             e_arm_mj_by_fold=e_mj_arm1,
             eta_clip_by_fold=eta_mj_by_fold or None,
             sub_calibration=sub_calibration or None,
+            include_cross_modal_interactions=use_cross_modal_riesz,
         )
         alpha0_va_k, alpha0_in_k, riesz_w0_k, riesz_ess0_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
@@ -11294,6 +11312,7 @@ def _fit_outer_fold_universe(
             e_arm_mj_by_fold=e_mj_arm0,
             eta_clip_by_fold=eta_mj_by_fold or None,
             sub_calibration={k: cal.opposite() for k, cal in sub_calibration.items()} or None,
+            include_cross_modal_interactions=use_cross_modal_riesz,
         )
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
@@ -13592,6 +13611,7 @@ class _OutsideInCausalPipelineBase:
         encounters = EncounterSplits(
             getattr(self, "encounter_mode", "off"), study.histories_ctx, study.histories_q,
             study.n_ctx, study.n_q,
+            rich=bool(getattr(self, "encounter_rich_features", False)),
         )
         if getattr(self, "_implicit_encounter_mode", False) and study.has_encounter_feed:
             warnings.warn(
@@ -13609,6 +13629,8 @@ class _OutsideInCausalPipelineBase:
         )
         if self._v35_enhanced:
             extra = {**result.extra, "encounters": encounters.report()}
+            if getattr(self, "encounter_mode", "off") != "off":
+                extra["unseen_encounter_feed_query_mask"] = encounters.unseen_query_feed_mask().tolist()
             if screening is not None:
                 extra["wide_screen"] = screening
             return replace(result, extra=extra)
@@ -13804,7 +13826,13 @@ class _OutsideInCausalPipelineBase:
                 from oci.swarm_pipeline.followup_support import screen_followup_support
 
                 followup_screen = screen_followup_support(
-                    study_feat, a_int, t_norm_ctx, ev_ctx, folds=folds
+                    study_feat,
+                    a_int,
+                    t_norm_ctx,
+                    ev_ctx,
+                    folds=folds,
+                    encounter_mode=self.encounter_mode,
+                    encounter_rich=bool(getattr(self, "encounter_rich_features", False)),
                 )
             support_diag = _check_conditional_rmst_support_and_bounds(
                 Z_support_ctx,
@@ -14122,6 +14150,7 @@ class _OutsideInCausalPipelineBase:
                     "encounter_inner": encounter_inner,
                     "wide_inner": wide_inner,
                     "full_manual_va": full_manual_va,
+                    "use_cross_modal_riesz": bool(getattr(self, "use_cross_modal_riesz", False)),
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
                     "mil_inner_bundles": mil_inner_k,
@@ -16166,7 +16195,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_phrase_transport: bool = False,
         use_followup_support: bool = False,
         encounter_mode: EncounterMode | None = None,
+        encounter_rich_features: bool = False,
         use_wide_screen: bool = False,
+        use_cross_modal_riesz: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -16176,7 +16207,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         if exclude_cadence and encounter_mode != "off":
             raise ValueError("Active encounter_mode includes timing and conflicts with exclude_cadence")
         self.encounter_mode = encounter_mode
+        self.encounter_rich_features = bool(encounter_rich_features)
         self.use_wide_screen = bool(use_wide_screen)
+        self.use_cross_modal_riesz = bool(use_cross_modal_riesz)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"

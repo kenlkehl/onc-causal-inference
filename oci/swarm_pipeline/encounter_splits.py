@@ -21,6 +21,15 @@ from .encounter_features import (
 from .schema import PatientHistory
 
 Histories = tuple[PatientHistory, ...]
+_FEED_STATES = ("missing", "empty", "populated")
+
+
+def _feed_state(history: PatientHistory | None) -> str:
+    if history is None or history.encounters is None:
+        return "missing"
+    if history.encounters == ():
+        return "empty"
+    return "populated"
 
 
 def _counts(histories: Sequence[PatientHistory] | None, n: int) -> dict[str, int]:
@@ -49,6 +58,18 @@ def _take(histories: Histories, indices: np.ndarray) -> Histories:
     return tuple(histories[i] for i in indices)
 
 
+def _fit(
+    train: Histories,
+    mode: EncounterMode,
+    *,
+    rich: bool = False,
+    max_terms: int | None = None,
+) -> EncounterFeatureMap:
+    if not rich and max_terms is None:
+        return fit_encounter_features(train, mode=mode)
+    return fit_encounter_features(train, mode=mode, rich=rich, max_terms=max_terms)
+
+
 @dataclass(frozen=True)
 class View:
     names: tuple[str, ...]
@@ -62,9 +83,18 @@ class View:
 class NestedEncounters:
     """Memoize a map only for an identical, ordered training index vector."""
 
-    def __init__(self, histories: Histories, mode: EncounterMode) -> None:
+    def __init__(
+        self,
+        histories: Histories,
+        mode: EncounterMode,
+        *,
+        rich: bool = False,
+        max_terms: int | None = None,
+    ) -> None:
         self.histories = histories
         self.mode = mode
+        self.rich = rich
+        self.max_terms = max_terms
         self._cache: dict[tuple[int, ...], tuple[EncounterFeatureMap, View]] = {}
         self._evaluation: dict[tuple[tuple[int, ...], tuple[int, ...]], View] = {}
 
@@ -89,7 +119,12 @@ class NestedEncounters:
                 raise ValueError("Encounter subset outside outer training fold")
             if key not in self._cache:
                 train = _take(self.histories, rows)
-                model = fit_encounter_features(train, mode=self.mode)
+                model = _fit(
+                    train,
+                    self.mode,
+                    rich=self.rich,
+                    max_terms=self.max_terms,
+                )
                 self._cache[key] = model, View.transform(model, train)
             model = self._cache[key][0]
             self._evaluation[key, ev] = View.transform(
@@ -108,10 +143,29 @@ class EncounterSplits:
         query: Histories | None,
         n: int,
         n_q: int,
+        *,
+        rich: bool = False,
+        max_terms: int | None = None,
     ) -> None:
+        if not isinstance(rich, bool):
+            raise ValueError(f"rich must be a bool, got {rich!r}")
+        if max_terms is not None and (
+            isinstance(max_terms, bool)
+            or not isinstance(max_terms, int)
+            or max_terms < 1
+        ):
+            raise ValueError(
+                f"max_terms must be a positive int or None, got {max_terms!r}"
+            )
         self.mode = mode
+        self.rich = rich
+        self.max_terms = max_terms
         self.ctx = _extract(context) if mode != "off" else ()
         self.query = _extract(query) if mode != "off" else ()
+        qs = query or ()
+        self._query_states: tuple[str, ...] = tuple(
+            _feed_state(qs[i] if i < len(qs) else None) for i in range(n_q)
+        )
         self.available = any(h.encounters is not None for h in self.ctx)
         self.support: tuple[np.ndarray, np.ndarray] | None = None
         self.diagnostics: tuple[View, View] | None = None
@@ -123,10 +177,31 @@ class EncounterSplits:
             "folds": [],
         }
 
+    def unseen_query_feed_states(self) -> dict[str, int]:
+        """Query capture states present in query that had zero count in context."""
+        ctx_counts = self.trace["context"]
+        q_counts = self.trace["query"]
+        return {
+            state: int(q_counts[state])
+            for state in _FEED_STATES
+            if ctx_counts[state] == 0 and q_counts[state] > 0
+        }
+
+    def unseen_query_feed_mask(self) -> np.ndarray:
+        """Boolean mask of shape (n_q,) flagging queries with unseen capture state."""
+        ctx_counts = self.trace["context"]
+        unseen = frozenset(state for state in _FEED_STATES if ctx_counts[state] == 0)
+        return np.array([state in unseen for state in self._query_states], dtype=bool)
+
     def prepare_diagnostics(self) -> None:
         if not self.available:
             return
-        model = fit_encounter_features(self.ctx, mode=self.mode)
+        model = _fit(
+            self.ctx,
+            self.mode,
+            rich=self.rich,
+            max_terms=self.max_terms,
+        )
         self.trace["diagnostic_widths"] = _widths(model)
         if model.names:
             # Preserve unknowns for exact categorical support. Prediction
@@ -149,8 +224,18 @@ class EncounterSplits:
         if self.available:
             train = _take(self.ctx, tr)
             if any(h.encounters is not None for h in train):
-                model = fit_encounter_features(train, mode=self.mode)
-                local = NestedEncounters(train, self.mode)
+                model = _fit(
+                    train,
+                    self.mode,
+                    rich=self.rich,
+                    max_terms=self.max_terms,
+                )
+                local = NestedEncounters(
+                    train,
+                    self.mode,
+                    rich=self.rich,
+                    max_terms=self.max_terms,
+                )
                 views = (
                     View.transform(model, train),
                     View.transform(model, _take(self.ctx, va)),

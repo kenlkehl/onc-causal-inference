@@ -44,9 +44,12 @@ def _pilot(
     return a - expit(x @ b[1:] + b[0]), r
 
 
-def _channels(w: np.ndarray, r: np.ndarray, a: np.ndarray) -> np.ndarray:
+def _channels(
+    w: np.ndarray, r: np.ndarray, a: np.ndarray | None = None
+) -> np.ndarray:
     """Unit score directions for assignment, prognosis and differential slopes."""
-    v = np.column_stack((w, r, (a - 0.5) * r))
+    del a
+    v = np.column_stack((w, r, w * r))
     v -= v.mean(axis=0)
     # Orthogonalize the channels before adding squared score contributions.
     # Differential slopes can vanish when only one arm has response variation.
@@ -113,17 +116,31 @@ def _parents(
         hit = _joint(paired, 16.0 * max(p, len(paired)))
         keep[left[hit]] = keep[right[hit]] = True
     if len(pi) + len(squares) > max(6, math.ceil(math.sqrt(n))):
-        return np.ones(p, dtype=bool), np.empty((n, 0))
+        return np.ones(p, dtype=bool), np.zeros((n, 0))
     return keep, _unit(np.column_stack((z2[:, squares], z[:, pi] * z[:, pj])))
 
 
-def _diffuse(remaining: np.ndarray, p: int) -> bool:
+def _gram_frob_sq(x: np.ndarray) -> float:
+    """Squared Frobenius norm ||X^T X / n||_F^2 computed along the smaller axis."""
+    n, m = x.shape
+    if not m or not n:
+        return 0.0
+    gram = (x.T @ x) / n if m <= n else (x @ x.T) / n
+    return float(np.sum(gram * gram))
+
+
+def _diffuse(
+    remaining: np.ndarray, p: int, *, frob_sq: float | None = None
+) -> bool:
     """Look for many moderate scores along a common combination of channels."""
     m = len(remaining)
+    if not m:
+        return False
     limit = math.sqrt(2.0 * math.log(p))
     z = np.clip(remaining, -limit, limit)
     largest = np.linalg.eigvalsh(z.T @ z)[-1]
-    return bool(largest > m + 3.5 * math.sqrt(2.0 * m))
+    var = float(m) if frob_sq is None else max(float(m), float(frob_sq))
+    return bool(largest > m + 3.5 * math.sqrt(2.0 * var))
 
 
 def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, str]:
@@ -149,10 +166,10 @@ def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, st
         if selected.sum() > budget:
             return full, "diffuse"
 
-    if _diffuse(linear[~selected], p):
-        return full, "diffuse"
     selected |= _joint(linear**2, p)
     if selected.sum() > budget:
+        return full, "diffuse"
+    if _diffuse(linear[~selected], p, frob_sq=_gram_frob_sq(x[:, ~selected])):
         return full, "diffuse"
     if not supported or not selected.any():
         return full, "weak"
@@ -177,12 +194,26 @@ def select_columns(
     # Constants carry no information about this split. In particular a
     # missingness indicator may have no variation on a smaller complement.
     z = np.asarray(z, dtype=float)
-    varying = z.max(axis=0) > z.min(axis=0)
+    finite = np.isfinite(z)
+    if finite.all():
+        varying = z.max(axis=0) > z.min(axis=0)
+    else:
+        hi = np.where(finite, z, -np.inf).max(axis=0)
+        lo = np.where(finite, z, np.inf).min(axis=0)
+        varying = finite.any(axis=0) & (hi > lo)
     if not varying.any():
         return full, "weak"
     if varying.sum() <= narrow:
         return varying, "reduced"
     active = z if varying.all() else z[:, varying]
+    if not finite.all():
+        active = active.copy()
+        fin_act = finite if varying.all() else finite[:, varying]
+        for j in np.flatnonzero(~fin_act.all(axis=0)):
+            obs = active[fin_act[:, j], j]
+            scale = float(np.max(np.abs(obs)))
+            mean = float((obs / scale).mean()) * scale if scale > 0.0 else 0.0
+            active[~fin_act[:, j], j] = mean
     x = _unit(np.clip(_unit(active), -5.0, 5.0))
     assign = np.asarray(a, dtype=float)
     response = np.asarray(y, dtype=float).copy()

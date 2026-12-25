@@ -16,10 +16,11 @@ from scipy.optimize import minimize
 from scipy.special import expit
 from scipy.stats import hypergeom, ksone
 
+from .encounter_features import ENCOUNTER_MODES, EncounterMode, fit_encounter_features
 from .observed_variation import observed_variation
 from .phrase_factors import fit_sentence_factors, sentence_set
 from .round3_components import effective_supported_horizon, km_censor_survival_at
-from .schema import FactualStudy
+from .schema import FactualStudy, PatientHistory
 
 # Cover the interior of [0, H] at the existing 32-bin RMST resolution.
 _LANDMARKS = tuple(i / 32 for i in range(1, 32))
@@ -51,6 +52,9 @@ class _Fold:
     n_factors: int
     missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...]
     unknown_manual: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
+    enc_start: int = 0
+    n_encounters: int = 0
+    unknown_encounters: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
 
 
 def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
@@ -63,6 +67,45 @@ def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray],
         for j, mask in enumerate(patterns)
         if mask.any()
     )
+
+
+def _feed_state(history: PatientHistory) -> str:
+    if history.encounters is None:
+        return "missing"
+    return "populated" if history.encounters else "empty"
+
+
+def _match_levels(col: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """Match finite categorical levels with exact-first isolated float tolerance."""
+    codes = np.full(len(col), -1, dtype=np.int8)
+    for i, val in enumerate(levels):
+        codes[col == val] = i
+    if col.dtype.kind != "f":
+        return codes
+    eps = np.finfo(col.dtype).eps
+    tol = 4.0 * eps
+    near_codes = np.full(len(col), -1, dtype=np.int8)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        nz = np.abs(levels[levels != 0])
+        zero_sep = nz.min() if nz.size else col.dtype.type(0.0)
+        zero_tol = (
+            min(col.dtype.type(tol) * zero_sep, col.dtype.type(1e-12))
+            if zero_sep > 0
+            else col.dtype.type(0.0)
+        )
+        for i, val in enumerate(levels):
+            delta = np.abs(col - val)
+            if val != 0:
+                near = (delta <= tol * np.abs(val)) & (delta < 0.5)
+            elif zero_tol > 0:
+                near = (delta <= zero_tol) & (delta < col.dtype.type(0.5) * zero_sep)
+            else:
+                near = None
+            if near is not None:
+                near_codes[near] = np.where(near_codes[near] == -1, i, -2)
+    fill = (codes < 0) & (near_codes >= 0)
+    codes[fill] = near_codes[fill]
+    return codes
 
 
 def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
@@ -88,10 +131,10 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
         levels, first = np.unique(fitted, return_index=True)
         if len(levels) <= _MAX_LEVELS and len(levels) < len(fitted):
             levels = levels[np.argsort(first)]
-            seen = np.isin(col, levels)
-            if len(levels) == 2:
-                levels = levels[1:]
-            values = col[:, None] == levels
+            codes = _match_levels(col, levels)
+            seen = codes >= 0
+            start = 1 if len(levels) == 2 else 0
+            values = codes[:, None] == np.arange(start, len(levels), dtype=np.int8)
             mean = values[train].sum(axis=0) / len(fitted)
             block = np.where(seen[:, None], values - mean, 0.0)
         else:
@@ -106,7 +149,7 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
         blocks.append(obs[:, missing] - count[missing] / len(train))
         unknown.append(np.zeros_like(blocks[-1], dtype=bool))
     if not blocks:
-        return np.empty((len(x), 0)), np.empty((len(x), 0), dtype=bool)
+        return np.zeros((len(x), 0)), np.zeros((len(x), 0), dtype=bool)
     centered = np.column_stack(blocks)
     scale = np.sqrt(np.mean(np.square(centered[train]), axis=0))
     varying = np.isfinite(scale) & (scale > 0)
@@ -116,7 +159,17 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
     return result, np.column_stack(unknown)[:, order]
 
 
-def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
+def _make_folds(
+    study: FactualStudy,
+    folds: np.ndarray,
+    *,
+    encounter_mode: EncounterMode = "off",
+    encounter_rich: bool = False,
+) -> list[_Fold]:
+    if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
+        raise ValueError(f"Unknown encounter_mode {encounter_mode!r}")
+    if not isinstance(encounter_rich, bool):
+        raise ValueError(f"encounter_rich must be a bool, got {encounter_rich!r}")
     n, m = study.n_ctx, study.n_q
     x = (
         np.concatenate((study.X_manual_ctx, study.X_manual_q), dtype=np.float64)
@@ -125,12 +178,54 @@ def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
     )
     ctx = [sentence_set(h) for h in (study.histories_ctx or ())]
     query = [sentence_set(h) for h in (study.histories_q or ())]
+    use_enc = encounter_mode != "off" and bool(study.histories_ctx)
+    raw_ctx = tuple(study.histories_ctx) if use_enc and study.histories_ctx is not None else ()
+    raw_q = (
+        tuple(study.histories_q)
+        if use_enc and study.histories_q is not None
+        else ((PatientHistory(),) * m if use_enc else ())
+    )
     result = []
     for k in np.unique(folds):
         train = np.flatnonzero(folds != k)
         valid = np.flatnonzero(folds == k)
         z, unknown = _manual_design(x, train)
         zt, zv, zq = z[train], z[valid], z[n:]
+        enc_start = zt.shape[1]
+        n_enc = 0
+        unknown_encounters: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
+        if use_enc:
+            train_h = [raw_ctx[i] for i in train]
+            enc_map = (
+                fit_encounter_features(train_h, mode=encounter_mode, rich=True)
+                if encounter_rich
+                else fit_encounter_features(train_h, mode=encounter_mode)
+            )
+            n_enc = len(enc_map.names)
+            if n_enc:
+                et = enc_map.transform(train_h)
+                ev_feat = enc_map.transform([raw_ctx[i] for i in valid])
+                eq = enc_map.transform(raw_q)
+                train_raw = enc_map.support_values(train_h)
+                train_states_arr = [_feed_state(h) for h in train_h]
+                state_has_nan: dict[str, np.ndarray] = {}
+                for st in ("missing", "empty", "populated"):
+                    idx_st = [idx for idx, s_val in enumerate(train_states_arr) if s_val == st]
+                    if idx_st:
+                        state_has_nan[st] = np.isnan(train_raw[idx_st]).any(axis=0)
+                q_raw = enc_map.support_values(raw_q)
+                enc_unknown = np.zeros(q_raw.shape, dtype=bool)
+                for qi, hq in enumerate(raw_q):
+                    st = _feed_state(hq)
+                    if st not in state_has_nan:
+                        enc_unknown[qi, :] = True
+                    else:
+                        enc_unknown[qi, :] = np.isnan(q_raw[qi]) & (~state_has_nan[st])
+                eq = np.where(enc_unknown, 0.0, eq)
+                zt = np.column_stack((zt, et))
+                zv = np.column_stack((zv, ev_feat))
+                zq = np.column_stack((zq, eq))
+                unknown_encounters = _missing_groups(enc_unknown)
         missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         p = 0
         if ctx:
@@ -159,6 +254,9 @@ def _make_folds(study: FactualStudy, folds: np.ndarray) -> list[_Fold]:
                 p,
                 missing_groups,
                 _missing_groups(unknown[n:]),
+                enc_start,
+                n_enc,
+                unknown_encounters,
             )
         )
     return result
@@ -214,6 +312,12 @@ def _scores(
         for missing, rows in f.unknown_manual:
             d = len(missing)
             contributions = f.x_train[:, :d] @ (b[1 : d + 1] * missing)
+            lo[rows] += min(0.0, float(contributions.min()))
+            hi[rows] += max(0.0, float(contributions.max()))
+        for missing, rows in f.unknown_encounters:
+            s = f.enc_start
+            e = s + f.n_encounters
+            contributions = f.x_train[:, s:e] @ (b[1 + s : 1 + e] * missing)
             lo[rows] += min(0.0, float(contributions.min()))
             hi[rows] += max(0.0, float(contributions.max()))
         for missing, rows in f.missing_groups:
@@ -320,8 +424,14 @@ def screen_followup_support(
     event: np.ndarray,
     *,
     folds: np.ndarray,
+    encounter_mode: EncounterMode = "off",
+    encounter_rich: bool = False,
 ) -> FollowupScreen:
     """Supplement the standard V3.5 checks. Use only validated RMST inputs."""
+    if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
+        raise ValueError(f"Unknown encounter_mode {encounter_mode!r}")
+    if not isinstance(encounter_rich, bool):
+        raise ValueError(f"encounter_rich must be a bool, got {encounter_rich!r}")
     h = float(study.rmst_horizon)
     t = np.clip(t_norm, 0.0, 1.0)
     t[t >= 1.0 - 1e-12] = 1.0
@@ -359,17 +469,25 @@ def screen_followup_support(
     if censored.sum() < _MIN_COUNT:
         diag["fallback_reason"] = "too_few_withdrawals"
         return result
-    data = _make_folds(study, folds)
+    data = _make_folds(
+        study, folds, encounter_mode=encounter_mode, encounter_rich=encounter_rich
+    )
     diag["phrase_axes_per_fold"] = [f.n_factors for f in data]
+    if encounter_mode != "off":
+        diag["encounter_mode"] = encounter_mode
+        diag["encounter_features_per_fold"] = [f.n_encounters for f in data]
     if not any(f.x_train.shape[1] for f in data):
         diag["fallback_reason"] = "no_varying_manual_or_phrase_features"
         return result
     unfamiliar = np.zeros_like(warning)
     partial = np.zeros_like(warning)
     unfamiliar_manual = np.zeros_like(warning)
+    unfamiliar_enc = np.zeros_like(warning)
     for f in data:
         for _, rows in f.unknown_manual:
             unfamiliar_manual[rows] = True
+        for _, rows in f.unknown_encounters:
+            unfamiliar_enc[rows] = True
         for missing, rows in f.missing_groups:
             if missing.all():
                 unfamiliar[rows] = True
@@ -378,6 +496,8 @@ def screen_followup_support(
     diag["n_queries_unfamiliar_any_fold"] = int(unfamiliar.sum())
     diag["n_queries_partial_axes_any_fold"] = int(partial.sum())
     diag["n_queries_unknown_manual_any_fold"] = int(unfamiliar_manual.sum())
+    if encounter_mode != "off":
+        diag["n_queries_unknown_encounter_any_fold"] = int(unfamiliar_enc.sum())
 
     for arm in (0, 1):
         ma = a == arm
