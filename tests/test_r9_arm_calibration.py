@@ -203,27 +203,31 @@ def test_e2e_arm_calibration_binary_continuous_rmst_invariances() -> None:
     assert float(np.max(np.abs(p_b.mu0 - p_b_sw.mu1))) < 1e-6
     assert float(np.max(np.abs(p_b.mu1 - p_b_sw.mu0))) < 1e-6
 
-    # Query-batch independence (singleton vs batch; ResMLP float32 GEMM allows ~1e-9 rounding)
+    # Query-batch independence (exact 0.0!) + M1d P1-C03 Stage-B diagnostics
+    ac_b = p_b.extra.get("arm_calibration", {})
+    assert ac_b.get("enabled") is True
+    assert isinstance(ac_b.get("stage_b_fold_dispersion"), float) and np.isfinite(ac_b["stage_b_fold_dispersion"])
+    assert isinstance(ac_b.get("stage_b_final_targeting_shift"), float) and np.isfinite(ac_b["stage_b_final_targeting_shift"])
     st_b1 = FactualStudy("r9_cal_bin", "binary", "tabular_only", A, Y_b, 1, X[:n_ctx], X[n_ctx : n_ctx + 1])
     p_b1 = est.fit_predict(st_b1, seed=0)
-    assert abs(float(p_b1.mu0[0]) - float(p_b.mu0[0])) < 1e-8
-    assert abs(float(p_b1.mu1[0]) - float(p_b.mu1[0])) < 1e-8
-    assert abs(float(p_b1.cate[0]) - float(p_b.cate[0])) < 1e-8
+    assert float(p_b1.mu0[0]) == float(p_b.mu0[0])
+    assert float(p_b1.mu1[0]) == float(p_b.mu1[0])
+    assert float(p_b1.cate[0]) == float(p_b.cate[0])
     assert float(p_b1.ate) == float(p_b.ate)
 
-    # 2. Continuous heteroskedastic: positive affine equivariance (exact) + negative sign-flip consistency
+    # 2. Continuous heteroskedastic: positive AND negative affine equivariance (exact!)
     mu0_c = 1.5 * X[:, 0] + 0.8 * X[:, 1]
     mu1_c = mu0_c + 1.0 + 1.1 * X[:, 0]
     Y_c = np.where(A == 1, mu1_c[:n_ctx], mu0_c[:n_ctx]) + rng.normal(0.0, 0.6 + 0.5 * np.abs(X[:n_ctx, 0]))
     st_c = FactualStudy("r9_cal_cont", "continuous", "tabular_only", A, Y_c, n_q, X[:n_ctx], X[n_ctx:])
     p_c = est.fit_predict(st_c, seed=0)
     p_c.validate(n_q, "continuous")
-    c_pos, d_sh = 2.5, 11.0
-    st_cp = FactualStudy("r9_cal_cont", "continuous", "tabular_only", A, c_pos * Y_c + d_sh, n_q, X[:n_ctx], X[n_ctx:])
-    p_cp = est.fit_predict(st_cp, seed=0)
-    assert abs(p_cp.ate - c_pos * p_c.ate) < 1e-6
-    assert float(np.max(np.abs(p_cp.mu0 - (c_pos * p_c.mu0 + d_sh)))) < 1e-5
-    assert float(np.max(np.abs(p_cp.mu1 - (c_pos * p_c.mu1 + d_sh)))) < 1e-5
+    for c_sc, d_sh in ((2.5, 11.0), (-2.5, 17.3)):
+        st_ca = FactualStudy("r9_cal_cont", "continuous", "tabular_only", A, c_sc * Y_c + d_sh, n_q, X[:n_ctx], X[n_ctx:])
+        p_ca = est.fit_predict(st_ca, seed=0)
+        assert abs(p_ca.ate - c_sc * p_c.ate) < 1e-6
+        assert float(np.max(np.abs(p_ca.mu0 - (c_sc * p_c.mu0 + d_sh)))) < 1e-5
+        assert float(np.max(np.abs(p_ca.mu1 - (c_sc * p_c.mu1 + d_sh)))) < 1e-5
 
     # 3. RMST: horizon-scale equivariance + swap symmetry + [0, H] range
     H1, H2 = 365.0, 730.0

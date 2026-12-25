@@ -1912,7 +1912,7 @@ def _fit_js_isis_ridge(
     coef[act2] = w2[act2] * _solve_ridge_system(Z_all[:, act2] * w2[None, act2], u_all, lam)
     pt = psi0 + (X_tr - xm[None, :]) @ coef
     pv = psi0 + (X_va - xm[None, :]) @ coef
-    pq = (psi0 + (X_q - xm[None, :]) @ coef) if X_q is not None else None
+    pq = (psi0 + _row_indep_matvec(X_q - xm[None, :], coef)) if X_q is not None else None
     return pt, pv, pq
 
 
@@ -2481,12 +2481,14 @@ def _row_indep_matmul(A: np.ndarray, B: np.ndarray, *, chunk: int = 64) -> np.nd
 
 
 def _row_indep_matvec(A: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Exact row-independent matrix-vector multiply A @ v (zero cross-row BLAS drift)."""
+    """Exact row-independent matrix-vector multiply A @ v (zero cross-row BLAS/stride drift)."""
     if A.shape[0] == 0:
         return np.zeros(0, dtype=np.float64)
     if A.shape[1] == 0:
         return np.zeros(A.shape[0], dtype=np.float64)
-    return np.sum(np.asarray(A, dtype=np.float64) * np.asarray(v, dtype=np.float64)[None, :], axis=1)
+    ac = np.ascontiguousarray(A, dtype=np.float64)
+    vc = np.ascontiguousarray(v, dtype=np.float64)
+    return np.sum(ac * vc[None, :], axis=1)
 
 
 class _ScalableNystromKernelMap:
@@ -3079,7 +3081,7 @@ def _fit_sparse_lasso_v33(
             lam_r = max(1.0 * (ws_i / max(len(idx_fit), 1)), 0.005 * ws_i)
             coef_r = _solve_ridge_system(Z_i, u_i, lam_r)
             pv = psi_i + (X_pred[:, sup] - xm_i[None, :]) @ coef_r
-            pq = (psi_i + (X_pred_q[:, sup] - xm_i[None, :]) @ coef_r) if X_pred_q is not None else None
+            pq = (psi_i + _row_indep_matvec(X_pred_q[:, sup] - xm_i[None, :], coef_r)) if X_pred_q is not None else None
             return pv, pq
         w_i = w[idx_fit]
         ws_i = max(float(np.sum(w_i)), 1e-12)
@@ -3091,7 +3093,7 @@ def _fit_sparse_lasso_v33(
             (X_fit[:, sup] - xm_i[None, :]) * sw_i[:, None], (y_tr[idx_fit] - ym_i) * sw_i, lam_r
         )
         pv = ym_i + (X_pred[:, sup] - xm_i[None, :]) @ coef_r
-        pq = (ym_i + (X_pred_q[:, sup] - xm_i[None, :]) @ coef_r) if X_pred_q is not None else None
+        pq = (ym_i + _row_indep_matvec(X_pred_q[:, sup] - xm_i[None, :], coef_r)) if X_pred_q is not None else None
         return pv, pq
 
     # Null baseline loss
@@ -3387,7 +3389,7 @@ def _mean_recenter_huber(
             pv_out = p_va + b0_d + s_v * w_d[0]
             pq_out = None
             if p_q is not None and Xa_q is not None:
-                s_q = np.maximum(b0_s + _mk_s(p_q, Xa_q) @ w_s, 0.1 * med_r)
+                s_q = np.maximum(b0_s + _row_indep_matvec(_mk_s(p_q, Xa_q), w_s), 0.1 * med_r)
                 pq_out = p_q + b0_d + s_q * w_d[0]
             return pv_out, pq_out
     return p_va + d0, (p_q + d0 if p_q is not None else None)
@@ -3401,7 +3403,7 @@ class _SmoothHuberFit:
         self.intercept_ = float(intercept)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        return np.asarray(X @ self.coef_ + self.intercept_, dtype=np.float64)
+        return _row_indep_matvec(X, self.coef_) + self.intercept_
 
 
 def _fit_huber_cv_core(
@@ -10237,7 +10239,8 @@ def _fit_cate_experts_set(
             else:
                 p0v, p1v = dina_mod.counterfactuals(dm_f.predict(Xd_va), dn_va["a"], dn_va["nu"])
                 if Xd_q is not None and dn_q is not None:
-                    p0q, p1q = dina_mod.counterfactuals(dm_f.predict(Xd_q), dn_q["a"], dn_q["nu"])
+                    d_q_lin = _row_indep_matvec(Xd_q, dm_f.coefficients) + float(dm_f.intercept)
+                    p0q, p1q = dina_mod.counterfactuals(d_q_lin, dn_q["a"], dn_q["nu"])
                     dq = p1q - p0q
                 else:
                     dq = None
@@ -15954,6 +15957,16 @@ class _OutsideInCausalPipelineBase:
                     float(np.mean(np.std(_qf1_sel, axis=0))) if _qf1_sel.size > 0 else 0.0,
                 )
             )
+            _final_shift = (
+                float(
+                    max(
+                        float(np.max(np.abs(mu0_q_out - u0_q_sel))),
+                        float(np.max(np.abs(mu1_q_out - u1_q_sel))),
+                    )
+                )
+                if len(mu0_q_out) > 0
+                else 0.0
+            )
             v31_extra["arm_calibration"] = {
                 "enabled": True,
                 "folds": [fk.arm_cal_diag for fk in fold_results],
@@ -15963,6 +15976,7 @@ class _OutsideInCausalPipelineBase:
                     else ("logit_moment" if is_bnd else "affine_moment")
                 ),
                 "stage_b_fold_dispersion": _fold_disp,
+                "stage_b_final_targeting_shift": _final_shift,
             }
         if capture_shift_diag is not None:
             v31_extra["capture_state_shift"] = capture_shift_diag
