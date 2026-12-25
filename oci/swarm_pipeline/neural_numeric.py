@@ -176,27 +176,41 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*mol\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "molar_conc", 1e3, "mmol/L"),
     # Pressure -> canonical "mmHg"
     (re.compile(rf"^\s*mm\s*Hg\b{_NO_TRAIL_DIV}", re.I), "pressure", 1.0, "mmHg"),
+    # Compound physical flow/rate/area/dose units (checked BEFORE simple volume/mass units)
+    (re.compile(rf"^\s*mL\s*/\s*min\s*/\s*1\.73\s*m(?:\^?2|\u00b2)\b{_NO_TRAIL_DIV}", re.I), "vol_rate_bsa", 1.0, "mL/min/1.73m2"),
+    (re.compile(rf"^\s*mL\s*/\s*min\b{_NO_TRAIL_DIV}", re.I), "vol_rate", 1.0, "mL/min"),
+    (re.compile(rf"^\s*L\s*/\s*min\b{_NO_TRAIL_DIV}", re.I), "vol_rate", 1e3, "mL/min"),
+    (re.compile(rf"^\s*mL\s*/\s*(?:hr|hrs|hour|hours|h)\b{_NO_TRAIL_DIV}", re.I), "vol_rate", 1.0 / 60.0, "mL/min"),
+    (re.compile(rf"^\s*kg\s*/\s*m(?:\^?2|\u00b2)\b{_NO_TRAIL_DIV}", re.I), "mass_per_area", 1.0, "kg/m2"),
+    (re.compile(rf"^\s*mg\s*/\s*m(?:\^?2|\u00b2)\b{_NO_TRAIL_DIV}", re.I), "mass_per_area", 1e-6, "kg/m2"),
+    (re.compile(rf"^\s*mg\s*/\s*kg\b{_NO_TRAIL_DIV}", re.I), "mass_per_mass", 1e-3, "g/kg"),
     # Rate -> canonical "/min"
-    (re.compile(rf"^\s*(?:bpm|beats\s*/\s*min|breaths\s*/\s*min|/\s*min)\b{_NO_TRAIL_DIV}", re.I), "rate_min", 1.0, "/min"),
+    (re.compile(rf"^\s*(?:bpm|beats\s*(?:/|per)\s*min(?:ute)?|breaths\s*(?:/|per)\s*min(?:ute)?|/\s*min)\b{_NO_TRAIL_DIV}", re.I), "rate_min", 1.0, "/min"),
     # Percent -> canonical "%"
     (re.compile(rf"^\s*(?:%|percent\b|pct\b){_NO_TRAIL_DIV}", re.I), "percent", 1.0, "%"),
     # Length -> canonical "cm" (whole-unit guard blocks cm2, mm^2, mm/hr, etc.)
-    (re.compile(rf"^\s*mm\b{_NO_TRAIL_LEN}", re.I), "length", 0.1, "cm"),
-    (re.compile(rf"^\s*cm\b{_NO_TRAIL_LEN}", re.I), "length", 1.0, "cm"),
+    (re.compile(rf"^\s*(?:millimet(?:er|re)s?|mm)\b{_NO_TRAIL_LEN}", re.I), "length", 0.1, "cm"),
+    (re.compile(rf"^\s*(?:centimet(?:er|re)s?|cm)\b{_NO_TRAIL_LEN}", re.I), "length", 1.0, "cm"),
+    (re.compile(rf"^\s*met(?:er|re)s?\b{_NO_TRAIL_LEN}", re.I), "length", 100.0, "cm"),
     (re.compile(rf"^\s*m\b{_NO_TRAIL_LEN}"), "length", 100.0, "cm"),
     # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard blocks mg/kg/day)
-    (re.compile(rf"^\s*kg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
-    (re.compile(rf"^\s*lbs?\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
+    (re.compile(rf"^\s*(?:kilograms?|kg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
+    (re.compile(rf"^\s*(?:pounds?|lbs?)\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
+    (re.compile(rf"^\s*grams?\b{_NO_TRAIL_DIV}", re.I), "mass", 1.0, "g"),
     (re.compile(rf"^\s*(?:[gG][mM]|g)\b{_NO_TRAIL_DIV}"), "mass", 1.0, "g"),
-    (re.compile(rf"^\s*mg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-3, "g"),
-    (re.compile(rf"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-6, "g"),
-    (re.compile(rf"^\s*ng\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-9, "g"),
-    (re.compile(rf"^\s*pg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-12, "g"),
+    (re.compile(rf"^\s*(?:milligrams?|mg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-3, "g"),
+    (re.compile(rf"^\s*(?:micrograms?|ug|mcg|\u00b5g|\u03bcg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-6, "g"),
+    (re.compile(rf"^\s*(?:nanograms?|ng)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-9, "g"),
+    (re.compile(rf"^\s*(?:picograms?|pg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-12, "g"),
+    # Absorbed radiation dose (SI Gray) -> canonical "Gy"
+    (re.compile(rf"^\s*(?:centigrays?|cGy)\b{_NO_TRAIL_DIV}", re.I), "absorbed_dose", 1e-2, "Gy"),
+    (re.compile(rf"^\s*(?:milligrays?|mGy)\b{_NO_TRAIL_DIV}", re.I), "absorbed_dose", 1e-3, "Gy"),
+    (re.compile(rf"^\s*(?:grays?|Gy)\b{_NO_TRAIL_DIV}", re.I), "absorbed_dose", 1.0, "Gy"),
     # Volume -> canonical "mL"
-    (re.compile(rf"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b{_NO_TRAIL_DIV}", re.I), "volume", 1e-3, "mL"),
-    (re.compile(rf"^\s*(?:mL|ml|cc)\b{_NO_TRAIL_DIV}", re.I), "volume", 1.0, "mL"),
-    (re.compile(rf"^\s*dL\b{_NO_TRAIL_DIV}", re.I), "volume", 100.0, "mL"),
-    (re.compile(rf"^\s*(?:L|liters?)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
+    (re.compile(rf"^\s*(?:microlit(?:er|re)s?|uL|mcL|\u00b5L|\u03bcL)\b{_NO_TRAIL_DIV}", re.I), "volume", 1e-3, "mL"),
+    (re.compile(rf"^\s*(?:millilit(?:er|re)s?|mL|ml|cc)\b{_NO_TRAIL_DIV}", re.I), "volume", 1.0, "mL"),
+    (re.compile(rf"^\s*(?:decilit(?:er|re)s?|dL)\b{_NO_TRAIL_DIV}", re.I), "volume", 100.0, "mL"),
+    (re.compile(rf"^\s*(?:[Ll]it(?:er|re)s?|L)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
 )
 
 _IQR_TO_SD = 1.3489795003921634
@@ -356,6 +370,11 @@ def _strip_clause_preserving_leading_minus(piece: str) -> str:
     return s
 
 
+_DATE_KV_KEYS: frozenset[str] = frozenset(
+    {"date", "dated", "dob", "on", "since", "from", "until", "visit", "seen", "fu", "followup"}
+)
+
+
 def _excluded_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for pat in (
@@ -378,7 +397,19 @@ def _excluded_spans(text: str) -> list[tuple[int, int]]:
         if dy <= _MONTH_MAX_DAYS[mo]:
             _, u_fam, _, _ = _parse_trailing_unit(text, m.end())
             if u_fam == "unknown":
-                spans.append((m.start(), m.end()))
+                # Purely syntactic key-value ratio guard (zero clinical keywords):
+                # explicit ": " or "= " immediately preceding a non-zero-padded ratio
+                # (e.g. "rating: 7/10", "score = 4/5") without a date-metadata key is
+                # a numeric ratio rather than a short calendar date ("f/u 3/20", "n/v 3/10").
+                prefix = text[: m.start()].rstrip()
+                is_kv_ratio = False
+                if prefix and prefix[-1] in (":", "=") and not m.group(1).startswith("0"):
+                    head_m = re.search(r"([A-Za-z][A-Za-z0-9_-]*)\s*$", prefix[:-1])
+                    head_tok = head_m.group(1).lower() if head_m is not None else ""
+                    if head_tok and head_tok not in _DATE_KV_KEYS:
+                        is_kv_ratio = True
+                if not is_kv_ratio:
+                    spans.append((m.start(), m.end()))
     m_bul = _LIST_BULLET_RE.match(text)
     if m_bul is not None:
         spans.append((m_bul.start(), m_bul.end()))

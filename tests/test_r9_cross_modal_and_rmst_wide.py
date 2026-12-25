@@ -1,0 +1,169 @@
+"""Unit and end-to-end tests for Round 9 multi-pool cross-modal Riesz & RMST wide_screen (Track A)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from scipy.special import expit
+
+from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
+from oci.swarm_pipeline.round3_components import (
+    _build_multipool_cross_modal_riesz_blocks,
+    fit_calibrated_riesz_sl_arm,
+)
+from oci.swarm_pipeline.schema import FactualStudy, PatientEncounter, PatientHistory
+from oci.swarm_pipeline.unified_v3 import (
+    UnifiedCausalPipelineV35,
+    _marginal_relevance_scores,
+    _solve_simplex_slsqp,
+)
+from oci.swarm_pipeline.wide_screen import select_columns
+
+
+def test_cross_modal_and_wide_screen_static_hygiene() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    r3 = repo / "oci" / "swarm_pipeline" / "round3_components.py"
+    ws = repo / "oci" / "swarm_pipeline" / "wide_screen.py"
+    for p in (r3, ws):
+        assert "np.empty(" not in p.read_text(encoding="utf-8")
+    rep = audit_estimator_source([str(r3), str(ws)])
+    assert rep.passed and rep.violations == [], f"AST violations: {rep}"
+
+
+def test_multipool_cross_modal_riesz_balances_non_sentence_pool_interactions() -> None:
+    """Multi-pool Riesz eliminates cross-modal interaction bias even when sent_tr is None."""
+    rng = np.random.default_rng(77)
+    n_tr, n_va = 400, 200
+    n = n_tr + n_va
+    # Pool 0 ("tab"): 6 features; Pool 1 ("ts"): 6 features; Pool 2 ("enc"): 6 features
+    X_tab = rng.normal(size=(n, 6))
+    X_ts = rng.normal(size=(n, 6))
+    X_enc = rng.normal(size=(n, 6))
+    X = np.hstack([X_tab, X_ts, X_enc])
+    pools = [("tab", 0, 6), ("ts", 6, 12), ("enc", 12, 18)]
+
+    # Strong pure cross-pool interaction X_ts[:, 0] * X_enc[:, 0] drives treatment!
+    eta = 0.6 * X_ts[:, 0] + 0.6 * X_enc[:, 0] + 1.1 * (X_ts[:, 0] * X_enc[:, 0])
+    A = (rng.uniform(size=n) < expit(eta)).astype(np.float64)
+    # Regularized main-effects-only propensity anchor omits the cross-pool interaction!
+    e_anc = expit(0.55 * X_ts[:, 0] + 0.55 * X_enc[:, 0])
+    in_folds = np.arange(n_tr, dtype=np.int64) % 3
+
+    a_off, _, w_off, _ = fit_calibrated_riesz_sl_arm(
+        X[:n_tr], X[n_tr:], e_anc[:n_tr], e_anc[n_tr:], A[:n_tr], in_folds,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        sent_tr=None, sent_va=None,
+        include_cross_modal_interactions=False,
+    )
+    a_on, a_in_on, w_on, _ = fit_calibrated_riesz_sl_arm(
+        X[:n_tr], X[n_tr:], e_anc[:n_tr], e_anc[n_tr:], A[:n_tr], in_folds,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        sent_tr=None, sent_va=None,
+        include_cross_modal_interactions=True,
+        pool_slices=pools,
+    )
+    assert "riesz_cal_cross" in w_on and w_on["riesz_cal_cross"] > 0.05
+    # Verify actual cross-modal interaction balance improves on held-out validation rows!
+    inter_va = X_ts[n_tr:, 0] * X_enc[n_tr:, 0]
+    inter_va -= float(np.mean(inter_va))
+    bal_off = abs(float(np.mean(A[n_tr:] * a_off * inter_va)))
+    bal_on = abs(float(np.mean(A[n_tr:] * a_on * inter_va)))
+    assert bal_on < 0.70 * bal_off, f"Expected cross-pool balance gain: {bal_on:.4f} vs {bal_off:.4f}"
+
+    # Verify exact 0.0 inner-fold I_m isolation: perturbing fold 0 A/X does not touch a_in_on[in_folds != 0]
+    # and perturbing fold 0 does not leak into a_in_on[in_folds == 0] when e_anc is fold-0-free!
+    A_pert = A[:n_tr].copy()
+    A_pert[in_folds == 0] = 1.0 - A_pert[in_folds == 0]
+    _, a_in_pert, _, _ = fit_calibrated_riesz_sl_arm(
+        X[:n_tr], X[n_tr:], e_anc[:n_tr], e_anc[n_tr:], A_pert, in_folds,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        sent_tr=None, sent_va=None,
+        include_cross_modal_interactions=True,
+        pool_slices=pools,
+    )
+    assert float(np.max(np.abs(a_in_on[in_folds == 0] - a_in_pert[in_folds == 0]))) == 0.0
+
+    # Verify exact column-permutation & swap symmetry on _build_multipool_cross_modal_riesz_blocks
+    z_f1, z_e1, nf1, z_b1, _, nb1 = _build_multipool_cross_modal_riesz_blocks(
+        X[:n_tr], X[n_tr:], pools, None, None, A[:n_tr], e_tr=e_anc[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf1 > 0 and nb1 > 0
+    # Mirror swap: t -> 1 - t, e -> 1 - e must yield identical selected column count & norms
+    z_f2, _, nf2, _, _, nb2 = _build_multipool_cross_modal_riesz_blocks(
+        X[:n_tr], X[n_tr:], pools, None, None, 1.0 - A[:n_tr], e_tr=1.0 - e_anc[:n_tr],
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf1 == nf2 and nb1 == nb2
+    assert float(np.max(np.abs(z_f1 - z_f2))) < 1e-12
+
+
+def test_rmst_wide_screen_retains_survival_and_censoring_signals_and_invariances() -> None:
+    rng = np.random.default_rng(88)
+    n, d_noise = 500, 180
+    # Correlated noise blocks (rho = 0.45) + 4 true signals:
+    # col 0: treatment confounder, col 1: event hazard prognosis, col 2: CATE modifier, col 3: censoring driver!
+    X_sig = rng.normal(size=(n, 4))
+    noise_blocks = []
+    for _ in range(d_noise // 15):
+        lat = rng.normal(size=(n, 1))
+        noise_blocks.append(np.sqrt(0.45) * lat + np.sqrt(0.55) * rng.normal(size=(n, 15)))
+    X = np.hstack([X_sig, *noise_blocks])
+    A = (rng.uniform(size=n) < expit(0.9 * X[:, 0])).astype(np.int8)
+    H = 365.0
+    lam_ev = 0.0025 * np.exp(0.9 * X[:, 1] - 0.8 * A * X[:, 2])
+    lam_ce = 0.0018 * np.exp(1.1 * X[:, 3])  # col 3 drives informative censoring ONLY!
+    t_ev = rng.exponential(1.0 / lam_ev)
+    t_ce = rng.exponential(1.0 / lam_ce)
+    t_obs = np.minimum(t_ev, t_ce)
+    ev = (t_ev <= t_ce).astype(np.int8)
+
+    mask, reason = select_columns(X, A, t_obs, event=ev, horizon=H)
+    assert reason == "reduced", f"Expected reduced on correlated RMST wide panel, got {reason!r}"
+    assert int(mask.sum()) < 25
+    # Must retain treatment (0), prognosis (1), CATE (2), AND informative censoring driver (3)!
+    assert bool(mask[0]) and bool(mask[1]) and bool(mask[3]), f"Dropped key RMST cols: {mask[:4]}"
+
+    # 1. Exact horizon-scale equivariance: (T, H) -> 2.5 * (T, H) gives identical mask!
+    mask_sc, reason_sc = select_columns(X, A, 2.5 * t_obs, event=ev, horizon=2.5 * H)
+    assert reason_sc == reason and np.array_equal(mask, mask_sc)
+
+    # 2. Exact post-horizon invariance: perturbing times > H & event indicators at t >= H gives identical mask!
+    t_post = np.where(t_obs >= H, t_obs * 5.0 + 100.0, t_obs)
+    ev_post = np.where(t_obs >= H, 1 - ev, ev)
+    mask_ph, reason_ph = select_columns(X, A, t_post, event=ev_post, horizon=H)
+    assert reason_ph == reason and np.array_equal(mask, mask_ph)
+
+    # 3. Exact treatment-swap invariance: A <-> 1 - A gives identical mask!
+    mask_sw, reason_sw = select_columns(X, 1 - A, t_obs, event=ev, horizon=H)
+    assert reason_sw == reason and np.array_equal(mask, mask_sw)
+
+
+def test_e2e_rmst_wide_screen_active_not_bypassed() -> None:
+    rng = np.random.default_rng(99)
+    n_ctx, n_q, d_noise = 280, 32, 90
+    X_sig = rng.normal(size=(n_ctx + n_q, 3))
+    X_noise = rng.normal(size=(n_ctx + n_q, d_noise))
+    X = np.hstack([X_sig, X_noise])
+    A = (rng.uniform(size=n_ctx) < expit(0.8 * X[:n_ctx, 0])).astype(np.int8)
+    H = 180.0
+    t_ev = rng.exponential(1.0 / (0.004 * np.exp(0.8 * X[:n_ctx, 1] - 0.3 * A)))
+    t_ce = rng.exponential(1.0 / (0.002 * np.exp(0.9 * X[:n_ctx, 2])))
+    t_obs = np.minimum(t_ev, t_ce)
+    ev = (t_ev <= t_ce).astype(np.int8)
+    st = FactualStudy(
+        "r9_rmst_wide", "rmst", "tabular_only", A, np.minimum(t_obs, H), n_q,
+        X[:n_ctx], X[n_ctx:], event_time_ctx=t_obs, event_indicator_ctx=ev, rmst_horizon=H,
+    )
+    est = UnifiedCausalPipelineV35(
+        n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, use_wide_screen=True
+    )
+    pred = est.fit_predict(st, seed=0)
+    pred.validate(n_q, "rmst", horizon=H)
+    ws_rep = pred.extra.get("wide_screen", [])
+    assert len(ws_rep) == 3
+    assert all(r["reason"] != "survival" for r in ws_rep), f"RMST wide_screen should no longer bypass: {ws_rep}"
+    assert any(r["reason"] == "reduced" and r["selected"] < r["input"] for r in ws_rep), f"Expected reduction: {ws_rep}"

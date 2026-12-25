@@ -54,6 +54,8 @@ _MAX_TERMS = 20
 _RICH_MAX_TERMS = 64
 _RICH_MAX_PAIRS = 16
 _RICH_MAX_ORDER_TERMS = 10
+_RICH_MAX_RATE_TERMS = 16
+_RICH_MAX_OBS_MULT = 4.0
 _RECENCY_WINDOWS = (
     ("w30", 30.0),
     ("w90", 90.0),
@@ -335,9 +337,11 @@ def _raw(
     p = len(_PRESENCE) + (len(_RICH_PRESENCE) if rich else 0)
     k = len(terms)
     r = len(pairs) if (content and rich) else 0
+    n_rates = min(k, _RICH_MAX_RATE_TERMS) if (content and rich) else 0
     first = p + len(_BURDEN) if content else p
     terms_end = first + k
-    end = terms_end + r
+    pairs_end = terms_end + r
+    end = pairs_end + n_rates
     order_pairs = _order_pairs(terms) if (timed and rich) else ()
     q = len(order_pairs)
 
@@ -347,7 +351,8 @@ def _raw(
     total_cols = seq_overlap + len(_OVERLAP) if timed else end
     seq_win = total_cols
     seq_age2 = seq_win + len(_RECENCY_WINDOWS) * k
-    seq_pair_age = seq_age2 + k
+    seq_age3 = seq_age2 + k
+    seq_pair_age = seq_age3 + k
     seq_after = seq_pair_age + r
     seq_rich_overlap = seq_after + q
     if timed and rich:
@@ -384,6 +389,7 @@ def _raw(
         order = [0] * k
         last = [-math.inf] * k
         second_last = [-math.inf] * k
+        third_last = [-math.inf] * k
         win_counts = [[0] * k for _ in range(n_win_kinds)] if (timed and rich) else []
         n_win = [0] * n_win_kinds if (timed and rich) else []
         obs_win = [[0, 0, 0] for _ in range(n_win_kinds)] if (timed and rich) else []
@@ -433,6 +439,7 @@ def _raw(
                         if timed:
                             order[j] += rank
                             if rich:
+                                third_last[j] = second_last[j]
                                 second_last[j] = last[j]
                                 for w in active_wins:
                                     win_counts[w][j] += 1
@@ -483,13 +490,17 @@ def _raw(
             if obs:
                 raw[i, p + source] = math.log1p(len(distinct[source]))
                 if source:
-                    raw[i, p + source + 2] = math.log1p(totals[source] * (n / obs))
+                    mult_s = min(n / obs, _RICH_MAX_OBS_MULT) if rich else (n / obs)
+                    raw[i, p + source + 2] = math.log1p(totals[source] * mult_s)
 
         for j, (source, _) in enumerate(terms):
             sys_idx = 1 if source == 3 else source
             obs = obs_visits[sys_idx]
             if obs:
-                raw[i, first + j] = math.log1p(counts[j] * (n / obs))
+                mult_j = min(n / obs, _RICH_MAX_OBS_MULT) if rich else (n / obs)
+                raw[i, first + j] = math.log1p(counts[j] * mult_j)
+                if rich and j < n_rates:
+                    raw[i, pairs_end + j] = counts[j] / obs
             if timed and counts[j]:
                 raw[i, seq_order + j] = order[j] / (max(1, n - 1) * counts[j])
                 raw[i, seq_age + j] = math.log1p(-last[j])
@@ -499,18 +510,20 @@ def _raw(
                         if n_win[w] == 0:
                             raw[i, seq_win + w * k + j] = 0.0
                         elif obs_win[w][sys_idx]:
+                            mult_w = min(n_win[w] / obs_win[w][sys_idx], _RICH_MAX_OBS_MULT)
                             raw[i, seq_win + w * k + j] = math.log1p(
-                                win_counts[w][j] * (n_win[w] / obs_win[w][sys_idx])
+                                win_counts[w][j] * mult_w
                             )
                 if counts[j] >= 2:
                     raw[i, seq_age2 + j] = math.log1p(-second_last[j])
+                if counts[j] >= 3:
+                    raw[i, seq_age3 + j] = math.log1p(-third_last[j])
 
         if r:
             for m in range(r):
                 if both_observed:
-                    raw[i, terms_end + m] = math.log1p(
-                        pair_counts[m] * (n / both_observed)
-                    )
+                    mult_p = min(n / both_observed, _RICH_MAX_OBS_MULT) if rich else (n / both_observed)
+                    raw[i, terms_end + m] = math.log1p(pair_counts[m] * mult_p)
                 if timed and pair_counts[m]:
                     raw[i, seq_pair_age + m] = math.log1p(-pair_last[m])
 
@@ -539,7 +552,14 @@ def _layout(
     if mode in ("bag", "sequence"):
         labels = [f"{_SOURCES[source]}_{j:02d}" for j, (source, _) in enumerate(terms)]
         pair_labels = [f"pair_{m:02d}" for m in range(len(pairs))] if rich else []
-        columns.extend(("bag", name) for name in (*_BURDEN, *labels, *pair_labels))
+        rate_labels = (
+            [f"rate_{labels[j]}" for j in range(min(len(labels), _RICH_MAX_RATE_TERMS))]
+            if rich
+            else []
+        )
+        columns.extend(
+            ("bag", name) for name in (*_BURDEN, *labels, *pair_labels, *rate_labels)
+        )
         if mode == "sequence":
             for kind in ("order", "age"):
                 columns.extend(("sequence", f"{kind}_{label}") for label in labels)
@@ -550,6 +570,7 @@ def _layout(
                         ("sequence", f"{wname}_{label}") for label in labels
                     )
                 columns.extend(("sequence", f"age2_{label}") for label in labels)
+                columns.extend(("sequence", f"age3_{label}") for label in labels)
                 columns.extend(("sequence", f"age_{plabel}") for plabel in pair_labels)
                 for a, b in _order_pairs(terms):
                     columns.append(("sequence", f"after_{labels[a]}_{labels[b]}"))

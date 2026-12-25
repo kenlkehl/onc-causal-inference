@@ -1490,6 +1490,244 @@ def _build_cross_modal_riesz_blocks(
     return Z_foc_t, Z_foc_e, n_foc, Zbc_t, Zbc_e, n_brd
 
 
+def _build_multipool_cross_modal_riesz_blocks(
+    X_tr: np.ndarray,
+    X_ev: np.ndarray,
+    pool_slices: Sequence[tuple[str, int, int]],
+    st_tr: np.ndarray | None,
+    st_ev: np.ndarray | None,
+    t_tr: np.ndarray,
+    *,
+    e_tr: np.ndarray | None = None,
+    marg_scores_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    canonical_keys_fn: Callable[[np.ndarray], list[tuple[float, ...]]] | None = None,
+    max_pool_axes: int = 8,
+    max_cross: int = 16,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray, int]:
+    """Strictly (X, A)-only multi-pool cross-modal Riesz interaction blocks across all active modalities.
+
+    Groups active compact blocks into up to 4 structured/text/encounter pools plus optional
+    sentence-set spectral axes, screens up to ``max_pool_axes`` axes per pool strictly on ``tr``,
+    and scans all cross-pool pairs ``(u in P_r, v in P_s)`` (``r < s``) with exact parent
+    orthogonalization, canonical pair tie-breaking, and exact ``A <-> 1 - A`` mirror symmetry.
+    """
+    n_t, n_e = int(X_tr.shape[0]), int(X_ev.shape[0])
+    e_t = np.zeros((n_t, 0), dtype=np.float64)
+    e_e = np.zeros((n_e, 0), dtype=np.float64)
+    empty_res = (e_t, e_e, 0, e_t, e_e, 0)
+    if n_t < 8:
+        return empty_res
+
+    t_arr = np.asarray(t_tr, dtype=np.float64)
+    tc = t_arr - float(np.mean(t_arr))
+    tn = float(np.linalg.norm(tc))
+    if not math.isfinite(tn) or tn < 1e-12:
+        return empty_res
+    t_u = tc / tn
+
+    res_arr: np.ndarray | None = None
+    r_u: np.ndarray | None = None
+    if e_tr is not None:
+        e_arr = np.asarray(e_tr, dtype=np.float64)
+        if np.all(np.isfinite(e_arr)) and float(np.std(e_arr)) > 1e-8:
+            res = t_arr - e_arr
+            rc = res - float(np.mean(res))
+            rn = float(np.linalg.norm(rc))
+            if math.isfinite(rn) and rn > 1e-12:
+                res_arr = res
+                r_u = rc / rn
+
+    def _prep_pool(
+        mat_t: np.ndarray, mat_e: np.ndarray, *, already_scaled: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]] | None:
+        if mat_t.ndim != 2 or mat_t.shape[1] == 0:
+            return None
+        xt = np.where(np.isfinite(mat_t), np.asarray(mat_t, dtype=np.float64), 0.0)
+        xe = np.where(np.isfinite(mat_e), np.asarray(mat_e, dtype=np.float64), 0.0)
+        if not already_scaled:
+            cscale = np.max(np.abs(xt), axis=0)
+            nz = np.isfinite(cscale) & (cscale > 0.0)
+            if not np.any(nz):
+                return None
+            xt = xt[:, nz] / cscale[None, nz]
+            xe = xe[:, nz] / cscale[None, nz]
+        sd0 = np.std(xt, axis=0)
+        keep = np.isfinite(sd0) & (sd0 > 1e-8)
+        if not np.any(keep):
+            return None
+        xt, xe = xt[:, keep], xe[:, keep]
+        mu = np.mean(xt, axis=0, keepdims=True)
+        sd = np.maximum(np.std(xt - mu, axis=0, keepdims=True), 1e-8)
+        zt = np.clip((xt - mu) / sd, -6.0, 6.0)
+        ze = np.clip((xe - mu) / sd, -6.0, 6.0)
+        keys = canonical_keys_fn(zt) if canonical_keys_fn is not None else _fallback_canonical_col_keys(zt)
+        if marg_scores_fn is not None:
+            m1 = np.asarray(marg_scores_fn(zt, t_arr), dtype=np.float64)
+            m2 = np.asarray(marg_scores_fn(zt, res_arr), dtype=np.float64) if res_arr is not None else np.zeros(zt.shape[1], dtype=np.float64)
+        else:
+            zc = zt - np.mean(zt, axis=0, keepdims=True)
+            zn = np.maximum(np.linalg.norm(zc, axis=0), 1e-12)
+            m1 = float(n_t) * ((zc.T @ t_u) / zn) ** 2
+            m2 = float(n_t) * ((zc.T @ r_u) / zn) ** 2 if r_u is not None else np.zeros(zt.shape[1], dtype=np.float64)
+        m1 = np.where(np.isfinite(m1), m1, 0.0)
+        m2 = np.where(np.isfinite(m2), m2, 0.0)
+        m_comb = np.maximum(m1, m2)
+        p_raw = int(zt.shape[1])
+        ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[: int(max_pool_axes)]
+        zt = zt[:, ord_cols]
+        ze = ze[:, ord_cols]
+        m_comb = m_comb[ord_cols]
+        m_res = (m2 if r_u is not None else m1)[ord_cols]
+        keys_sel = [keys[jj] for jj in ord_cols]
+        thr_her = round(max(3.84, 1.5 * math.log(max(p_raw, 2))), 7)
+        her_set = {idx for idx in range(len(ord_cols)) if round(float(m_comb[idx]), 7) >= thr_her}
+        return zt, ze, m_comb, m_res, keys_sel, her_set
+
+    grouped_idx: dict[str, list[int]] = {}
+    p_x = int(X_tr.shape[1]) if X_tr.ndim == 2 else 0
+    for p_nm, s0, s1 in pool_slices:
+        lo = max(0, int(s0))
+        hi = min(p_x, int(s1))
+        if hi > lo:
+            grouped_idx.setdefault(str(p_nm), []).extend(range(lo, hi))
+
+    pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]]] = []
+    for p_nm in sorted(grouped_idx):
+        cols = grouped_idx[p_nm]
+        prep = _prep_pool(X_tr[:, cols], X_ev[:, cols], already_scaled=False)
+        if prep is not None:
+            pools.append((p_nm, *prep))
+
+    if st_tr is not None and st_ev is not None and st_tr.ndim == 2 and st_tr.shape[1] > 0:
+        prep_s = _prep_pool(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
+        if prep_s is not None:
+            pools.append(("sent", *prep_s))
+
+    if len(pools) < 2:
+        return empty_res
+
+    # Pre-center each pool on tr for fast exact orthogonalization
+    centered_t: list[np.ndarray] = []
+    centered_e: list[np.ndarray] = []
+    unit_t: list[np.ndarray] = []
+    for _, zt, ze, _, _, _, _ in pools:
+        mu_z = np.mean(zt, axis=0, keepdims=True)
+        zc_t = zt - mu_z
+        zc_e = ze - mu_z
+        un = np.linalg.norm(zc_t, axis=0)
+        uh = np.divide(zc_t, np.maximum(un, 1e-12), out=np.zeros_like(zc_t), where=un > 1e-10)
+        centered_t.append(zc_t)
+        centered_e.append(zc_e)
+        unit_t.append(uh)
+
+    all_pairs: list[tuple[float, tuple[tuple[float, ...], tuple[float, ...]], bool, int, int, int, int]] = []
+    n_valid_pairs = 0
+    n_pools = len(pools)
+    for pa in range(n_pools):
+        zc_a, uh_a = centered_t[pa], unit_t[pa]
+        keys_a, her_a = pools[pa][5], pools[pa][6]
+        na = int(zc_a.shape[1])
+        for pb in range(pa + 1, n_pools):
+            zc_b = centered_t[pb]
+            keys_b, her_b = pools[pb][5], pools[pb][6]
+            nb = int(zc_b.shape[1])
+            for jb in range(nb):
+                v = zc_b[:, jb]
+                vn = float(np.linalg.norm(v))
+                if not math.isfinite(vn) or vn <= 1e-8:
+                    continue
+                P = zc_a * v[:, None]
+                Pc = P - np.mean(P, axis=0, keepdims=True)
+                pn_raw = np.linalg.norm(Pc, axis=0)
+                uv = v @ uh_a
+                Vp = v[:, None] - uh_a * uv[None, :]
+                vpn = np.linalg.norm(Vp, axis=0)
+                Vph = np.divide(Vp, np.maximum(vpn, 1e-12), out=np.zeros_like(Vp), where=vpn > 1e-8)
+                Po = Pc - uh_a * np.sum(uh_a * Pc, axis=0, keepdims=True)
+                Po = Po - Vph * np.sum(Vph * Po, axis=0, keepdims=True)
+                pn = np.linalg.norm(Po, axis=0)
+                valid = np.isfinite(pn_raw) & np.isfinite(pn) & (pn_raw > 1e-8) & (pn > 1e-3 * np.maximum(pn_raw, 1e-12))
+                n_valid_pairs += int(np.sum(valid))
+                if not np.any(valid):
+                    continue
+                r1 = np.divide(Po.T @ t_u, np.maximum(pn, 1e-12), out=np.zeros(na, dtype=np.float64), where=valid)
+                chi2 = float(n_t) * (r1 * r1)
+                if r_u is not None:
+                    r2 = np.divide(Po.T @ r_u, np.maximum(pn, 1e-12), out=np.zeros(na, dtype=np.float64), where=valid)
+                    chi2 = np.maximum(chi2, float(n_t) * (r2 * r2))
+                for ja in np.flatnonzero(valid):
+                    ja_i = int(ja)
+                    sc_r = round(float(chi2[ja_i]), 7)
+                    if math.isfinite(sc_r) and sc_r >= 2.71:
+                        ka, kb = keys_a[ja_i], keys_b[jb]
+                        pkey = (ka, kb) if ka <= kb else (kb, ka)
+                        both_her = (ja_i in her_a) and (jb in her_b)
+                        all_pairs.append((sc_r, pkey, both_her, pa, ja_i, pb, jb))
+
+    if not all_pairs:
+        return empty_res
+
+    all_pairs.sort(key=lambda item: (-item[0], item[1], item[3], item[4], item[5], item[6]))
+    thr_univ = round(max(6.63, 2.0 * math.log(max(n_valid_pairs, 2))), 7)
+    focused_pairs = [item for item in all_pairs if item[0] >= thr_univ or (item[2] and item[0] >= 2.71)][: int(max_cross)]
+    broad_pairs = all_pairs[: int(max_cross)]
+
+    def _build_orth_multi(
+        pairs: Sequence[tuple[float, tuple[tuple[float, ...], tuple[float, ...]], bool, int, int, int, int]],
+    ) -> tuple[np.ndarray, np.ndarray, int, set[tuple[int, int]]]:
+        ct: list[np.ndarray] = []
+        ce: list[np.ndarray] = []
+        parents: set[tuple[int, int]] = set()
+        ones_t = np.ones(n_t, dtype=np.float64)
+        for _, _, _, pa, ja, pb, jb in pairs:
+            ut, ue = centered_t[pa][:, ja], centered_e[pa][:, ja]
+            vt, ve = centered_t[pb][:, jb], centered_e[pb][:, jb]
+            pt, pe = ut * vt, ue * ve
+            D = np.column_stack([ones_t, ut, vt])
+            try:
+                coef, *_ = np.linalg.lstsq(D, pt, rcond=1e-10)
+            except np.linalg.LinAlgError:
+                continue
+            if not np.all(np.isfinite(coef)):
+                continue
+            pt_o = pt - (coef[0] + coef[1] * ut + coef[2] * vt)
+            pe_o = pe - (coef[0] + coef[1] * ue + coef[2] * ve)
+            sd_p = float(np.std(pt_o))
+            if not math.isfinite(sd_p) or sd_p <= 1e-8:
+                continue
+            if not (np.all(np.isfinite(pt_o)) and np.all(np.isfinite(pe_o))):
+                continue
+            ct.append(np.clip(pt_o / sd_p, -6.0, 6.0))
+            ce.append(np.clip(pe_o / sd_p, -6.0, 6.0))
+            parents.add((pa, ja))
+            parents.add((pb, jb))
+        if not ct:
+            return e_t, e_e, 0, parents
+        return np.column_stack(ct), np.column_stack(ce), len(ct), parents
+
+    Zfc_t, Zfc_e, n_foc, parents_f = _build_orth_multi(focused_pairs)
+    if n_foc > 0:
+        tot_axes = sum(int(p_entry[1].shape[1]) for p_entry in pools)
+        thr_m = round(max(6.63, 2.0 * math.log(max(tot_axes, 2))), 7)
+        main_cands: list[tuple[float, tuple[float, ...], int, int]] = []
+        for pidx, (_, _, _, _, m_res, keys_p, _) in enumerate(pools):
+            for j in range(len(keys_p)):
+                if (pidx, j) in parents_f or round(float(m_res[j]), 7) >= thr_m:
+                    main_cands.append((round(float(m_res[j]), 7), keys_p[j], pidx, j))
+        main_cands.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+        main_cands = main_cands[:16]
+        parts_t = [pools[pidx][1][:, j : j + 1] for _, _, pidx, j in main_cands]
+        parts_e = [pools[pidx][2][:, j : j + 1] for _, _, pidx, j in main_cands]
+        parts_t.append(Zfc_t)
+        parts_e.append(Zfc_e)
+        Z_foc_t, Z_foc_e = np.hstack(parts_t), np.hstack(parts_e)
+    else:
+        Z_foc_t, Z_foc_e = e_t, e_e
+
+    Zbc_t, Zbc_e, n_brd, _ = _build_orth_multi(broad_pairs)
+    return Z_foc_t, Z_foc_e, n_foc, Zbc_t, Zbc_e, n_brd
+
+
 def fit_calibrated_riesz_sl_arm(
     X_tr_xa: np.ndarray,
     X_va_xa: np.ndarray,
@@ -1510,6 +1748,8 @@ def fit_calibrated_riesz_sl_arm(
     feature_pair: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
     ind_va: np.ndarray | None = None,
     include_cross_modal_interactions: bool = False,
+    pool_slices: Sequence[tuple[str, int, int]] | None = None,
+    pool_pair: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, list[tuple[str, int, int]]]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
     """Arm-specific Calibrated Riesz Representer SuperLearner (Chernozhukov et al. 2022; Tan 2020).
 
@@ -1595,6 +1835,7 @@ def fit_calibrated_riesz_sl_arm(
         eta_clip: float,
         inner: CalibrationFolds | None = None,
         parent: np.ndarray | None = None,
+        s_pool_slices: Sequence[tuple[str, int, int]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         ns = int(len(t_s))
         a_lo = 1.0 + max(float(eta_clip), 1e-4)
@@ -1622,7 +1863,9 @@ def fit_calibrated_riesz_sl_arm(
         in_lin_s = [np.full(ns, np.nan, dtype=np.float64) for _ in lam_lin_grid]
         in_rkhs_s = [np.full(ns, np.nan, dtype=np.float64) for _ in lam_rkhs_grid]
         has_s_sent = bool(s_sent_tr is not None and s_sent_tr.active)
-        run_cross = bool(include_cross_modal_interactions and has_s_sent)
+        n_distinct_pools = len({str(p_nm) for p_nm, s0, s1 in (s_pool_slices or ()) if int(s1) > int(s0)})
+        has_multipool = bool(n_distinct_pools >= 2 or (n_distinct_pools >= 1 and has_s_sent and s_pool_slices is not None))
+        run_cross = bool(include_cross_modal_interactions and (has_s_sent or has_multipool or pool_pair is not None))
         in_cross_s = [np.full(ns, np.nan, dtype=np.float64) for _ in cross_cfgs] if run_cross else []
         cross_active_any = [False for _ in cross_cfgs] if run_cross else []
 
@@ -1644,7 +1887,11 @@ def fit_calibrated_riesz_sl_arm(
             in_temp_s[s_iva] = _fit_tan_temp_anti_shrink(
                 eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=0.05, eta_clip=eta_fit, alpha_max=max_fit
             )
-            if feature_pair is not None:
+            sub_pools: Sequence[tuple[str, int, int]] | None = s_pool_slices
+            if pool_pair is not None:
+                rows, hold = (s_itr, s_iva) if parent is None else (parent[s_itr], parent[s_iva])
+                x_fit, x_eval, sub_pools = pool_pair(rows, hold)
+            elif feature_pair is not None:
                 rows, hold = (s_itr, s_iva) if parent is None else (parent[s_itr], parent[s_iva])
                 x_fit, x_eval = feature_pair(rows, hold)
             else:
@@ -1677,7 +1924,23 @@ def fit_calibrated_riesz_sl_arm(
                 anc_fit_iva = _fit_tan_anchored_bal(
                     empty_t, empty_v, eta0_s_itr, eta0_s_iva, t_s[s_itr], lam=1.0, eta_clip=eta_fit, alpha_max=max_fit
                 )
-                if st_t is not None and st_v is not None and st_t.shape[1] > 0:
+                use_multi_sub = sub_pools is not None and (
+                    len({str(p_nm) for p_nm, s0, s1 in sub_pools if int(s1) > int(s0)}) >= 2
+                    or (st_t is not None and st_t.shape[1] > 0 and len(sub_pools) >= 1)
+                )
+                if use_multi_sub and sub_pools is not None:
+                    Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_multipool_cross_modal_riesz_blocks(
+                        x_fit,
+                        x_eval,
+                        sub_pools,
+                        st_t,
+                        st_v,
+                        t_s[s_itr],
+                        e_tr=e_s_itr_c,
+                        marg_scores_fn=marg_scores_fn,
+                        canonical_keys_fn=canonical_keys_fn,
+                    )
+                elif st_t is not None and st_v is not None and st_t.shape[1] > 0:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_cross_modal_riesz_blocks(
                         x_fit,
                         x_eval,
@@ -1688,6 +1951,10 @@ def fit_calibrated_riesz_sl_arm(
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
+                else:
+                    Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = empty_t, empty_v, 0, empty_t, empty_v, 0
+
+                if n_foc > 0 or n_brd > 0:
                     Zrb_t = np.hstack([Zn_t, Zbc_t]) if (n_brd > 0 and Zn_t.shape[1] > 0) else Zbc_t
                     Zrb_v = np.hstack([Zn_v, Zbc_v]) if (n_brd > 0 and Zn_v.shape[1] > 0) else Zbc_v
                     for ci, (kind_c, lam_c) in enumerate(cross_cfgs):
@@ -1785,18 +2052,44 @@ def fit_calibrated_riesz_sl_arm(
         )
         if include_cross_modal_interactions:
             ev_cross_s = anc_ev
-            if use_cross and st_tf is not None and st_vf is not None and st_tf.shape[1] > 0:
+            if use_cross:
                 kind_c, lam_c = cross_cfgs[best_ci_s]
-                Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_cross_modal_riesz_blocks(
-                    X_s,
-                    X_ev,
-                    st_tf,
-                    st_vf,
-                    t_s,
-                    e_tr=e_sc,
-                    marg_scores_fn=marg_scores_fn,
-                    canonical_keys_fn=canonical_keys_fn,
+                use_multi_f = s_pool_slices is not None and (
+                    len({str(p_nm) for p_nm, s0, s1 in s_pool_slices if int(s1) > int(s0)}) >= 2
+                    or (st_tf is not None and st_tf.shape[1] > 0 and len(s_pool_slices) >= 1)
                 )
+                if use_multi_f and s_pool_slices is not None:
+                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_multipool_cross_modal_riesz_blocks(
+                        X_s,
+                        X_ev,
+                        s_pool_slices,
+                        st_tf,
+                        st_vf,
+                        t_s,
+                        e_tr=e_sc,
+                        marg_scores_fn=marg_scores_fn,
+                        canonical_keys_fn=canonical_keys_fn,
+                    )
+                elif st_tf is not None and st_vf is not None and st_tf.shape[1] > 0:
+                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_cross_modal_riesz_blocks(
+                        X_s,
+                        X_ev,
+                        st_tf,
+                        st_vf,
+                        t_s,
+                        e_tr=e_sc,
+                        marg_scores_fn=marg_scores_fn,
+                        canonical_keys_fn=canonical_keys_fn,
+                    )
+                else:
+                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = (
+                        np.zeros((ns, 0), dtype=np.float64),
+                        np.zeros((len(X_ev), 0), dtype=np.float64),
+                        0,
+                        np.zeros((ns, 0), dtype=np.float64),
+                        np.zeros((len(X_ev), 0), dtype=np.float64),
+                        0,
+                    )
                 if kind_c == "focused" and n_foc_f > 0:
                     ev_cross_s = _fit_tan_anchored_bal(
                         Z_foc_tf, Z_foc_vf, eta0_s, eta0_ev, t_s, lam=lam_c, eta_clip=eta_clip, alpha_max=a_max
@@ -1817,7 +2110,7 @@ def fit_calibrated_riesz_sl_arm(
     # 1. Outer validation weights alpha_va (fit on full tr -> predict va)
     alpha_va, w_sl = _fit_and_predict_split(
         X_tr_xa, X_va_xa, e_tr, e_arm_va, t_f, in_folds, sent_tr, sent_va, e_arm_mj_by_fold,
-        eta_clip=eta_clip,
+        eta_clip=eta_clip, s_pool_slices=pool_slices,
     )
 
     # 2. Strictly I_m-free nested itr-only inner-OOF weights alpha_tr_in (Astra 6012fbcd §3.2 / A60-2):
@@ -1839,10 +2132,17 @@ def fit_calibrated_riesz_sl_arm(
         )
         s_tr_m = sent_tr.slice_rows(itr) if (has_sent and sent_tr is not None) else None
         s_va_m = sent_tr.slice_rows(iva) if (has_sent and sent_tr is not None) else None
-        x_fit, x_eval = feature_pair(itr, iva) if feature_pair is not None else (X_tr_xa[itr], X_tr_xa[iva])
+        if pool_pair is not None:
+            x_fit, x_eval, m_pools = pool_pair(itr, iva)
+        elif feature_pair is not None:
+            x_fit, x_eval = feature_pair(itr, iva)
+            m_pools = pool_slices
+        else:
+            x_fit, x_eval = X_tr_xa[itr], X_tr_xa[iva]
+            m_pools = pool_slices
         al_iva_m, _ = _fit_and_predict_split(
             x_fit, x_eval, e_itr_m, e_iva_m, t_f[itr], sub_f_m, s_tr_m, s_va_m, None,
-            eta_clip=eta_m, inner=inner, parent=itr,
+            eta_clip=eta_m, inner=inner, parent=itr, s_pool_slices=m_pools,
         )
         alpha_tr_in[iva] = al_iva_m
 

@@ -69,6 +69,19 @@ from oci.swarm_pipeline.round3_components import (
     prepare_sentence_set_cache,
     run_oof_rmst_censor_support_proposals,
 )
+from oci.swarm_pipeline.arm_calibration import (
+    calibrate_arm_predictions,
+    calibrate_deployed_arm_pair,
+    calibrate_rmst_midpoint_once,
+    project_logit_moment_arms,
+)
+from oci.swarm_pipeline.modality_presence import (
+    ModalityPresenceView,
+    NestedModalityPresence,
+    compute_capture_state_shift,
+    fit_modality_presence_map,
+    prepare_modality_presence_cache,
+)
 from oci.swarm_pipeline.schema import CausalEstimator, CausalPrediction, FactualStudy, PatientHistory, PatientNote
 from oci.swarm_pipeline.wide_screen import WideScreen
 
@@ -83,6 +96,7 @@ _V3_BLOCK_ORDER: tuple[str, ...] = (
     "manual",
     "longitudinal_ts",
     "encounter",
+    "modality_presence",
     "text_numeric",
     "text_num_neural",
     "text_embed_sem",
@@ -94,7 +108,9 @@ _V3_BLOCK_ORDER: tuple[str, ...] = (
     "cadence",
 )
 _BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(_V3_BLOCK_ORDER)}
-_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset({"text_num_neural", "neural_mil", "encounter"})
+_COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset(
+    {"text_num_neural", "neural_mil", "encounter", "modality_presence"}
+)
 
 # Process-local memoization cache for model directory SHA-256 provenance hashing
 _WEIGHTS_HASH_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
@@ -378,6 +394,27 @@ def _with_encounters(bf: _BlockBundle, view: View) -> _BlockBundle:
         names["encounter"] = list(view.names)
     if not blocks:
         # Retain the number of rows for an encounter-only inner split.
+        blocks["manual"] = np.zeros((bf.n_rows, 0))
+        names["manual"] = []
+    order = tuple(sorted(blocks, key=lambda k: _BLOCK_PRIORITY.get(k, 50)))
+    return _BlockBundle(blocks, names, order)
+
+
+def _with_modality_presence(bf: _BlockBundle, view: ModalityPresenceView) -> _BlockBundle:
+    """Attach or replace fold-local compact modality-presence block without mutating inputs."""
+    z = view.values
+    if z.shape != (bf.n_rows, len(view.names)) or not np.isfinite(z).all():
+        raise ValueError("Malformed modality_presence feature matrix")
+    if "modality_presence" not in bf.blocks and not view.names:
+        return bf
+    blocks = dict(bf.blocks)
+    names = dict(bf.feature_names)
+    blocks.pop("modality_presence", None)
+    names.pop("modality_presence", None)
+    if view.names:
+        blocks["modality_presence"] = z
+        names["modality_presence"] = list(view.names)
+    if not blocks:
         blocks["manual"] = np.zeros((bf.n_rows, 0))
         names["manual"] = []
     order = tuple(sorted(blocks, key=lambda k: _BLOCK_PRIORITY.get(k, 50)))
@@ -817,7 +854,7 @@ def _strip_cadence_from_bundle(bf: _BlockBundle) -> _BlockBundle:
     nn: dict[str, list[str]] = {}
     order: list[str] = []
     for k in bf.block_order:
-        if k in ("cadence", "text_temporal"):
+        if k in ("cadence", "modality_presence", "text_temporal"):
             continue
         arr = bf.blocks[k]
         names = list(bf.feature_names.get(k, [f"{k}__{j}" for j in range(arr.shape[1])]))
@@ -1114,7 +1151,17 @@ def _modality_balanced_screen_cols(
     block_cnt: dict[str, int] = {b_nm: 0 for b_nm, _, _ in slices}
     max_block_cap = max(12, (k_hi * 3) // 8)
     cap_per_block = k_hi if n_blocks <= 1 else max(6, min(max_block_cap, (k_hi * 2) // (n_blocks + 1)))
-    cap_ovr: dict[str, int] = {"neural_mil_repr": 4}
+    cap_ovr: dict[str, int] = {
+        "neural_mil_repr": 4,
+        "modality_presence": min(8, max(4, k_hi // 6)),
+    }
+    if n_blocks >= 2:
+        for b_nm, s0, s1 in slices:
+            if b_nm == "manual":
+                w_man = min(s1, p) - s0
+                if 0 < w_man <= 32:
+                    cap_ovr["manual"] = max(cap_per_block, min(w_man, 16))
+                break
     if block_cap_overrides:
         cap_ovr.update({str(k): int(v) for k, v in block_cap_overrides.items()})
 
@@ -1148,10 +1195,17 @@ def _modality_balanced_screen_cols(
                 continue
             b_cols = [j for j in range(s0, min(s1, p))]
             b_ord = sorted(b_cols, key=lambda j: (-round(float(comb_sc[j]), 7), keys[j]))
-            # Under wide multimodal budgets (k_hi >= 48), protect low-dimensional clinical
-            # blocks (<= 16 cols) from dropping zero-marginal multi-way interaction factors.
-            b_floor_eff = min(12, len(b_cols)) if (k_hi >= 48 and len(b_cols) <= 16) else floor_b
-            b_min_uncond = b_floor_eff if (k_hi >= 48 and len(b_cols) <= 16) else 2
+            # Protect curated narrow a-priori manual clinical covariates (<= 32 cols)
+            # from being crowded out by dense text/encounter/longitudinal blocks.
+            if b_nm == "manual" and 0 < len(b_cols) <= 32:
+                b_floor_eff = min(len(b_cols), 16 if k_hi >= 48 else 8)
+                b_min_uncond = min(len(b_cols), 12 if k_hi >= 48 else 6)
+            elif k_hi >= 48 and len(b_cols) <= 16:
+                b_floor_eff = min(12, len(b_cols))
+                b_min_uncond = b_floor_eff
+            else:
+                b_floor_eff = floor_b
+                b_min_uncond = 2
             added_b = 0
             for j in b_ord:
                 if added_b >= b_floor_eff:
@@ -8666,6 +8720,11 @@ def _reconstruct_deployed_arms_fold(
     force_constant_contrast: bool = False,
     skip_binary_recal: bool = False,
     midpoint_preserving_proj: bool = False,
+    use_logit_moment_proj: bool = False,
+    use_deployed_arm_cal: bool = False,
+    arm_cal_in_folds: np.ndarray | None = None,
+    arm_cal_weights0: np.ndarray | None = None,
+    arm_cal_weights1: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Complete fold-local deployed arm rule (strictly fitted on tr, evaluated on va & q)."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -8703,9 +8762,35 @@ def _reconstruct_deployed_arms_fold(
     u0_va, u1_va = bc_va - 0.5 * tau_va, bc_va + 0.5 * tau_va
     u0_q, u1_q = bc_q - 0.5 * tau_q, bc_q + 0.5 * tau_q
 
+    if use_deployed_arm_cal and not force_constant_contrast:
+        (u0_tr, u0_va, u0_q), (u1_tr, u1_va, u1_q), _ = calibrate_deployed_arm_pair(
+            u0_tr,
+            u1_tr,
+            A_tr,
+            Y_tr,
+            arm_cal_weights0,
+            arm_cal_weights1,
+            arm_cal_in_folds,
+            (u0_tr, u0_va, u0_q),
+            (u1_tr, u1_va, u1_q),
+            outcome_type=outcome_type,
+        )
+
     if force_constant_contrast:
-        proj_fn = project_constant_contrast_box_and_moments
-    elif midpoint_preserving_proj:
+        mu0_va, mu1_va, _ = project_constant_contrast_box_and_moments(
+            u0_tr, u1_tr, u0_va, u1_va, psi0_tr, psi1_tr, is_bounded=is_bnd, lo=0.0, hi=1.0
+        )
+        mu0_q, mu1_q, _ = project_constant_contrast_box_and_moments(
+            u0_tr, u1_tr, u0_q, u1_q, psi0_tr, psi1_tr, is_bounded=is_bnd, lo=0.0, hi=1.0
+        )
+        return mu0_va, mu1_va, mu0_q, mu1_q
+
+    if use_logit_moment_proj and is_bnd:
+        mu0_va, mu1_va, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_va, u1_va, psi0_tr, psi1_tr)
+        mu0_q, mu1_q, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_q, u1_q, psi0_tr, psi1_tr)
+        return mu0_va, mu1_va, mu0_q, mu1_q
+
+    if midpoint_preserving_proj:
         proj_fn = project_midpoint_preserving_arms
     else:
         proj_fn = project_joint_box_and_moments
@@ -8952,6 +9037,7 @@ class _OuterFoldResult:
     attached_encounter_tiers: dict[str, int] = field(default_factory=dict)
     inner_encounter_maps: int = 0
     inner_encounter_widths: tuple[dict[str, int], ...] = ()
+    arm_cal_diag: dict[str, Any] = field(default_factory=dict)
 
 
 def _attach_text_embed_set_if_active(
@@ -10594,9 +10680,11 @@ def _fit_outer_fold_universe(
     use_phrase_balance: bool = False,
     phrase_encoder: Callable[[str], np.ndarray] | None = None,
     encounter_inner: NestedEncounters | None = None,
+    mod_presence_inner: NestedModalityPresence | None = None,
     wide_inner: WideScreen | None = None,
     full_manual_va: np.ndarray | None = None,
     use_cross_modal_riesz: bool = False,
+    use_arm_calibration: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -10809,6 +10897,9 @@ def _fit_outer_fold_universe(
         if encounter_inner is not None:
             a, b = encounter_inner.pair(rows, hold)
             train, evaluate = _with_encounters(train, a), _with_encounters(evaluate, b)
+        if mod_presence_inner is not None:
+            am, bm = mod_presence_inner.pair(rows, hold)
+            train, evaluate = _with_modality_presence(train, am), _with_modality_presence(evaluate, bm)
         return train, evaluate
 
     def _get_inner_bundles(m_id: int, itr_idx: np.ndarray, iva_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
@@ -11259,13 +11350,35 @@ def _fit_outer_fold_universe(
             bf_xa_va_r = _with_selected_manual(bf_xa_va_r, full_manual_va, wide_inner.names, all_manual)
         X_tr_xa_r = bf_xa_tr_r.compact_matrix()
         X_va_xa_r = bf_xa_va_r.compact_matrix()
+        _riesz_pool_map = {
+            "manual": "tab",
+            "modality_presence": "tab",
+            "longitudinal_ts": "ts",
+            "text_numeric": "ts",
+            "text_num_neural": "ts",
+            "encounter": "enc",
+            "text_embed_sem": "txt",
+            "text_embed_drift": "txt",
+            "text_svd": "txt",
+        }
 
-        def _riesz_split(rows: np.ndarray, hold: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            assert encounter_inner is not None
-            a, b = encounter_inner.pair(rows, hold)
-            x = _with_encounters(bf_xa_tr_r.slice_rows(rows), a)
-            y = _with_encounters(bf_xa_tr_r.slice_rows(hold), b)
-            return x.compact_matrix(), y.compact_matrix()
+        def _riesz_pool_slices_of(bundle: _BlockBundle) -> list[tuple[str, int, int]]:
+            return [(_riesz_pool_map.get(b_nm, b_nm), s0, s1) for b_nm, s0, s1 in bundle.compact_block_slices()]
+
+        riesz_pools_outer = _riesz_pool_slices_of(bf_xa_tr_r)
+
+        def _riesz_pool_split(rows: np.ndarray, hold: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[tuple[str, int, int]]]:
+            x = bf_xa_tr_r.slice_rows(rows)
+            y = bf_xa_tr_r.slice_rows(hold)
+            if encounter_inner is not None:
+                a, b = encounter_inner.pair(rows, hold)
+                x, y = _with_encounters(x, a), _with_encounters(y, b)
+            if mod_presence_inner is not None:
+                am, bm = mod_presence_inner.pair(rows, hold)
+                x, y = _with_modality_presence(x, am), _with_modality_presence(y, bm)
+            return x.compact_matrix(), y.compact_matrix(), _riesz_pool_slices_of(x)
+
+        has_nested_riesz_views = (encounter_inner is not None) or (mod_presence_inner is not None)
 
         def _ck_fn_r(mat_c: np.ndarray) -> list[tuple[float, ...]]:
             return _canonical_col_keys(mat_c, sign_canonicalize=True)
@@ -11287,7 +11400,13 @@ def _fit_outer_fold_universe(
             solve_simplex_fn=_solve_simplex_slsqp,
             marg_scores_fn=_marginal_relevance_scores,
             canonical_keys_fn=_ck_fn_r,
-            feature_pair=_riesz_split if encounter_inner is not None else None,
+            pool_slices=riesz_pools_outer if use_cross_modal_riesz else None,
+            pool_pair=(_riesz_pool_split if (has_nested_riesz_views and use_cross_modal_riesz) else None),
+            feature_pair=(
+                (lambda r, h: _riesz_pool_split(r, h)[:2])
+                if (has_nested_riesz_views and not use_cross_modal_riesz)
+                else None
+            ),
             sent_tr=sent_tr,
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm1,
@@ -11306,7 +11425,13 @@ def _fit_outer_fold_universe(
             solve_simplex_fn=_solve_simplex_slsqp,
             marg_scores_fn=_marginal_relevance_scores,
             canonical_keys_fn=_ck_fn_r,
-            feature_pair=_riesz_split if encounter_inner is not None else None,
+            pool_slices=riesz_pools_outer if use_cross_modal_riesz else None,
+            pool_pair=(_riesz_pool_split if (has_nested_riesz_views and use_cross_modal_riesz) else None),
+            feature_pair=(
+                (lambda r, h: _riesz_pool_split(r, h)[:2])
+                if (has_nested_riesz_views and not use_cross_modal_riesz)
+                else None
+            ),
             sent_tr=sent_tr,
             sent_va=sent_va,
             e_arm_mj_by_fold=e_mj_arm0,
@@ -11892,6 +12017,102 @@ def _fit_outer_fold_universe(
             mu0_q_s = np.clip(mu0_q_s, 1e-5, 1.0 - 1e-5)
             mu1_va_s = np.clip(mu1_va_s, 1e-5, 1.0 - 1e-5)
             mu1_q_s = np.clip(mu1_q_s, 1e-5, 1.0 - 1e-5)
+
+    # 3b. Round 9 Stage-A strictly fold-honest, I_m-decoupled arm nuisance calibration
+    arm_cal_diag_k: dict[str, Any] = {}
+    w0_cal_ref_k: np.ndarray | None = None
+    w1_cal_ref_k: np.ndarray | None = None
+    if use_arm_calibration:
+        mu0_in_pre = mu0_in.copy()
+        mu1_in_pre = mu1_in.copy()
+        w0_cal_ref_k = (
+            np.asarray(alpha0_in_k, dtype=np.float64)
+            if (alpha0_in_k is not None and np.all(np.isfinite(alpha0_in_k)))
+            else 1.0 / np.clip(1.0 - e_in, 0.05, 1.0)
+        )
+        w1_cal_ref_k = (
+            np.asarray(alpha1_in_k, dtype=np.float64)
+            if (alpha1_in_k is not None and np.all(np.isfinite(alpha1_in_k)))
+            else 1.0 / np.clip(e_in, 0.05, 1.0)
+        )
+        cal_ref_0 = calibrate_arm_predictions(
+            mu0_in_pre,
+            Y_in_eff,
+            A_tr < 0.5,
+            w0_cal_ref_k,
+            in_folds,
+            (mu0_va_s, mu0_q_s),
+            outcome_type=outcome_type,
+        )
+        cal_ref_1 = calibrate_arm_predictions(
+            mu1_in_pre,
+            Y_in_eff,
+            A_tr >= 0.5,
+            w1_cal_ref_k,
+            in_folds,
+            (mu1_va_s, mu1_q_s),
+            outcome_type=outcome_type,
+        )
+        mu0_va_s, mu0_q_s = cal_ref_0.transformed
+        mu1_va_s, mu1_q_s = cal_ref_1.transformed
+
+        # Strictly I_m-decoupled inner-OOF arm calibration (zero iva contact!)
+        if mu_mj_by_fold:
+            mu0_in_cal = mu0_in_pre.copy()
+            mu1_in_cal = mu1_in_pre.copy()
+            for m_f in uniq_in:
+                mi_f = int(m_f)
+                iva_f = np.where(in_folds == m_f)[0]
+                if mi_f not in mu_mj_by_fold:
+                    continue
+                idx_mj, m0_mj, m1_mj, y_mj = mu_mj_by_fold[mi_f]
+                w0_mj: np.ndarray | None = None
+                w1_mj: np.ndarray | None = None
+                if mi_f in e_mj_by_fold:
+                    idx_e_m, e_mj_m = e_mj_by_fold[mi_f]
+                    if len(idx_e_m) == len(idx_mj):
+                        if np.array_equal(idx_e_m, idx_mj):
+                            e_al_m = e_mj_m
+                        else:
+                            e_map_m = {int(ii): float(ee) for ii, ee in zip(idx_e_m, e_mj_m, strict=True)}
+                            e_al_m = np.array([e_map_m[int(ii)] for ii in idx_mj], dtype=np.float64)
+                        w0_mj = 1.0 / np.clip(1.0 - e_al_m, 0.05, 1.0)
+                        w1_mj = 1.0 / np.clip(e_al_m, 0.05, 1.0)
+                if len(uniq_in) == 3:
+                    sub_f_cal: np.ndarray | None = in_folds[idx_mj]
+                elif crossfit_aux and mi_f in sub_calibration and len(sub_calibration[mi_f].folds) == len(idx_mj):
+                    sub_f_cal = sub_calibration[mi_f].folds
+                else:
+                    sub_f_cal = None
+                c0_m = calibrate_arm_predictions(
+                    m0_mj,
+                    y_mj,
+                    A_tr[idx_mj] < 0.5,
+                    w0_mj,
+                    sub_f_cal,
+                    (mu0_in_pre[iva_f],),
+                    outcome_type=outcome_type,
+                )
+                c1_m = calibrate_arm_predictions(
+                    m1_mj,
+                    y_mj,
+                    A_tr[idx_mj] >= 0.5,
+                    w1_mj,
+                    sub_f_cal,
+                    (mu1_in_pre[iva_f],),
+                    outcome_type=outcome_type,
+                )
+                mu0_in_cal[iva_f] = c0_m.transformed[0]
+                mu1_in_cal[iva_f] = c1_m.transformed[0]
+            mu0_in = mu0_in_cal
+            mu1_in = mu1_in_cal
+
+        arm_cal_diag_k = {
+            "stage_a_arm0": cal_ref_0.chosen,
+            "stage_a_arm1": cal_ref_1.chosen,
+            "stage_a_arm0_params": cal_ref_0.params,
+            "stage_a_arm1_params": cal_ref_1.params,
+        }
 
     # 4. Inner-OOF TMLE & Orthogonal Residuals strictly inside tr (ZERO va contact!)
     mu0_in_raw = mu0_in.copy()
@@ -12775,6 +12996,11 @@ def _fit_outer_fold_universe(
             bc0_in, bc0_va, bc0_q = _calibrate_binary_midpoint_once(
                 b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in
             )
+        elif outcome_type == "rmst" and use_arm_calibration:
+            bc0_in, bc0_va, bc0_q, rmst_mid_diag = calibrate_rmst_midpoint_once(
+                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds
+            )
+            arm_cal_diag_k["rmst_midpoint"] = rmst_mid_diag
         else:
             bc0_in, bc0_va, bc0_q = b0_in, b0_va, b0_q
         recal_diag_1.update({"chosen": "fixed_const_midpoint"})
@@ -12803,6 +13029,11 @@ def _fit_outer_fold_universe(
                     A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
                     force_constant_contrast=False, skip_binary_recal=True,
                     midpoint_preserving_proj=v34_hardened,
+                    use_logit_moment_proj=bool(use_arm_calibration and is_bnd),
+                    use_deployed_arm_cal=bool(use_arm_calibration),
+                    arm_cal_in_folds=in_folds if use_arm_calibration else None,
+                    arm_cal_weights0=w0_cal_ref_k,
+                    arm_cal_weights1=w1_cal_ref_k,
                 )
             deployed_va[alpha] = (m0v * y_scale_k + y_loc_k, m1v * y_scale_k + y_loc_k)
             deployed_q[alpha] = (m0q * y_scale_k + y_loc_k, m1q * y_scale_k + y_loc_k)
@@ -12916,6 +13147,7 @@ def _fit_outer_fold_universe(
         riesz_ess_arm0=riesz_ess0_k,
         riesz_ess_arm1=riesz_ess1_k,
         phrase_basis=phrase_basis,
+        arm_cal_diag=arm_cal_diag_k,
     )
 
 
@@ -13631,6 +13863,12 @@ class _OutsideInCausalPipelineBase:
             extra = {**result.extra, "encounters": encounters.report()}
             if getattr(self, "encounter_mode", "off") != "off":
                 extra["unseen_encounter_feed_query_mask"] = encounters.unseen_query_feed_mask().tolist()
+            if getattr(self, "use_modality_presence", False) and "capture_state_shift" not in extra:
+                mod_diag_fallback = compute_capture_state_shift(prepare_modality_presence_cache(study))
+                extra["capture_state_shift"] = mod_diag_fallback
+                extra["unseen_modality_capture_query_mask"] = mod_diag_fallback[
+                    "unseen_modality_capture_query_mask"
+                ]
             if screening is not None:
                 extra["wide_screen"] = screening
             return replace(result, extra=extra)
@@ -13747,7 +13985,13 @@ class _OutsideInCausalPipelineBase:
 
             study_feat = canonicalize_study_notes_units(study_feat)
 
-        base_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=neural_res.embedder)
+        use_mod_pres = bool(getattr(self, "use_modality_presence", False))
+        mod_cache = prepare_modality_presence_cache(study_feat) if use_mod_pres else None
+        capture_shift_diag = compute_capture_state_shift(mod_cache) if mod_cache is not None else None
+        base_feat = MultimodalLongitudinalFeaturizerV2(
+            note_embedder=neural_res.embedder,
+            min_numeric_key_fraction=(0.02 if use_mod_pres else 0.03),
+        )
         cache = base_feat.prepare_cache(study_feat)
         num_cache = self._prepare_neural_numeric_cache(study_feat)
         mil_cache = None
@@ -13963,15 +14207,21 @@ class _OutsideInCausalPipelineBase:
             if screening is not None:
                 zm = bf_tr.blocks.get("manual")
                 width = 0 if zm is None else zm.shape[1]
-                reason = "survival" if is_rmst else "narrow"
+                reason = "narrow"
                 chosen = width
                 # Gate on the supplied schema, independent of missing indicators
                 # discovered on the wider outer fit.
-                if not is_rmst and zm is not None and study.d_manual > max(32, math.ceil(math.sqrt(len(tr)))):
+                if zm is not None and study.d_manual > max(32, math.ceil(math.sqrt(len(tr)))):
                     names = tuple(bf_tr.feature_names["manual"])
                     full_manual_va = bf_va.blocks["manual"]
                     wide_inner = WideScreen(
-                        zm, names, a_int[tr], y_raw[tr], np.asarray(study.X_manual_ctx[tr], dtype=np.float64)
+                        zm,
+                        names,
+                        a_int[tr],
+                        y_raw[tr],
+                        np.asarray(study.X_manual_ctx[tr], dtype=np.float64),
+                        event=(ev_ctx[tr] if (is_rmst and ev_ctx is not None) else None),
+                        horizon=(rmst_H if is_rmst else None),
                     )
                     keep, reason = wide_inner.outer()
                     chosen = int(keep.sum())
@@ -13985,6 +14235,16 @@ class _OutsideInCausalPipelineBase:
                 bf_tr = _with_encounters(bf_tr, encounter_views[0])
                 bf_va = _with_encounters(bf_va, encounter_views[1])
                 bf_q = _with_encounters(bf_q, encounter_views[2])
+
+            mod_presence_inner: NestedModalityPresence | None = None
+            if mod_cache is not None and not excl_cad:
+                tr_mod_rows = tuple(mod_cache.ctx[int(i)] for i in tr)
+                va_mod_rows = tuple(mod_cache.ctx[int(i)] for i in va)
+                mod_map_k = fit_modality_presence_map(tr_mod_rows)
+                mod_presence_inner = NestedModalityPresence(tr_mod_rows)
+                bf_tr = _with_modality_presence(bf_tr, ModalityPresenceView.transform(mod_map_k, tr_mod_rows))
+                bf_va = _with_modality_presence(bf_va, ModalityPresenceView.transform(mod_map_k, va_mod_rows))
+                bf_q = _with_modality_presence(bf_q, ModalityPresenceView.transform(mod_map_k, mod_cache.query))
 
             if num_cache is not None and num_cache.active:
                 from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
@@ -14148,9 +14408,11 @@ class _OutsideInCausalPipelineBase:
                     "use_phrase_balance": getattr(self, "use_phrase_balance", False),
                     "in_folds_override": in_folds_k,
                     "encounter_inner": encounter_inner,
+                    "mod_presence_inner": mod_presence_inner,
                     "wide_inner": wide_inner,
                     "full_manual_va": full_manual_va,
                     "use_cross_modal_riesz": bool(getattr(self, "use_cross_modal_riesz", False)),
+                    "use_arm_calibration": bool(getattr(self, "use_arm_calibration", False)),
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
                     "mil_inner_bundles": mil_inner_k,
@@ -15411,6 +15673,10 @@ class _OutsideInCausalPipelineBase:
             mu0_q_out, mu1_q_out, tau_q_out = project_constant_contrast_box_and_moments(
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
             )
+        elif bool(getattr(self, "use_arm_calibration", False)) and alpha_star > 0.0 and is_bnd:
+            mu0_q_out, mu1_q_out, tau_q_out = project_logit_moment_arms(
+                u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1
+            )
         elif self._v34_hardened:
             mu0_q_out, mu1_q_out, tau_q_out = project_midpoint_preserving_arms(
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0,
@@ -15479,6 +15745,9 @@ class _OutsideInCausalPipelineBase:
                 )
             if encounters.diagnostics is not None:
                 bf_diag = _with_encounters(bf_diag, encounters.diagnostics[0])
+            if mod_cache is not None and not excl_cad:
+                mod_diag_map = fit_modality_presence_map(mod_cache.ctx)
+                bf_diag = _with_modality_presence(bf_diag, ModalityPresenceView.transform(mod_diag_map, mod_cache.ctx))
             Z_adj_diag = bf_diag.concat()
             adj_names: list[str] = []
             for blk_k in bf_diag.block_order:
@@ -15627,6 +15896,19 @@ class _OutsideInCausalPipelineBase:
         if self._continuous_midpoint_recal:
             v31_extra["midpoint_recalibration"] = fold_midpoint_recal
             v31_extra["oof_gate_margin"] = float(gate_margin)
+        if bool(getattr(self, "use_arm_calibration", False)):
+            v31_extra["arm_calibration"] = {
+                "enabled": True,
+                "folds": [fk.arm_cal_diag for fk in fold_results],
+                "projection_mode": (
+                    "constant_contrast_box"
+                    if alpha_star <= 0.0
+                    else ("logit_moment" if is_bnd else "affine_moment")
+                ),
+            }
+        if capture_shift_diag is not None:
+            v31_extra["capture_state_shift"] = capture_shift_diag
+            v31_extra["unseen_modality_capture_query_mask"] = capture_shift_diag["unseen_modality_capture_query_mask"]
 
         return CausalPrediction(
             mu0=mu0_q_out * out_scale,
@@ -16198,6 +16480,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         encounter_rich_features: bool = False,
         use_wide_screen: bool = False,
         use_cross_modal_riesz: bool = False,
+        use_arm_calibration: bool = False,
+        use_modality_presence: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -16210,6 +16494,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.encounter_rich_features = bool(encounter_rich_features)
         self.use_wide_screen = bool(use_wide_screen)
         self.use_cross_modal_riesz = bool(use_cross_modal_riesz)
+        self.use_arm_calibration = bool(use_arm_calibration)
+        self.use_modality_presence = bool(use_modality_presence)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
