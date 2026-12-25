@@ -14,7 +14,7 @@ The swarm schema originally had notes, labs, vital signs and patient-reported ou
 
 ## Did encounter access help?
 
-The [protocol](protocol.md) fixed **sequence versus off** as primary. All four encounter modes faced the same full-record targets on 96 studies from 12 synthetic laws. The [independent recount](independent.json) agreed with the official calculation across 400 fits and 496 paired comparisons. There were no worker failures or retries.
+The [protocol](protocol.md) fixed **sequence versus off** as primary. All four encounter modes faced the same full-record targets on 96 studies from 12 synthetic laws. The [independent recount](independent.json) agreed with the official calculation across 400 scheduled outputs and 496 paired comparisons. Of the 400 jobs, 26 withheld before fitting. There were no worker failures or retries.
 
 | Primary loss | Paired | Off | Sequence | Change | Monte Carlo SE | Better / worse |
 |---|---:|---:|---:|---:|---:|---:|
@@ -23,7 +23,7 @@ The [protocol](protocol.md) fixed **sequence versus off** as primary. All four e
 
 PEHE is the root mean square error of the predicted conditional treatment effect across query patients. Both losses are divided by the law’s outcome SD under fair randomization, averaged within law and then equally across laws. The reductions were **47.7% and 28.0%**. These are conditional on both methods making an eligible estimate. The SEs describe repeated draws of these particular laws. Eight draws per law give limited evidence about coverage or new settings.
 
-The ATE comparison improved in four of eight laws and worsened in four. Its four missing pairs were all in `home_register`, including draws where off had larger errors. Off’s scaled absolute error averaged .0732 on the four withdrawn draws and .0332 on the four retained ones. Sequence averaged .0518 on those four retained draws. The incompleteness itself vetoes promotion. Dropping any single law left both overall changes favorable. Giving the seven ATE families equal weight in a post hoc check reduced the improvement from .0514 to .0434.
+The ATE comparison improved in four of eight laws and worsened in four. Its four missing pairs were all in `home_register`, including draws where off had larger errors. Off’s scaled absolute error averaged .0732 on the four withdrawn draws and .0332 on the four retained ones. Sequence averaged .0518 on those four retained draws. The incomplete comparison vetoes promotion under the protocol. Dropping any single law left both overall changes favorable. Giving the seven ATE families equal weight in a post hoc check reduced the improvement from .0514 to .0434.
 
 ### Which information mattered?
 
@@ -45,7 +45,7 @@ Overall, sequence beat its own constant prediction in 24/32 powered studies, up 
 
 ## Why the default stays unchanged
 
-**All four encounter modes missed the treatment gap.** In `winter_policy`, 379 query patients had zero probability of treatment. Sequence predicted .173 on average and flagged none. It returned point estimates in all eight studies with no identification bounds. Two estimates fell outside the entire compatible population range of −.20283 to −.01723. Off placed all eight outside. The [support inspection](support.md) shows how moving one exacerbation from day −100 to −80 can change propensity from .49 to zero without changing a single raw feature. This illustrates a limitation of the representation. The default screen also has finite search and sample limits. The optional joint screen was off.
+**All four encounter modes missed the treatment gap.** In `winter_policy`, 379 query patients had zero probability of treatment. Sequence mode assigned these patients a mean predicted treatment probability of .173 and flagged none. It returned point estimates in all eight studies with no identification bounds. Two estimates fell outside the entire compatible population range of −.20283 to −.01723. Off placed all eight outside. The [support inspection](support.md) shows how moving one exacerbation from day −100 to −80 can change propensity from .49 to zero without changing a single raw feature. This illustrates a limitation of the representation. The default screen also has finite search and sample limits. The optional joint screen was off.
 
 **Follow-up improved at a price.** In `home_transfer`, sequence withheld 8/8 estimates compared with 1/8 for off and correctly localized 577/650 affected patients compared with 4/650. All eight sequence bounds contained the compatible interval, but their mean width was 460 days for a compatible width of 61 days under the stipulated assessment schedule. Across all studies, warnings on supported query patients rose from 17 to 329 out of 23,547. Of 312 new false warnings, 293 came from `home_register`, where late follow-up is very sparse but positive. Bag and sequence both withheld four of eight there. Each withdrawal preceded the fitted treatment support assessment.
 
