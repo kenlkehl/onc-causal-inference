@@ -44,6 +44,8 @@ The SD column concerns paired changes in the primary ATE loss. See the [absolute
 
 ## What actually ran
 
+**Runtime.** All 100 initial attempts succeeded in 12 slots. From the first recorded job start to the last job finish was 5,380.70 seconds, or 89 minutes 41 seconds. The time around `fit_predict` summed to 30,479.76 seconds for 50 reference jobs and 30,623.48 seconds for 50 challenger jobs, about 17.0 worker-hours together. The observed 0.47% difference includes contention and scheduling. These are overlapping elapsed times. They do not measure processor time or establish an intrinsic speed difference. See the [job records](evidence/jobs.json) and [verification instructions](verify.md).
+
 The [selected bundle](selection.md) adds phrase adjustment and transfer, sparse assignment and effect models, and joint treatment and follow-up screens to both methods' common foundation. Both used CPU, seed zero, five folds, frozen TinyOncBERT and neural numeric processing where applicable. There was no encoder retraining, SPLADE or multiple-instance learning in either method. [The implementation guide](using_v35.md) gives the exact switches.
 
 Both methods used neural text and prepared numeric inputs on all 40 multimodal cases. Five early follow-up exits per method occurred before outer training. Across the candidate's 175 fitted phrase folds, there were **zero recorded transfers** on outer validation or query rows. Phrase assignment received positive average weight above 10⁻⁸ on 29 of 30 identifiable multimodal draws. The sparse effect and assignment models exceeded that threshold on 37 and 36 of the 40 identifiable draws. No forest failed. Every root fallback was a documented support exit. These are bundled comparisons. There is no basis for attributing gains to phrase transfer, changing the encoder, or crediting the extra screens.
@@ -62,3 +64,11 @@ Both methods used neural text and prepared numeric inputs on all 40 multimodal c
 3. Test the individual additions separately before choosing another bundle. Include a genuine vocabulary shift and harder supported versus unsupported pairs. Reserve another independent panel for confirmation. All Round 7 outcomes are now exposed.
 
 For reproduction, run `~/thisenv/bin/python -I -B scripts/swarm/verify_round7.py --recount --also-public` from the lab root. This replays the committed evidence without fitting.
+
+## Audit addendum · 25 December 2026 UTC
+
+[The follow-up review](../round7_response/report.md) distinguishes the scored snapshot, later repairs and fresh development checks. It addresses the eleven findings of Gemini's review. The [working reference guide](pipeline.md) gives the branch configuration. The [replay instructions](verify.md) explain the scope of verification.
+
+* **Evidence is concentrated.** One scenario accounted for more than the entire net improvement in the primary conditional loss. Endurance still had the wrong sign in four of five candidate estimates. The nominal intervals missed seven of fifteen candidate nulls. The noise criterion failed for both models. The six options stay off.
+* **The benchmark has limits.** The independent evaluation used recurring words across writing styles, partly shared phrasing, well-separated numeric ranges, regular documentation and two simple categorical support gaps. It tested neither native encounter-code histories nor missing-note patterns, general semantic transfer, or comprehensive support detection.
+* **Repairs after scoring.** The branch now includes further discrete support fixes and revisions to experimental text, follow-up and sparse predictors. The [public maintenance comparison](maintenance/README.md) and follow-up development checks use exposed studies only. Neither changes the independent scores or provides a new independent estimate for the current code.

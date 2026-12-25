@@ -1,8 +1,8 @@
 """Read-only replay of the original Round 7 Git record with no new fits.
 
 Run this script in the lab checkout. The pinned verification code and the
-generator are read from Git into an empty directory. The current evidence
-and results must also be present and match their original commits.
+generator are read from Git into an empty directory. The current evidence,
+results, published supplements and report must match their pinned versions.
 """
 
 from __future__ import annotations
@@ -13,13 +13,42 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from hashlib import sha256
 from pathlib import Path
 
 SOURCE = "0872ac6f65cf579aa603ccf45171236d7bb8dfaa"
 PREDICTIONS = "af2cefd2b434381a45489356504b51ae95a0b97f"
 SCORES = "03a665c1b33052a906937efbd1d982e38721e6f7"
+PUBLICATION = "b2c242987201f4433df6446e5d7e92816b245153"
+SUPPLEMENTS = ("independent.json", "manual_columns.csv", "error_breakdown.csv", "compare.html")
+# None requires the original Git blob. On revision, pin the sole accepted report
+# here without changing PUBLICATION or any of the supplemental records.
+REVISED_REPORT_SHA256 = "5d6da35fcacdb78e2532f1696bd833a1adcb01f327dfe89225faefb2d8d8c97b"
 DOC = "docs/swarm/round7"
 SCOPE = ("oci", "benchmarks", "scripts", "tests", DOC, "pyproject.toml")
+
+
+def verify_publication(repo, env):
+    """Compare published bytes only. Return the original independent recount."""
+    original = {}
+    for name in (*SUPPLEMENTS, "report.md"):
+        path = repo / DOC / name
+        if path.is_symlink() or not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Missing or linked Round 7 publication file: {name}")
+        original[name] = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "blob", f"{PUBLICATION}:{DOC}/{name}"],
+            stdout=subprocess.PIPE,
+            env=env,
+            check=True,
+        ).stdout
+        data = path.read_bytes()
+        if name == "report.md" and REVISED_REPORT_SHA256 is not None:
+            matches = sha256(data).hexdigest() == REVISED_REPORT_SHA256
+        else:
+            matches = data == original[name]
+        if not matches:
+            raise ValueError(f"Changed Round 7 publication file: {name}")
+    return original["independent.json"]
 
 
 def main(argv=None):
@@ -32,7 +61,7 @@ def main(argv=None):
     parser.add_argument(
         "--recount",
         action="store_true",
-        help="Recompute the decisions with the separate reviewer implementation.",
+        help="Recompute the reviewer decisions and match the published independent.json bytes.",
     )
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
@@ -49,6 +78,7 @@ def main(argv=None):
         NUMBA_NUM_THREADS="1",
         TOKENIZERS_PARALLELISM="false",
     )
+    published_recount = verify_publication(repo, env)
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         root = base / "verified"
@@ -96,6 +126,8 @@ def main(argv=None):
                     stdout=g,
                 )
             replay(f"{DOC}/recount/compare.py", str(repo / DOC / "results"), str(audit))
+            if audit.read_bytes() != published_recount:
+                raise ValueError("Regenerated recount differs from the published independent.json")
         if args.also_public:
             for panel in ("development", "width_check"):
                 replay(f"{DOC}/public_replay.py", panel)

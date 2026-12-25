@@ -16,6 +16,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+# test_round7_public_legacy_coverage.py retains their separable live checks.
 # The ten excluded V35 functions combine regression tests with historical
 # roster or manifest calculations, unsupported development draws or mergers.
 EXCLUDE = {
@@ -73,6 +74,7 @@ GROUPS = {
         "audit_r4_rmst",
     ),
     "v35": ("unified_v35",),
+    "verification": ("verify_round7",),
     "new": tuple(
         sorted(
             f.stem[5:]
