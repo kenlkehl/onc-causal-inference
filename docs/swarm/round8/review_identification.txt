@@ -1,0 +1,24 @@
+Round 8 post-lock identification checks
+6a739636a65ad0be922a2172ff3a9f898bcc6c37d36c3ffa1af17d858701124f
+Metabolic mixture   270 patterns, both states possible throughout
+RMST arm cells      126 unique solutions, 6 incompatible tail equations
+Reference checks    4350 census rows across 12 laws
+  Four confounded nulls, powered z 8.465 to 13.161, weak z 1.472
+winter_policy       gap 0.18559577, interval [-0.20282527, -0.01722950]
+  winter_window   Treated in the corresponding supported region
+    E(count) 4.1811, P(none) 0.01515143, E(empty cells) 32.428 of 36
+Without schedule    ATE infimum -37.96883084 days
+home_transfer       gap 0.33921289, interval [-27.20953255, 33.75982441]
+  home_register   Treated at risk on day 126 in the corresponding supported region
+    E(count) 10.1559, P(none) 0.00003692, E(empty cells) 1.618 of 6
+  home_register   Treated at risk on day 252 in the corresponding supported region
+    E(count) 4.6520, P(none) 0.00944220, E(empty cells) 2.990 of 6
+clinic_link context P(K>=4, all code systems unavailable) 3.9145129e-09
+  Age <70, SBP <140, no routine notes or series, P(K>=4) 0.000942
+  Conditional mean effect in that group -1.769758
+clinic_link query   P(K>=4, all code systems unavailable) 0.092557581
+  Age <70, SBP <140, no routine notes or series, P(K>=4) 0.991398
+  Conditional mean effect in that group 0.479658
+First sentences     25 distinct length signatures among 25
+Primary controls    P(any complete nuisance column per context) <= 4.52345e-33
+  16 of 16 contexts with three complete columns and one albumin-range column

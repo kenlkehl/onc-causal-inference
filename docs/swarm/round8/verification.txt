@@ -1,0 +1,10 @@
+Fraction of sign variance left 967971331917429/1100000000000000 0.8799739381067536
+Amplitude 6.2   date deletion 4.9297649972   bag bound 4.6244610070
+Amplitude 0.55   date deletion 0.4373178627   bag bound 0.4102344442
+With K   CATE floor 1.0219042428   observed contrast bias -0.1148291758
+Without register            RMSE     Mean error
+Query effect        2.2153403119  0.0000000000
+Context effect      5.1745531874 -0.8817730972
+No routine chart    2.8846139463  0.0000000000
+Query contrast      2.2460954117  0.3329555649
+Context contrast    5.1530355489 -0.6129292226
