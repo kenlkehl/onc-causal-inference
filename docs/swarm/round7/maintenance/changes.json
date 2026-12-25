@@ -1,0 +1,62 @@
+{
+  "development_changes": {
+    "r5_05 draw 0 candidate": {
+      "array_elements": {},
+      "table_columns": [
+        "prediction"
+      ],
+      "warning_patients": {}
+    },
+    "r5_05 draw 1 candidate": {
+      "array_elements": {},
+      "table_columns": [
+        "prediction"
+      ],
+      "warning_patients": {}
+    }
+  },
+  "diagnostic_keys_with_changes": {
+    "identification_bounds": 2,
+    "observed_support": 34
+  },
+  "diagnostic_paths": {
+    "added": {
+      "/identification_bounds/observed_support/joint_screen_truncated": 2,
+      "/observed_support/joint_screen_truncated": 34
+    }
+  },
+  "failed_probes": [
+    [
+      "reference.noise_0",
+      "reference.noise_1",
+      "reference.noise_2",
+      "reference.noise_3",
+      "reference.noise_4",
+      "candidate.noise_0",
+      "candidate.noise_1",
+      "candidate.noise_2",
+      "candidate.noise_3",
+      "candidate.noise_4"
+    ],
+    [
+      "reference.noise_0",
+      "reference.noise_1",
+      "reference.noise_2",
+      "reference.noise_3",
+      "reference.noise_4",
+      "candidate.noise_0",
+      "candidate.noise_1",
+      "candidate.noise_2",
+      "candidate.noise_3",
+      "candidate.noise_4"
+    ]
+  ],
+  "jobs": 36,
+  "probe_changes": {},
+  "probe_jobs": 26,
+  "query_rows": {
+    "candidate": 4600,
+    "reference": 4600
+  },
+  "studies": 18
+}
