@@ -1,0 +1,1337 @@
+[
+  {
+    "name": "wide1",
+    "result": {
+      "ate_err_clean": 0.04719665542268742,
+      "ate_err_delta": 0.01002000174553147,
+      "ate_err_noisy": 0.05721665716821889,
+      "eif_se_n": 0.09418010101134103,
+      "passed": false,
+      "pehe_clean": 0.24544210867434774,
+      "pehe_degradation_ratio": 1.3697873325033145,
+      "pehe_delta": 0.09076138265067568,
+      "pehe_noisy": 0.3362034913250234,
+      "seed": 0,
+      "study_seed": 61
+    },
+    "source": "9036e9b5fb6347234404da6985c3fd5224eb08b037c2edd8a3b3eb1d9b36a1f3",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          }
+        ],
+        1.0
+      ]
+    ]
+  },
+  {
+    "name": "wide1",
+    "result": {
+      "ate_err_clean": 0.16981705711707648,
+      "ate_err_delta": 0.027481010413211937,
+      "ate_err_noisy": 0.19729806753028842,
+      "eif_se_n": 0.09417390088927607,
+      "passed": false,
+      "pehe_clean": 0.34220121399108866,
+      "pehe_degradation_ratio": 1.7558572003389814,
+      "pehe_delta": 0.25865525155990493,
+      "pehe_noisy": 0.6008564655509936,
+      "seed": 1,
+      "study_seed": 62
+    },
+    "source": "9036e9b5fb6347234404da6985c3fd5224eb08b037c2edd8a3b3eb1d9b36a1f3",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 3
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide1",
+    "result": {
+      "ate_err_clean": 0.05796410914023964,
+      "ate_err_delta": -0.04573003303122239,
+      "ate_err_noisy": 0.01223407610901725,
+      "eif_se_n": 0.09416932608409742,
+      "passed": false,
+      "pehe_clean": 0.4199054390794123,
+      "pehe_degradation_ratio": 1.3228817909375776,
+      "pehe_delta": 0.13557982019439058,
+      "pehe_noisy": 0.5554852592738029,
+      "seed": 2,
+      "study_seed": 63
+    },
+    "source": "9036e9b5fb6347234404da6985c3fd5224eb08b037c2edd8a3b3eb1d9b36a1f3",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        0.5
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 3
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide1",
+    "result": {
+      "ate_err_clean": 0.09984880905453535,
+      "ate_err_delta": -0.03006531741757247,
+      "ate_err_noisy": 0.06978349163696287,
+      "eif_se_n": 0.09423281083287575,
+      "passed": false,
+      "pehe_clean": 0.29061108738099384,
+      "pehe_degradation_ratio": 1.7874822126950372,
+      "pehe_delta": 0.2288510621244958,
+      "pehe_noisy": 0.5194621495054896,
+      "seed": 3,
+      "study_seed": 64
+    },
+    "source": "9036e9b5fb6347234404da6985c3fd5224eb08b037c2edd8a3b3eb1d9b36a1f3",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 3
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 3
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide1",
+    "result": {
+      "ate_err_clean": 0.005072903157523623,
+      "ate_err_delta": 0.0042351508190669185,
+      "ate_err_noisy": 0.009308053976590541,
+      "eif_se_n": 0.09417834250070573,
+      "passed": false,
+      "pehe_clean": 0.2673404152730739,
+      "pehe_degradation_ratio": 1.8986240432049208,
+      "pehe_delta": 0.2402385248847722,
+      "pehe_noisy": 0.5075789401578461,
+      "seed": 4,
+      "study_seed": 65
+    },
+    "source": "9036e9b5fb6347234404da6985c3fd5224eb08b037c2edd8a3b3eb1d9b36a1f3",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide2",
+    "result": {
+      "ate_err_clean": 0.04719665542268742,
+      "ate_err_delta": -0.004459622331915908,
+      "ate_err_noisy": 0.04273703309077151,
+      "eif_se_n": 0.09418010101134103,
+      "passed": true,
+      "pehe_clean": 0.24544210867434774,
+      "pehe_degradation_ratio": 1.130053112161745,
+      "pehe_delta": 0.031920510088640164,
+      "pehe_noisy": 0.2773626187629879,
+      "seed": 0,
+      "study_seed": 61
+    },
+    "source": "8bd98ca779056082cbb6d2ea3d312fe482a5c0c3206cecd1a88a8521a44869de",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          }
+        ],
+        1.0
+      ]
+    ]
+  },
+  {
+    "name": "wide2",
+    "result": {
+      "ate_err_clean": 0.16981705711707648,
+      "ate_err_delta": 0.03449573462031974,
+      "ate_err_noisy": 0.20431279173739622,
+      "eif_se_n": 0.09417390088927607,
+      "passed": false,
+      "pehe_clean": 0.34220121399108866,
+      "pehe_degradation_ratio": 1.54578060461101,
+      "pehe_delta": 0.186766785470678,
+      "pehe_noisy": 0.5289679994617666,
+      "seed": 1,
+      "study_seed": 62
+    },
+    "source": "8bd98ca779056082cbb6d2ea3d312fe482a5c0c3206cecd1a88a8521a44869de",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          }
+        ],
+        0.5
+      ]
+    ]
+  },
+  {
+    "name": "wide2",
+    "result": {
+      "ate_err_clean": 0.05796410914023964,
+      "ate_err_delta": 0.022276071783918272,
+      "ate_err_noisy": 0.08024018092415791,
+      "eif_se_n": 0.09416932608409742,
+      "passed": false,
+      "pehe_clean": 0.4199054390794123,
+      "pehe_degradation_ratio": 1.3362945650424014,
+      "pehe_delta": 0.14121191699414953,
+      "pehe_noisy": 0.5611173560735618,
+      "seed": 2,
+      "study_seed": 63
+    },
+    "source": "8bd98ca779056082cbb6d2ea3d312fe482a5c0c3206cecd1a88a8521a44869de",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        0.5
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 9
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide2",
+    "result": {
+      "ate_err_clean": 0.09984880905453535,
+      "ate_err_delta": 0.0031103780032191303,
+      "ate_err_noisy": 0.10295918705775448,
+      "eif_se_n": 0.09423281083287575,
+      "passed": false,
+      "pehe_clean": 0.29061108738099384,
+      "pehe_degradation_ratio": 1.8063636858385559,
+      "pehe_delta": 0.2343382275660888,
+      "pehe_noisy": 0.5249493149470826,
+      "seed": 3,
+      "study_seed": 64
+    },
+    "source": "8bd98ca779056082cbb6d2ea3d312fe482a5c0c3206cecd1a88a8521a44869de",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 10
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          }
+        ],
+        0.0
+      ]
+    ]
+  },
+  {
+    "name": "wide2",
+    "result": {
+      "ate_err_clean": 0.005072903157523623,
+      "ate_err_delta": 0.008817233263771929,
+      "ate_err_noisy": 0.013890136421295551,
+      "eif_se_n": 0.09417834250070573,
+      "passed": false,
+      "pehe_clean": 0.2673404152730739,
+      "pehe_degradation_ratio": 1.4171587624674578,
+      "pehe_delta": 0.11152339679285173,
+      "pehe_noisy": 0.3788638120659256,
+      "seed": 4,
+      "study_seed": 65
+    },
+    "source": "8bd98ca779056082cbb6d2ea3d312fe482a5c0c3206cecd1a88a8521a44869de",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          }
+        ],
+        1.0
+      ]
+    ]
+  },
+  {
+    "name": "wide3",
+    "result": {
+      "ate_err_clean": 0.04719665542268742,
+      "ate_err_delta": 0.005421558695648004,
+      "ate_err_noisy": 0.05261821411833542,
+      "eif_se_n": 0.09418010101134103,
+      "passed": true,
+      "pehe_clean": 0.24544210867434774,
+      "pehe_degradation_ratio": 1.161869678196487,
+      "pehe_delta": 0.039729635146983855,
+      "pehe_noisy": 0.2851717438213316,
+      "seed": 0,
+      "study_seed": 61
+    },
+    "source": "227114510edaa8dd77f2af52534fe3fcf6e7b707506186a9078efef0318781a8",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          }
+        ],
+        1.0
+      ]
+    ]
+  },
+  {
+    "name": "wide3",
+    "result": {
+      "ate_err_clean": 0.16981705711707648,
+      "ate_err_delta": 0.012001764535527093,
+      "ate_err_noisy": 0.18181882165260357,
+      "eif_se_n": 0.09417390088927607,
+      "passed": false,
+      "pehe_clean": 0.34220121399108866,
+      "pehe_degradation_ratio": 1.4983215096205738,
+      "pehe_delta": 0.17052622555003233,
+      "pehe_noisy": 0.512727439541121,
+      "seed": 1,
+      "study_seed": 62
+    },
+    "source": "227114510edaa8dd77f2af52534fe3fcf6e7b707506186a9078efef0318781a8",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          }
+        ],
+        0.5
+      ]
+    ]
+  },
+  {
+    "name": "wide3",
+    "result": {
+      "ate_err_clean": 0.05796410914023964,
+      "ate_err_delta": 0.018776746184050397,
+      "ate_err_noisy": 0.07674085532429004,
+      "eif_se_n": 0.09416932608409742,
+      "passed": false,
+      "pehe_clean": 0.4199054390794123,
+      "pehe_degradation_ratio": 1.2681101552829661,
+      "pehe_delta": 0.11258091247574326,
+      "pehe_noisy": 0.5324863515551556,
+      "seed": 2,
+      "study_seed": 63
+    },
+    "source": "227114510edaa8dd77f2af52534fe3fcf6e7b707506186a9078efef0318781a8",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        0.5
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          }
+        ],
+        0.25
+      ]
+    ]
+  },
+  {
+    "name": "wide3",
+    "result": {
+      "ate_err_clean": 0.09984880905453535,
+      "ate_err_delta": -0.055497385480585276,
+      "ate_err_noisy": 0.04435142357395007,
+      "eif_se_n": 0.09423281083287575,
+      "passed": false,
+      "pehe_clean": 0.29061108738099384,
+      "pehe_degradation_ratio": 1.65499277193568,
+      "pehe_delta": 0.19034816167891927,
+      "pehe_noisy": 0.4809592490599131,
+      "seed": 3,
+      "study_seed": 64
+    },
+    "source": "227114510edaa8dd77f2af52534fe3fcf6e7b707506186a9078efef0318781a8",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 6
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 5
+          }
+        ],
+        0.25
+      ]
+    ]
+  },
+  {
+    "name": "wide3",
+    "result": {
+      "ate_err_clean": 0.005072903157523623,
+      "ate_err_delta": 0.0075229437979210945,
+      "ate_err_noisy": 0.012595846955444717,
+      "eif_se_n": 0.09417834250070573,
+      "passed": false,
+      "pehe_clean": 0.2673404152730739,
+      "pehe_degradation_ratio": 1.8988893799369502,
+      "pehe_delta": 0.2403094601169002,
+      "pehe_noisy": 0.5076498753899741,
+      "seed": 4,
+      "study_seed": 65
+    },
+    "source": "227114510edaa8dd77f2af52534fe3fcf6e7b707506186a9078efef0318781a8",
+    "trace": [
+      [
+        [
+          {
+            "fold": 0,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 1,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 2,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 3,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          },
+          {
+            "fold": 4,
+            "input": 8,
+            "reason": "narrow",
+            "selected": 8
+          }
+        ],
+        1.0
+      ],
+      [
+        [
+          {
+            "fold": 0,
+            "input": 208,
+            "reason": "diffuse",
+            "selected": 208
+          },
+          {
+            "fold": 1,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 4
+          },
+          {
+            "fold": 2,
+            "input": 208,
+            "reason": "diffuse",
+            "selected": 208
+          },
+          {
+            "fold": 3,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          },
+          {
+            "fold": 4,
+            "input": 208,
+            "reason": "reduced",
+            "selected": 7
+          }
+        ],
+        0.0
+      ]
+    ]
+  }
+]

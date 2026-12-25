@@ -1,0 +1,3400 @@
+[
+  {
+    "case": "mixed",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "78aefc55507b72c1e3c72c010af60d21d795c4197d6cb8d65221c558aa918f35",
+    "key": "7effa606f8d46fa5ad4b134810f085a3ec6cbd7e161c48829660de5e992642ea",
+    "method": "sequence",
+    "prediction": "e0c112ab1f87819539ef1b3eb9b097fb60b1903da69e3b0190375ec15712e070",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 112,
+            "visits": 448
+          },
+          "diagnostic_widths": {
+            "bag": 10,
+            "presence": 3,
+            "sequence": 21
+          },
+          "folds": [
+            {
+              "fold": 0,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 88,
+                "visits": 352
+              },
+              "widths": {
+                "bag": 9,
+                "presence": 3,
+                "sequence": 19
+              }
+            },
+            {
+              "fold": 1,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 9,
+                "presence": 3,
+                "sequence": 19
+              }
+            },
+            {
+              "fold": 2,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 9,
+                "presence": 3,
+                "sequence": 19
+              }
+            },
+            {
+              "fold": 3,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 9,
+                "presence": 3,
+                "sequence": 19
+              }
+            },
+            {
+              "fold": 4,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 9,
+                "presence": 3,
+                "sequence": 19
+              }
+            }
+          ],
+          "inactive_reason": null,
+          "mode": "sequence",
+          "query": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 36,
+            "visits": 144
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 9,
+              "presence": 3,
+              "sequence": 19
+            },
+            "attached_widths": {
+              "encounter": 31,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 13
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 11
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 9,
+              "presence": 3,
+              "sequence": 19
+            },
+            "attached_widths": {
+              "encounter": 31,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 12
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 13
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 9,
+              "presence": 3,
+              "sequence": 19
+            },
+            "attached_widths": {
+              "encounter": 31,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 13
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 12
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 13
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 9,
+              "presence": 3,
+              "sequence": 19
+            },
+            "attached_widths": {
+              "encounter": 31,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 11
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 9,
+              "presence": 3,
+              "sequence": 19
+            },
+            "attached_widths": {
+              "encounter": 31,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 6,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 13
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 11
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 14
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              },
+              {
+                "bag": 7,
+                "presence": 3,
+                "sequence": 15
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": 24,
+        "neural_chunk_pooling": "max",
+        "neural_device_used": "cpu",
+        "neural_embedder_class": "FrozenClinicalNoteEmbedder",
+        "neural_encoder_fingerprint": "model=/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d|pool=mean|len=256|ch=sliding:16|md=1|prec=auto|cp=max|pp=mean_max|ov=24",
+        "neural_fallback_reason": null,
+        "neural_max_chunks_per_note": 16,
+        "neural_max_length": 256,
+        "neural_mil_active": false,
+        "neural_model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+        "neural_note_pooling": "mean",
+        "neural_numeric_active": true,
+        "neural_numeric_device": "cpu",
+        "neural_numeric_fallback_reason": null,
+        "neural_numeric_model": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+        "neural_numeric_weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+        "neural_patient_pooling": "mean_max",
+        "neural_text_active": true,
+        "neural_weights_sha256": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+        "numeric_preparation": {
+          "active": true,
+          "device": "cpu",
+          "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+          "reason": null,
+          "weights": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/longitudinal/__init__.py": "4ca87b6cee67dba1c6909baf8334f75dea11989a484e63477c3c1ad674a6d340",
+        "oci/longitudinal/clinical_splade.py": "131206be720bb8cece76159c63e439cbee3cec7525b6448540104a5432bd8689",
+        "oci/longitudinal/tinyoncbert.py": "39bc7871c806f876e516c9e7c91e8f0c2b943ebaa36b16c8daaa3b90246ed8e0",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "7effa606f8d46fa5ad4b134810f085a3ec6cbd7e161c48829660de5e992642ea",
+      "method": "sequence",
+      "payload": "78aefc55507b72c1e3c72c010af60d21d795c4197d6cb8d65221c558aa918f35",
+      "prediction": "f44b8e0b6305310a90df24707a134676766607862a89534e897d649355ab0af3",
+      "seconds": 159.18162946868688,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "sequence",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "mixed",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "78aefc55507b72c1e3c72c010af60d21d795c4197d6cb8d65221c558aa918f35",
+    "key": "7effa606f8d46fa5ad4b134810f085a3ec6cbd7e161c48829660de5e992642ea",
+    "method": "off",
+    "prediction": "caf097aeb22fcb6c5f2a213835f5e676e73f3e3d95d4074062c26eaa8544400d",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 112,
+            "visits": 448
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 0
+          },
+          "folds": [],
+          "inactive_reason": "disabled",
+          "mode": "off",
+          "query": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 36,
+            "visits": 144
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": 24,
+        "neural_chunk_pooling": "max",
+        "neural_device_used": "cpu",
+        "neural_embedder_class": "FrozenClinicalNoteEmbedder",
+        "neural_encoder_fingerprint": "model=/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d|pool=mean|len=256|ch=sliding:16|md=1|prec=auto|cp=max|pp=mean_max|ov=24",
+        "neural_fallback_reason": null,
+        "neural_max_chunks_per_note": 16,
+        "neural_max_length": 256,
+        "neural_mil_active": false,
+        "neural_model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+        "neural_note_pooling": "mean",
+        "neural_numeric_active": true,
+        "neural_numeric_device": "cpu",
+        "neural_numeric_fallback_reason": null,
+        "neural_numeric_model": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+        "neural_numeric_weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+        "neural_patient_pooling": "mean_max",
+        "neural_text_active": true,
+        "neural_weights_sha256": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+        "numeric_preparation": {
+          "active": true,
+          "device": "cpu",
+          "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+          "reason": null,
+          "weights": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/longitudinal/__init__.py": "4ca87b6cee67dba1c6909baf8334f75dea11989a484e63477c3c1ad674a6d340",
+        "oci/longitudinal/clinical_splade.py": "131206be720bb8cece76159c63e439cbee3cec7525b6448540104a5432bd8689",
+        "oci/longitudinal/tinyoncbert.py": "39bc7871c806f876e516c9e7c91e8f0c2b943ebaa36b16c8daaa3b90246ed8e0",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "7effa606f8d46fa5ad4b134810f085a3ec6cbd7e161c48829660de5e992642ea",
+      "method": "off",
+      "payload": "78aefc55507b72c1e3c72c010af60d21d795c4197d6cb8d65221c558aa918f35",
+      "prediction": "a808d25d9203c1daf98cd15e43e18e1b7dfaf239aee885cc9cedaa1d9a2b8895",
+      "seconds": 151.359015498776,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "off",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "order",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "dad4c6b63058ade7a28b84e6c48d9776735acf971397456a0fdc14874951b50f",
+    "key": "2608af1b739708032aa7446b706b28246ff9e65a30d00b24d1162dfa9f405759",
+    "method": "bag",
+    "prediction": "5c533272c3a6011c327d27795056a4e2f0d881809838d2cb8d0ad49f114fe99d",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 112,
+            "visits": 448
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 0
+          },
+          "folds": [
+            {
+              "fold": 0,
+              "inactive_reason": "no_variable_outer_features",
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 88,
+                "visits": 352
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 1,
+              "inactive_reason": "no_variable_outer_features",
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 2,
+              "inactive_reason": "no_variable_outer_features",
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 3,
+              "inactive_reason": "no_variable_outer_features",
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 4,
+              "inactive_reason": "no_variable_outer_features",
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            }
+          ],
+          "inactive_reason": "no_variable_outer_features",
+          "mode": "bag",
+          "query": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 36,
+            "visits": 144
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": false,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "no_notes_in_study",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "2608af1b739708032aa7446b706b28246ff9e65a30d00b24d1162dfa9f405759",
+      "method": "bag",
+      "payload": "dad4c6b63058ade7a28b84e6c48d9776735acf971397456a0fdc14874951b50f",
+      "prediction": "ca561a9b46b7d1505b604627d87925dabb2b8a1c7e0b8800e09eef5c514e6455",
+      "seconds": 65.57953952113166,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "bag",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "recording",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "2527d33c0b0c6542a001640d7da50cc1b3cee1efd253a695ce15e200943298a0",
+    "key": "2cd835289b4d5e078ce3561c0810ff3865a79a546431e6d5403451cb5655557f",
+    "method": "presence",
+    "prediction": "401e8f99cb35b39552598f496dc96a873dda028f243979d2836424cd57901b4c",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 57,
+            "missing": 55,
+            "populated": 0,
+            "visits": 0
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 1,
+            "sequence": 0
+          },
+          "folds": [
+            {
+              "fold": 0,
+              "inactive_reason": null,
+              "training": {
+                "empty": 45,
+                "missing": 43,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 1,
+              "inactive_reason": null,
+              "training": {
+                "empty": 46,
+                "missing": 44,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 2,
+              "inactive_reason": null,
+              "training": {
+                "empty": 47,
+                "missing": 43,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 3,
+              "inactive_reason": null,
+              "training": {
+                "empty": 47,
+                "missing": 43,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 4,
+              "inactive_reason": null,
+              "training": {
+                "empty": 43,
+                "missing": 47,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            }
+          ],
+          "inactive_reason": null,
+          "mode": "presence",
+          "query": {
+            "empty": 22,
+            "missing": 14,
+            "populated": 0,
+            "visits": 0
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 1,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 1,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 1,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 1,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 1,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 1,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 1,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 1,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 1,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 1,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              },
+              {
+                "bag": 0,
+                "presence": 1,
+                "sequence": 0
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": false,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "no_notes_in_study",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "2cd835289b4d5e078ce3561c0810ff3865a79a546431e6d5403451cb5655557f",
+      "method": "presence",
+      "payload": "2527d33c0b0c6542a001640d7da50cc1b3cee1efd253a695ce15e200943298a0",
+      "prediction": "8a34b742798b15768f5ae499a22e0c5d8f0f0c18e27746f60756b8f45681fae4",
+      "seconds": 59.97903166664764,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "presence",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "survival",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "1ac3fc162cdc23d8d6c6ef98b1a9cb4cb259072cf485c3f2155360cd683c501b",
+    "key": "16a3e9c7d5f2b1d9df55c9c10a134ec21a4f488c697396041f8ca3f8dee022c9",
+    "method": "sequence",
+    "prediction": "eed1be9f6ead55e5f5499cc3ec1f37299806399c503738d70d42ce286a0f717c",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 112,
+            "visits": 448
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 4
+          },
+          "folds": [
+            {
+              "fold": 0,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 88,
+                "visits": 352
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            },
+            {
+              "fold": 1,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            },
+            {
+              "fold": 2,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            },
+            {
+              "fold": 3,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            },
+            {
+              "fold": 4,
+              "inactive_reason": null,
+              "training": {
+                "empty": 0,
+                "missing": 0,
+                "populated": 90,
+                "visits": 360
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            }
+          ],
+          "inactive_reason": null,
+          "mode": "sequence",
+          "query": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 36,
+            "visits": 144
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 4
+            },
+            "attached_widths": {
+              "encounter": 4,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 9,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 4
+            },
+            "attached_widths": {
+              "encounter": 4,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 7,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 4
+            },
+            "attached_widths": {
+              "encounter": 4,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 7,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 4
+            },
+            "attached_widths": {
+              "encounter": 4,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 7,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 4
+            },
+            "attached_widths": {
+              "encounter": 4,
+              "manual": 3
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 7,
+            "inner_encounter_maps": 12,
+            "inner_encounter_widths": [
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              },
+              {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 4
+              }
+            ],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": false,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "no_notes_in_study",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "16a3e9c7d5f2b1d9df55c9c10a134ec21a4f488c697396041f8ca3f8dee022c9",
+      "method": "sequence",
+      "payload": "1ac3fc162cdc23d8d6c6ef98b1a9cb4cb259072cf485c3f2155360cd683c501b",
+      "prediction": "4ff3a29ef165d54ff505c2a68b39f25e3cd1fe422c213e47249faa100ba4fd83",
+      "seconds": 54.543561588041484,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "sequence",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "tail",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "f8a46337f5da0654ace7b337ffb18b498aa2db1f80d81593c2066ad67945a742",
+    "key": "7c5f5d39dfb02050b4e45b485c4edf5e48ed35ccf2c67973e8a91375799665d2",
+    "method": "sequence",
+    "prediction": "c8d498613a40a311330b6483f2440d9dc3b6c5a69c7826ffdde986a0804cb620",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 112,
+            "visits": 448
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 4
+          },
+          "folds": [],
+          "inactive_reason": "withheld_before_fitting",
+          "mode": "sequence",
+          "query": {
+            "empty": 0,
+            "missing": 0,
+            "populated": 36,
+            "visits": 144
+          }
+        },
+        "fold_activity": null,
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": null,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "abstained_insufficient_followup_support",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "7c5f5d39dfb02050b4e45b485c4edf5e48ed35ccf2c67973e8a91375799665d2",
+      "method": "sequence",
+      "payload": "f8a46337f5da0654ace7b337ffb18b498aa2db1f80d81593c2066ad67945a742",
+      "prediction": "1c796cd6a95c9c7b23e4403e24593334aa736eef29475cf6ed84825c63db9bac",
+      "seconds": 0.07962647872045636,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "sequence",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "manual",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "57ad2f527f1f69984e1c44493709de9338e13c4575f18808568761296959d071",
+    "key": "8fa64f9f0d9c2cf0145f57a8985fb1dd91528a1e9374d9b9da72747dbd5d0450",
+    "method": "sequence",
+    "prediction": "7ef86250b39f6834dbd730c6f2a6e25ce53cee384da5dad6c884cb1a8ca00fd4",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 112,
+            "populated": 0,
+            "visits": 0
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 0
+          },
+          "folds": [
+            {
+              "fold": 0,
+              "inactive_reason": "no_training_feed",
+              "training": {
+                "empty": 0,
+                "missing": 88,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 1,
+              "inactive_reason": "no_training_feed",
+              "training": {
+                "empty": 0,
+                "missing": 90,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 2,
+              "inactive_reason": "no_training_feed",
+              "training": {
+                "empty": 0,
+                "missing": 90,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 3,
+              "inactive_reason": "no_training_feed",
+              "training": {
+                "empty": 0,
+                "missing": 90,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            },
+            {
+              "fold": 4,
+              "inactive_reason": "no_training_feed",
+              "training": {
+                "empty": 0,
+                "missing": 90,
+                "populated": 0,
+                "visits": 0
+              },
+              "widths": {
+                "bag": 0,
+                "presence": 0,
+                "sequence": 0
+              }
+            }
+          ],
+          "inactive_reason": "no_training_feed",
+          "mode": "sequence",
+          "query": {
+            "empty": 0,
+            "missing": 36,
+            "populated": 0,
+            "visits": 0
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": false,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "no_notes_in_study",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": null
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "8fa64f9f0d9c2cf0145f57a8985fb1dd91528a1e9374d9b9da72747dbd5d0450",
+      "method": "sequence",
+      "payload": "57ad2f527f1f69984e1c44493709de9338e13c4575f18808568761296959d071",
+      "prediction": "0e0957500a5554c6c0fa857808a0d10867e35fae3571582f5032ea01da2d66a6",
+      "seconds": 61.356967399362475,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "sequence",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": false
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  },
+  {
+    "case": "manual",
+    "encoder": {
+      "files": {
+        "config.json": "7d4089c13c056e8e6f32f2be97002e02e0d8a6b36af167de67d2f1835c32d83e",
+        "metrics.jsonl": "a077dd5bb1488e1dcbea3b44c46463201c72e541adc757ce3ae20c3aba9a5897",
+        "model.safetensors": "2c05dbfec432ab9ff4f9be76815e109cb9d885ee59c0391094b62f5ecc539f36",
+        "tinyoncbert_train_config.json": "60300b9ee67cbac223625aa84e1316e81c7bf0d8b43c9df1406601cab155720b",
+        "tokenizer.json": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+        "tokenizer_config.json": "9f0c2c65a70ea18113ffa2e717103e7210ea826e7acc3442b69b346686b55a48"
+      },
+      "numeric": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+      "path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "text": "281feee5d861f4409164a264fd747d60b88531571228862946ff66fbb619a8a0",
+      "tokenizer": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
+    },
+    "input_bytes": "57ad2f527f1f69984e1c44493709de9338e13c4575f18808568761296959d071",
+    "key": "8fa64f9f0d9c2cf0145f57a8985fb1dd91528a1e9374d9b9da72747dbd5d0450",
+    "method": "wide",
+    "prediction": "3dbf5ef5fe4a1d5990442ef771575846010d4e355cc711d00db3a270e917255a",
+    "receipt": {
+      "activation": {
+        "encounters": {
+          "context": {
+            "empty": 0,
+            "missing": 112,
+            "populated": 0,
+            "visits": 0
+          },
+          "diagnostic_widths": {
+            "bag": 0,
+            "presence": 0,
+            "sequence": 0
+          },
+          "folds": [],
+          "inactive_reason": "disabled",
+          "mode": "off",
+          "query": {
+            "empty": 0,
+            "missing": 36,
+            "populated": 0,
+            "visits": 0
+          }
+        },
+        "fold_activity": [
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 15,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 0.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 2
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          },
+          {
+            "attached_encounter_tiers": {
+              "bag": 0,
+              "presence": 0,
+              "sequence": 0
+            },
+            "attached_widths": {
+              "encounter": 0,
+              "manual": 65
+            },
+            "e_phrase": null,
+            "e_sparse_propensity": null,
+            "effect_attenuation": 1.0,
+            "fallbacks": 13,
+            "inner_encounter_maps": 0,
+            "inner_encounter_widths": [],
+            "m_phrase0": null,
+            "m_phrase1": null,
+            "numeric_columns": 0,
+            "sparse_prior_r": null,
+            "sparse_score_r": null
+          }
+        ],
+        "n_folds_using_neural_numeric": 0,
+        "neural_chunk_overlap": null,
+        "neural_chunk_pooling": null,
+        "neural_device_used": null,
+        "neural_embedder_class": null,
+        "neural_encoder_fingerprint": null,
+        "neural_fallback_reason": "no_notes_in_study",
+        "neural_max_chunks_per_note": null,
+        "neural_max_length": null,
+        "neural_mil_active": false,
+        "neural_model_path": null,
+        "neural_note_pooling": null,
+        "neural_numeric_active": false,
+        "neural_numeric_device": null,
+        "neural_numeric_fallback_reason": "no_notes_in_study",
+        "neural_numeric_model": null,
+        "neural_numeric_weights_sha256": null,
+        "neural_patient_pooling": null,
+        "neural_text_active": false,
+        "neural_weights_sha256": null,
+        "numeric_preparation": {
+          "active": false,
+          "device": null,
+          "path": null,
+          "reason": "no_notes_in_study",
+          "weights": null
+        },
+        "phrase_adjustment": null,
+        "wide_screen": [
+          {
+            "fold": 0,
+            "input": 65,
+            "reason": "weak",
+            "selected": 65
+          },
+          {
+            "fold": 1,
+            "input": 65,
+            "reason": "weak",
+            "selected": 65
+          },
+          {
+            "fold": 2,
+            "input": 65,
+            "reason": "weak",
+            "selected": 65
+          },
+          {
+            "fold": 3,
+            "input": 65,
+            "reason": "reduced",
+            "selected": 2
+          },
+          {
+            "fold": 4,
+            "input": 65,
+            "reason": "weak",
+            "selected": 65
+          }
+        ]
+      },
+      "executed": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5",
+      "forbidden_events": [],
+      "imports": {
+        "oci/__init__.py": "ebaf2a1b47e6d1086262bd8a1b5b5eeecccfc8401a9412f20e0a2305141b759b",
+        "oci/models/__init__.py": "fa48a9801a0c05f15efe3821786517aa4abdeba4d7e263701beb94174004af2e",
+        "oci/models/dina.py": "5febc007d190d50a8ed32cedcbe9a4afc9311fb0cc1fd267b8f0cc5430801508",
+        "oci/swarm_pipeline/__init__.py": "0fb3a1584f599eee232d62029e1a474b5521cf42c74e07e47ea1e7ec0174936c",
+        "oci/swarm_pipeline/encounter_features.py": "1d6dfede7ae9c863446c7cfeb75b25dabb53a64c924943905824a194bd262dad",
+        "oci/swarm_pipeline/encounter_splits.py": "cb3b04d0b814f58a74fb46abd47b454c02047a6a0bbdde25b7fbbb2c8e054516",
+        "oci/swarm_pipeline/featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+        "oci/swarm_pipeline/featurizer_v2.py": "4f85fc91066f762aeed2aea583ebdfca71570a1d39b9c19d1f67f92a23dc77ed",
+        "oci/swarm_pipeline/neural_numeric.py": "d1163c77e9258a348b0d18765dd02e49208efa7b4537d308852f85a96028055b",
+        "oci/swarm_pipeline/neural_text.py": "2002a6a96ec8db372d38dc500cd905ce6907301a942e8d0bfc204c54cfee0cba",
+        "oci/swarm_pipeline/observed_variation.py": "e0c53883bfc1889cd667822413399d4c14546993341dd9285e2efc75612f2d63",
+        "oci/swarm_pipeline/phrase_adjustment.py": "9407f1040a30ed99edee56711ddea70c2cafdcf30587bf401d09880b0e40a3a9",
+        "oci/swarm_pipeline/phrase_balance.py": "8563e0de7e618991a258949e0efb839914f6de7a17158fa352798ae594cdc1db",
+        "oci/swarm_pipeline/phrase_factors.py": "f4197cba60646debf051938d02850932c6c1ca1b6fcdf8c58615c7dcd123d44e",
+        "oci/swarm_pipeline/round3_components.py": "98a5476f5158760fed725712b727e1b78e3049ef1ff87577eadcba9abb8a8ac7",
+        "oci/swarm_pipeline/schema.py": "a6b0325e8890df7f017885fc9c5de63848945b9e76bcff7a659a3a32fe255ebe",
+        "oci/swarm_pipeline/sparse_prior.py": "78e7ce81e5e02325ec653a3827e76ab7d8628450a4c4679240ed6f321cdbcb00",
+        "oci/swarm_pipeline/sparse_propensity.py": "094104e0582c67da77a34ef7970dee62fb344fc5e315a7e78193b879dcb30347",
+        "oci/swarm_pipeline/sparse_score.py": "b4350a16694ab34fbe9ab7f8abe330340e6557d00a6017bf4c7061e1c68c20b5",
+        "oci/swarm_pipeline/unified_v3.py": "1557a009e0553f0771d3f1aeb3040b789f608416309c630e8208bd388aacc048",
+        "oci/swarm_pipeline/wide_screen.py": "1a528f1c8436256de60dc4adbc85768b09a496a5d0f58d3851982f48058a1441",
+        "scripts/swarm/round7_factual.py": "9f56aa80a631c9fbbb71d7d51aa9cb4947babaf0dc4add63a35869c4658410f2",
+        "scripts/swarm/round8_factual.py": "9ff0cc935d4ab8c00e021bcc0ef9f876b935888524d26eae6c54518165e05cf5"
+      },
+      "input": "8fa64f9f0d9c2cf0145f57a8985fb1dd91528a1e9374d9b9da72747dbd5d0450",
+      "method": "wide",
+      "payload": "57ad2f527f1f69984e1c44493709de9338e13c4575f18808568761296959d071",
+      "prediction": "a932c3d7f965d9f99a6567009dd06b1bdc0ab41e83790833da4cfb744365030c",
+      "seconds": 56.187890528235584,
+      "seed": 0,
+      "settings": {
+        "encounter_mode": "off",
+        "n_fold_jobs": 1,
+        "n_folds": 5,
+        "neural_device": "cpu",
+        "use_centered_tensor": false,
+        "use_mkl_signed_interactions": false,
+        "use_neural_mil": false,
+        "use_neural_numeric": true,
+        "use_neural_text": true,
+        "use_wide_screen": true
+      }
+    },
+    "worker": "426aae26c22e5284667f14655c14c55d9c341ad784bca126b619cf7340701c71"
+  }
+]
