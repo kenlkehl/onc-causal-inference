@@ -1,0 +1,6 @@
+outer_fold,outer_validation,inner_validation,single_fold_training
+0,0,1,0
+1,0,0,0
+2,0,0,0
+3,0,1,0
+4,0,0,0
