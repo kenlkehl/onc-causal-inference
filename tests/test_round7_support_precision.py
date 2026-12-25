@@ -38,7 +38,7 @@ def test_bounds_and_fractional_levels():
     y = np.array([1, 2**55, 2**55 + 1], dtype=np.uint64)
     with np.errstate(all="raise"):
         _, match = u._direct_support_codes(
-            y, np.array([1.0, np.inf, np.nan], dtype=np.float16)
+            y, np.array([1.0, 2.0, np.nan], dtype=np.float16)
         )
     assert match.tolist() == [0, -1, -1]
 

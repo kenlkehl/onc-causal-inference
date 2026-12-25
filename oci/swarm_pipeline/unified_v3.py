@@ -4071,7 +4071,110 @@ def _assignment_support_bounds(study: FactualStudy, *, sparse: bool = False) -> 
     }
 
 
+@dataclass
+class _MaterialPairs:
+    """Bounded summary. All qualifying cells still localize matching queries."""
+
+    count: int = 0
+    strongest: tuple[int, int, int, int, int, float, float] | None = None
+
+
 def _empty_pair_warnings(
+    ctx: np.ndarray | None, query: np.ndarray | None, treatment: np.ndarray, n_q: int,
+    *, material: _MaterialPairs | None = None,
+) -> tuple[np.ndarray, dict[str, int | bool]]:
+    """V3.5 pairwise screen, independent of the higher-order search budget.
+
+    Every unordered pair with at most 64 Cartesian cells contributes its
+    entire table to the denominator. Bitsets avoid materializing n by p^2
+    indicators. The optional output records sufficiently large, one-arm
+    cells in low-cardinality tables. Only context data determine those
+    records. Query-only levels provide no local evidence in either arm.
+    """
+    flagged = np.zeros(n_q, dtype=bool)
+    diag = {"tested_cells": 0, "flagged_cells": 0, "too_many_columns": False}
+    if ctx is None:
+        return flagged, diag
+    if query is not None and query.shape != (n_q, ctx.shape[1]):
+        raise ValueError("Mismatched context and query support columns")
+
+    def bits(mask: np.ndarray) -> int:
+        return int.from_bytes(np.packbits(mask).tobytes(), "little")
+
+    cols = []
+    for j, col in enumerate(ctx.T):
+        result = _direct_support_codes(col, query[:, j] if query is not None else None, max_finite=32)
+        if result is None:
+            continue
+        cc, qc = result
+        levels = int(cc.max()) + 1
+        if levels > 32:
+            continue
+        small = levels - int(np.isnan(col).any()) <= 4
+        cols.append((j, [bits(cc == u) for u in range(levels)], qc, small))
+
+    # Count table sizes without storing the pairs or using treatment.
+    sizes = np.bincount([len(c[1]) for c in cols], minlength=33)
+    family = sum(
+        a * b * int(sizes[a]) * (int(sizes[b]) - int(a == b))
+        for a in range(2, 33) for b in range(2, 64 // a + 1)
+    ) // 2
+    diag["tested_cells"] = family
+    if family == 0:
+        return flagged, diag
+    n, total = len(treatment), int(np.sum(treatment))
+    arm1 = bits(treatment == 1)
+    cache: dict[tuple[int, int, int], float] = {}
+
+    def test_tail(size: int, same: int, count: int) -> float:
+        key = (size, same, count)
+        if key not in cache:
+            cache[key] = 2 * family * float(sp_stats.hypergeom.sf(count - 1, size, same, count))
+        return cache[key]
+
+    for i, (j, xs, qx, low_x) in enumerate(cols):
+        for k, ys, qy, low_y in cols[i+1:]:
+            if len(xs) * len(ys) > 64:
+                continue
+            for u, x in enumerate(xs):
+                for v, y in enumerate(ys):
+                    both = x & y
+                    count = both.bit_count()
+                    if count < 12 or count == n:
+                        continue
+                    selected = both & arm1
+                    if selected and selected != both:
+                        continue
+                    same = total if selected else n - total
+                    tail = test_tail(n, same, count)
+                    if tail >= 0.01:
+                        continue
+                    # Evidence for a pair must also distinguish the cell
+                    # within BOTH parent levels. Otherwise an imbalanced
+                    # marginal group crossed with unrelated measurements
+                    # can generate many ostensibly new empty cells.
+                    for parent in (x, y):
+                        size = parent.bit_count()
+                        treated = (parent & arm1).bit_count()
+                        tail = max(tail, test_tail(size, treated if selected else size - treated, count))
+                    if tail >= 0.01:
+                        continue
+                    diag["flagged_cells"] += 1
+                    if qx is not None and qy is not None:
+                        flagged |= (qx == u) & (qy == v)
+                    if material is None or not (low_x and low_y and count >= 24 and count >= 0.04 * n):
+                        continue
+                    # In the larger pair family use both directions and the
+                    # actual prevalence, without clipping it downward.
+                    marginal = 2 * family * (same / n) ** count
+                    if tail < 1e-5 and marginal < 1e-4:
+                        material.count += 1
+                        if material.strongest is None or (tail, marginal) < material.strongest[5:]:
+                            material.strongest = (j, k, u, v, int(not selected), tail, marginal)
+    return flagged, diag
+
+
+def _legacy_empty_pair_warnings(
     ctx: np.ndarray | None, query: np.ndarray | None, treatment: np.ndarray, n_q: int
 ) -> tuple[np.ndarray, dict[str, int | bool]]:
     """Localize empirical zero-arm cells without changing the population gate.
@@ -4160,7 +4263,7 @@ def _validate_prespecified_strata(
 
 
 def _direct_support_codes(
-    col: np.ndarray, query: np.ndarray | None
+    col: np.ndarray, query: np.ndarray | None, *, max_finite: int = 4,
 ) -> tuple[np.ndarray, np.ndarray | None] | None:
     """V3.5 categorical support uses observed levels, with a separate missing group.
 
@@ -4170,12 +4273,23 @@ def _direct_support_codes(
     """
     if np.isinf(col).any():
         raise ValueError("Infinite value in context support design")
+    if query is not None and np.isinf(query).any():
+        raise ValueError("Infinite value in query support design")
     levels, codes = np.unique(col, return_inverse=True, equal_nan=True)
-    if levels.size < 2 or np.isfinite(levels).sum() > 4:
+    if levels.size < 2 or np.isfinite(levels).sum() > max_finite:
         return None
     q_codes: np.ndarray | None = None
     if query is not None:
         q_codes = np.full(query.size, -1, dtype=np.int8)
+        near_codes = np.full(query.size, -1, dtype=np.int8)
+        # Exact matches always win. For floating queries allow a few units
+        # of roundoff at an isolated nonzero level. No absolute tolerance
+        # around zero, merging of fitted levels, or rounding of integers.
+        floating = query.dtype.kind == "f"
+        if floating:
+            q_work = query.astype(np.result_type(query.dtype, levels.dtype, np.float64), copy=False)
+            eps = np.finfo(query.dtype).eps
+            tol = 4.0 * eps if query.dtype == levels.dtype else min(4.0 * eps, 1e-12)
         for i, val in enumerate(levels):
             if np.isnan(val):
                 q_codes[np.isnan(query)] = i
@@ -4197,6 +4311,15 @@ def _direct_support_codes(
                     continue
                 val = converted
             q_codes[query == val] = i
+            if floating and val != 0:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    center = q_work.dtype.type(val)
+                    delta = np.abs(q_work - center)
+                    near = (delta <= tol * np.abs(center)) & (delta < 0.5)
+                # A second possible level makes a non-exact match ambiguous.
+                near_codes[near] = np.where(near_codes[near] == -1, i, -2)
+        fill = (q_codes < 0) & (near_codes >= 0)
+        q_codes[fill] = near_codes[fill]
     return codes.astype(np.int8), q_codes
 
 
@@ -4205,17 +4328,18 @@ def _support_partition_rank(codes: np.ndarray, treatment: np.ndarray) -> tuple[f
 
     Rank by the absolute correlation with the within-cell treatment rate
     (correlation ratio). For two levels this equals the absolute point-biserial
-    correlation. The tie-break uses only membership in context row order.
+    correlation. Break ties by the unlabeled within-cell count table.
+    Equal tables can still represent different partitions.
     """
-    _, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
-    labels = np.argsort(np.argsort(first)).astype(np.int8)
+    _, inverse = np.unique(codes, return_inverse=True)
     sizes = np.bincount(inverse)
     treated = np.bincount(inverse, weights=treatment)
     n = len(codes)
     n1 = int(np.sum(treatment))
     between = math.fsum((n * int(k) - n1 * int(m)) ** 2 / int(m) for k, m in zip(treated, sizes))
     score = math.sqrt(between / max(n * n1 * (n - n1), 1))
-    return -round(score, 7), bytes(labels[inverse])
+    signature = sorted((int(m), min(int(k), int(m - k))) for k, m in zip(treated, sizes))
+    return -round(score, 7), np.asarray(signature, dtype=">i8").tobytes()
 
 
 def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
@@ -13261,6 +13385,10 @@ class _OutsideInCausalPipelineBase:
         prespecified_empty_arm_policy: str = "abstain",
     ) -> CausalPrediction:
         a_int, y_raw = _validate_study_strict(study)
+        if self._v35_enhanced:
+            for matrix in (study.X_manual_ctx, study.X_manual_q):
+                if matrix is not None and np.isinf(matrix).any():
+                    raise ValueError("Infinite manual measurement in context or query")
         n, n_q, ot = study.n_ctx, study.n_q, study.outcome_type
         ps_ctx_valid = _validate_prespecified_strata(prespecified_strata_ctx, n, "prespecified_strata_ctx")
         ps_q_valid = _validate_prespecified_strata(
@@ -14019,6 +14147,7 @@ class _OutsideInCausalPipelineBase:
 
             X_pos_clean: np.ndarray | None = None
             discrete_q: dict[int, np.ndarray] = {}
+            discrete_ctx: dict[int, np.ndarray] = {}
             joint_pool_truncated = False
             excluded_small_cell_mass = 0.0
             n_joint_cells_tested = 0
@@ -14085,6 +14214,7 @@ class _OutsideInCausalPipelineBase:
                         )
                         if code_pair is not None:
                             ctx_codes, q_codes = code_pair
+                            discrete_ctx[j_p] = ctx_codes
                             lc_pos_cols.append((j_p, ctx_codes, np.unique(ctx_codes), 0.0, 1.0))
                             if q_codes is not None:
                                 discrete_q[j_p] = q_codes
@@ -14196,10 +14326,12 @@ class _OutsideInCausalPipelineBase:
                         sub_pool = list(range(len(lc_pos_cols)))
                     elif self._v35_enhanced:
                         joint_pool_truncated = True
-                        sub_pool = sorted(
-                            range(len(lc_pos_cols)),
-                            key=lambda li: _support_partition_rank(lc_pos_cols[li][1], a_int),
-                        )[:8]
+                        ranks = [_support_partition_rank(c[1], a_int) for c in lc_pos_cols]
+                        ordered = sorted(range(len(ranks)), key=ranks.__getitem__)
+                        # Never split an unresolved tie by column or patient order.
+                        # The supplementary pair search still considers every pair.
+                        cutoff = ranks[ordered[8]]
+                        sub_pool = [i for i in ordered[:8] if ranks[i] < cutoff]
                     else:
                         a_cent = A - float(np.mean(A))
                         a_nrm = max(float(np.linalg.norm(a_cent)), 1e-12)
@@ -14238,6 +14370,7 @@ class _OutsideInCausalPipelineBase:
                         tuple[tuple[int, ...], tuple[float, ...], tuple[tuple[float, float], ...], np.ndarray]
                     ] = []
                     seen_row_masks: set[bytes] = set()
+                    aliased_specs: dict[bytes, list[tuple[Any, ...]]] = {}
                     for sub_ids in joint_subsets:
                         sub_mat = np.column_stack([lc_pos_cols[li][1] for li in sub_ids])
                         cmap: dict[tuple[float, ...], list[int]] = {}
@@ -14251,6 +14384,8 @@ class _OutsideInCausalPipelineBase:
                             r_idx = np.asarray(cmap[ckey], dtype=np.int64)
                             msig = r_idx.tobytes()
                             if msig in seen_row_masks:
+                                if self._v35_enhanced:
+                                    aliased_specs.setdefault(msig, []).append((col_orig_t, ckey, scale_t))
                                 continue
                             seen_row_masks.add(msig)
                             joint_cell_records.append((col_orig_t, ckey, scale_t, r_idx))
@@ -14270,7 +14405,7 @@ class _OutsideInCausalPipelineBase:
                             _record_observed_subgroup("joint_lowcard_cell", n_c, n0_c, n1_c, mean_e_c)
                             if n0_c != 0 and n1_c != 0:
                                 continue
-                            if bool(np.all(flagged_joint_rows[r_idx])):
+                            if not self._v35_enhanced and bool(np.all(flagged_joint_rows[r_idx])):
                                 continue
                             n1_rest = n1_u - n1_c
                             n0_rest = n0_u - n0_c
@@ -14317,6 +14452,8 @@ class _OutsideInCausalPipelineBase:
                                         }
                                     )
                                     detected_discrete_cell_specs.append((col_orig_t, ckey, scale_t))
+                                    if self._v35_enhanced:
+                                        detected_discrete_cell_specs.extend(aliased_specs.get(r_idx.tobytes(), ()))
                             else:
                                 p_cell = float(n_joint_tested) * (p0_cap ** n_c)
                                 p_fish = float(
@@ -14359,6 +14496,8 @@ class _OutsideInCausalPipelineBase:
                                         }
                                     )
                                     detected_discrete_cell_specs.append((col_orig_t, ckey, scale_t))
+                                    if self._v35_enhanced:
+                                        detected_discrete_cell_specs.extend(aliased_specs.get(r_idx.tobytes(), ()))
 
             # Context-only arm-swap-symmetric K=5 OOF continuous/mixed stable threshold positivity
             # trees at depths {2, 3, 4} on BOTH raw features and unsupervised training-fold 1D
@@ -14625,10 +14764,28 @@ class _OutsideInCausalPipelineBase:
                         "joint_" + family, n_group, n0_group, n_group - n0_group, hit["mean_e_oof"]
                     )
                     discrete_zero_cells.append({"source": "joint_" + family, **hit})
-            # Query-only localization never changes whether a point is released.
-            pair_warning, pair_diag = _empty_pair_warnings(
-                X_bal_ctx, study.X_manual_q, a_int, n_q
-            )
+            # A separate full two-way scan protects against a zero-marginal
+            # interaction missing the capped joint search. Its materiality
+            # check sees only context cells. Queries only localize the result.
+            material_pairs = _MaterialPairs()
+            if self._v35_enhanced:
+                pair_warning, pair_diag = _empty_pair_warnings(
+                    X_bal_ctx, study.X_manual_q, a_int, n_q, material=material_pairs
+                )
+                if material_pairs.strongest is not None and not discrete_zero_cell_violation:
+                    j, k, vj, vk, absent, tail, marginal = material_pairs.strongest
+                    ii = ((discrete_ctx[j] == vj) & (discrete_ctx[k] == vk))
+                    count = int(np.sum(ii))
+                    mean_e = float(np.mean(e_oof[ii]))
+                    _record_observed_subgroup("pair_lowcard_cell", count, count * absent, count * (1-absent), mean_e)
+                    discrete_zero_cells.append({
+                        "source": "pair_lowcard_cell", "cols": [int(j), int(k)], "n_cell": count,
+                        "mass_ctx": count / n, "missing_arm": absent, "mean_e_oof": mean_e,
+                        "empirical_without_model_veto": True, "p_bonf": marginal, "p_fisher_bonf": tail,
+                    })
+                    discrete_zero_cell_violation = True
+            else:
+                pair_warning, pair_diag = _legacy_empty_pair_warnings(X_bal_ctx, study.X_manual_q, a_int, n_q)
             q_unsup_mask |= pair_warning
             # Read-only query diagnostic: flag query rows falling into any context-detected
             # prespecified (observed empty OR abstention-triggering), discrete, or continuous-OOF-tree
@@ -14708,7 +14865,10 @@ class _OutsideInCausalPipelineBase:
                 "prespecified_empty_arm_mass_ctx": prespec_empty_mass,
                 "prespecified_small_cell_mass_ctx": prespec_small_mass,
                 "n_1d_cells_tested": int(n_1d_cells_tested),
-                **({"joint_screen_truncated": joint_pool_truncated} if self._v35_enhanced else {}),
+                **({
+                    "joint_screen_truncated": joint_pool_truncated,
+                    "material_pair_cells": material_pairs.count,
+                } if self._v35_enhanced else {}),
                 "n_joint_cells_tested": int(n_joint_cells_tested),
                 "oof_tree_depths_tested": list(oof_tree_depths_tested),
                 "worst_observed_subgroup": worst_observed_subgroup,
