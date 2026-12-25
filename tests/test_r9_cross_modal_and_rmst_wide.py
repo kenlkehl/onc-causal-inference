@@ -596,3 +596,156 @@ def test_p1_d08_repeated_pool_cubic_and_directional_tied_eigenspaces() -> None:
         max_pool_axes=6,
     )
     assert float(np.max(np.abs(zelg1[:, -1] - zelg_neg[:, -1]))) > 1.0
+
+
+def test_p1_d08_astra_32row_45deg_rotation_and_frozen_budget() -> None:
+    """M1f P1-D08 mandatory regression fixture (Astra #1e):
+    1. Exact 32-row balanced factorial [X, Y] x [Z] counterexample under 0-deg, 45-deg
+       (where U*V*Z === 0 identically while (U^2 - V^2)/2 * Z == X*Y*Z!), and 29-deg rotations:
+       Frobenius-isometric Sym^2(B_a) * w recovers exact df_eff = 1 with machine-precision
+       rotation invariance on both features and Tan L2 balancing weights, plus 0.0 batch indep.
+    2. Large tied block (dim = 8 > 6) Degree-3 quadratic-form fallback O(8) rotation invariance.
+    3. Straddling 5-pool dim(G_1) = 5 tied blocks terminate cleanly under N_comp <= 1,200.
+    """
+    from scipy import stats as sp_stats
+
+    # Verify exact Bonferroni reference values (19.727954 -> 19.73, NOT 19.77!)
+    assert abs(float(sp_stats.chi2.isf(0.01 / 640.0, df=1)) - 18.659704) < 1e-5
+    assert abs(float(sp_stats.chi2.isf(0.01 / 1120.0, df=1)) - 19.727954) < 1e-5
+
+    # 1. Exact Astra #1e 32-row balanced factorial design: {-1, +1}^3 repeated 4 times
+    grid = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], dtype=np.float64)
+    XYZ_tr = np.vstack([grid] * 4)  # (32, 3)
+    rng = np.random.default_rng(1908)
+    XYZ_ev = rng.normal(size=(16, 3))
+    XYZ_ev[:8] = grid  # include exact factorial vertices plus generic continuous query rows
+
+    # Verify exact 45-deg counterexample property: U * V * Z == 0 identically!
+    R45 = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.float64) / np.sqrt(2.0)
+    UV_tr = XYZ_tr[:, :2] @ R45
+    assert float(np.max(np.abs(UV_tr[:, 0] * UV_tr[:, 1] * XYZ_tr[:, 2]))) < 1e-14
+
+    th29 = np.deg2rad(29.0)
+    R29 = np.array([[np.cos(th29), -np.sin(th29)], [np.sin(th29), np.cos(th29)]], dtype=np.float64)
+
+    g_tr = XYZ_tr[:, 0] * XYZ_tr[:, 1] * XYZ_tr[:, 2]
+    A_det = (g_tr > 0.0).astype(np.float64)  # exact Q = 32.0!
+    e_det_tr = np.full(32, 0.5, dtype=np.float64)
+    e_det_ev = np.full(16, 0.5, dtype=np.float64)
+    pools_ab = [("tab", 0, 2), ("ts", 2, 3)]
+
+    def _run_rot(R: np.ndarray):
+        Xt = np.hstack([XYZ_tr[:, :2] @ R, XYZ_tr[:, 2:3]])
+        Xe = np.hstack([XYZ_ev[:, :2] @ R, XYZ_ev[:, 2:3]])
+        zf, ze, nf, zb, zeb, nb = _build_multipool_cross_modal_riesz_blocks(
+            Xt, Xe, pools_ab, None, None, A_det, e_tr=e_det_tr,
+            marg_scores_fn=_marginal_relevance_scores,
+        )
+        return zf, ze, nf, zb, zeb, nb, Xt, Xe
+
+    I2 = np.eye(2, dtype=np.float64)
+    zf0, ze0, nf0, zb0, zeb0, nb0, Xt0, Xe0 = _run_rot(I2)
+    zf45, ze45, nf45, zb45, zeb45, nb45, Xt45, Xe45 = _run_rot(R45)
+    zf29, ze29, nf29, zb29, zeb29, nb29, Xt29, Xe29 = _run_rot(R29)
+
+    assert nf0 == 1 and nf45 == 1 and nf29 == 1, f"Expected exact df_eff=1 across all rotations: {nf0}, {nf45}, {nf29}"
+    assert nb0 == 1 and nb45 == 1 and nb29 == 1
+    # Exact Sym^2 cubic interaction feature matches to machine precision across 0, 45, and 29 deg!
+    assert float(np.max(np.abs(zb0 - zb45))) < 1e-13
+    assert float(np.max(np.abs(zeb0 - zeb45))) < 1e-13
+    assert float(np.max(np.abs(zb0 - zb29))) < 1e-13
+    assert float(np.max(np.abs(zeb0 - zeb29))) < 1e-13
+    # Confirm recovered feature is collinear with exact X*Y*Z (|r| == 1.0!)
+    r_xyz = abs(float(np.corrcoef(zb45[:, 0], g_tr)[0, 1]))
+    assert r_xyz > 1.0 - 1e-12, f"Expected exact XYZ recovery under 45-deg rotation, got r={r_xyz}"
+
+    # Exact 0.0 query-batch independence on 45-deg rotated evaluation rows
+    _, ze45_one, _, _, zeb45_one, _ = _build_multipool_cross_modal_riesz_blocks(
+        Xt45, Xe45[:1], pools_ab, None, None, A_det, e_tr=e_det_tr,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert float(np.max(np.abs(ze45[:1] - ze45_one))) == 0.0
+    assert float(np.max(np.abs(zeb45[:1] - zeb45_one))) == 0.0
+
+    # Exact A <-> 1 - A mirror symmetry under 45-deg rotation
+    _, _, nf45_sw, zb45_sw, zeb45_sw, _ = _build_multipool_cross_modal_riesz_blocks(
+        Xt45, Xe45, pools_ab, None, None, 1.0 - A_det, e_tr=1.0 - e_det_tr,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf45_sw == 1 and float(np.max(np.abs(zb45 - zb45_sw))) < 1e-13 and float(np.max(np.abs(zeb45 - zeb45_sw))) < 1e-13
+
+    # End-to-end Tan (2020) L2-penalized balancing invariance across 0, 45, and 29 deg rotations
+    # (use 128-row balanced factorial replica with stochastic logistic A so n_tr >= 40 Riesz SL is active!)
+    XYZ_tr128 = np.vstack([grid] * 16)
+    g128 = XYZ_tr128[:, 0] * XYZ_tr128[:, 1] * XYZ_tr128[:, 2]
+    A128 = (rng.uniform(size=128) < expit(1.6 * g128)).astype(np.float64)
+    e128_tr = np.full(128, float(np.mean(A128)), dtype=np.float64)
+    e128_ev = np.full(16, float(np.mean(A128)), dtype=np.float64)
+    in_f128 = (np.arange(128, dtype=np.int64) // 8) % 2
+    Xt0_128 = np.hstack([XYZ_tr128[:, :2] @ I2, XYZ_tr128[:, 2:3]])
+    Xt45_128 = np.hstack([XYZ_tr128[:, :2] @ R45, XYZ_tr128[:, 2:3]])
+    Xt29_128 = np.hstack([XYZ_tr128[:, :2] @ R29, XYZ_tr128[:, 2:3]])
+    a0, _, w0, _ = fit_calibrated_riesz_sl_arm(
+        Xt0_128, Xe0, e128_tr, e128_ev, A128, in_f128,
+        eta_clip=0.05, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=pools_ab,
+    )
+    a45, _, w45, _ = fit_calibrated_riesz_sl_arm(
+        Xt45_128, Xe45, e128_tr, e128_ev, A128, in_f128,
+        eta_clip=0.05, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=pools_ab,
+    )
+    a29, _, w29, _ = fit_calibrated_riesz_sl_arm(
+        Xt29_128, Xe29, e128_tr, e128_ev, A128, in_f128,
+        eta_clip=0.05, solve_simplex_fn=_solve_simplex_slsqp,
+        marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=pools_ab,
+    )
+    assert w45.get("riesz_cal_cross", 0.0) > 0.25, f"Expected Sym^2 Riesz activation under 45-deg rotation: {w45}"
+    assert float(np.max(np.abs(a0 - a45))) < 1e-10, f"0 vs 45 deg diff: {np.max(np.abs(a0 - a45))}"
+    assert float(np.max(np.abs(a0 - a29))) < 1e-10, f"0 vs 29 deg diff: {np.max(np.abs(a0 - a29))}"
+
+    # 2. Large tied block (dim = 8 > 6) Degree-3 Sym^2 1D quadratic-form fallback: O(8) invariance
+    n_t8, n_e8 = 400, 80
+    Q8, _ = np.linalg.qr(rng.normal(size=(n_t8, 8)))
+    Q8 = Q8 - np.mean(Q8, axis=0, keepdims=True)
+    Q8, _ = np.linalg.qr(Q8)
+    X8_t = Q8 * np.sqrt(n_t8)
+    X8_e = rng.normal(size=(n_e8, 8))
+    R8, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+    z_t8 = rng.choice([-1.0, 1.0], size=(n_t8, 1))
+    z_e8 = rng.choice([-1.0, 1.0], size=(n_e8, 1))
+    A8 = (rng.uniform(size=n_t8) < expit(2.2 * X8_t[:, 0] * X8_t[:, 1] * z_t8[:, 0])).astype(np.float64)
+    pools8 = [("tab", 0, 8), ("ts", 8, 9)]
+    _, _, nf8_1, zb8_1, zeb8_1, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X8_t, z_t8]), np.hstack([X8_e, z_e8]), pools8, None, None, A8,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    _, _, nf8_2, zb8_2, zeb8_2, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X8_t @ R8, z_t8]), np.hstack([X8_e @ R8, z_e8]), pools8, None, None, A8,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf8_1 == nf8_2 and nf8_1 >= 1, f"Expected O(8) quadratic-form fallback to fire: {nf8_1} vs {nf8_2}"
+    assert float(np.max(np.abs(zb8_1 - zb8_2))) < 1e-11
+    assert float(np.max(np.abs(zeb8_1 - zeb8_2))) < 1e-11
+    _, _, _, _, zeb8_one, _ = _build_multipool_cross_modal_riesz_blocks(
+        np.hstack([X8_t, z_t8]), np.hstack([X8_e[:1], z_e8[:1]]), pools8, None, None, A8,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert float(np.max(np.abs(zeb8_1[:1] - zeb8_one))) == 0.0
+
+    # 3. Straddling 5-pool dim(G_1) = 5 tied blocks terminate cleanly under N_comp <= 1,200
+    n_t5, n_e5 = 200, 40
+    Q5_all, _ = np.linalg.qr(rng.normal(size=(n_t5, 25)))
+    Q5_all = Q5_all - np.mean(Q5_all, axis=0, keepdims=True)
+    Q5_all, _ = np.linalg.qr(Q5_all)
+    X5_t = Q5_all * np.sqrt(n_t5)
+    X5_e = rng.normal(size=(n_e5, 25))
+    pools5 = [(f"p{i}", 5 * i, 5 * (i + 1)) for i in range(5)]
+    A5 = (rng.uniform(size=n_t5) < expit(1.5 * X5_t[:, 0] * X5_t[:, 5])).astype(np.float64)
+    zf5, ze5, nf5, zb5, zeb5, nb5 = _build_multipool_cross_modal_riesz_blocks(
+        X5_t, X5_e, pools5, None, None, A5, marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert np.all(np.isfinite(zf5)) and np.all(np.isfinite(ze5)) and np.all(np.isfinite(zb5)) and np.all(np.isfinite(zeb5))

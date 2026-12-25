@@ -1633,6 +1633,11 @@ def _build_multipool_cross_modal_riesz_blocks(
         zt = np.clip((xt - mu) / sd, -6.0, 6.0)
         ze = np.clip((xe - mu) / sd, -6.0, 6.0)
         keys = canonical_keys_fn(zt) if canonical_keys_fn is not None else _fallback_canonical_col_keys(zt)
+        # Canonical lexicographic column sort BEFORE any SVD (bit-exact column-perm invariance)
+        col_ord = sorted(range(int(zt.shape[1])), key=lambda jj: keys[jj])
+        zt = np.ascontiguousarray(zt[:, col_ord], dtype=np.float64)
+        ze = np.ascontiguousarray(ze[:, col_ord], dtype=np.float64)
+        keys = [keys[jj] for jj in col_ord]
         if marg_scores_fn is not None:
             m1 = np.asarray(marg_scores_fn(zt, t_arr), dtype=np.float64)
             m2 = np.asarray(marg_scores_fn(zt, res_arr), dtype=np.float64) if res_arr is not None else np.zeros(zt.shape[1], dtype=np.float64)
@@ -1651,8 +1656,151 @@ def _build_multipool_cross_modal_riesz_blocks(
         s3 = float(np.sum(vec * vec * vec))
         if abs(s3) > 1e-10:
             return 1.0 if s3 > 0.0 else -1.0
-        imax = int(np.argmax(np.abs(vec)))
+        av = np.abs(vec)
+        mx = float(np.max(av)) if av.size else 0.0
+        if mx <= 1e-12:
+            return 1.0
+        # Deterministic first-index tie break on balanced ±1 vectors (rel_tol = 1e-9)
+        imax = int(np.flatnonzero(av >= mx - 1e-9 * max(mx, 1.0))[0])
         return 1.0 if float(vec[imax]) >= 0.0 else -1.0
+
+    def _row_matvec_proj(X_ev: np.ndarray, W: np.ndarray) -> np.ndarray:
+        """Strictly row-independent evaluation matrix multiply (exact 0.0 query-batch invariance)."""
+        n_rows = int(X_ev.shape[0])
+        d_out = int(W.shape[1])
+        if n_rows == 0 or d_out == 0:
+            return np.zeros((n_rows, d_out), dtype=np.float64)
+        Xc = np.ascontiguousarray(X_ev, dtype=np.float64)
+        Wt = np.ascontiguousarray(W.T, dtype=np.float64)
+        out = np.zeros((n_rows, d_out), dtype=np.float64)
+        for k_c in range(d_out):
+            out[:, k_c] = np.sum(Xc * Wt[k_c : k_c + 1, :], axis=1)
+        return out
+
+    def _kron_rows(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        """Row-wise Kronecker product of (n, da) and (n, db) -> (n, da * db)."""
+        return np.ascontiguousarray((A[:, :, None] * B[:, None, :]).reshape(A.shape[0], A.shape[1] * B.shape[1]), dtype=np.float64)
+
+    def _sym2_frobenius(B: np.ndarray) -> np.ndarray:
+        """Frobenius-isometric symmetric square Phi_Sym2(b) = [b_i^2, sqrt(2) * b_i * b_j (i<j)].
+
+        Satisfies exact orthogonal equivariance Phi_Sym2(B Q) = Phi_Sym2(B) R_2(Q) with
+        orthogonal R_2(Q) in O(d*(d+1)/2) for every Q in O(d).
+        """
+        d = int(B.shape[1])
+        cols: list[np.ndarray] = [B[:, i] * B[:, i] for i in range(d)]
+        rt2 = math.sqrt(2.0)
+        for i in range(d):
+            for j in range(i + 1, d):
+                cols.append(rt2 * (B[:, i] * B[:, j]))
+        return np.ascontiguousarray(np.column_stack(cols), dtype=np.float64)
+
+    def _eval_invariant_block(
+        Bt: np.ndarray,
+        Be: np.ndarray,
+        Ht: np.ndarray,
+        He: np.ndarray,
+        *,
+        override_df: int | None = None,
+    ) -> tuple[float, float, int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None:
+        """Invariant SVD residualization, effective rank, group chi2, and lazy OOS transform (P1-D08)."""
+        try:
+            U_h, s_h, Vt_h = np.linalg.svd(Ht, full_matrices=False)
+        except np.linalg.LinAlgError:
+            return None
+        if s_h.size == 0 or not math.isfinite(float(s_h[0])) or float(s_h[0]) <= 1e-10:
+            return None
+        keep_h = s_h > max(1e-8 * float(s_h[0]), 1e-10)
+        if not np.any(keep_h):
+            return None
+        U_hk = U_h[:, keep_h]
+        s_hk = s_h[keep_h]
+        Vt_hk = Vt_h[keep_h, :]
+        UtB = U_hk.T @ Bt
+        B_perp_t = Bt - U_hk @ UtB
+        W_h = Vt_hk.T @ (UtB / s_hk[:, None])
+        try:
+            U_p, s_p, Vt_p = np.linalg.svd(B_perp_t, full_matrices=False)
+        except np.linalg.LinAlgError:
+            return None
+        if s_p.size == 0 or not math.isfinite(float(s_p[0])) or float(s_p[0]) <= 1e-8:
+            return None
+        keep_p = s_p > max(1e-3 * float(s_p[0]), 1e-8)
+        df_eff = int(np.sum(keep_p))
+        if df_eff <= 0:
+            return None
+        U_pk = U_p[:, keep_p].copy()
+        s_pk = s_p[keep_p].copy()
+        Vt_pk = Vt_p[keep_p, :].copy()
+        for k_sv in range(df_eff):
+            # Canonicalize sign of every distinct singular vector (100% O(d)-equivariant)
+            tied_prev = k_sv > 0 and abs(float(s_pk[k_sv - 1]) - float(s_pk[k_sv])) <= 1e-4 * max(float(s_pk[k_sv - 1]), 1e-12)
+            tied_next = (k_sv + 1 < df_eff) and abs(float(s_pk[k_sv]) - float(s_pk[k_sv + 1])) <= 1e-4 * max(float(s_pk[k_sv]), 1e-12)
+            if not (tied_prev or tied_next):
+                sgn = _canonical_sign(U_pk[:, k_sv])
+                U_pk[:, k_sv] *= sgn
+                Vt_pk[k_sv, :] *= sgn
+        q_stat = float(n_t) * float(np.sum((U_pk.T @ t_u) ** 2))
+        if r_u is not None:
+            q_stat = max(q_stat, float(n_t) * float(np.sum((U_pk.T @ r_u) ** 2)))
+        df_test = int(override_df) if (override_df is not None and int(override_df) >= df_eff) else df_eff
+        p_val = float(sp_stats.chi2.sf(q_stat, df=df_test))
+        if not (math.isfinite(q_stat) and math.isfinite(p_val)):
+            return None
+        return q_stat, p_val, df_test, (W_h, U_pk, s_pk, Vt_pk, Be, He)
+
+    def _materialize_invariant_block(
+        payload: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Exact whitened O(df_eff)-equivariant OOS transform with radial row clipping."""
+        W_h, U_pk, s_pk, Vt_pk, Be, He = payload
+        df_eff = int(U_pk.shape[1])
+        scale_t = math.sqrt(float(n_t))
+        Phi_t = scale_t * U_pk
+        B_perp_e = Be - _row_matvec_proj(He, W_h)
+        M_proj = np.ascontiguousarray((Vt_pk / s_pk[:, None]).T * scale_t, dtype=np.float64)
+        Phi_e = _row_matvec_proj(B_perp_e, M_proj)
+        if not (np.all(np.isfinite(Phi_t)) and np.all(np.isfinite(Phi_e))):
+            return None
+        cap = 6.0 * math.sqrt(float(df_eff))
+        nt_r = np.sqrt(np.sum(Phi_t * Phi_t, axis=1, keepdims=True))
+        ne_r = np.sqrt(np.sum(Phi_e * Phi_e, axis=1, keepdims=True))
+        Phi_t = Phi_t * (cap / np.maximum(nt_r, cap))
+        Phi_e = Phi_e * (cap / np.maximum(ne_r, cap))
+        return Phi_t, Phi_e
+
+    def _partition_svd_blocks(s_s: np.ndarray, max_blocks: int | None = None) -> list[tuple[int, int]]:
+        n_sv = int(len(s_s))
+        sv_blocks: list[tuple[int, int]] = []
+        r_cur = 0
+        while r_cur < n_sv and (max_blocks is None or len(sv_blocks) < max_blocks):
+            sv_lo = float(s_s[r_cur])
+            if not math.isfinite(sv_lo) or sv_lo <= 1e-6:
+                break
+            r_end = r_cur + 1
+            while r_end < n_sv and abs(float(s_s[r_end - 1]) - float(s_s[r_end])) <= 1e-4 * max(
+                float(s_s[r_end - 1]), 1e-12
+            ):
+                r_end += 1
+            sv_blocks.append((r_cur, r_end))
+            r_cur = r_end
+        return sv_blocks
+
+    def _scale_tied_block(Bt: np.ndarray, Be: np.ndarray, dim_b: int) -> tuple[np.ndarray, np.ndarray] | None:
+        mu_b = np.mean(Bt, axis=0, keepdims=True)
+        Bt_c = Bt - mu_b
+        Be_c = Be - mu_b
+        rms_b = math.sqrt(max(float(np.mean(np.sum(Bt_c * Bt_c, axis=1))) / float(dim_b), 0.0))
+        if not math.isfinite(rms_b) or rms_b <= 1e-8:
+            return None
+        cap_r = 6.0 * math.sqrt(float(dim_b))
+        Bt_s = Bt_c / rms_b
+        Be_s = Be_c / rms_b
+        nt_r = np.sqrt(np.sum(Bt_s * Bt_s, axis=1, keepdims=True))
+        ne_r = np.sqrt(np.sum(Be_s * Be_s, axis=1, keepdims=True))
+        Bt_s = Bt_s * (cap_r / np.maximum(nt_r, cap_r))
+        Be_s = Be_s * (cap_r / np.maximum(ne_r, cap_r))
+        return Bt_s, Be_s
 
     def _finalize_pool(
         zt: np.ndarray,
@@ -1675,6 +1823,79 @@ def _build_multipool_cross_modal_riesz_blocks(
         p_raw = int(zt.shape[1])
         thr_her = round(max(3.84, 1.5 * math.log(max(p_raw, 2))), 7)
         if p_raw <= int(max_pool_axes):
+            # Detect SVD tied eigenspaces on EVERY pool with p_raw >= 2 (P1-D08: rotation safety
+            # even on small pools such as 2D tied [X, Y] rotated 45 deg to [U, V]).
+            if p_raw >= 2 and n_t >= 6:
+                mu_zt = np.mean(zt, axis=0, keepdims=True)
+                zt_c = np.ascontiguousarray(zt - mu_zt, dtype=np.float64)
+                ze_c = np.ascontiguousarray(ze - mu_zt, dtype=np.float64)
+                try:
+                    U_s, s_s, Vt_s = np.linalg.svd(zt_c, full_matrices=False)
+                except np.linalg.LinAlgError:
+                    U_s = np.zeros((n_t, 0), dtype=np.float64)
+                    s_s = np.zeros(0, dtype=np.float64)
+                    Vt_s = np.zeros((0, p_raw), dtype=np.float64)
+                sv_blocks = _partition_svd_blocks(s_s)
+                if any((hi_b - lo_b) >= 2 for lo_b, hi_b in sv_blocks):
+                    sc_t_cols: list[np.ndarray] = []
+                    sc_e_cols: list[np.ndarray] = []
+                    tied_blocks_sm: list[tuple[np.ndarray, np.ndarray, int, tuple[float, int]]] = []
+                    tied_used_sm = 0
+                    for lo_b, hi_b in sv_blocks:
+                        dim_b = hi_b - lo_b
+                        sv_mid = float(np.mean(s_s[lo_b:hi_b]))
+                        if dim_b == 1:
+                            sgn = _canonical_sign(U_s[:, lo_b])
+                            v_vec = np.ascontiguousarray(sgn * Vt_s[lo_b, :], dtype=np.float64)
+                            pt = np.sum(zt_c * v_vec[None, :], axis=1)
+                            sd_pc = float(np.std(pt))
+                            if math.isfinite(sd_pc) and sd_pc > 1e-8:
+                                mu_pt = float(np.mean(pt))
+                                pe = np.sum(ze_c * v_vec[None, :], axis=1)
+                                sc_t_cols.append(np.clip((pt - mu_pt) / sd_pc, -6.0, 6.0))
+                                sc_e_cols.append(np.clip((pe - mu_pt) / sd_pc, -6.0, 6.0))
+                        elif dim_b <= 20 and tied_used_sm + dim_b <= 20:
+                            bt_cols = [
+                                np.sum(zt_c * np.ascontiguousarray(Vt_s[r_k, :], dtype=np.float64)[None, :], axis=1)
+                                for r_k in range(lo_b, hi_b)
+                            ]
+                            be_cols = [
+                                np.sum(ze_c * np.ascontiguousarray(Vt_s[r_k, :], dtype=np.float64)[None, :], axis=1)
+                                for r_k in range(lo_b, hi_b)
+                            ]
+                            scaled = _scale_tied_block(np.column_stack(bt_cols), np.column_stack(be_cols), dim_b)
+                            if scaled is not None:
+                                tied_blocks_sm.append((scaled[0], scaled[1], dim_b, (round(sv_mid, 5), dim_b)))
+                                tied_used_sm += dim_b
+                    if sc_t_cols:
+                        zt_s = np.column_stack(sc_t_cols)
+                        ze_s = np.column_stack(sc_e_cols)
+                        keys_s = canonical_keys_fn(zt_s) if canonical_keys_fn is not None else _fallback_canonical_col_keys(zt_s)
+                        if marg_scores_fn is not None:
+                            sm1 = np.asarray(marg_scores_fn(zt_s, t_arr), dtype=np.float64)
+                            sm2 = np.asarray(marg_scores_fn(zt_s, res_arr), dtype=np.float64) if res_arr is not None else np.zeros(zt_s.shape[1], dtype=np.float64)
+                        else:
+                            szc = zt_s - np.mean(zt_s, axis=0, keepdims=True)
+                            szn = np.maximum(np.linalg.norm(szc, axis=0), 1e-12)
+                            sm1 = float(n_t) * ((szc.T @ t_u) / szn) ** 2
+                            sm2 = float(n_t) * ((szc.T @ r_u) / szn) ** 2 if r_u is not None else np.zeros(zt_s.shape[1], dtype=np.float64)
+                        sm1 = np.where(np.isfinite(sm1), sm1, 0.0)
+                        sm2 = np.where(np.isfinite(sm2), sm2, 0.0)
+                        sm_comb = np.maximum(sm1, sm2)
+                        sm_res = sm2 if r_u is not None else sm1
+                        her_s = {idx for idx in range(int(zt_s.shape[1])) if round(float(sm_comb[idx]), 7) >= thr_her}
+                        return zt_s, ze_s, sm_comb, sm_res, keys_s, her_s, int(zt_s.shape[1]), tied_blocks_sm, []
+                    return (
+                        np.zeros((n_t, 0), dtype=np.float64),
+                        np.zeros((n_e, 0), dtype=np.float64),
+                        np.zeros(0, dtype=np.float64),
+                        np.zeros(0, dtype=np.float64),
+                        [],
+                        set(),
+                        0,
+                        tied_blocks_sm,
+                        [],
+                    )
             ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))
             zt_out = zt[:, ord_cols]
             ze_out = ze[:, ord_cols]
@@ -1688,13 +1909,13 @@ def _build_multipool_cross_modal_riesz_blocks(
         # directly rescued zero-marginal cross-pool interaction parents (P1-R08),
         # and rotation-safe unsupervised SVD axes (P1-D08):
         # - distinct singular values (dim == 1): canonicalized signed PCs
-        # - tied eigenspaces (1 < dim <= 20): complete indivisible orthogonal group
+        # - tied eigenspaces (2 <= dim <= 20): complete indivisible orthogonal group
         #   (block-norm clipped, group-chi2 screened, entering Tan L2 balancing together
         #   so directional/sign info is preserved with exact rotation invariance) PLUS
         #   isotropic norm ||P_tied x||_2^2
         # - large tied eigenspaces (dim > 20): rotation-invariant signed projector
         #   direction(s) V_tied^T U_tied^T t_u + isotropic norm ||P_tied x||_2^2 +
-        #   projector retained for cross-pool signed bilinear projections.
+        #   projector retained for cross-pool signed bilinear & quadratic-form projections.
         k_marg = max(1, int(max_pool_axes) // 2)
         k_pc = max(0, int(max_pool_axes) - k_marg)
         ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[:k_marg]
@@ -1730,21 +1951,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                 Qm, _ = np.linalg.qr(Zm_c, mode="reduced")
             except np.linalg.LinAlgError:
                 Qm = np.zeros((n_t, 0), dtype=np.float64)
-            n_sv = int(len(s_s))
-            # Partition singular values into contiguous tied blocks (rel_tol = 1e-4)
-            sv_blocks: list[tuple[int, int]] = []
-            r_cur = 0
-            while r_cur < n_sv and len(sv_blocks) < k_pc + k_marg + 2:
-                sv_lo = float(s_s[r_cur])
-                if not math.isfinite(sv_lo) or sv_lo <= 1e-6:
-                    break
-                r_end = r_cur + 1
-                while r_end < n_sv and abs(float(s_s[r_end - 1]) - float(s_s[r_end])) <= 1e-4 * max(
-                    float(s_s[r_end - 1]), 1e-12
-                ):
-                    r_end += 1
-                sv_blocks.append((r_cur, r_end))
-                r_cur = r_end
+            sv_blocks = _partition_svd_blocks(s_s, max_blocks=k_pc + k_marg + 2)
 
             def _try_add_scalar_pc(pt_raw: np.ndarray, pe_raw: np.ndarray) -> None:
                 if len(pc_t_cols) >= k_pc:
@@ -1794,40 +2001,29 @@ def _build_multipool_cross_modal_riesz_blocks(
                     if dim_b <= 20:
                         # P1-D08: never split a tied block; retain complete block up to cap 20
                         if tied_axes_used + dim_b <= 20:
-                            Bt = np.column_stack(bt_cols)
-                            Be = np.column_stack(be_cols)
-                            mu_b = np.mean(Bt, axis=0, keepdims=True)
-                            Bt_c = Bt - mu_b
-                            Be_c = Be - mu_b
-                            rms_b = math.sqrt(max(float(np.mean(np.sum(Bt_c * Bt_c, axis=1))) / float(dim_b), 0.0))
-                            if math.isfinite(rms_b) and rms_b > 1e-8:
-                                cap_r = 6.0 * math.sqrt(float(dim_b))
-                                Bt_s = Bt_c / rms_b
-                                Be_s = Be_c / rms_b
-                                nt_r = np.sqrt(np.sum(Bt_s * Bt_s, axis=1, keepdims=True))
-                                ne_r = np.sqrt(np.sum(Be_s * Be_s, axis=1, keepdims=True))
-                                Bt_s = Bt_s * (cap_r / np.maximum(nt_r, cap_r))
-                                Be_s = Be_s * (cap_r / np.maximum(ne_r, cap_r))
-                                tied_blocks.append((Bt_s, Be_s, dim_b, (round(sv_mid, 5), dim_b)))
+                            scaled = _scale_tied_block(np.column_stack(bt_cols), np.column_stack(be_cols), dim_b)
+                            if scaled is not None:
+                                tied_blocks.append((scaled[0], scaled[1], dim_b, (round(sv_mid, 5), dim_b)))
                                 tied_axes_used += dim_b
                         _try_add_scalar_pc(pt_rad, pe_rad)
                     else:
                         # P1-D08: large tied eigenspace (dim > 20): emit BOTH rotation-invariant
                         # signed linear projector direction V_tied^T U_tied^T t_u (preserving sign
-                        # & direction!) AND isotropic norm ||P_tied x||_2^2, plus retain projector
-                        # for cross-pool signed bilinear projection.
+                        # & direction, omitted if ||P_G t_u|| <= 1e-12) AND isotropic norm
+                        # ||P_tied x||_2^2, plus retain projector for cross-pool bilinear/Sym^2.
                         U_tb = np.ascontiguousarray(U_s[:, lo_b:hi_b], dtype=np.float64)
                         Vt_tb = np.ascontiguousarray(Vt_s[lo_b:hi_b, :], dtype=np.float64)
                         large_tied.append((U_tb, Vt_tb, sv_mid, zt_c, ze_c))
                         g_t = U_tb.T @ t_u
-                        w_dir = (Vt_tb.T @ g_t) / max(sv_mid, 1e-12)
-                        pt_dir = np.sum(zt_c * w_dir[None, :], axis=1)
-                        if float(np.std(pt_dir)) > 1e-8:
-                            sgn_d = _canonical_sign(pt_dir)
-                            w_dir = np.ascontiguousarray(sgn_d * w_dir, dtype=np.float64)
-                            pt_dir = sgn_d * pt_dir
-                            pe_dir = np.sum(ze_c * w_dir[None, :], axis=1)
-                            _try_add_scalar_pc(pt_dir, pe_dir)
+                        if float(np.linalg.norm(g_t)) > 1e-12:
+                            w_dir = (Vt_tb.T @ g_t) / max(sv_mid, 1e-12)
+                            pt_dir = np.sum(zt_c * w_dir[None, :], axis=1)
+                            if float(np.std(pt_dir)) > 1e-8:
+                                sgn_d = _canonical_sign(pt_dir)
+                                w_dir = np.ascontiguousarray(sgn_d * w_dir, dtype=np.float64)
+                                pt_dir = sgn_d * pt_dir
+                                pe_dir = np.sum(ze_c * w_dir[None, :], axis=1)
+                                _try_add_scalar_pc(pt_dir, pe_dir)
                         _try_add_scalar_pc(pt_rad, pe_rad)
 
         n_pc_added = len(pc_t_cols)
@@ -1878,17 +2074,22 @@ def _build_multipool_cross_modal_riesz_blocks(
         if hi > lo:
             grouped_idx.setdefault(str(p_nm), []).extend(range(lo, hi))
 
+    # P_txt uses sent_tr when active, else text_embed_sem / text_svd (<= 5 distinct pools total)
+    sent_prep = None
+    if st_tr is not None and st_ev is not None and st_tr.ndim == 2 and st_tr.shape[1] > 0:
+        sent_prep = _prep_pool_raw(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
+
     raw_pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]]]] = []
     for p_nm in sorted(grouped_idx):
+        if sent_prep is not None and p_nm == "txt":
+            continue
         cols = grouped_idx[p_nm]
         prep = _prep_pool_raw(X_tr[:, cols], X_ev[:, cols], already_scaled=False)
         if prep is not None:
             raw_pools.append((p_nm, *prep))
 
-    if st_tr is not None and st_ev is not None and st_tr.ndim == 2 and st_tr.shape[1] > 0:
-        prep_s = _prep_pool_raw(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
-        if prep_s is not None:
-            raw_pools.append(("sent", *prep_s))
+    if sent_prep is not None:
+        raw_pools.append(("txt", *sent_prep))
 
     if len(raw_pools) < 2:
         return empty_res
@@ -2015,68 +2216,103 @@ def _build_multipool_cross_modal_riesz_blocks(
                         both_her = (ja_i in her_a) and (jb in her_b)
                         all_pairs.append((sc_r, pkey, both_her, pa, ja_i, pb, jb))
 
-    # Rotation-safe group-chi2 cross-pool interactions for complete tied eigenspaces (1 < dim <= 20)
-    # and large tied eigenspaces (dim > 20, signed bilinear projector V_tied^T U_tied^T (t_u * v), P1-D08).
-    tied_group_hits: list[tuple[float, tuple[float, int], tuple[float, ...], int, int, int, int, int]] = []
-    large_tied_hits: list[tuple[float, tuple[float, ...], int, int, int, int, np.ndarray, np.ndarray, int]] = []
-    n_valid_tied_grp = 0
-    ones_t_grp = np.ones(n_t, dtype=np.float64)
+    # Rotation-safe group-chi2 degree-2 cross-pool interactions for complete tied eigenspaces
+    # (2 <= dim <= 20: tied x scalar & tied x tied) and large tied eigenspaces (dim > 20, P1-D08).
+    # Each entry: (p_val, q_stat, tie_key, payload, scalar_parents, tied_parents)
+    tied_d2_hits: list[
+        tuple[
+            float,
+            float,
+            tuple[Any, ...],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+            list[tuple[int, int]],
+            list[tuple[int, int]],
+        ]
+    ] = []
+    n_valid_tied_d2 = 0
+    ones_t_grp = np.ones((n_t, 1), dtype=np.float64)
+    ones_e_grp = np.ones((n_e, 1), dtype=np.float64)
     for pa in range(n_pools):
-        for bi, (Bt, Be, d_b, sv_k) in enumerate(pool_tied_blocks[pa]):
+        for bi, (Bt_a, Be_a, d_a, sv_ka) in enumerate(pool_tied_blocks[pa]):
             for pb in range(n_pools):
                 if pb == pa:
                     continue
-                zc_b = centered_t[pb]
+                zc_b, ze_b = centered_t[pb], centered_e[pb]
                 keys_b = pools[pb][5]
                 for jb in range(int(zc_b.shape[1])):
-                    v = zc_b[:, jb]
-                    if float(np.linalg.norm(v)) <= 1e-8:
+                    vt = zc_b[:, jb : jb + 1]
+                    if float(np.linalg.norm(vt)) <= 1e-8:
                         continue
-                    Pt = Bt * v[:, None]
-                    D_par = np.column_stack([ones_t_grp, v, Bt])
-                    try:
-                        U_d, s_d, _ = np.linalg.svd(D_par, full_matrices=False)
-                    except np.linalg.LinAlgError:
+                    ve = ze_b[:, jb : jb + 1]
+                    res_b = _eval_invariant_block(
+                        Bt_a * vt,
+                        Be_a * ve,
+                        np.hstack([ones_t_grp, vt, Bt_a]),
+                        np.hstack([ones_e_grp, ve, Be_a]),
+                    )
+                    if res_b is None:
                         continue
-                    if s_d.size == 0 or float(s_d[0]) <= 1e-10:
-                        continue
-                    Q_par = U_d[:, s_d > max(1e-8 * float(s_d[0]), 1e-10)]
-                    Po = Pt - Q_par @ (Q_par.T @ Pt)
-                    try:
-                        U_p, s_p, _ = np.linalg.svd(Po, full_matrices=False)
-                    except np.linalg.LinAlgError:
-                        continue
-                    if s_p.size == 0 or float(s_p[0]) <= 1e-8:
-                        continue
-                    keep_p = s_p > max(1e-3 * float(s_p[0]), 1e-8)
-                    df_p = int(np.sum(keep_p))
-                    if df_p <= 0:
-                        continue
-                    n_valid_tied_grp += 1
-                    Q_p = U_p[:, keep_p]
-                    c1 = float(n_t) * float(np.sum((Q_p.T @ t_u) ** 2))
-                    c_grp = c1
-                    if r_u is not None:
-                        c2 = float(n_t) * float(np.sum((Q_p.T @ r_u) ** 2))
-                        c_grp = max(c_grp, c2)
-                    p_grp = float(sp_stats.chi2.sf(c_grp, df=df_p))
-                    if math.isfinite(p_grp) and p_grp <= 0.05:
-                        tied_group_hits.append((round(p_grp, 12), sv_k, keys_b[jb], pa, bi, pb, jb, df_p))
+                    n_valid_tied_d2 += 1
+                    q_st, p_vl, _, pay = res_b
+                    if p_vl <= 0.05:
+                        tied_d2_hits.append(
+                            (round(p_vl, 14), round(q_st, 7), (0, sv_ka, keys_b[jb], pa, bi, pb, jb), pay, [(pb, jb)], [(pa, bi)])
+                        )
+            for pb in range(pa + 1, n_pools):
+                for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
+                    if d_a * d_b <= 25:
+                        res_bb = _eval_invariant_block(
+                            _kron_rows(Bt_a, Bt_b),
+                            _kron_rows(Be_a, Be_b),
+                            np.hstack([ones_t_grp, Bt_a, Bt_b]),
+                            np.hstack([ones_e_grp, Be_a, Be_b]),
+                        )
+                        if res_bb is None:
+                            continue
+                        n_valid_tied_d2 += 1
+                        q_st, p_vl, _, pay = res_bb
+                        if p_vl <= 0.05:
+                            tied_d2_hits.append(
+                                (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
+                            )
+                    else:
+                        # Exact O(d_a) x O(d_b) 1D bilinear fallback when d_a * d_b > 25
+                        best_fb = None
+                        for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
+                            H_ab = (Bt_a * u_vec[:, None]).T @ Bt_b
+                            qt_ab = np.sum((Bt_a @ H_ab) * Bt_b, axis=1, keepdims=True)
+                            qe_ab = np.sum(_row_matvec_proj(Be_a, H_ab) * Be_b, axis=1, keepdims=True)
+                            res_fb = _eval_invariant_block(
+                                qt_ab,
+                                qe_ab,
+                                np.hstack([ones_t_grp, Bt_a, Bt_b]),
+                                np.hstack([ones_e_grp, Be_a, Be_b]),
+                                override_df=d_a * d_b,
+                            )
+                            if res_fb is not None and (best_fb is None or res_fb[0] > best_fb[0]):
+                                best_fb = res_fb
+                        if best_fb is None:
+                            continue
+                        n_valid_tied_d2 += 1
+                        q_st, p_vl, _, pay = best_fb
+                        if p_vl <= 0.05:
+                            tied_d2_hits.append(
+                                (round(p_vl, 14), round(q_st, 7), (1, sv_ka, sv_kb, pa, bi, pb, bj), pay, [], [(pa, bi), (pb, bj)])
+                            )
 
         for li, (U_tb, Vt_tb, sv_mid, zt_c_a, ze_c_a) in enumerate(pool_large_tied[pa]):
             dim_lt = int(U_tb.shape[1])
             for pb in range(n_pools):
                 if pb == pa:
                     continue
-                zc_b = centered_t[pb]
-                ze_b = centered_e[pb]
+                zc_b, ze_b = centered_t[pb], centered_e[pb]
                 keys_b = pools[pb][5]
                 for jb in range(int(zc_b.shape[1])):
                     v = zc_b[:, jb]
                     ve = ze_b[:, jb]
                     if float(np.linalg.norm(v)) <= 1e-8:
                         continue
-                    n_valid_tied_grp += 1
+                    n_valid_tied_d2 += 1
                     g_t = U_tb.T @ (t_u * v)
                     g_use = g_t
                     c_lt = float(n_t) * float(np.sum(g_t * g_t)) / max(float(np.mean(v * v)), 1e-8)
@@ -2093,59 +2329,238 @@ def _build_multipool_cross_modal_riesz_blocks(
                         if float(np.std(pt_dir)) > 1e-8:
                             sgn_bv = _canonical_sign(pt_dir)
                             w_bv = np.ascontiguousarray(sgn_bv * w_bv, dtype=np.float64)
-                            pt_prod = (sgn_bv * pt_dir) * v
-                            pe_prod = np.sum(ze_c_a * w_bv[None, :], axis=1) * ve
-                            large_tied_hits.append(
-                                (round(p_lt, 12), keys_b[jb], pa, li, pb, jb, pt_prod, pe_prod, dim_lt)
+                            pt_prod = ((sgn_bv * pt_dir) * v)[:, None]
+                            pe_prod = (np.sum(ze_c_a * w_bv[None, :], axis=1) * ve)[:, None]
+                            res_lt = _eval_invariant_block(
+                                pt_prod,
+                                pe_prod,
+                                np.hstack([ones_t_grp, v[:, None]]),
+                                np.hstack([ones_e_grp, ve[:, None]]),
+                                override_df=dim_lt,
+                            )
+                            if res_lt is not None:
+                                tied_d2_hits.append(
+                                    (round(p_lt, 14), round(c_lt, 7), (2, round(sv_mid, 5), keys_b[jb], pa, li, pb, jb), res_lt[3], [(pb, jb)], [])
+                                )
+                for bj, (Bt_b, Be_b, d_b, sv_kb) in enumerate(pool_tied_blocks[pb]):
+                    n_valid_tied_d2 += 1
+                    best_c = -1.0
+                    best_pt = None
+                    best_pe = None
+                    for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
+                        c_acc = 0.0
+                        pt_acc = np.zeros(n_t, dtype=np.float64)
+                        pe_acc = np.zeros(n_e, dtype=np.float64)
+                        for lb in range(d_b):
+                            vl = Bt_b[:, lb]
+                            vel = Be_b[:, lb]
+                            gl = U_tb.T @ (u_vec * vl)
+                            c_acc += float(n_t) * float(np.sum(gl * gl)) / max(float(np.mean(vl * vl)), 1e-8)
+                            wl = np.ascontiguousarray((Vt_tb.T @ gl) / max(sv_mid, 1e-12), dtype=np.float64)
+                            pt_acc += np.sum(zt_c_a * wl[None, :], axis=1) * vl
+                            pe_acc += np.sum(ze_c_a * wl[None, :], axis=1) * vel
+                        if c_acc > best_c:
+                            best_c = c_acc
+                            best_pt = pt_acc
+                            best_pe = pe_acc
+                    p_ltb = float(sp_stats.chi2.sf(best_c, df=dim_lt * d_b))
+                    if best_pt is not None and best_pe is not None and math.isfinite(p_ltb) and p_ltb <= 0.05:
+                        res_ltb = _eval_invariant_block(
+                            best_pt[:, None],
+                            best_pe[:, None],
+                            np.hstack([ones_t_grp, Bt_b]),
+                            np.hstack([ones_e_grp, Be_b]),
+                            override_df=dim_lt * d_b,
+                        )
+                        if res_ltb is not None:
+                            tied_d2_hits.append(
+                                (round(p_ltb, 14), round(best_c, 7), (3, round(sv_mid, 5), sv_kb, pa, li, pb, bj), res_ltb[3], [], [(pb, bj)])
                             )
 
-    # Strictly (X, A)-only complete cross-modal degree-3 cubic triples (>= 2 distinct pools, P1-D08):
-    # Scans BOTH Type 1 (3 distinct pools pa < pb < pc: u * v * w) AND Type 2 (repeated-pool
-    # cross-modal pa != pb, distinct j1 < j2 in pa x jb in pb: u1 * u2 * w), orthogonalized against
-    # (1, u, v, w, uv, uw, vw) strictly on tr, with exact Bonferroni cutoff chi2.isf(0.01 / M, df=1).
-    all_triples: list[
+    # Strictly (X, A)-only complete rotation-invariant cross-modal degree-3 cubic route (P1-D08):
+    # Type 1 (3 distinct pools pa < pb < pc), Type 2a (Frobenius-isometric Sym^2(B_a) x B_b for
+    # 2 <= dim <= 6 + exact O(d_a) x O(d_b) 1D quadratic-form fallback for dim > min(k3, 6)),
+    # Type 2b (two distinct blocks i1 < i2 in pa x B_b in pb != pa).
+    # Strictly enforces raw scalar candidate column budget N_comp <= 1,200 by decrementing k3
+    # from 8 down to 1, and screens all valid blocks (M_blocks) with exact FWER=0.01 Bonferroni
+    # Q_B > chi2.isf(0.01 / max(M_blocks, 1), df=df_eff).
+    all_scalar_triples: list[
         tuple[float, tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]], int, int, int, int, int, int]
     ] = []
-    n_valid_triples = 0
+    # Block cubic hits: (p_val, q_stat, df_test, tie_key, payload, scalar_parents, tied_parents)
+    all_block_cubics: list[
+        tuple[
+            float,
+            float,
+            int,
+            tuple[Any, ...],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+            list[tuple[int, int]],
+            list[tuple[int, int]],
+        ]
+    ] = []
+    n_valid_cubic_blocks = 0
     if n_pools >= 2 and int(max_cross_3way) > 0 and n_t >= 16:
         pool_sizes = [int(centered_t[p].shape[1]) for p in range(n_pools)]
-        k3 = 8
-        while k3 > 4:
-            tot_c = 0
-            for pa in range(n_pools):
-                na_c = min(pool_sizes[pa], k3)
-                for pb in range(pa + 1, n_pools):
-                    nb_c = min(pool_sizes[pb], k3)
-                    for pc in range(pb + 1, n_pools):
-                        tot_c += na_c * nb_c * min(pool_sizes[pc], k3)
-                # Type 2: two distinct axes in pa x one axis in pb (pb != pa)
-                if na_c >= 2:
-                    pairs_a = (na_c * (na_c - 1)) // 2
-                    for pb in range(n_pools):
-                        if pb != pa:
-                            tot_c += pairs_a * min(pool_sizes[pb], k3)
-            if tot_c <= 1200:
-                break
-            k3 -= 1
 
-        tri_axes: list[list[int]] = []
-        for p in range(n_pools):
+        def _select_pool_cubic_units(p: int, k_cap: int) -> list[tuple[str, int, int, int]]:
+            """Return indivisible cubic units (kind, idx, eff_dim, raw_dim) for pool p at cap k_cap."""
             n_ax = pool_sizes[p]
-            n_pc_p = pool_n_pcs[p]
-            if n_ax <= k3:
-                tri_axes.append(list(range(n_ax)))
-            elif n_pc_p > 0:
-                k_pc3 = min(n_pc_p, max(2, k3 // 2))
-                k_m3 = k3 - k_pc3
-                n_raw_p = n_ax - n_pc_p
-                head_idx = list(range(min(n_raw_p, k_m3)))
-                tail_idx = list(range(n_raw_p, n_raw_p + k_pc3))
-                rem = k3 - len(head_idx) - len(tail_idx)
-                if rem > 0 and n_pc_p > k_pc3:
-                    tail_idx.extend(range(n_raw_p + k_pc3, min(n_ax, n_raw_p + k_pc3 + rem)))
-                tri_axes.append(head_idx + tail_idx)
-            else:
-                tri_axes.append(list(range(k3)))
+            tb_p = pool_tied_blocks[p]
+            lt_p = pool_large_tied[p]
+            if not tb_p and not lt_p:
+                n_pc_p = pool_n_pcs[p]
+                if n_ax <= k_cap:
+                    idxs = list(range(n_ax))
+                elif n_pc_p > 0:
+                    k_pc3 = min(n_pc_p, max(2, k_cap // 2))
+                    k_m3 = k_cap - k_pc3
+                    n_raw_p = n_ax - n_pc_p
+                    head_idx = list(range(min(n_raw_p, k_m3)))
+                    tail_idx = list(range(n_raw_p, n_raw_p + k_pc3))
+                    rem = k_cap - len(head_idx) - len(tail_idx)
+                    if rem > 0 and n_pc_p > k_pc3:
+                        tail_idx.extend(range(n_raw_p + k_pc3, min(n_ax, n_raw_p + k_pc3 + rem)))
+                    idxs = head_idx + tail_idx
+                else:
+                    idxs = list(range(k_cap))
+                return [("scalar", j, 1, 1) for j in idxs]
+
+            # Pool with tied or large-tied blocks: never split any tied block!
+            # Reserve room for leading tied block(s) (up to k_cap if pure tied, or half k_cap if mixed)
+            units: list[tuple[str, int, int, int]] = []
+            used_dim = 0
+            sym_lim = min(k_cap, 6)
+            # 1) Leading tied blocks (preferring complete blocks fitting <= min(k_cap, 6))
+            max_tied_budget = k_cap if n_ax == 0 else max(2, k_cap - max(1, k_cap // 2))
+            for bi_t, (_, _, d_t, _) in enumerate(tb_p):
+                if d_t <= sym_lim and used_dim + d_t <= max_tied_budget:
+                    units.append(("tied", bi_t, d_t, d_t))
+                    used_dim += d_t
+                elif used_dim == 0 and bi_t == 0 and d_t > sym_lim:
+                    # Very first leading tied block exceeds min(k_cap, 6) -> route uniformly to 1D fallback!
+                    units.append(("tied_fb", bi_t, 1, d_t))
+                    used_dim += 1
+                    break
+                else:
+                    # Defer straddling later tied block wholesale (never split!)
+                    break
+            if used_dim == 0 and lt_p:
+                d_lt0 = int(lt_p[0][0].shape[1])
+                units.append(("large_fb", 0, 1, d_lt0))
+                used_dim += 1
+            # 2) Fill remaining budget with untied scalar axes
+            rem_sc = max(0, k_cap - used_dim)
+            if rem_sc > 0 and n_ax > 0:
+                for j in range(min(n_ax, rem_sc)):
+                    units.append(("scalar", j, 1, 1))
+            return units
+
+        def _count_raw_cubic_cols(units_by_pool: list[list[tuple[str, int, int, int]]]) -> int:
+            n_comp = 0
+            for pa_c in range(n_pools):
+                ua_list = units_by_pool[pa_c]
+                if not ua_list:
+                    continue
+                sum_a = sum(u[2] for u in ua_list)
+                # Type 1: pa < pb < pc
+                for pb_c in range(pa_c + 1, n_pools):
+                    ub_list = units_by_pool[pb_c]
+                    if not ub_list:
+                        continue
+                    sum_b = sum(u[2] for u in ub_list)
+                    for pc_c in range(pb_c + 1, n_pools):
+                        uc_list = units_by_pool[pc_c]
+                        if uc_list:
+                            n_comp += sum_a * sum_b * sum(u[2] for u in uc_list)
+                # Type 2a (repeated tied/fb block in pa x distinct pool pb) + Type 2b (distinct i1 < i2 in pa x pb)
+                other_sum = sum(sum(u[2] for u in units_by_pool[pb_c]) for pb_c in range(n_pools) if pb_c != pa_c)
+                other_cnt = sum(len(units_by_pool[pb_c]) for pb_c in range(n_pools) if pb_c != pa_c)
+                for u_kind, _, u_eff, _ in ua_list:
+                    if u_kind == "tied":
+                        n_comp += ((u_eff * (u_eff + 1)) // 2) * other_sum
+                    elif u_kind in ("tied_fb", "large_fb"):
+                        n_comp += other_cnt
+                for i1 in range(len(ua_list)):
+                    d1 = ua_list[i1][2]
+                    for i2 in range(i1 + 1, len(ua_list)):
+                        n_comp += d1 * ua_list[i2][2] * other_sum
+            return n_comp
+
+        k3 = 8
+        pool_units = [_select_pool_cubic_units(p, k3) for p in range(n_pools)]
+        while k3 > 1 and _count_raw_cubic_cols(pool_units) > 1200:
+            k3 -= 1
+            pool_units = [_select_pool_cubic_units(p, k3) for p in range(n_pools)]
+
+        # Precompute 1D signed projector representations for any tied_fb / large_fb units (Type 1 / Type 2b)
+        fb_1d_cache: dict[tuple[int, str, int], tuple[np.ndarray, np.ndarray, tuple[Any, ...]] | None] = {}
+
+        def _get_fb_1d(p: int, u_kind: str, u_idx: int) -> tuple[np.ndarray, np.ndarray, tuple[Any, ...]] | None:
+            ck = (p, u_kind, u_idx)
+            if ck in fb_1d_cache:
+                return fb_1d_cache[ck]
+            pt_1d: np.ndarray | None = None
+            pe_1d: np.ndarray | None = None
+            key_1d: tuple[Any, ...] = (u_kind, p, u_idx)
+            if u_kind == "tied_fb":
+                Bt_f, Be_f, d_f, sv_kf = pool_tied_blocks[p][u_idx]
+                key_1d = ("tfb", sv_kf)
+                g_dir = Bt_f.T @ t_u
+                if float(np.linalg.norm(g_dir)) <= 1e-12 and r_u is not None:
+                    g_dir = Bt_f.T @ r_u
+                if float(np.linalg.norm(g_dir)) > 1e-12:
+                    pt_1d = Bt_f @ g_dir
+                    pe_1d = _row_matvec_proj(Be_f, g_dir[:, None])[:, 0]
+                else:
+                    pt_1d = np.sum(Bt_f * Bt_f, axis=1)
+                    pe_1d = np.sum(Be_f * Be_f, axis=1)
+            elif u_kind == "large_fb":
+                U_tb, Vt_tb, sv_mid, zt_c_f, ze_c_f = pool_large_tied[p][u_idx]
+                key_1d = ("lfb", round(sv_mid, 5), int(U_tb.shape[1]))
+                g_dir = U_tb.T @ t_u
+                if float(np.linalg.norm(g_dir)) <= 1e-12 and r_u is not None:
+                    g_dir = U_tb.T @ r_u
+                if float(np.linalg.norm(g_dir)) > 1e-12:
+                    w_dir = np.ascontiguousarray((Vt_tb.T @ g_dir) / max(sv_mid, 1e-12), dtype=np.float64)
+                    pt_1d = np.sum(zt_c_f * w_dir[None, :], axis=1)
+                    pe_1d = np.sum(ze_c_f * w_dir[None, :], axis=1)
+                else:
+                    Bt_l = _row_matvec_proj(zt_c_f, Vt_tb.T)
+                    Be_l = _row_matvec_proj(ze_c_f, Vt_tb.T)
+                    pt_1d = np.sum(Bt_l * Bt_l, axis=1)
+                    pe_1d = np.sum(Be_l * Be_l, axis=1)
+            res_1d: tuple[np.ndarray, np.ndarray, tuple[Any, ...]] | None = None
+            if pt_1d is not None and pe_1d is not None:
+                sd_1 = float(np.std(pt_1d))
+                if math.isfinite(sd_1) and sd_1 > 1e-8:
+                    mu_1 = float(np.mean(pt_1d))
+                    pt_c = np.clip((pt_1d - mu_1) / sd_1, -6.0, 6.0)
+                    pe_c = np.clip((pe_1d - mu_1) / sd_1, -6.0, 6.0)
+                    sgn_1 = _canonical_sign(pt_c)
+                    res_1d = (sgn_1 * pt_c[:, None], sgn_1 * pe_c[:, None], key_1d)
+            fb_1d_cache[ck] = res_1d
+            return res_1d
+
+        def _unit_matrices(
+            p: int, unit: tuple[str, int, int, int]
+        ) -> tuple[np.ndarray, np.ndarray, tuple[Any, ...], list[tuple[int, int]], list[tuple[int, int]]] | None:
+            u_kind, u_idx, _, _ = unit
+            if u_kind == "scalar":
+                return (
+                    centered_t[p][:, u_idx : u_idx + 1],
+                    centered_e[p][:, u_idx : u_idx + 1],
+                    ("s", pools[p][5][u_idx]),
+                    [(p, u_idx)],
+                    [],
+                )
+            if u_kind == "tied":
+                Bt_u, Be_u, _, sv_ku = pool_tied_blocks[p][u_idx]
+                return Bt_u, Be_u, ("t", sv_ku), [], [(p, u_idx)]
+            fb = _get_fb_1d(p, u_kind, u_idx)
+            if fb is None:
+                return None
+            return fb[0], fb[1], fb[2], [], ([(p, u_idx)] if u_kind == "tied_fb" else [])
 
         ones_t3 = np.ones(n_t, dtype=np.float64)
 
@@ -2164,7 +2579,7 @@ def _build_multipool_cross_modal_riesz_blocks(
             jc_i: int,
             key_c: tuple[float, ...],
         ) -> None:
-            nonlocal n_valid_triples
+            nonlocal n_valid_cubic_blocks
             vw = v_vec * w_vec
             q_cols: list[np.ndarray] = []
             for bvec in (ones_t3, v_vec, w_vec, vw):
@@ -2207,7 +2622,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                 & (pn_raw > 1e-8)
                 & (pn > 1e-3 * np.maximum(pn_raw, 1e-12))
             )
-            n_valid_triples += int(np.sum(valid))
+            n_valid_cubic_blocks += int(np.sum(valid))
             if not np.any(valid):
                 return
             na_sub = len(idx_a_sub)
@@ -2222,68 +2637,236 @@ def _build_multipool_cross_modal_riesz_blocks(
                 if math.isfinite(sc_r) and sc_r >= 6.63:
                     ka, kb, kc = keys_a_p[ja_i], key_b, key_c
                     tkey = tuple(sorted((ka, kb, kc)))
-                    all_triples.append((sc_r, (tkey[0], tkey[1], tkey[2]), pa_i, ja_i, pb_i, jb_i, pc_i, jc_i))
+                    all_scalar_triples.append((sc_r, (tkey[0], tkey[1], tkey[2]), pa_i, ja_i, pb_i, jb_i, pc_i, jc_i))
+
+        def _eval_3way_block_tensor(
+            pa_i: int,
+            ua: tuple[str, int, int, int],
+            pb_i: int,
+            ub: tuple[str, int, int, int],
+            pc_i: int,
+            uc: tuple[str, int, int, int],
+            tag: int,
+        ) -> None:
+            nonlocal n_valid_cubic_blocks
+            ma = _unit_matrices(pa_i, ua)
+            mb = _unit_matrices(pb_i, ub)
+            mc = _unit_matrices(pc_i, uc)
+            if ma is None or mb is None or mc is None:
+                return
+            Ba_t, Ba_e, ka, sp_a, tp_a = ma
+            Bb_t, Bb_e, kb, sp_b, tp_b = mb
+            Bc_t, Bc_e, kc, sp_c, tp_c = mc
+            ab_t, ab_e = _kron_rows(Ba_t, Bb_t), _kron_rows(Ba_e, Bb_e)
+            ac_t, ac_e = _kron_rows(Ba_t, Bc_t), _kron_rows(Ba_e, Bc_e)
+            bc_t, bc_e = _kron_rows(Bb_t, Bc_t), _kron_rows(Bb_e, Bc_e)
+            Bt = _kron_rows(ab_t, Bc_t)
+            Be = _kron_rows(ab_e, Bc_e)
+            Ht = np.hstack([ones_t_grp, Ba_t, Bb_t, Bc_t, ab_t, ac_t, bc_t])
+            He = np.hstack([ones_e_grp, Ba_e, Bb_e, Bc_e, ab_e, ac_e, bc_e])
+            res_3 = _eval_invariant_block(Bt, Be, Ht, He)
+            if res_3 is None:
+                return
+            n_valid_cubic_blocks += 1
+            q_st, p_vl, df_t, pay = res_3
+            if p_vl <= 0.05:
+                all_block_cubics.append(
+                    (
+                        round(p_vl, 14),
+                        round(q_st, 7),
+                        df_t,
+                        (tag, ka, kb, kc, pa_i, ua[1], pb_i, ub[1], pc_i, uc[1]),
+                        pay,
+                        sp_a + sp_b + sp_c,
+                        tp_a + tp_b + tp_c,
+                    )
+                )
 
         # Type 1: 3 distinct pools (pa < pb < pc)
         for pa in range(n_pools):
-            idx_a = tri_axes[pa]
-            if not idx_a:
-                continue
-            Ua = centered_t[pa][:, idx_a]
+            sc_a = [u[1] for u in pool_units[pa] if u[0] == "scalar"]
+            nt_a = [u for u in pool_units[pa] if u[0] != "scalar"]
+            Ua_sc = centered_t[pa][:, sc_a] if sc_a else None
             keys_a = pools[pa][5]
             for pb in range(pa + 1, n_pools):
-                idx_b = tri_axes[pb]
-                if not idx_b:
-                    continue
+                sc_b = [u[1] for u in pool_units[pb] if u[0] == "scalar"]
+                nt_b = [u for u in pool_units[pb] if u[0] != "scalar"]
                 keys_b = pools[pb][5]
                 for pc in range(pb + 1, n_pools):
-                    idx_c = tri_axes[pc]
-                    if not idx_c:
-                        continue
+                    sc_c = [u[1] for u in pool_units[pc] if u[0] == "scalar"]
+                    nt_c = [u for u in pool_units[pc] if u[0] != "scalar"]
                     keys_c = pools[pc][5]
-                    for jb in idx_b:
-                        v = centered_t[pb][:, jb]
-                        if float(np.linalg.norm(v)) <= 1e-8:
+                    # Fast vectorized scalar x scalar x scalar path
+                    if Ua_sc is not None and sc_b and sc_c:
+                        for jb in sc_b:
+                            v = centered_t[pb][:, jb]
+                            if float(np.linalg.norm(v)) <= 1e-8:
+                                continue
+                            Uv = Ua_sc * v[:, None]
+                            for jc in sc_c:
+                                w = centered_t[pc][:, jc]
+                                if float(np.linalg.norm(w)) <= 1e-8:
+                                    continue
+                                _scan_cubic_vectorized(
+                                    Ua_sc, sc_a, keys_a, pa, v, Uv, pb, jb, keys_b[jb], w, pc, jc, keys_c[jc]
+                                )
+                    # Block path for any triple involving >= 1 tied/fallback unit
+                    if nt_a or nt_b or nt_c:
+                        for ua in pool_units[pa]:
+                            for ub in pool_units[pb]:
+                                for uc in pool_units[pc]:
+                                    if ua[0] == "scalar" and ub[0] == "scalar" and uc[0] == "scalar":
+                                        continue
+                                    _eval_3way_block_tensor(pa, ua, pb, ub, pc, uc, tag=1)
+
+        # Type 2a: repeated tied/large-tied block in pa x distinct pool pb (pb != pa)
+        for pa in range(n_pools):
+            for ua in pool_units[pa]:
+                if ua[0] == "tied":
+                    bi_a = ua[1]
+                    Ba_t, Ba_e, d_a, sv_ka = pool_tied_blocks[pa][bi_a]
+                    S2a_t = _sym2_frobenius(Ba_t)
+                    S2a_e = _sym2_frobenius(Ba_e)
+                    for pb in range(n_pools):
+                        if pb == pa:
                             continue
-                        Uv = Ua * v[:, None]
-                        for jc in idx_c:
-                            w = centered_t[pc][:, jc]
+                        for ub in pool_units[pb]:
+                            mb = _unit_matrices(pb, ub)
+                            if mb is None:
+                                continue
+                            Bb_t, Bb_e, kb, sp_b, tp_b = mb
+                            Bt = _kron_rows(S2a_t, Bb_t)
+                            Be = _kron_rows(S2a_e, Bb_e)
+                            Ht = np.hstack([ones_t_grp, Ba_t, Bb_t, S2a_t, _kron_rows(Ba_t, Bb_t)])
+                            He = np.hstack([ones_e_grp, Ba_e, Bb_e, S2a_e, _kron_rows(Ba_e, Bb_e)])
+                            res_s2 = _eval_invariant_block(Bt, Be, Ht, He)
+                            if res_s2 is None:
+                                continue
+                            n_valid_cubic_blocks += 1
+                            q_st, p_vl, df_t, pay = res_s2
+                            if p_vl <= 0.05:
+                                all_block_cubics.append(
+                                    (
+                                        round(p_vl, 14),
+                                        round(q_st, 7),
+                                        df_t,
+                                        (2, sv_ka, kb, pa, bi_a, pb, ub[1]),
+                                        pay,
+                                        sp_b,
+                                        [(pa, bi_a)] + tp_b,
+                                    )
+                                )
+                elif ua[0] in ("tied_fb", "large_fb"):
+                    # Exact O(d_a) x O(d_b) 1D quadratic-form projector fallback (dim > min(k3, 6))
+                    if ua[0] == "tied_fb":
+                        bi_a = ua[1]
+                        Ba_t, Ba_e, d_a, sv_ka = pool_tied_blocks[pa][bi_a]
+                        tp_a = [(pa, bi_a)]
+                    else:
+                        li_a = ua[1]
+                        U_tb, Vt_tb, sv_mid, zt_c_a, ze_c_a = pool_large_tied[pa][li_a]
+                        d_a = int(U_tb.shape[1])
+                        sv_ka = (round(sv_mid, 5), d_a)
+                        Ba_t = _row_matvec_proj(zt_c_a, Vt_tb.T) / max(sv_mid, 1e-12)
+                        Ba_e = _row_matvec_proj(ze_c_a, Vt_tb.T) / max(sv_mid, 1e-12)
+                        tp_a = []
+                    rad2_t = np.sum(Ba_t * Ba_t, axis=1, keepdims=True)
+                    rad2_e = np.sum(Ba_e * Ba_e, axis=1, keepdims=True)
+                    d_sym_a = (d_a * (d_a + 1)) // 2
+                    for pb in range(n_pools):
+                        if pb == pa:
+                            continue
+                        for ub in pool_units[pb]:
+                            mb = _unit_matrices(pb, ub)
+                            if mb is None:
+                                continue
+                            Bb_t, Bb_e, kb, sp_b, tp_b = mb
+                            d_b = int(Bb_t.shape[1])
+                            Ht_q = np.hstack([ones_t_grp, Bb_t, rad2_t, rad2_t * Bb_t])
+                            He_q = np.hstack([ones_e_grp, Bb_e, rad2_e, rad2_e * Bb_e])
+                            best_q = None
+                            for u_vec in (t_u,) + ((r_u,) if r_u is not None else ()):
+                                qt_acc = np.zeros(n_t, dtype=np.float64)
+                                qe_acc = np.zeros(n_e, dtype=np.float64)
+                                for lb in range(d_b):
+                                    H_l = (Ba_t * (u_vec * Bb_t[:, lb])[:, None]).T @ Ba_t
+                                    qt_acc += np.sum((Ba_t @ H_l) * Ba_t, axis=1) * Bb_t[:, lb]
+                                    qe_acc += np.sum(_row_matvec_proj(Ba_e, H_l) * Ba_e, axis=1) * Bb_e[:, lb]
+                                res_q = _eval_invariant_block(
+                                    qt_acc[:, None],
+                                    qe_acc[:, None],
+                                    Ht_q,
+                                    He_q,
+                                    override_df=d_b * d_sym_a,
+                                )
+                                if res_q is not None and (best_q is None or res_q[0] > best_q[0]):
+                                    best_q = res_q
+                            if best_q is None:
+                                continue
+                            n_valid_cubic_blocks += 1
+                            q_st, p_vl, df_t, pay = best_q
+                            if p_vl <= 0.05:
+                                all_block_cubics.append(
+                                    (
+                                        round(p_vl, 14),
+                                        round(q_st, 7),
+                                        df_t,
+                                        (3, sv_ka, kb, pa, ua[1], pb, ub[1]),
+                                        pay,
+                                        sp_b,
+                                        tp_a + tp_b,
+                                    )
+                                )
+
+        # Type 2b: two distinct units i1 < i2 in pa x 1 unit in pb (pb != pa)
+        for pa in range(n_pools):
+            ua_list = pool_units[pa]
+            if len(ua_list) < 2:
+                continue
+            sc_a = [u[1] for u in ua_list if u[0] == "scalar"]
+            keys_a = pools[pa][5]
+            # Fast vectorized scalar x scalar in pa x scalar in pb
+            if len(sc_a) >= 2:
+                for pos2 in range(1, len(sc_a)):
+                    j2 = sc_a[pos2]
+                    v = centered_t[pa][:, j2]
+                    if float(np.linalg.norm(v)) <= 1e-8:
+                        continue
+                    sub_a = sc_a[:pos2]
+                    Ua_sub = centered_t[pa][:, sub_a]
+                    Uv_sub = Ua_sub * v[:, None]
+                    for pb in range(n_pools):
+                        if pb == pa:
+                            continue
+                        sc_b = [u[1] for u in pool_units[pb] if u[0] == "scalar"]
+                        if not sc_b:
+                            continue
+                        keys_b = pools[pb][5]
+                        for jb in sc_b:
+                            w = centered_t[pb][:, jb]
                             if float(np.linalg.norm(w)) <= 1e-8:
                                 continue
                             _scan_cubic_vectorized(
-                                Ua, idx_a, keys_a, pa, v, Uv, pb, jb, keys_b[jb], w, pc, jc, keys_c[jc]
+                                Ua_sub, sub_a, keys_a, pa, v, Uv_sub, pa, j2, keys_a[j2], w, pb, jb, keys_b[jb]
                             )
-
-        # Type 2: repeated-pool cross-modal (2 distinct axes j1 < j2 in pa x 1 axis jb in pb, pb != pa)
-        for pa in range(n_pools):
-            idx_a = tri_axes[pa]
-            if len(idx_a) < 2:
-                continue
-            keys_a = pools[pa][5]
-            for pos2 in range(1, len(idx_a)):
-                j2 = idx_a[pos2]
-                v = centered_t[pa][:, j2]
-                if float(np.linalg.norm(v)) <= 1e-8:
+            # Block path for any Type 2b triple involving >= 1 tied/fallback unit
+            has_nt_a = any(u[0] != "scalar" for u in ua_list)
+            for pb in range(n_pools):
+                if pb == pa:
                     continue
-                sub_a = idx_a[:pos2]
-                Ua_sub = centered_t[pa][:, sub_a]
-                Uv_sub = Ua_sub * v[:, None]
-                for pb in range(n_pools):
-                    if pb == pa:
-                        continue
-                    idx_b = tri_axes[pb]
-                    if not idx_b:
-                        continue
-                    keys_b = pools[pb][5]
-                    for jb in idx_b:
-                        w = centered_t[pb][:, jb]
-                        if float(np.linalg.norm(w)) <= 1e-8:
-                            continue
-                        _scan_cubic_vectorized(
-                            Ua_sub, sub_a, keys_a, pa, v, Uv_sub, pa, j2, keys_a[j2], w, pb, jb, keys_b[jb]
-                        )
+                ub_list = pool_units[pb]
+                if not ub_list:
+                    continue
+                if not has_nt_a and all(u[0] == "scalar" for u in ub_list):
+                    continue
+                for i1 in range(len(ua_list)):
+                    for i2 in range(i1 + 1, len(ua_list)):
+                        for ub in ub_list:
+                            if ua_list[i1][0] == "scalar" and ua_list[i2][0] == "scalar" and ub[0] == "scalar":
+                                continue
+                            _eval_3way_block_tensor(pa, ua_list[i1], pa, ua_list[i2], pb, ub, tag=4)
 
-    if not all_pairs and not all_triples and not tied_group_hits and not large_tied_hits:
+    if not all_pairs and not all_scalar_triples and not all_block_cubics and not tied_d2_hits:
         return empty_res
 
     all_pairs.sort(key=lambda item: (-item[0], item[1], item[3], item[4], item[5], item[6]))
@@ -2291,17 +2874,24 @@ def _build_multipool_cross_modal_riesz_blocks(
     focused_pairs = [item for item in all_pairs if item[0] >= thr_univ or (item[2] and item[0] >= 2.71)][: int(max_cross)]
     broad_pairs = all_pairs[: int(max_cross)]
 
-    all_triples.sort(key=lambda item: (-item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7]))
-    # P1-D08(c): exact family-wise Bonferroni cutoff at FWER alpha = 0.01
-    thr_3way = round(float(sp_stats.chi2.isf(0.01 / float(max(n_valid_triples, 1)), df=1)), 7)
-    focused_triples = [item for item in all_triples if item[0] >= thr_3way][: int(max_cross_3way)]
+    # Unified exact FWER=0.01 Bonferroni cutoff across ALL valid degree-3 blocks (M_blocks)
+    m_blocks_cub = float(max(n_valid_cubic_blocks, 1))
+    thr_3way_df1 = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=1))
+    passing_cubics: list[tuple[float, float, int, tuple[Any, ...], str, Any]] = []
+    for sc_r, tkey, pa, ja, pb, jb, pc, jc in all_scalar_triples:
+        if sc_r > thr_3way_df1:
+            pv = round(float(sp_stats.chi2.sf(sc_r, df=1)), 14)
+            passing_cubics.append((pv, -sc_r, 1, (0, tkey, pa, ja, pb, jb, pc, jc), "scalar", (pa, ja, pb, jb, pc, jc)))
+    for p_vl, q_st, df_t, tkey, pay, sc_pars, td_pars in all_block_cubics:
+        thr_df = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=df_t))
+        if q_st > thr_df:
+            passing_cubics.append((p_vl, -q_st, int(pay[1].shape[1]), (1, tkey), "block", (pay, sc_pars, td_pars)))
+    passing_cubics.sort(key=lambda item: (item[0], item[1], item[3]))
 
-    # Exact Bonferroni cutoff for rotation-invariant tied-eigenspace group interactions (FWER 0.01)
-    p_bonf_tied = 0.01 / float(max(n_valid_tied_grp, 1))
-    tied_group_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5], item[6]))
-    focused_tied_groups = [item for item in tied_group_hits if item[0] <= p_bonf_tied][:4]
-    large_tied_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]))
-    focused_large_tied = [item for item in large_tied_hits if item[0] <= p_bonf_tied][:4]
+    # Exact Bonferroni cutoff for rotation-invariant degree-2 tied-eigenspace group interactions
+    p_bonf_d2 = 0.01 / float(max(n_valid_tied_d2, 1))
+    tied_d2_hits.sort(key=lambda item: (item[0], -item[1], item[2]))
+    focused_tied_d2 = [item for item in tied_d2_hits if item[0] <= p_bonf_d2][:4]
 
     def _build_orth_multi(
         pairs: Sequence[tuple[float, tuple[tuple[float, ...], tuple[float, ...]], bool, int, int, int, int]],
@@ -2336,122 +2926,99 @@ def _build_multipool_cross_modal_riesz_blocks(
             return e_t, e_e, 0, parents
         return np.column_stack(ct), np.column_stack(ce), len(ct), parents
 
-    def _build_orth_triples(
-        triples: Sequence[
-            tuple[float, tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]], int, int, int, int, int, int]
-        ],
-    ) -> tuple[np.ndarray, np.ndarray, int, set[tuple[int, int]]]:
+    def _build_orth_cubics() -> tuple[np.ndarray, np.ndarray, int, set[tuple[int, int]], list[tuple[int, int]]]:
         ct: list[np.ndarray] = []
         ce: list[np.ndarray] = []
         parents: set[tuple[int, int]] = set()
+        tied_parents: list[tuple[int, int]] = []
+        seen_tp: set[tuple[int, int]] = set()
         ones_t = np.ones(n_t, dtype=np.float64)
-        for _, _, pa, ja, pb, jb, pc, jc in triples:
-            ut, ue = centered_t[pa][:, ja], centered_e[pa][:, ja]
-            vt, ve = centered_t[pb][:, jb], centered_e[pb][:, jb]
-            wt, we = centered_t[pc][:, jc], centered_e[pc][:, jc]
-            pt, pe = ut * vt * wt, ue * ve * we
-            D = np.column_stack([ones_t, ut, vt, wt, ut * vt, ut * wt, vt * wt])
-            try:
-                coef, *_ = np.linalg.lstsq(D, pt, rcond=1e-10)
-            except np.linalg.LinAlgError:
+        used_dims = 0
+        dim_cap = int(max_cross_3way)
+        for _, _, blk_dims, _, kind, spec in passing_cubics:
+            # Never split a passing tied block; always admit the single strongest passing block
+            if used_dims > 0 and used_dims + blk_dims > dim_cap:
                 continue
-            if not np.all(np.isfinite(coef)):
-                continue
-            pt_o = pt - (
-                coef[0]
-                + coef[1] * ut
-                + coef[2] * vt
-                + coef[3] * wt
-                + coef[4] * (ut * vt)
-                + coef[5] * (ut * wt)
-                + coef[6] * (vt * wt)
-            )
-            pe_o = pe - (
-                coef[0]
-                + coef[1] * ue
-                + coef[2] * ve
-                + coef[3] * we
-                + coef[4] * (ue * ve)
-                + coef[5] * (ue * we)
-                + coef[6] * (ve * we)
-            )
-            sd_p = float(np.std(pt_o))
-            if not math.isfinite(sd_p) or sd_p <= 1e-8:
-                continue
-            if not (np.all(np.isfinite(pt_o)) and np.all(np.isfinite(pe_o))):
-                continue
-            ct.append(np.clip(pt_o / sd_p, -6.0, 6.0))
-            ce.append(np.clip(pe_o / sd_p, -6.0, 6.0))
-            parents.add((pa, ja))
-            parents.add((pb, jb))
-            parents.add((pc, jc))
+            if kind == "scalar":
+                pa, ja, pb, jb, pc, jc = spec
+                ut, ue = centered_t[pa][:, ja], centered_e[pa][:, ja]
+                vt, ve = centered_t[pb][:, jb], centered_e[pb][:, jb]
+                wt, we = centered_t[pc][:, jc], centered_e[pc][:, jc]
+                pt, pe = ut * vt * wt, ue * ve * we
+                D = np.column_stack([ones_t, ut, vt, wt, ut * vt, ut * wt, vt * wt])
+                try:
+                    coef, *_ = np.linalg.lstsq(D, pt, rcond=1e-10)
+                except np.linalg.LinAlgError:
+                    continue
+                if not np.all(np.isfinite(coef)):
+                    continue
+                pt_o = pt - (
+                    coef[0]
+                    + coef[1] * ut
+                    + coef[2] * vt
+                    + coef[3] * wt
+                    + coef[4] * (ut * vt)
+                    + coef[5] * (ut * wt)
+                    + coef[6] * (vt * wt)
+                )
+                pe_o = pe - (
+                    coef[0]
+                    + coef[1] * ue
+                    + coef[2] * ve
+                    + coef[3] * we
+                    + coef[4] * (ue * ve)
+                    + coef[5] * (ue * we)
+                    + coef[6] * (ve * we)
+                )
+                sd_p = float(np.std(pt_o))
+                if not math.isfinite(sd_p) or sd_p <= 1e-8:
+                    continue
+                if not (np.all(np.isfinite(pt_o)) and np.all(np.isfinite(pe_o))):
+                    continue
+                ct.append(np.clip(pt_o / sd_p, -6.0, 6.0)[:, None])
+                ce.append(np.clip(pe_o / sd_p, -6.0, 6.0)[:, None])
+                parents.add((pa, ja))
+                parents.add((pb, jb))
+                parents.add((pc, jc))
+                used_dims += 1
+            else:
+                pay, sc_pars, td_pars = spec
+                mat_b = _materialize_invariant_block(pay)
+                if mat_b is None:
+                    continue
+                ct.append(mat_b[0])
+                ce.append(mat_b[1])
+                for sp_item in sc_pars:
+                    parents.add(sp_item)
+                for tp_item in td_pars:
+                    if tp_item not in seen_tp:
+                        seen_tp.add(tp_item)
+                        tied_parents.append(tp_item)
+                used_dims += int(mat_b[0].shape[1])
         if not ct:
-            return e_t, e_e, 0, parents
-        return np.column_stack(ct), np.column_stack(ce), len(ct), parents
+            return e_t, e_e, 0, parents, tied_parents
+        Zt_c = np.hstack(ct)
+        Ze_c = np.hstack(ce)
+        return Zt_c, Ze_c, int(Zt_c.shape[1]), parents, tied_parents
 
-    def _build_orth_tied_groups() -> tuple[np.ndarray, np.ndarray, int, set[tuple[int, int]], list[tuple[int, int]]]:
+    def _build_orth_tied_d2() -> tuple[np.ndarray, np.ndarray, int, set[tuple[int, int]], list[tuple[int, int]]]:
         gt_l: list[np.ndarray] = []
         ge_l: list[np.ndarray] = []
         parents: set[tuple[int, int]] = set()
         tied_parents: list[tuple[int, int]] = []
         seen_tp: set[tuple[int, int]] = set()
-        ones_t = np.ones(n_t, dtype=np.float64)
-        ones_e = np.ones(n_e, dtype=np.float64)
-        for _, _, _, pa, bi, pb, jb, _ in focused_tied_groups:
-            Bt, Be, d_b, _ = pool_tied_blocks[pa][bi]
-            vt, ve = centered_t[pb][:, jb], centered_e[pb][:, jb]
-            Pt = Bt * vt[:, None]
-            Pe = Be * ve[:, None]
-            Dt = np.column_stack([ones_t, vt, Bt])
-            De = np.ascontiguousarray(np.column_stack([ones_e, ve, Be]), dtype=np.float64)
-            try:
-                coef, *_ = np.linalg.lstsq(Dt, Pt, rcond=1e-10)
-            except np.linalg.LinAlgError:
+        for _, _, _, pay, sc_pars, td_pars in focused_tied_d2:
+            mat_b = _materialize_invariant_block(pay)
+            if mat_b is None:
                 continue
-            if not np.all(np.isfinite(coef)):
-                continue
-            Pt_o = Pt - Dt @ coef
-            # Row-independent projection on ev (exact 0.0 query-batch invariance)
-            coef_t = np.ascontiguousarray(coef.T, dtype=np.float64)
-            Pe_proj = np.zeros((n_e, d_b), dtype=np.float64)
-            for k_c in range(d_b):
-                Pe_proj[:, k_c] = np.sum(De * coef_t[k_c : k_c + 1, :], axis=1)
-            Pe_o = Pe - Pe_proj
-            rms_o = math.sqrt(max(float(np.mean(np.sum(Pt_o * Pt_o, axis=1))) / float(d_b), 0.0))
-            if not math.isfinite(rms_o) or rms_o <= 1e-8:
-                continue
-            cap_o = 6.0 * math.sqrt(float(d_b))
-            Pt_s = Pt_o / rms_o
-            Pe_s = Pe_o / rms_o
-            nt_o = np.sqrt(np.sum(Pt_s * Pt_s, axis=1, keepdims=True))
-            ne_o = np.sqrt(np.sum(Pe_s * Pe_s, axis=1, keepdims=True))
-            Pt_s = Pt_s * (cap_o / np.maximum(nt_o, cap_o))
-            Pe_s = Pe_s * (cap_o / np.maximum(ne_o, cap_o))
-            if not (np.all(np.isfinite(Pt_s)) and np.all(np.isfinite(Pe_s))):
-                continue
-            gt_l.append(Pt_s)
-            ge_l.append(Pe_s)
-            parents.add((pb, jb))
-            if (pa, bi) not in seen_tp:
-                seen_tp.add((pa, bi))
-                tied_parents.append((pa, bi))
-        for _, _, _, _, pb, jb, pt_p, pe_p, _ in focused_large_tied:
-            vt, ve = centered_t[pb][:, jb], centered_e[pb][:, jb]
-            Dt = np.column_stack([ones_t, vt])
-            try:
-                coef, *_ = np.linalg.lstsq(Dt, pt_p, rcond=1e-10)
-            except np.linalg.LinAlgError:
-                continue
-            if not np.all(np.isfinite(coef)):
-                continue
-            pt_o = pt_p - (coef[0] + coef[1] * vt)
-            pe_o = pe_p - (coef[0] + coef[1] * ve)
-            sd_p = float(np.std(pt_o))
-            if not math.isfinite(sd_p) or sd_p <= 1e-8:
-                continue
-            gt_l.append(np.clip(pt_o / sd_p, -6.0, 6.0)[:, None])
-            ge_l.append(np.clip(pe_o / sd_p, -6.0, 6.0)[:, None])
-            parents.add((pb, jb))
+            gt_l.append(mat_b[0])
+            ge_l.append(mat_b[1])
+            for sp_item in sc_pars:
+                parents.add(sp_item)
+            for tp_item in td_pars:
+                if tp_item not in seen_tp:
+                    seen_tp.add(tp_item)
+                    tied_parents.append(tp_item)
         if not gt_l:
             return e_t, e_e, 0, parents, tied_parents
         Zt_g = np.hstack(gt_l)
@@ -2459,10 +3026,16 @@ def _build_multipool_cross_modal_riesz_blocks(
         return Zt_g, Ze_g, int(Zt_g.shape[1]), parents, tied_parents
 
     Zfc2_t, Zfc2_e, n_foc2, parents_f2 = _build_orth_multi(focused_pairs)
-    Zfc3_t, Zfc3_e, n_foc3, parents_f3 = _build_orth_triples(focused_triples)
-    Zfcg_t, Zfcg_e, n_focg, parents_fg, tied_parents_f = _build_orth_tied_groups()
+    Zfc3_t, Zfc3_e, n_foc3, parents_f3, tied_parents_f3 = _build_orth_cubics()
+    Zfcg_t, Zfcg_e, n_focg, parents_fg, tied_parents_fg = _build_orth_tied_d2()
     n_foc = n_foc2 + n_foc3 + n_focg
     parents_f = parents_f2 | parents_f3 | parents_fg
+    tied_parents_f: list[tuple[int, int]] = []
+    seen_tp_all: set[tuple[int, int]] = set()
+    for tp_item in tied_parents_fg + tied_parents_f3:
+        if tp_item not in seen_tp_all:
+            seen_tp_all.add(tp_item)
+            tied_parents_f.append(tp_item)
     if n_foc > 0:
         tot_axes = sum(int(p_entry[1].shape[1]) for p_entry in pools)
         thr_m = round(max(6.63, 2.0 * math.log(max(tot_axes, 2))), 7)
