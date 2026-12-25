@@ -159,6 +159,7 @@ def run(case, draw, mode, dest):
         "source": stamp,
         "prediction": p.digest(s.study_id, "v35"),
         "settings": settings,
+        "seed": SEED,
         "seconds": elapsed,
         "ate_target": ate,
         "abstained": p.extra["abstained"],
@@ -174,6 +175,12 @@ def run(case, draw, mode, dest):
             hit=p.ate_ci_low <= ate <= p.ate_ci_high,
             pehe=float(np.sqrt(np.mean(np.square(p.cate - tau)))),
             pred_sd=float(np.std(p.cate)),
+            pred_mean=float(np.mean(p.cate)),
+            observed_pehe=float(
+                np.sqrt(
+                    np.mean(np.square(p.cate - (ate if case == "deletion" else tau)))
+                )
+            ),
             e_rmse=float(np.sqrt(np.mean((p.propensity_q - e) ** 2))),
             arm_rmse=float(
                 np.sqrt(
@@ -181,6 +188,29 @@ def run(case, draw, mode, dest):
                 )
             ),
         )
+        if case == "deletion":
+            # Visits are hidden for the entire query cohort. The sign is
+            # independent of x, so integrate it out for both arm means and
+            # the marginal propensity. The full-data stress remains above.
+            risk = s.X_manual_q[:, 0]
+            e_obs = 0.07 + 0.43 * (
+                expit(0.60 * risk + 1.25) + expit(0.60 * risk - 1.25)
+            )
+            row.update(
+                observed_e_rmse=float(np.sqrt(np.mean((p.propensity_q - e_obs) ** 2))),
+                observed_arm_rmse=float(
+                    np.sqrt(
+                        np.mean(
+                            np.square(
+                                [
+                                    p.mu0 - 0.8 * risk + 0.5 * ate,
+                                    p.mu1 - 0.8 * risk - 0.5 * ate,
+                                ]
+                            )
+                        )
+                    )
+                ),
+            )
     with (dest / f"{case}.{draw}.{mode}.json").open("xb") as fp:
         fp.write(canonical(row).encode() + b"\n")
 
@@ -197,8 +227,16 @@ def collect(dest, draws):
                 r["mode"] for r in rows
             ] != list(MODES):
                 raise ValueError("Mismatched comparison")
+            s, *_ = example(case, draw)
             for r in rows:
-                if r["case"] != case or r["draw"] != draw or r["source"] != source_id():
+                if (
+                    r["case"] != case
+                    or r["draw"] != draw
+                    or r["source"] != source_id()
+                    or r["input"] != s.input_digest()
+                    or r["seed"] != SEED
+                    or r["settings"] != {**BASE, "encounter_mode": r["mode"]}
+                ):
                     raise ValueError("Stale record")
             results.extend(rows)
     print(json.dumps(results, allow_nan=False, indent=2, sort_keys=True))
