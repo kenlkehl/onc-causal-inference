@@ -74,3 +74,21 @@ Start with `result.extra["point_estimate_withheld"]`, `abstained` and `abstentio
 Use `result.extra["encounters"]` for separate absent, empty and populated feed counts, diagnostic widths and the outer training traces. Use `fold_activity` for widths actually attached and the separate inner map counts. The recorded number of available columns does not measure their predictive contribution. If the query feed is unavailable in a population where all training feeds were available, missingness can be outside the observed training support. Inspect the source and window by patient group. A model cannot recover unobserved histories simply from an availability indicator. Compare conditional targets on information actually available to the intended user.
 
 The optional [wide screen](wide_method.md) is a separate experiment on manual inputs. It does not repair a missing feed. The Round 8 comparison never combines that option with the encounter intervention.
+
+## Check for a new capture state
+
+A treatment overlap diagnostic can stay quiet when a whole data feed disappears. In the [public deletion example](development.md), the model saw dated visits during training and none for any new patient. The following check uses the diagnostic counts and can also be run before fitting using the original histories.
+
+```python
+def new_encounter_states(result):
+    counts = result.extra["encounters"]
+    return {
+        state: counts["query"][state]
+        for state in ("missing", "empty", "populated")
+        if counts["context"][state] == 0 and counts["query"][state] > 0
+    }
+
+new_states = new_encounter_states(with_visits)
+```
+
+A nonempty result warrants investigating source coverage, coding delays and the intended target population. This simple comparison does not detect changes within a state. For example, a site can have similar visit counts while excluding a procedure code system or using a different lookback period.
