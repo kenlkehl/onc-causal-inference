@@ -70,6 +70,7 @@ from oci.swarm_pipeline.round3_components import (
     run_oof_rmst_censor_support_proposals,
 )
 from oci.swarm_pipeline.schema import CausalEstimator, CausalPrediction, FactualStudy, PatientHistory, PatientNote
+from oci.swarm_pipeline.wide_screen import WideScreen
 
 if TYPE_CHECKING:
     from oci.swarm_pipeline.followup_support import FollowupScreen
@@ -381,6 +382,21 @@ def _with_encounters(bf: _BlockBundle, view: View) -> _BlockBundle:
         names["manual"] = []
     order = tuple(sorted(blocks, key=lambda k: _BLOCK_PRIORITY.get(k, 50)))
     return _BlockBundle(blocks, names, order)
+
+
+def _with_selected_manual(
+    bf: _BlockBundle, raw: np.ndarray, names: Sequence[str], keep: np.ndarray,
+) -> _BlockBundle:
+    """Select from the original manual block, even if a parent had fewer columns."""
+    if len(raw) != bf.n_rows or raw.shape[1] != len(names) or keep.shape != (len(names),):
+        raise ValueError("Inconsistent manual feature dimensions")
+    if "manual" not in bf.blocks or not np.any(keep):
+        raise ValueError("Missing manual features after screening")
+    return _BlockBundle(
+        {**bf.blocks, "manual": np.ascontiguousarray(raw[:, keep])},
+        {**bf.feature_names, "manual": [name for name, use in zip(names, keep, strict=True) if use]},
+        bf.block_order,
+    )
 
 
 def _join_support(manual: np.ndarray | None, extra: np.ndarray) -> np.ndarray:
@@ -2646,6 +2662,14 @@ def _fit_multiscale_rbf_laplacian_model(
     return jb_k.predict(bf_kt), jb_k.predict(bf_kv), (jb_k.predict(bf_kq) if bf_kq is not None else None)
 
 
+def _check_evaluation_predictions(
+    name: str, validation: np.ndarray, query: np.ndarray | None,
+) -> None:
+    """A bad evaluation row must never switch off an expert for other rows."""
+    if not np.isfinite(validation).all() or (query is not None and not np.isfinite(query).all()):
+        raise ValueError(f"Non-finite {name} evaluation prediction")
+
+
 def _fit_residual_mlp_model(
     X_tr: np.ndarray,
     X_va: np.ndarray,
@@ -2753,6 +2777,7 @@ def _fit_residual_mlp_model(
             return np.full(n_tr, v_in), np.full(X_va.shape[0], v_in), (np.full(n_q, v_in) if Xt_q is not None else None)
 
         prev_rng = torch.get_rng_state()
+        fitted = False
         try:
             torch.manual_seed(run_seed)
             net = _ResMLP(d_in, hidden)
@@ -2819,6 +2844,7 @@ def _fit_residual_mlp_model(
             net.eval()
             with torch.no_grad():
                 ot = net(torch.from_numpy(Xt_tr.astype(np.float32))).numpy().astype(np.float64)
+                fitted = True
                 ov = net(torch.from_numpy(Xt_va.astype(np.float32))).numpy().astype(np.float64)
                 oq = (
                     net(torch.from_numpy(Xt_q.astype(np.float32))).numpy().astype(np.float64)
@@ -2833,12 +2859,15 @@ def _fit_residual_mlp_model(
                 pt = y_loc + y_sc * ot
                 pv = y_loc + y_sc * ov
                 pq = (y_loc + y_sc * oq) if oq is not None else None
-            if not (np.all(np.isfinite(pt)) and np.all(np.isfinite(pv)) and (pq is None or np.all(np.isfinite(pq)))):
+            _check_evaluation_predictions("resmlp", pv, pq)
+            if not np.isfinite(pt).all():
                 if fallbacks is not None:
                     fallbacks.append({"stage": stage_label, "candidate": "resmlp", "reason": "nonfinite_predictions"})
                 return np.full(n_tr, v_in), np.full(X_va.shape[0], v_in), (np.full(n_q, v_in) if Xt_q is not None else None)
             return pt, pv, pq
         except Exception as exc:
+            if fitted:
+                raise
             if fallbacks is not None:
                 fallbacks.append({"stage": stage_label, "candidate": "resmlp", "reason": f"train_error: {type(exc).__name__}: {exc}"})
             return np.full(n_tr, v_in), np.full(X_va.shape[0], v_in), (np.full(n_q, v_in) if Xt_q is not None else None)
@@ -8903,6 +8932,10 @@ class _OuterFoldResult:
     riesz_ess_arm0: float = 0.0
     riesz_ess_arm1: float = 0.0
     phrase_basis: dict[str, Any] = field(default_factory=dict)
+    attached_widths: dict[str, int] = field(default_factory=dict)
+    attached_encounter_tiers: dict[str, int] = field(default_factory=dict)
+    inner_encounter_maps: int = 0
+    inner_encounter_widths: tuple[dict[str, int], ...] = ()
 
 
 def _attach_text_embed_set_if_active(
@@ -9819,7 +9852,8 @@ def _fit_cate_experts_set(
     out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
     def _center_store(nm: str, pt_tr: np.ndarray, pv: np.ndarray, pq: np.ndarray | None) -> None:
-        if not (np.all(np.isfinite(pt_tr)) and np.all(np.isfinite(pv)) and (pq is None or np.all(np.isfinite(pq)))):
+        _check_evaluation_predictions(nm, pv, pq)
+        if not np.isfinite(pt_tr).all():
             fallbacks.append({"stage": stage_label, "candidate": nm, "reason": "non_finite_prediction"})
             out[nm] = zeros_pair
             return
@@ -9999,6 +10033,10 @@ def _fit_cate_experts_set(
                 max_features=1.0, n_jobs=1, random_state=seed + 150, inference=not v35_enhanced,
             ).fit(Xt_tr, (-W_tr)[:, None], R_tr)
             cft = 0.5 * (np.asarray(cf_pos.predict(Xt_tr), float).ravel() - np.asarray(cf_neg.predict(Xt_tr), float).ravel())
+        except Exception as exc:
+            fallbacks.append({"stage": stage_label, "candidate": "causal_forest", "reason": f"exception:{type(exc).__name__}"})
+            out["causal_forest"] = zeros_pair
+        else:
             cfv = 0.5 * (np.asarray(cf_pos.predict(Xt_va), float).ravel() - np.asarray(cf_neg.predict(Xt_va), float).ravel())
             cfq = (
                 0.5 * (np.asarray(cf_pos.predict(Xt_q), float).ravel() - np.asarray(cf_neg.predict(Xt_q), float).ravel())
@@ -10006,9 +10044,6 @@ def _fit_cate_experts_set(
                 else None
             )
             _center_store("causal_forest", cft, cfv, cfq)
-        except Exception as exc:
-            fallbacks.append({"stage": stage_label, "candidate": "causal_forest", "reason": f"exception:{type(exc).__name__}"})
-            out["causal_forest"] = zeros_pair
     else:
         fallbacks.append({"stage": stage_label, "candidate": "causal_forest", "reason": "n_tr_lt_60_or_empty_x"})
         out["causal_forest"] = zeros_pair
@@ -10045,6 +10080,10 @@ def _fit_cate_experts_set(
             try:
                 dm_f = dina_mod.fit(Xd_tr, Y_tr, A_tr, a_t, nu_t, regularization=best_r, max_iter=300, tolerance=1e-6)
                 p0t, p1t = dina_mod.counterfactuals(dm_f.predict(Xd_tr), a_t, nu_t)
+            except Exception as exc:
+                fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": f"exception:{type(exc).__name__}"})
+                out["dina_bin"] = zeros_pair
+            else:
                 p0v, p1v = dina_mod.counterfactuals(dm_f.predict(Xd_va), dn_va["a"], dn_va["nu"])
                 if Xd_q is not None and dn_q is not None:
                     p0q, p1q = dina_mod.counterfactuals(dm_f.predict(Xd_q), dn_q["a"], dn_q["nu"])
@@ -10052,9 +10091,6 @@ def _fit_cate_experts_set(
                 else:
                     dq = None
                 _center_store("dina_bin", p1t - p0t, p1v - p0v, dq)
-            except Exception as exc:
-                fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": f"exception:{type(exc).__name__}"})
-                out["dina_bin"] = zeros_pair
         else:
             fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": "insufficient_support"})
             out["dina_bin"] = zeros_pair
@@ -10542,6 +10578,8 @@ def _fit_outer_fold_universe(
     use_phrase_balance: bool = False,
     phrase_encoder: Callable[[str], np.ndarray] | None = None,
     encounter_inner: NestedEncounters | None = None,
+    wide_inner: WideScreen | None = None,
+    full_manual_va: np.ndarray | None = None,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -10678,7 +10716,7 @@ def _fit_outer_fold_universe(
             return np.asarray(mil_inner_sub_splits[mi_k], dtype=np.int64)
         return _swap_symmetric_folds(A_tr_int[idx_mj_arr], 2, seed=fallback_seed)
 
-    def _inner_before_encounters(m_id: int, itr_idx: np.ndarray, iva_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
+    def _inner_before_views(m_id: int, itr_idx: np.ndarray, iva_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
         if bf_tr_base is None:
             return bf_tr.slice_rows(itr_idx), bf_tr.slice_rows(iva_idx)
         mi = int(m_id)
@@ -10711,7 +10749,7 @@ def _fit_outer_fold_universe(
                 )
         return bf_tr_base.slice_rows(itr_idx), bf_tr_base.slice_rows(iva_idx)
 
-    def _single_before_encounters(a_id: int, ia_idx: np.ndarray, oth_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
+    def _single_before_views(a_id: int, ia_idx: np.ndarray, oth_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
         if bf_tr_base is None:
             return bf_tr.slice_rows(ia_idx), bf_tr.slice_rows(oth_idx)
         ai = int(a_id)
@@ -10744,25 +10782,29 @@ def _fit_outer_fold_universe(
                 )
         return bf_tr_base.slice_rows(ia_idx), bf_tr_base.slice_rows(oth_idx)
 
-    def _refit_encounters(
+    def _refit_split_views(
         rows: np.ndarray, hold: np.ndarray, train: _BlockBundle, evaluate: _BlockBundle,
     ) -> tuple[_BlockBundle, _BlockBundle]:
-        if encounter_inner is None:
-            return train, evaluate
-        a, b = encounter_inner.pair(rows, hold)
-        return _with_encounters(train, a), _with_encounters(evaluate, b)
+        if wide_inner is not None:
+            xm, xh, names, keep = wide_inner.pair(rows, hold)
+            train = _with_selected_manual(train, xm, names, keep)
+            evaluate = _with_selected_manual(evaluate, xh, names, keep)
+        if encounter_inner is not None:
+            a, b = encounter_inner.pair(rows, hold)
+            train, evaluate = _with_encounters(train, a), _with_encounters(evaluate, b)
+        return train, evaluate
 
     def _get_inner_bundles(m_id: int, itr_idx: np.ndarray, iva_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
-        return _refit_encounters(itr_idx, iva_idx, *_inner_before_encounters(m_id, itr_idx, iva_idx))
+        return _refit_split_views(itr_idx, iva_idx, *_inner_before_views(m_id, itr_idx, iva_idx))
 
     def _get_single_bundles(a_id: int, ia_idx: np.ndarray, oth_idx: np.ndarray) -> tuple[_BlockBundle, _BlockBundle]:
-        return _refit_encounters(ia_idx, oth_idx, *_single_before_encounters(a_id, ia_idx, oth_idx))
+        return _refit_split_views(ia_idx, oth_idx, *_single_before_views(a_id, ia_idx, oth_idx))
 
     def _subpair(
         base: _BlockBundle, rows: np.ndarray, hold: np.ndarray, parent: np.ndarray | None = None,
     ) -> tuple[_BlockBundle, _BlockBundle]:
         src, ev = (rows, hold) if parent is None else (parent[rows], parent[hold])
-        return _refit_encounters(src, ev, base.slice_rows(rows), base.slice_rows(hold))
+        return _refit_split_views(src, ev, base.slice_rows(rows), base.slice_rows(hold))
 
     def _get_mj_bundle(j_id: int, idx_mj_arr: np.ndarray) -> _BlockBundle:
         if bf_tr_base is None:
@@ -11189,11 +11231,23 @@ def _fit_outer_fold_universe(
     if v35_enhanced and mode == "full":
         bf_xa_tr_r = _drop_mil_blocks_from_bundle(bf_tr_base if bf_tr_base is not None else bf_tr)
         bf_xa_va_r = _drop_mil_blocks_from_bundle(bf_va)
+        # The optional wide screen can depend on training outcomes. Restore
+        # unscreened manual columns for the direct calibration basis. Only
+        # the cross-fitted propensity anchor inherits the supervised screen.
+        if wide_inner is not None:
+            if full_manual_va is None:
+                raise ValueError("Missing complete validation design for direct balance")
+            all_manual = np.ones(len(wide_inner.names), dtype=bool)
+            bf_xa_tr_r = _with_selected_manual(bf_xa_tr_r, wide_inner.manual, wide_inner.names, all_manual)
+            bf_xa_va_r = _with_selected_manual(bf_xa_va_r, full_manual_va, wide_inner.names, all_manual)
         X_tr_xa_r = bf_xa_tr_r.compact_matrix()
         X_va_xa_r = bf_xa_va_r.compact_matrix()
 
         def _riesz_split(rows: np.ndarray, hold: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            x, y = _subpair(bf_xa_tr_r, rows, hold)
+            assert encounter_inner is not None
+            a, b = encounter_inner.pair(rows, hold)
+            x = _with_encounters(bf_xa_tr_r.slice_rows(rows), a)
+            y = _with_encounters(bf_xa_tr_r.slice_rows(hold), b)
             return x.compact_matrix(), y.compact_matrix()
 
         def _ck_fn_r(mat_c: np.ndarray) -> list[tuple[float, ...]]:
@@ -12010,9 +12064,11 @@ def _fit_outer_fold_universe(
         nm
         for nm in c_names
         if float(np.std(c_in_base[nm])) > 1e-8
-        and np.all(np.isfinite(c_ref[nm][0]))
-        and (c_ref[nm][1] is not None and np.all(np.isfinite(c_ref[nm][1])))
     ]
+    for nm in active_c:
+        if c_ref[nm][1] is None:
+            raise ValueError(f"Missing {nm} query predictions")
+        _check_evaluation_predictions(nm, *c_ref[nm])
     r_const_in = R_in - W_in * ate_in
 
     # Strictly I_m-free nested CATE simplex weights, centering, and attenuation for v34_hardened
@@ -12787,7 +12843,28 @@ def _fit_outer_fold_universe(
         m1_w_dict = {nm: float(w_m1_k[j]) for j, nm in enumerate(m_names)}
     else:
         m0_w_dict, m1_w_dict = {}, {}
+    # Independently record the blocks received by the actual model fits.
+    # A requested mode and an emitted nonzero column are different claims.
+    attached = {}
+    for block in ("encounter", "manual"):
+        names = tuple(bf_tr.feature_names.get(block, ()))
+        for bundle in (bf_tr, bf_va, bf_q):
+            arr = bundle.blocks.get(block)
+            if (0 if arr is None else arr.shape[1]) != len(names) or tuple(bundle.feature_names.get(block, ())) != names:
+                raise ValueError(f"Mismatched {block} blocks on validation or query")
+        attached[block] = len(names)
+    encounter_names = bf_tr.feature_names.get("encounter", ())
+    tiers = {
+        tier: sum(nm.startswith(f"encounter__{tier}__") for nm in encounter_names)
+        for tier in ("presence", "bag", "sequence")
+    }
+    if sum(tiers.values()) != attached["encounter"]:
+        raise ValueError("Unclassified encounter features")
     return _OuterFoldResult(
+        attached_widths=attached,
+        attached_encounter_tiers=tiers,
+        inner_encounter_maps=encounter_inner.fitted_maps if encounter_inner is not None else 0,
+        inner_encounter_widths=encounter_inner.widths if encounter_inner is not None else (),
         e_va=e_va,
         e_q=e_q,
         mu0_va=mu0_va_s * y_scale_k + y_loc_k,
@@ -13522,15 +13599,19 @@ class _OutsideInCausalPipelineBase:
                 "to use the visits, or 'off' to ignore them explicitly.",
                 UserWarning, stacklevel=2,
             )
+        screening: list[dict[str, Any]] | None = [] if getattr(self, "use_wide_screen", False) else None
         result = self._fit_valid_study(
-            study, a_int, y_raw, encounters, seed=seed,
+            study, a_int, y_raw, encounters, screening, seed=seed,
             prespecified_strata_ctx=prespecified_strata_ctx,
             prespecified_strata_q=prespecified_strata_q,
             structural_exclusion_strata=structural_exclusion_strata,
             prespecified_empty_arm_policy=prespecified_empty_arm_policy,
         )
         if self._v35_enhanced:
-            return replace(result, extra={**result.extra, "encounters": encounters.report()})
+            extra = {**result.extra, "encounters": encounters.report()}
+            if screening is not None:
+                extra["wide_screen"] = screening
+            return replace(result, extra=extra)
         return result
 
     def _fit_valid_study(
@@ -13539,6 +13620,7 @@ class _OutsideInCausalPipelineBase:
         a_int: np.ndarray,
         y_raw: np.ndarray,
         encounters: EncounterSplits,
+        screening: list[dict[str, Any]] | None,
         *,
         seed: int,
         prespecified_strata_ctx: np.ndarray | None,
@@ -13848,6 +13930,28 @@ class _OutsideInCausalPipelineBase:
                 bf_va = _strip_cadence_from_bundle(bf_va)
                 bf_q = _strip_cadence_from_bundle(bf_q)
 
+            wide_inner = None
+            full_manual_va = None
+            if screening is not None:
+                zm = bf_tr.blocks.get("manual")
+                width = 0 if zm is None else zm.shape[1]
+                reason = "survival" if is_rmst else "narrow"
+                chosen = width
+                # Gate on the supplied schema, independent of missing indicators
+                # discovered on the wider outer fit.
+                if not is_rmst and zm is not None and study.d_manual > max(32, math.ceil(math.sqrt(len(tr)))):
+                    names = tuple(bf_tr.feature_names["manual"])
+                    full_manual_va = bf_va.blocks["manual"]
+                    wide_inner = WideScreen(
+                        zm, names, a_int[tr], y_raw[tr], np.asarray(study.X_manual_ctx[tr], dtype=np.float64)
+                    )
+                    keep, reason = wide_inner.outer()
+                    chosen = int(keep.sum())
+                    bf_tr = _with_selected_manual(bf_tr, zm, names, keep)
+                    bf_va = _with_selected_manual(bf_va, bf_va.blocks["manual"], names, keep)
+                    bf_q = _with_selected_manual(bf_q, bf_q.blocks["manual"], names, keep)
+                screening.append({"fold": k, "input": width, "selected": chosen, "reason": reason})
+
             encounter_views, encounter_inner = encounters.outer(k, tr, va)
             if encounter_views is not None:
                 bf_tr = _with_encounters(bf_tr, encounter_views[0])
@@ -14016,6 +14120,8 @@ class _OutsideInCausalPipelineBase:
                     "use_phrase_balance": getattr(self, "use_phrase_balance", False),
                     "in_folds_override": in_folds_k,
                     "encounter_inner": encounter_inner,
+                    "wide_inner": wide_inner,
+                    "full_manual_va": full_manual_va,
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
                     "mil_inner_bundles": mil_inner_k,
@@ -15100,6 +15206,10 @@ class _OutsideInCausalPipelineBase:
                 pos_diag_extra["fold_activity"] = [
                     {
                         "numeric_columns": int(width),
+                        "attached_widths": r.attached_widths,
+                        "attached_encounter_tiers": r.attached_encounter_tiers,
+                        "inner_encounter_maps": r.inner_encounter_maps,
+                        "inner_encounter_widths": list(r.inner_encounter_widths),
                         "e_phrase": r.prop_weights.get("e_phrase"),
                         "e_sparse_propensity": r.prop_weights.get("e_sparse_propensity"),
                         "m_phrase0": r.outcome_arm0_weights.get("m_phrase"),
@@ -15992,6 +16102,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     patterns. "bag" adds unordered clinical content and "sequence" adds
     chronology. The default ignores encounters and warns on a supplied feed.
     Pass "off" explicitly to run the original comparison without the warning.
+    use_wide_screen optionally reduces wide manual inputs for the binary
+    and continuous stacks. Empirical support retains the raw columns.
     """
 
     name: str = "unified_causal_pipeline_v3_5"
@@ -16054,6 +16166,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_phrase_transport: bool = False,
         use_followup_support: bool = False,
         encounter_mode: EncounterMode | None = None,
+        use_wide_screen: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -16063,6 +16176,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         if exclude_cadence and encounter_mode != "off":
             raise ValueError("Active encounter_mode includes timing and conflicts with exclude_cadence")
         self.encounter_mode = encounter_mode
+        self.use_wide_screen = bool(use_wide_screen)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"

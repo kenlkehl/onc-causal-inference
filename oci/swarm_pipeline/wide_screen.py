@@ -1,0 +1,254 @@
+"""Optional split-specific reduction of a wide manual measurement block.
+
+Only training rows contribute to the pilot and the score calculation.
+The screen does not alter eligibility, support or the supplied feature values.
+All dimension penalties are predictive heuristics.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.special import expit
+
+from .featurizer_v2 import _MultivariateMARManualScaler
+from .sparse_propensity import _fit_logistic
+from .sparse_score import _strongest
+
+
+def _unit(x: np.ndarray) -> np.ndarray:
+    """Center, then scale to unit RMS, including very small measurement units."""
+    # Bound the inputs before taking moments. Remove rounded constants explicitly.
+    scale = np.max(np.abs(x), axis=0)
+    z = x / np.where(scale > 0, scale, 1.0)
+    z -= z.mean(axis=0)
+    sd = np.sqrt(np.mean(z * z, axis=0))
+    valid = (x.max(axis=0) > x.min(axis=0)) & (sd > 0.0)
+    return np.where(valid, z / np.where(valid, sd, 1.0), 0.0)
+
+
+def _pilot(
+    x: np.ndarray, a: np.ndarray, y: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Residualize assignment and prognosis on a small common dictionary."""
+    centered = a - a.mean()
+    d = np.column_stack((centered, x))
+    g = d.T @ d + np.eye(d.shape[1])
+    g[0, 0] -= 1.0
+    r = y - d @ np.linalg.solve(g, d.T @ y)
+    if not x.shape[1]:
+        return centered, r
+    b = _fit_logistic(x, a)
+    return a - expit(x @ b[1:] + b[0]), r
+
+
+def _channels(w: np.ndarray, r: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """Unit score directions for assignment, prognosis and differential slopes."""
+    v = np.column_stack((w, r, (a - 0.5) * r))
+    v -= v.mean(axis=0)
+    # Orthogonalize the channels before adding squared score contributions.
+    # Differential slopes can vanish when only one arm has response variation.
+    for j in range(v.shape[1]):
+        prev = v[:, :j]
+        v[:, j] -= prev @ (prev.T @ v[:, j])
+        norm = np.linalg.norm(v[:, j])
+        if norm < 1e-10:
+            v[:, j] = 0.0
+        else:
+            v[:, j] /= norm
+    return v
+
+
+def _joint(squared: np.ndarray, count: float) -> np.ndarray:
+    """Pool only substantial secondary evidence from the other channels."""
+    cutoff = 2.0 * math.log(count)
+    cost = math.log(cutoff)
+    return np.maximum(squared - cost, 0.0).sum(axis=1) >= cutoff - cost
+
+
+def _parents(
+    x: np.ndarray, v: np.ndarray, linear: np.ndarray, controls: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find products, squares and differences of highly correlated variables."""
+    n, p = x.shape
+    # Bounded factors limit leverage in the quadratic search. Check every
+    # square even when the computational cap applies to the pair search.
+    z = np.clip(x, -2.0, 2.0)
+    z -= z.mean(axis=0)
+    z2 = z * z
+    var_square = z2.var(axis=0)
+    square = (z2.T @ v) ** 2 / np.maximum(var_square[:, None], 1e-8)
+    keep = (var_square > 1e-8) & _joint(square, 16.0 * p)
+    squares = np.flatnonzero(keep)
+
+    ids = _strongest(np.sum(linear**2, axis=1), 384) if p > 384 else np.arange(p)
+    i, j = np.triu_indices(len(ids), k=1)
+    u = z[:, ids]
+    u2 = z2[:, ids]
+    var = ((u2.T @ u2) / n - (u.T @ u / n) ** 2)[i, j]
+    raw = np.column_stack([(u.T @ (c[:, None] * u))[i, j] for c in v.T])
+    s2 = raw**2 / np.maximum(var[:, None], 1e-8)
+    first, second = ids[i], ids[j]
+    # Allow pure products and also search the smaller family with a parent
+    # already supported by an assignment or prognostic score.
+    chosen = _joint(s2, 8.0 * p * (p - 1))
+    if np.any(controls):
+        shared = controls[first] | controls[second]
+        chosen[shared] |= _joint(s2[shared], 16.0 * p * controls.sum())
+    chosen &= var > 1e-8
+    pi, pj = first[chosen], second[chosen]
+    keep[pi] = keep[pj] = True
+
+    # A strong effect along a low-variance difference can be nearly invisible
+    # on both marginals. Align the signs before differencing.
+    block = x[:, ids]
+    corr = (block.T @ block / n)[i, j]
+    ok = (np.abs(corr) > 0.5) & (np.abs(corr) < 1.0 - 1e-8)
+    if ok.any():
+        left, right = first[ok], second[ok]
+        contrast = linear[left] - np.sign(corr[ok, None]) * linear[right]
+        paired = contrast**2 / (2.0 * (1.0 - np.abs(corr[ok, None])))
+        hit = _joint(paired, 16.0 * max(p, len(paired)))
+        keep[left[hit]] = keep[right[hit]] = True
+    if len(pi) + len(squares) > max(6, math.ceil(math.sqrt(n))):
+        return np.ones(p, dtype=bool), np.empty((n, 0))
+    return keep, _unit(np.column_stack((z2[:, squares], z[:, pi] * z[:, pj])))
+
+
+def _diffuse(remaining: np.ndarray, p: int) -> bool:
+    """Look for many moderate scores along a common combination of channels."""
+    m = len(remaining)
+    limit = math.sqrt(2.0 * math.log(p))
+    z = np.clip(remaining, -limit, limit)
+    largest = np.linalg.eigvalsh(z.T @ z)[-1]
+    return bool(largest > m + 3.5 * math.sqrt(2.0 * m))
+
+
+def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, str]:
+    n, p = x.shape
+    full = np.ones(p, dtype=bool)
+    budget = max(6, math.ceil(math.sqrt(n)))
+    selected = np.zeros(p, dtype=bool)
+    extra = x[:, :0]
+    supported = False
+    for step in range(3):
+        d = np.column_stack((x[:, selected], extra))
+        w, r = _pilot(d, a, y)
+        v = _channels(w, r, a)
+        linear = x.T @ v
+        supported = supported or bool(_joint(linear**2, 16.0 * p).any())
+        if step == 2:
+            break
+        selected |= _joint(linear[:, :2] ** 2, 4.0 * p)
+        if step == 1:
+            parents, extra = _parents(x, v, linear, selected)
+            selected |= parents
+            supported = supported or bool(parents.any())
+        if selected.sum() > budget:
+            return full, "diffuse"
+
+    if _diffuse(linear[~selected], p):
+        return full, "diffuse"
+    selected |= _joint(linear**2, p)
+    if selected.sum() > budget:
+        return full, "diffuse"
+    if not supported or not selected.any():
+        return full, "weak"
+    return selected, "reduced"
+
+
+def select_columns(
+    z: np.ndarray, a: np.ndarray, y: np.ndarray
+) -> tuple[np.ndarray, str]:
+    """Choose a common subset for the nuisance and contrast stacks of one split.
+
+    The input is the already imputed manual block, including missingness
+    indicators. Every other modality keeps its original representation.
+    """
+    n, p = z.shape
+    full = np.ones(p, dtype=bool)
+    narrow = max(32, math.ceil(math.sqrt(n)))
+    if p <= narrow:
+        return full, "narrow"
+    if n < 20 or min(a.sum(), n - a.sum()) < 4:
+        return full, "small"
+    # Constants carry no information about this split. In particular a
+    # missingness indicator may have no variation on a smaller complement.
+    z = np.asarray(z, dtype=float)
+    varying = z.max(axis=0) > z.min(axis=0)
+    if not varying.any():
+        return full, "weak"
+    if varying.sum() <= narrow:
+        return varying, "reduced"
+    active = z if varying.all() else z[:, varying]
+    x = _unit(np.clip(_unit(active), -5.0, 5.0))
+    assign = np.asarray(a, dtype=float)
+    response = np.asarray(y, dtype=float).copy()
+    magnitude = np.max(np.abs(response))
+    if magnitude > np.finfo(float).max / n:
+        response /= magnitude
+    for arm in (0, 1):
+        index = assign == arm
+        response[index] -= response[index].mean()
+    response = _unit(np.clip(_unit(response), -5.0, 5.0))
+    try:
+        mask, reason = _screen(x, assign, response)
+    except (ArithmeticError, np.linalg.LinAlgError):
+        return full, "unstable"
+    if reason == "reduced":
+        selected = np.zeros(p, dtype=bool)
+        selected[varying] = mask
+        return selected, reason
+    return full, reason
+
+
+@dataclass
+class WideScreen:
+    """Use the standard V3.5 manual block outside and refit inside each split.
+
+    Downstream tuning of a fitted base learner uses its current dictionary.
+    The context-derived support view and Riesz manual block never use this mask.
+    """
+
+    manual: np.ndarray
+    names: tuple[str, ...]
+    assignment: np.ndarray
+    response: np.ndarray
+    raw: np.ndarray
+    _splits: dict[
+        tuple[int, ...],
+        tuple[_MultivariateMARManualScaler, np.ndarray, tuple[str, ...], np.ndarray],
+    ] = field(default_factory=dict, init=False)
+
+    def outer(self) -> tuple[np.ndarray, str]:
+        return select_columns(self.manual, self.assignment, self.response)
+
+    def pair(
+        self, rows: np.ndarray, hold: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, tuple[str, ...], np.ndarray]:
+        key = tuple(map(int, rows))
+        if (
+            not key
+            or len(set(key)) != len(key)
+            or set(key).intersection(map(int, hold))
+            or min(key) < 0
+            or max(key) >= len(self.raw)
+            or np.any(hold < 0)
+            or np.any(hold >= len(self.raw))
+        ):
+            raise ValueError("Invalid manual screening split")
+        if key not in self._splits:
+            scaler = _MultivariateMARManualScaler()
+            train, missing = scaler.fit_transform(
+                self.raw[rows], add_missing_indicators=True
+            )
+            names = self.names[: self.raw.shape[1]] + tuple(
+                "manual_miss__" + self.names[int(j)].removeprefix("manual__")
+                for j in missing
+            )
+            keep, _ = select_columns(train, self.assignment[rows], self.response[rows])
+            self._splits[key] = scaler, train, names, keep
+        scaler, train, names, keep = self._splits[key]
+        return train, scaler.transform(self.raw[hold]), names, keep

@@ -68,6 +68,16 @@ class NestedEncounters:
         self._cache: dict[tuple[int, ...], tuple[EncounterFeatureMap, View]] = {}
         self._evaluation: dict[tuple[tuple[int, ...], tuple[int, ...]], View] = {}
 
+    @property
+    def fitted_maps(self) -> int:
+        """Number of distinct ordered training subsets actually represented."""
+        return len(self._cache)
+
+    @property
+    def widths(self) -> tuple[dict[str, int], ...]:
+        """Ordered by first use. Smaller folds may admit different terms."""
+        return tuple(_widths(model) for model, _ in self._cache.values())
+
     def pair(self, rows: np.ndarray, hold: np.ndarray) -> tuple[View, View]:
         key, ev = tuple(map(int, rows)), tuple(map(int, hold))
         if (key, ev) not in self._evaluation:
@@ -152,7 +162,7 @@ class EncounterSplits:
             if model is None:
                 reason = "no_training_feed"
             elif not model.names:
-                reason = "no_variable_features"
+                reason = "no_variable_outer_features"
             self.trace["folds"].append(
                 {
                     "fold": k,
@@ -173,5 +183,5 @@ class EncounterSplits:
         elif not self.available:
             reason = "no_training_feed"
         elif not any(sum(f["widths"].values()) for f in folds):
-            reason = "no_variable_features"
+            reason = "no_variable_outer_features"
         return {**self.trace, "inactive_reason": reason}

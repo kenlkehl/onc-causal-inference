@@ -1930,7 +1930,6 @@ class NeuralNumericMentionEncoder:
         # Encode context unique templates COMPLETELY SEPARATELY from query unique templates
         try:
             ctx_map, ctx_stats, dev_str = self.encode_templates(ctx_tpls)
-            q_map, q_stats, _ = self.encode_templates(q_tpls) if q_tpls else ({}, {}, dev_str)
         except Exception as exc:
             return NumericStudyCache(
                 ctx=empty_ctx,
@@ -1942,6 +1941,9 @@ class NeuralNumericMentionEncoder:
                 fallback_reason=f"encode_error:{type(exc).__name__}:{exc}",
             )
 
+        # Failure on new patients must not silently remove a working
+        # context encoder and change the fitted model for every patient.
+        q_map, q_stats, _ = self.encode_templates(q_tpls) if q_tpls else ({}, {}, dev_str)
         ctx_set = self._build_encoded_set(ctx_parsed, ctx_map)
         q_set = self._build_encoded_set(q_parsed, q_map)
         if ctx_set.anchor_ids.size == 0 or ctx_set.embed_dim == 0:
