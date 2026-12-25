@@ -219,6 +219,7 @@
     "tests/test_round8_safety.py::test_distinct_followup_levels_after_clipping_or_casting[visit]": "passed",
     "tests/test_round8_safety.py::test_missing_recording_state_is_not_an_imputed_count": "passed",
     "tests/test_round8_safety.py::test_support_replaces_measurements_only": "passed",
+    "tests/test_round8_trial.py::test_context_reference_precision": "passed",
     "tests/test_round8_trial.py::test_corrupt_public_probe": "passed",
     "tests/test_round8_trial.py::test_fabricated_widths": "passed",
     "tests/test_round8_trial.py::test_full_fake_inventory_and_payload_mutations": "passed",
@@ -485,7 +486,8 @@
     "tests/test_round8_trial.py::test_missing_warning",
     "tests/test_round8_trial.py::test_presence_alone_is_not_sequence_activation",
     "tests/test_round8_trial.py::test_peer_jobs_and_aliases_are_outside_the_worker_scope",
-    "tests/test_round8_trial.py::test_full_fake_inventory_and_payload_mutations"
+    "tests/test_round8_trial.py::test_full_fake_inventory_and_payload_mutations",
+    "tests/test_round8_trial.py::test_context_reference_precision"
   ],
-  "source": "b1396e20135c3726753e17408ceff37bfacc5d4eeaeabd24481056a626fb2a20"
+  "source": "1a90d464aba9439cf84ebad455835ddf11aafb167a0fe5b071293b33a5422d12"
 }
