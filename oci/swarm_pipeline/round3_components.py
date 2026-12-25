@@ -780,11 +780,13 @@ def spectral_features_from_centered_gram(
         if n_e == 0:
             Phi_evs.append(np.zeros((0, r), dtype=np.float64))
             continue
-        # Row-independent projection (zero DGEMM batch-size drift!)
+        # Row-independent projection (zero DGEMM/stride/alignment drift!)
         P_e = np.zeros((n_e, r), dtype=np.float64)
         s_fac = math.sqrt(scale_n) / rms
+        inv_sq_t = np.ascontiguousarray(inv_sq.T, dtype=np.float64)
         for i in range(n_e):
-            P_e[i] = (K_pe[i] @ inv_sq) * s_fac
+            row_i = np.ascontiguousarray(K_pe[i], dtype=np.float64)
+            P_e[i] = np.sum(inv_sq_t * row_i[None, :], axis=1) * s_fac
         Phi_evs.append(_cap(P_e))
     return Phi_tr_n, Phi_evs
 
@@ -895,17 +897,17 @@ def _compute_structured_block_kernels(
             K_nl_evs.append(np.zeros((0, n_t), dtype=np.float64))
             continue
         Xe_c = np.where(np.isfinite(X_e), np.asarray(X_e, dtype=np.float64), 0.0)[:, keep]
-        Xe = np.clip((Xe_c - mu) / sd, -6.0, 6.0)
+        Xe = np.ascontiguousarray(np.clip((Xe_c - mu) / sd, -6.0, 6.0), dtype=np.float64)
         n_e = int(Xe.shape[0])
-        # Row-independent dot products (exact 0.0 query-batch invariance!)
+        # Row-independent dot products (exact 0.0 query-batch invariance regardless of stride/alignment!)
         K_le = np.zeros((n_e, n_t), dtype=np.float64)
         K_ne = np.zeros((n_e, n_t), dtype=np.float64)
         a2_t_row = a2_t.ravel()
         for i in range(n_e):
             xi = Xe[i]
-            dot_i = Xt @ xi
+            dot_i = np.sum(Xt * xi[None, :], axis=1)
             K_le[i] = dot_i / p
-            d2_i = np.maximum(float(np.dot(xi, xi)) + a2_t_row - 2.0 * dot_i, 0.0)
+            d2_i = np.maximum(float(np.sum(xi * xi)) + a2_t_row - 2.0 * dot_i, 0.0)
             d1_i = np.sqrt(d2_i)
             K_ne[i] = 0.25 * (
                 np.exp(-0.5 * d2_i / med_d2)
