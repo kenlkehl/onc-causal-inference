@@ -4390,7 +4390,40 @@ def _support_partition_rank(codes: np.ndarray, treatment: np.ndarray) -> tuple[f
     return -round(score, 7), np.asarray(signature, dtype=">i8").tobytes()
 
 
-def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
+def _direct_rmst_inputs(
+    slices: Sequence[tuple[str, int, int]],
+    study: FactualStudy,
+    encounters: EncounterSplits,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Raw columns for exact cell diagnostics. Never pass these to tree fits.
+
+    In a multimodal design the manual scaler emits the measured values
+    followed by optional missingness indicators. Preserve the indicator
+    columns and replace only the first part. Keep each raw column's dtype
+    so that e.g. adjacent large integer categories stay distinguishable.
+    """
+    result: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for name, start, end in slices:
+        if name == "manual" and study.X_manual_ctx is not None:
+            ctx, query = study.X_manual_ctx, study.X_manual_q
+            if ctx.shape[1] > end - start:
+                raise ValueError("Mismatched manual block in follow-up support")
+        elif name == "encounter" and encounters.support is not None:
+            ctx, query = encounters.support
+            if ctx.shape[1] != end - start:
+                raise ValueError("Mismatched encounter block in follow-up support")
+        else:
+            continue
+        for j in range(ctx.shape[1]):
+            result[start + j] = ctx[:, j], query[:, j]
+    return result
+
+
+def _rmst_sensitivity_cells(
+    z: np.ndarray | None,
+    n: int,
+    direct: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> np.ndarray | None:
     """Code the supplied support design exactly, including a distinct missing level."""
     ids: np.ndarray = np.zeros(n, dtype=np.int64)
     if z is None:
@@ -4398,7 +4431,9 @@ def _rmst_sensitivity_cells(z: np.ndarray | None, n: int) -> np.ndarray | None:
     if z.ndim != 2 or z.shape[0] != n:
         return None
     columns: list[np.ndarray] = []
-    for col in z.T:
+    for j, col in enumerate(z.T):
+        if direct and j in direct:
+            col = direct[j][0]
         levels, code = np.unique(col, return_inverse=True, equal_nan=True)
         if len(levels) <= 1:
             continue
@@ -4433,6 +4468,7 @@ def _check_conditional_rmst_support_and_bounds(
     sent_ctx: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
     followup_screen: FollowupScreen | None = None,
+    direct: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     v35_enhanced: bool = False,
 ) -> dict[str, Any]:
     """V3.4+ marginal + covariate-conditional RMST follow-up support check and standardized bounds.
@@ -4582,7 +4618,10 @@ def _check_conditional_rmst_support_and_bounds(
         if Z_q is not None and n_q_sup:
             Z_q_norm_round = np.full(Z_q.shape, -1, dtype=np.int8)
         for j, col in enumerate(Z_ctx.T):
-            cell_codes = _direct_support_codes(col, Z_q[:, j] if Z_q is not None else None)
+            q_col = Z_q[:, j] if Z_q is not None else None
+            if direct and j in direct:
+                col, q_col = direct[j]
+            cell_codes = _direct_support_codes(col, q_col)
             if cell_codes is not None:
                 cc, qc = cell_codes
                 low_card_cols.append(j)
@@ -5568,7 +5607,9 @@ def _check_conditional_rmst_support_and_bounds(
     # V3.5 sensitivity cells use the original support design, with their
     # own limits on the numbers of categories, cells and variables.
     # Preserve V3.4's historical cells and the existing cardinality limits.
-    exact_strata = _rmst_sensitivity_cells(Z_ctx if v35_enhanced else Z_norm_round, n)
+    exact_strata = _rmst_sensitivity_cells(
+        Z_ctx if v35_enhanced else Z_norm_round, n, direct if v35_enhanced else None
+    )
 
     # A detected score-defined group may rely on phrase factors absent from
     # the exact cells and need not capture every affected row. Retain only the
@@ -13701,6 +13742,10 @@ class _OutsideInCausalPipelineBase:
                 sent_ctx=sup_sent_cache.ctx if (self._v35_enhanced and sup_sent_cache.active) else None,
                 sent_q=sup_sent_cache.q if (self._v35_enhanced and sup_sent_cache.active) else None,
                 followup_screen=followup_screen,
+                direct=(
+                    _direct_rmst_inputs(support_block_slices, study_feat, encounters)
+                    if self._v35_enhanced and support_block_slices else None
+                ),
                 v35_enhanced=self._v35_enhanced,
             )
             if support_diag["support_failed"]:
