@@ -218,7 +218,9 @@ def _base_matrix(
             # trusting the first indicator or using evaluation agreement.
             columns[n:, j] = np.sort(a[n:, group], axis=1).mean(axis=1)
     axes = [row.statements for row in rows]
-    tr, va, known, seen = fit_sentence_factors(axes[:n], axes[n:], return_known=True)
+    tr, va, known, seen = fit_sentence_factors(
+        axes[:n], axes[n:], return_known=True, axis_known=True
+    )
     if encode is not None:
         from .phrase_transport import project_unseen_factors
 
@@ -226,7 +228,7 @@ def _base_matrix(
             axes[:n], axes[n:], tr, va, known, seen, encode=encode
         )
     base: np.ndarray = np.column_stack((columns, np.vstack((tr, va))))
-    return base, ~seen & np.any(va != 0, axis=1)
+    return base, np.any(~seen & (va != 0), axis=1)
 
 
 def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:

@@ -186,26 +186,21 @@ def fit_sentence_factors(
 
     ev = _incidence(evaluation, vocab)
     ze = (ev[:, varying] - mean) / sd
-    # An entirely unseen vocabulary carries no evidence for either sign.
-    # Avoid mapping it to the score for a collection of observed negatives.
-    used = np.any(weights != 0.0, axis=1)
-    train_known = np.asarray(tr[:, varying][:, used].any(axis=1))
-    eval_known = np.asarray(ev[:, varying][:, used].any(axis=1))
-    z[~train_known] = 0.0
-    ze[~eval_known] = 0.0
+    # Evidence is local to an axis. A statement from a different
+    # topic cannot establish a collection of observed negatives here.
+    # Opposing known statements may legitimately give a zero score.
+    used = weights != 0.0
+    train_known = (tr[:, varying] > 0) @ used
+    eval_known = (ev[:, varying] > 0) @ used
+    scores = (
+        np.where(train_known, project(z), 0.0),
+        np.where(eval_known, project(ze), 0.0),
+    )
     if axis_known:
-        # Membership is based on exact occurrence and a nonzero loading.
-        # A zero score from opposing statements can be informative.
-        used_by_axis = weights != 0.0
-        return (
-            project(z),
-            project(ze),
-            (tr[:, varying] > 0) @ used_by_axis,
-            (ev[:, varying] > 0) @ used_by_axis,
-        )
+        return *scores, train_known, eval_known
     if return_known:
-        return project(z), project(ze), train_known, eval_known
-    return project(z), project(ze)
+        return *scores, train_known.any(axis=1), eval_known.any(axis=1)
+    return scores
 
 
 def phrase_factor_axes(

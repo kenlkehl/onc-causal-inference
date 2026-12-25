@@ -1,7 +1,7 @@
-"""Optional soft projection for complete changes of wording.
+"""Optional soft projection for unseen wording on individual axes.
 
 The input scores and masks must come from fit_sentence_factors on this split.
-Known rows keep their original scores. Predictions on novel text are continuous
+Known entries keep their original scores. Predictions on novel text are continuous
 proxies, never evidence that a support condition has been observed.
 """
 
@@ -48,7 +48,9 @@ class SentenceEncoder:
 
 def _unit(a: np.ndarray) -> np.ndarray:
     """Row normalization, mapping exactly zero vectors to zero."""
-    scaled: np.ndarray = a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
+    scaled: np.ndarray = a / np.maximum(
+        np.linalg.norm(a, axis=-1, keepdims=True), 1e-12
+    )
     return scaled
 
 
@@ -109,8 +111,9 @@ def project_unseen_factors(
 ) -> np.ndarray:
     """Return a copy of evaluation scores with an optional unseen-text proxy.
 
-    Pass the four outputs of fit_sentence_factors(..., return_known=True) and
-    the same two sequences of canonical sentence sets. The encoder must be a
+    Use fit_sentence_factors(..., return_known=True, axis_known=True) and
+    the same sequences of sentence sets. Row masks remain supported for
+    callers requesting all-or-nothing transfer. The encoder must be a
     fixed row-wise map, e.g. a shared SentenceEncoder. Keep the original masks
     for reporting, support rules and any decision requiring exact evidence.
     """
@@ -122,11 +125,22 @@ def project_unseen_factors(
         z.ndim != 2
         or z.shape[0] != len(train)
         or out.shape != (len(evaluation), z.shape[1])
-        or train_known.shape != (len(train),)
-        or eval_known.shape != (len(evaluation),)
+        or not (
+            (train_known.shape == z.shape and eval_known.shape == out.shape)
+            or (
+                train_known.shape == (len(train),)
+                and eval_known.shape == (len(evaluation),)
+            )
+        )
     ):
         raise ValueError("Mismatched phrase scores, masks or row counts")
-    if z.shape[1] == 0 or train_known.sum() < 16 or np.all(eval_known):
+    if train_known.ndim == 1:
+        train_known = np.broadcast_to(train_known[:, None], z.shape)
+        eval_known = np.broadcast_to(eval_known[:, None], out.shape)
+    out[~eval_known] = 0.0
+    z = np.where(train_known, z, 0.0)
+    observed = train_known.any(axis=1)
+    if z.shape[1] == 0 or observed.sum() < 16 or np.all(eval_known):
         return out
 
     # Match the recurrent-phrase budget of fit_sentence_factors. Seen but
@@ -141,14 +155,24 @@ def project_unseen_factors(
         return out
     unknown = {
         i: tuple(sorted(s for s in evaluation[i] if s not in freq))
-        for i in np.flatnonzero(~eval_known)
+        for i in np.flatnonzero(~eval_known.all(axis=1))
     }
     if not any(unknown.values()):
         return out
     # Fix the order of training reductions independently of caller ordering.
-    rows = sorted(np.flatnonzero(train_known), key=lambda i: tuple(sorted(train[i])))
+    rows = sorted(np.flatnonzero(observed), key=lambda i: tuple(sorted(train[i])))
     x = _incidence([train[i] for i in rows], {s: j for j, s in enumerate(terms)})
-    targets, linked = _labels(x, z[rows])
+    # Never learn a polarity for an axis from rows missing that axis.
+    # One solve per distinct observation pattern, at most 16.
+    targets = np.zeros((len(terms), z.shape[1]))
+    linked = np.zeros_like(targets, dtype=bool)
+    patterns, inverse = np.unique(train_known[rows].T, axis=0, return_inverse=True)
+    for block, mask in enumerate(patterns):
+        if mask.sum() >= 16:
+            values, signal = _labels(x[mask], z[rows][mask])
+            axes = inverse == block
+            targets[:, axes] = values[:, axes]
+            linked[:, axes] = signal[:, axes]
     if not np.any(
         (np.sum(linked & (targets > 0), axis=0) >= 2)
         & (np.sum(linked & (targets < 0), axis=0) >= 2)
@@ -198,5 +222,7 @@ def project_unseen_factors(
     for i, words in unknown.items():
         if words:
             evidence, mass = np.sum([vote(s) for s in words], axis=0)
-            out[i] = np.clip(evidence / np.maximum(mass, 1.0), -2.0, 2.0)
+            aligned = np.clip(evidence / np.maximum(mass, 1.0), -2.0, 2.0)
+            missing = ~eval_known[i]
+            out[i, missing] = aligned[missing]
     return out
