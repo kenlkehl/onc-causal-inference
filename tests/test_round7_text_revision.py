@@ -118,3 +118,25 @@ def test_repeated_block_basis_survives_rotation_of_the_eigensolver():
     basis = _projector_axes(v)
     np.testing.assert_allclose(basis, _projector_axes(v @ rotation), atol=1e-12)
     np.testing.assert_allclose(basis @ basis.T, v @ v.T, atol=1e-12)
+
+
+def test_public_scoring_keeps_advisories_separate_and_requires_consistency():
+    from types import SimpleNamespace
+
+    from scripts.swarm.round7_score import _warnings
+
+    diag, warn = _screen(_crossed())
+    out = SimpleNamespace(
+        extra={
+            "support_screen": diag,
+            "query_positivity_supported": (~warn).tolist(),
+            "query_joint_warning": warn.tolist(),
+            "query_joint_advisory": diag["query_ambiguous"],
+        }
+    )
+    tr, _, ambiguous = _warnings(out, len(warn))
+    np.testing.assert_array_equal(tr, warn)
+    assert not ambiguous.any()
+    out.extra["query_joint_advisory"] = [False] * len(warn)
+    with pytest.raises(ValueError, match="joint assignment summary"):
+        _warnings(out, len(warn))

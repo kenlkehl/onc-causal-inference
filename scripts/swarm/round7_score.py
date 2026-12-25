@@ -71,11 +71,34 @@ def _warnings(p, n):
     )
     ambiguous = np.zeros(n, dtype=bool)
     joint = extra.get("support_screen") or {}
-    sources = [
-        (extra.get("followup_support") or {}, follow),
-        (joint.get("factors", {}), treatment),
-        (joint.get("lexical", {}), treatment),
-    ]
+    sources = [(extra.get("followup_support") or {}, follow)]
+    families = [joint.get(name, {}) for name in ("factors", "lexical")]
+    if "query_joint_advisory" in extra or "query_localized" in joint:
+        # After retirement the two joint subfamilies distinguish definite
+        # matches from unresolved text. Only a definite match is a warning.
+        direct = np.zeros(n, dtype=bool)
+        advisory = np.zeros(n, dtype=bool)
+        for family in families:
+            d = _mask(family.get("query_localized"), n)
+            u = _mask(family.get("query_ambiguous"), n)
+            require(not np.any(d & u), "Conflicting joint assignment evidence")
+            direct |= d
+            advisory |= u
+        advisory &= ~direct
+        for key, field, expected in (
+            ("query_joint_warning", "query_localized", direct),
+            ("query_joint_advisory", "query_ambiguous", advisory),
+        ):
+            require(
+                extra.get(key) is not None
+                and joint.get(field) is not None
+                and np.array_equal(_mask(extra[key], n), expected)
+                and np.array_equal(_mask(joint[field], n), expected),
+                "Inconsistent joint assignment summary",
+            )
+    else:
+        # Preserve the original, stricter union contract for older files.
+        sources.extend((family, treatment) for family in families)
     for source, flag in sources:
         possible = _mask(source.get("query_ambiguous"), n)
         require(not np.any(possible & ~flag), "Inconsistent uncertain warning")
