@@ -11,6 +11,7 @@ from oci.swarm_pipeline.round3_components import (
     _build_multipool_cross_modal_riesz_blocks,
     _canonical_physical_arm_directions,
     _cross_modal_num_uncertainty_bound,
+    _cross_modal_residual_guard_stable,
     fit_calibrated_riesz_sl_arm,
 )
 from oci.swarm_pipeline.schema import FactualStudy, PatientEncounter, PatientHistory
@@ -964,3 +965,147 @@ def test_p1_d08_m1i_canonical_physical_arm_and_32768row_fixture() -> None:
     assert float(np.max(np.abs(np.asarray(p_a.cate) + np.asarray(p_b.cate)))) < 1e-9
     assert float(np.max(np.abs(np.asarray(p_a.mu0) - np.asarray(p_b.mu1)))) < 1e-9
     assert float(np.max(np.abs(np.asarray(p_a.mu1) - np.asarray(p_b.mu0)))) < 1e-9
+
+
+def test_p1_d08_m1j_guard_crossing_and_hadamard_adaptive_fixtures() -> None:
+    """M1j P1-D08 mandatory regression fixtures (Astra #1i):
+    1. 128-row residual-guard discontinuity fixture (sigma_r ~ 1e-12):
+       - External complement fl(1 - e) crosses 1e-12 guard (r_active True vs False);
+         _cross_modal_residual_guard_stable flags BOTH as unresolved BEFORE Delta_num^fixed,
+         and Delta_num^fixed(..., r_active=False, sigma_r=0.0) is finite & well-defined.
+       - End-to-end canonical physical-arm orientation (t_phys_tr, e_phys_tr) yields exact
+         0.0 ULP invariance under A <-> 1 - A AND survives 45-degree rotation of the tied pool!
+    2. 256-row 25-D Hadamard nearly-degenerate adaptive projector fixture:
+       - End-to-end canonical physical-arm orientation yields exact 0.0 ULP swap invariance
+         and O(25) rotation invariance even when one half's fitted adaptive projector norm is tiny.
+    """
+    # 1. Exact Astra #1i 128-row residual-guard discontinuity fixture
+    grid = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], dtype=np.float64)
+    XYZ_128 = np.vstack([grid] * 16)
+    x, y, z = XYZ_128[:, 0], XYZ_128[:, 1], XYZ_128[:, 2]
+    A_128 = (1.0 + x) / 2.0
+    e_guard = A_128 - 1e-12 * x * (1.0 + 0.28 * y * z) / np.sqrt(1.0 + 0.28 ** 2)
+    e_guard[A_128 == 0.0] += 3e-18
+    e_guard[A_128 == 0.0] += 3e-18
+    pools_ab = [("tab", 0, 2), ("ts", 2, 3)]
+
+    # (1a) Standalone external complement triggers guard crossing, caught by _cross_modal_residual_guard_stable
+    d_o = _canonical_physical_arm_directions(A_128, e_guard)
+    d_r = _canonical_physical_arm_directions(1.0 - A_128, 1.0 - e_guard)
+    assert d_o is not None and d_r is not None
+    assert d_o[3] is not None and d_r[3] is None  # crosses 1e-12 guard under external 1 - e!
+    se_o = float(np.std(e_guard))
+    sr_o = float(np.std((A_128 - 0.5) - (e_guard - 0.5)))
+    e_rt = 1.0 - (1.0 - e_guard)
+    se_r = float(np.std(e_rt))
+    sr_r = float(np.std((A_128 - 0.5) - (e_rt - 0.5)))
+    assert sr_o > 1e-12 and sr_r <= 1e-12
+    assert not _cross_modal_residual_guard_stable(se_o, sr_o)
+    assert not _cross_modal_residual_guard_stable(se_r, sr_r)
+    # Omitted-residual bound is well-defined even at sigma_r == 0.0
+    dn_omitted = _cross_modal_num_uncertainty_bound(0.0, len(A_128), 0.0, kappa_perp=1.0, r_active=False)
+    assert np.isfinite(dn_omitted) and dn_omitted > 0.0
+
+    # (1b) End-to-end canonical physical-arm orientation eliminates discontinuity to exact 0.0 ULP
+    def _direct_guard_e(A_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        a_p = (A_in != A_in[0]).astype(np.float64)
+        x_p = 2.0 * a_p - 1.0
+        e_p = a_p - 1e-12 * x_p * (1.0 + 0.28 * y * z) / np.sqrt(1.0 + 0.28 ** 2)
+        e_p[a_p == 0.0] += 3e-18
+        e_p[a_p == 0.0] += 3e-18
+        return a_p, e_p
+
+    ap_o, ep_o = _direct_guard_e(A_128)
+    ap_r, ep_r = _direct_guard_e(1.0 - A_128)
+    _, _, nf_ga, zb_ga, zeb_ga, nb_ga = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_ab, None, None, A_128, e_tr=e_guard,
+        t_phys_tr=ap_o, e_phys_tr=ep_o,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    _, _, nf_gb, zb_gb, zeb_gb, nb_gb = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_ab, None, None, 1.0 - A_128, e_tr=1.0 - e_guard,
+        t_phys_tr=ap_r, e_phys_tr=ep_r,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_ga == nf_gb == 1 and nb_ga == nb_gb == 1
+    assert np.array_equal(zb_ga, zb_gb) and np.array_equal(zeb_ga, zeb_gb)
+
+    # Also verify 45-degree rotation of the tied pool under canonical orientation
+    R45 = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.float64) / np.sqrt(2.0)
+    XYZ_128_45 = np.hstack([XYZ_128[:, :2] @ R45, XYZ_128[:, 2:3]])
+    grid_45 = np.hstack([grid[:, :2] @ R45, grid[:, 2:3]])
+    _, _, nf_g45, zb_g45, zeb_g45, _ = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128_45, grid_45, pools_ab, None, None, 1.0 - A_128, e_tr=1.0 - e_guard,
+        t_phys_tr=ap_r, e_phys_tr=ep_r,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_g45 == 1
+    assert float(np.max(np.abs(zb_ga - zb_g45))) < 1e-13
+    assert float(np.max(np.abs(zeb_ga - zeb_g45))) < 1e-13
+
+    # 2. Exact 256-row 25-D Hadamard nearly-degenerate adaptive projector fixture
+    H = np.array([[1.0]], dtype=np.float64)
+    for _ in range(8):  # 2^8 = 256
+        H = np.block([[H, H], [H, -H]])
+    B_had = H[:, 1:26].copy()  # (256, 25), all 25 singular values == 16.0 -> 1 large tied block!
+    z_had = H[:, 26:27].copy()  # orthogonal +/-1 companion
+    n_h = 256
+    perm_h = np.random.default_rng(np.random.SeedSequence([20260908, n_h, 25, 1])).permutation(n_h)
+    I0 = np.sort(perm_h[::2])
+    I1 = np.sort(perm_h[1::2])
+    # Construct A_h and e_h with strong signal on I1 and near-zero (tiny ~1e-7) projector on I0
+    sig_col = B_had[:, 0] * z_had[:, 0]
+    A_h = (H[:, 27] > 0.0).astype(np.float64)
+    A_h[0] = 0.0
+    r_des = np.zeros(n_h, dtype=np.float64)
+    r_des[I0] = 1e-7 * sig_col[I0]
+    r_des[I1] = 0.25 * sig_col[I1]
+    e_h = np.clip(A_h - 0.15 * (A_h - 0.5) - r_des, 1e-4, 1.0 - 1e-4)
+
+    X_had = np.hstack([B_had, z_had])
+    Xe_had = np.hstack([B_had[:8], z_had[:8]])
+    pools_h = [("tab", 0, 25), ("ts", 25, 26)]
+    ap_h1 = (A_h != A_h[0]).astype(np.float64)
+    ap_h2 = ((1.0 - A_h) != (1.0 - A_h)[0]).astype(np.float64)
+    assert np.array_equal(ap_h1, ap_h2)
+
+    # End-to-end canonical orientation: exact 0.0 ULP swap invariance
+    zf_h1, ze_h1, nf_h1, zb_h1, zeb_h1, nb_h1 = _build_multipool_cross_modal_riesz_blocks(
+        X_had, Xe_had, pools_h, None, None, A_h, e_tr=e_h,
+        t_phys_tr=ap_h1, e_phys_tr=e_h,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    zf_h2, ze_h2, nf_h2, zb_h2, zeb_h2, nb_h2 = _build_multipool_cross_modal_riesz_blocks(
+        X_had, Xe_had, pools_h, None, None, 1.0 - A_h, e_tr=1.0 - e_h,
+        t_phys_tr=ap_h2, e_phys_tr=e_h,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+    )
+    assert nf_h1 == nf_h2 and nb_h1 == nb_h2
+    assert np.array_equal(zf_h1, zf_h2) and np.array_equal(ze_h1, ze_h2)
+    assert np.array_equal(zb_h1, zb_h2) and np.array_equal(zeb_h1, zeb_h2)
+
+    # Also verify O(25) rotation invariance on the pure adaptive large-tied bilinear projector
+    R25, _ = np.linalg.qr(np.random.default_rng(2026).standard_normal((25, 25)))
+    X_had_rot = np.hstack([B_had @ R25, z_had])
+    Xe_had_rot = np.hstack([B_had[:8] @ R25, z_had[:8]])
+    _, _, nf_h0, zb_h0, zeb_h0, nb_h0 = _build_multipool_cross_modal_riesz_blocks(
+        X_had, Xe_had, pools_h, None, None, A_h, e_tr=e_h,
+        t_phys_tr=ap_h1, e_phys_tr=e_h,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+        max_cross=0,
+        max_cross_3way=0,
+    )
+    _, _, nf_hr, zb_hr, zeb_hr, nb_hr = _build_multipool_cross_modal_riesz_blocks(
+        X_had_rot, Xe_had_rot, pools_h, None, None, 1.0 - A_h, e_tr=1.0 - e_h,
+        t_phys_tr=ap_h2, e_phys_tr=e_h,
+        marg_scores_fn=_marginal_relevance_scores,
+        max_pool_axes=6,
+        max_cross=0,
+        max_cross_3way=0,
+    )
+    assert nf_h0 == 1 and nf_hr == 1 and nb_h0 == 1 and nb_hr == 1
+    assert float(np.max(np.abs(zb_h0 - zb_hr))) < 1e-12
+    assert float(np.max(np.abs(zeb_h0 - zeb_hr))) < 1e-12

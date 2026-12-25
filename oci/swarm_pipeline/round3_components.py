@@ -1414,16 +1414,47 @@ def _fallback_canonical_col_keys(X: np.ndarray) -> list[tuple[float, ...]]:
     ]
 
 
+def _cross_modal_residual_guard_stable(sigma_e: float, sigma_r: float) -> bool:
+    """Residual-guard discontinuity check for externally rounded 1-e inputs (P1-D08).
+
+    Evaluated BEFORE Delta_num_fixed: when either sigma_e is within 100*eps_f64 of 1e-8 or
+    sigma_r is within 100*eps_f64 of 1e-12, the discontinuous inclusion/omission of r_u is
+    an unresolved external-complement boundary zone regardless of |Q_B - q_crit|.
+    """
+    eps_f64 = float(np.finfo(np.float64).eps)
+    guard_tol = 100.0 * eps_f64
+    se = float(sigma_e)
+    sr = float(sigma_r)
+    return bool(
+        math.isfinite(se)
+        and math.isfinite(sr)
+        and abs(se - 1e-8) > guard_tol
+        and abs(sr - 1e-12) > guard_tol
+    )
+
+
 def _cross_modal_num_uncertainty_bound(
     q_stat: float,
     n_tr: int,
     sigma_r: float | None,
     kappa_perp: float = 1.0,
+    *,
+    r_active: bool = True,
 ) -> float:
-    """Conditioning-aware float64 uncertainty bound Delta_num(Q_B) for externally rounded 1-e inputs (P1-D08)."""
+    """Fixed-subspace float64 uncertainty bound Delta_num^fixed(Q_B) for externally rounded 1-e (P1-D08).
+
+    Applies strictly to fixed, consistently retained non-adaptive subspaces when
+    ``_cross_modal_residual_guard_stable(sigma_e, sigma_r)`` is True. When ``r_active`` is False
+    (including ``sigma_r == 0``), returns the well-defined ``100 * eps_f64 * kappa_perp * max(Q_B, 1)``
+    bound with no ``1 / sigma_r`` division. Adaptive cross-fitted projectors carry additional
+    inverse-projector-norm sensitivity under externally complemented ``1 - e`` (eliminated to
+    exact 0.0 ULP by end-to-end canonical physical-arm orientation ``e_phys``).
+    """
     eps_f64 = float(np.finfo(np.float64).eps)
     q_pos = max(float(q_stat), 1.0)
     k_pos = max(float(kappa_perp), 1.0)
+    if not r_active:
+        return 100.0 * eps_f64 * (k_pos * q_pos)
     inv_sr = (
         math.sqrt(float(max(int(n_tr), 1)) * q_pos) / float(sigma_r)
         if (sigma_r is not None and math.isfinite(float(sigma_r)) and float(sigma_r) > 0.0)
