@@ -18,3 +18,19 @@ The choice above accepts small arithmetic noise. In a codebook containing very c
 In a balanced exclusive-or assignment with 38 unrelated columns, this localized all four empty-arm cells and withheld the population comparison. Reversing arms, reordering rows and columns, adding a missing category and perturbing a query by a representable step are covered. A treatment shuffle retained point reporting. Separate checks cover a deep marginal imbalance and the count of eligible tables.
 
 These are safety screens. The tails compare with exchangeable allocations under particular nulls. They do not test whether the true conditional probability is exactly zero. Severe but nonzero imbalance can still trigger withholding. Small, diffuse or higher-order holes may escape detection. Other gates, including the out-of-fold trees, have their own sensitivity to data order. No claim of global permutation invariance or nominal familywise error for the combined pipeline follows.
+
+## When an observed gap is a false positive for a structural gap
+
+In a [separate stress test](paired_support.py), four equally frequent groups follow an exclusive-or assignment rule, with 38 independent binary measurements. Each patient independently deviates from the rule with probability p. All four groups have positive population overlap when p is positive. The table counts studies in which the supplemental scan alone found a material empty-arm cell. Other pipeline gates were not fitted.
+
+| Minority probability in each group | 512 patients, out of 200 | 1,200 patients, out of 200 |
+|---|---:|---:|
+| 0 | 200 | 200 |
+| .02 | 57 | 6 |
+| .05 | 0 | 0 |
+| .10 | 0 | 0 |
+| .50 | 0 | 0 |
+
+At p = .02 a single-arm cell can be quite plausible. For m patients in each of four groups the chance of at least one such cell is 1 − [1 − (1 − p)ᵐ − pᵐ]⁴. That is about 26.9% at m = 128 and .93% at m = 300. This probability concerns the four generating cells. The empirical procedure also scans all other eligible pairs and applies the materiality filters. The small simulation counts fluctuate. A conservative decision to withhold can be appropriate in data with severe imbalance even when the population effect is identifiable.
+
+The [complete counts](paired_support.csv) include the four query combinations. Run `python -I -B path/to/paired_support.py` with a source export of `370c4012` as the working directory. The seeded examples do not involve any evaluation generator.
