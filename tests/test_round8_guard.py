@@ -46,7 +46,7 @@ def test_refuse_general_launch_and_forged_merge(tmp_path):
 def test_same_guard_for_explicit_regression_and_aliased_launch(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(legacy, "capture_code_provenance", lambda: {})
+    monkeypatch.setattr(legacy, "capture_code_provenance", dict)
 
     suite = "adv_r8_sealed"
     law = SimpleNamespace(sample_draw=lambda d: (None, SimpleNamespace(tier=suite)))

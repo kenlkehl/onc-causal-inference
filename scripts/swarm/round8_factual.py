@@ -36,8 +36,24 @@ check_module_path = common.check_module_path
 fingerprint = common.fingerprint
 require = common.require
 sha = common.sha
-METHODS = ("off", "presence", "bag", "sequence")
-SETTINGS = {m: {**BASE, "encounter_mode": m} for m in METHODS}
+MODES = ("off", "presence", "bag", "sequence")
+# Independent optional control analysis. Never combined with an encounter arm.
+TEST_WIDE = True
+METHODS = (*MODES, "wide") if TEST_WIDE else MODES
+SETTINGS = {
+    m: {
+        **BASE,
+        "encounter_mode": "off" if m == "wide" else m,
+        "use_wide_screen": m == "wide",
+    }
+    for m in METHODS
+}
+
+
+def planned_methods(group):
+    return METHODS if group == "control" else MODES
+
+
 ENV = {**common.ENV, "NUMBA_NUM_THREADS": "1", "RAYON_NUM_THREADS": "1"}
 FIELDS = {f.name for f in dataclasses.fields(FactualStudy)}
 HISTORY = {f.name for f in dataclasses.fields(PatientHistory)}
@@ -191,6 +207,22 @@ def export_input(study, path):
 
 def validate_prediction(s, p):
     common.validate_prediction(s, p)
+    if (
+        not p.extra["point_estimate_withheld"]
+        or p.extra.get("abstention_reason") == "treatment_positivity_violation"
+    ):
+        require(
+            all(
+                p.extra.get(k) is not None
+                for k in ("query_positivity_supported", "query_empty_pair_warning")
+            ),
+            "Missing fitted assignment warning",
+        )
+    if s.outcome_type == "rmst" and p.extra.get("numeric_preparation") is not None:
+        require(
+            p.extra.get("followup_unsupported_query_mask") is not None,
+            "Missing follow-up warning",
+        )
     for key in ("query_joint_advisory", "query_empty_pair_warning"):
         v = p.extra.get(key)
         if v is not None:
@@ -277,6 +309,8 @@ def _imports():
         if not source:
             continue
         path = Path(source).resolve()
+        if name.split(".")[0] == "scripts":
+            require(path.is_relative_to(ROOT), "Unexpected project script")
         if path.is_relative_to(ROOT):
             label = path.relative_to(ROOT).as_posix()
             require(
@@ -294,7 +328,35 @@ def _imports():
 
 
 def activity(p):
-    return {**common.activity(p), "encounters": p.extra.get("encounters")}
+    return {
+        **common.activity(p),
+        "encounters": p.extra.get("encounters"),
+        "wide_screen": p.extra.get("wide_screen"),
+    }
+
+
+def _permitted_path(name, worker, scratch):
+    """Check Python-level file access in an isolated trial invocation.
+
+    Allow shared installed packages and the fixed offline encoder. Within
+    this run, only the exported worker and one anonymous scratch directory
+    are legitimate. This audit is not an operating-system sandbox.
+    """
+    path = Path(os.fsdecode(name))
+    absolute = path.resolve()
+    for parts in (path.parts, absolute.parts):
+        if (
+            "private" in parts
+            or "swarm_bench_v1" in parts
+            or "benchmarks" in parts
+            or ("swarm" in parts and "docs" in parts)
+        ):
+            return False
+    return (
+        not absolute.is_relative_to(worker.parent)
+        or absolute.is_relative_to(worker)
+        or absolute.is_relative_to(scratch)
+    )
 
 
 def run(method):
@@ -316,6 +378,14 @@ def run(method):
         "Unexpected initial worker files",
     )
 
+    scratch = Path.cwd().parent
+    require(
+        scratch.parent == ROOT.parent
+        and scratch != ROOT
+        and Path(os.environ["HOME"]).resolve() == scratch / "home"
+        and Path(os.environ["TMPDIR"]).resolve() == scratch / "tmp",
+        "Wrong isolated scratch layout",
+    )
     forbidden = []
 
     def audit(event, args):
@@ -325,16 +395,14 @@ def run(method):
         if event == "import" and str(args[0]).split(".")[0] == "benchmarks":
             forbidden.append(event)
             raise RuntimeError("Evaluation import")
-        if event == "open" and isinstance(args[0], (bytes, str)):
-            parts = Path(os.fsdecode(args[0])).parts
-            if (
-                "private" in parts
-                or "swarm_bench_v1" in parts
-                or "benchmarks" in parts
-                or ("swarm" in parts and "docs" in parts)
-            ):
-                forbidden.append(event)
-                raise RuntimeError("Evaluation file read")
+        if (
+            event in {"open", "os.listdir", "os.scandir", "os.chdir"}
+            and args
+            and isinstance(args[0], (bytes, str))
+            and not _permitted_path(args[0], ROOT, scratch)
+        ):
+            forbidden.append(event)
+            raise RuntimeError("Evaluation or sibling job access")
 
     sys.addaudithook(audit)
     from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
@@ -344,8 +412,8 @@ def run(method):
     key = s.input_digest()
     estimator = UnifiedCausalPipelineV35(**SETTINGS[method])
     require(
-        estimator.encounter_mode == SETTINGS[method]["encounter_mode"],
-        "Encounter option not set",
+        all(getattr(estimator, k) == v for k, v in SETTINGS[method].items()),
+        "Estimator settings not applied",
     )
     before = time.monotonic()
     p = estimator.fit_predict(s, seed=SEED)
