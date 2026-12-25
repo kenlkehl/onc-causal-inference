@@ -13412,6 +13412,8 @@ class _OutsideInCausalPipelineBase:
                 semantic_recency_dim=16,
                 drift_svd_dim=16,
                 novel_svd_dim=12,
+                enable_positional_chunk_pooling=bool(getattr(self, "use_long_note_pos_pooling", False)),
+                use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                 device=self.neural_device,
                 semantic_block_name="text_embed_sem",
                 drift_block_name="text_embed_drift",
@@ -13513,6 +13515,8 @@ class _OutsideInCausalPipelineBase:
                         semantic_recency_dim=16,
                         drift_svd_dim=16,
                         novel_svd_dim=12,
+                        enable_positional_chunk_pooling=bool(getattr(self, "use_long_note_pos_pooling", False)),
+                        use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                         device=self.neural_device,
                         semantic_block_name="text_embed_sem",
                         drift_block_name="text_embed_drift",
@@ -16554,6 +16558,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_cross_modal_riesz: bool = False,
         use_arm_calibration: bool = False,
         use_modality_presence: bool = False,
+        use_long_note_pos_pooling: bool = False,
+        use_copy_forward_dedup: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -16568,6 +16574,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_cross_modal_riesz = bool(use_cross_modal_riesz)
         self.use_arm_calibration = bool(use_arm_calibration)
         self.use_modality_presence = bool(use_modality_presence)
+        self.use_long_note_pos_pooling = bool(use_long_note_pos_pooling)
+        self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"

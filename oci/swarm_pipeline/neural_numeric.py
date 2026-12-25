@@ -890,18 +890,20 @@ def parse_patient_numeric_mentions(
     *,
     mask_token: str = "[MASK]",
     strip_markdown: bool = True,
-    max_mentions_per_patient: int = 512,
+    max_mentions_per_patient: int = 2048,
     max_window_words: int = 44,
 ) -> list[RawPatientMention]:
     """Strictly row-independent & note-order-invariant parsing of one PatientHistory.
 
-    Filters strictly to pre-index notes (``day <= 0``), sorts canonically by
-    ``(day, canonical_text)`` so permuting ``history.notes`` has zero effect,
-    and returns parsed ``RawPatientMention`` entries with canonical SI values & unit families.
+    Filters strictly to pre-index notes (``day <= 0``), deduplicates exact same-day copies,
+    strips contiguous verbatim cross-visit carried-forward blocks from later visits (keeping
+    Visit 1 and short non-copy-forward notes intact), attaches within-note relative clause
+    position on long notes (>= 12 clauses), and returns canonical SI mentions.
     """
     if history is None:
         return []
     raw_notes = getattr(history, "notes", None) or ()
+    seen_dt: set[tuple[float, str]] = set()
     norm_notes: list[tuple[float, str]] = []
     for nt in raw_notes:
         if isinstance(nt, dict):
@@ -917,28 +919,33 @@ def parse_patient_numeric_mentions(
         if not math.isfinite(day) or day > 0.0:
             continue
         txt = _clean_markdown_text(txt_raw) if strip_markdown else txt_raw.strip()
-        if txt:
+        if txt and (day, txt) not in seen_dt:
+            seen_dt.add((day, txt))
             norm_notes.append((day, txt))
 
     if not norm_notes:
         return []
 
-    norm_notes.sort(key=lambda item: (item[0], item[1]))
+    from .neural_text import strip_copy_forward_blocks_for_numeric
+
+    norm_notes = strip_copy_forward_blocks_for_numeric(
+        norm_notes, strip_markdown=strip_markdown
+    )
+    if not norm_notes:
+        return []
+
     days = [d for d, _ in norm_notes]
     min_d, max_d = min(days), max(days)
     day_span = max_d - min_d
 
     out: list[RawPatientMention] = []
-    for n_idx, (day, txt) in enumerate(norm_notes):
-        if day_span > 1e-9:
-            note_pos = float((day - min_d) / day_span)
-        elif len(norm_notes) > 1:
-            note_pos = float(n_idx) / float(len(norm_notes) - 1)
-        else:
-            note_pos = 1.0
-
+    for day, txt in norm_notes:
+        base_note_pos = float((day - min_d) / day_span) if day_span > 1e-9 else 1.0
         cleaned_txt = _DAY_MARKER_RE.sub(" ", txt)
-        for piece in _CLAUSE_SPLIT_RE.split(cleaned_txt):
+        pieces = _CLAUSE_SPLIT_RE.split(cleaned_txt)
+        n_pieces = len(pieces)
+        is_long_note = n_pieces >= 12
+        for p_idx, piece in enumerate(pieces):
             clause = _strip_clause_preserving_leading_minus(piece)
             if len(clause) < 3 or not any(ch.isalpha() for ch in clause) or not any(ch.isdigit() for ch in clause):
                 continue
@@ -947,6 +954,12 @@ def parse_patient_numeric_mentions(
             )
             if not vals:
                 continue
+            # On long notes (>= 12 clauses), track within-note relative clause position r_in in [0, 1]
+            # so later interval updates supersede earlier carried-forward readings inside the same note;
+            # on short notes (< 12 clauses), preserve exact day-based base_note_pos.
+            clause_pos = (
+                float(p_idx) / float(max(n_pieces - 1, 1)) if is_long_note else base_note_pos
+            )
             for s_i, (val, ufam, cmp_op) in enumerate(zip(vals, fams, cmps)):
                 win_tpl, win_slot = _trim_local_window(
                     masked, s_i, mask_token=mask_token, max_words=max_window_words
@@ -957,13 +970,14 @@ def parse_patient_numeric_mentions(
                         slot_idx=win_slot,
                         value=float(val),
                         note_day=day,
-                        note_pos=note_pos,
+                        note_pos=clause_pos,
                         unit_family=ufam,
                         comparator=cmp_op,
                     )
                 )
-                if len(out) >= max_mentions_per_patient:
-                    return out
+    if len(out) > max_mentions_per_patient:
+        # Retain newest mentions rather than truncating the tail of long records
+        out = out[-max_mentions_per_patient:]
     return out
 
 
@@ -2360,6 +2374,13 @@ def _route_and_collect_mentions(
         day_entries: list[tuple[float, float, float, float]] = []
         for nd in sorted(dmap.keys()):
             hits = dmap[nd]
+            if len(hits) >= 2:
+                pos_vals = [npos for _, npos, _ in hits]
+                max_p, min_p = max(pos_vals), min(pos_vals)
+                # On long notes with separated early vs late same-cluster readings (gap >= 0.20),
+                # prefer the later within-note update over an earlier carried-forward reading.
+                if max_p - min_p >= 0.20:
+                    hits = [h for h in hits if h[1] >= max_p - 0.15]
             scores = [s + 0.15 * npos for s, npos, _ in hits]
             best_sc = max(scores)
             win_vals = [v for (s, npos, v), sc in zip(hits, scores) if sc >= best_sc - 1e-6]
