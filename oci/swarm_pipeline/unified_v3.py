@@ -8982,9 +8982,16 @@ def _select_deployed_rule_oof(
     }
     any_gate_passed = False
     candidates_ok: list[tuple[float, float]] = []  # (mean_diff, alpha)
+    scale_loss_out = (unit * unit) if scaled else 1.0
+    l0_mean_out = float(np.mean(l0)) * scale_loss_out
+    alpha_grid_list = [float(a) for a in alpha_grid]
+    oof_loss_by_alpha: list[float] = []
+    oof_r_loss_gain_by_alpha: list[float] = []
 
     for alpha in alpha_grid:
         if alpha <= 0.0:
+            oof_loss_by_alpha.append(l0_mean_out)
+            oof_r_loss_gain_by_alpha.append(0.0)
             continue
         mu0_a, mu1_a = deployed_oof[alpha]
         # Validate the combined out-of-fold policy only after every arm
@@ -8998,6 +9005,8 @@ def _select_deployed_rule_oof(
                 "mean_diff": 0.0, "z_improv": 0.0, "accepted": False,
                 "skip_reason": "constant_change" if no_spread else "fold_offsets_only",
             }
+            oof_loss_by_alpha.append(l0_mean_out)
+            oof_r_loss_gain_by_alpha.append(0.0)
             continue
         la = _row_loss(mu0_a, mu1_a)
         # Paired loss difference (negative = improvement over constant-effect path)
@@ -9069,10 +9078,16 @@ def _select_deployed_rule_oof(
                 if key in score_rec:
                     score_rec[key] *= unit * unit
         diag["alpha_scores"][str(alpha)] = score_rec
+        oof_loss_by_alpha.append(float(np.mean(la)) * scale_loss_out)
+        oof_r_loss_gain_by_alpha.append(float(-orth_mean_diff) * scale_loss_out if use_orth else 0.0)
 
     # Once heterogeneity passes the outer-OOF gate, choose the arms-ok alpha minimizing OOF risk
     best_alpha = min(candidates_ok, key=lambda t: t[0])[1] if (any_gate_passed and candidates_ok) else 0.0
-    diag["selected_alpha"] = best_alpha
+    diag["alpha_grid"] = alpha_grid_list
+    diag["selected_alpha"] = float(best_alpha)
+    diag["oof_loss_by_alpha"] = oof_loss_by_alpha
+    diag["oof_r_loss_gain_by_alpha"] = oof_r_loss_gain_by_alpha
+    diag["opened"] = bool(best_alpha > 0.0)
     return best_alpha, diag
 
 
@@ -13739,6 +13754,92 @@ class _OutsideInCausalPipelineBase:
                 fallback_reason=f"load_error:{type(exc).__name__}:{exc}",
             )
 
+    def _r9_default_diag_extra(
+        self,
+        n_q: int,
+        *,
+        use_mil: bool = False,
+        prop_w: Mapping[str, float] | None = None,
+        arm0_w: Mapping[str, float] | None = None,
+        arm1_w: Mapping[str, float] | None = None,
+        cate_w: Mapping[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Canonical M1i P1-D09 deterministic diagnostic & capture-state defaults for strict digest_v2."""
+        def _mil_sum(wdict: Mapping[str, float] | None) -> tuple[float | None, bool]:
+            if (not use_mil) or (not isinstance(wdict, Mapping)) or len(wdict) == 0:
+                return None, False
+            return float(sum(float(v) for k, v in wdict.items() if "mil" in str(k).lower())), True
+
+        pw, pe = _mil_sum(prop_w)
+        a0w, a0e = _mil_sum(arm0_w)
+        a1w, a1e = _mil_sum(arm1_w)
+        cw, ce = _mil_sum(cate_w)
+        return {
+            "oof_selection": None,
+            "prop_weights": None,
+            "outcome_arm0_weights": None,
+            "outcome_arm1_weights": None,
+            "cate_weights": None,
+            "riesz_weights_arm0": None,
+            "riesz_weights_arm1": None,
+            "neural_text_active": False,
+            "neural_numeric_active": False,
+            "n_text_num_neural_cols_mean": 0.0,
+            "sentence_nystrom_active": False,
+            "balance_max_smd": None,
+            "propensity_clip_rate": None,
+            "riesz_ess_arm0": None,
+            "riesz_ess_arm1": None,
+            "riesz_balance_residual_arm0": None,
+            "riesz_balance_residual_arm1": None,
+            "riesz_sum_inv_median_dev": None,
+            "riesz_sum_inv_max_dev": None,
+            "nu_ipw": None,
+            "ess_ate_harmonic_diag": None,
+            "query_positivity_supported": None,
+            "followup_unsupported_query_mask": None,
+            "rmst_support_lrt_diag": None,
+            "unassessed_small_cell_warning": None,
+            "neural_mil_active": False,
+            "neural_mil_requested_mode": None,
+            "neural_mil_mode": None,
+            "neural_mil_integration_mode": None,
+            "neural_mil_inner_folds": None,
+            "neural_mil_sl_active_folds": None,
+            "neural_mil_effective_unfreeze_layers": None,
+            "neural_mil_n_features": None,
+            "neural_mil_dina_accepted_folds": None,
+            "neural_mil_dina_accepted_fits": None,
+            "neural_mil_dina_total_fits": None,
+            "neural_mil_weights_sha256": None,
+            "neural_mil_tokenizer_sha256": None,
+            "mil_weight_summary": {
+                "prop_mil_weight": pw,
+                "prop_stack_eligible": pe,
+                "arm0_mil_weight": a0w,
+                "arm0_stack_eligible": a0e,
+                "arm1_mil_weight": a1w,
+                "arm1_stack_eligible": a1e,
+                "cate_mil_weight": cw,
+                "cate_stack_eligible": ce,
+            },
+            "n_num_km_clusters_mean": None,
+            "num_km_anisotropy_centering_applied": None,
+            "num_km_eff_sim_threshold": None,
+            "num_km_eff_seed_stop_sim": None,
+            "num_km_eff_merge_sim": None,
+            "capture_state_shift": {
+                "per_stream": {
+                    s: {"ctx_rate": 0.0, "q_rate": 0.0, "abs_shift": 0.0, "unseen_q_count": 0}
+                    for s in ("manual", "notes", "encounters", "labs", "vitals", "pros")
+                },
+                "unseen_modality_capture_query_mask": [False] * n_q,
+                "unseen_joint_pattern_query_mask": [False] * n_q,
+                "any_unseen_query_capture_state": False,
+                "cohort_shift_warning": False,
+            },
+        }
+
     def _abstain_sparse_support(
         self,
         study: FactualStudy,
@@ -13770,6 +13871,7 @@ class _OutsideInCausalPipelineBase:
                 ate_ci_high=float("nan"),
                 propensity_q=np.full(n_q, float(np.mean(A))),
                 extra={
+                    **(self._r9_default_diag_extra(n_q) if feasibility_extra is not None else {}),
                     "abstained": True,
                     "point_estimate_withheld": True,
                     "abstention_reason": reason,
@@ -13793,20 +13895,8 @@ class _OutsideInCausalPipelineBase:
                             "query_structural_supported": [False] * n_q,
                             "ctx_mu0_proj": None,
                             "ctx_mu1_proj": None,
+                            "ctx_cate_proj": None,
                             "ctx_ate_coherence_err": None,
-                            "balance_max_smd": None,
-                            "propensity_clip_rate": None,
-                            "mil_active": False,
-                            "mil_inner_folds": None,
-                            "mil_encoder_weights_sha256": None,
-                            "mil_encoder_tokenizer_sha256": None,
-                            "mil_weight_summary": None,
-                            "capture_state_shift": {
-                                "unseen_modality_capture_query_mask": [False] * n_q,
-                                "unseen_joint_pattern_query_mask": [False] * n_q,
-                                "any_unseen_query_capture_state": False,
-                                "cohort_shift_warning": False,
-                            },
                         }
                         if feasibility_extra is not None
                         else {}
@@ -14031,19 +14121,8 @@ class _OutsideInCausalPipelineBase:
         if feasibility_extra is not None:
             q_struct_fu["ctx_mu0_proj"] = None
             q_struct_fu["ctx_mu1_proj"] = None
+            q_struct_fu["ctx_cate_proj"] = None
             q_struct_fu["ctx_ate_coherence_err"] = None
-            q_struct_fu["balance_max_smd"] = None
-            q_struct_fu["mil_active"] = False
-            q_struct_fu["mil_inner_folds"] = None
-            q_struct_fu["mil_encoder_weights_sha256"] = None
-            q_struct_fu["mil_encoder_tokenizer_sha256"] = None
-            q_struct_fu["mil_weight_summary"] = None
-            q_struct_fu["capture_state_shift"] = {
-                "unseen_modality_capture_query_mask": [False] * n_q,
-                "unseen_joint_pattern_query_mask": [False] * n_q,
-                "any_unseen_query_capture_state": False,
-                "cohort_shift_warning": False,
-            }
             if bool(support_diag.get("marginal_failed", False)):
                 q_struct_fu["query_structural_supported"] = [False] * n_q
             else:
@@ -14062,6 +14141,7 @@ class _OutsideInCausalPipelineBase:
             ate_ci_high=float("nan"),
             propensity_q=np.full(n_q, pi_hat, dtype=np.float64),
             extra={
+                **(self._r9_default_diag_extra(n_q) if feasibility_extra is not None else {}),
                 "abstained": True,
                 "point_estimate_withheld": True,
                 "abstention_reason": reason,
@@ -16350,19 +16430,9 @@ class _OutsideInCausalPipelineBase:
                     feas_ex_pos["query_structural_supported"] = q_struct_pos
                     feas_ex_pos["ctx_mu0_proj"] = None
                     feas_ex_pos["ctx_mu1_proj"] = None
+                    feas_ex_pos["ctx_cate_proj"] = None
                     feas_ex_pos["ctx_ate_coherence_err"] = None
                     feas_ex_pos["balance_max_smd"] = smd_pf_num
-                    feas_ex_pos["mil_active"] = False
-                    feas_ex_pos["mil_inner_folds"] = None
-                    feas_ex_pos["mil_encoder_weights_sha256"] = None
-                    feas_ex_pos["mil_encoder_tokenizer_sha256"] = None
-                    feas_ex_pos["mil_weight_summary"] = None
-                    feas_ex_pos["capture_state_shift"] = {
-                        "unseen_modality_capture_query_mask": [False] * n_q,
-                        "unseen_joint_pattern_query_mask": [False] * n_q,
-                        "any_unseen_query_capture_state": False,
-                        "cohort_shift_warning": False,
-                    }
                 return CausalPrediction(
                     mu0=np.full(n_q, np.nan, dtype=np.float64),
                     mu1=np.full(n_q, np.nan, dtype=np.float64),
@@ -16373,6 +16443,7 @@ class _OutsideInCausalPipelineBase:
                     ate_ci_high=float("nan"),
                     propensity_q=e_q_pos_diag,
                     extra={
+                        **(self._r9_default_diag_extra(n_q) if use_feas_gates else {}),
                         "abstained": True,
                         "point_estimate_withheld": True,
                         "abstention_reason": primary_reason,
@@ -16478,7 +16549,11 @@ class _OutsideInCausalPipelineBase:
                     "z_margin": float(gate_margin),
                     "require_orthogonal_rloss": bool(self._v34_hardened),
                     "alpha_scores": {},
+                    "alpha_grid": [float(a) for a in alpha_grid_use],
                     "selected_alpha": 0.0,
+                    "oof_loss_by_alpha": [0.0 for _ in alpha_grid_use],
+                    "oof_r_loss_gain_by_alpha": [0.0 for _ in alpha_grid_use],
+                    "opened": False,
                     "skipped_by_cate_feasibility": list(cate_feas.cate_structural_reasons),
                 }
             else:
@@ -16586,17 +16661,14 @@ class _OutsideInCausalPipelineBase:
             u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
         )
         collapsed_flat_cate = False
-        # M1h §2.5 (P0-F01 / P1-D09): Context-only degenerate-flat-CATE S2 self-enforcement
-        ctx_arm_mag_pre = max(
-            float(np.max(np.abs(mu0_ctx_proj * out_scale))),
-            float(np.max(np.abs(mu1_ctx_proj * out_scale))),
-            ctx_outcome_scale_ref,
-            1e-12,
-        )
-        s3_ctx_ptp_floor = max(1e-7 * ctx_outcome_scale_ref, 1e-12 * ctx_arm_mag_pre)
-        if use_feas_gates and alpha_star > 0.0 and float(np.ptp((mu1_ctx_proj - mu0_ctx_proj) * out_scale)) <= s3_ctx_ptp_floor:
+        # M1i §2.5 (P0-F01 / P1-D09): Translation-invariant centered-dispersion S2/S3 opening check
+        # separated strictly from float64 arm-subtraction coherence!
+        if use_feas_gates and alpha_star > 0.0 and float(np.ptp(tau_ctx_proj * out_scale)) <= 1e-7 * ctx_outcome_scale_ref:
             alpha_star = 0.0
             collapsed_flat_cate = True
+            if isinstance(select_diag, dict):
+                select_diag["selected_alpha"] = 0.0
+                select_diag["opened"] = False
             u0_ctx_sel, u1_ctx_sel = deployed_oof[0.0]
             u0_q_sel = np.mean(deployed_qf[0.0][0], axis=0)
             u1_q_sel = np.mean(deployed_qf[0.0][1], axis=0)
@@ -16607,11 +16679,20 @@ class _OutsideInCausalPipelineBase:
         mu0_q_out, mu1_q_out, tau_q_out = _project_pair(
             u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, alpha_star
         )
+        ate_scaled_val = float(ate_s * out_scale)
         ctx_mu0_scaled = (mu0_ctx_proj * out_scale).astype(np.float64, copy=False)
         ctx_mu1_scaled = (mu1_ctx_proj * out_scale).astype(np.float64, copy=False)
-        ctx_ate_coherence_err = float(
-            abs(float(np.mean(ctx_mu1_scaled - ctx_mu0_scaled)) - float(ate_s * out_scale))
+        ctx_cate_scaled = (
+            np.full(n, ate_scaled_val, dtype=np.float64)
+            if (use_feas_gates and alpha_star <= 0.0)
+            else (tau_ctx_proj * out_scale).astype(np.float64, copy=False)
         )
+        tau_q_scaled = (
+            np.full(n_q, ate_scaled_val, dtype=np.float64)
+            if (use_feas_gates and alpha_star <= 0.0)
+            else (tau_q_out * out_scale).astype(np.float64, copy=False)
+        )
+        ctx_ate_coherence_err = float(abs(float(np.mean(ctx_cate_scaled)) - ate_scaled_val))
         e_q_out = np.clip(np.mean(e_qf, axis=0), eta_clip_eff, 1.0 - eta_clip_eff)
 
         # Aggregate propensity, arm-outcome, and CATE simplex weights across folds cleanly.
@@ -16862,6 +16943,7 @@ class _OutsideInCausalPipelineBase:
             feas_rel_extra["point_estimate_withheld"] = False
             feas_rel_extra["ctx_mu0_proj"] = ctx_mu0_scaled.tolist()
             feas_rel_extra["ctx_mu1_proj"] = ctx_mu1_scaled.tolist()
+            feas_rel_extra["ctx_cate_proj"] = ctx_cate_scaled.tolist()
             feas_rel_extra["ctx_ate_coherence_err"] = ctx_ate_coherence_err
             raw_smd_rel = bal_diag.get("balance_max_smd_all")
             feas_rel_extra["balance_max_smd"] = (
@@ -16871,17 +16953,6 @@ class _OutsideInCausalPipelineBase:
                 and math.isfinite(float(raw_smd_rel))
                 else None
             )
-            feas_rel_extra["mil_active"] = bool(v33_extra.get("neural_mil_active", False))
-            feas_rel_extra["mil_inner_folds"] = v33_extra.get("neural_mil_inner_folds")
-            feas_rel_extra["mil_encoder_weights_sha256"] = v33_extra.get("neural_mil_weights_sha256")
-            feas_rel_extra["mil_encoder_tokenizer_sha256"] = v33_extra.get("neural_mil_tokenizer_sha256")
-            feas_rel_extra["mil_weight_summary"] = None
-            feas_rel_extra["capture_state_shift"] = {
-                "unseen_modality_capture_query_mask": [False] * n_q,
-                "unseen_joint_pattern_query_mask": [False] * n_q,
-                "any_unseen_query_capture_state": False,
-                "cohort_shift_warning": False,
-            }
             q_pos_ok = np.ones(n_q, dtype=bool)
             q_pos_raw = pos_diag_extra.get("query_positivity_supported")
             if q_pos_raw is not None and len(q_pos_raw) == n_q:
@@ -16896,13 +16967,25 @@ class _OutsideInCausalPipelineBase:
         return CausalPrediction(
             mu0=mu0_q_out * out_scale,
             mu1=mu1_q_out * out_scale,
-            cate=tau_q_out * out_scale,
-            ate=ate_s * out_scale,
+            cate=tau_q_scaled,
+            ate=ate_scaled_val,
             ate_se=ate_res["ate_se_raw"] * out_scale,
             ate_ci_low=ate_res["ci_low"] * out_scale,
             ate_ci_high=ate_res["ci_high"] * out_scale,
             propensity_q=e_q_out,
             extra={
+                **(
+                    self._r9_default_diag_extra(
+                        n_q,
+                        use_mil=bool(getattr(self, "use_neural_mil", False) or v33_extra.get("neural_mil_active", False)),
+                        prop_w=mean_prop_w,
+                        arm0_w=mean_m0_w,
+                        arm1_w=mean_m1_w,
+                        cate_w=mean_cate_w,
+                    )
+                    if use_feas_gates
+                    else {}
+                ),
                 "abstained": False,
                 "abstention_reason": None,
                 "n0_ctx": n0,

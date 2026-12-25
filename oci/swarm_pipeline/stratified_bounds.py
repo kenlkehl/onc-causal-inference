@@ -832,7 +832,7 @@ def _compute_noncircular_case_ua_leaf_caps(
     *,
     g_thr: float = 0.05,
     eta_b: float = 0.03,
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Non-circular M1f P1-D06 Step 2a/2b raw training leaf horizons & fallback assignment.
 
     - Computes t_pool on ALL arm-a rows in I_tr = U_a^{(k)} cap D_{-k}.
@@ -852,6 +852,7 @@ def _compute_noncircular_case_ua_leaf_caps(
         return (
             np.full(n_u_tr, t_pool, dtype=np.float64),
             np.full(n_u_va, t_pool, dtype=np.float64),
+            t_pool,
             t_pool,
         )
 
@@ -890,7 +891,7 @@ def _compute_noncircular_case_ua_leaf_caps(
         caps = np.where(need_fb, np.minimum(caps, t_fb), caps)
         return np.where(np.isfinite(caps), caps, t_fb)
 
-    return _assign(n_u_tr, True), _assign(n_u_va, False), t_fb
+    return _assign(n_u_tr, True), _assign(n_u_va, False), t_fb, t_pool
 
 
 def _fold_local_arm_scores(
@@ -909,6 +910,7 @@ def _fold_local_arm_scores(
     positivity_failed: bool,
     withdrawal_leaves: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
     eta_b: float = 0.03,
+    h_scale: float = 1.0,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -921,13 +923,15 @@ def _fold_local_arm_scores(
     np.ndarray,
     dict[int, bool],
     dict[int, dict[str, Any]],
+    np.ndarray,
 ]:
-    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1h P1-D06 / P1-D09).
+    """Strictly D_{-k}-only fold-local S_a^{(k)} / U_a^{(k)} DR scores (M1i P1-D06 / P1-D09).
 
     Zero full-context gate leakage and zero validation-fold contact in partitioning, local
     support checks, demotion, or estimator choice. Returns exact validation-row supported mask
-    ``ctx_sup_mask``, per-fold demotion flags ``fold_demoted``, and 6-key training-side support
-    metrics ``fold_tr_metrics`` governing the exact ``fold_demoted_arms`` biconditional.
+    ``ctx_sup_mask``, per-fold demotion flags ``fold_demoted``, 13-key training-side support &
+    Case U-A metrics ``fold_tr_metrics``, and nonnegative cross-fitted targeting weights
+    ``ctx_targ_w`` governing exact external CI reconstruction.
     """
     n = len(a_int)
     xi_s = np.zeros(n, dtype=np.float64)
@@ -937,12 +941,13 @@ def _fold_local_arm_scores(
     xi_ub_lo = np.zeros(n, dtype=np.float64)
     xi_ub_hi = np.zeros(n, dtype=np.float64)
     ctx_sup_mask = np.zeros(n, dtype=bool)
+    ctx_targ_w = np.zeros(n, dtype=np.float64)
     fold_demoted: dict[int, bool] = {}
     fold_tr_metrics: dict[int, dict[str, Any]] = {}
 
     used_s_any = False
     used_ua_any = False
-    fold_ess_vals: list[float] = []
+    h_sc = float(h_scale)
 
     uniq_f = np.unique(folds)
     for k in uniq_f:
@@ -1003,7 +1008,6 @@ def _fold_local_arm_scores(
                     m_f_ext_tr = f_ext_s
                     m_has_res_wall_tr = bool(has_res_wall)
                     if rb_ratio_s >= 0.35 and f_ext_s < 0.05 and ess_s_tr >= 8.0 and (not has_res_wall):
-                        fold_ess_vals.append(float(ess_s_tr) * float(n) / float(max(tr_idx.size, 1)))
                         if s_va_idx.size > 0:
                             e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0), eta_b, 1.0 - eta_b)
                             Zt_arm = Zt_s[is_arm_s]
@@ -1028,12 +1032,14 @@ def _fold_local_arm_scores(
                             else:
                                 mu_va = _fit_ridge_regression(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=5.0)
                                 y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
-                            xi_s_va = mu_va + (ind_va / np.maximum(e_s_va, eta_b)) * (y_eff_va - mu_va)
+                            w_s_va = ind_va / np.maximum(e_s_va, eta_b)
+                            xi_s_va = mu_va + w_s_va * (y_eff_va - mu_va)
                             if np.all(np.isfinite(xi_s_va)):
                                 xi_s[s_va_idx] = xi_s_va
                                 xi_ub_lo[s_va_idx] = xi_s_va
                                 xi_ub_hi[s_va_idx] = xi_s_va
                                 ctx_sup_mask[s_va_idx] = True
+                                ctx_targ_w[s_va_idx] = np.where(a_s_va == arm_val, w_s_va, 0.0)
                                 used_s_any = True
                                 s_valid = True
                         else:
@@ -1057,6 +1063,18 @@ def _fold_local_arm_scores(
             fold_demoted[ki] = True
         else:
             fold_demoted[ki] = False
+
+        # 2. Evaluate U_a^{(k)} strictly on tr_idx[u_tr] -> va_idx[u_va]
+        u_tr_idx = tr_idx[u_tr]
+        u_va_idx = va_idx[u_va]
+        m_n_unsup_arm_tr = int(np.sum(a_int[u_tr_idx] == arm_val)) if u_tr_idx.size > 0 else 0
+        m_ess_unsup_tr: float | None = None
+        m_t_pool_tr: float | None = None
+        m_t_fb_tr: float | None = None
+        m_min_t_max_tr: float | None = None
+        m_all_full_demoted_tr = False
+        m_case_ua_eligible_tr = False
+
         fold_tr_metrics[ki] = {
             "n_sup_tr": int(m_n_sup_tr),
             "ess_rb_tr": float(m_ess_rb_tr),
@@ -1064,11 +1082,14 @@ def _fold_local_arm_scores(
             "km_g_h_tr": None if m_km_g_h_tr is None else float(m_km_g_h_tr),
             "has_residual_wall_tr": bool(m_has_res_wall_tr),
             "global_arm_failed_tr": bool(not s_valid),
+            "n_unsup_arm_tr": int(m_n_unsup_arm_tr),
+            "ess_unsup_tr": None,
+            "t_pool_tr": None,
+            "t_fb_tr": None,
+            "min_t_max_tr": None,
+            "all_full_demoted_tr": False,
+            "case_ua_eligible_tr": False,
         }
-
-        # 2. Evaluate U_a^{(k)} strictly on tr_idx[u_tr] -> va_idx[u_va]
-        u_tr_idx = tr_idx[u_tr]
-        u_va_idx = va_idx[u_va]
         if u_va_idx.size == 0:
             continue
 
@@ -1097,13 +1118,16 @@ def _fold_local_arm_scores(
                 y_pu_tr = is_arm_u.astype(np.float64)
                 e_u_tr_oof = np.clip(_inner_oof_propensity(Zt_u, y_pu_tr, l2=3.0), eta_b, 1.0 - eta_b)
                 ess_u, _, _ = _within_arm_ess_and_leverage(1.0 / np.maximum(e_u_tr_oof[is_arm_u], eta_b))
+                m_ess_unsup_tr = float(ess_u)
+                fold_tr_metrics[ki]["ess_unsup_tr"] = m_ess_unsup_tr
                 if ess_u >= 8.0:
-                    fold_ess_vals.append(float(ess_u) * float(n) / float(max(tr_idx.size, 1)))
+                    m_case_ua_eligible_tr = True
+                    fold_tr_metrics[ki]["case_ua_eligible_tr"] = True
                     # Steps 2a & 2b (M1f P1-D06): Raw training leaf horizons BEFORE fallback + conservative min
                     t_u_tr_all = np.clip(t_norm_ctx[u_tr_idx], 0.0, 1.0)
                     ev_u_tr_all = ev_ctx[u_tr_idx]
                     leaves_k = withdrawal_leaves.get(ki) if withdrawal_leaves is not None else None
-                    t_str_tr_cap, t_str_va_cap, _ = _compute_noncircular_case_ua_leaf_caps(
+                    t_str_tr_cap, t_str_va_cap, t_fb_k, t_pool_k = _compute_noncircular_case_ua_leaf_caps(
                         u_tr,
                         u_va,
                         is_arm_u,
@@ -1114,6 +1138,10 @@ def _fold_local_arm_scores(
                         g_thr=0.05,
                         eta_b=eta_b,
                     )
+                    m_t_pool_tr = float(t_pool_k * h_sc)
+                    m_t_fb_tr = float(t_fb_k * h_sc)
+                    fold_tr_metrics[ki]["t_pool_tr"] = m_t_pool_tr
+                    fold_tr_metrics[ki]["t_fb_tr"] = m_t_fb_tr
                     t_u_arm_tr = t_u_tr_all[is_arm_u]
                     ev_u_arm_tr = ev_u_tr_all[is_arm_u]
                     e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0), eta_b, 1.0 - eta_b)
@@ -1139,6 +1167,8 @@ def _fold_local_arm_scores(
                         g_thr=0.05,
                         eta_g=0.03,
                     )
+                    m_min_t_max_tr = float(np.min(t_max_tr) * h_sc) if t_max_tr.size > 0 else 0.0
+                    fold_tr_metrics[ki]["min_t_max_tr"] = m_min_t_max_tr
                     ind_u_va = in_a_va.astype(np.float64)
                     w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
                     # Step 2c (M1f P1-D06): Training-only fold-level all-full demotion checked ONCE AFTER fallback
@@ -1161,10 +1191,14 @@ def _fold_local_arm_scores(
                             xi_ub_lo[u_va_idx] = xi_full_va
                             xi_ub_hi[u_va_idx] = xi_full_va
                             ctx_sup_mask[u_va_idx] = True
+                            ctx_targ_w[u_va_idx] = np.where(in_a_va, w_inv, 0.0)
                             fold_demoted[ki] = False
                             fold_tr_metrics[ki]["global_arm_failed_tr"] = False
+                            fold_tr_metrics[ki]["all_full_demoted_tr"] = True
                             used_s_any = True
                             ua_ok = True
+                        else:
+                            fold_tr_metrics[ki]["min_t_max_tr"] = 0.0
                     else:
                         # Exhaustive validation row-level dispatch (M1f P1-D06):
                         #   1. t_i* <= 1e-12 -> Case U-B row score (observed outcome + [0, 1] missing)
@@ -1193,12 +1227,17 @@ def _fold_local_arm_scores(
     xi_lo = xi_s + xi_u_lo
     xi_hi = xi_s + xi_u_lo + xi_u_gap
     sup_mass = float(np.mean(ctx_sup_mask)) if n > 0 else 0.0
-    # Explicit empty/demoted arm n_eff = float(max(n, 1)), always floored >= 1.0 (M1d P0-C07)
-    n_eff_arm = (
-        max(1.0, min(float(max(n, 1)), float(np.mean(fold_ess_vals))))
-        if fold_ess_vals
-        else float(max(n, 1))
-    )
+    # Exact primary-weight-reconstructible n_eff_a (M1i P1-D09 §2.5 item 3.5):
+    # float(n) if S_a empty, else max(1.0, min(n, kish_ess(ctx_targ_w[sup_a & (A == a)])))!
+    if not np.any(ctx_sup_mask):
+        n_eff_arm = float(max(n, 1))
+    else:
+        w_sup_a = ctx_targ_w[ctx_sup_mask & (a_int == arm_val)]
+        if w_sup_a.size > 0 and float(np.sum(w_sup_a)) > 0.0:
+            ess_targ_a, _, _ = _within_arm_ess_and_leverage(w_sup_a)
+            n_eff_arm = max(1.0, min(float(max(n, 1)), float(ess_targ_a)))
+        else:
+            n_eff_arm = 1.0
     return (
         xi_lo,
         xi_hi,
@@ -1211,6 +1250,7 @@ def _fold_local_arm_scores(
         ctx_sup_mask,
         fold_demoted,
         fold_tr_metrics,
+        ctx_targ_w,
     )
 
 
@@ -1318,11 +1358,11 @@ def compute_stratified_identification_bounds(
                 for k in np.unique(folds_use)
             }
             z_dummy = np.zeros(n, dtype=np.float64)
-            xi0_lo, _, _, _, sm0, ok0, _, _, _, _, _ = _fold_local_arm_scores(
+            xi0_lo, _, _, _, sm0, ok0, _, _, _, _, _, _ = _fold_local_arm_scores(
                 0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
-            xi1_lo, _, _, _, sm1, ok1, _, _, _, _, _ = _fold_local_arm_scores(
+            xi1_lo, _, _, _, sm1, ok1, _, _, _, _, _, _ = _fold_local_arm_scores(
                 1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
             )
@@ -1368,6 +1408,8 @@ def compute_stratified_identification_bounds(
             "ctx_tier1_ub_arm0_score_hi": None,
             "ctx_tier1_ub_arm1_score_lo": None,
             "ctx_tier1_ub_arm1_score_hi": None,
+            "ctx_targ_weights_arm0": None,
+            "ctx_targ_weights_arm1": None,
             "supported_mass_arm0": float(np.mean(sup0_c)) if n > 0 else 0.0,
             "supported_mass_arm1": float(np.mean(sup1_c)) if n > 0 else 0.0,
             "ctx_supported_mask_arm0": sup0_c.tolist(),
@@ -1432,6 +1474,13 @@ def compute_stratified_identification_bounds(
         "km_g_h_tr": 0.0 if outcome_type == "rmst" else None,
         "has_residual_wall_tr": True,
         "global_arm_failed_tr": True,
+        "n_unsup_arm_tr": 0,
+        "ess_unsup_tr": None,
+        "t_pool_tr": None,
+        "t_fb_tr": None,
+        "min_t_max_tr": None,
+        "all_full_demoted_tr": False,
+        "case_ua_eligible_tr": False,
     }
     if is_global_fail or np.unique(folds_use).size < 2:
         arm_lo = {0: m0_lo_i, 1: m1_lo_i}
@@ -1439,6 +1488,7 @@ def compute_stratified_identification_bounds(
         arm_ub_lo = {0: m0_lo_i, 1: m1_lo_i}
         arm_ub_hi = {0: m0_hi_i, 1: m1_hi_i}
         ctx_sup = {0: np.zeros(n, dtype=bool), 1: np.zeros(n, dtype=bool)}
+        ctx_tw = {0: np.zeros(n, dtype=np.float64), 1: np.zeros(n, dtype=np.float64)}
         f_dem = {0: {kf: True for kf in uniq_f_list}, 1: {kf: True for kf in uniq_f_list}}
         f_met = {
             0: {kf: dict(default_fail_met) for kf in uniq_f_list},
@@ -1449,21 +1499,22 @@ def compute_stratified_identification_bounds(
         used_ua = {0: False, 1: False}
         n_eff_strat = float(max(n, 1))
     else:
-        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0, fd0, fm0 = _fold_local_arm_scores(
+        a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0, fd0, fm0, tw0 = _fold_local_arm_scores(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
-            withdrawal_leaves=withdrawal_leaf_partitions_arm0,
+            withdrawal_leaves=withdrawal_leaf_partitions_arm0, h_scale=h_scale,
         )
-        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1 = _fold_local_arm_scores(
+        a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1, tw1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
-            withdrawal_leaves=withdrawal_leaf_partitions_arm1,
+            withdrawal_leaves=withdrawal_leaf_partitions_arm1, h_scale=h_scale,
         )
         arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
         arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}
         arm_ub_lo = {0: a0_ub_lo * h_scale, 1: a1_ub_lo * h_scale}
         arm_ub_hi = {0: a0_ub_hi * h_scale, 1: a1_ub_hi * h_scale}
         ctx_sup = {0: cm0, 1: cm1}
+        ctx_tw = {0: tw0, 1: tw1}
         f_dem = {0: fd0, 1: fd1}
         f_met = {0: fm0, 1: fm1}
         sup_mass = {0: sm0, 1: sm1}
@@ -1471,7 +1522,7 @@ def compute_stratified_identification_bounds(
         used_ua = {0: ua0, 1: ua1}
         ne0_s = max(float(ne0), 1.0)
         ne1_s = max(float(ne1), 1.0)
-        # Empty-arm-safe n_eff = min(n_eff_0, n_eff_1) >= 1.0 (aligned bit-for-bit with M1d #779)
+        # Empty-arm-safe n_eff = min(n_eff_0, n_eff_1) >= 1.0 (aligned bit-for-bit with M1i #863)
         n_eff_strat = max(1.0, min(float(max(n, 1)), min(ne0_s, ne1_s)))
 
     fold_arm_supported_counts = [
@@ -1610,9 +1661,9 @@ def compute_stratified_identification_bounds(
     if r1_lo > r1_hi:
         r1_lo, r1_hi = float(np.mean(m1_lo_i)), float(np.mean(m1_hi_i))
 
-    # Valid sparse-boundary-safe Imbens-Manski 95% CI + simultaneous identified-set 95% CI (P0-C07)
+    # Valid sparse-boundary-safe Imbens-Manski 95% CI + simultaneous identified-set 95% CI (M1i P1-D09)
     any_strat = bool(used_s[0] or used_s[1] or used_ua[0] or used_ua[1])
-    if is_global_fail or degenerate_fallback or (not any_strat):
+    if is_global_fail or degenerate_fallback:
         if degenerate_fallback and (min(n0, n1) < 1 or m_ate_hi <= m_ate_lo + 1e-12 * h_scale):
             ci_lo, ci_hi = -h_scale, +h_scale
             set_ci_lo, set_ci_hi = -h_scale, +h_scale
@@ -1679,6 +1730,8 @@ def compute_stratified_identification_bounds(
         "ctx_tier1_ub_arm0_score_hi": ctx_t1_a0_hi_out,
         "ctx_tier1_ub_arm1_score_lo": ctx_t1_a1_lo_out,
         "ctx_tier1_ub_arm1_score_hi": ctx_t1_a1_hi_out,
+        "ctx_targ_weights_arm0": None if is_pure_regime_a else ctx_tw[0].tolist(),
+        "ctx_targ_weights_arm1": None if is_pure_regime_a else ctx_tw[1].tolist(),
         "supported_mass_arm0": float(np.mean(ctx_sup[0])) if n > 0 else 0.0,
         "supported_mass_arm1": float(np.mean(ctx_sup[1])) if n > 0 else 0.0,
         "ctx_supported_mask_arm0": ctx_sup[0].tolist(),
