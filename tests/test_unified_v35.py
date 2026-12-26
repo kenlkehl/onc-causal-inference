@@ -3125,7 +3125,8 @@ def test_v35_astra60_a60_4_sealed_merger_integrity_and_tamper_rejection(tmp_path
     assert merged_ok["prediction_artifacts_verified"] == 1
     assert merged_ok["oracle_rescore_verified"] is True
     assert merged_ok["status"] == "custom_subset"
-    assert merged_ok["blind_sealed_status"] == "ACTIVE"
+    assert merged_ok["blind_sealed_status"] == "DEV_REPLAY_NOT_BLIND"
+    assert merged_ok["authoritative_sealed_verified"] is False
     assert "raw_full_note_max_across_prop_r2" in merged_ok["frozen_text_controls_summary"]["content_free_text_controls"]
 
     # Retired flag preserved when allow_retired_regression_only=True

@@ -1254,3 +1254,18 @@ The estimator lock was `70d2350a`, the seven-file disclosure was `0872ac6f`, and
 | Scores | `7bbb44f78a857cdd318a271ea43436f7e382d590315f6bdb797129efffa39e33` |
 
 **R7 is consumed.** The current coordinator refuses a fresh private run or score. The general launcher and merger also reject `adv_r7_sealed`. Use [read-only verification](../../scripts/swarm/verify_round7.py) with archived predictions. The legacy reporting and V3.5 support corrections were prepared before independent disclosure and applied after scoring. No fresh performance claim follows from these changes. All earlier retirements stand.
+
+
+---
+
+## Entry 37 — Round 8 Retirement Confirmation & Round 9 Honesty Charter Initialization (`f6421215`, `2026-12-25`)
+
+- **Audited Baseline HEAD:** `f6421215abbd3c6510b3519de9b94210a2b91da3` (`swarm/bounds-and-hillclimb`, including Round 8 closure `7f13a32a` and Round 8 audit remediation `R8A-1`–`R8A-5` verified at `#710`/`#711`).
+- **Round 8 Permanent Retirement Recorded:** `adv_r8_sealed` (`R8 v1`, generator `benchmarks/swarm_bench_v1/adversarial_healthcare_r8_dgps.py` SHA-256 `ae3fb559252e57de69fc18619b9af52a888b81ad8330dc1aef4bc912c215b27d`, manifest `6a739636a65ad0be922a2172ff3a9f898bcc6c37d36c3ffa1af17d858701124f`) is **PERMANENTLY CONSUMED AND RETIRED**, joining `R1 v2`, `R2 v2`, `Power v2`, `R3 v1`, `R4 v1`, `R5 v1`, `R6 v1`, and `R7 v1` (`9/9` prior sealed suites blocked in `scripts/swarm/run_sealed_eval.py`; `ACTIVE_FRESH_SEALED_SUITES = frozenset()`). **ZERO new estimator fits permitted on any retired sealed suite.**
+- **Round 9 Baseline Integrity Verified:**
+  - Main repo tracked tree clean at `f6421215`; isolated implementor worktrees `/data1/ken/pcori_dev/r9-impl-a` (`swarm/r9-impl-a`) and `/data1/ken/pcori_dev/r9-impl-b` (`swarm/r9-impl-b`) verified clean at `f6421215`.
+  - Static AST perimeter (`anti_cheating.py`, SHA-256 `fa9e2416...`): **PASS** (`27` files in `oci/swarm_pipeline/`, `0` violations); **`0` `np.empty(`** across all active V3.5 / R3–R8 modules.
+  - All 9 retired generator files hashed and recorded in `docs/swarm/round9/honesty_r9.md`.
+- **Round 9 Lock Ledger Initialized (`docs/swarm/round9/honesty_r9.md`):**
+  - `adv_r9_dev`: **LOCKED** pending Gate 1 anti-shortcut & oracle audit (`honesty-r9` + `auditor-r9` M1 + `astra-bridge-r9` Audit #1 -> `[APPROVED: R9_DEV_UNLOCK]`).
+  - `adv_r9_sealed`: **`adv_r9_sealed_runs: 0` (STRICTLY SEALED)** until merged clean-HEAD pipeline freeze and unanimous sign-off by `honesty-r9`, `auditor-r9`, and `astra-bridge-r9`.
