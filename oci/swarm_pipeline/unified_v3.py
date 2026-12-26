@@ -15685,6 +15685,7 @@ class _OutsideInCausalPipelineBase:
                         getattr(self, "use_feasibility_gates", False)
                         or getattr(self, "use_stratified_bounds", False)
                     ),
+                    compute_fold_partitions=not bool(use_strat_bnds),
                 )
             support_diag = _check_conditional_rmst_support_and_bounds(
                 Z_support_ctx,
@@ -15720,40 +15721,75 @@ class _OutsideInCausalPipelineBase:
                 feas_ex_rmst = None
                 rmst_reason = str(support_diag.get("abstention_reason") or "insufficient_followup_support")
                 if use_strat_bnds:
+                    from .encounter_features import fit_encounter_features as _fit_enc_fl
+                    from .encounter_splits import View as _EncView
+                    from .followup_support import fit_fold_local_followup_partitions
                     from .stratified_bounds import compute_stratified_identification_bounds
 
-                    # Assemble strictly fold-local partitions & individual withdrawal leaves (M1f P1-D06)
-                    fp_rmst_0: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
-                    fp_rmst_1: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
-                    wl_rmst_0: dict[int, list[tuple[np.ndarray, np.ndarray]]] | None = None
-                    wl_rmst_1: dict[int, list[tuple[np.ndarray, np.ndarray]]] | None = None
-                    if not bool(support_diag.get("marginal_failed", False)):
-                        if 0 in fu_fp_map:
-                            fp_rmst_0 = {}
-                            wl_rmst_0 = {}
-                            for kf, (ut_f, uv_f) in fu_fp_map[0].items():
-                                tr_m = folds != int(kf)
-                                va_m = folds == int(kf)
-                                base_tr = u0_non_fu[tr_m] if u0_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
-                                base_va = u0_non_fu[va_m] if u0_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
-                                fp_rmst_0[int(kf)] = (base_tr | ut_f, base_va | uv_f)
-                                leaves_k0 = [(ut_f, uv_f)]
-                                if bool(np.any(base_tr)):
-                                    leaves_k0.append((base_tr, base_va))
-                                wl_rmst_0[int(kf)] = leaves_k0
-                        if 1 in fu_fp_map:
-                            fp_rmst_1 = {}
-                            wl_rmst_1 = {}
-                            for kf, (ut_f, uv_f) in fu_fp_map[1].items():
-                                tr_m = folds != int(kf)
-                                va_m = folds == int(kf)
-                                base_tr = u1_non_fu[tr_m] if u1_non_fu is not None else np.zeros(int(np.sum(tr_m)), dtype=bool)
-                                base_va = u1_non_fu[va_m] if u1_non_fu is not None else np.zeros(int(np.sum(va_m)), dtype=bool)
-                                fp_rmst_1[int(kf)] = (base_tr | ut_f, base_va | uv_f)
-                                leaves_k1 = [(ut_f, uv_f)]
-                                if bool(np.any(base_tr)):
-                                    leaves_k1.append((base_tr, base_va))
-                                wl_rmst_1[int(kf)] = leaves_k1
+                    # Audit #2a P0-01 & P0-02: Build strictly D_{-k}-local follow-up/non-followup/marginal
+                    # partitions AND strictly D_{-k}-local adjustment covariates (ZERO full-context leakage!).
+                    fp_rmst_0, fp_rmst_1, wl_rmst_0, wl_rmst_1 = fit_fold_local_followup_partitions(
+                        study_feat,
+                        a_int,
+                        t_norm_ctx,
+                        ev_ctx,
+                        folds=folds,
+                        encounter_mode=self.encounter_mode,
+                        encounter_rich=bool(getattr(self, "encounter_rich_features", False)),
+                        interaction_screen=bool(
+                            getattr(self, "use_feasibility_gates", False)
+                            or getattr(self, "use_stratified_bounds", False)
+                        ),
+                        prespecified_strata=ps_ctx_valid,
+                        g_min_threshold=0.03,
+                        min_at_risk_h=5,
+                    )
+                    fold_x_blocks_rmst: dict[int, tuple[np.ndarray, np.ndarray, list[tuple[str, int, int]]]] = {}
+                    for kf in np.unique(folds):
+                        ki = int(kf)
+                        tr_k = np.flatnonzero(folds != kf)
+                        va_k = np.flatnonzero(folds == kf)
+                        if tr_k.size == 0 or va_k.size == 0:
+                            continue
+                        if study_feat.modality == "tabular" and not study_feat.has_histories:
+                            x_m_tr = np.where(np.isfinite(study_feat.X_manual_ctx[tr_k]), study_feat.X_manual_ctx[tr_k], 0.0) if study_feat.X_manual_ctx is not None else np.zeros((tr_k.size, 0), dtype=np.float64)
+                            x_m_va = np.where(np.isfinite(study_feat.X_manual_ctx[va_k]), study_feat.X_manual_ctx[va_k], 0.0) if study_feat.X_manual_ctx is not None else np.zeros((va_k.size, 0), dtype=np.float64)
+                            bs_k = [("manual", 0, int(x_m_tr.shape[1]))] if x_m_tr.shape[1] > 0 else []
+                            fold_x_blocks_rmst[ki] = (x_m_tr, x_m_va, bs_k)
+                        else:
+                            sup_f_k = MultimodalLongitudinalFeaturizerV2(
+                                note_embedder=None,
+                                use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                            )
+                            b_tr_k, b_va_k, _ = sup_f_k.fit_transform_fold_with_query(
+                                study_feat, tr_k, va_k, cache=cache
+                            )
+                            bf_tr_k = _sanitize_blocks(b_tr_k, int(tr_k.size))
+                            bf_va_k = _sanitize_blocks(b_va_k, int(va_k.size))
+                            if excl_cad:
+                                bf_tr_k = _strip_cadence_from_bundle(bf_tr_k)
+                                bf_va_k = _strip_cadence_from_bundle(bf_va_k)
+                            if encounters.available and encounters.ctx:
+                                tr_h_e = tuple(encounters.ctx[int(i)] for i in tr_k)
+                                va_h_e = tuple(encounters.ctx[int(i)] for i in va_k)
+                                if any(h.encounters is not None for h in tr_h_e):
+                                    if not encounters.rich and encounters.max_terms is None:
+                                        em_k = _fit_enc_fl(tr_h_e, mode=encounters.mode)
+                                    else:
+                                        em_k = _fit_enc_fl(
+                                            tr_h_e,
+                                            mode=encounters.mode,
+                                            rich=encounters.rich,
+                                            max_terms=encounters.max_terms,
+                                        )
+                                    if em_k.names:
+                                        bf_tr_k = _with_encounters(bf_tr_k, _EncView.transform(em_k, tr_h_e))
+                                        bf_va_k = _with_encounters(bf_va_k, _EncView.transform(em_k, va_h_e))
+                            fold_x_blocks_rmst[ki] = (
+                                bf_tr_k.compact_matrix(),
+                                bf_va_k.compact_matrix(),
+                                bf_tr_k.compact_block_slices(),
+                            )
 
                     strat_b_rmst = compute_stratified_identification_bounds(
                         outcome_type="rmst",
@@ -15762,9 +15798,9 @@ class _OutsideInCausalPipelineBase:
                         t_norm_ctx=t_norm_ctx,
                         ev_ctx=ev_ctx,
                         horizon=rmst_H,
-                        X_ctx=Z_support_ctx,
-                        unsupported_mask_arm0=u0_rmst_sup,
-                        unsupported_mask_arm1=u1_rmst_sup,
+                        X_ctx=None,
+                        unsupported_mask_arm0=None,
+                        unsupported_mask_arm1=None,
                         fold_partitions_arm0=fp_rmst_0,
                         fold_partitions_arm1=fp_rmst_1,
                         withdrawal_leaf_partitions_arm0=wl_rmst_0,
@@ -15774,13 +15810,23 @@ class _OutsideInCausalPipelineBase:
                         seed=seed,
                         folds=folds,
                         fold_split_seed_effective=int(seed) + 17,
-                        block_slices=support_block_slices,
+                        fold_x_blocks=fold_x_blocks_rmst,
+                        require_explicit_fold_partitions=True,
                     )
                 if use_feas_gates:
-                    from .feasibility import build_feasibility_extra, compute_shape_diagnostics
+                    from .feasibility import (
+                        _standardize_shape_matrix,
+                        build_feasibility_extra,
+                        compute_shape_diagnostics,
+                    )
 
+                    x_sh_rmst = (
+                        study.X_manual_ctx
+                        if (study.X_manual_ctx is not None and _standardize_shape_matrix(study.X_manual_ctx).shape[1] > 0)
+                        else Z_support_ctx
+                    )
                     sh_r = compute_shape_diagnostics(
-                        study.X_manual_ctx if study.X_manual_ctx is not None else Z_support_ctx,
+                        x_sh_rmst,
                         a_int,
                         y_raw,
                         outcome_type="rmst",
@@ -17433,7 +17479,13 @@ class _OutsideInCausalPipelineBase:
                     max_mmd_n=(1500 if self._v34_hardened else None),
                     symmetric_cap=self._v35_enhanced,
                 )
-                if study.X_manual_ctx is not None and study.X_manual_ctx.shape[1] > 0:
+                from .feasibility import _standardize_shape_matrix
+
+                if (
+                    study.X_manual_ctx is not None
+                    and study.X_manual_ctx.shape[1] > 0
+                    and _standardize_shape_matrix(study.X_manual_ctx).shape[1] > 0
+                ):
                     X_shape_in: np.ndarray | None = study.X_manual_ctx
                 else:
                     non_text_parts = [
@@ -17566,39 +17618,97 @@ class _OutsideInCausalPipelineBase:
                     "discrete_zero_cells": discrete_zero_cells,
                 }
                 if use_strat_bnds:
+                    from .encounter_features import fit_encounter_features as _fit_enc_pos
+                    from .encounter_splits import View as _EncViewPos
+                    from .joint_support import fit_fold_local_positivity_partitions_full
                     from .stratified_bounds import compute_stratified_identification_bounds
 
-                    X_bnd_in = Z_adj_diag_precomputed if Z_adj_diag_precomputed is not None else X_bal_ctx
                     fp0_pos: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
                     fp1_pos: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
-                    if (
-                        positivity_failed
-                        and (not force_regime_a)
-                        and joint_diag is not None
-                        and bool(joint_diag.get("hard", False))
-                    ):
-                        from .joint_support import fit_fold_local_positivity_partition
+                    fold_x_blocks_pos: dict[int, tuple[np.ndarray, np.ndarray, dict[str, slice]]] | None = None
+                    if positivity_failed and (not force_regime_a):
+                        # Audit #2a P0-02: Build strictly D_{-k}-local adjustment covariates AND
+                        # strictly D_{-k}-local positivity partitions (ZERO full-context leakage!).
+                        fold_x_blocks_pos = {}
+                        for kf in np.unique(folds):
+                            ki = int(kf)
+                            tr_k = np.flatnonzero(folds != kf)
+                            va_k = np.flatnonzero(folds == kf)
+                            if tr_k.size == 0 or va_k.size == 0:
+                                continue
+                            b_tr_p, b_va_p, b_q_p = base_feat.clone().fit_transform_fold_with_query(
+                                study_feat, tr_k, va_k, cache=cache
+                            )
+                            bf_tr_p = _sanitize_blocks(b_tr_p, int(tr_k.size))
+                            bf_va_p = _sanitize_blocks(b_va_p, int(va_k.size))
+                            bf_q_p = _sanitize_blocks(b_q_p, n_q)
+                            if excl_cad:
+                                bf_tr_p = _strip_cadence_from_bundle(bf_tr_p)
+                                bf_va_p = _strip_cadence_from_bundle(bf_va_p)
+                                bf_q_p = _strip_cadence_from_bundle(bf_q_p)
+                            if num_cache is not None and num_cache.active:
+                                from oci.swarm_pipeline.neural_numeric import fit_transform_fold_num_km
 
-                        # M2B-1: Strictly e_oof=None so outer folds != k NEVER leak va_k labels!
-                        fp0_m, fp1_m = fit_fold_local_positivity_partition(
+                                fn_kp = fit_transform_fold_num_km(
+                                    num_cache.ctx,
+                                    num_cache.query,
+                                    tr_k,
+                                    va_k,
+                                    max_clusters=int(getattr(self, "num_km_max_clusters", 32)),
+                                    sim_threshold=float(getattr(self, "num_km_sim_threshold", 0.70)),
+                                    lexical_num_tr=bf_tr_p.blocks.get("text_numeric"),
+                                    enable_anisotropy_centering=bool(
+                                        getattr(self, "num_km_enable_anisotropy_centering", True)
+                                    ),
+                                    preserve_nominal_thresholds=bool(
+                                        getattr(self, "num_km_preserve_nominal_thresholds", False)
+                                    ),
+                                    use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
+                                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                                )
+                                bf_tr_p, bf_va_p, _ = _attach_fold_num_km_to_bundles(
+                                    bf_tr_p, bf_va_p, bf_q_p, fn_kp, include_cadence=(not excl_cad)
+                                )
+                            if encounters.available and encounters.ctx:
+                                tr_h_ep = tuple(encounters.ctx[int(i)] for i in tr_k)
+                                va_h_ep = tuple(encounters.ctx[int(i)] for i in va_k)
+                                if any(h.encounters is not None for h in tr_h_ep):
+                                    if not encounters.rich and encounters.max_terms is None:
+                                        em_kp = _fit_enc_pos(tr_h_ep, mode=encounters.mode)
+                                    else:
+                                        em_kp = _fit_enc_pos(
+                                            tr_h_ep,
+                                            mode=encounters.mode,
+                                            rich=encounters.rich,
+                                            max_terms=encounters.max_terms,
+                                        )
+                                    if em_kp.names:
+                                        bf_tr_p = _with_encounters(bf_tr_p, _EncViewPos.transform(em_kp, tr_h_ep))
+                                        bf_va_p = _with_encounters(bf_va_p, _EncViewPos.transform(em_kp, va_h_ep))
+                            if mod_cache is not None and not excl_cad:
+                                tr_mod_p = tuple(mod_cache.ctx[int(i)] for i in tr_k)
+                                va_mod_p = tuple(mod_cache.ctx[int(i)] for i in va_k)
+                                mm_kp = fit_modality_presence_map(tr_mod_p)
+                                bf_tr_p = _with_modality_presence(bf_tr_p, ModalityPresenceView.transform(mm_kp, tr_mod_p))
+                                bf_va_p = _with_modality_presence(bf_va_p, ModalityPresenceView.transform(mm_kp, va_mod_p))
+                            bs_kp: dict[str, slice] = {}
+                            off_kp = 0
+                            for blk_kp in bf_tr_p.block_order:
+                                w_kp = int(bf_tr_p.blocks[blk_kp].shape[1])
+                                if w_kp > 0:
+                                    bs_kp[str(blk_kp)] = slice(off_kp, off_kp + w_kp)
+                                    off_kp += w_kp
+                            fold_x_blocks_pos[ki] = (bf_tr_p.concat(), bf_va_p.concat(), bs_kp)
+
+                        fp0_pos, fp1_pos = fit_fold_local_positivity_partitions_full(
                             study_feat,
                             cache,
                             folds,
-                            e_oof=None,
-                            encounter_support=encounters.support if self._v35_enhanced else None,
-                            encounter_support_names=enc_sup_names,
+                            encounters=encounters if self._v35_enhanced else None,
+                            prespecified_strata=ps_ctx_valid,
+                            fold_x_blocks=fold_x_blocks_pos,
+                            ov_margin=ov_margin,
                         )
-                        # Combine fold-local monotone partitions with fixed non-monotone covariate cells
-                        u0_non_uni = u0_pos & (~np.asarray(joint_diag.get("context_hit_arm0", np.zeros(n, dtype=bool)), dtype=bool))
-                        u1_non_uni = u1_pos & (~np.asarray(joint_diag.get("context_hit_arm1", np.zeros(n, dtype=bool)), dtype=bool))
-                        fp0_pos = {
-                            kf: (u0_non_uni[folds != kf] | ut, u0_non_uni[folds == kf] | uv)
-                            for kf, (ut, uv) in fp0_m.items()
-                        }
-                        fp1_pos = {
-                            kf: (u1_non_uni[folds != kf] | ut, u1_non_uni[folds == kf] | uv)
-                            for kf, (ut, uv) in fp1_m.items()
-                        }
                     bnd_reasons = all_ate_reasons if force_regime_a else ["treatment_positivity_violation"]
                     id_b_pos.update(
                         compute_stratified_identification_bounds(
@@ -17608,9 +17718,9 @@ class _OutsideInCausalPipelineBase:
                             t_norm_ctx=t_norm_ctx,
                             ev_ctx=ev_ctx,
                             horizon=rmst_H if is_rmst else None,
-                            X_ctx=X_bnd_in,
-                            unsupported_mask_arm0=u0_pos,
-                            unsupported_mask_arm1=u1_pos,
+                            X_ctx=None if fold_x_blocks_pos is not None else (Z_adj_diag_precomputed if Z_adj_diag_precomputed is not None else X_bal_ctx),
+                            unsupported_mask_arm0=None if (positivity_failed and not force_regime_a) else u0_pos,
+                            unsupported_mask_arm1=None if (positivity_failed and not force_regime_a) else u1_pos,
                             fold_partitions_arm0=fp0_pos,
                             fold_partitions_arm1=fp1_pos,
                             abstention_reasons=bnd_reasons,
@@ -17619,6 +17729,8 @@ class _OutsideInCausalPipelineBase:
                             folds=folds,
                             fold_split_seed_effective=int(seed) + 17,
                             block_slices=(Z_adj_diag_block_slices if Z_adj_diag_precomputed is not None else None),
+                            fold_x_blocks=fold_x_blocks_pos,
+                            require_explicit_fold_partitions=bool(positivity_failed and (not force_regime_a)),
                         )
                     )
                 else:
@@ -18227,6 +18339,7 @@ class _OutsideInCausalPipelineBase:
                 extra_warnings=extra_w_rel,
             )
             feas_rel_extra["point_estimate_withheld"] = False
+            feas_rel_extra["identification_bounds"] = None
             feas_rel_extra["ctx_mu0_proj"] = ctx_mu0_scaled.tolist()
             feas_rel_extra["ctx_mu1_proj"] = ctx_mu1_scaled.tolist()
             feas_rel_extra["ctx_cate_proj"] = ctx_cate_scaled.tolist()

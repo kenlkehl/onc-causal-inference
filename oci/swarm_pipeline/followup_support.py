@@ -731,12 +731,12 @@ def _fit_eval_fold_linear_candidate(
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
         )
-    in3 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=3)
+    in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
     p_in = np.full(n_tr, 0.5, dtype=np.float64)
     inner_ok = True
-    for ki in range(3):
-        tr_i = (in3 != ki) & elig_tr
-        va_i = in3 == ki
+    for ki in range(5):
+        tr_i = (in5 != ki) & elig_tr
+        va_i = in5 == ki
         if not np.any(va_i):
             continue
         if int(np.sum(tr_i)) < 4:
@@ -841,13 +841,50 @@ def _predict_bagged_gbdt(models: list[Any], X_eval: np.ndarray) -> np.ndarray:
     return (out / float(len(models))).round(10)
 
 
+def _tree_node_interval(
+    node: dict[str, Any],
+    lo_row: np.ndarray,
+    hi_row: np.ndarray,
+) -> tuple[float, float]:
+    """Exact conservative [min, max] margin reachable in a LightGBM tree over box [lo_row, hi_row]."""
+    if "leaf_value" in node:
+        v = float(node["leaf_value"])
+        return v, v
+    feat = int(node["split_feature"])
+    thr = float(node["threshold"])
+    v_lo = float(lo_row[feat])
+    v_hi = float(hi_row[feat])
+    dec = str(node.get("decision_type", "<="))
+    if dec == "<=":
+        go_left = v_lo <= thr
+        go_right = v_hi > thr
+    elif dec == "<":
+        go_left = v_lo < thr
+        go_right = v_hi >= thr
+    else:
+        go_left = True
+        go_right = True
+    if go_left and go_right:
+        ll, lh = _tree_node_interval(node["left_child"], lo_row, hi_row)
+        rl, rh = _tree_node_interval(node["right_child"], lo_row, hi_row)
+        return min(ll, rl), max(lh, rh)
+    if go_left:
+        return _tree_node_interval(node["left_child"], lo_row, hi_row)
+    return _tree_node_interval(node["right_child"], lo_row, hi_row)
+
+
 def _bracket_gbdt_queries(
     models: list[Any],
     F_q: np.ndarray,
     F_q_lo: np.ndarray,
     F_q_hi: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Query sensitivity bracketing over unknown coordinates with exact batch independence."""
+    """Exact reachable tree-leaf interval bracketing over [F_q_lo, F_q_hi] (Audit #2a P0-01).
+
+    Guarantees a mathematically valid conservative enclosure of EVERY point in the box
+    (including interior nonmonotone peaks such as 1{0.2 < x < 0.8} on [-1, 1]) with exact
+    0.0 query-batch independence.
+    """
     n_q = len(F_q)
     if n_q == 0:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
@@ -855,37 +892,30 @@ def _bracket_gbdt_queries(
     p_lo = base.copy()
     p_hi = base.copy()
     spread = F_q_hi - F_q_lo
-    for qi in range(n_q):
-        unc = np.flatnonzero(spread[qi] > 1e-12)
-        if len(unc) == 0:
-            continue
-        if len(unc) <= 5:
-            n_c = 1 << len(unc)
-            grid = np.repeat(F_q[qi : qi + 1], n_c, axis=0)
-            for b_idx, col_j in enumerate(unc):
-                bits = ((np.arange(n_c) >> b_idx) & 1).astype(bool)
-                grid[:, col_j] = np.where(bits, F_q_hi[qi, col_j], F_q_lo[qi, col_j])
-        else:
-            top4 = unc[np.argsort(-spread[qi, unc], kind="stable")[:4]]
-            rest = np.asarray([c for c in unc if c not in set(top4.tolist())], dtype=np.int64)
-            rows_list: list[np.ndarray] = []
-            for rest_hi in (False, True):
-                sub = np.repeat(F_q[qi : qi + 1], 16, axis=0)
-                sub[:, rest] = F_q_hi[qi, rest] if rest_hi else F_q_lo[qi, rest]
-                for b_idx, col_j in enumerate(top4):
-                    bits = ((np.arange(16) >> b_idx) & 1).astype(bool)
-                    sub[:, col_j] = np.where(bits, F_q_hi[qi, col_j], F_q_lo[qi, col_j])
-                rows_list.append(sub)
-            for col_j in unc:
-                r_lo = F_q[qi].copy()
-                r_hi = F_q[qi].copy()
-                r_lo[col_j] = F_q_lo[qi, col_j]
-                r_hi[col_j] = F_q_hi[qi, col_j]
-                rows_list.append(np.vstack((r_lo, r_hi)))
-            grid = np.vstack(rows_list)
-        probs = _predict_bagged_gbdt(models, grid)
-        p_lo[qi] = min(float(p_lo[qi]), float(probs.min()))
-        p_hi[qi] = max(float(p_hi[qi]), float(probs.max()))
+    unc_rows = np.flatnonzero(np.any(spread > 1e-12, axis=1))
+    if unc_rows.size == 0:
+        return p_lo.round(10), p_hi.round(10)
+    model_trees = [
+        [t_info["tree_structure"] for t_info in clf.booster_.dump_model()["tree_info"]]
+        for clf in models
+    ]
+    n_models = float(len(models))
+    for qi in unc_rows.tolist():
+        lo_r = np.minimum(F_q_lo[qi], F_q[qi])
+        hi_r = np.maximum(F_q_hi[qi], F_q[qi])
+        sum_p_lo = 0.0
+        sum_p_hi = 0.0
+        for trees in model_trees:
+            m_lo = 0.0
+            m_hi = 0.0
+            for root in trees:
+                t_lo, t_hi = _tree_node_interval(root, lo_r, hi_r)
+                m_lo += t_lo
+                m_hi += t_hi
+            sum_p_lo += float(expit(m_lo))
+            sum_p_hi += float(expit(m_hi))
+        p_lo[qi] = min(float(base[qi]), sum_p_lo / n_models)
+        p_hi[qi] = max(float(base[qi]), sum_p_hi / n_models)
     return p_lo.round(10), p_hi.round(10)
 
 
@@ -1245,6 +1275,339 @@ def _evaluate_fold_local_family(
     return summary, group, oof_score, q_possible, q_definite, fold_parts, group_oof
 
 
+def _inner_visit_p_from_oof(
+    in_folds: np.ndarray,
+    p_in: np.ndarray,
+    cut_in: float,
+    recent_tr: np.ndarray,
+    observed_tr: np.ndarray,
+    n_inner: int = 5,
+) -> float:
+    """Strictly training-internal visit-enrichment p-value across inner folds (ZERO D_k contact)."""
+    elig = recent_tr | observed_tr
+    tails: list[float] = []
+    for ki in range(n_inner):
+        va_i = (in_folds == ki) & elig
+        if not np.any(va_i):
+            tails.append(1.0)
+            continue
+        s = p_in[va_i]
+        inside = s >= float(cut_in)
+        losses = recent_tr[va_i]
+        if not inside.any() or inside.all() or not losses.any() or losses.all():
+            tails.append(1.0)
+            continue
+        p = hypergeom.sf(
+            int((inside & losses).sum()) - 1,
+            int(va_i.sum()),
+            int(losses.sum()),
+            int(inside.sum()),
+        )
+        tails.append(min(1.0, float(p)))
+    req = n_inner // 2 + 1
+    return min(1.0, float(n_inner) * sorted(tails)[req - 1] / float(req))
+
+
+def _fit_fold_local_arm_partition(
+    f: _Fold,
+    a_tr: np.ndarray,
+    t_tr: np.ndarray,
+    ev_tr: np.ndarray,
+    arm: int,
+    *,
+    interaction_screen: bool = True,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Select winning (family, landmark, cutoff) & partition STRICTLY inside D_{-k} (Audit #2a P0-01).
+
+    Receives ONLY training rows f.train (a_tr, t_tr, ev_tr, f.x_train, f.blocks) and
+    transforms f.x_valid strictly using the D_{-k}-fitted model and cutoff. Arbitrary
+    changes to validation treatment, censoring, or event outcomes leave every selected
+    family, landmark, cutoff, fitted model, and training partition bit-identical.
+    """
+    n_tr = len(f.train)
+    n_va = len(f.valid)
+    z_tr = np.zeros(n_tr, dtype=bool)
+    z_va = np.zeros(n_va, dtype=bool)
+    meta_none: dict[str, Any] = {"selected_family": None, "selected_landmark": None, "cut": None, "withhold": False}
+    if n_tr < 20 or f.x_train.shape[1] == 0:
+        return z_tr, z_va, meta_none
+
+    t_c = np.clip(np.asarray(t_tr, dtype=np.float64), 0.0, 1.0)
+    t_c[t_c >= 1.0 - 1e-12] = 1.0
+    ev_c = np.asarray(ev_tr, dtype=np.int8)
+    ma_tr = np.asarray(a_tr, dtype=np.int64) == int(arm)
+    cens_tr = (ev_c == 0) & (t_c < 1.0)
+    min_cnt_tr = max(8, int(round(_MIN_COUNT * 0.8)))
+    if int(np.sum(cens_tr & ma_tr)) < min_cnt_tr or not np.any(ma_tr):
+        return z_tr, z_va, meta_none
+
+    tied_tr = bool(np.any(np.diff(np.sort(t_c[cens_tr])) <= 1e-12))
+    fam_size = _INTERACTION_MULTIPLICITY if interaction_screen else _MULTIPLICITY
+    fams = ("linear", "block_index_gbdt2") if interaction_screen else ("linear",)
+    d_tot = f.x_train.shape[1]
+
+    best_corrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
+    best_uncorrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
+
+    for fraction in _LANDMARKS:
+        v = fraction + 1e-12
+        w_tr = ma_tr & (t_c <= v) & cens_tr
+        o_tr = ma_tr & (t_c > v)
+        if min(int(w_tr.sum()), int(o_tr.sum())) < min_cnt_tr:
+            continue
+        elig_tr = w_tr | o_tr
+        start = fraction - _VISIT_WINDOW
+        recent_tr: np.ndarray | None = None
+        if tied_tr:
+            recent_tr = w_tr if start <= 0 else (w_tr & (t_c > start + 1e-12))
+            if int(recent_tr.sum()) < min_cnt_tr:
+                continue
+
+        in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
+        lin_had_cand = False
+        for fam_idx, fam_name in enumerate(fams):
+            if (
+                fam_name == "block_index_gbdt2"
+                and (not tied_tr)
+                and (fraction not in _CONTINUOUS_GBDT_LANDMARKS)
+                and (not lin_had_cand)
+            ):
+                continue
+            p_in = np.full(n_tr, 0.5, dtype=np.float64)
+            inner_ok = True
+            if fam_name == "linear":
+                for ki in range(5):
+                    tr_i = (in5 != ki) & elig_tr
+                    va_i = in5 == ki
+                    if not np.any(va_i):
+                        continue
+                    if int(np.sum(tr_i)) < 4:
+                        inner_ok = False
+                        break
+                    if d_tot > 128:
+                        sel_i, _ = _screen_block_cols(f.x_train, tr_i, w_tr, 128)
+                    else:
+                        sel_i = np.arange(d_tot, dtype=np.int64)
+                    lam_i = max(1.0, float(len(sel_i)) / 20.0)
+                    try:
+                        b_in = _ridge_penalized(f.x_train[tr_i][:, sel_i], w_tr[tr_i], lam_i)
+                    except _Nonconvergence:
+                        inner_ok = False
+                        break
+                    p_in[va_i] = expit(
+                        np.einsum("ij,j->i", f.x_train[va_i][:, sel_i], b_in[1:], optimize=False) + b_in[0]
+                    ).round(10)
+                frac_cap = 0.05
+            else:
+                if not f.blocks or int(np.sum(elig_tr)) < 16:
+                    continue
+                for ki in range(5):
+                    tr_i = (in5 != ki) & elig_tr
+                    va_i = in5 == ki
+                    if not np.any(va_i):
+                        continue
+                    y_i = w_tr[tr_i].astype(np.int32)
+                    if len(y_i) < 12:
+                        inner_ok = False
+                        break
+                    n_pos_i = int(np.sum(y_i))
+                    if n_pos_i < 2 or (len(y_i) - n_pos_i) < 2:
+                        p_in[va_i] = float(n_pos_i) / float(len(y_i))
+                        continue
+                    Z_tr_i, [Z_va_i], _, _ = _build_block_index_matrices(
+                        f, tr_i, w_tr, [f.x_train[va_i]], eval_query_brackets=False
+                    )
+                    if Z_tr_i.shape[1] == 0:
+                        inner_ok = False
+                        break
+                    models_i = _fit_bagged_depth2_gbdt(
+                        Z_tr_i, y_i, seeds=(_GBDT_BAG_SEEDS[0],), n_estimators=55
+                    )
+                    p_in[va_i] = _predict_bagged_gbdt(models_i, Z_va_i)
+                frac_cap = 0.06
+
+            if not inner_ok:
+                continue
+            cut_in = _core(p_in, w_tr, o_tr, frac_cap=frac_cap)
+            if cut_in is None:
+                continue
+            if fam_name == "linear":
+                lin_had_cand = True
+            grp_in = p_in >= float(cut_in)
+            cell_in = grp_in & ma_tr
+            if int(np.sum(w_tr & grp_in)) < min_cnt_tr or not np.any(cell_in):
+                continue
+            mass_in = float(grp_in.mean())
+            if tied_tr:
+                assert recent_tr is not None
+                n_rec_in = int((recent_tr & grp_in).sum())
+                imp_rec = mass_in * float(np.mean(recent_tr[cell_in] * (1.0 - t_c[cell_in])))
+                if n_rec_in < min_cnt_tr or imp_rec < _MIN_IMPACT:
+                    continue
+                raw_in = _inner_visit_p_from_oof(in5, p_in, float(cut_in), recent_tr, o_tr, n_inner=5)
+            else:
+                raw_in = _timing_p(t_c[grp_in & w_tr], v)
+            p_adj_in = min(1.0, float(fam_size) * float(raw_in))
+            g_in = km_censor_survival_at(t_c[cell_in], ev_c[cell_in], fraction)
+            width_in = float(np.mean(cens_tr[cell_in] * (1.0 - t_c[cell_in])))
+            if p_adj_in >= _ALPHA or g_in >= _G_FLOOR or (mass_in * width_in) < _MIN_IMPACT:
+                continue
+
+            int_cut = float(np.median(p_in[grp_in & elig_tr]))
+            interior_in = cell_in & (p_in >= int_cut)
+            rem_in = interior_in & o_tr
+            res_in = rem_in & ((ev_c == 1) | (t_c >= 1.0 - 1e-12))
+            g_end_in = km_censor_survival_at(t_c[interior_in], ev_c[interior_in], 1.0)
+            withhold_in = bool(rem_in.sum() <= 1 and not res_in.any() and g_end_in == 0.0)
+            cand_key = (p_adj_in, fraction, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
+            if withhold_in:
+                if best_corrob is None or cand_key[:3] < best_corrob[:3]:
+                    best_corrob = cand_key
+            else:
+                if best_uncorrob is None or cand_key[:3] < best_uncorrob[:3]:
+                    best_uncorrob = cand_key
+
+    chosen = best_corrob if best_corrob is not None else best_uncorrob
+    if chosen is None:
+        return z_tr, z_va, meta_none
+
+    _, win_frac, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
+    if win_fam == "linear":
+        if d_tot > 128:
+            sel, _ = _screen_block_cols(f.x_train, win_elig_tr, win_w_tr, 128)
+        else:
+            sel = np.arange(d_tot, dtype=np.int64)
+        lam = max(1.0, float(len(sel)) / 20.0)
+        try:
+            b_full = _ridge_penalized(f.x_train[win_elig_tr][:, sel], win_w_tr[win_elig_tr], lam)
+        except _Nonconvergence:
+            return z_tr, z_va, meta_none
+        p_tr_w = expit(np.einsum("ij,j->i", f.x_train[:, sel], b_full[1:], optimize=False) + b_full[0]).round(10)
+        p_va_w = expit(np.einsum("ij,j->i", f.x_valid[:, sel], b_full[1:], optimize=False) + b_full[0]).round(10)
+    else:
+        Z_fit, [Z_tr_all, Z_va], _, _ = _build_block_index_matrices(
+            f, win_elig_tr, win_w_tr, [f.x_train, f.x_valid], eval_query_brackets=False
+        )
+        if Z_fit.shape[1] == 0:
+            return z_tr, z_va, meta_none
+        models_full = _fit_bagged_depth2_gbdt(Z_fit, win_w_tr[win_elig_tr].astype(np.int32), n_estimators=55)
+        p_tr_w = _predict_bagged_gbdt(models_full, Z_tr_all)
+        p_va_w = _predict_bagged_gbdt(models_full, Z_va)
+
+    u_tr_out = (p_tr_w >= float(win_cut)).astype(bool)
+    u_va_out = (p_va_w >= float(win_cut)).astype(bool)
+    return u_tr_out, u_va_out, {
+        "selected_family": win_fam,
+        "selected_landmark": float(win_frac),
+        "cut": float(win_cut),
+        "withhold": bool(best_corrob is not None),
+    }
+
+
+def fit_fold_local_followup_partitions(
+    study: FactualStudy,
+    a: np.ndarray,
+    t_norm: np.ndarray,
+    event: np.ndarray,
+    *,
+    folds: np.ndarray,
+    encounter_mode: EncounterMode = "off",
+    encounter_rich: bool = False,
+    interaction_screen: bool = True,
+    prespecified_strata: np.ndarray | None = None,
+    g_min_threshold: float = 0.03,
+    min_at_risk_h: int = 5,
+) -> tuple[
+    dict[int, tuple[np.ndarray, np.ndarray]],
+    dict[int, tuple[np.ndarray, np.ndarray]],
+    dict[int, list[tuple[np.ndarray, np.ndarray]]],
+    dict[int, list[tuple[np.ndarray, np.ndarray]]],
+]:
+    """Build strictly D_{-k}-only RMST support partitions & withdrawal leaves for BOTH arms (P0-01).
+
+    For each outer fold k independently, determines marginal support, prespecified-stratum
+    support, and learned follow-up wall partitions (family, landmark, cutoff, model) using
+    STRICTLY rows in D_{-k} = (folds != k). Zero validation-fold treatment, outcome, or
+    censoring contact!
+    """
+    a_all = np.asarray(a, dtype=np.int64).reshape(-1)
+    t_all = np.clip(np.asarray(t_norm, dtype=np.float64).reshape(-1), 0.0, 1.0)
+    t_all[t_all >= 1.0 - 1e-12] = 1.0
+    ev_all = np.asarray(event, dtype=np.int8).reshape(-1)
+    data = _make_folds(
+        study,
+        folds,
+        encounter_mode=encounter_mode,
+        encounter_rich=encounter_rich,
+        include_multimodal=interaction_screen,
+    )
+    fp_by_arm: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = {0: {}, 1: {}}
+    wl_by_arm: dict[int, dict[int, list[tuple[np.ndarray, np.ndarray]]]] = {0: {}, 1: {}}
+    ps_arr = None if prespecified_strata is None else np.asarray([str(v) for v in prespecified_strata], dtype=object)
+
+    for f in data:
+        k_id = int(folds[f.valid[0]])
+        a_tr = a_all[f.train]
+        t_tr = t_all[f.train]
+        ev_tr = ev_all[f.train]
+        n_tr = len(f.train)
+        n_va = len(f.valid)
+        for arm in (0, 1):
+            ma_tr = a_tr == arm
+            # 1. Strictly D_{-k}-only marginal RMST support check
+            if int(np.sum(ma_tr)) < min_at_risk_h:
+                fp_by_arm[arm][k_id] = (np.ones(n_tr, dtype=bool), np.ones(n_va, dtype=bool))
+                wl_by_arm[arm][k_id] = []
+                continue
+            t_a = t_tr[ma_tr]
+            ev_a = ev_tr[ma_tr]
+            has_c = bool(np.any((ev_a == 0) & (t_a < 1.0 - 1e-12)))
+            g_m = float(km_censor_survival_at(t_a, ev_a, 1.0))
+            n_rk = int(np.sum(t_a >= 1.0 - 1e-12))
+            if has_c and (g_m < g_min_threshold or n_rk < min_at_risk_h):
+                fp_by_arm[arm][k_id] = (np.ones(n_tr, dtype=bool), np.ones(n_va, dtype=bool))
+                wl_by_arm[arm][k_id] = []
+                continue
+
+            leaves_k: list[tuple[np.ndarray, np.ndarray]] = []
+            u_tr_tot = np.zeros(n_tr, dtype=bool)
+            u_va_tot = np.zeros(n_va, dtype=bool)
+
+            # 2. Strictly D_{-k}-only prespecified-stratum RMST support check
+            if ps_arr is not None:
+                ps_tr = ps_arr[f.train]
+                ps_va = ps_arr[f.valid]
+                for sv in sorted(set(ps_tr.tolist())):
+                    m_tr_s = ps_tr == sv
+                    m_tr_sa = m_tr_s & ma_tr
+                    if int(np.sum(m_tr_sa)) < min_at_risk_h:
+                        continue
+                    ts_a = t_tr[m_tr_sa]
+                    es_a = ev_tr[m_tr_sa]
+                    hc_s = bool(np.any((es_a == 0) & (ts_a < 1.0 - 1e-12)))
+                    gs_a = float(km_censor_survival_at(ts_a, es_a, 1.0))
+                    nrs_a = int(np.sum(ts_a >= 1.0 - 1e-12))
+                    if hc_s and (gs_a < g_min_threshold or nrs_a < min_at_risk_h):
+                        m_va_s = ps_va == sv
+                        leaves_k.append((m_tr_s, m_va_s))
+                        u_tr_tot |= m_tr_s
+                        u_va_tot |= m_va_s
+
+            # 3. Strictly D_{-k}-only learned follow-up support partition
+            fu_tr, fu_va, _ = _fit_fold_local_arm_partition(
+                f, a_tr, t_tr, ev_tr, arm, interaction_screen=interaction_screen
+            )
+            if bool(np.any(fu_tr)):
+                leaves_k.append((fu_tr, fu_va))
+                u_tr_tot |= fu_tr
+                u_va_tot |= fu_va
+
+            fp_by_arm[arm][k_id] = (u_tr_tot, u_va_tot)
+            wl_by_arm[arm][k_id] = leaves_k
+
+    return fp_by_arm[0], fp_by_arm[1], wl_by_arm[0], wl_by_arm[1]
+
+
 def screen_followup_support(
     study: FactualStudy,
     a: np.ndarray,
@@ -1255,6 +1618,7 @@ def screen_followup_support(
     encounter_mode: EncounterMode = "off",
     encounter_rich: bool = False,
     interaction_screen: bool = False,
+    compute_fold_partitions: bool = True,
 ) -> FollowupScreen:
     """Supplement the standard V3.5 checks. Use only validated RMST inputs."""
     if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
@@ -1579,9 +1943,28 @@ def screen_followup_support(
             "arm_joint_mass": float(cell.mean()),
         }
         result.hits.append((hit, group))
-        if direct_f_parts is not None and direct_g_oof is not None:
-            result.oof_masks[arm] = direct_g_oof
-            result.fold_partitions[arm] = direct_f_parts
+        if not compute_fold_partitions:
+            continue
+        if interaction_screen:
+            # Audit #2a P0-01: export strictly D_{-k}-local fold partitions (winning family,
+            # landmark, cutoff, and corroboration selected independently inside each f.train,
+            # with ZERO contact with f.valid treatment, censoring, or event outcomes!).
+            f_parts_loc: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            g_oof_loc = np.zeros(len(t), dtype=bool)
+            for f_k in data:
+                k_id = int(folds[f_k.valid[0]])
+                ut_k, uv_k, _ = _fit_fold_local_arm_partition(
+                    f_k,
+                    a[f_k.train],
+                    t[f_k.train],
+                    event[f_k.train],
+                    arm,
+                    interaction_screen=True,
+                )
+                f_parts_loc[k_id] = (ut_k, uv_k)
+                g_oof_loc[f_k.valid] = uv_k
+            result.oof_masks[arm] = g_oof_loc
+            result.fold_partitions[arm] = f_parts_loc
         else:
             g_oof, f_parts = _oof_group_for_hit(data, folds, score_for_interior, withdrawn, observed)
             result.oof_masks[arm] = g_oof

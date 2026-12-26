@@ -66,7 +66,7 @@ def _within_arm_ess_and_leverage(w: np.ndarray) -> tuple[float, float, float]:
     pos = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
     s1 = float(np.sum(pos))
     s2 = float(np.sum(pos * pos))
-    if s1 <= 1e-12 or s2 <= 1e-24:
+    if s1 <= 1e-12 or s2 <= 0.0:
         return 0.0, 0.0, 1.0
     ess = min(float(n_a), (s1 * s1) / s2)
     l_max = float(np.max(pos)) / s1
@@ -790,8 +790,8 @@ def evaluate_postfit_ate_feasibility(
 
     ess0, ess_r0, lmax0 = _within_arm_ess_and_leverage(al0[m0])
     ess1, ess_r1, lmax1 = _within_arm_ess_and_leverage(al1[m1])
-    ess_ipw0, ess_ipw_r0, _ = _within_arm_ess_and_leverage(w_ipw0[m0])
-    ess_ipw1, ess_ipw_r1, _ = _within_arm_ess_and_leverage(w_ipw1[m1])
+    ess_ipw0, ess_ipw_r0, lmax_ipw0 = _within_arm_ess_and_leverage(w_ipw0[m0])
+    ess_ipw1, ess_ipw_r1, lmax_ipw1 = _within_arm_ess_and_leverage(w_ipw1[m1])
 
     if e_oof_raw is not None and np.all(np.isfinite(e_oof_raw)):
         er = np.clip(np.asarray(e_oof_raw, dtype=np.float64), 1e-4, 1.0 - 1e-4)
@@ -964,20 +964,24 @@ def evaluate_postfit_ate_feasibility(
         "wide_screen_reduced": bool(wide_screen_reduced),
         "global_treat_p": _finite_or_none(p_treat),
         "global_shared_conf_p": _finite_or_none(p_shared),
-        "ess_arm0": _finite_or_none(ess0),
-        "ess_arm1": _finite_or_none(ess1),
-        "ess_ratio_arm0": _finite_or_none(ess_r0),
-        "ess_ratio_arm1": _finite_or_none(ess_r1),
+        "ess_arm0": _finite_or_none(ess_ipw0),
+        "ess_arm1": _finite_or_none(ess_ipw1),
+        "ess_ratio_arm0": _finite_or_none(ess_ipw_r0),
+        "ess_ratio_arm1": _finite_or_none(ess_ipw_r1),
+        "ess_riesz_arm0": _finite_or_none(ess0),
+        "ess_riesz_arm1": _finite_or_none(ess1),
+        "ess_riesz_ratio_arm0": _finite_or_none(ess_r0),
+        "ess_riesz_ratio_arm1": _finite_or_none(ess_r1),
         "ess_raw_arm0": _finite_or_none(ess_raw0),
         "ess_raw_arm1": _finite_or_none(ess_raw1),
         "ess_raw_loo1_arm0": _finite_or_none(ess_raw_loo0),
         "ess_raw_loo1_arm1": _finite_or_none(ess_raw_loo1),
         "ess_raw_loo1_ratio_arm0": _finite_or_none(ess_raw_loo_r0),
         "ess_raw_loo1_ratio_arm1": _finite_or_none(ess_raw_loo_r1),
-        "ess_rmst_arm0": _finite_or_none(ess_rmst0),
-        "ess_rmst_arm1": _finite_or_none(ess_rmst1),
-        "max_weight_share_arm0": _finite_or_none(lmax0),
-        "max_weight_share_arm1": _finite_or_none(lmax1),
+        "ess_rmst_arm0": _finite_or_none(ess_rmst_ipw0),
+        "ess_rmst_arm1": _finite_or_none(ess_rmst_ipw1),
+        "max_weight_share_arm0": _finite_or_none(lmax_ipw0),
+        "max_weight_share_arm1": _finite_or_none(lmax_ipw1),
     }
 
     reasons_u = tuple(sorted(set(reasons)))
@@ -1256,11 +1260,11 @@ def arbitrate_gate_i3_vs_i4(
         primary_reason = sorted(other_set & GLOBAL_ATE_ABSTENTION_REASONS)[0]
         force_regime_a = True
         emp_status = "operational_infeasible"
-    elif gate_i3_triggered and ((not any_u) or (not comp_healthy)):
+    elif gate_i3_triggered and ((not gate_i4_triggered) or (not any_u) or (not comp_healthy)):
         primary_reason = "collapsed_ess_infeasible"
         force_regime_a = True
         emp_status = "operational_infeasible"
-    elif gate_i4_triggered and ((not gate_i3_triggered) or comp_healthy):
+    elif gate_i4_triggered and ((not gate_i3_triggered) or (any_u and comp_healthy)):
         primary_reason = "treatment_positivity_violation"
         force_regime_a = False
         emp_status = "empirical_overlap_violation"

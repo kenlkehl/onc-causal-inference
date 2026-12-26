@@ -634,19 +634,23 @@ def fit_fold_local_positivity_partition(
     e_oof=None,
     encounter_support=None,
     encounter_support_names=None,
+    encounters=None,
     floor=0.08,
     level=0.025,
     joint_level=0.025,
     include_joint=True,
 ):
-    """Fit ONE fold-local positivity partition U_a^{(k)} strictly on D_{-k} (M1d P0-C04).
+    """Fit ONE fold-local positivity partition U_a^{(k)} strictly on D_{-k} (M1d P0-C04 / Audit #2a P0-02).
 
-    For each outer fold k, learns BOTH univariate monotone-prefix/finite-presence rules
-    (budget ``level = 0.025``) AND optional joint lexical/factor rules (total budget
-    ``joint_level = 0.025``, split across active joint families) strictly on
-    tr_k = (folds != k) — ZERO contact with va_k = (folds == k) labels or DF — and fuses
-    them deterministically per missing arm onto both tr_k and va_k.
+    For each outer fold k, performs ALL empirical min-frequency filtering, encounter
+    vocabulary/scaling fitting, univariate monotone-prefix/finite-presence rules
+    (budget ``level = 0.025``), AND optional joint lexical/factor rules (total budget
+    ``joint_level = 0.025``) strictly inside tr_k = (folds != k) — ZERO contact with
+    va_k = (folds == k) labels, outcomes, or covariate preprocessing!
     """
+    from collections import Counter
+
+    from .encounter_features import fit_encounter_features
     from .phrase_factors import fit_sentence_factors, sentence_set
 
     n = study.n_ctx
@@ -654,9 +658,15 @@ def fit_fold_local_positivity_partition(
     fp0 = {}
     fp1 = {}
 
-    # Assemble raw context axis columns once (pure covariates, zero treatment contact)
-    raw_enc = []
-    if encounter_support is not None:
+    # Fixed study-level manual columns (no empirical min-frequency or vocabulary selection!)
+    raw_manual = []
+    if study.X_manual_ctx is not None:
+        for j in range(study.d_manual):
+            raw_manual.append(("manual", np.asarray(study.X_manual_ctx[:, j], dtype=float)))
+
+    # Fallback static encounter columns ONLY if caller did not pass EncounterSplits
+    raw_enc_fallback = []
+    if encounters is None and encounter_support is not None:
         enc_ctx = encounter_support[0]
         if enc_ctx is not None and enc_ctx.ndim == 2 and enc_ctx.shape[1] > 0:
             for j in range(enc_ctx.shape[1]):
@@ -666,25 +676,7 @@ def fit_fold_local_positivity_partition(
                     and _EXCLUDED_ENC_AXIS_RE.search(str(encounter_support_names[j])) is not None
                 ):
                     continue
-                raw_enc.append(("encounter", np.asarray(enc_ctx[:, j], dtype=float)))
-
-    raw_other = []
-    if study.X_manual_ctx is not None:
-        for j in range(study.d_manual):
-            raw_other.append(("manual", np.asarray(study.X_manual_ctx[:, j], dtype=float)))
-    if cache is not None and cache.ctx_parsed is not None:
-        from collections import Counter
-
-        for attr, idx in (("ts_val_stats", (0, 16)), ("text_num_val_stats", (0, 12))):
-            ctx_p = [getattr(p, attr) for p in cache.ctx_parsed]
-            cnt = Counter(k for row in ctx_p for k in row)
-            for name in sorted(cnt):
-                if cnt[name] < max(16, 0.05 * len(ctx_p)):
-                    continue
-                for j in idx:
-                    raw_other.append(
-                        (attr, np.array([row[name][j] if name in row else np.nan for row in ctx_p], dtype=float))
-                    )
+                raw_enc_fallback.append(("encounter", np.asarray(enc_ctx[:, j], dtype=float)))
 
     csr_all = cache.ctx_csr.all_log_tf.tocsr() if (include_joint and cache is not None and cache.ctx_csr is not None) else None
     hist_sets = (
@@ -712,10 +704,49 @@ def fit_fold_local_positivity_partition(
         e_tr = None if e_oof is None else np.asarray(e_oof[tr_idx], dtype=float)
         a_tr = a_all[tr_idx]
 
+        # Strictly D_{-k}-only encounter vocabulary & support_values fitting (P0-02)
+        enc_pair = []
+        if encounters is not None and getattr(encounters, "available", False) and getattr(encounters, "ctx", ()):
+            tr_h_enc = tuple(encounters.ctx[int(i)] for i in tr_idx)
+            va_h_enc = tuple(encounters.ctx[int(i)] for i in va_idx)
+            if any(h.encounters is not None for h in tr_h_enc):
+                if not encounters.rich and encounters.max_terms is None:
+                    enc_mod = fit_encounter_features(tr_h_enc, mode=encounters.mode)
+                else:
+                    enc_mod = fit_encounter_features(
+                        tr_h_enc, mode=encounters.mode, rich=encounters.rich, max_terms=encounters.max_terms
+                    )
+                if enc_mod.names:
+                    ev_tr = enc_mod.support_values(tr_h_enc)
+                    ev_va = enc_mod.support_values(va_h_enc)
+                    for j, nm_e in enumerate(enc_mod.names):
+                        if _EXCLUDED_ENC_AXIS_RE.search(str(nm_e)) is not None:
+                            continue
+                        enc_pair.append(("encounter", np.asarray(ev_tr[:, j], dtype=float), np.asarray(ev_va[:, j], dtype=float)))
+        elif raw_enc_fallback:
+            enc_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_enc_fallback]
+
+        # Strictly D_{-k}-only min-frequency filtering for ts_val_stats / text_num_val_stats (P0-02)
+        oth_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_manual]
+        if cache is not None and cache.ctx_parsed is not None:
+            for attr, idx, getter in (
+                ("ts_val_stats", (0, 16), lambda p: p.ts_val_stats),
+                ("text_num_val_stats", (0, 12), lambda p: p.text_num_val_stats),
+            ):
+                tr_p = [getter(cache.ctx_parsed[int(i)]) for i in tr_idx]
+                va_p = [getter(cache.ctx_parsed[int(i)]) for i in va_idx]
+                cnt = Counter(key for row in tr_p for key in row)
+                min_cnt = max(16, 0.05 * n_tr)
+                for name in sorted(cnt):
+                    if cnt[name] < min_cnt:
+                        continue
+                    for j in idx:
+                        xt = np.array([row[name][j] if name in row else np.nan for row in tr_p], dtype=float)
+                        xv = np.array([row[name][j] if name in row else np.nan for row in va_p], dtype=float)
+                        oth_pair.append((attr, xt, xv))
+
         # 1. Fold-local univariate monotone-prefix + finite-presence screen (alpha_uni = level)
         # Note (M2B-1): NEVER pass outer full-cohort e_oof here (would leak va_k through folds != k).
-        enc_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_enc]
-        oth_pair = [(s, col[tr_idx], col[va_idx]) for s, col in raw_other]
         p_enc = _build_dedup_univariate_axes(enc_pair, n_tr, base_min_run=base_mr) if enc_pair else []
         p_oth = _build_dedup_univariate_axes(oth_pair, n_tr, base_min_run=base_mr) if oth_pair else []
         pools = [p for p in (p_enc, p_oth) if p]
@@ -774,6 +805,279 @@ def fit_fold_local_positivity_partition(
 
         fp0[ki] = (u0_tr, u0_va)
         fp1[ki] = (u1_tr, u1_va)
+    return fp0, fp1
+
+
+def fit_fold_local_positivity_partitions_full(
+    study,
+    cache,
+    folds,
+    *,
+    encounters=None,
+    prespecified_strata=None,
+    fold_x_blocks=None,
+    ov_margin: float = 0.05,
+    floor: float = 0.08,
+    level: float = 0.025,
+    joint_level: float = 0.025,
+    include_joint: bool = True,
+):
+    """Single strictly D_{-k}-local positivity partition builder for Regime B (Audit #2a P0-02).
+
+    For EVERY outer fold k independently, fits ALL positivity-violation predicates strictly on
+    tr_k = (folds != k) and evaluates them on both tr_k and va_k (ZERO full-context treatment
+    or preprocessing leakage, and preserves predicate provenance cleanly before unioning):
+      1. Fold-local univariate monotone + joint lexical/factor rules (via ``fit_fold_local_positivity_partition``).
+      2. Fold-local treatment-empty prespecified strata.
+      3. Fold-local treatment-empty 1D/2D discrete manual cells (binomial Bonferroni screen).
+      4. Fold-local treatment-empty lexical terms (binomial Bonferroni screen on tr_k CSR).
+      5. Fold-local nested propensity & tail/quantile/clipping screens on strictly D_{-k}-fitted covariates.
+    """
+    from scipy import stats as sp_stats
+
+    from .stratified_bounds import (
+        _fit_ridge_logistic,
+        _inner_oof_propensity,
+        _prep_fold_x_from_pair,
+    )
+
+    a_all = np.asarray(study.A_ctx, dtype=np.int64).reshape(-1)
+    fp0, fp1 = fit_fold_local_positivity_partition(
+        study,
+        cache,
+        folds,
+        e_oof=None,
+        encounters=encounters,
+        floor=floor,
+        level=level,
+        joint_level=joint_level,
+        include_joint=include_joint,
+    )
+
+    ps_arr = None if prespecified_strata is None else np.asarray([str(v) for v in prespecified_strata], dtype=object)
+    X_man = None if study.X_manual_ctx is None else np.asarray(study.X_manual_ctx, dtype=np.float64)
+    csr_all = cache.ctx_csr.all_log_tf.tocsr() if (cache is not None and cache.ctx_csr is not None) else None
+
+    for k in np.unique(folds):
+        ki = int(k)
+        tr_idx = np.flatnonzero(folds != k)
+        va_idx = np.flatnonzero(folds == k)
+        n_tr = tr_idx.size
+        n_va = va_idx.size
+        u0_tr, u0_va = fp0[ki][0].copy(), fp0[ki][1].copy()
+        u1_tr, u1_va = fp1[ki][0].copy(), fp1[ki][1].copy()
+        if n_tr < 16:
+            fp0[ki] = (u0_tr, u0_va)
+            fp1[ki] = (u1_tr, u1_va)
+            continue
+        a_tr = a_all[tr_idx]
+        n1_tr_tot = int(np.sum(a_tr == 1))
+        n0_tr_tot = n_tr - n1_tr_tot
+        p1_cap = min(max(float(n1_tr_tot) / float(max(n_tr, 1)), 0.05), 0.90)
+        p0_cap = min(max(float(n0_tr_tot) / float(max(n_tr, 1)), 0.05), 0.90)
+        min_cell = max(12, math.ceil(0.03 * n_tr))
+
+        def _empty_cell_hit(cnt: int, n0_c: int, n1_c: int, n_tests: int) -> tuple[bool, bool]:
+            hit0 = False
+            hit1 = False
+            m_t = float(max(1, n_tests))
+            if n0_c == 0 and cnt >= min_cell and cnt < n_tr:
+                n1_rest = n1_tr_tot - n1_c
+                n0_rest = n0_tr_tot
+                p_cell = m_t * (p1_cap ** cnt)
+                p_fish = float(sp_stats.fisher_exact([[n1_c, 0], [n1_rest, n0_rest]], alternative="greater").pvalue)
+                if (m_t * p_fish < 1e-3 and p_cell < 1e-3) or (m_t * ((1.0 - floor) ** cnt) < 0.01):
+                    hit0 = True
+            if n1_c == 0 and cnt >= min_cell and cnt < n_tr:
+                n1_rest = n1_tr_tot
+                n0_rest = n0_tr_tot - n0_c
+                p_cell = m_t * (p0_cap ** cnt)
+                p_fish = float(sp_stats.fisher_exact([[0, n0_c], [n1_rest, n0_rest]], alternative="less").pvalue)
+                if (m_t * p_fish < 1e-3 and p_cell < 1e-3) or (m_t * ((1.0 - floor) ** cnt) < 0.01):
+                    hit1 = True
+            return hit0, hit1
+
+        # 2. Fold-local prespecified strata (strictly D_{-k}!)
+        if ps_arr is not None:
+            ps_tr = ps_arr[tr_idx]
+            ps_va = ps_arr[va_idx]
+            uniq_ps = sorted(set(ps_tr.tolist()))
+            empty_mass_ps = 0.0
+            for sv in uniq_ps:
+                mt = ps_tr == sv
+                cnt = int(np.sum(mt))
+                if cnt > 0 and (int(np.sum(a_tr[mt] == 0)) == 0 or int(np.sum(a_tr[mt] == 1)) == 0):
+                    empty_mass_ps += float(cnt) / float(n_tr)
+            if empty_mass_ps >= 0.02:
+                for sv in uniq_ps:
+                    mt = ps_tr == sv
+                    cnt = int(np.sum(mt))
+                    if cnt <= 0:
+                        continue
+                    if int(np.sum(a_tr[mt] == 0)) == 0:
+                        u0_tr |= mt
+                        u0_va |= (ps_va == sv)
+                    if int(np.sum(a_tr[mt] == 1)) == 0:
+                        u1_tr |= mt
+                        u1_va |= (ps_va == sv)
+
+        # 3. Fold-local 1D/2D discrete manual cells (strictly D_{-k}!)
+        if X_man is not None and X_man.ndim == 2 and X_man.shape[1] > 0:
+            X_tr_m = X_man[tr_idx]
+            X_va_m = X_man[va_idx]
+            disc_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
+            for j in range(X_tr_m.shape[1]):
+                col_t = X_tr_m[:, j]
+                fin_t = np.isfinite(col_t)
+                if int(np.sum(fin_t)) < min_cell:
+                    continue
+                vals_t = col_t[fin_t]
+                cmin, cmax = float(np.min(vals_t)), float(np.max(vals_t))
+                span = cmax - cmin
+                if span <= 1e-12:
+                    continue
+                norm_t = np.where(fin_t, np.round((col_t - cmin) / span, 6), np.nan)
+                u_lvls = np.unique(norm_t[fin_t])
+                if 2 <= len(u_lvls) <= 8:
+                    col_v = X_va_m[:, j]
+                    fin_v = np.isfinite(col_v)
+                    norm_v = np.where(fin_v, np.round((col_v - cmin) / span, 6), np.nan)
+                    disc_cols.append((j, norm_t, norm_v))
+            if disc_cols:
+                cands_1d: list[tuple[np.ndarray, np.ndarray]] = []
+                for _, nt, nv in disc_cols:
+                    for lv in np.unique(nt[np.isfinite(nt)]):
+                        mt = np.isfinite(nt) & (nt == lv)
+                        if int(np.sum(mt)) >= min_cell:
+                            cands_1d.append((mt, np.isfinite(nv) & (nv == lv)))
+                m_1d = max(1, 2 * len(cands_1d))
+                for mt, mv in cands_1d:
+                    cnt = int(np.sum(mt))
+                    n0_c = int(np.sum(a_tr[mt] == 0))
+                    h0, h1 = _empty_cell_hit(cnt, n0_c, cnt - n0_c, m_1d)
+                    if h0:
+                        u0_tr |= mt
+                        u0_va |= mv
+                    if h1:
+                        u1_tr |= mt
+                        u1_va |= mv
+                if len(disc_cols) >= 2:
+                    dc_top = disc_cols[:16]
+                    cands_2d: list[tuple[np.ndarray, np.ndarray]] = []
+                    for i1 in range(len(dc_top)):
+                        _, nt1, nv1 = dc_top[i1]
+                        l1s = np.unique(nt1[np.isfinite(nt1)])
+                        for i2 in range(i1 + 1, len(dc_top)):
+                            _, nt2, nv2 = dc_top[i2]
+                            l2s = np.unique(nt2[np.isfinite(nt2)])
+                            for lv1 in l1s:
+                                m1t = np.isfinite(nt1) & (nt1 == lv1)
+                                if int(np.sum(m1t)) < min_cell:
+                                    continue
+                                m1v = np.isfinite(nv1) & (nv1 == lv1)
+                                for lv2 in l2s:
+                                    mt = m1t & np.isfinite(nt2) & (nt2 == lv2)
+                                    if int(np.sum(mt)) >= min_cell:
+                                        cands_2d.append((mt, m1v & np.isfinite(nv2) & (nv2 == lv2)))
+                    m_2d = max(1, 2 * len(cands_2d))
+                    for mt, mv in cands_2d:
+                        cnt = int(np.sum(mt))
+                        n0_c = int(np.sum(a_tr[mt] == 0))
+                        h0, h1 = _empty_cell_hit(cnt, n0_c, cnt - n0_c, m_2d)
+                        if h0:
+                            u0_tr |= mt
+                            u0_va |= mv
+                        if h1:
+                            u1_tr |= mt
+                            u1_va |= mv
+
+        # 4. Fold-local treatment-empty lexical terms (strictly D_{-k}!)
+        if csr_all is not None and csr_all.shape[1] > 0:
+            c_tr = csr_all[tr_idx].tocsc()
+            c_va = csr_all[va_idx].tocsc()
+            nnz_tr = np.diff(c_tr.indptr)
+            cand_j = np.flatnonzero(nnz_tr >= min_cell)
+            m_lex = max(1, 2 * int(cand_j.size))
+            for jt in cand_j.tolist():
+                rows_j = c_tr.indices[c_tr.indptr[jt] : c_tr.indptr[jt + 1]]
+                cnt = int(rows_j.size)
+                n0_c = int(np.sum(a_tr[rows_j] == 0))
+                h0, h1 = _empty_cell_hit(cnt, n0_c, cnt - n0_c, m_lex)
+                if h0:
+                    u0_tr[rows_j] = True
+                    v_rows = c_va.indices[c_va.indptr[jt] : c_va.indptr[jt + 1]]
+                    if v_rows.size > 0:
+                        u0_va[v_rows] = True
+                if h1:
+                    u1_tr[rows_j] = True
+                    v_rows = c_va.indices[c_va.indptr[jt] : c_va.indptr[jt + 1]]
+                    if v_rows.size > 0:
+                        u1_va[v_rows] = True
+
+        # 5. Fold-local nested propensity & tail/quantile/clipping screens on strictly D_{-k}-fitted covariates
+        if fold_x_blocks is not None and ki in fold_x_blocks:
+            X_tr_f, X_va_f, bs_f = fold_x_blocks[ki]
+            Zt_p, Zv_p = _prep_fold_x_from_pair(X_tr_f, X_va_f, block_slices=bs_f)
+            if Zt_p.shape[1] > 0 and int(np.sum(a_tr == 0)) >= 5 and int(np.sum(a_tr == 1)) >= 5:
+                e_tr_in = np.clip(_inner_oof_propensity(Zt_p, (a_tr == 1).astype(np.float64), l2=3.0), 1e-4, 1.0 - 1e-4)
+                e_tr_full = np.clip(_fit_ridge_logistic(Zt_p, (a_tr == 1).astype(np.float64), Zt_p, l2=3.0), 1e-4, 1.0 - 1e-4)
+                e_va_full = np.clip(_fit_ridge_logistic(Zt_p, (a_tr == 1).astype(np.float64), Zv_p, l2=3.0), 1e-4, 1.0 - 1e-4) if n_va > 0 else np.zeros(0, dtype=np.float64)
+
+                # Quantile tail zero-arm screen strictly on inner-OOF e_tr_in -> threshold applied via tr-fitted model
+                e_q_grid = (0.04, 0.06, 0.08, 0.12, 0.16, 0.20)
+                m_eq = 2 * len(e_q_grid)
+                for q_p in e_q_grid:
+                    thr_hi = float(np.quantile(e_tr_in, 1.0 - q_p))
+                    m_hi = e_tr_in >= thr_hi - 1e-12
+                    n_hi = int(np.sum(m_hi))
+                    if (
+                        n_hi >= 15
+                        and n_hi < n_tr
+                        and (float(n_hi) / float(n_tr)) >= 0.03
+                        and int(np.sum(a_tr[m_hi] == 0)) == 0
+                        and float(np.mean(e_tr_in[m_hi])) >= 0.85
+                        and (float(m_eq) * ((1.0 - 0.05) ** n_hi) < 0.01)
+                    ):
+                        u0_tr |= e_tr_full >= thr_hi - 1e-12
+                        u0_va |= e_va_full >= thr_hi - 1e-12
+                        break
+                for q_p in e_q_grid:
+                    thr_lo = float(np.quantile(e_tr_in, q_p))
+                    m_lo = e_tr_in <= thr_lo + 1e-12
+                    n_lo = int(np.sum(m_lo))
+                    if (
+                        n_lo >= 15
+                        and n_lo < n_tr
+                        and (float(n_lo) / float(n_tr)) >= 0.03
+                        and int(np.sum(a_tr[m_lo] == 1)) == 0
+                        and float(np.mean(e_tr_in[m_lo])) <= 0.15
+                        and (float(m_eq) * ((1.0 - 0.05) ** n_lo) < 0.01)
+                    ):
+                        u1_tr |= e_tr_full <= thr_lo + 1e-12
+                        u1_va |= e_va_full <= thr_lo + 1e-12
+                        break
+
+                # Clipped-tail / severe overlap collapse strictly on inner-OOF e_tr_in
+                at_lo_in = e_tr_in <= ov_margin
+                at_hi_in = e_tr_in >= 1.0 - ov_margin
+                n_lo_c = int(np.sum(at_lo_in))
+                n_hi_c = int(np.sum(at_hi_in))
+                if n_lo_c >= 12 and int(np.sum(a_tr[at_lo_in] == 1)) == 0:
+                    u1_tr |= e_tr_full <= ov_margin
+                    u1_va |= e_va_full <= ov_margin
+                if n_hi_c >= 12 and int(np.sum(a_tr[at_hi_in] == 0)) == 0:
+                    u0_tr |= e_tr_full >= 1.0 - ov_margin
+                    u0_va |= e_va_full >= 1.0 - ov_margin
+                ov_m_in = float(np.mean((e_tr_in > ov_margin) & (e_tr_in < 1.0 - ov_margin)))
+                if ov_m_in < 0.50:
+                    u1_tr |= e_tr_full <= ov_margin
+                    u1_va |= e_va_full <= ov_margin
+                    u0_tr |= e_tr_full >= 1.0 - ov_margin
+                    u0_va |= e_va_full >= 1.0 - ov_margin
+
+        fp0[ki] = (u0_tr, u0_va)
+        fp1[ki] = (u1_tr, u1_va)
+
     return fp0, fp1
 
 

@@ -1918,6 +1918,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "abstained": False,
         "point_estimate_withheld": False,
         "abstention_reason": None,
+        "identification_bounds": None,
         "selected_alpha": 0.0,
         "ctx_mu0_proj": [0.2, 0.3, 0.4, 0.5, 0.2, 0.3],
         "ctx_mu1_proj": [0.3, 0.4, 0.5, 0.6, 0.3, 0.4],
@@ -2292,18 +2293,40 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         _mk_s1(bad_reg_c_ua).validate(n_q, "binary", n_ctx=n_ctx)
 
     # M1j P1-D09: Regime C Stage-0 Case U-B raw-data check on ineligible fold & zero-horizon rows!
+    from oci.swarm_pipeline.stratified_bounds import _manski_kl_exact_ci, _swap_symmetric_folds_local
+
+    a_ub_t = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+    y_ub_t = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    f_ub_t = _swap_symmetric_folds_local(a_ub_t, 2, seed=17).tolist()
+    zm_lo_ub = np.where(a_ub_t == 1, y_ub_t, 0.0) - np.where(a_ub_t == 0, y_ub_t, 1.0)
+    zm_hi_ub = np.where(a_ub_t == 1, y_ub_t, 1.0) - np.where(a_ub_t == 0, y_ub_t, 0.0)
+    ml_ub, mh_ub = float(np.mean(zm_lo_ub)), float(np.mean(zm_hi_ub))
+    mci_l_ub, mci_h_ub, _, _ = _manski_kl_exact_ci(zm_lo_ub, zm_hi_ub, ml_ub, mh_ub, n=6, h_scale=1.0, alpha=0.05)
     bad_reg_c_ub = json.loads(json.dumps(ok_reg_c_cb))
-    bad_reg_c_ub["identification_bounds"]["ctx_row_t_max_arm0"] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-    bad_reg_c_ub["identification_bounds"]["ctx_row_t_max_arm1"] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    bad_reg_c_ub["identification_bounds"]["ctx_row_horizon_class_arm0"] = [2, 2, 2, 0, 0, 0]
-    bad_reg_c_ub["identification_bounds"]["ctx_row_horizon_class_arm1"] = [2, 2, 2, 2, 2, 2]
+    ib_ub = bad_reg_c_ub["identification_bounds"]
+    ib_ub["ctx_fold_ids"] = f_ub_t
+    cm0_ub = ib_ub["ctx_supported_mask_arm0"]
+    cm1_ub = ib_ub["ctx_supported_mask_arm1"]
+    ib_ub["fold_arm_supported_counts"] = [
+        [sum(1 for i_r, fv in enumerate(f_ub_t) if fv == kf and cm0_ub[i_r]), sum(1 for i_r, fv in enumerate(f_ub_t) if fv == kf and cm1_ub[i_r])]
+        for kf in (0, 1)
+    ]
+    ib_ub["fold_demoted_arms"] = [[False, False], [False, False]]
+    ib_ub["fold_arm_tr_support_metrics"][1][0] = dict(ib_ub["fold_arm_tr_support_metrics"][0][0])
+    ib_ub["manski_ate_bound"] = [ml_ub, mh_ub]
+    ib_ub["manski_ate_ci_bound"] = [mci_l_ub, mci_h_ub]
+    ib_ub["bound_width_manski"] = mh_ub - ml_ub
+    ib_ub["width_reduction_vs_manski"] = ((mh_ub - ml_ub) - ib_ub["bound_width_stratified"]) / max(mh_ub - ml_ub, 1e-12)
+    bad_reg_c_ub["manski_ate_bound"] = [ml_ub, mh_ub]
+    ib_ub["ctx_row_t_max_arm0"] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    ib_ub["ctx_row_t_max_arm1"] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    ib_ub["ctx_row_horizon_class_arm0"] = [2, 2, 2, 0, 0, 0]
+    ib_ub["ctx_row_horizon_class_arm1"] = [2, 2, 2, 2, 2, 2]
     # Arm-0 class==0 rows (3,4,5) have forged Stage-0 scores [0.8, 0.8, 0.3] != raw Case U-B [0.0, 0.0, 0.0] -> REJECTED!
     with pytest.raises(ValueError, match="Case U-B row scores mismatch"):
         _mk_s1(bad_reg_c_ub).validate(
             n_q, "binary", n_ctx=n_ctx,
-            a_ctx=np.array([0, 0, 0, 1, 1, 1]),
-            y_lo_ctx=np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
-            y_hi_ctx=np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+            a_ctx=a_ub_t, y_lo_ctx=y_ub_t, y_hi_ctx=y_ub_t, seed=0,
         )
 
     # M1j P1-D09: Exact t_fb_tr == min(t_pool_tr, min_elig_t_raw_tr) check!
@@ -2983,6 +3006,7 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
                         balance_max_smd=0.0625, propensity_clip_rate=0.0,
                     ),
                     "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+                    "identification_bounds": None,
                     "cate_abstained": True, "cate_abstention_reason": "oof_gate_closed", "selected_alpha": 0.0,
                     "ctx_mu0_proj": [0.25, 0.5, 0.25, 0.5], "ctx_mu1_proj": [0.375, 0.625, 0.375, 0.625],
                     "ctx_cate_proj": [0.125, 0.125, 0.125, 0.125],
@@ -3043,6 +3067,7 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
                         },
                     ),
                     "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+                    "identification_bounds": None,
                     "cate_abstained": False, "cate_abstention_reason": None, "selected_alpha": 0.75,
                     "ctx_mu0_proj": [0.25, 0.5, 0.25, 0.5], "ctx_mu1_proj": [0.375, 0.75, 0.375, 0.75],
                     "ctx_cate_proj": [0.125, 0.25, 0.125, 0.25],
@@ -3078,9 +3103,9 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
 
 
 def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3():
-    """Verify live UnifiedCausalPipelineV35 passes strict M1j validate() + 7-section digest() across S1-A/S1-B/S1-C/S2/S3."""
-    est = UnifiedCausalPipelineV35(
-        use_feasibility_gates=True, use_stratified_bounds=True, n_fold_jobs=1
+    """Verify canonical UnifiedCausalPipelineV35.round9_unified() passes strict validate(..., seed=0) + digest() across S1-A/B/C/S2/S3 (P2-02)."""
+    est = UnifiedCausalPipelineV35.round9_unified(
+        n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
     )
 
     # 1. S1-A: tiny n=10 -> Regime A
@@ -3094,10 +3119,10 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     )
     p_a = est.fit_predict(st_a, seed=0)
     assert p_a.extra["abstained"] is True and p_a.extra["identification_bounds"]["regime"] == "A"
-    p_a.validate(st_a.n_q, "binary", n_ctx=st_a.n_ctx, a_ctx=st_a.A_ctx, y_lo_ctx=st_a.Y_ctx, y_hi_ctx=st_a.Y_ctx)
+    p_a.validate(st_a.n_q, "binary", n_ctx=st_a.n_ctx, a_ctx=st_a.A_ctx, y_lo_ctx=st_a.Y_ctx, y_hi_ctx=st_a.Y_ctx, seed=0)
     assert len(p_a.digest(st_a.study_id, "r9_unified", strict=True)) == 64
 
-    # 2. S1-B: binary positivity wall -> Regime B (with raw-data Case U-B verification!)
+    # 2. S1-B: binary positivity wall -> Regime B (with raw-data Case U-B & fold-provenance verification!)
     n_b = 240
     X_b = rng.standard_normal((n_b, 2))
     A_b = np.where(X_b[:, 0] > 0.35, 0, rng.binomial(1, 0.5, size=n_b)).astype(np.int64)
@@ -3108,7 +3133,7 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     )
     p_b = est.fit_predict(st_b, seed=0)
     assert p_b.extra["abstained"] is True and p_b.extra["identification_bounds"]["regime"] == "B"
-    p_b.validate(st_b.n_q, "binary", n_ctx=st_b.n_ctx, a_ctx=st_b.A_ctx, y_lo_ctx=st_b.Y_ctx, y_hi_ctx=st_b.Y_ctx)
+    p_b.validate(st_b.n_q, "binary", n_ctx=st_b.n_ctx, a_ctx=st_b.A_ctx, y_lo_ctx=st_b.Y_ctx, y_hi_ctx=st_b.Y_ctx, seed=0)
     assert len(p_b.digest(st_b.study_id, "r9_unified", strict=True)) == 64
 
     # 3. S1-C: RMST censoring wall -> Regime C (with per-row horizon dispatch + raw-data Case U-B verification!)
@@ -3130,7 +3155,7 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     t_c_cl = np.minimum(T_obs, 365.0)
     known_c = (ev_obs == 1) | (t_c_cl >= 365.0 - 1e-12 * 365.0)
     y_hi_c = np.where(known_c, t_c_cl, 365.0)
-    p_c.validate(st_c.n_q, "rmst", horizon=365.0, n_ctx=st_c.n_ctx, a_ctx=st_c.A_ctx, y_lo_ctx=t_c_cl, y_hi_ctx=y_hi_c)
+    p_c.validate(st_c.n_q, "rmst", horizon=365.0, n_ctx=st_c.n_ctx, a_ctx=st_c.A_ctx, y_lo_ctx=t_c_cl, y_hi_ctx=y_hi_c, seed=0)
     assert len(p_c.digest(st_c.study_id, "r9_unified", strict=True)) == 64
 
     # 4. S2: exact-null binary -> ATE released, CATE closed (float64 arm-subtraction harmonization!)
@@ -3144,7 +3169,7 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     )
     p_2 = est.fit_predict(st_2, seed=0)
     assert p_2.extra["abstained"] is False and p_2.extra["cate_abstained"] is True
-    p_2.validate(st_2.n_q, "binary", n_ctx=st_2.n_ctx, a_ctx=st_2.A_ctx)
+    p_2.validate(st_2.n_q, "binary", n_ctx=st_2.n_ctx, a_ctx=st_2.A_ctx, seed=0)
     assert len(p_2.digest(st_2.study_id, "r9_unified", strict=True)) == 64
 
     # 5. S3: heterogeneous continuous -> ATE & CATE released
@@ -3158,7 +3183,7 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     )
     p_3 = est.fit_predict(st_3, seed=0)
     assert p_3.extra["abstained"] is False and p_3.extra["cate_abstained"] is False
-    p_3.validate(st_3.n_q, "continuous", n_ctx=st_3.n_ctx, ctx_outcome_scale=float(np.std(Y_3)), a_ctx=st_3.A_ctx)
+    p_3.validate(st_3.n_q, "continuous", n_ctx=st_3.n_ctx, ctx_outcome_scale=float(np.std(Y_3)), a_ctx=st_3.A_ctx, seed=0)
     assert len(p_3.digest(st_3.study_id, "r9_unified", strict=True)) == 64
 
 
@@ -3196,7 +3221,8 @@ def test_iter2_gate_i3_ipw_vs_riesz_and_gate_i2_dense_p_gt_n():
     )
     assert res_iv.ate_abstained is False
     assert "low_ess_warning" in res_iv.ate_warnings
-    assert res_iv.metrics["ess_arm1"] < 6.0  # frozen 27-key targeting ESS preserved
+    assert res_iv.metrics["ess_arm1"] > 20.0  # deciding Gate I3 overlap-IPW ESS authenticated in 27-key map
+    assert res_iv.metrics["ess_riesz_arm1"] < 6.0  # targeting Riesz ESS tracked separately
     # Swap symmetry of Gate I2 + Gate I3
     res_iv_sw = evaluate_postfit_ate_feasibility(
         a_int=1 - a,
@@ -3500,6 +3526,247 @@ def test_iter2_stratified_bounds_block_balanced_svd_preserves_compact_clinical_b
         pred_va = Zv @ coef
         r2 = 1.0 - float(np.mean((X_sig[n_tr:, 0] - pred_va) ** 2)) / float(np.var(X_sig[n_tr:, 0]))
         assert r2 > 0.999, f"Compact clinical signal lost in per-block SVD: R^2={r2:.4f}"
+
+
+def test_iter3_astra_audit_02a_all_track_b_remediations():
+    """Exhaustive regression suite locking ALL Track B External Astra Audit #2a items (P0-01..P2-01)."""
+    import copy
+    from scipy.linalg import hadamard
+    from oci.swarm_pipeline import followup_support, joint_support
+    from oci.swarm_pipeline.feasibility import (
+        _within_arm_ess_and_leverage,
+        arbitrate_gate_i3_vs_i4,
+        compute_shape_diagnostics,
+    )
+    from oci.swarm_pipeline.stratified_bounds import (
+        _fit_predict_rmst_cond_horizon_dr,
+        _fold_local_arm_scores,
+        _prep_single_block_x,
+        compute_stratified_identification_bounds,
+        imbens_manski_critical_value,
+    )
+
+    # --- 1. P0-01: Astra exact 1000-row validation censoring perturbation + nonmonotone tree-leaf interval ---
+    idx_1 = np.arange(1000)
+    a_1 = (idx_1 % 2).astype(np.int8)
+    folds_1 = ((idx_1 // 2) % 5).astype(np.int64)
+    g_1 = np.where(((idx_1 // 10) % 10) < 2, 0, np.where(((idx_1 // 10) % 10) < 6, 1, 2))
+    x_1 = np.column_stack((g_1 == 0, g_1 == 1)).astype(float)
+    t_1_orig = np.choose(g_1, [0.24, 0.62, 1.0]).astype(float)
+    t_1_orig[a_1 == 0] = 1.0
+    ev_1 = np.zeros(1000, dtype=np.int8)
+    t_1_pert = t_1_orig.copy()
+    t_1_pert[(folds_1 == 0) & (g_1 == 1)] = 1.0
+    st1_a = FactualStudy("a2a_p01_a", "rmst", "tabular", a_1, t_1_orig, 4, x_1, x_1[:4], event_time_ctx=t_1_orig, event_indicator_ctx=ev_1, rmst_horizon=1.0)
+    st1_b = FactualStudy("a2a_p01_b", "rmst", "tabular", a_1, t_1_pert, 4, x_1, x_1[:4], event_time_ctx=t_1_pert, event_indicator_ctx=ev_1, rmst_horizon=1.0)
+    r1_a = followup_support.screen_followup_support(st1_a, a_1, t_1_orig, ev_1, folds=folds_1, interaction_screen=True)
+    r1_b = followup_support.screen_followup_support(st1_b, a_1, t_1_pert, ev_1, folds=folds_1, interaction_screen=True)
+    assert np.array_equal(r1_a.fold_partitions[1][0][0], r1_b.fold_partitions[1][0][0])
+    assert np.array_equal(r1_a.fold_partitions[1][0][1], r1_b.fold_partitions[1][0][1])
+    fp0_1a, fp1_1a, _, _ = followup_support.fit_fold_local_followup_partitions(st1_a, a_1, t_1_orig, ev_1, folds=folds_1, interaction_screen=True)
+    fp0_1b, fp1_1b, _, _ = followup_support.fit_fold_local_followup_partitions(st1_b, a_1, t_1_pert, ev_1, folds=folds_1, interaction_screen=True)
+    assert np.array_equal(fp1_1a[0][0], fp1_1b[0][0]) and np.array_equal(fp1_1a[0][1], fp1_1b[0][1])
+    assert np.array_equal(fp0_1a[0][0], fp0_1b[0][0]) and np.array_equal(fp0_1a[0][1], fp0_1b[0][1])
+
+    nonmono_tree = {
+        "split_feature": 0, "threshold": 0.2, "decision_type": "<=",
+        "left_child": {"leaf_value": 0.0},
+        "right_child": {
+            "split_feature": 0, "threshold": 0.8, "decision_type": "<=",
+            "left_child": {"leaf_value": 1.0}, "right_child": {"leaf_value": 0.0},
+        },
+    }
+    assert followup_support._tree_node_interval(nonmono_tree, np.array([-1.0]), np.array([1.0])) == (0.0, 1.0)
+
+    # --- 2. P0-02: Single validation treatment flip invariance + static-mask refusal in R9 ---
+    rng_2 = np.random.default_rng(702)
+    n_2 = 200
+    X_2 = np.column_stack((rng_2.integers(0, 3, size=n_2).astype(float), rng_2.normal(size=(n_2, 3))))
+    f_2 = (np.arange(n_2) % 5).astype(np.int64)
+    A_2a = rng_2.integers(0, 2, size=n_2, dtype=np.int8)
+    A_2a[X_2[:, 0] == 0.0] = 1
+    A_2b = A_2a.copy()
+    va0_c0 = np.flatnonzero((f_2 == 0) & (X_2[:, 0] == 0.0))
+    A_2b[va0_c0[0]] = 0
+    stp_a = FactualStudy("a2a_p02_a", "binary", "tabular", A_2a, np.zeros(n_2), 4, X_2, X_2[:4])
+    stp_b = FactualStudy("a2a_p02_b", "binary", "tabular", A_2b, np.zeros(n_2), 4, X_2, X_2[:4])
+    p0_a, p1_a = joint_support.fit_fold_local_positivity_partitions_full(stp_a, None, f_2)
+    p0_b, p1_b = joint_support.fit_fold_local_positivity_partitions_full(stp_b, None, f_2)
+    assert np.array_equal(p0_a[0][0], p0_b[0][0]) and np.array_equal(p0_a[0][1], p0_b[0][1])
+    assert np.array_equal(p1_a[0][0], p1_b[0][0]) and np.array_equal(p1_a[0][1], p1_b[0][1])
+    assert bool(np.all(p0_a[0][0][X_2[f_2 != 0, 0] == 0.0]))
+    with pytest.raises(ValueError, match="require explicit D_\\{-k\\}-local fold_partitions"):
+        compute_stratified_identification_bounds(
+            outcome_type="binary", a_int=A_2a, y_raw=np.zeros(n_2), X_ctx=X_2,
+            unsupported_mask_arm0=(X_2[:, 0] == 0.0), unsupported_mask_arm1=np.zeros(n_2, dtype=bool),
+            abstention_reasons=["treatment_positivity_violation"], positivity_failed=True,
+            folds=f_2, require_explicit_fold_partitions=True,
+        )
+
+    # --- 3. P0-03: Astra exact independent-censoring empirical product counterexample + 3x replication ---
+    T_vals = np.r_[np.linspace(0.1, 0.7, 40), np.full(20, 0.750001)]
+    C_vals = np.r_[np.linspace(0.11, 0.7, 40), np.full(40, 0.75)]
+    T_p = np.repeat(T_vals, len(C_vals))
+    C_p = np.tile(C_vals, len(T_vals))
+    obs_p = np.minimum(T_p, C_p)
+    ev_p = (T_p <= C_p).astype(np.int8)
+    true_rmst_full = float(np.mean(np.minimum(T_p, 1.0)))
+    true_rmst_075 = float(np.mean(np.minimum(T_p, 0.75)))
+    for rep_mult in (1, 3):
+        obs_r = np.tile(obs_p, rep_mult)
+        ev_r = np.tile(ev_p, rep_mult)
+        Z0_r = np.zeros((len(obs_r), 0), dtype=np.float64)
+        _, phi_r, _, phi_s, tmax_r, _ = _fit_predict_rmst_cond_horizon_dr(
+            Z0_r, obs_r, ev_r, Z0_r, obs_r, ev_r, np.ones(len(obs_r), dtype=bool)
+        )
+        lo_arm = float(np.mean(phi_r))
+        hi_arm = lo_arm + float(np.mean((1.0 - tmax_r) * phi_s))
+        assert abs(lo_arm - true_rmst_075) < 1e-12
+        assert abs(float(np.mean(phi_s)) - (1.0 / 3.0)) < 1e-12
+        assert lo_arm <= true_rmst_full <= hi_arm
+    # Individual untied uncensored scores recover exact continuous times
+    _, phi_u, _, _, _, _ = _fit_predict_rmst_cond_horizon_dr(
+        np.zeros((20, 0)), np.linspace(0.05, 0.95, 20), np.ones(20, dtype=np.int8),
+        np.zeros((2, 0)), np.array([0.101, 0.110]), np.array([1, 1], dtype=np.int8), np.ones(2, dtype=bool),
+    )
+    assert abs(float(phi_u[0]) - 0.101) < 1e-12 and abs(float(phi_u[1]) - 0.110) < 1e-12
+
+    # --- 4. P0-05: Hadamard(64)[:, 1:34] SVD column-reversal & random O(33) rotation invariance ---
+    Xh = hadamard(64).astype(float)[:, 1:34]
+    zt1, zv1 = _prep_single_block_x(Xh, np.arange(50), np.arange(50, 64), max_rank=32)
+    zt2, zv2 = _prep_single_block_x(Xh[:, ::-1], np.arange(50), np.arange(50, 64), max_rank=32)
+    assert float(np.max(np.abs((zt1 @ zt1.T) - (zt2 @ zt2.T)))) < 1e-11
+    assert float(np.max(np.abs((zv1 @ zt1.T) - (zv2 @ zt2.T)))) < 1e-11
+
+    # --- 5. P0-06: ALL 5 Regime A (n=18) negative mutations rejected by full-arg validate(..., seed=0) ---
+    rng_6 = np.random.default_rng(20261206)
+    X_6 = rng_6.standard_normal((18, 6))
+    A_6 = np.array([0] * 9 + [1] * 9, dtype=np.int64)
+    Y_6 = rng_6.binomial(1, 0.5, size=18).astype(np.float64)
+    st_6 = FactualStudy("a2a_p06", "binary", "tabular_only", A_6, Y_6, 4, X_6, rng_6.standard_normal((4, 6)))
+    est_r9 = UnifiedCausalPipelineV35.round9_unified(
+        n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+    )
+    p_6 = est_r9.fit_predict(st_6, seed=0)
+    p_6.validate(st_6.n_q, "binary", n_ctx=18, a_ctx=A_6, y_lo_ctx=Y_6, y_hi_ctx=Y_6, seed=0)
+    assert len(p_6.digest(st_6.study_id, "r9_unified", strict=True)) == 64
+    for mut_name, mut_fn, val_y in (
+        ("seed_17_to_1017", lambda ex: ex["identification_bounds"].__setitem__("fold_split_seed_effective", 1017), Y_6),
+        ("reverse_folds", lambda ex: ex["identification_bounds"].__setitem__("ctx_fold_ids", list(reversed(ex["identification_bounds"]["ctx_fold_ids"]))), Y_6),
+        ("regime_none", lambda ex: ex["identification_bounds"].__setitem__("regime", None), Y_6),
+        (
+            "shrink_manski_ci",
+            lambda ex: ex["identification_bounds"].update({
+                "manski_ate_ci_bound": list(ex["identification_bounds"]["manski_ate_bound"]),
+                "bound_width_ci": float(ex["identification_bounds"]["manski_ate_bound"][1] - ex["identification_bounds"]["manski_ate_bound"][0]),
+            }),
+            Y_6,
+        ),
+        ("complement_factual_y", lambda ex: None, 1.0 - Y_6),
+    ):
+        ex_m = copy.deepcopy(p_6.extra)
+        mut_fn(ex_m)
+        pm = CausalPrediction(p_6.mu0, p_6.mu1, p_6.cate, p_6.ate, p_6.ate_se, p_6.ate_ci_low, p_6.ate_ci_high, p_6.propensity_q, ex_m)
+        with pytest.raises(ValueError):
+            pm.validate(st_6.n_q, "binary", n_ctx=18, a_ctx=A_6, y_lo_ctx=val_y, y_hi_ctx=val_y, seed=0)
+
+    # --- 6. P1-05: Gate I3 authenticated IPW ESS, I3/I4 arbitration, & broader IV negative-control panel ---
+    a100 = (np.arange(100) % 2).astype(np.int64)
+    e100 = np.where(a100 == 1, 0.9, 0.1)
+    e100[1] = 0.03
+    r_i3 = evaluate_postfit_ate_feasibility(
+        a_int=a100, outcome_type="binary", e_oof=e100, e_oof_raw=e100,
+        alpha0_oof=np.ones(100), alpha1_oof=np.ones(100), eta_clip=0.02,
+        shape_diag={"d_manual_varying": 2, "effective_rank": 2.0, "condition_number": 1.0},
+        wide_screen_reduced=False, prop_auroc=0.9, clip_rate=0.01, max_smd=0.1, rbf_mmd2_z=0.5, outcome_oof_skill=0.1,
+    )
+    assert "collapsed_ess_infeasible" in r_i3.ate_abstention_reasons and r_i3.metrics["ess_arm1"] < 7.0
+    arb_closed = arbitrate_gate_i3_vs_i4(
+        gate_i3_triggered=True, gate_i4_triggered=False, a_int=a100, e_oof_raw=np.full(100, 0.5),
+        unsupported_mask_arm0=(np.arange(100) < 10), unsupported_mask_arm1=np.zeros(100, dtype=bool),
+    )
+    assert arb_closed["primary_reason"] == "collapsed_ess_infeasible"
+    assert arb_closed["force_regime_a"] is True and arb_closed["empirical_support_status"] == "operational_infeasible"
+    # Constant manual placeholder has 0 varying columns (triggers structured fallback in unified_v3)
+    sh_const = compute_shape_diagnostics(np.ones((60, 4)), a100[:60], np.zeros(60), outcome_type="continuous")
+    assert sh_const["d_manual_varying"] == 0
+    # Broader IV negative-control panel (varying assignment strength & irrelevant dimension)
+    rng_iv = np.random.default_rng(20261209)
+    for iv_d, iv_sd in ((120, 0.08), (220, 0.12), (320, 0.15)):
+        n_iv = 80
+        a_iv = np.array([0] * 40 + [1] * 40, dtype=np.int64)
+        e_iv = np.clip(0.5 + rng_iv.normal(0.0, iv_sd, size=n_iv), 0.18, 0.82)
+        r_iv = evaluate_postfit_ate_feasibility(
+            a_int=a_iv, outcome_type="continuous", e_oof=e_iv, e_oof_raw=e_iv,
+            alpha0_oof=1.0 / (1.0 - e_iv), alpha1_oof=1.0 / e_iv, eta_clip=0.02,
+            shape_diag={"d_manual_varying": iv_d, "effective_rank": 40.0, "condition_number": 50.0, "global_treat_p": 0.0005, "global_shared_conf_p": 0.85},
+            wide_screen_reduced=False, prop_auroc=0.80, clip_rate=0.0, max_smd=0.45, rbf_mmd2_z=0.6,
+        )
+        assert r_iv.ate_abstained is False
+
+    # --- 7. P1-06: Fold-local 14-key training metrics independent of empty vs nonempty validation U ---
+    idx_16 = np.arange(160)
+    a_16 = (idx_16 % 2).astype(np.int64)
+    f_16 = ((idx_16 // 2) % 2).astype(np.int64)
+    u_16 = idx_16 < 60
+    t_16 = np.where(u_16, 0.5, 1.0)
+    e_16 = np.zeros(160, dtype=np.int8)
+    tr0_16 = np.flatnonzero(f_16 != 0)
+    va0_16 = np.flatnonzero(f_16 == 0)
+    fp_ne = {0: (u_16[tr0_16], u_16[va0_16]), 1: (u_16[va0_16], u_16[tr0_16])}
+    fp_em = {0: (u_16[tr0_16], np.zeros(len(va0_16), dtype=bool)), 1: (u_16[va0_16], u_16[tr0_16])}
+    m_ne = _fold_local_arm_scores(1, f_16, fp_ne, a_16, t_16, np.ones(160), t_16, e_16, None, outcome_type="rmst", is_global_fail=False, positivity_failed=False)[10][0]
+    m_em = _fold_local_arm_scores(1, f_16, fp_em, a_16, t_16, np.ones(160), t_16, e_16, None, outcome_type="rmst", is_global_fail=False, positivity_failed=False)[10][0]
+    assert m_ne == m_em and m_ne["case_ua_eligible_tr"] is True and m_ne["t_fb_tr"] == 0.5
+
+    # --- 8. P1-09: ALL 7 released binary S2 mutations + missing ctx vectors + unknown version + missing skip_reason ---
+    rng_9 = np.random.default_rng(20261201)
+    X_9 = rng_9.standard_normal((160, 3))
+    A_9 = rng_9.binomial(1, 0.5, size=160).astype(np.int64)
+    Y_9 = rng_9.binomial(1, 0.5, size=160).astype(np.float64)
+    st_9 = FactualStudy("a2a_p109", "binary", "tabular_only", A_9, Y_9, 4, X_9, rng_9.standard_normal((4, 3)))
+    p_9 = est_r9.fit_predict(st_9, seed=0)
+    assert p_9.extra["abstained"] is False and p_9.extra["cate_abstained"] is True
+    p_9.validate(4, "binary", n_ctx=160, a_ctx=A_9, seed=0)
+    assert len(p_9.digest(st_9.study_id, "r9_unified", strict=True)) == 64
+
+    s2_val_muts = [
+        lambda ex: ex.__setitem__("ctx_ate_coherence_err", None),
+        lambda ex: ex.update({"ctx_mu0_proj": [v + 3.0 for v in ex["ctx_mu0_proj"]], "ctx_mu1_proj": [v + 3.0 for v in ex["ctx_mu1_proj"]]}),
+        lambda ex: ex["query_structural_supported"].__setitem__(0, not ex["query_structural_supported"][0]),
+        lambda ex: ex.__setitem__("unseen_modality_capture_query_mask", [not ex["capture_state_shift"]["unseen_modality_capture_query_mask"][0]] + list(ex["capture_state_shift"]["unseen_modality_capture_query_mask"][1:])),
+        lambda ex: ex["capture_state_shift"]["per_stream"]["manual"].__setitem__("abs_shift", 8.0),
+        lambda ex: ex["oof_selection"].__setitem__("selected_alpha_pre_collapse", float("nan")),
+        lambda ex: ex["prop_weights"].__setitem__(next(iter(ex["prop_weights"])), float("nan")),
+        lambda ex: (ex.pop("ctx_mu0_proj", None), ex.pop("ctx_mu1_proj", None), ex.pop("ctx_cate_proj", None)),
+    ]
+    for m_fn in s2_val_muts:
+        ex_m = copy.deepcopy(p_9.extra)
+        m_fn(ex_m)
+        pm = CausalPrediction(p_9.mu0, p_9.mu1, p_9.cate, p_9.ate, p_9.ate_se, p_9.ate_ci_low, p_9.ate_ci_high, p_9.propensity_q, ex_m)
+        with pytest.raises(ValueError):
+            pm.validate(4, "binary", n_ctx=160, a_ctx=A_9, seed=0)
+    with pytest.raises(ValueError, match="Unsupported prediction digest version"):
+        p_9.digest(st_9.study_id, "r9_unified", version="v99", strict=True)
+    # Missing identification_bounds key on released S2 rejected in strict digest (not silently synthesized!)
+    ex_no_ib = copy.deepcopy(p_9.extra)
+    ex_no_ib.pop("identification_bounds", None)
+    pm_no_ib = CausalPrediction(p_9.mu0, p_9.mu1, p_9.cate, p_9.ate, p_9.ate_se, p_9.ate_ci_low, p_9.ate_ci_high, p_9.propensity_q, ex_no_ib)
+    with pytest.raises(ValueError, match="identification_bounds"):
+        pm_no_ib.digest(st_9.study_id, "r9_unified", strict=True)
+    # Missing required-nullable key skip_reason rejected in strict digest
+    ex_sr = copy.deepcopy(p_9.extra)
+    if ex_sr["oof_selection"]["alpha_scores"]:
+        first_ak = next(iter(ex_sr["oof_selection"]["alpha_scores"]))
+        ex_sr["oof_selection"]["alpha_scores"][first_ak].pop("skip_reason", None)
+        pm_sr = CausalPrediction(p_9.mu0, p_9.mu1, p_9.cate, p_9.ate, p_9.ate_se, p_9.ate_ci_low, p_9.ate_ci_high, p_9.propensity_q, ex_sr)
+        with pytest.raises(ValueError, match="skip_reason"):
+            pm_sr.digest(st_9.study_id, "r9_unified", strict=True)
+
+    # --- 9. P2-01: Kish 4 x 4e-13 == 4.0 and tiny-horizon Imbens-Manski equivariance ---
+    assert abs(_within_arm_ess_and_leverage(np.full(4, 4e-13))[0] - 4.0) < 1e-12
+    assert abs(imbens_manski_critical_value(1e-6, 1e-6, 1e-6, scale_h=1e-6) - imbens_manski_critical_value(1.0, 1.0, 1.0, scale_h=1.0)) < 1e-12
+
 
 
 

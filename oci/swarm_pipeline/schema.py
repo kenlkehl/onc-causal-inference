@@ -451,6 +451,7 @@ class CausalPrediction:
         a_ctx: np.ndarray | Sequence[int] | None = None,
         y_lo_ctx: np.ndarray | Sequence[float] | None = None,
         y_hi_ctx: np.ndarray | Sequence[float] | None = None,
+        seed: int | None = None,
     ) -> None:
         abstained = bool(isinstance(self.extra, Mapping) and self.extra.get("abstained"))
         withheld = bool(
@@ -526,6 +527,35 @@ class CausalPrediction:
                     raise ValueError(f"identification_bounds.n_folds_effective must be positive int, got {n_f_eff!r}")
                 if f_seed_eff is not None and (isinstance(f_seed_eff, bool) or not isinstance(f_seed_eff, int)):
                     raise ValueError(f"identification_bounds.fold_split_seed_effective must be int, got {f_seed_eff!r}")
+                # Audit #2a P0-06: Independent fold-provenance reconstruction from (a_ctx, seed)
+                if is_r9_contract and abstained and seed is not None and f_seed_eff is not None:
+                    exp_seed_eff = int(seed) + 17
+                    if int(f_seed_eff) != exp_seed_eff:
+                        raise ValueError(
+                            f"identification_bounds.fold_split_seed_effective={f_seed_eff} != seed+17={exp_seed_eff}"
+                        )
+                if cfolds is not None and n_f_eff is not None:
+                    if len(set(cfolds)) != int(n_f_eff):
+                        raise ValueError(
+                            f"identification_bounds.n_folds_effective={n_f_eff} != unique(ctx_fold_ids)={len(set(cfolds))}"
+                        )
+                if (
+                    a_ctx is not None
+                    and cfolds is not None
+                    and f_seed_eff is not None
+                    and n_f_eff is not None
+                    and len(cfolds) > 0
+                ):
+                    a_fp_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                    if a_fp_r.size == len(cfolds):
+                        from .stratified_bounds import _swap_symmetric_folds_local
+
+                        exp_folds = _swap_symmetric_folds_local(a_fp_r, int(n_f_eff), seed=int(f_seed_eff))
+                        if list(cfolds) != exp_folds.astype(int).tolist():
+                            raise ValueError(
+                                "identification_bounds.ctx_fold_ids does not match deterministic "
+                                "swap-symmetric folds reconstructed from (a_ctx, n_folds_effective, fold_split_seed_effective)"
+                            )
                 for cm_name, cm_val in (("ctx_supported_mask_arm0", cm0), ("ctx_supported_mask_arm1", cm1)):
                     if cm_val is not None:
                         if not isinstance(cm_val, (list, tuple)) or not all(isinstance(v, bool) for v in cm_val):
@@ -627,25 +657,26 @@ class CausalPrediction:
                                     f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 14 keys"
                                 )
                             km_v = md["km_g_h_tr"]
+                            n_sup_v = int(md["n_sup_tr"])
+                            ess_rb_v = float(md["ess_rb_tr"])
+                            f_ext_v = float(md["f_ext_tr"])
                             local_ok = bool(
-                                int(md["n_sup_tr"]) >= 10
-                                and float(md["ess_rb_tr"]) >= 0.35
-                                and float(md["f_ext_tr"]) < 0.05
+                                n_sup_v >= 10
+                                and ess_rb_v >= 0.35
+                                and (float(n_sup_v) * ess_rb_v) >= 8.0
+                                and f_ext_v < 0.05
+                                and (not bool(md["has_residual_wall_tr"]))
                                 and (
                                     True
                                     if outcome_type != "rmst"
-                                    else (
-                                        km_v is not None
-                                        and float(km_v) >= 0.05
-                                        and (not bool(md["has_residual_wall_tr"]))
-                                    )
+                                    else (km_v is not None and float(km_v) >= 0.05)
                                 )
                             )
-                            exp_dem = bool(bool(md["global_arm_failed_tr"]) and (not local_ok))
+                            exp_dem = bool(not local_ok)
                             if bool(f_demoted[idx_f][arm_i]) != exp_dem:
                                 raise ValueError(
                                     f"fold_demoted_arms[{idx_f}][{arm_i}]={f_demoted[idx_f][arm_i]} != "
-                                    f"(global_arm_failed_tr and not local_ok)={exp_dem}"
+                                    f"(not local_ok)={exp_dem}"
                                 )
                             # M1j P1-D09 Stage-1 global-demotion precedence
                             if exp_dem:
@@ -710,11 +741,67 @@ class CausalPrediction:
                             "ctx_supported_mask_arm1, and ctx_fold_ids"
                         )
                 regime_v = ib.get("regime")
-                if regime_v is not None:
+                if is_r9_contract and abstained and outcome_type != "continuous":
+                    if regime_v not in ("A", "B", "C"):
+                        raise ValueError(
+                            f"Abstained R9 bounded prediction requires identification_bounds.regime in ('A','B','C'), got {regime_v!r}"
+                        )
+                elif regime_v is not None:
                     if abstained and regime_v not in ("A", "B", "C"):
                         raise ValueError(f"Abstained identification_bounds.regime must be 'A'|'B'|'C', got {regime_v!r}")
                     if (not abstained) and regime_v is not None:
                         raise ValueError(f"Released identification_bounds.regime must be None, got {regime_v!r}")
+                # Audit #2a P0-06: Independent raw-context Manski & exact Chernoff-KL CI reconstruction (S1)
+                if (
+                    abstained
+                    and outcome_type in ("binary", "rmst")
+                    and a_ctx is not None
+                    and y_lo_ctx is not None
+                    and y_hi_ctx is not None
+                ):
+                    a_m_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                    yl_m_r = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
+                    yh_m_r = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
+                    n_m = int(a_m_r.size)
+                    if n_m > 0 and yl_m_r.size == n_m and yh_m_r.size == n_m:
+                        from .stratified_bounds import _manski_kl_exact_ci
+
+                        m0_lo_r = np.where(a_m_r == 0, yl_m_r, 0.0)
+                        m0_hi_r = np.where(a_m_r == 0, yh_m_r, h_ref)
+                        m1_lo_r = np.where(a_m_r == 1, yl_m_r, 0.0)
+                        m1_hi_r = np.where(a_m_r == 1, yh_m_r, h_ref)
+                        zm_lo_r = m1_lo_r - m0_hi_r
+                        zm_hi_r = m1_hi_r - m0_lo_r
+                        exp_ml = float(np.mean(zm_lo_r))
+                        exp_mh = float(np.mean(zm_hi_r))
+                        exp_mci_l, exp_mci_h, exp_mset_l, exp_mset_h = _manski_kl_exact_ci(
+                            zm_lo_r, zm_hi_r, exp_ml, exp_mh, n=n_m, h_scale=h_ref, alpha=0.05
+                        )
+                        mb_raw = ib.get("manski_ate_bound")
+                        if mb_raw is not None:
+                            if abs(float(mb_raw[0]) - exp_ml) > 1e-9 * max(h_ref, 1.0) or abs(
+                                float(mb_raw[1]) - exp_mh
+                            ) > 1e-9 * max(h_ref, 1.0):
+                                raise ValueError(
+                                    f"identification_bounds.manski_ate_bound={mb_raw} != reconstructed [{exp_ml}, {exp_mh}]"
+                                )
+                        mci_raw = ib.get("manski_ate_ci_bound")
+                        if mci_raw is not None:
+                            if abs(float(mci_raw[0]) - exp_mci_l) > 1e-9 * max(h_ref, 1.0) or abs(
+                                float(mci_raw[1]) - exp_mci_h
+                            ) > 1e-9 * max(h_ref, 1.0):
+                                raise ValueError(
+                                    f"identification_bounds.manski_ate_ci_bound={mci_raw} != reconstructed [{exp_mci_l}, {exp_mci_h}]"
+                                )
+                        if regime_v == "A":
+                            id_set_raw = ib.get("identified_set_ci_bound")
+                            if id_set_raw is not None:
+                                if abs(float(id_set_raw[0]) - exp_mset_l) > 1e-9 * max(h_ref, 1.0) or abs(
+                                    float(id_set_raw[1]) - exp_mset_h
+                                ) > 1e-9 * max(h_ref, 1.0):
+                                    raise ValueError(
+                                        f"Regime A identified_set_ci_bound={id_set_raw} != reconstructed [{exp_mset_l}, {exp_mset_h}]"
+                                    )
 
                 if outcome_type == "continuous":
                     # Section 2.5 item 3: Continuous outcomes MUST NOT emit fabricated bounded ATE intervals
@@ -1288,7 +1375,20 @@ class CausalPrediction:
                     raise ValueError(
                         f"extra.query_structural_supported must be a list of {n_q} bools"
                     )
-            # Capture-state shift query mask checks (§2.5 item 1)
+                # Audit #2a P1-09: Verify structural-support consistency against raw positivity/followup masks
+                if is_r9_contract and (not abstained) and n_q > 0:
+                    q_pos_r = self.extra.get("query_positivity_supported")
+                    q_fu_r = self.extra.get("followup_unsupported_query_mask")
+                    exp_pos = [True] * n_q if q_pos_r is None else [bool(v) for v in q_pos_r]
+                    exp_fu_ok = [True] * n_q if q_fu_r is None else [not bool(v) for v in q_fu_r]
+                    if len(exp_pos) == n_q and len(exp_fu_ok) == n_q:
+                        exp_q_sup = [bool(p and f) for p, f in zip(exp_pos, exp_fu_ok)]
+                        if list(q_sup) != exp_q_sup:
+                            raise ValueError(
+                                "Released extra.query_structural_supported inconsistent with "
+                                "query_positivity_supported & ~followup_unsupported_query_mask"
+                            )
+            # Capture-state shift query mask, alias, and stream-rate arithmetic checks (§2.5 item 1 / P1-09)
             css = self.extra.get("capture_state_shift")
             if isinstance(css, Mapping):
                 for mk in ("unseen_modality_capture_query_mask", "unseen_joint_pattern_query_mask"):
@@ -1296,6 +1396,64 @@ class CausalPrediction:
                     if mv is not None:
                         if not isinstance(mv, (list, tuple)) or len(mv) != n_q or not all(isinstance(v, bool) for v in mv):
                             raise ValueError(f"capture_state_shift.{mk} must be a list of {n_q} bools")
+                if "unseen_modality_capture_query_mask" in self.extra and css.get("unseen_modality_capture_query_mask") is not None:
+                    top_um = self.extra["unseen_modality_capture_query_mask"]
+                    if not isinstance(top_um, (list, tuple)) or list(top_um) != list(css["unseen_modality_capture_query_mask"]):
+                        raise ValueError(
+                            "extra.unseen_modality_capture_query_mask alias inconsistent with "
+                            "capture_state_shift.unseen_modality_capture_query_mask"
+                        )
+                if (
+                    "any_unseen_query_capture_state" in css
+                    and css.get("unseen_modality_capture_query_mask") is not None
+                    and css.get("unseen_joint_pattern_query_mask") is not None
+                ):
+                    exp_any_u = bool(
+                        any(css["unseen_modality_capture_query_mask"])
+                        or any(css["unseen_joint_pattern_query_mask"])
+                    )
+                    if bool(css["any_unseen_query_capture_state"]) != exp_any_u:
+                        raise ValueError(
+                            f"capture_state_shift.any_unseen_query_capture_state={css['any_unseen_query_capture_state']} != {exp_any_u}"
+                        )
+                ps_css = css.get("per_stream")
+                if isinstance(ps_css, Mapping):
+                    for s_nm, s_rec in ps_css.items():
+                        if not isinstance(s_rec, Mapping):
+                            raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}] must be mapping")
+                        cr = float(s_rec["ctx_rate"])
+                        qr = float(s_rec["q_rate"])
+                        ash = float(s_rec["abs_shift"])
+                        uq_c = s_rec["unseen_q_count"]
+                        if not (math.isfinite(cr) and 0.0 - 1e-12 <= cr <= 1.0 + 1e-12):
+                            raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}].ctx_rate out of [0,1]: {cr}")
+                        if not (math.isfinite(qr) and 0.0 - 1e-12 <= qr <= 1.0 + 1e-12):
+                            raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}].q_rate out of [0,1]: {qr}")
+                        if not math.isfinite(ash) or abs(ash - abs(qr - cr)) > 1e-9:
+                            raise ValueError(
+                                f"capture_state_shift.per_stream[{s_nm!r}].abs_shift={ash} != |q_rate-ctx_rate|={abs(qr - cr)}"
+                            )
+                        if isinstance(uq_c, bool) or not isinstance(uq_c, int) or uq_c < 0 or uq_c > n_q:
+                            raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}].unseen_q_count invalid: {uq_c!r}")
+            # Audit #2a P1-09: All stacking weight maps must contain strictly finite floats
+            if is_r9_contract:
+                for wk in (
+                    "prop_weights",
+                    "outcome_arm0_weights",
+                    "outcome_arm1_weights",
+                    "cate_weights",
+                    "riesz_weights_arm0",
+                    "riesz_weights_arm1",
+                ):
+                    wm = self.extra.get(wk)
+                    if wm is not None:
+                        if not isinstance(wm, Mapping):
+                            raise ValueError(f"extra.{wk} must be mapping or None")
+                        for k_w, v_w in wm.items():
+                            if isinstance(v_w, bool) or not isinstance(v_w, (int, float, np.integer, np.floating)):
+                                raise ValueError(f"extra.{wk}[{k_w!r}] must be finite float, got {v_w!r}")
+                            if not math.isfinite(float(v_w)):
+                                raise ValueError(f"extra.{wk}[{k_w!r}] must be finite, got {v_w!r}")
             # Context-only exhaustive 3-state {S1, S2, S3} truth table (M1g P0-F01 / P1-D09)
             if isinstance(feas, Mapping):
                 if "point_estimate_withheld" in self.extra:
@@ -1317,12 +1475,10 @@ class CausalPrediction:
                     if self.extra.get("ctx_ate_coherence_err") is not None:
                         raise ValueError("State S1 (abstained=True) requires ctx_ate_coherence_err=None")
                 else:
-                    if (ctx_m0 is None) != (ctx_m1 is None):
-                        raise ValueError("ctx_mu0_proj and ctx_mu1_proj must be provided together")
-                    if ctx_m0 is None and (
-                        "ctx_mu0_proj" in self.extra or "ctx_mu1_proj" in self.extra or "ctx_cate_proj" in self.extra
-                    ):
+                    if ctx_m0 is None or ctx_m1 is None or ctx_cp is None:
                         raise ValueError("Released R9 prediction (S2/S3) requires non-None ctx_mu0_proj, ctx_mu1_proj, ctx_cate_proj")
+                    if self.extra.get("ctx_ate_coherence_err") is None:
+                        raise ValueError("Released R9 prediction (S2/S3) requires non-None finite ctx_ate_coherence_err")
                     ctx_sub_a: np.ndarray | None = None
                     ctx_cate_a: np.ndarray | None = None
                     if ctx_m0 is not None and ctx_m1 is not None:
@@ -1334,15 +1490,22 @@ class CausalPrediction:
                             raise ValueError(f"ctx_mu0_proj length {cm0_a.size} != n_ctx {n_ctx}")
                         if not (np.all(np.isfinite(cm0_a)) and np.all(np.isfinite(cm1_a))):
                             raise ValueError("ctx_mu0_proj and ctx_mu1_proj must be finite")
+                        # Audit #2a P1-09: Enforce bounded context arm range [0, 1] / [0, H]
+                        if outcome_type == "binary":
+                            if float(cm0_a.min()) < -1e-6 or float(cm0_a.max()) > 1.0 + 1e-6:
+                                raise ValueError(f"Binary ctx_mu0_proj out of [0, 1]: [{cm0_a.min()}, {cm0_a.max()}]")
+                            if float(cm1_a.min()) < -1e-6 or float(cm1_a.max()) > 1.0 + 1e-6:
+                                raise ValueError(f"Binary ctx_mu1_proj out of [0, 1]: [{cm1_a.min()}, {cm1_a.max()}]")
+                        elif outcome_type == "rmst" and horizon is not None:
+                            h_lim = float(horizon)
+                            if float(cm0_a.min()) < -1e-6 * h_lim or float(cm0_a.max()) > h_lim * (1.0 + 1e-6):
+                                raise ValueError(f"RMST ctx_mu0_proj out of [0, {h_lim}]")
+                            if float(cm1_a.min()) < -1e-6 * h_lim or float(cm1_a.max()) > h_lim * (1.0 + 1e-6):
+                                raise ValueError(f"RMST ctx_mu1_proj out of [0, {h_lim}]")
                         ctx_sub_a = cm1_a - cm0_a
-                        if ctx_cp is not None:
-                            ctx_cate_a = np.asarray(ctx_cp, dtype=np.float64).reshape(-1)
-                            if ctx_cate_a.shape != cm0_a.shape or not np.all(np.isfinite(ctx_cate_a)):
-                                raise ValueError("ctx_cate_proj must be finite and match ctx_mu0_proj shape")
-                        elif "ctx_cate_proj" in self.extra:
-                            raise ValueError("Released R9 prediction (S2/S3) requires non-None ctx_cate_proj")
-                        else:
-                            ctx_cate_a = ctx_sub_a
+                        ctx_cate_a = np.asarray(ctx_cp, dtype=np.float64).reshape(-1)
+                        if ctx_cate_a.shape != cm0_a.shape or not np.all(np.isfinite(ctx_cate_a)):
+                            raise ValueError("ctx_cate_proj must be finite and match ctx_mu0_proj shape")
                         ctx_cate_ptp = float(np.ptp(ctx_cate_a))
                         if ctx_outcome_scale is not None and math.isfinite(float(ctx_outcome_scale)) and float(ctx_outcome_scale) > 0.0:
                             h_scale_ctx = float(ctx_outcome_scale)
@@ -1455,9 +1618,12 @@ class CausalPrediction:
                             raise ValueError("State S3 (cate_abstained=False) requires non-flat context CATE (> 1e-7 * ctx_outcome_scale)")
                     oof_sel_v = self.extra.get("oof_selection")
                     if isinstance(oof_sel_v, Mapping) and "selected_alpha_pre_collapse" in oof_sel_v and "collapsed_to_s2" in oof_sel_v:
-                        if abs(float(oof_sel_v["selected_alpha"]) - sa_f) > 1e-12:
-                            raise ValueError("oof_selection.selected_alpha inconsistent with extra.selected_alpha")
+                        sel_a_oof = float(oof_sel_v["selected_alpha"])
                         pre_a = float(oof_sel_v["selected_alpha_pre_collapse"])
+                        if not math.isfinite(sel_a_oof) or abs(sel_a_oof - sa_f) > 1e-12:
+                            raise ValueError("oof_selection.selected_alpha inconsistent with extra.selected_alpha")
+                        if (not math.isfinite(pre_a)) or pre_a < 0.0 or pre_a > 1.0:
+                            raise ValueError(f"oof_selection.selected_alpha_pre_collapse must be finite in [0,1], got {pre_a}")
                         col_s2 = bool(oof_sel_v["collapsed_to_s2"])
                         if cate_ab:
                             if col_s2 != (pre_a > 0.0):
@@ -1502,6 +1668,11 @@ class CausalPrediction:
         ib_raw = ex.get("identification_bounds")
         if strict and ab and not isinstance(ib_raw, Mapping):
             raise ValueError("Missing required r9_pred_digest_v2 section: 'identification_bounds'")
+        if strict and (not ab):
+            if "identification_bounds" not in ex:
+                raise ValueError("Missing required r9_pred_digest_v2 section: 'identification_bounds'")
+            if ib_raw is not None and not isinstance(ib_raw, Mapping):
+                raise ValueError("Released r9_pred_digest_v2 'identification_bounds' must be None or mapping")
         ib = ib_raw if isinstance(ib_raw, Mapping) else {}
 
         css_raw = ex.get("capture_state_shift")
@@ -1572,30 +1743,50 @@ class CausalPrediction:
             if not isinstance(as_raw, Mapping):
                 raise ValueError("r9_pred_digest_v2 oof_selection.alpha_scores must be mapping")
             as_payload: dict[str, Any] = {}
+            _as_allowed_keys = {
+                "mean_diff",
+                "se_diff",
+                "z_improv",
+                "arms_ok",
+                "accepted",
+                "skip_reason",
+                "orth_rloss_mean_diff",
+                "orth_rloss_se_diff",
+                "orth_rloss_z_improv",
+                "orth_rloss_ok",
+            }
             for ak, av in as_raw.items():
                 if type(ak) is not str or not isinstance(av, Mapping):
                     raise ValueError("r9_pred_digest_v2 oof_selection.alpha_scores entries must be str -> mapping")
+                if strict:
+                    extra_ak = set(av.keys()) - _as_allowed_keys
+                    if extra_ak:
+                        raise ValueError(f"Unexpected keys in oof_selection.alpha_scores[{ak!r}]: {sorted(extra_ak)}")
                 as_payload[ak] = {
                     "mean_diff": _req(av, "mean_diff", 0.0),
-                    "se_diff": av.get("se_diff"),
+                    "se_diff": _req(av, "se_diff", None),
                     "z_improv": _req(av, "z_improv", 0.0),
-                    "arms_ok": av.get("arms_ok"),
+                    "arms_ok": _req(av, "arms_ok", None),
                     "accepted": _req(av, "accepted", False),
-                    "skip_reason": av.get("skip_reason"),
-                    "orth_rloss_mean_diff": av.get("orth_rloss_mean_diff"),
-                    "orth_rloss_se_diff": av.get("orth_rloss_se_diff"),
-                    "orth_rloss_z_improv": av.get("orth_rloss_z_improv"),
-                    "orth_rloss_ok": av.get("orth_rloss_ok"),
+                    "skip_reason": _req(av, "skip_reason", None),
+                    "orth_rloss_mean_diff": _req(av, "orth_rloss_mean_diff", None),
+                    "orth_rloss_se_diff": _req(av, "orth_rloss_se_diff", None),
+                    "orth_rloss_z_improv": _req(av, "orth_rloss_z_improv", None),
+                    "orth_rloss_ok": _req(av, "orth_rloss_ok", None),
                 }
             sel_a_v = _req(oof_raw, "selected_alpha", 0.0)
+            pre_a_v = (
+                oof_raw["selected_alpha_pre_collapse"]
+                if "selected_alpha_pre_collapse" in oof_raw
+                else (_req(oof_raw, "selected_alpha_pre_collapse", sel_a_v) if strict else sel_a_v)
+            )
+            if strict:
+                if not math.isfinite(float(sel_a_v)) or not math.isfinite(float(pre_a_v)):
+                    raise ValueError("r9_pred_digest_v2 strict mode forbids NaN/inf selected_alpha(_pre_collapse)")
             oof_payload = {
                 "z_margin": _req(oof_raw, "z_margin", 0.75),
                 "require_orthogonal_rloss": _req(oof_raw, "require_orthogonal_rloss", True),
-                "selected_alpha_pre_collapse": (
-                    oof_raw["selected_alpha_pre_collapse"]
-                    if "selected_alpha_pre_collapse" in oof_raw
-                    else (_req(oof_raw, "selected_alpha_pre_collapse", sel_a_v) if strict else sel_a_v)
-                ),
+                "selected_alpha_pre_collapse": pre_a_v,
                 "selected_alpha": sel_a_v,
                 "collapsed_to_s2": (
                     oof_raw["collapsed_to_s2"]
@@ -1612,12 +1803,31 @@ class CausalPrediction:
         if lrt_raw is None:
             lrt_payload = None
         elif isinstance(lrt_raw, Mapping):
+            _lrt_allowed_keys = {
+                "active",
+                "calibration_note",
+                "n_arms",
+                "n_streams",
+                "streams",
+                "q_grid",
+                "checkpoints",
+                "m_tot",
+                "m_b1",
+                "m_b2_lrt",
+                "m_b2_comp",
+                "n_hits",
+                "best_observed",
+            }
+            if strict:
+                extra_lrt = set(lrt_raw.keys()) - _lrt_allowed_keys
+                if extra_lrt:
+                    raise ValueError(f"Unexpected keys in rmst_support_lrt_diag: {sorted(extra_lrt)}")
             lrt_payload = {
                 "active": _req(lrt_raw, "active", False),
                 "calibration_note": _req(lrt_raw, "calibration_note", ""),
                 "n_arms": _req(lrt_raw, "n_arms", 2),
                 "n_streams": _req(lrt_raw, "n_streams", 4),
-                "streams": lrt_raw.get("streams", None),
+                "streams": _req(lrt_raw, "streams", None),
                 "q_grid": _req(lrt_raw, "q_grid", []),
                 "checkpoints": _req(lrt_raw, "checkpoints", []),
                 "m_tot": _req(lrt_raw, "m_tot", 0),
@@ -1629,6 +1839,20 @@ class CausalPrediction:
             }
         else:
             raise ValueError(f"r9_pred_digest_v2 rmst_support_lrt_diag expected mapping or None, got {type(lrt_raw).__name__}")
+        if strict:
+            for wk in (
+                "prop_weights",
+                "outcome_arm0_weights",
+                "outcome_arm1_weights",
+                "cate_weights",
+                "riesz_weights_arm0",
+                "riesz_weights_arm1",
+            ):
+                wm = ex.get(wk)
+                if isinstance(wm, Mapping):
+                    for k_w, v_w in wm.items():
+                        if isinstance(v_w, bool) or not isinstance(v_w, (int, float, np.integer, np.floating)) or not math.isfinite(float(v_w)):
+                            raise ValueError(f"r9_pred_digest_v2 strict mode forbids non-finite {wk}[{k_w!r}]={v_w!r}")
 
         if "balance_max_smd" in ex:
             bal_smd_raw = ex["balance_max_smd"]
@@ -1813,6 +2037,8 @@ class CausalPrediction:
         strict: bool = False,
     ) -> str:
         """Deterministic SHA-256 over frozen predictions (legacy v1 + byte-level r9_pred_digest_v2)."""
+        if version not in (None, "v1", "v2"):
+            raise ValueError(f"Unsupported prediction digest version: {version!r} (expected None, 'v1', or 'v2')")
         is_r9 = bool(
             isinstance(self.extra, Mapping)
             and any(
