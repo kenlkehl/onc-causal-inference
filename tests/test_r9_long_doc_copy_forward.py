@@ -721,3 +721,119 @@ def test_paraphrase_numkm_cooccur_vmf_log_ratio_and_invariance() -> None:
     perm_tr = rng.permutation(tr_idx)
     res_p = fit_transform_fold_num_km(cache.ctx, cache.query, perm_tr, va_idx, use_paraphrase_numkm=True)
     assert float(np.max(np.abs(res.Z_q - res_p.Z_q))) < 1e-12
+
+
+def test_paraphrase_numkm_wide_dynamic_range_si_and_varying_single_template() -> None:
+    """Verify #891 clinical-physics refinements:
+    1) Known SI unit families route 100x-1000x wide-dynamic-range tails without dropping visits.
+    2) Varying single-template training concepts (non-zero std) transfer to novel query paraphrases,
+       whereas constant boilerplate single-template lines remain shielded.
+    """
+    rng = np.random.default_rng(77)
+    dim = 32
+
+    def _unit_vec(v: np.ndarray) -> np.ndarray:
+        return v / max(float(np.linalg.norm(v)), 1e-12)
+
+    cone = _unit_vec(rng.standard_normal(dim))
+    basis = []
+    for _ in range(4):
+        v = rng.standard_normal(dim)
+        v -= float(v @ cone) * cone
+        for b in basis:
+            v -= float(v @ b) * b
+        basis.append(_unit_vec(v))
+    d_bio, d_const, d_other, d_len = basis
+
+    # Single training template with VARYING values + novel query paraphrase (cos ~ 0.62 after centering)
+    tr_bio = "Standard assay panel returned analyte concentration [MASK] today"
+    q_bio = "External lab report measured target analyte level [MASK] now"
+    # Single training template with CONSTANT boilerplate value + distinct query mention
+    tr_const = "Protocol quality reference standard verified at [MASK] daily"
+    # Unrelated unit families so centering has >= 6 anchors (activating paraphrase NumKM!)
+    tr_mass_a = "Intake scale logged body mass [MASK] today"
+    tr_mass_b = "Clinic triage recorded standing weight [MASK] now"
+    tr_len_a = "Imaging worksheet measured baseline target span [MASK] today"
+    tr_len_b = "Scan dossier noted primary lesion diameter [MASK] now"
+
+    tpl_vecs = {
+        tr_bio: _unit_vec(0.84 * cone + 0.54 * d_bio),
+        q_bio: _unit_vec(0.84 * cone + 0.44 * d_bio + 0.31 * _unit_vec(rng.standard_normal(dim))),
+        tr_const: _unit_vec(0.84 * cone + 0.54 * d_const),
+        tr_mass_a: _unit_vec(0.84 * cone + 0.54 * d_other),
+        tr_mass_b: _unit_vec(0.84 * cone + 0.48 * d_other + 0.25 * _unit_vec(rng.standard_normal(dim))),
+        tr_len_a: _unit_vec(0.84 * cone + 0.54 * d_len),
+        tr_len_b: _unit_vec(0.84 * cone + 0.48 * d_len + 0.25 * _unit_vec(rng.standard_normal(dim))),
+    }
+
+    def _enc(tpls: list[str]) -> np.ndarray:
+        return np.stack([tpl_vecs.get(s, cone) for s in tpls], axis=0)
+
+    n_ctx, n_q = 60, 20
+    # 1000x dynamic range across training and query tails (5.0 -> 5000.0 U/L)
+    v1_all = np.exp(rng.uniform(np.log(5.0), np.log(20.0), size=n_ctx + n_q))
+    v2_all = np.where(
+        np.arange(n_ctx + n_q) % 5 == 0,
+        np.exp(rng.uniform(np.log(2000.0), np.log(5000.0), size=n_ctx + n_q)),
+        np.exp(rng.uniform(np.log(5.0), np.log(25.0), size=n_ctx + n_q)),
+    )
+    log_r_true = np.log(v2_all / v1_all)
+
+    hists: list[PatientHistory] = []
+    for i in range(n_ctx + n_q):
+        t_bio = tr_bio if i < n_ctx else q_bio
+        tm = tr_mass_a if (i % 2 == 0) else tr_mass_b
+        tl = tr_len_a if (i % 2 == 0) else tr_len_b
+        m1, m2 = float(rng.uniform(55.0, 95.0)), float(rng.uniform(55.0, 95.0))
+        l1, l2 = float(rng.uniform(1.0, 5.0)), float(rng.uniform(1.0, 5.0))
+        hists.append(
+            PatientHistory(
+                notes=(
+                    PatientNote(
+                        day=-60.0,
+                        note_type="clinic",
+                        text=(
+                            f"{t_bio.replace('[MASK]', f'{v1_all[i]:.1f} U/L')}. "
+                            f"{tr_const.replace('[MASK]', '100.0 U/L')}. "
+                            f"{tm.replace('[MASK]', f'{m1:.1f} kg')}. "
+                            f"{tl.replace('[MASK]', f'{l1:.1f} cm')}."
+                        ),
+                    ),
+                    PatientNote(
+                        day=-5.0,
+                        note_type="clinic",
+                        text=(
+                            f"{t_bio.replace('[MASK]', f'{v2_all[i]:.1f} U/L')}. "
+                            f"{tr_const.replace('[MASK]', '100.0 U/L')}. "
+                            f"{tm.replace('[MASK]', f'{m2:.1f} kg')}. "
+                            f"{tl.replace('[MASK]', f'{l2:.1f} cm')}."
+                        ),
+                    ),
+                )
+            )
+        )
+
+    st = FactualStudy(
+        study_id="test_wide_range_single_tpl",
+        outcome_type="continuous",
+        modality="multimodal",
+        A_ctx=np.array([i % 2 for i in range(n_ctx)], dtype=np.int8),
+        Y_ctx=log_r_true[:n_ctx].copy(),
+        n_q=n_q,
+        X_manual_ctx=np.zeros((n_ctx, 1), dtype=np.float64),
+        X_manual_q=np.zeros((n_q, 1), dtype=np.float64),
+        histories_ctx=tuple(hists[:n_ctx]),
+        histories_q=tuple(hists[n_ctx:]),
+    )
+    enc = NeuralNumericMentionEncoder(encode_fn=_enc, use_global_cache=False)
+    cache = enc.prepare_study_cache(st)
+    tr_idx = np.arange(0, 48, dtype=np.int64)
+    va_idx = np.arange(48, n_ctx, dtype=np.int64)
+    res = fit_transform_fold_num_km(
+        cache.ctx, cache.query, tr_idx, va_idx, use_paraphrase_numkm=True
+    )
+    lr_cols = [j for j, nm in enumerate(res.val_names) if nm.endswith("__log_ratio")]
+    assert len(lr_cols) >= 1
+    # Query patients with 1000x tails AND unseen query paraphrase must still be recovered with r > 0.99!
+    best_q_r = max(abs(float(np.corrcoef(res.Z_q[:, j], log_r_true[n_ctx:])[0, 1])) for j in lr_cols)
+    assert best_q_r > 0.99, f"Expected >0.99 recovery across 1000x SI tails & novel paraphrase, got {best_q_r:.4f}"

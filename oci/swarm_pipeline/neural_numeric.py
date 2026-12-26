@@ -2347,8 +2347,21 @@ def _route_and_collect_mentions(
                 unit_ok[aid, ci] = True
     sims_u_masked = np.where(unit_ok, sims_u, -2.0)
 
-    # Precompute per-cluster routing scale tolerance (allows broad biological tails, blocks cross-scale)
-    scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
+    # Precompute per-cluster routing scale tolerance: keep tight 2.8/3*IQR for unitless
+    # "unknown" clusters, while relaxing known physical SI unit families under vMF bipartite
+    # routing so wide-dynamic-range quantities (e.g., 100x-1000x tails) stay routed.
+    if use_vmf_bipartite:
+        scale_tols = np.asarray(
+            [
+                max(7.5, 4.0 * float(tcent.slog_iqrs[ci]))
+                if tcent.unit_families[ci] != "unknown"
+                else max(2.8, 3.0 * float(tcent.slog_iqrs[ci]))
+                for ci in range(k)
+            ],
+            dtype=np.float64,
+        )
+    else:
+        scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
 
     cell_day_hits: dict[tuple[int, int], dict[float, list[tuple[float, float, float]]]] = {}
     if use_vmf_bipartite and tcent.is_tight is not None and tcent.priors is not None and len(tcent.is_tight) == k:
@@ -2969,7 +2982,13 @@ def fit_transform_fold_num_km(
                     fj = fam_groups[gj]
                     if not _units_compatible(fi, fj):
                         continue
-                    if not _scales_compatible(med_groups[gi], iqr_groups[gi], med_groups[gj], iqr_groups[gj], min_tol=1.5, iqr_mult=1.5):
+                    known_both = (fi != "unknown") and (fj != "unknown")
+                    s_min_tol = 4.5 if known_both else 1.5
+                    s_iqr_mult = 2.5 if known_both else 1.5
+                    if not _scales_compatible(
+                        med_groups[gi], iqr_groups[gi], med_groups[gj], iqr_groups[gj],
+                        min_tol=s_min_tol, iqr_mult=s_iqr_mult,
+                    ):
                         continue
                     if any((min(a, b), max(a, b)) in cannot_merge_pairs for a in mi for b in mj):
                         continue
@@ -2979,7 +2998,6 @@ def fit_transform_fold_num_km(
                     vj_r /= max(float(np.linalg.norm(vj_r)), 1e-12)
                     sim_c = float(vi_c @ vj_c)
                     sim_r = float(vi_r @ vj_r)
-                    known_both = (fi != "unknown") and (fj != "unknown")
                     if known_both:
                         max_mem_c = max(float(pool_dense_c[a] @ pool_dense_c[b]) for a in mi for b in mj)
                         pco = sum(pat_co_pairs.get((min(a, b), max(a, b)), 0) for a in mi for b in mj)
@@ -3033,7 +3051,13 @@ def fit_transform_fold_num_km(
                 c_embs_list.append(vc)
                 cnt_k = float(np.sum(pool_raw_counts[mi]))
                 msim_k = float(np.sum(pool_raw_counts[mi] * (pool_dense_c[mi] @ vc)) / max(cnt_k, 1.0))
-                c_tight_list.append(bool(len(mi) == 1 and msim_k > 0.98))
+                # Gate tight boilerplate shield on near-zero tr value spread so varying
+                # single-template clinical concepts still transfer to novel query paraphrases.
+                is_const_tr = False
+                if len(mi) == 1 and msim_k > 0.98:
+                    raw_v_mi = list(pd_vals.get(mi[0], {}).values())
+                    is_const_tr = bool(len(raw_v_mi) >= 2 and float(np.std(raw_v_mi)) <= 1e-9)
+                c_tight_list.append(bool(len(mi) == 1 and msim_k > 0.98 and is_const_tr))
                 c_prior_list.append(cnt_k / tot_cnt)
             tcent = _TypedCentroidSet(
                 embs=np.ascontiguousarray(np.stack(c_embs_list, axis=0), dtype=np.float64),
