@@ -543,3 +543,181 @@ def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() 
     clf_f2 = LogisticRegression(C=2.0, max_iter=500).fit(f2_tr.blocks["text_temporal"], y_arr[:32])
     auc_f2 = roc_auc_score(y_arr[32:], clf_f2.predict_proba(f2_q.blocks["text_temporal"])[:, 1])
     assert auc_f2 >= 0.95, f"Expected featurizer_v2 recency-weighted M_novel AUROC >= 0.95, got {auc_f2:.3f}"
+
+
+def test_paraphrase_numkm_cooccur_vmf_log_ratio_and_invariance() -> None:
+    """Domain-general paraphrase NumKM (use_paraphrase_numkm=True):
+    1. Sentence splitter splits cleanly after trailing dates/numbers ('... on 2024-04-17. Next ...').
+    2. Same-note co-occurrence cannot_merge separates distinct same-unit concepts while
+       merging mutually exclusive cross-visit paraphrases into 1 longitudinal concept.
+    3. Dispersion-aware vMF 1-to-1 routing prevents tight single-template boilerplate from
+       stealing novel query paraphrases, emitting positive-scale dimensionless log_ratio.
+    4. Exact 0.0 query-batch independence, 0.0 validation isolation, and row-order invariance.
+    """
+    from oci.swarm_pipeline.neural_numeric import (
+        NeuralNumericMentionEncoder,
+        fit_transform_fold_num_km,
+        parse_patient_numeric_mentions,
+    )
+
+    # 1. Clean sentence splitting after trailing calendar date (never merges adjacent sentences)
+    h_date = PatientHistory(
+        notes=(
+            PatientNote(
+                day=-10.0,
+                note_type="clinic",
+                text="Reference interval (135-145 mEq/L) printed on 2024-04-17. Standing weight measured 68.4 kg today.",
+            ),
+        )
+    )
+    parsed_d = parse_patient_numeric_mentions(h_date)
+    assert len(parsed_d) == 1
+    assert "2024-04-17" not in parsed_d[0].template and "Reference" not in parsed_d[0].template
+    assert abs(parsed_d[0].value - 68400.0) < 1e-6 and parsed_d[0].unit_family == "mass"
+
+    # 2. Synthetic anisotropic cone embeddings (simulating BERT-family anisotropy ||mean|| ~ 0.85):
+    #    - 3 mutually exclusive paraphrases of a patient length measurement across 2 visits
+    #    - 1 co-occurring same-unit distractor template (calibration standard) in the SAME note
+    #    - Unseen query paraphrases with moderate similarity to the 3 patient paraphrases
+    rng = np.random.default_rng(9102)
+    dim = 48
+    cone = rng.standard_normal(dim)
+    cone /= np.linalg.norm(cone)
+    dir_pat = rng.standard_normal(dim)
+    dir_pat -= float(dir_pat @ cone) * cone
+    dir_pat /= np.linalg.norm(dir_pat)
+    dir_dist = rng.standard_normal(dim)
+    dir_dist -= float(dir_dist @ cone) * cone + float(dir_dist @ dir_pat) * dir_pat
+    dir_dist /= np.linalg.norm(dir_dist)
+
+    def _unit_vec(v: np.ndarray) -> np.ndarray:
+        return v / max(float(np.linalg.norm(v)), 1e-12)
+
+    # Deterministic noise directions per template so all vectors live in a realistic narrow cone
+    tpl_vecs: dict[str, np.ndarray] = {}
+    ctx_pat_tpls = [
+        "Scan sheet recorded target focus diameter [MASK] today",
+        "Radiology worksheet noted dominant focus extent [MASK] now",
+        "Tomography review listed primary focus span [MASK] here",
+    ]
+    q_pat_tpls = [
+        "External imaging dossier calculated main focus width [MASK] today",
+        "Community scan review estimated chief focus caliber [MASK] now",
+    ]
+    dist_tpl = "Calibration phantom grid marks [MASK] on quality check"
+
+    for i, t in enumerate(ctx_pat_tpls):
+        eps = rng.standard_normal(dim)
+        eps -= float(eps @ cone) * cone + float(eps @ dir_pat) * dir_pat
+        eps /= np.linalg.norm(eps)
+        tpl_vecs[t] = _unit_vec(0.86 * cone + 0.32 * dir_pat + 0.38 * eps)
+    for i, t in enumerate(q_pat_tpls):
+        eps = rng.standard_normal(dim)
+        eps -= float(eps @ cone) * cone + float(eps @ dir_pat) * dir_pat
+        eps /= np.linalg.norm(eps)
+        tpl_vecs[t] = _unit_vec(0.86 * cone + 0.30 * dir_pat + 0.35 * eps)
+    # Distractor sits in same cone along orthogonal direction dir_dist
+    tpl_vecs[dist_tpl] = _unit_vec(0.86 * cone + 0.48 * dir_dist)
+    # Extra unrelated templates in another unit family so centering has >= 6 anchors
+    extra_mass_tpls = [
+        "Intake scale recorded body mass [MASK] on arrival",
+        "Nursing chart logged standing weight [MASK] today",
+        "Clinic triage entered patient mass [MASK] now",
+    ]
+    dir_mass = rng.standard_normal(dim)
+    dir_mass -= float(dir_mass @ cone) * cone
+    dir_mass /= np.linalg.norm(dir_mass)
+    for t in extra_mass_tpls:
+        eps = rng.standard_normal(dim)
+        eps /= np.linalg.norm(eps)
+        tpl_vecs[t] = _unit_vec(0.86 * cone + 0.35 * dir_mass + 0.30 * eps)
+
+    def _mock_mask_encode(tpls: list[str]) -> np.ndarray:
+        out = np.zeros((len(tpls), dim), dtype=np.float64)
+        for ii, s in enumerate(tpls):
+            out[ii] = tpl_vecs.get(s, cone)
+        return out
+
+    n_ctx, n_q = 80, 20
+    log_r_true = np.zeros(n_ctx + n_q, dtype=np.float64)
+    hists_all: list[PatientHistory] = []
+    for i in range(n_ctx + n_q):
+        v1 = float(np.exp(rng.uniform(np.log(0.4), np.log(4.0))))
+        v2 = float(np.exp(rng.uniform(np.log(0.4), np.log(4.0))))
+        log_r_true[i] = float(np.log(v2 / v1))
+        m1 = float(rng.uniform(55.0, 95.0))
+        m2 = float(rng.uniform(55.0, 95.0))
+        # Alternate cm vs mm on early/recent visits to test SI unit canonicalization + log_ratio invariance!
+        u1 = f"{v1:.2f} cm" if (i % 2 == 0) else f"{v1 * 10.0:.1f} mm"
+        u2 = f"{v2 * 10.0:.1f} mm" if (i % 2 == 0) else f"{v2:.2f} cm"
+        pool_t = ctx_pat_tpls if i < n_ctx else q_pat_tpls
+        t1 = pool_t[i % len(pool_t)].replace("[MASK]", u1)
+        t2 = pool_t[(i + 1) % len(pool_t)].replace("[MASK]", u2)
+        tm1 = extra_mass_tpls[i % len(extra_mass_tpls)].replace("[MASK]", f"{m1:.1f} kg")
+        tm2 = extra_mass_tpls[(i + 1) % len(extra_mass_tpls)].replace("[MASK]", f"{m2:.1f} kg")
+        td1 = dist_tpl.replace("[MASK]", f"{float(rng.uniform(1.0, 3.0)):.2f} cm")
+        td2 = dist_tpl.replace("[MASK]", f"{float(rng.uniform(1.0, 3.0)):.2f} cm")
+        hists_all.append(
+            PatientHistory(
+                notes=(
+                    PatientNote(day=-90.0, note_type="clinic", text=f"Audit date 2024-03-01. {t1}. {td1}. {tm1}."),
+                    PatientNote(day=-10.0, note_type="clinic", text=f"Audit date 2024-06-01. {t2}. {td2}. {tm2}."),
+                )
+            )
+        )
+
+    st = FactualStudy(
+        study_id="test_paraphrase_numkm",
+        outcome_type="continuous",
+        modality="multimodal",
+        A_ctx=np.array([i % 2 for i in range(n_ctx)], dtype=np.int8),
+        Y_ctx=log_r_true[:n_ctx].copy(),
+        n_q=n_q,
+        X_manual_ctx=np.zeros((n_ctx, 1), dtype=np.float64),
+        X_manual_q=np.zeros((n_q, 1), dtype=np.float64),
+        histories_ctx=tuple(hists_all[:n_ctx]),
+        histories_q=tuple(hists_all[n_ctx:]),
+    )
+    enc = NeuralNumericMentionEncoder(encode_fn=_mock_mask_encode, use_global_cache=False)
+    cache = enc.prepare_study_cache(st)
+    assert cache.active
+    tr_idx = np.arange(0, 60, dtype=np.int64)
+    va_idx = np.arange(60, n_ctx, dtype=np.int64)
+    res = fit_transform_fold_num_km(
+        cache.ctx, cache.query, tr_idx, va_idx, use_paraphrase_numkm=True
+    )
+    # Must cleanly consolidate to 3 clusters (patient length, distractor length, patient mass)
+    assert res.n_clusters_kept == 3, f"Expected 3 consolidated clusters, got {res.n_clusters_kept}: {res.cluster_labels}"
+    lr_cols = [j for j, nm in enumerate(res.val_names) if nm.endswith("__log_ratio")]
+    assert len(lr_cols) >= 2
+    # Recovered query log_ratio must correlate > 0.99 with true log(v2 / v1) across unseen query paraphrases!
+    best_q_r = max(abs(float(np.corrcoef(res.Z_q[:, j], log_r_true[n_ctx:])[0, 1])) for j in lr_cols)
+    assert best_q_r > 0.99, f"Expected near-exact log_ratio recovery on unseen query paraphrases, got r={best_q_r:.4f}"
+
+    # Exact 0.0 query-batch independence (singleton vs batched query)
+    q_one = cache.query.subset_patients(np.array([0], dtype=np.int64))
+    res_1 = fit_transform_fold_num_km(cache.ctx, q_one, tr_idx, va_idx, use_paraphrase_numkm=True)
+    assert float(np.max(np.abs(res.Z_q[:1] - res_1.Z_q))) == 0.0
+
+    # Exact 0.0 validation/query isolation (corrupting va values cannot change Z_tr or Z_q)
+    st_va_mut = FactualStudy(
+        study_id="test_paraphrase_numkm_mut",
+        outcome_type="continuous",
+        modality="multimodal",
+        A_ctx=st.A_ctx,
+        Y_ctx=st.Y_ctx,
+        n_q=n_q,
+        X_manual_ctx=st.X_manual_ctx,
+        X_manual_q=st.X_manual_q,
+        histories_ctx=tuple(hists_all[:60]) + tuple(PatientHistory(notes=()) for _ in range(20)),
+        histories_q=st.histories_q,
+    )
+    cache_mut = enc.prepare_study_cache(st_va_mut)
+    res_mut = fit_transform_fold_num_km(cache_mut.ctx, cache_mut.query, tr_idx, va_idx, use_paraphrase_numkm=True)
+    assert float(np.max(np.abs(res.Z_tr - res_mut.Z_tr))) == 0.0
+    assert float(np.max(np.abs(res.Z_q - res_mut.Z_q))) == 0.0
+
+    # Exact row-order invariance on tr_idx permutation
+    perm_tr = rng.permutation(tr_idx)
+    res_p = fit_transform_fold_num_km(cache.ctx, cache.query, perm_tr, va_idx, use_paraphrase_numkm=True)
+    assert float(np.max(np.abs(res.Z_q - res_p.Z_q))) < 1e-12
