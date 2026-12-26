@@ -16,6 +16,7 @@ distinct from a confidence interval. See docs/swarm/round7/using_v35.md.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 import hashlib
@@ -71,6 +72,7 @@ from oci.swarm_pipeline.round3_components import (
 )
 from oci.swarm_pipeline.arm_calibration import (
     calibrate_arm_predictions,
+    calibrate_continuous_midpoint_once,
     calibrate_deployed_arm_pair,
     calibrate_rmst_midpoint_once,
     project_logit_moment_arms,
@@ -954,10 +956,30 @@ def _binary_col_mask(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         axis=0,
     )
     if np.any(is_bin):
-        span = cmax[is_bin] - cmin[is_bin]
-        frac_hi = np.mean(np.abs(X[:, is_bin] - cmax[None, is_bin]) < 1e-7, axis=0)
-        flips[is_bin] = np.where((span > 1e-7) & (frac_hi > 0.5 + 1e-12), -1.0, 1.0)
+        bin_idx = np.flatnonzero(is_bin)
+        span = cmax[bin_idx] - cmin[bin_idx]
+        frac_hi = np.mean(np.abs(X[:, bin_idx] - cmax[None, bin_idx]) < 1e-7, axis=0)
+        flips[bin_idx] = np.where((span > 1e-7) & (frac_hi > 0.5 + 1e-12), -1.0, 1.0)
+        if _R9_CANON_GRAM_TIEBREAK.get() and p >= 2 and X.shape[0] >= 4:
+            exact_half = (span > 1e-7) & (np.abs(frac_hi - 0.5) <= 1e-12)
+            if np.any(exact_half):
+                # Canonicalize exact 50/50 binary splits using the sign of their dot product
+                # with the even row-energy sum_{k != j} u_{ik}^2 (exact col-perm, row-order,
+                # continuous sign-flip, and binary 1-x flip invariant!).
+                Xc = X - np.mean(X, axis=0, keepdims=True)
+                sd_all = np.std(Xc, axis=0)
+                ok_all = np.isfinite(sd_all) & (sd_all > 1e-8)
+                U2 = np.divide(Xc, np.where(ok_all, sd_all, 1.0)[None, :], out=np.zeros_like(Xc), where=ok_all[None, :]) ** 2
+                tot_u2 = np.sum(U2, axis=1)
+                for local_k in np.flatnonzero(exact_half):
+                    j = int(bin_idx[local_k])
+                    row_e = tot_u2 - U2[:, j]
+                    if float(np.dot(Xc[:, j], row_e)) < -1e-12:
+                        flips[j] = -1.0
     return is_bin, flips
+
+
+_R9_CANON_GRAM_TIEBREAK: ContextVar[bool] = ContextVar("_R9_CANON_GRAM_TIEBREAK", default=False)
 
 
 def _canonical_col_keys(X: np.ndarray, *, sign_canonicalize: bool = False) -> list[tuple[float, ...]]:
@@ -973,10 +995,38 @@ def _canonical_col_keys(X: np.ndarray, *, sign_canonicalize: bool = False) -> li
     x2 = Xu * Xu
     m3 = np.round(np.mean(x2 * Xu, axis=0), 5)
     m4 = np.round(np.mean(x2 * x2, axis=0), 5)
-    return [
+    base_keys = [
         (float(m1[j]), float(sd[j]), float(ma[j]), float(qs[0, j]), float(qs[1, j]), float(m3[j]), float(m4[j]))
         for j in range(p)
     ]
+    if _R9_CANON_GRAM_TIEBREAK.get() and p >= 2 and X.shape[0] >= 4 and len(set(base_keys)) < p:
+        # Break exact marginal ties (e.g., two binary columns with identical prevalence)
+        # using column-permutation-, row-order-, and sign-flip-invariant Gram r^2 summaries.
+        counts: dict[tuple[float, ...], int] = {}
+        for bk in base_keys:
+            counts[bk] = counts.get(bk, 0) + 1
+        Xc = Xu - np.mean(Xu, axis=0, keepdims=True)
+        sd_raw = np.std(Xc, axis=0)
+        ok_sd = np.isfinite(sd_raw) & (sd_raw > 1e-8)
+        U = np.divide(Xc, np.where(ok_sd, sd_raw, 1.0)[None, :], out=np.zeros_like(Xc), where=ok_sd[None, :])
+        inv_n = 1.0 / float(X.shape[0])
+        k_top = min(4, p)
+        out_keys: list[tuple[float, ...]] = []
+        for j, bk in enumerate(base_keys):
+            if counts[bk] > 1 and ok_sd[j]:
+                r2 = ((U[:, j] @ U) * inv_n) ** 2
+                r2[j] = 0.0
+                tie = (
+                    round(float(np.sum(r2)), 6),
+                    round(float(np.max(r2)), 6),
+                    round(float(np.sum(r2 * r2)), 6),
+                    round(float(np.sum(np.sort(r2)[-k_top:])), 6),
+                )
+            else:
+                tie = (0.0, 0.0, 0.0, 0.0)
+            out_keys.append(bk + tie)
+        return out_keys
+    return base_keys
 
 
 class _CanonicalFeatureAdapter:
@@ -1028,6 +1078,194 @@ def _univariate_t_scores(X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray
     ws = float(np.sum(w))
     prod = (w * (y - float((w @ y) / ws)))[:, None] * (X - ((w @ X) / ws)[None, :])
     return np.abs(np.sum(prod, axis=0)) / np.sqrt(np.sum(prod * prod, axis=0) + 1e-12)
+
+
+def _chi2_df_to_chi2_1(stat: float, df: int) -> float:
+    """Map a df-degree-of-freedom chi2 statistic to its exact 1-df equivalent (zero null inflation)."""
+    if not math.isfinite(stat) or stat <= 0.0:
+        return 0.0
+    log_sf = float(sp_stats.chi2.logsf(stat, df=df))
+    if not math.isfinite(log_sf) or log_sf >= -1e-12:
+        return 0.0
+    if log_sf > -680.0:
+        p_val = math.exp(log_sf)
+        q1 = float(sp_stats.chi2.isf(p_val, df=1))
+        return q1 if math.isfinite(q1) and q1 > 0.0 else 0.0
+    two_neg = -2.0 * log_sf
+    return max(0.0, two_neg - math.log(max(two_neg, 1.0)))
+
+
+def _harmonic_1d_marginal_scores(X: np.ndarray, y: np.ndarray, *, n_harm: int = 4) -> np.ndarray:
+    """Rank-based orthogonal harmonic 1D nonlinear marginal screen (exact chi2_1 calibrated).
+
+    Uses tie-aware mid-ranks mapped to u in [-1, 1] so u(-x) = -u(x) exactly, giving exact
+    row-order, column-permutation, sign-flip, monotone-transform, and affine-y invariance.
+    """
+    n, p = X.shape
+    if p == 0 or n < 40:
+        return np.zeros(p, dtype=np.float64)
+    yc = y - float(np.mean(y))
+    yn = float(np.linalg.norm(yc))
+    if not math.isfinite(yn) or yn < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    yu = yc / yn
+    out = np.zeros(p, dtype=np.float64)
+    ks = np.arange(1, int(n_harm) + 1, dtype=np.float64)
+    df = 2 * int(n_harm)
+    eye_df = 1e-6 * np.eye(df, dtype=np.float64)
+    inv_nm1 = 2.0 / float(max(n - 1, 1))
+    for j in range(p):
+        col = X[:, j]
+        if not np.all(np.isfinite(col)):
+            continue
+        if len(np.unique(col)) < 12:
+            continue
+        rk = sp_stats.rankdata(col, method="average")
+        u = (rk - 1.0) * inv_nm1 - 1.0
+        ang = math.pi * u[:, None] * ks[None, :]
+        H = np.hstack((np.sin(ang), np.cos(ang)))
+        H -= np.mean(H, axis=0, keepdims=True)
+        G = H.T @ H + eye_df
+        hy = H.T @ yu
+        try:
+            r2 = float(np.clip(hy @ np.linalg.solve(G, hy), 0.0, 0.999999))
+        except np.linalg.LinAlgError:
+            continue
+        out[j] = _chi2_df_to_chi2_1(float(n) * r2, df=df)
+    return out
+
+
+def _harmonic_1d_cate_rao_scores(
+    X: np.ndarray,
+    W_res: np.ndarray,
+    R_res: np.ndarray,
+    w_prec: np.ndarray | None = None,
+    *,
+    n_harm: int = 4,
+) -> np.ndarray:
+    """Rank-based orthogonal harmonic 1D generalized Rao score for non-monotone CATE modifiers.
+
+    Exact swap symmetry (W_res -> -W_res), affine-y invariance, sign-flip invariance, and
+    exact chi2_df -> chi2_1 calibration (zero null false-positive inflation).
+    """
+    n, p = X.shape
+    if p == 0 or n < 40:
+        return np.zeros(p, dtype=np.float64)
+    wp = np.ones(n, dtype=np.float64) if w_prec is None else w_prec
+    w2 = wp * (W_res * W_res)
+    w2s = float(np.sum(w2))
+    if not math.isfinite(w2s) or w2s < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    e_res = R_res - W_res * float(np.dot(wp * W_res, R_res) / w2s)
+    e_var = max(float(np.mean(wp * (e_res * e_res))), 1e-12)
+    we = wp * W_res * e_res
+    out = np.zeros(p, dtype=np.float64)
+    ks = np.arange(1, int(n_harm) + 1, dtype=np.float64)
+    df = 2 * int(n_harm)
+    eye_df = 1e-6 * np.eye(df, dtype=np.float64)
+    inv_nm1 = 2.0 / float(max(n - 1, 1))
+    for j in range(p):
+        col = X[:, j]
+        if not np.all(np.isfinite(col)):
+            continue
+        if len(np.unique(col)) < 12:
+            continue
+        rk = sp_stats.rankdata(col, method="average")
+        u = (rk - 1.0) * inv_nm1 - 1.0
+        ang = math.pi * u[:, None] * ks[None, :]
+        H = np.hstack((np.sin(ang), np.cos(ang)))
+        H -= np.mean(H, axis=0, keepdims=True)
+        G = (H.T * w2[None, :]) @ H + eye_df * max(w2s / float(n), 1e-6)
+        hw = H.T @ we
+        try:
+            stat = float(hw @ np.linalg.solve(G, hw)) / e_var
+        except np.linalg.LinAlgError:
+            continue
+        if math.isfinite(stat) and stat > 0.0:
+            out[j] = _chi2_df_to_chi2_1(stat, df=df)
+    return out
+
+
+def _quantile_bin_1d_marginal_scores(X: np.ndarray, y: np.ndarray, *, n_bins: int = 8) -> np.ndarray:
+    """Sign-flip-symmetric equal-mass rank-bin ANOVA 1D nonlinear marginal screen (chi2_1 calibrated).
+
+    Detects fine-scale non-monotone / multi-band 1D curves with near-zero linear or quadratic
+    projection while matching the exact 1-df chi2 null tail (zero null false-positive inflation).
+    """
+    n, p = X.shape
+    k = int(n_bins)
+    if p == 0 or n < max(4 * k, 32):
+        return np.zeros(p, dtype=np.float64)
+    yc = y - float(np.mean(y))
+    yn = float(np.linalg.norm(yc))
+    if not math.isfinite(yn) or yn < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    yu = yc / yn
+    out = np.zeros(p, dtype=np.float64)
+    inv_n = float(k) / float(n)
+
+    def _one_dir(col_v: np.ndarray) -> float:
+        rk = sp_stats.rankdata(col_v, method="average")
+        bins = np.clip(np.floor((rk - 0.5) * inv_n).astype(np.int64), 0, k - 1)
+        cnts = np.bincount(bins, minlength=k).astype(np.float64)
+        nz = cnts > 0.0
+        n_nz = int(np.sum(nz))
+        if n_nz < 2:
+            return 0.0
+        sums = np.bincount(bins, weights=yu, minlength=k)
+        q_stat = float(n) * float(np.sum((sums[nz] * sums[nz]) / cnts[nz]))
+        return _chi2_df_to_chi2_1(q_stat, df=n_nz - 1)
+
+    for j in range(p):
+        col = X[:, j]
+        if not np.all(np.isfinite(col)) or len(np.unique(col)) < k + 2:
+            continue
+        out[j] = 0.5 * (_one_dir(col) + _one_dir(-col))
+    return out
+
+
+def _quantile_bin_1d_cate_rao_scores(
+    X: np.ndarray,
+    W_res: np.ndarray,
+    R_res: np.ndarray,
+    w_prec: np.ndarray | None = None,
+    *,
+    n_bins: int = 8,
+) -> np.ndarray:
+    """Sign-flip- & swap-symmetric equal-mass rank-bin 1D Rao score for non-monotone CATE modifiers."""
+    n, p = X.shape
+    k = int(n_bins)
+    if p == 0 or n < max(4 * k, 32):
+        return np.zeros(p, dtype=np.float64)
+    wp = np.ones(n, dtype=np.float64) if w_prec is None else w_prec
+    w2 = wp * (W_res * W_res)
+    w2s = float(np.sum(w2))
+    if not math.isfinite(w2s) or w2s < 1e-12:
+        return np.zeros(p, dtype=np.float64)
+    e_res = R_res - W_res * float(np.dot(wp * W_res, R_res) / w2s)
+    e_var = max(float(np.mean(wp * (e_res * e_res))), 1e-12)
+    we = wp * W_res * e_res
+    out = np.zeros(p, dtype=np.float64)
+    inv_n = float(k) / float(n)
+
+    def _one_dir(col_v: np.ndarray) -> float:
+        rk = sp_stats.rankdata(col_v, method="average")
+        bins = np.clip(np.floor((rk - 0.5) * inv_n).astype(np.int64), 0, k - 1)
+        den = np.bincount(bins, weights=w2, minlength=k)
+        nz = den > 1e-12
+        n_nz = int(np.sum(nz))
+        if n_nz < 2:
+            return 0.0
+        num = np.bincount(bins, weights=we, minlength=k)
+        q_stat = float(np.sum((num[nz] * num[nz]) / den[nz])) / e_var
+        return _chi2_df_to_chi2_1(q_stat, df=n_nz - 1)
+
+    for j in range(p):
+        col = X[:, j]
+        if not np.all(np.isfinite(col)) or len(np.unique(col)) < k + 2:
+            continue
+        out[j] = 0.5 * (_one_dir(col) + _one_dir(-col))
+    return out
 
 
 def _marginal_relevance_scores(X: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -2187,6 +2425,71 @@ def _scan_3way_triples(
     return scan_idx, hits
 
 
+def _fast_wide_2way_chi2_boost(
+    X_tr: np.ndarray,
+    aug: np.ndarray,
+    score_vec_tr: np.ndarray,
+    *,
+    max_scan: int = 256,
+    max_pairs: int = 16,
+) -> None:
+    """O(1)-BLAS wide 2-way pure-interaction parent rescue over up to 256 columns.
+
+    Exact invariance to column permutation, sign flip, row order, treatment swap, and affine y.
+    """
+    n, p = X_tr.shape
+    if p < 2 or n < 24:
+        return
+    wc = score_vec_tr - float(np.mean(score_vec_tr))
+    wn = float(np.linalg.norm(wc))
+    if not math.isfinite(wn) or wn < 1e-12:
+        return
+    w_u = wc / wn
+    keys = _canonical_col_keys(X_tr, sign_canonicalize=True)
+    if p > max_scan:
+        s_idx = np.sort(
+            np.asarray(
+                sorted(range(p), key=lambda j: (-round(float(aug[j]), 7), keys[j]))[:max_scan],
+                dtype=np.int64,
+            )
+        )
+    else:
+        s_idx = np.arange(p, dtype=np.int64)
+    d = int(len(s_idx))
+    if d < 2:
+        return
+    Zc = X_tr[:, s_idx] - np.mean(X_tr[:, s_idx], axis=0, keepdims=True)
+    sd = np.std(Zc, axis=0)
+    valid_c = np.isfinite(sd) & (sd > 1e-8)
+    if int(np.sum(valid_c)) < 2:
+        return
+    Zc = np.divide(Zc, np.where(valid_c, sd, 1.0)[None, :], out=np.zeros_like(Zc), where=valid_c[None, :])
+    Zc2 = Zc * Zc
+    mean_ab = (Zc.T @ Zc) / float(n)
+    var_ab = np.maximum((Zc2.T @ Zc2) / float(n) - mean_ab * mean_ab, 1e-8)
+    proj = Zc.T @ (w_u[:, None] * Zc)
+    chi2 = (proj * proj) / var_ab
+    np.fill_diagonal(chi2, 0.0)
+    chi2 = np.where(np.isfinite(chi2) & (var_ab > 1e-6), chi2, 0.0)
+    n_pairs = max(d * (d - 1) // 2, 2)
+    thr = max(10.83, 2.0 * math.log(float(n_pairs)))
+    iu, ju = np.where(np.triu(chi2, k=1) >= thr)
+    if iu.size == 0:
+        return
+    hits: list[tuple[float, tuple[float, ...], tuple[float, ...], int, int]] = []
+    for a_i, b_i in zip(iu.tolist(), ju.tolist(), strict=True):
+        ga, gb = int(s_idx[a_i]), int(s_idx[b_i])
+        ka, kb = keys[ga], keys[gb]
+        kp = (ka, kb) if ka <= kb else (kb, ka)
+        hits.append((float(chi2[a_i, b_i]), kp[0], kp[1], ga, gb))
+    hits.sort(key=lambda t: (-round(t[0], 7), t[1], t[2]))
+    for c_val, _, _, ga, gb in hits[:max_pairs]:
+        if c_val > aug[ga]:
+            aug[ga] = c_val
+        if c_val > aug[gb]:
+            aug[gb] = c_val
+
+
 def _interaction_augmented_scores(
     X_tr: np.ndarray,
     marg_scores: np.ndarray,
@@ -2194,11 +2497,14 @@ def _interaction_augmented_scores(
     *,
     max_scan_2: int = 32,
     include_3way: bool = True,
+    use_wide_2way: bool = False,
 ) -> np.ndarray:
     """Augment marginal scores with universal-threshold order-2 (and order-3) interaction t^2."""
     aug = np.maximum(np.asarray(marg_scores, dtype=np.float64), 0.0).copy()
     if X_tr.shape[1] < 2 or X_tr.shape[0] < 14:
         return aug
+    if use_wide_2way and X_tr.shape[1] > max_scan_2:
+        _fast_wide_2way_chi2_boost(X_tr, aug, score_vec_tr, max_scan=1024, max_pairs=16)
     scan2, hits2 = _scan_2way_pairs(X_tr, aug, score_vec_tr, max_scan=max_scan_2, thr_mult=1.6, min_thr=2.0)
     for t_val, _, _, i, j in hits2:
         t2 = t_val * t_val
@@ -2226,6 +2532,7 @@ def _build_pair_spline_blocks(
     max_lin: int = 20,
     max_pairs: int = 20,
     include_3way: bool = True,
+    use_rich_1d_basis: bool = False,
 ) -> tuple[_BlockBundle, _BlockBundle, _BlockBundle | None]:
     """Build separate ('main', 'inter') blocks so joint block-ridge drops noisy main effects cleanly."""
     n_tr, p = X_tr.shape
@@ -2395,18 +2702,69 @@ def _build_pair_spline_blocks(
     main_va = np.hstack([Xs_va[:, lin_idx]] + sp_va) if sp_va else Xs_va[:, lin_idx]
     main_q = (np.hstack([Xs_q[:, lin_idx]] + sp_q) if sp_q else Xs_q[:, lin_idx]) if Xs_q is not None else None
 
+    # Optional smooth odd+even symmetric quantile-RBF 1D additive block (strictly tr-fitted,
+    # exact 0.0 query-batch independent, exact sign-flip & col-perm invariant, separate ridge block).
+    s1d_tr_list: list[np.ndarray] = []
+    s1d_va_list: list[np.ndarray] = []
+    s1d_q_list: list[np.ndarray] = []
+    if use_rich_1d_basis and n_tr >= 40 and d_s > 0:
+        h_sc = _harmonic_1d_marginal_scores(Xs_tr, score_vec_tr, n_harm=4)
+        thr_h = max(6.63, 2.0 * math.log(float(max(p, 2))))
+        keys_h = _canonical_col_keys(Xs_tr, sign_canonicalize=True)
+        cand_h = [
+            j for j in range(d_s)
+            if (not is_bin[j]) and float(h_sc[j]) >= thr_h and len(np.unique(Xs_tr[:, j])) >= 12
+        ]
+        cand_h.sort(key=lambda j: (-round(float(h_sc[j]), 7), keys_h[j]))
+        k_rbf = 12
+        ps_q = np.linspace(0.06, 0.94, k_rbf)
+        for j in cand_h[:8]:
+            xt, xv = Xs_tr[:, j], Xs_va[:, j]
+            qs = np.quantile(xt, ps_q)
+            q25, q75 = np.quantile(xt, [0.25, 0.75])
+            sc_j = max(float(q75 - q25) / 1.3489795, float(np.std(xt)), 1e-8)
+            diffs = np.zeros(k_rbf, dtype=np.float64)
+            diffs[0] = qs[1] - qs[0]
+            diffs[-1] = qs[-1] - qs[-2]
+            diffs[1:-1] = 0.5 * (qs[2:] - qs[:-2])
+            hs = np.maximum(0.85 * diffs, 0.22 * sc_j)
+            bt = np.exp(-0.5 * ((xt[:, None] - qs[None, :]) / hs[None, :]) ** 2)
+            mu_b = np.mean(bt, axis=0, keepdims=True)
+            sd_b = np.std(bt, axis=0, keepdims=True)
+            ok_b = sd_b[0] > 1e-8
+            if not np.any(ok_b):
+                continue
+            qs_k, hs_k = qs[ok_b], hs[ok_b]
+            mu_k, sd_k = mu_b[:, ok_b], sd_b[:, ok_b]
+            s1d_tr_list.append(np.clip((bt[:, ok_b] - mu_k) / sd_k, -8.0, 8.0))
+            bv = np.exp(-0.5 * ((xv[:, None] - qs_k[None, :]) / hs_k[None, :]) ** 2)
+            s1d_va_list.append(np.clip((bv - mu_k) / sd_k, -8.0, 8.0))
+            if Xs_q is not None:
+                xq = Xs_q[:, j]
+                bq = np.exp(-0.5 * ((xq[:, None] - qs_k[None, :]) / hs_k[None, :]) ** 2)
+                s1d_q_list.append(np.clip((bq - mu_k) / sd_k, -8.0, 8.0))
+
+    blks_t: dict[str, np.ndarray] = {"main": main_tr}
+    blks_v: dict[str, np.ndarray] = {"main": main_va}
+    blks_q: dict[str, np.ndarray] | None = {"main": main_q} if main_q is not None else None
+    ord_l: list[str] = ["main"]
+    if s1d_tr_list:
+        blks_t["spline1d"] = np.hstack(s1d_tr_list)
+        blks_v["spline1d"] = np.hstack(s1d_va_list)
+        if blks_q is not None and s1d_q_list:
+            blks_q["spline1d"] = np.hstack(s1d_q_list)
+        ord_l.append("spline1d")
     if pt_l:
-        int_tr, int_va = np.column_stack(pt_l), np.column_stack(pv_l)
-        int_q = np.column_stack(pq_l) if pq_l else None
-        order = ("main", "inter")
-        b_tr = _BlockBundle({"main": main_tr, "inter": int_tr}, {"main": [], "inter": []}, order)
-        b_va = _BlockBundle({"main": main_va, "inter": int_va}, {"main": [], "inter": []}, order)
-        b_q = _BlockBundle({"main": main_q, "inter": int_q}, {"main": [], "inter": []}, order) if (main_q is not None and int_q is not None) else None
-    else:
-        order = ("main",)
-        b_tr = _BlockBundle({"main": main_tr}, {"main": []}, order)
-        b_va = _BlockBundle({"main": main_va}, {"main": []}, order)
-        b_q = _BlockBundle({"main": main_q}, {"main": []}, order) if main_q is not None else None
+        blks_t["inter"] = np.column_stack(pt_l)
+        blks_v["inter"] = np.column_stack(pv_l)
+        if blks_q is not None and pq_l:
+            blks_q["inter"] = np.column_stack(pq_l)
+        ord_l.append("inter")
+    order = tuple(ord_l)
+    empty_names = {k: [] for k in order}
+    b_tr = _BlockBundle(blks_t, empty_names, order)
+    b_va = _BlockBundle(blks_v, empty_names, order)
+    b_q = _BlockBundle(blks_q, empty_names, order) if (blks_q is not None and len(blks_q) == len(order)) else None
     return b_tr, b_va, b_q
 
 
@@ -2424,6 +2782,7 @@ def _fit_pair_spline_model(
     allow_null: bool = True,
     include_3way: bool = True,
     swap_symmetrize: bool = False,
+    use_rich_1d_basis: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     n_tr, p = X_tr.shape
     w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
@@ -2434,7 +2793,9 @@ def _fit_pair_spline_model(
         return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
     r_sc = _marginal_relevance_scores(X_tr, y_tr) if rel_scores is None else rel_scores
     sv = w * (y_tr - ym) if score_vec_tr is None else score_vec_tr
-    bf_t, bf_v, bf_q = _build_pair_spline_blocks(X_tr, X_va, X_q, sv, r_sc, include_3way=include_3way)
+    bf_t, bf_v, bf_q = _build_pair_spline_blocks(
+        X_tr, X_va, X_q, sv, r_sc, include_3way=include_3way, use_rich_1d_basis=use_rich_1d_basis
+    )
     if bf_t.concat().shape[1] == 0:
         return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
     if is_binary:
@@ -2654,6 +3015,247 @@ def _fit_nystrom_kernel_model(
 
     jb_k = _fit_joint_block_ridge(bf_kt, y_tr, sample_weight=w, allow_null_primary=allow_null)
     return jb_k.predict(bf_kt), jb_k.predict(bf_kv), (jb_k.predict(bf_kq) if bf_kq is not None else None)
+
+
+def _fit_additive_multiscale_1d_rkhs_model(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_q: np.ndarray | None,
+    y_tr: np.ndarray,
+    inner_folds: np.ndarray | None,
+    *,
+    is_binary: bool,
+    sample_weight: np.ndarray | None = None,
+    rel_scores: np.ndarray | None = None,
+    allow_null: bool = True,
+    swap_symmetrize: bool = False,
+    anti_symmetrize: bool = False,
+    max_cols: int = 16,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Textbook Additive Multi-Scale 1D RKHS / GAM learner via exact symmetric 1D Grid-Nystrom.
+
+    Models ``f(x) = b0 + sum_{j in S} f_j(x_j)`` with multi-scale 1D RBF kernels
+    ``bw in {0.05, 0.14, 0.45}`` placed in separate ridge blocks (plus linear main effects)
+    so exact LOO block-ridge automatically tunes or zeros out fine scales when absent.
+    Strictly ``tr``-fitted, exact ``0.0`` query-batch independent, exact sign-flip, row-order,
+    column-permutation, treatment-swap, and affine-y equivariant.
+    """
+    n_tr, p = X_tr.shape
+    w = np.ones(n_tr, dtype=np.float64) if sample_weight is None else np.maximum(sample_weight, 1e-12)
+    ym = float((w @ y_tr) / np.sum(w))
+    v = float(np.clip(ym, 1e-4, 1.0 - 1e-4)) if is_binary else ym
+    n_q = 0 if X_q is None else X_q.shape[0]
+    if p == 0 or n_tr < 24 or float(np.std(y_tr)) < 1e-12:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+
+    is_bin_col, _ = _binary_col_mask(X_tr)
+    r_sc = _marginal_relevance_scores(X_tr, y_tr) if rel_scores is None else np.asarray(rel_scores, dtype=np.float64)
+    keys = _canonical_col_keys(X_tr, sign_canonicalize=True)
+    cont_cands = [
+        j for j in range(p)
+        if (not is_bin_col[j]) and float(np.std(X_tr[:, j])) > 1e-8 and len(np.unique(X_tr[:, j])) >= 12
+    ]
+    if not cont_cands:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+    cont_cands.sort(key=lambda j: (-round(float(r_sc[j]), 7), keys[j]))
+
+    # Canonical near-duplicate deduplication (|r| < 0.96) so distinct features enter fine scale
+    sel_cols: list[int] = []
+    sel_unit: list[np.ndarray] = []
+    for j in cont_cands:
+        xc = X_tr[:, j] - float(np.mean(X_tr[:, j]))
+        xn = float(np.linalg.norm(xc))
+        if xn <= 1e-10:
+            continue
+        xu = xc / xn
+        if all(abs(float(xu @ prev)) < 0.96 for prev in sel_unit):
+            sel_cols.append(j)
+            sel_unit.append(xu)
+            if len(sel_cols) >= int(max_cols):
+                break
+    if not sel_cols:
+        return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+
+    # Standardize selected continuous features strictly on tr
+    d_sel = len(sel_cols)
+    Zt = np.zeros((n_tr, d_sel), dtype=np.float64)
+    Zv = np.zeros((X_va.shape[0], d_sel), dtype=np.float64)
+    Zq = np.zeros((n_q, d_sel), dtype=np.float64) if X_q is not None else None
+    lims = np.zeros(d_sel, dtype=np.float64)
+    for k_i, j in enumerate(sel_cols):
+        mu_j = float(np.mean(X_tr[:, j]))
+        sd_j = max(float(np.std(X_tr[:, j] - mu_j)), 1e-8)
+        zt_j = np.clip((X_tr[:, j] - mu_j) / sd_j, -6.0, 6.0)
+        Zt[:, k_i] = zt_j
+        Zv[:, k_i] = np.clip((X_va[:, j] - mu_j) / sd_j, -6.0, 6.0)
+        if Zq is not None and X_q is not None:
+            Zq[:, k_i] = np.clip((X_q[:, j] - mu_j) / sd_j, -6.0, 6.0)
+        qlo, qhi = np.quantile(zt_j, [0.005, 0.995])
+        lims[k_i] = float(np.clip(max(abs(float(qlo)), abs(float(qhi)), 1.5), 1.5, 4.5))
+
+    def _build_1d_kernel_basis(
+        k_i: int, bw: float, m_grid: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        lim = float(lims[k_i])
+        g = np.linspace(-lim, lim, int(m_grid), dtype=np.float64)
+        inv_2bw2 = 0.5 / (float(bw) * float(bw))
+        dg = g[:, None] - g[None, :]
+        Kgg = np.exp(-inv_2bw2 * (dg * dg))
+        Kgg = 0.5 * (Kgg + Kgg.T)
+        Kgg[np.diag_indices_from(Kgg)] += 1e-6
+        ev, U = np.linalg.eigh(Kgg)
+        ord_e = np.argsort(ev)[::-1]
+        ev, U = ev[ord_e], U[:, ord_e]
+        keep_e = ev > max(1e-6 * float(ev[0]), 1e-10)
+        ev, U = ev[keep_e], U[:, keep_e]
+        if ev.size == 0:
+            return (
+                np.zeros((n_tr, 0), dtype=np.float64),
+                np.zeros((X_va.shape[0], 0), dtype=np.float64),
+                (np.zeros((n_q, 0), dtype=np.float64) if Zq is not None else None),
+            )
+        for r_c in range(U.shape[1]):
+            if U[int(np.argmax(np.abs(U[:, r_c]))), r_c] < 0.0:
+                U[:, r_c] *= -1.0
+        W_g = np.ascontiguousarray(U / np.sqrt(ev)[None, :], dtype=np.float64)
+        dt_j = Zt[:, k_i : k_i + 1] - g[None, :]
+        Phi_t = np.exp(-inv_2bw2 * (dt_j * dt_j)) @ W_g
+        mu_p = np.mean(Phi_t, axis=0, keepdims=True)
+        Phi_t = Phi_t - mu_p
+        # Unit mean kernel diagonal: (1/n) tr(Phi_t Phi_t^T) = 1.0 (dimension-independent lambda scale)
+        rms = max(float(np.sqrt(np.mean(np.sum(Phi_t * Phi_t, axis=1)))), 1e-8)
+        dv_j = Zv[:, k_i : k_i + 1] - g[None, :]
+        Phi_v = (np.exp(-inv_2bw2 * (dv_j * dv_j)) @ W_g - mu_p) / rms
+        if Zq is not None:
+            dq_j = Zq[:, k_i : k_i + 1] - g[None, :]
+            Phi_q = (_row_indep_matmul(np.exp(-inv_2bw2 * (dq_j * dq_j)), W_g) - mu_p) / rms
+        else:
+            Phi_q = None
+        return Phi_t / rms, Phi_v, Phi_q
+
+    # Textbook Sparse Additive Multi-Scale 1D RKHS (SPAM / COSSO via exact LOO block-ridge):
+    # - Geometric bandwidth ladder bw in {0.05, 0.15, 0.45, 1.35} (HG9-I2-2)
+    # - Top-6 continuous features each receive an individual bw=0.15 block ("f_0".."f_5") so exact
+    #   LOO block-ridge zeros out noise features (lambda=inf) without over-shrinking smooth 1D curves.
+    # - Separate fine ("fine", bw=0.05 over top-4) and broad ("broad", bw in {0.45, 1.35}) blocks
+    #   plus linear main effects ("main") let LOO isolate sharp spikes only where present.
+    b_tr_d: dict[str, np.ndarray] = {"main": Zt}
+    b_va_d: dict[str, np.ndarray] = {"main": Zv}
+    b_q_d: dict[str, np.ndarray] | None = {"main": Zq} if Zq is not None else None
+    n_indiv = min(d_sel, 6)
+    for k_i in range(n_indiv):
+        ft_s, fv_s, fq_s = _build_1d_kernel_basis(k_i, 0.15, 28)
+        if ft_s.shape[1] > 0:
+            b_tr_d[f"f_{k_i}"] = ft_s
+            b_va_d[f"f_{k_i}"] = fv_s
+            if b_q_d is not None and fq_s is not None:
+                b_q_d[f"f_{k_i}"] = fq_s
+
+    fn_t: list[np.ndarray] = []
+    fn_v: list[np.ndarray] = []
+    fn_q: list[np.ndarray] = []
+    for k_i in range(min(d_sel, 4)):
+        ft_s, fv_s, fq_s = _build_1d_kernel_basis(k_i, 0.05, 48)
+        if ft_s.shape[1] > 0:
+            fn_t.append(ft_s)
+            fn_v.append(fv_s)
+            if fq_s is not None:
+                fn_q.append(fq_s)
+    if fn_t:
+        Ft_f = np.hstack(fn_t)
+        Fv_f = np.hstack(fn_v)
+        rms_f = max(float(np.sqrt(np.mean(np.sum(Ft_f * Ft_f, axis=1)))), 1e-8)
+        b_tr_d["fine"] = Ft_f / rms_f
+        b_va_d["fine"] = Fv_f / rms_f
+        if b_q_d is not None and fn_q:
+            b_q_d["fine"] = np.hstack(fn_q) / rms_f
+
+    br_t: list[np.ndarray] = []
+    br_v: list[np.ndarray] = []
+    br_q: list[np.ndarray] = []
+    for k_i in range(d_sel):
+        for bw_v, m_g in ((0.45, 12), (1.35, 8)):
+            ft_s, fv_s, fq_s = _build_1d_kernel_basis(k_i, bw_v, m_g)
+            if ft_s.shape[1] > 0:
+                br_t.append(ft_s)
+                br_v.append(fv_s)
+                if fq_s is not None:
+                    br_q.append(fq_s)
+    if br_t:
+        Ft_b = np.hstack(br_t)
+        Fv_b = np.hstack(br_v)
+        rms_b = max(float(np.sqrt(np.mean(np.sum(Ft_b * Ft_b, axis=1)))), 1e-8)
+        b_tr_d["broad"] = Ft_b / rms_b
+        b_va_d["broad"] = Fv_b / rms_b
+        if b_q_d is not None and br_q:
+            b_q_d["broad"] = np.hstack(br_q) / rms_b
+
+    k_ord = tuple(b_tr_d.keys())
+    empty_n = {nm: [] for nm in k_ord}
+    bf_kt = _BlockBundle(b_tr_d, empty_n, k_ord)
+    bf_kv = _BlockBundle(b_va_d, empty_n, k_ord)
+    bf_kq = _BlockBundle(b_q_d, empty_n, k_ord) if (b_q_d is not None and len(b_q_d) == len(k_ord)) else None
+
+    if is_binary:
+        jb_k = _fit_joint_block_ridge(bf_kt, y_tr, allow_null_primary=True, extra_block_improve_tol=1e-4)
+        # Keep only active blocks with non-trivial relative ridge weight (>= 1e-3) to keep L-BFGS fast & well-conditioned
+        act_lams = [lam for lam in jb_k.lambdas if np.isfinite(lam) and lam > 0.0]
+        if not act_lams:
+            return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+        lam_ref = min(act_lams)
+        keep_blk = [
+            m for m, lam in enumerate(jb_k.lambdas)
+            if np.isfinite(lam) and lam > 0.0 and (lam_ref / lam) >= 1e-3
+        ]
+        if not keep_blk:
+            return np.full(n_tr, v), np.full(X_va.shape[0], v), (np.full(n_q, v) if X_q is not None else None)
+        ct_l = jb_k._centered_blocks(bf_kt)
+        cv_l = jb_k._centered_blocks(bf_kv)
+        cq_l = jb_k._centered_blocks(bf_kq) if bf_kq is not None else None
+        scales_k = [math.sqrt(lam_ref / max(jb_k.lambdas[m], 1e-8)) for m in keep_blk]
+        Phi_t = np.ascontiguousarray(np.hstack([ct_l[m] * sc for m, sc in zip(keep_blk, scales_k, strict=True)]))
+        Phi_v = np.ascontiguousarray(np.hstack([cv_l[m] * sc for m, sc in zip(keep_blk, scales_k, strict=True)]))
+        Phi_q = (
+            np.ascontiguousarray(np.hstack([cq_l[m] * sc for m, sc in zip(keep_blk, scales_k, strict=True)]))
+            if cq_l is not None
+            else None
+        )
+        base = float(np.clip(lam_ref * 0.25, 0.05, 50.0))
+        grid = tuple(max(0.02, base * mult) for mult in (2.0, 0.5, 0.12, 0.03))
+        in_f2 = (inner_folds % 2) if inner_folds is not None else None
+
+        def _one_b(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+            b0, c = _fit_l2_logistic_cv(Phi_t, y_in, in_f2, lam_grid=grid)
+            pt = np.clip(expit(np.clip(b0 + Phi_t @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pv = np.clip(expit(np.clip(b0 + Phi_v @ c, -30.0, 30.0)), _EPS, 1.0 - _EPS)
+            pq = np.clip(expit(np.clip(b0 + _row_indep_matvec(Phi_q, c), -30.0, 30.0)), _EPS, 1.0 - _EPS) if Phi_q is not None else None
+            return pt, pv, pq
+
+        p1t, p1v, p1q = _one_b(y_tr)
+        if not swap_symmetrize:
+            return p1t, p1v, p1q
+        p0t, p0v, p0q = _one_b(1.0 - y_tr)
+        return (
+            0.5 * (p1t + (1.0 - p0t)),
+            0.5 * (p1v + (1.0 - p0v)),
+            (0.5 * (p1q + (1.0 - p0q)) if (p1q is not None and p0q is not None) else None),
+        )
+
+    def _one_r(y_in: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        jb_r = _fit_joint_block_ridge(
+            bf_kt, y_in, sample_weight=w, allow_null_primary=allow_null, extra_block_improve_tol=1e-4
+        )
+        return jb_r.predict(bf_kt), jb_r.predict(bf_kv), (jb_r.predict(bf_kq) if bf_kq is not None else None)
+
+    pt_p, pv_p, pq_p = _one_r(y_tr)
+    if not anti_symmetrize:
+        return pt_p, pv_p, pq_p
+    pt_n, pv_n, pq_n = _one_r(-y_tr)
+    return (
+        0.5 * (pt_p - pt_n),
+        0.5 * (pv_p - pv_n),
+        (0.5 * (pq_p - pq_n) if (pq_p is not None and pq_n is not None) else None),
+    )
 
 
 def _fit_multiscale_rbf_laplacian_model(
@@ -9341,6 +9943,7 @@ def _fit_propensity_models_set(
     sent_va: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
     use_centered_tensor: bool = False,
+    use_r9_nonlinear_screen: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
@@ -9371,6 +9974,8 @@ def _fit_propensity_models_set(
             if use_d5
             else ("e_block", "e_l1", "e_pair_spline", "e_ard_kernel", "e_ms_kernel", "e_resmlp", "e_et", "e_lgb")
         )
+        if use_r9_nonlinear_screen and mode == "full":
+            keys_expected = (*keys_expected, "e_add_gam")
     else:
         keys_expected = ("e_block", "e_l1", "e_pair_spline", "e_ard_kernel", "e_iso_rbf", "e_et", "e_lgb")
     if len(A_tr) < 10 or float(np.std(A_tr)) < 1e-12:
@@ -9381,11 +9986,15 @@ def _fit_propensity_models_set(
     Xc_va = bf_va.compact_matrix()
     Xc_q = bf_q.compact_matrix() if bf_q is not None else None
     use_3way = (mode == "full") and (not v33_deep)
+    marg_a = _marginal_relevance_scores(Xc_tr, A_tr)
+    if use_r9_nonlinear_screen:
+        marg_a = np.maximum(marg_a, np.maximum(_harmonic_1d_marginal_scores(Xc_tr, A_tr), _quantile_bin_1d_marginal_scores(Xc_tr, A_tr)))
     rel = _interaction_augmented_scores(
         Xc_tr,
-        _marginal_relevance_scores(Xc_tr, A_tr),
+        marg_a,
         A_tr - float(np.mean(A_tr)),
         include_3way=use_3way,
+        use_wide_2way=use_r9_nonlinear_screen,
     )
     do_hd_screen = bool((v33_deep or screen_highdim) and Xc_tr.shape[1] > 64)
     n_cblocks = len(bf_tr.compact_block_slices())
@@ -9397,8 +10006,12 @@ def _fit_propensity_models_set(
             y_m1 = float(np.mean(y_surr_tr[m1_a])) if np.any(m1_a) else 0.0
             y_arm_c = y_surr_tr - np.where(m1_a, y_m1, y_m0)
             aux_y = _marginal_relevance_scores(Xc_tr, y_arm_c)
+            if use_r9_nonlinear_screen:
+                aux_y = np.maximum(aux_y, np.maximum(_harmonic_1d_marginal_scores(Xc_tr, y_arm_c), _quantile_bin_1d_marginal_scores(Xc_tr, y_arm_c)))
         else:
             aux_y = _marginal_relevance_scores(Xc_tr, y_surr_tr)
+            if use_r9_nonlinear_screen:
+                aux_y = np.maximum(aux_y, np.maximum(_harmonic_1d_marginal_scores(Xc_tr, y_surr_tr), _quantile_bin_1d_marginal_scores(Xc_tr, y_surr_tr)))
         hd_cols = _modality_balanced_screen_cols(
             bf_tr, Xc_tr, rel, aux_scores=aux_y, mult=1.7, min_k=4, max_k=32
         )
@@ -9447,10 +10060,15 @@ def _fit_propensity_models_set(
     )[:2]
     out["e_lgb"] = _fit_lgb_binary(Xt_tr, Xt_va, Xt_q, A_tr, n_estimators=n_lgb, seed=seed, swap_symmetrize=True)
     if use_d5:
-        mc_d5 = max(15, int(round(0.04 * float(len(A_tr)))))
+        if use_r9_nonlinear_screen:
+            mc_d5 = max(10, int(round(0.02 * float(len(A_tr)))))
+            n_lgb_d5 = 80 if is_refit else 45
+        else:
+            mc_d5 = max(15, int(round(0.04 * float(len(A_tr)))))
+            n_lgb_d5 = n_lgb
         out["e_lgb_d5"] = _fit_lgb_binary(
             Xt_tr_w, Xt_va_w, Xt_q_w, A_tr,
-            n_estimators=n_lgb, max_depth=5, num_leaves=15,
+            n_estimators=n_lgb_d5, max_depth=5, num_leaves=15,
             min_child_samples=mc_d5, reg_lambda_mult=1.5,
             seed=seed + 131, swap_symmetrize=True,
         )
@@ -9464,6 +10082,7 @@ def _fit_propensity_models_set(
             bf_tr.blocks, ev_b_mkl, sent_tr, ev_s_mkl,
             max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
             use_centered_tensor=use_centered_tensor,
+            include_sem_and_struct_tensors=use_r9_nonlinear_screen,
         )
         if kord_e:
             bf_mkl_tr = _BlockBundle(kb_tr_e, kfn_e, kord_e)
@@ -9521,11 +10140,18 @@ def _fit_propensity_models_set(
             swap_symmetrize=True,
         )
         out["e_pair_spline"] = _fit_pair_spline_model(
-            Xc_tr_nl, Xc_va_nl, Xc_q_nl, A_tr, inner_cv_folds, is_binary=True, rel_scores=rel_nl, include_3way=use_3way, swap_symmetrize=False
+            Xc_tr_nl, Xc_va_nl, Xc_q_nl, A_tr, inner_cv_folds, is_binary=True, rel_scores=rel_nl,
+            include_3way=use_3way, swap_symmetrize=False, use_rich_1d_basis=use_r9_nonlinear_screen,
         )[1:]
         out["e_ard_kernel"] = _fit_nystrom_kernel_model(
             Xc_tr_w, Xc_va_w, Xc_q_w, A_tr, inner_cv_folds, is_binary=True, ard_scores=rel_w, isotropic=False, swap_symmetrize=False
         )[1:]
+        if use_r9_nonlinear_screen and v33_deep:
+            rel_e_gam = np.maximum(rel, aux_y) if do_hd_screen else rel
+            out["e_add_gam"] = _fit_additive_multiscale_1d_rkhs_model(
+                Xc_tr, Xc_va, Xc_q, A_tr, inner_cv_folds, is_binary=True,
+                rel_scores=rel_e_gam, swap_symmetrize=True,
+            )[1:]
     return out
 
 
@@ -9548,6 +10174,7 @@ def _fit_arm_outcome_models_set(
     sent_a: SentenceSetSplit | None = None,
     sent_va: SentenceSetSplit | None = None,
     sent_q: SentenceSetSplit | None = None,
+    use_r9_nonlinear_screen: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit arm outcome candidate library strictly on bf_a with 100% complete keys (declared fallback)."""
     use_d5 = bool(enable_d5_lgb and mode == "full" and v33_deep)
@@ -9569,6 +10196,8 @@ def _fit_arm_outcome_models_set(
                 if use_d5
                 else ("m_block", "m_l1", "m_pair_spline", "m_ard_kernel", "m_ms_kernel", "m_resmlp", "m_et", "m_lgb")
             )
+            if use_r9_nonlinear_screen and mode == "full":
+                keys_expected = (*keys_expected, "m_add_gam")
         else:
             keys_expected = ("m_block", "m_l1", "m_pair_spline", "m_ard_kernel", "m_iso_rbf", "m_et", "m_lgb")
     else:
@@ -9586,7 +10215,7 @@ def _fit_arm_outcome_models_set(
                 "m_mr_huber_lin",
                 "m_mr_huber_lgb",
             )
-            keys_expected = base_c + (("m_lgb_d5",) if use_d5 else ())
+            keys_expected = base_c + (("m_lgb_d5",) if use_d5 else ()) + (("m_add_gam",) if (use_r9_nonlinear_screen and mode == "full") else ())
         else:
             keys_expected = (
                 "m_block",
@@ -9617,11 +10246,15 @@ def _fit_arm_outcome_models_set(
     Xc_q = bf_q.compact_matrix() if bf_q is not None else None
 
     use_3way = (mode == "full") and (not v33_deep)
+    marg_y = _marginal_relevance_scores(Xc_a, y_a)
+    if use_r9_nonlinear_screen:
+        marg_y = np.maximum(marg_y, np.maximum(_harmonic_1d_marginal_scores(Xc_a, y_a), _quantile_bin_1d_marginal_scores(Xc_a, y_a)))
     rel = _interaction_augmented_scores(
         Xc_a,
-        _marginal_relevance_scores(Xc_a, y_a),
+        marg_y,
         y_a - float(np.mean(y_a)),
         include_3way=use_3way,
+        use_wide_2way=use_r9_nonlinear_screen,
     )
     do_hd_screen = bool((v33_deep or screen_highdim) and Xc_a.shape[1] > 64)
     n_cblocks_a = len(bf_a.compact_block_slices())
@@ -9672,7 +10305,12 @@ def _fit_arm_outcome_models_set(
     )
     n_et = 40 if is_refit else 20
     n_lgb = 50 if is_refit else 30
-    mc_d5 = max(15, int(round(0.04 * float(len(y_a)))))
+    if use_r9_nonlinear_screen:
+        mc_d5 = max(10, int(round(0.02 * float(len(y_a)))))
+        n_lgb_d5 = 80 if is_refit else 45
+    else:
+        mc_d5 = max(15, int(round(0.04 * float(len(y_a)))))
+        n_lgb_d5 = n_lgb
     out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
     if is_binary:
@@ -9681,7 +10319,7 @@ def _fit_arm_outcome_models_set(
         if use_d5:
             out["m_lgb_d5"] = _fit_lgb_binary(
                 Xt_a_w, Xt_v_w, Xt_q_w, y_a,
-                n_estimators=n_lgb, max_depth=5, num_leaves=15,
+                n_estimators=n_lgb_d5, max_depth=5, num_leaves=15,
                 min_child_samples=mc_d5, reg_lambda_mult=1.5, seed=seed + 131,
             )
         out["m_et"] = _fit_extratrees_binary(Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, scores=rel_nl, n_estimators=n_et, max_depth=6, seed=seed + 19)
@@ -9711,11 +10349,16 @@ def _fit_arm_outcome_models_set(
         if mode == "full":
             out["m_l1"] = _fit_sparse_l1_logistic(Xa_all, Xv_all, Xq_all, y_a, cv_sp)
             out["m_pair_spline"] = _fit_pair_spline_model(
-                Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, inner_cv_folds, is_binary=True, rel_scores=rel_nl, include_3way=use_3way
+                Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, inner_cv_folds, is_binary=True, rel_scores=rel_nl,
+                include_3way=use_3way, use_rich_1d_basis=use_r9_nonlinear_screen,
             )[1:]
             out["m_ard_kernel"] = _fit_nystrom_kernel_model(
                 Xc_a_w, Xc_v_w, Xc_q_w, y_a, inner_cv_folds, is_binary=True, ard_scores=rel_w, isotropic=False
             )[1:]
+            if use_r9_nonlinear_screen and v33_deep:
+                out["m_add_gam"] = _fit_additive_multiscale_1d_rkhs_model(
+                    Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=True, rel_scores=rel
+                )[1:]
         return out
 
     jb_m = _fit_joint_block_ridge(bf_a, y_a, allow_null_primary=True)
@@ -9725,7 +10368,7 @@ def _fit_arm_outcome_models_set(
     if use_d5:
         _, lgb5_v, lgb5_q = _fit_lgb_reg(
             Xt_a_w, Xt_v_w, Xt_q_w, y_a,
-            n_estimators=n_lgb, max_depth=5, num_leaves=15,
+            n_estimators=n_lgb_d5, max_depth=5, num_leaves=15,
             min_child_samples=mc_d5, reg_lambda_mult=1.5, seed=seed + 131,
         )
         out["m_lgb_d5"] = (lgb5_v, lgb5_q)
@@ -9754,11 +10397,16 @@ def _fit_arm_outcome_models_set(
         if v33_deep:
             out["m_lasso"] = _fit_sparse_lasso_v33(Xa_all, Xv_all, Xq_all, y_a, cv_sp)[1:]
         out["m_pair_spline"] = _fit_pair_spline_model(
-            Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, inner_cv_folds, is_binary=False, rel_scores=rel_nl, include_3way=use_3way
+            Xc_a_nl, Xc_v_nl, Xc_q_nl, y_a, inner_cv_folds, is_binary=False, rel_scores=rel_nl,
+            include_3way=use_3way, use_rich_1d_basis=use_r9_nonlinear_screen,
         )[1:]
         out["m_ard_kernel"] = _fit_nystrom_kernel_model(
             Xc_a_w, Xc_v_w, Xc_q_w, y_a, inner_cv_folds, is_binary=False, ard_scores=rel_w, isotropic=False
         )[1:]
+        if use_r9_nonlinear_screen and v33_deep:
+            out["m_add_gam"] = _fit_additive_multiscale_1d_rkhs_model(
+                Xc_a, Xc_v, Xc_q, y_a, inner_cv_folds, is_binary=False, rel_scores=rel
+            )[1:]
         out["m_mr_huber_lin"] = _fit_mr_huber_linear(jb_m, bf_a, bf_va, bf_q, y_a, inner_cv_folds)
         out["m_mr_huber_lgb"] = _fit_mr_huber_lgb(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed + 17)
     return out
@@ -9780,6 +10428,7 @@ def _fit_pooled_s_outcome_candidates(
     sent_q: SentenceSetSplit | None = None,
     use_centered_tensor: bool = False,
     use_mkl_signed_interactions: bool | None = None,
+    use_r9_nonlinear_screen: bool = False,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray | None]], dict[str, tuple[np.ndarray, np.ndarray | None]]]:
     """Swap-symmetric pooled S-learner outcome candidates (m_block_pool, m_lgb_pool, m_mkl_tensor_pool) on full n_sub.
 
@@ -9818,10 +10467,16 @@ def _fit_pooled_s_outcome_candidates(
     Xc_sub = bf_sub.compact_matrix()
     Xc_va = bf_va.compact_matrix()
     Xc_q = bf_q.compact_matrix() if bf_q is not None else None
+    marg_yp = _marginal_relevance_scores(Xc_sub, y_sub)
+    if use_r9_nonlinear_screen:
+        marg_yp = np.maximum(marg_yp, np.maximum(_harmonic_1d_marginal_scores(Xc_sub, y_sub), _quantile_bin_1d_marginal_scores(Xc_sub, y_sub)))
     rel_y = _interaction_augmented_scores(
-        Xc_sub, _marginal_relevance_scores(Xc_sub, y_sub), y_sub - float(np.mean(y_sub)), include_3way=False
+        Xc_sub, marg_yp, y_sub - float(np.mean(y_sub)), include_3way=False, use_wide_2way=use_r9_nonlinear_screen
     )
     rel_a = _marginal_relevance_scores(Xc_sub, s_sub)
+    if use_r9_nonlinear_screen:
+        rel_a = np.maximum(rel_a, np.maximum(_harmonic_1d_marginal_scores(Xc_sub, s_sub), _quantile_bin_1d_marginal_scores(Xc_sub, s_sub)))
+        rel_a = _interaction_augmented_scores(Xc_sub, rel_a, s_sub - float(np.mean(s_sub)), include_3way=False, use_wide_2way=True)
 
     # 1. Pooled block-penalized linear/logistic S-learner (separate penalties for s_arm_main & s_arm_inter)
     k_int = min(12, Xc_sub.shape[1])
@@ -10002,10 +10657,11 @@ def _fit_pooled_s_outcome_candidates(
             else None
         )
         s_max_ps = float(np.max(rel_ps)) if rel_ps.size > 0 else 1.0
-        sc_ps = np.concatenate([_marginal_relevance_scores(Xps_sub, y_sub), [s_max_ps]])
+        sc_ps = np.concatenate([rel_ps if use_r9_nonlinear_screen else _marginal_relevance_scores(Xps_sub, y_sub), [s_max_ps]])
         _, pv_b, pq_b = _fit_pair_spline_model(
             X_tr_ps, X_va_both, X_q_both, y_sub, inner_cv_folds if is_refit else None,
             is_binary=is_binary, rel_scores=sc_ps, include_3way=True,
+            use_rich_1d_basis=use_r9_nonlinear_screen,
         )
         p0v_s, p1v_s = pv_b[:n_va], pv_b[n_va:]
         p0q_s = pq_b[:n_q] if pq_b is not None else None
@@ -10039,6 +10695,7 @@ def _fit_pooled_s_outcome_candidates(
         max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
         use_centered_tensor=use_centered_tensor,
         sentence_spectra_out=sentence_spectra if use_mkl_signed_interactions else None,
+        include_sem_and_struct_tensors=use_r9_nonlinear_screen,
     )
     if kord_m:
         bf_mkl_sub = _BlockBundle(kb_tr_m, kfn_m, kord_m)
@@ -10352,6 +11009,7 @@ def _fit_cate_experts_set(
     wide_cate_view: tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray] | None = None,
     v33_deep: bool = False,
     v35_enhanced: bool = False,
+    use_r9_nonlinear_screen: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit CATE expert library strictly on bf_tr, returning fold-centered predictions (complete keys)."""
     is_bin = outcome_type == "binary"
@@ -10399,6 +11057,8 @@ def _fit_cate_experts_set(
         expected = (*expected, "sparse_prior_r")
     if wide_cate_view is not None and mode == "full":
         expected = (*expected, "wide_2tier_r")
+    if use_r9_nonlinear_screen and mode == "full" and v33_deep:
+        expected = (*expected, "lgb_d5_r", "add_gam_r")
     zeros_pair = (np.zeros(n_va, dtype=np.float64), np.zeros(n_q, dtype=np.float64) if bf_q is not None else None)
     if n_tr < 12 or float(np.sum(W_tr * W_tr)) < 1e-8 or float(np.std(R_tr)) < 1e-12:
         fallbacks.append({"stage": stage_label, "candidate": "all_cate_experts", "reason": "insufficient_signal_or_n"})
@@ -10434,8 +11094,17 @@ def _fit_cate_experts_set(
     psi_r_tr = float(np.dot(w_prec_tr * W_tr, R_tr) / max(float(np.sum(w_r)), 1e-12))
     score_vec_tr = w_prec_tr * W_tr * (R_tr - W_tr * psi_r_tr)
     use_3way = (mode == "full") and (not v33_deep)
+    rao_base = _cate_rao_scores(Xc_tr, W_tr, R_tr, w_prec_tr)
+    if use_r9_nonlinear_screen:
+        rao_base = np.maximum(
+            rao_base,
+            np.maximum(
+                _harmonic_1d_cate_rao_scores(Xc_tr, W_tr, R_tr, w_prec_tr),
+                _quantile_bin_1d_cate_rao_scores(Xc_tr, W_tr, R_tr, w_prec_tr),
+            ),
+        )
     rao_int = _interaction_augmented_scores(
-        Xc_tr, _cate_rao_scores(Xc_tr, W_tr, R_tr, w_prec_tr), score_vec_tr, include_3way=use_3way
+        Xc_tr, rao_base, score_vec_tr, include_3way=use_3way, use_wide_2way=use_r9_nonlinear_screen
     )
 
     if v33_deep and Xc_tr.shape[1] > 64:
@@ -10446,6 +11115,14 @@ def _fit_cate_experts_set(
             _marginal_relevance_scores(Xc_tr, mu0_tr),
             _marginal_relevance_scores(Xc_tr, mu1_tr),
         )
+        if use_r9_nonlinear_screen:
+            aux_prog = np.maximum(
+                aux_prog,
+                np.maximum(
+                    np.maximum(_harmonic_1d_marginal_scores(Xc_tr, mu0_tr), _quantile_bin_1d_marginal_scores(Xc_tr, mu0_tr)),
+                    np.maximum(_harmonic_1d_marginal_scores(Xc_tr, mu1_tr), _quantile_bin_1d_marginal_scores(Xc_tr, mu1_tr)),
+                ),
+            )
         tree_cols = _modality_balanced_screen_cols(
             bf_tr, Xc_tr, rao_int, aux_scores=aux_prog, mult=1.7, min_k=4, max_k=32
         )
@@ -10487,6 +11164,22 @@ def _fit_cate_experts_set(
 
     if mode == "small":
         return out
+
+    if use_r9_nonlinear_screen and v33_deep:
+        mc_c5 = max(10, int(round(0.02 * float(n_tr))))
+        n_lgb_c5 = 80 if is_refit else 45
+        lgb5_t, lgb5_v, lgb5_q = _fit_lgb_reg(
+            Xt_tr, Xt_va, Xt_q, yr_tr, sample_weight=w_r, is_cate=True,
+            n_estimators=n_lgb_c5, max_depth=5, num_leaves=15,
+            min_child_samples=mc_c5, reg_lambda_mult=1.2,
+            seed=seed + 173, anti_symmetrize=True,
+        )
+        _center_store("lgb_d5_r", lgb5_t, lgb5_v, lgb5_q)
+        ag_t, ag_v, ag_q = _fit_additive_multiscale_1d_rkhs_model(
+            Xc_tr, Xc_va, Xc_q, yr_tr, inner_cv_folds, is_binary=False,
+            sample_weight=w_r, rel_scores=rao_int, allow_null=True, anti_symmetrize=True,
+        )
+        _center_store("add_gam_r", ag_t, ag_v, ag_q)
 
     if use_sparse_effect or use_sparse_prior:
         from oci.swarm_pipeline.sparse_score import augment_sparse_view
@@ -10565,6 +11258,7 @@ def _fit_cate_experts_set(
     ps_t, ps_v, ps_q = _fit_pair_spline_model(
         Xc_tr_nl, Xc_va_nl, Xc_q_nl, yr_tr, inner_cv_folds, is_binary=False, sample_weight=w_r,
         rel_scores=rao_nl, score_vec_tr=score_vec_tr, allow_null=True, include_3way=use_3way,
+        use_rich_1d_basis=use_r9_nonlinear_screen,
     )
     _center_store("pair_spline_r", ps_t, ps_v, ps_q)
 
@@ -10775,6 +11469,54 @@ def _fit_inner_cv_monotone_recalibrator(
     return fitters[best](x, y), diag
 
 
+def _solve_simplex_binary_cf_nll(
+    B_mat: np.ndarray,
+    A_sub: np.ndarray,
+    Y_sub: np.ndarray,
+    tau_sub: np.ndarray,
+    e_sub: np.ndarray,
+    *,
+    l2_reg: float = 1e-4,
+) -> np.ndarray:
+    """Simplex weights minimizing smooth logit-shift counterfactual Bernoulli log-loss (swap-symmetric)."""
+    n_r, k = B_mat.shape
+    if k <= 1:
+        return np.ones(k, dtype=np.float64)
+    if n_r < 12 or float(np.std(Y_sub)) < 1e-12:
+        return np.full(k, 1.0 / float(k), dtype=np.float64)
+    e_c = np.clip(np.asarray(e_sub, dtype=np.float64), 0.01, 0.99)
+    a_f = np.asarray(A_sub, dtype=np.float64)
+    y_f = np.asarray(Y_sub, dtype=np.float64)
+    wr = 0.5 * (a_f / e_c + (1.0 - a_f) / (1.0 - e_c))
+    wcf = np.minimum(wr, float(np.quantile(wr, 0.98)))
+    wcf /= max(float(np.mean(wcf)), 1e-12)
+    b_ref = np.clip(np.asarray(B_mat[:, 0], dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    tau_c = np.clip(np.asarray(tau_sub, dtype=np.float64), -0.98, 0.98)
+    eta0 = logit(np.clip(b_ref - 0.5 * tau_c, 1e-4, 1.0 - 1e-4))
+    eta1 = logit(np.clip(b_ref + 0.5 * tau_c, 1e-4, 1.0 - 1e-4))
+    delta_eta = np.clip(eta1 - eta0, -6.0, 6.0)
+    ash_eta = (a_f - 0.5) * delta_eta
+    inv_k = 1.0 / float(k)
+
+    def _obj(w: np.ndarray) -> tuple[float, np.ndarray]:
+        b_raw = B_mat @ w
+        bw = np.clip(b_raw, 1e-4, 1.0 - 1e-4)
+        eta_f = np.clip(logit(bw) + ash_eta, -20.0, 20.0)
+        pf = np.clip(expit(eta_f), 1e-7, 1.0 - 1e-7)
+        nll = -float(np.mean(wcf * (y_f * np.log(pf) + (1.0 - y_f) * np.log1p(-pf))))
+        loss = nll + float(l2_reg) * float(np.sum((w - inv_k) ** 2))
+        d_bw = (wcf * (pf - y_f) / (bw * (1.0 - bw))) / float(n_r)
+        active = (
+            ((b_raw > 1e-4) & (b_raw < 1.0 - 1e-4))
+            | ((b_raw <= 1e-4) & (y_f > 0.5))
+            | ((b_raw >= 1.0 - 1e-4) & (y_f < 0.5))
+        )
+        grad = B_mat.T @ np.where(active, d_bw, 0.0) + 2.0 * float(l2_reg) * (w - inv_k)
+        return loss, grad
+
+    return _solve_simplex_slsqp(k, _obj)
+
+
 def _fit_pooled_midpoint_inside_tr(
     bf_tr: _BlockBundle,
     bf_va: _BlockBundle,
@@ -10818,6 +11560,8 @@ def _fit_pooled_midpoint_inside_tr(
     calibration_target_raw: np.ndarray | None = None,
     initial_midpoints_raw: Mapping[str, np.ndarray] | None = None,
     relative_continuous: bool = False,
+    binary_nll_e_tr: np.ndarray | None = None,
+    use_r9_nonlinear_screen: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit pooled midpoint b(X) strictly inside tr using inner-CV simplex stacking."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -10851,7 +11595,12 @@ def _fit_pooled_midpoint_inside_tr(
         jb = _fit_joint_block_ridge(bf_i, y_fit, allow_null_primary=True)
         Xc_i, Xc_v = bf_i.compact_matrix(), bf_v.compact_matrix()
         Xc_qv = bf_qv.compact_matrix() if bf_qv is not None else None
-        rel = _interaction_augmented_scores(Xc_i, _marginal_relevance_scores(Xc_i, y_fit), y_fit - float(np.mean(y_fit)), include_3way=use_3way)
+        rel = _interaction_augmented_scores(
+            Xc_i,
+            _marginal_relevance_scores(Xc_i, y_fit),
+            y_fit - float(np.mean(y_fit)),
+            include_3way=use_3way,
+        )
         if v33_deep and Xc_i.shape[1] > 64:
             hd_m = _modality_balanced_screen_cols(bf_i, Xc_i, rel, mult=1.7, min_k=4, max_k=32)
             Xc_i_nl, Xc_v_nl = Xc_i[:, hd_m], Xc_v[:, hd_m]
@@ -10920,7 +11669,12 @@ def _fit_pooled_midpoint_inside_tr(
     B_in = np.column_stack([in_oof[nm] for nm in cand_names])
     if is_bnd:
         B_in = np.clip(B_in, 1e-4, 1.0 - 1e-4)
-    w_mid = _solve_simplex_mse(B_in, ym_tr, l2_reg=1e-4)
+    if outcome_type == "binary" and binary_nll_e_tr is not None:
+        w_mid = _solve_simplex_binary_cf_nll(
+            B_in, A_tr, Y_tr, tau_tr, binary_nll_e_tr, l2_reg=1e-4
+        )
+    else:
+        w_mid = _solve_simplex_mse(B_in, ym_tr, l2_reg=1e-4)
 
     ref_m = _fit_mid_base(bf_tr, bf_va, bf_q, ym_tr, is_ref=True)
     ref_va = {"b_arm_mid": arm_mid_va, **{nm: pv for nm, (pv, _) in ref_m.items()}}
@@ -11027,7 +11781,13 @@ def _fit_pooled_midpoint_inside_tr(
             B_mj = (B_mj_raw - loc_mj) / sc_mj if is_cont else B_mj_raw
             if is_bnd:
                 B_mj = np.clip(B_mj, 1e-4, 1.0 - 1e-4)
-            w_mid_m = _solve_simplex_mse_core(B_mj, ym_mj_sc, l2_reg=1e-4)
+            if outcome_type == "binary" and binary_nll_e_tr is not None:
+                tau_mj_c = np.where(A_tr[itr] >= 0.5, 2.0 * (Y_tr[itr] - ym_mj_sc), -2.0 * (Y_tr[itr] - ym_mj_sc))
+                w_mid_m = _solve_simplex_binary_cf_nll(
+                    B_mj, A_tr[itr], Y_tr[itr], tau_mj_c, binary_nll_e_tr[itr], l2_reg=1e-4
+                )
+            else:
+                w_mid_m = _solve_simplex_mse_core(B_mj, ym_mj_sc, l2_reg=1e-4)
             b_in_out[iva] = B_in[iva] @ w_mid_m
             if calibration_target_raw is not None:
                 # The fitted stack is valid for iva. The calibration training
@@ -11157,6 +11917,7 @@ def _fit_outer_fold_universe(
     use_wide_two_tier_cate: bool = False,
     use_cross_modal_riesz: bool = False,
     use_arm_calibration: bool = False,
+    use_r9_nonlinear_screen: bool = False,
 ) -> _OuterFoldResult:
     """Hermetically sealed outer-fold universe: NEVER receives Y_va or A_va!
 
@@ -11170,6 +11931,7 @@ def _fit_outer_fold_universe(
     each inner fold ``I_j`` is 100% decoupled (exact ``0.0`` perturbation).
     """
     fallbacks: list[dict[str, Any]] = []
+    _r9_canon_tok = _R9_CANON_GRAM_TIEBREAK.set(bool(use_r9_nonlinear_screen))
     n_tr, n_va, n_q = bf_tr.n_rows, bf_va.n_rows, bf_q.n_rows
     A_tr = A_tr_int.astype(np.float64)
     is_bin = outcome_type == "binary"
@@ -11599,6 +12361,7 @@ def _fit_outer_fold_universe(
             mode=mode, is_refit=False, seed=seed + 307 + fold_k * 17 + int(m),
             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
             use_centered_tensor=use_centered_tensor,
+            use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
@@ -11637,6 +12400,7 @@ def _fit_outer_fold_universe(
                     mode=mode, is_refit=False, seed=seed + 311 + fold_k * 17 + int(a_f),
                     v33_deep=True, enable_d5_lgb=v35_enhanced,
                     use_centered_tensor=use_centered_tensor,
+                    use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
@@ -11721,6 +12485,7 @@ def _fit_outer_fold_universe(
                             mode=mode, is_refit=False, seed=seed + 317 + fold_k * 17 + int(j_f) * 3 + s_k,
                             v33_deep=True, enable_d5_lgb=v35_enhanced,
                             use_centered_tensor=use_centered_tensor,
+                            use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
                         )
@@ -11783,6 +12548,7 @@ def _fit_outer_fold_universe(
         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
         use_centered_tensor=use_centered_tensor,
+        use_r9_nonlinear_screen=use_r9_nonlinear_screen,
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
@@ -12188,6 +12954,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"{lbl}_arm0", v33_deep=True,
                 enable_d5_lgb=v35_enhanced,
                 sent_a=sent_sub_0, sent_va=sent_eval, sent_q=sent_q_eval,
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             ) if len(i0_loc) or not crossfit_aux else {}
             r1 = _fit_arm_outcome_models_set(
                 bf_src_1, bf_eval, bf_q_eval, y_sub[i1_loc], cv1,
@@ -12195,6 +12962,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"{lbl}_arm1", v33_deep=True,
                 enable_d5_lgb=v35_enhanced,
                 sent_a=sent_sub_1, sent_va=sent_eval, sent_q=sent_q_eval,
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             ) if len(i1_loc) or not crossfit_aux else {}
             if crossfit_aux and (not len(i0_loc) or not len(i1_loc)):
                 # A fixed partition can lose one arm in a training source.
@@ -12219,6 +12987,7 @@ def _fit_outer_fold_universe(
                     sent_sub=sent_sub_all, sent_va=sent_eval, sent_q=sent_q_eval,
                     use_centered_tensor=use_centered_tensor,
                     use_mkl_signed_interactions=use_mkl_signed_interactions,
+                    use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 )
                 r0.update(rp0)
                 r1.update(rp1)
@@ -12262,11 +13031,13 @@ def _fit_outer_fold_universe(
                     bf_itr_m.slice_rows(loc_itr0), bf_iva, None, Y_tr_s[itr0], cv0,
                     is_binary=is_bin, mode=mode, is_refit=False, seed=seed + 401 + fold_k * 19 + int(m),
                     fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_arm0",
+                    use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 )
                 r1_m = _fit_arm_outcome_models_set(
                     bf_itr_m.slice_rows(loc_itr1), bf_iva, None, Y_tr_s[itr1], cv1,
                     is_binary=is_bin, mode=mode, is_refit=False, seed=seed + 401 + fold_k * 19 + int(m),
                     fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_arm1",
+                    use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 )
             for nm, (pv, _) in r0_m.items():
                 if nm not in m0_in_base:
@@ -12534,11 +13305,13 @@ def _fit_outer_fold_universe(
                 bf_tr.slice_rows(i0_all), bf_va, bf_q, Y_tr_s[i0_all], in_folds[i0_all] if mode == "full" else None,
                 is_binary=is_bin, mode=mode, is_refit=True, seed=seed + 433 + fold_k * 19,
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_arm0",
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             )
             r1_f = _fit_arm_outcome_models_set(
                 bf_tr.slice_rows(i1_all), bf_va, bf_q, Y_tr_s[i1_all], in_folds[i1_all] if mode == "full" else None,
                 is_binary=is_bin, mode=mode, is_refit=True, seed=seed + 433 + fold_k * 19,
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_arm1",
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             )
 
         mu0_va_s = np.column_stack([r0_f[nm][0] for nm in m_names]) @ w_m0_k
@@ -12766,6 +13539,7 @@ def _fit_outer_fold_universe(
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 sparse_view=_sparse_view(itr, iva),
                 wide_cate_view=_wide_cate_view(itr, iva),
             )
@@ -12796,6 +13570,7 @@ def _fit_outer_fold_universe(
                 seed=seed + 503 + fold_k * 23 + int(m),
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 sparse_view=_sparse_view(itr, iva),
                 wide_cate_view=_wide_cate_view(itr, iva),
             )
@@ -12822,6 +13597,7 @@ def _fit_outer_fold_universe(
         seed=seed + 577 + fold_k * 23,
         fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+        use_r9_nonlinear_screen=use_r9_nonlinear_screen,
         sparse_view=_sparse_view(np.arange(n_tr, dtype=np.int64), None),
         wide_cate_view=_wide_cate_view(np.arange(n_tr, dtype=np.int64), None),
     )
@@ -13242,6 +14018,7 @@ def _fit_outer_fold_universe(
                         seed=seed + 557 + fold_k * 23 + mi * 5 + s_pos,
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
                         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
+                        use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                         sparse_view=_sparse_view(s_tr_glob, s_va_glob),
                         wide_cate_view=_wide_cate_view(s_tr_glob, s_va_glob),
                     )
@@ -13576,6 +14353,7 @@ def _fit_outer_fold_universe(
         calibration_target_raw=calibration_target_raw,
         initial_midpoints_raw=initial_midpoints_raw,
         relative_continuous=v35_enhanced and not is_bnd,
+        use_r9_nonlinear_screen=use_r9_nonlinear_screen,
     )
 
     if v35_enhanced:
@@ -13598,6 +14376,11 @@ def _fit_outer_fold_universe(
                 b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds
             )
             arm_cal_diag_k["rmst_midpoint"] = rmst_mid_diag
+        elif (not is_bnd) and use_arm_calibration:
+            bc0_in, bc0_va, bc0_q, cont_mid_diag = calibrate_continuous_midpoint_once(
+                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds
+            )
+            arm_cal_diag_k["continuous_midpoint"] = cont_mid_diag
         else:
             bc0_in, bc0_va, bc0_q = b0_in, b0_va, b0_q
         recal_diag_1.update({"chosen": "fixed_const_midpoint"})
@@ -13626,8 +14409,8 @@ def _fit_outer_fold_universe(
                     A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
                     force_constant_contrast=False, skip_binary_recal=True,
                     midpoint_preserving_proj=v34_hardened,
-                    use_logit_moment_proj=bool(use_arm_calibration and is_bnd),
-                    use_deployed_arm_cal=bool(use_arm_calibration),
+                    use_logit_moment_proj=bool(use_arm_calibration and is_rmst),
+                    use_deployed_arm_cal=False,
                     arm_cal_in_folds=in_folds if use_arm_calibration else None,
                     arm_cal_weights0=w0_cal_ref_k,
                     arm_cal_weights1=w1_cal_ref_k,
@@ -13708,6 +14491,7 @@ def _fit_outer_fold_universe(
     }
     if sum(tiers.values()) != attached["encounter"]:
         raise ValueError("Unclassified encounter features")
+    _R9_CANON_GRAM_TIEBREAK.reset(_r9_canon_tok)
     return _OuterFoldResult(
         attached_widths=attached,
         attached_encounter_tiers=tiers,
@@ -14783,7 +15567,15 @@ class _OutsideInCausalPipelineBase:
         if self._v32_hardened and bool(getattr(self, "use_neural_numeric", False)):
             from oci.swarm_pipeline.neural_numeric import canonicalize_study_notes_units
 
-            study_feat = canonicalize_study_notes_units(study_feat)
+            r9_num_syntax = bool(
+                getattr(self, "use_copy_forward_dedup", False)
+                or getattr(self, "use_paraphrase_numkm", False)
+            )
+            study_feat = canonicalize_study_notes_units(
+                study_feat,
+                extended_units=r9_num_syntax,
+                allow_kv_ratios=r9_num_syntax,
+            )
 
         use_mod_pres = bool(getattr(self, "use_modality_presence", False))
         mod_cache = prepare_modality_presence_cache(study_feat) if use_mod_pres else None
@@ -14791,6 +15583,7 @@ class _OutsideInCausalPipelineBase:
         base_feat = MultimodalLongitudinalFeaturizerV2(
             note_embedder=neural_res.embedder,
             min_numeric_key_fraction=(0.02 if use_mod_pres else 0.03),
+            use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
         )
         cache = base_feat.prepare_cache(study_feat)
         num_cache = self._prepare_neural_numeric_cache(study_feat)
@@ -14812,7 +15605,11 @@ class _OutsideInCausalPipelineBase:
             )
 
         fold_sent_cache = (
-            prepare_sentence_set_cache(study_feat, neural_res.embedder)
+            prepare_sentence_set_cache(
+                study_feat,
+                neural_res.embedder,
+                use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+            )
             if (self._v35_enhanced and neural_res.active and neural_res.embedder is not None)
             else SentenceSetStudyCache(ctx=None, q=None, active=False)
         )
@@ -14843,7 +15640,10 @@ class _OutsideInCausalPipelineBase:
                 # support embedder independent of MIL switches so default V3.5 and all MIL variants
                 # share the exact same support matrix, multiplicity (M_tot=144), and verdict.
                 all_sup_idx = np.arange(n, dtype=np.int64)
-                sup_feat = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+                sup_feat = MultimodalLongitudinalFeaturizerV2(
+                    note_embedder=None,
+                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                )
                 b_sup_all, _, b_sup_q = sup_feat.fit_transform_fold_with_query(
                     study_feat, all_sup_idx, all_sup_idx[:1], cache=cache
                 )
@@ -14864,7 +15664,11 @@ class _OutsideInCausalPipelineBase:
                         if sup_embedder is neural_res.embedder and fold_sent_cache.active:
                             sup_sent_cache = fold_sent_cache
                         else:
-                            sup_sent_cache = prepare_sentence_set_cache(study_feat, sup_embedder)
+                            sup_sent_cache = prepare_sentence_set_cache(
+                                study_feat,
+                                sup_embedder,
+                                use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                            )
             followup_screen = None
             if self._v35_enhanced and getattr(self, "use_followup_support", False):
                 from oci.swarm_pipeline.followup_support import screen_followup_support
@@ -15116,6 +15920,10 @@ class _OutsideInCausalPipelineBase:
                     names = tuple(bf_tr.feature_names["manual"])
                     full_manual_va = bf_va.blocks["manual"]
                     full_manual_q = bf_q.blocks["manual"]
+                    _r9_wide_guard = bool(
+                        getattr(self, "use_r9_nonlinear_screen", False)
+                        or getattr(self, "use_feasibility_gates", False)
+                    )
                     wide_inner = WideScreen(
                         zm,
                         names,
@@ -15124,6 +15932,9 @@ class _OutsideInCausalPipelineBase:
                         np.asarray(study.X_manual_ctx[tr], dtype=np.float64),
                         event=(ev_ctx[tr] if (is_rmst and ev_ctx is not None) else None),
                         horizon=(rmst_H if is_rmst else None),
+                        min_n_total=(80 if _r9_wide_guard else 20),
+                        min_arm_n=(25 if _r9_wide_guard else 4),
+                        use_correlated_screen=_r9_wide_guard,
                     )
                     keep, reason = wide_inner.outer()
                     outer_wide_keep = keep
@@ -15163,6 +15974,7 @@ class _OutsideInCausalPipelineBase:
                     enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                     preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                     use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
+                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                 )
                 bf_tr, bf_va, bf_q = _attach_fold_num_km_to_bundles(
                     bf_tr, bf_va, bf_q, fn_res, include_cadence=(not excl_cad)
@@ -15320,6 +16132,7 @@ class _OutsideInCausalPipelineBase:
                     "use_wide_two_tier_cate": bool(use_feas_gates),
                     "use_cross_modal_riesz": bool(getattr(self, "use_cross_modal_riesz", False)),
                     "use_arm_calibration": bool(getattr(self, "use_arm_calibration", False)),
+                    "use_r9_nonlinear_screen": bool(getattr(self, "use_r9_nonlinear_screen", False)),
                     "bf_tr_base": bf_tr_base_k,
                     "mil_feature_names": mil_fnames_k,
                     "mil_inner_bundles": mil_inner_k,
@@ -16581,6 +17394,7 @@ class _OutsideInCausalPipelineBase:
                         enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                         use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
+                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                     )
                     bf_d, _, _ = _attach_fold_num_km_to_bundles(
                         bf_d, bf_d.slice_rows(all_idx_f[:1]), bf_d_q,
@@ -17011,7 +17825,7 @@ class _OutsideInCausalPipelineBase:
                 return project_constant_contrast_box_and_moments(
                     u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
                 )
-            if bool(getattr(self, "use_arm_calibration", False)) and a_sel > 0.0 and is_bnd:
+            if bool(getattr(self, "use_arm_calibration", False)) and a_sel > 0.0 and is_rmst:
                 return project_logit_moment_arms(
                     u0_c, u1_c, u0_e, u1_e, psi0, psi1
                 )
@@ -17156,6 +17970,7 @@ class _OutsideInCausalPipelineBase:
                         enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                         use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
+                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                     )
                     bf_diag, _, _ = _attach_fold_num_km_to_bundles(
                         bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
@@ -17341,7 +18156,11 @@ class _OutsideInCausalPipelineBase:
                 "projection_mode": (
                     "constant_contrast_box"
                     if alpha_star <= 0.0
-                    else ("logit_moment" if is_bnd else "affine_moment")
+                    else (
+                        "logit_moment"
+                        if is_rmst
+                        else ("midpoint_preserving" if is_bnd else "affine_moment")
+                    )
                 ),
                 "stage_b_fold_dispersion": _fold_disp,
                 "stage_b_final_targeting_shift": _final_shift,
@@ -17717,6 +18536,8 @@ class UnifiedCausalPipelineV32(UnifiedCausalPipelineV31):
                 self._cached_numeric_encoder = NeuralNumericMentionEncoder(
                     device=self.neural_device,
                     use_global_cache=True,
+                    use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                    use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                 )
             enc = self._cached_numeric_encoder
         return enc.prepare_study_cache(study)
@@ -18007,6 +18828,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_long_note_pos_pooling: bool = False,
         use_copy_forward_dedup: bool = False,
         use_paraphrase_numkm: bool = False,
+        use_r9_nonlinear_screen: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -18026,6 +18848,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_long_note_pos_pooling = bool(use_long_note_pos_pooling)
         self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
         self.use_paraphrase_numkm = bool(use_paraphrase_numkm)
+        self.use_r9_nonlinear_screen = bool(use_r9_nonlinear_screen)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -18108,6 +18931,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_long_note_pos_pooling": True,
             "use_copy_forward_dedup": True,
             "use_paraphrase_numkm": True,
+            "use_r9_nonlinear_screen": True,
             "note_max_chunks_per_note": 20,
             "use_feasibility_gates": True,
             "use_stratified_bounds": True,

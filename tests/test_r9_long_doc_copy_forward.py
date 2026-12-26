@@ -63,11 +63,16 @@ def test_long_doc_static_hygiene_and_legacy_defaults_preserved() -> None:
     rep = audit_estimator_source([str(f) for f in files])
     assert rep.passed and rep.violations == [], f"AST violations: {rep}"
 
-    # Legacy bare FrozenClinicalNoteEmbedder defaults stay untouched for V35_BASE / Probe 6 parity
+    # Legacy bare defaults stay untouched for V35_BASE / Probe 6 parity (HG9-G2-1)
     bare = FrozenClinicalNoteEmbedder()
     assert bare.max_chunks_per_note == 4
     assert bare.enable_positional_chunk_pooling is False
     assert bare.use_copy_forward_dedup is False
+    bare_fv2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+    assert bare_fv2.use_copy_forward_dedup is False
+    bare_num = NeuralNumericMentionEncoder(use_global_cache=False)
+    assert bare_num.use_copy_forward_dedup is False
+    assert bare_num.use_paraphrase_numkm is False
 
 
 def test_single_visit_long_copy_forward_contradiction_with_trailing_footer() -> None:
@@ -154,7 +159,7 @@ def test_single_visit_long_copy_forward_contradiction_with_trailing_footer() -> 
     assert not any(nm.startswith("ndrift__chunk_intra_") for nm in bf_sh.feature_names["neural_drift_svd"])
 
     # 3. featurizer_v2 single-visit long-note midpoint split activates M_delta & M_novel and solves contradiction
-    fv2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+    fv2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None, use_copy_forward_dedup=True)
     st_tr = FactualStudy("ld_cf", "binary", "longitudinal_text_only", np.arange(n_tr, dtype=np.int8) % 2, np.array(y_tr, dtype=float), n_va, None, None, histories_ctx=tuple(h_tr), histories_q=tuple(h_va))
     bf2_tr, bf2_va = fv2.fit_transform_study(st_tr)
     assert bf2_tr.blocks["text_temporal"].shape[1] > 0
@@ -162,7 +167,7 @@ def test_single_visit_long_copy_forward_contradiction_with_trailing_footer() -> 
     assert float(roc_auc_score(y_va, clf2.predict_proba(bf2_va.blocks["text_svd"])[:, 1])) >= 0.90
 
     # 4. SentenceSetSplit emits tset_late__ on single-visit long notes when pat_novel is empty
-    sc = prepare_sentence_set_cache(st_tr, emb_pos)
+    sc = prepare_sentence_set_cache(st_tr, emb_pos, use_copy_forward_dedup=True)
     assert sc.active and sc.ctx is not None and sc.q is not None
     zt_s, [zq_s], snames = fit_transform_sentence_set_blocks(sc.ctx, [sc.q])
     assert any(nm.startswith("tset_late__") for nm in snames)
@@ -225,7 +230,7 @@ def test_numeric_copy_forward_multi_visit_single_visit_and_non_copy_forward_safe
 
     # Verify parse_patient_numeric_mentions extracts exact longitudinal series (14.2 at -60, 28.4 at -7)
     h_cf = PatientHistory(notes=(PatientNote(day=-60.0, note_type="c", text=v1_num), PatientNote(day=-7.0, note_type="c", text=v2_num)))
-    m_cf = parse_patient_numeric_mentions(h_cf)
+    m_cf = parse_patient_numeric_mentions(h_cf, use_copy_forward_dedup=True)
     vals_by_day = {round(m.note_day, 1): [] for m in m_cf}
     for m in m_cf:
         vals_by_day[round(m.note_day, 1)].append(m.value)
@@ -247,7 +252,7 @@ def test_numeric_copy_forward_multi_visit_single_visit_and_non_copy_forward_safe
         f"Routine administrative closing check"
     )
     h_single = PatientHistory(notes=(PatientNote(day=-3.0, note_type="c", text=long_single),))
-    ms = parse_patient_numeric_mentions(h_single)
+    ms = parse_patient_numeric_mentions(h_single, use_copy_forward_dedup=True)
     # Filter to our mass-concentration mentions (mg/L -> g/L)
     conc_m = [m for m in ms if m.unit_family == "mass_conc"]
     assert len(conc_m) == 2
@@ -278,7 +283,9 @@ def test_numeric_copy_forward_multi_visit_single_visit_and_non_copy_forward_safe
             out.append(v)
         return out
 
-    enc = NeuralNumericMentionEncoder(encode_fn=_num_enc, encode_fn_id="test_num_r_in", use_global_cache=False)
+    enc = NeuralNumericMentionEncoder(
+        encode_fn=_num_enc, encode_fn_id="test_num_r_in", use_global_cache=False, use_copy_forward_dedup=True
+    )
     study_fake = FactualStudy(
         study_id="test_num_r_in",
         outcome_type="continuous",
@@ -299,14 +306,16 @@ def test_numeric_copy_forward_multi_visit_single_visit_and_non_copy_forward_safe
         slog_meds=np.array([np.log1p(0.003)], dtype=np.float64),
         slog_iqrs=np.array([0.5], dtype=np.float64),
     )
-    agg = _route_and_collect_mentions(cache.ctx, tcent, sim_threshold=0.5)
+    agg = _route_and_collect_mentions(cache.ctx, tcent, sim_threshold=0.5, use_copy_forward_dedup=True)
     assert float(np.max(np.abs(agg.last_raw[:, 0] - np.array(late_vals)))) < 1e-6
 
-    res_km = fit_transform_fold_num_km(cache.ctx, cache.query, np.arange(12), np.arange(12, 16), max_clusters=4)
+    res_km = fit_transform_fold_num_km(
+        cache.ctx, cache.query, np.arange(12), np.arange(12, 16), max_clusters=4, use_copy_forward_dedup=True
+    )
     assert res_km.Z_tr.shape[1] >= 1 and np.all(np.isfinite(res_km.Z_tr)) and np.all(np.isfinite(res_km.Z_q))
     # Query-batch independence check (exact 0.0)
     res_km_q1 = fit_transform_fold_num_km(
-        cache.ctx, cache.query.subset_patients(np.array([0])), np.arange(12), np.arange(12, 16), max_clusters=4
+        cache.ctx, cache.query.subset_patients(np.array([0])), np.arange(12), np.arange(12, 16), max_clusters=4, use_copy_forward_dedup=True
     )
     assert float(np.max(np.abs(res_km.Z_q[:1] - res_km_q1.Z_q))) == 0.0
 
@@ -462,7 +471,7 @@ def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() 
         stripped = strip_copy_forward_blocks_for_numeric([(n.day, n.text) for n in h0.notes])
         days_out = [round(d, 1) for d, _ in stripped]
         assert -90.0 not in days_out, f"Pure copy-forward interim note (-90d) should be stripped, got {days_out}"
-        ms = parse_patient_numeric_mentions(h0)
+        ms = parse_patient_numeric_mentions(h0, use_copy_forward_dedup=True)
         conc = [m for m in ms if m.unit_family == "mass_conc"]
         by_d = {round(m.note_day, 1): m.value for m in conc}
         assert set(by_d.keys()) == {-150.0, -7.0}, f"Expected exact (-150d, -7d) series, got {by_d}"
@@ -521,7 +530,7 @@ def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() 
         histories_ctx=tuple(hists[:32]),
         histories_q=tuple(hists[32:]),
     )
-    scache = prepare_sentence_set_cache(study_m, emb)
+    scache = prepare_sentence_set_cache(study_m, emb, use_copy_forward_dedup=True)
     assert scache.active and scache.ctx is not None and scache.ctx.pat_novel_weights is not None
     Z_s_tr, Z_s_evs, s_names = fit_transform_sentence_set_blocks(scache.ctx, [scache.q])
     assert any(nm.startswith("tset_nov__") for nm in s_names)
@@ -537,7 +546,7 @@ def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() 
     assert any("enlarging" in s or "resolved" in s or "responding" in s or "progression" in s for s in pi_base.rows[0].novel)
     assert pi_base.rows[0].series == pi_perm.rows[0].series
 
-    f2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None)
+    f2 = MultimodalLongitudinalFeaturizerV2(note_embedder=None, use_copy_forward_dedup=True)
     f2_tr = f2.fit_transform(study_m.X_manual_ctx, study_m.histories_ctx)
     f2_q = f2.transform(study_m.X_manual_q, study_m.histories_q)
     clf_f2 = LogisticRegression(C=2.0, max_iter=500).fit(f2_tr.blocks["text_temporal"], y_arr[:32])
@@ -570,7 +579,7 @@ def test_paraphrase_numkm_cooccur_vmf_log_ratio_and_invariance() -> None:
             ),
         )
     )
-    parsed_d = parse_patient_numeric_mentions(h_date)
+    parsed_d = parse_patient_numeric_mentions(h_date, use_paraphrase_numkm=True)
     assert len(parsed_d) == 1
     assert "2024-04-17" not in parsed_d[0].template and "Reference" not in parsed_d[0].template
     assert abs(parsed_d[0].value - 68400.0) < 1e-6 and parsed_d[0].unit_family == "mass"
@@ -678,7 +687,9 @@ def test_paraphrase_numkm_cooccur_vmf_log_ratio_and_invariance() -> None:
         histories_ctx=tuple(hists_all[:n_ctx]),
         histories_q=tuple(hists_all[n_ctx:]),
     )
-    enc = NeuralNumericMentionEncoder(encode_fn=_mock_mask_encode, use_global_cache=False)
+    enc = NeuralNumericMentionEncoder(
+        encode_fn=_mock_mask_encode, use_global_cache=False, use_paraphrase_numkm=True
+    )
     cache = enc.prepare_study_cache(st)
     assert cache.active
     tr_idx = np.arange(0, 60, dtype=np.int64)
@@ -825,7 +836,9 @@ def test_paraphrase_numkm_wide_dynamic_range_si_and_varying_single_template() ->
         histories_ctx=tuple(hists[:n_ctx]),
         histories_q=tuple(hists[n_ctx:]),
     )
-    enc = NeuralNumericMentionEncoder(encode_fn=_enc, use_global_cache=False)
+    enc = NeuralNumericMentionEncoder(
+        encode_fn=_enc, use_global_cache=False, use_paraphrase_numkm=True
+    )
     cache = enc.prepare_study_cache(st)
     tr_idx = np.arange(0, 48, dtype=np.int64)
     va_idx = np.arange(48, n_ctx, dtype=np.int64)

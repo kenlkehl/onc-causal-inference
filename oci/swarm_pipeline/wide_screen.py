@@ -145,11 +145,36 @@ def _channels(
     return v
 
 
-def _joint(squared: np.ndarray, count: float) -> np.ndarray:
-    """Pool only substantial secondary evidence from the other channels."""
+def _joint_score(squared: np.ndarray, count: float) -> tuple[np.ndarray, float]:
+    """Return pooled secondary-channel excess score and cutoff matching ``_joint``."""
     cutoff = 2.0 * math.log(count)
     cost = math.log(cutoff)
-    return np.maximum(squared - cost, 0.0).sum(axis=1) >= cutoff - cost
+    return np.maximum(squared - cost, 0.0).sum(axis=1), cutoff - cost
+
+
+def _joint(squared: np.ndarray, count: float) -> np.ndarray:
+    """Pool only substantial secondary evidence from the other channels."""
+    scores, thr = _joint_score(squared, count)
+    return scores >= thr
+
+
+def _select_top_k_tied(
+    scores: np.ndarray,
+    thr: float,
+    current_mask: np.ndarray,
+    *,
+    k_step: int = 2,
+) -> np.ndarray:
+    """Select up to ``k_step`` highest-scoring unselected indices above ``thr`` (tie-safe)."""
+    cand = np.flatnonzero((~current_mask) & (scores >= thr))
+    if cand.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    vals = np.round(scores[cand], 9)
+    if cand.size <= k_step:
+        return cand
+    order = np.argsort(-vals)
+    cut_val = float(vals[order[k_step - 1]])
+    return cand[vals >= cut_val]
 
 
 def _parents(
@@ -224,14 +249,193 @@ def _diffuse(
     return bool(largest > m + 3.5 * math.sqrt(2.0 * var))
 
 
-def _screen(
+def _screen_iterative_correlated(
     x: np.ndarray,
     a: np.ndarray,
     y: np.ndarray,
     *,
     censor_channel: np.ndarray | None = None,
 ) -> tuple[np.ndarray, str]:
+    """Iterative forward-orthogonal screening for ``n >= p`` wide correlated blocks.
+
+    Prevents block-correlated neighbors of sparse active signals from lighting up
+    simultaneously in Step 0, quadratic/product search, or the CATE channel, while
+    still aborting with ``"diffuse"`` whenever true dense signal exceeds the budget
+    or fails the residual eigenvalue diffuse guard.
+    """
     n, p = x.shape
+    full = np.ones(p, dtype=bool)
+    budget = max(6, math.ceil(math.sqrt(n)))
+    selected = np.zeros(p, dtype=bool)
+    extra_cols: list[np.ndarray] = []
+    supported = False
+
+    # Phase 1: Iterative forward-orthogonal main-effect selection (k_step=2, tie-safe).
+    for _ in range(max(budget // 2 + 2, 10)):
+        d = x[:, selected]
+        w, r = _pilot(d, a, y)
+        v = _channels(w, r, a, extra=censor_channel)
+        linear = x.T @ v
+        supported = supported or bool(_joint(linear**2, 16.0 * p).any())
+        main_cols = [0, 1, 3] if linear.shape[1] >= 4 else [0, 1]
+        sc_m, thr_m = _joint_score(linear[:, main_cols] ** 2, 4.0 * p)
+        add = _select_top_k_tied(sc_m, thr_m, selected, k_step=2)
+        if add.size == 0:
+            break
+        selected[add] = True
+        if selected.sum() > budget:
+            return full, "diffuse"
+
+    # Phase 2: Project out squares/products among ALREADY-selected variables first so
+    # correlated neighbor products do not fan out, then iteratively scan new parents.
+    z = np.clip(x, -2.0, 2.0)
+    z -= z.mean(axis=0)
+    z2 = z * z
+    var_sq = z2.var(axis=0)
+
+    def _current_extra() -> np.ndarray:
+        return _unit(np.column_stack(extra_cols)) if extra_cols else x[:, :0]
+
+    sel_idx = np.flatnonzero(selected)
+    if sel_idx.size > 0:
+        d = np.column_stack((x[:, selected], _current_extra()))
+        w, r = _pilot(d, a, y)
+        v = _channels(w, r, a, extra=censor_channel)
+        sq_s = (z2[:, sel_idx].T @ v) ** 2 / np.maximum(var_sq[sel_idx, None], 1e-8)
+        hit_sq = (var_sq[sel_idx] > 1e-8) & _joint(sq_s, 16.0 * p)
+        for jj in sel_idx[hit_sq]:
+            extra_cols.append(z2[:, jj])
+        if sel_idx.size >= 2:
+            ii, jj = np.triu_indices(len(sel_idx), k=1)
+            us, us2 = z[:, sel_idx], z2[:, sel_idx]
+            var_p = ((us2.T @ us2) / n - (us.T @ us / n) ** 2)[ii, jj]
+            raw_p = np.column_stack([(us.T @ (c[:, None] * us))[ii, jj] for c in v.T])
+            s2_p = raw_p**2 / np.maximum(var_p[:, None], 1e-8)
+            hit_p = (var_p > 1e-8) & _joint(s2_p, 16.0 * max(len(ii), p))
+            for a_k, b_k in zip(sel_idx[ii[hit_p]], sel_idx[jj[hit_p]]):
+                extra_cols.append(z[:, a_k] * z[:, b_k])
+
+    for _ in range(4):
+        d = np.column_stack((x[:, selected], _current_extra()))
+        w, r = _pilot(d, a, y)
+        v = _channels(w, r, a, extra=censor_channel)
+        linear = x.T @ v
+        sq_all = (z2.T @ v) ** 2 / np.maximum(var_sq[:, None], 1e-8)
+        sc_sq, thr_sq = _joint_score(sq_all, 16.0 * p)
+        sc_sq = np.where(var_sq > 1e-8, sc_sq, -1.0)
+        ids = _strongest(np.sum(linear**2, axis=1), 384) if p > 384 else np.arange(p)
+        ii, jj = np.triu_indices(len(ids), k=1)
+        u, u2 = z[:, ids], z2[:, ids]
+        var = ((u2.T @ u2) / n - (u.T @ u / n) ** 2)[ii, jj]
+        raw = np.column_stack([(u.T @ (c[:, None] * u))[ii, jj] for c in v.T])
+        s2 = raw**2 / np.maximum(var[:, None], 1e-8)
+        first, second = ids[ii], ids[jj]
+        sc_pr, thr_pr = _joint_score(s2, 8.0 * p * (p - 1))
+        chosen = (var > 1e-8) & (sc_pr >= thr_pr)
+        if np.any(selected):
+            shared = selected[first] | selected[second]
+            sc_sh, thr_sh = _joint_score(s2[shared], 16.0 * p * selected.sum())
+            chosen[shared] |= (var[shared] > 1e-8) & (sc_sh >= thr_sh)
+            sc_pr[shared] = np.maximum(sc_pr[shared], sc_sh + (thr_pr - thr_sh))
+        new_sq = np.flatnonzero((~selected) & (sc_sq >= thr_sq))
+        new_pr = np.flatnonzero(chosen & (~(selected[first] & selected[second])))
+        if new_sq.size == 0 and new_pr.size == 0:
+            break
+        cands: list[tuple[float, str, int, int]] = []
+        for idx_s in new_sq:
+            cands.append((round(float(sc_sq[idx_s] - thr_sq), 9), "sq", int(idx_s), -1))
+        for idx_p in new_pr:
+            cands.append((round(float(sc_pr[idx_p] - thr_pr), 9), "pr", int(first[idx_p]), int(second[idx_p])))
+        cands.sort(key=lambda t: -t[0])
+        cut_c = cands[min(len(cands), 2) - 1][0]
+        added_any = False
+        for sc_c, kind, i1, i2 in cands:
+            if sc_c < cut_c:
+                break
+            if kind == "sq":
+                selected[i1] = True
+                extra_cols.append(z2[:, i1])
+            else:
+                selected[i1] = True
+                selected[i2] = True
+                extra_cols.append(z[:, i1] * z[:, i2])
+            supported = True
+            added_any = True
+        if not added_any:
+            break
+        if selected.sum() > budget or len(extra_cols) > budget:
+            return full, "diffuse"
+
+    # Low-variance correlated-difference check (aligned signs)
+    d = np.column_stack((x[:, selected], _current_extra()))
+    w, r = _pilot(d, a, y)
+    v = _channels(w, r, a, extra=censor_channel)
+    linear = x.T @ v
+    ids = _strongest(np.sum(linear**2, axis=1), 384) if p > 384 else np.arange(p)
+    ii, jj = np.triu_indices(len(ids), k=1)
+    block = x[:, ids]
+    corr = (block.T @ block / n)[ii, jj]
+    ok = (np.abs(corr) > 0.5) & (np.abs(corr) < 1.0 - 1e-8)
+    if ok.any():
+        left, right = ids[ii[ok]], ids[jj[ok]]
+        contrast = linear[left] - np.sign(corr[ok, None]) * linear[right]
+        paired = contrast**2 / (2.0 * (1.0 - np.abs(corr[ok, None])))
+        hit = _joint(paired, 16.0 * max(p, len(paired)))
+        if hit.any():
+            selected[left[hit]] = True
+            selected[right[hit]] = True
+            supported = True
+    if selected.sum() > budget:
+        return full, "diffuse"
+
+    # Phase 3: Iterative Robinson CATE-residualized selection (w * x_sel projected from r)
+    # so block-correlated CATE modifier neighbors vanish after true modifiers enter.
+    for _ in range(max(budget // 2 + 2, 8)):
+        d = np.column_stack((x[:, selected], _current_extra()))
+        w, r = _pilot(d, a, y)
+        if selected.any():
+            wx = w[:, None] * x[:, selected]
+            gw = wx.T @ wx + np.eye(wx.shape[1])
+            r_cate = r - wx @ np.linalg.solve(gw, wx.T @ r)
+        else:
+            r_cate = r
+        v = _channels(w, r_cate, a, extra=censor_channel)
+        linear = x.T @ v
+        supported = supported or bool(_joint(linear**2, 16.0 * p).any())
+        sc_all, thr_all = _joint_score(linear**2, p)
+        add = _select_top_k_tied(sc_all, thr_all, selected, k_step=2)
+        if add.size == 0:
+            break
+        selected[add] = True
+        if selected.sum() > budget:
+            return full, "diffuse"
+
+    if _diffuse(linear[~selected], p, frob_sq=_gram_frob_sq(x[:, ~selected])):
+        return full, "diffuse"
+    if not supported or not selected.any():
+        return full, "weak"
+    return selected, "reduced"
+
+
+def _screen(
+    x: np.ndarray,
+    a: np.ndarray,
+    y: np.ndarray,
+    *,
+    censor_channel: np.ndarray | None = None,
+    use_correlated_screen: bool = False,
+) -> tuple[np.ndarray, str]:
+    n, p = x.shape
+    if use_correlated_screen and n >= p and p >= 2:
+        # Ledoit-Wolf / Wishart sphericity z-score: only invoke iterative
+        # forward-orthogonal screening when covariates show genuine non-isotropic
+        # correlation (>10 SD above isotropic null), leaving isotropic high-dim
+        # blocks on the exact 1-shot screen.
+        frob = _gram_frob_sq(x)
+        iso_e = float(p) + float(p * (p - 1)) / float(n)
+        iso_sd = 2.0 * math.sqrt(float(p * (p - 1))) / float(n)
+        if (frob - iso_e) > 10.0 * max(iso_sd, 1e-8):
+            return _screen_iterative_correlated(x, a, y, censor_channel=censor_channel)
     full = np.ones(p, dtype=bool)
     budget = max(6, math.ceil(math.sqrt(n)))
     selected = np.zeros(p, dtype=bool)
@@ -271,6 +475,9 @@ def select_columns(
     *,
     event: np.ndarray | None = None,
     horizon: float | None = None,
+    min_n_total: int = 20,
+    min_arm_n: int = 4,
+    use_correlated_screen: bool = False,
 ) -> tuple[np.ndarray, str]:
     """Choose a common subset for the nuisance and contrast stacks of one split.
 
@@ -285,7 +492,7 @@ def select_columns(
     narrow = max(32, math.ceil(math.sqrt(n)))
     if p <= narrow:
         return full, "narrow"
-    if n < 20 or min(a.sum(), n - a.sum()) < 4:
+    if n < int(min_n_total) or min(a.sum(), n - a.sum()) < int(min_arm_n):
         return full, "small"
     # Constants carry no information about this split. In particular a
     # missingness indicator may have no variation on a smaller complement.
@@ -327,7 +534,13 @@ def select_columns(
         response[index] -= response[index].mean()
     response = _unit(np.clip(_unit(response), -5.0, 5.0))
     try:
-        mask, reason = _screen(x, assign, response, censor_channel=censor_ch)
+        mask, reason = _screen(
+            x,
+            assign,
+            response,
+            censor_channel=censor_ch,
+            use_correlated_screen=use_correlated_screen,
+        )
     except (ArithmeticError, np.linalg.LinAlgError):
         return full, "unstable"
     if reason == "reduced":
@@ -352,6 +565,9 @@ class WideScreen:
     raw: np.ndarray
     event: np.ndarray | None = None
     horizon: float | None = None
+    min_n_total: int = 20
+    min_arm_n: int = 4
+    use_correlated_screen: bool = False
     _splits: dict[
         tuple[int, ...],
         tuple[_MultivariateMARManualScaler, np.ndarray, tuple[str, ...], np.ndarray],
@@ -364,6 +580,9 @@ class WideScreen:
             self.response,
             event=self.event,
             horizon=self.horizon,
+            min_n_total=self.min_n_total,
+            min_arm_n=self.min_arm_n,
+            use_correlated_screen=self.use_correlated_screen,
         )
 
     def pair(
@@ -396,6 +615,9 @@ class WideScreen:
                 self.response[rows],
                 event=ev_sub,
                 horizon=self.horizon,
+                min_n_total=self.min_n_total,
+                min_arm_n=self.min_arm_n,
+                use_correlated_screen=self.use_correlated_screen,
             )
             self._splits[key] = scaler, train, names, keep
         scaler, train, names, keep = self._splits[key]

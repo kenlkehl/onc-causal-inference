@@ -169,10 +169,13 @@ def test_encounter_rich_partial_missingness_cap_and_observed_rate() -> None:
 
 def test_neural_numeric_spelled_si_units_compound_rates_and_date_safety() -> None:
     def _p(text: str) -> list[tuple[float, str]]:
-        t = canonicalize_note_units_text(text)
+        t = canonicalize_note_units_text(text, extended_units=True, allow_kv_ratios=True)
         return [
             (round(v.value, 4), v.unit_family)
-            for v in parse_patient_numeric_mentions(PatientHistory(notes=(PatientNote(-3.0, "clinic", t),)))
+            for v in parse_patient_numeric_mentions(
+                PatientHistory(notes=(PatientNote(-3.0, "clinic", t),)),
+                use_paraphrase_numkm=True,
+            )
         ]
 
     # Spelled-out SI units & SI Gray match abbreviated equivalents identically

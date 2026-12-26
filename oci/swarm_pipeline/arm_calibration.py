@@ -178,6 +178,75 @@ def _fit_logit_quasi_binomial(
     return a_hat, b_hat, 0.0
 
 
+def _fit_beta_calibration_binary(
+    p_in: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+    *,
+    lam_alpha: float = 1e-4,
+    lam_bmid: float = 1e-3,
+    lam_bdiff: float = 2e-3,
+    slope_bounds: tuple[float, float] = (0.25, 3.0),
+    alpha_bounds: tuple[float, float] = (-8.0, 8.0),
+) -> tuple[float, float, float]:
+    """Globally strictly convex 2-slope Beta calibration (Kull et al. 2017) for skewed binary probabilities.
+
+    Models ``expit(a + b1 * log(p) - b2 * log(1 - p))`` using the mirror-symmetric
+    parameterization ``(a, b_mid, b_diff)`` with ``b1 = b_mid + 0.5*b_diff``,
+    ``b2 = b_mid - 0.5*b_diff`` so label swap ``(p, y) -> (1 - p, 1 - y)`` purely negates
+    ``(a, b_diff)`` and yields exact swap symmetry.
+    """
+    n = max(int(len(y)), 1)
+    inv_n = 1.0 / float(n)
+    pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
+    lp = np.log(pc)
+    lq = np.log1p(-pc)
+    eta_sum = lp - lq      # logit(p) -> negates under p -> 1 - p
+    eta_diff = 0.5 * (lp + lq)  # symmetric log(p*(1-p))/2 -> invariant under p -> 1 - p
+
+    def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+        a_v, bm, bd = float(par[0]), float(par[1]), float(par[2])
+        th = a_v + bm * eta_sum + bd * eta_diff
+        p = expit(th)
+        rw = w * (p - y)
+        val = (
+            float(np.sum(w * (np.logaddexp(0.0, th) - y * th))) * inv_n
+            + 0.5 * lam_alpha * a_v * a_v
+            + 0.5 * lam_bmid * (bm - 1.0) ** 2
+            + 0.5 * lam_bdiff * bd * bd
+        )
+        g_a = float(np.sum(rw)) * inv_n + lam_alpha * a_v
+        g_bm = float(np.sum(rw * eta_sum)) * inv_n + lam_bmid * (bm - 1.0)
+        g_bd = float(np.sum(rw * eta_diff)) * inv_n + lam_bdiff * bd
+        return val, np.array([g_a, g_bm, g_bd], dtype=np.float64)
+
+    lo_s, hi_s = float(slope_bounds[0]), float(slope_bounds[1])
+    x0 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    v0 = _obj(x0)[0]
+    res = minimize(
+        _obj,
+        x0,
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[alpha_bounds, (lo_s, hi_s), (-(hi_s - lo_s), (hi_s - lo_s))],
+        options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
+    )
+    if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0 + 1e-12)):
+        a_h = float(np.clip(res.x[0], alpha_bounds[0], alpha_bounds[1]))
+        bm_h = float(np.clip(res.x[1], lo_s, hi_s))
+        bd_h = float(res.x[2])
+        b1_h = float(np.clip(bm_h + 0.5 * bd_h, lo_s, hi_s))
+        b2_h = float(np.clip(bm_h - 0.5 * bd_h, lo_s, hi_s))
+        return a_h, b1_h, b2_h
+    return 0.0, 1.0, 1.0
+
+
+def _apply_beta_cal_binary(p_in: np.ndarray, a: float, b1: float, b2: float) -> np.ndarray:
+    pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
+    th = np.clip(a + b1 * np.log(pc) - b2 * np.log1p(-pc), -_LOGIT_CLIP, _LOGIT_CLIP)
+    return np.clip(expit(th), _BIN_EPS, 1.0 - _BIN_EPS)
+
+
 def _apply_logit_cal(eta: np.ndarray, alpha: float, beta: float, eta_center: float, eps: float) -> np.ndarray:
     th = np.clip(alpha + beta * (eta - eta_center), -_LOGIT_CLIP, _LOGIT_CLIP)
     return np.clip(expit(th), eps, 1.0 - eps)
@@ -375,7 +444,13 @@ def calibrate_arm_predictions(
             return _identity_result("single_cv_fold")
 
         iso_eligible = bool(ess_a >= 100.0 and k_eff >= 20.0 and min(k0, k1) >= 20)
-        base_cands = ("temperature", "platt", "regularized_isotonic") if iso_eligible else ("temperature", "platt")
+        beta_eligible = bool(ess_a >= 60.0 and k_eff >= 12.0 and min(k0, k1) >= 12)
+        base_cands_l = ["temperature", "platt"]
+        if beta_eligible:
+            base_cands_l.append("beta_cal")
+        if iso_eligible:
+            base_cands_l.append("regularized_isotonic")
+        base_cands = tuple(base_cands_l)
         oof_p: dict[tuple[str, float | None], np.ndarray] = {("identity", None): mu_ac.copy()}
         for cap_q in cap_opts:
             for nm in base_cands:
@@ -396,6 +471,10 @@ def calibrate_arm_predictions(
 
                 a_p, b_p, c_p = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="platt")
                 oof_p[("platt", cap_q)][iva] = _apply_logit_cal(eta_a[iva], a_p, b_p, c_p, _BIN_EPS)
+
+                if beta_eligible:
+                    a_b, b1_b, b2_b = _fit_beta_calibration_binary(mu_ac[itr], y_a[itr], w_itr)
+                    oof_p[("beta_cal", cap_q)][iva] = _apply_beta_cal_binary(mu_ac[iva], a_b, b1_b, b2_b)
 
                 if iso_eligible:
                     eps_iso = 0.5 / float(max(ess_itr, 1.0) + 1.0)
@@ -422,11 +501,18 @@ def calibrate_arm_predictions(
 
         best_key: tuple[str, float | None] = ("identity", None)
         best_loss = cv_losses_key[best_key]
+        id_brier = brier_mean[best_key]
+        param_cands = ("temperature", "platt", "beta_cal") if beta_eligible else ("temperature", "platt")
         for cq in cap_opts:
-            for nm in ("temperature", "platt"):
+            for nm in param_cands:
                 k_c = (nm, cq)
                 imp, z_imp = _paired_improvement_z(nll_row[("identity", None)], nll_row[k_c])
-                if imp > 0.0 and z_imp >= 0.5 and cv_losses_key[k_c] < best_loss - 1e-12:
+                if (
+                    imp > 0.0
+                    and z_imp >= 1.5
+                    and brier_mean[k_c] <= id_brier + 1e-12
+                    and cv_losses_key[k_c] < best_loss - 1e-12
+                ):
                     best_key = k_c
                     best_loss = cv_losses_key[k_c]
 
@@ -437,7 +523,7 @@ def calibrate_arm_predictions(
                 imp_iso, z_iso = _paired_improvement_z(nll_row[best_key], nll_row[k_iso])
                 if (
                     imp_iso > 0.0
-                    and z_iso >= 1.0
+                    and z_iso >= 2.0
                     and brier_mean[k_iso] <= brier_mean[best_key] + 1e-12
                     and cv_losses_key[k_iso] < cv_losses_key[chosen_key] - 1e-12
                 ):
@@ -467,6 +553,23 @@ def calibrate_arm_predictions(
                     "alpha": a_f,
                     "beta": b_f,
                     "eta_center": c_f,
+                    "stage_a_ess": float(ess_a),
+                    "stage_a_k_eff": float(k_eff),
+                    "stage_a_weight_cap_used": cap_used,
+                },
+                cv_losses=cv_losses,
+                n_arm=n_a,
+            )
+        if chosen == "beta_cal":
+            a_f, b1_f, b2_f = _fit_beta_calibration_binary(mu_ac, y_a, w_fit)
+            out_arrs = tuple(_apply_beta_cal_binary(e, a_f, b1_f, b2_f) for e in eval_list)
+            return ArmCalibrationResult(
+                chosen=chosen,
+                transformed=out_arrs,
+                params={
+                    "alpha": a_f,
+                    "b1": b1_f,
+                    "b2": b2_f,
                     "stage_a_ess": float(ess_a),
                     "stage_a_k_eff": float(k_eff),
                     "stage_a_weight_cap_used": cap_used,
@@ -540,7 +643,7 @@ def calibrate_arm_predictions(
             for nm in ("logit_temp", "logit_platt"):
                 k_c = (nm, cq)
                 imp, z_imp = _paired_improvement_z(mse_row_k[("identity", None)], mse_row_k[k_c])
-                if imp > 0.0 and z_imp >= 0.5 and cv_losses_k[k_c] < best_loss - 1e-12:
+                if imp > 0.0 and z_imp >= 1.5 and cv_losses_k[k_c] < best_loss - 1e-12:
                     chosen_key = k_c
                     best_loss = cv_losses_k[k_c]
 
@@ -633,7 +736,7 @@ def calibrate_arm_predictions(
         for nm in ("affine_wls", "heteroskedastic_gls_huber"):
             k_c = (nm, cq)
             imp, z_imp = _paired_improvement_z(mse_row_c[("identity", None)], mse_row_c[k_c])
-            if imp > 0.0 and z_imp >= 0.5 and cv_losses_c[k_c] < best_loss - 1e-12:
+            if imp > 0.0 and z_imp >= 1.5 and cv_losses_c[k_c] < best_loss - 1e-12:
                 best_key = k_c
                 best_loss = cv_losses_c[k_c]
 
@@ -642,7 +745,7 @@ def calibrate_arm_predictions(
         for cq in cap_opts:
             k_iso = ("isotonic_cont", cq)
             imp_iso, z_iso = _paired_improvement_z(mse_row_c[best_key], mse_row_c[k_iso])
-            if imp_iso > 0.0 and z_iso >= 1.5 and cv_losses_c[k_iso] < cv_losses_c[chosen_key] - 1e-12:
+            if imp_iso > 0.0 and z_iso >= 2.0 and cv_losses_c[k_iso] < cv_losses_c[chosen_key] - 1e-12:
                 chosen_key = k_iso
 
     chosen, chosen_cap = chosen_key
@@ -796,6 +899,45 @@ def project_logit_moment_arms(
         mu1 = np.where(lin1 > 0.0, 1.0 - tail1, tail1)
 
     return mu0, mu1, mu1 - mu0
+
+
+def calibrate_continuous_midpoint_once(
+    b_tr: np.ndarray,
+    b_va: np.ndarray,
+    b_q: np.ndarray,
+    tau_tr: np.ndarray,
+    A_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    e_tr: np.ndarray,
+    in_folds: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Shared fold-local continuous midpoint GLS+Huber calibration (fixed across alphas; zero CATE distortion)."""
+    bc_tr = np.asarray(b_tr, dtype=np.float64).reshape(-1)
+    bc_va = np.asarray(b_va, dtype=np.float64).reshape(-1)
+    bc_q = np.asarray(b_q, dtype=np.float64).reshape(-1)
+    n_tr = int(len(bc_tr))
+    if n_tr < 36 or float(np.std(bc_tr)) < 1e-8 or float(np.ptp(Y_tr)) == 0.0:
+        return bc_tr.copy(), bc_va.copy(), bc_q.copy(), {"chosen": "identity", "reason": "insufficient_cont_midpoint_support"}
+
+    a_arr = np.asarray(A_tr, dtype=np.float64)
+    e_arr = np.clip(np.asarray(e_tr, dtype=np.float64), 0.02, 0.98)
+    w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
+    y_mid = np.asarray(Y_tr, dtype=np.float64) - (a_arr - 0.5) * np.asarray(tau_tr, dtype=np.float64)
+    res = calibrate_arm_predictions(
+        mu_tr=bc_tr,
+        y_tr=y_mid,
+        arm_mask=np.ones(n_tr, dtype=bool),
+        weights_tr=w_raw,
+        in_folds=in_folds,
+        mu_evals=(bc_tr, bc_va, bc_q),
+        outcome_type="continuous",
+    )
+    return (
+        res.transformed[0],
+        res.transformed[1],
+        res.transformed[2],
+        {"chosen": res.chosen, "params": res.params, "cv_losses": res.cv_losses},
+    )
 
 
 def calibrate_rmst_midpoint_once(
@@ -1256,6 +1398,7 @@ def calibrate_deployed_arm_pair(
 __all__ = [
     "ArmCalibrationResult",
     "calibrate_arm_predictions",
+    "calibrate_continuous_midpoint_once",
     "calibrate_deployed_arm_pair",
     "calibrate_rmst_midpoint_once",
     "project_logit_moment_arms",
