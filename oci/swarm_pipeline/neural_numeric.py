@@ -2430,6 +2430,7 @@ def _route_and_collect_mentions(
     sim_threshold: float,
     use_vmf_bipartite: bool = False,
     use_copy_forward_dedup: bool = False,
+    use_wide_unit_scale: bool = False,
 ) -> _ClusterRawAggregation:
     """Independently route each mention to its best COMPATIBLE fixed tr centroid (unit + scale veto).
 
@@ -2461,20 +2462,21 @@ def _route_and_collect_mentions(
     sims_u_masked = np.where(unit_ok, sims_u, -2.0)
 
     # Precompute per-cluster routing scale tolerance: keep tight 2.8/3*IQR for unitless
-    # "unknown" clusters, while relaxing known physical SI unit families under vMF bipartite
-    # routing so wide-dynamic-range quantities (e.g., 100x-1000x tails) stay routed.
-    if use_vmf_bipartite:
-        scale_tols = np.asarray(
-            [
-                max(7.5, 4.0 * float(tcent.slog_iqrs[ci]))
-                if tcent.unit_families[ci] != "unknown"
-                else max(2.8, 3.0 * float(tcent.slog_iqrs[ci]))
-                for ci in range(k)
-            ],
-            dtype=np.float64,
-        )
-    else:
-        scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
+    # "unknown" clusters (and unknown incoming mentions), while relaxing known physical SI
+    # unit-matched pairs whenever Round 9 wide-unit routing or vMF bipartite routing is active
+    # (independent of anchor density / anisotropy centering, Astra Audit #2a P1-07).
+    wide_unit_enabled = bool(use_wide_unit_scale or use_vmf_bipartite)
+    tight_scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
+    wide_scale_tols = np.asarray(
+        [
+            max(7.5, 4.0 * float(tcent.slog_iqrs[ci]))
+            if tcent.unit_families[ci] != "unknown"
+            else float(tight_scale_tols[ci])
+            for ci in range(k)
+        ],
+        dtype=np.float64,
+    )
+    anchor_fams = [str(mset.unique_anchors[aid][2]) for aid in range(n_u)]
 
     cell_day_hits: dict[tuple[int, int], dict[float, list[tuple[float, float, float]]]] = {}
     if use_vmf_bipartite and tcent.is_tight is not None and tcent.priors is not None and len(tcent.is_tight) == k:
@@ -2496,16 +2498,19 @@ def _route_and_collect_mentions(
             for ii, (aid, npos, val) in enumerate(items):
                 sv = _slog1p(val)
                 row_s = sims_u_masked[aid]
+                uf_in = anchor_fams[aid]
                 for ci in range(k):
                     sim = float(row_s[ci])
                     if sim <= -1.5:
                         continue
-                    if abs(sv - float(tcent.slog_meds[ci])) > float(scale_tols[ci]):
+                    exact_known_unit = bool(uf_in != "unknown" and uf_in == tcent.unit_families[ci])
+                    tol_ci = float(wide_scale_tols[ci]) if (wide_unit_enabled and exact_known_unit) else float(tight_scale_tols[ci])
+                    if abs(sv - float(tcent.slog_meds[ci])) > tol_ci:
                         continue
                     if c_tight[ci]:
                         thr_c = max(0.80, float(sim_threshold))
-                    elif tcent.unit_families[ci] != "unknown":
-                        thr_c = min(0.10, float(sim_threshold))
+                    elif exact_known_unit:
+                        thr_c = min(0.20, float(sim_threshold))
                     else:
                         thr_c = float(sim_threshold)
                     if sim < thr_c:
@@ -2543,8 +2548,20 @@ def _route_and_collect_mentions(
                 continue
             sv = _slog1p(val)
             row_s = sims_u_masked[aid]
-            # Apply per-mention signed-log scale veto across all clusters
-            scale_ok = np.abs(sv - tcent.slog_meds) <= scale_tols
+            uf_in = anchor_fams[aid]
+            # Apply per-mention signed-log scale veto across all clusters; exact known-unit
+            # matches use wide_scale_tols when wide_unit_enabled even under sparse anchors.
+            if wide_unit_enabled and uf_in != "unknown":
+                eff_tols = np.asarray(
+                    [
+                        float(wide_scale_tols[ci]) if tcent.unit_families[ci] == uf_in else float(tight_scale_tols[ci])
+                        for ci in range(k)
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                eff_tols = tight_scale_tols
+            scale_ok = np.abs(sv - tcent.slog_meds) <= eff_tols
             cand_s = np.where(scale_ok, row_s, -2.0)
             best_c = int(np.argmax(np.round(cand_s, 12)))
             best_sim = float(cand_s[best_c])
@@ -2914,6 +2931,7 @@ def fit_transform_fold_num_km(
     multi_tpls = [pis for pis in tpl_to_pool.values() if len(pis) >= 2]
     oid_to_pi = {oid: pi for pi, oid in enumerate(pool_orig_ids)}
     pd_vals: dict[int, dict[tuple[int, float], float]] = {}
+    all_tr_vals_by_pi: dict[int, list[float]] = {}
     pat_co_pairs: dict[tuple[int, int], int] = {}
     pool_raw_counts = np.asarray([float(counts_u[oid]) for oid in pool_orig_ids], dtype=np.float64)
     if multi_tpls or bool(use_paraphrase_numkm):
@@ -2927,7 +2945,9 @@ def fit_transform_fold_num_km(
         ):
             pi_m = oid_to_pi.get(aid_v)
             if pi_m is not None and math.isfinite(val_v):
-                pd_vals.setdefault(pi_m, {})[(p_v, d_v)] = float(val_v)
+                fv = float(val_v)
+                pd_vals.setdefault(pi_m, {})[(p_v, d_v)] = fv
+                all_tr_vals_by_pi.setdefault(pi_m, []).append(fv)
                 if bool(use_paraphrase_numkm):
                     note_pis.setdefault((p_v, d_v), set()).add(pi_m)
                     pat_pis.setdefault(p_v, set()).add(pi_m)
@@ -3165,12 +3185,15 @@ def fit_transform_fold_num_km(
                 c_embs_list.append(vc)
                 cnt_k = float(np.sum(pool_raw_counts[mi]))
                 msim_k = float(np.sum(pool_raw_counts[mi] * (pool_dense_c[mi] @ vc)) / max(cnt_k, 1.0))
-                # Gate tight boilerplate shield on near-zero tr value spread so varying
-                # single-template clinical concepts still transfer to novel query paraphrases.
+                # Gate tight boilerplate shield on near-zero scale-relative spread across ALL
+                # eligible tr mentions (never overwriting repeated same-day observations, P1-07).
                 is_const_tr = False
                 if len(mi) == 1 and msim_k > 0.98:
-                    raw_v_mi = list(pd_vals.get(mi[0], {}).values())
-                    is_const_tr = bool(len(raw_v_mi) >= 2 and float(np.std(raw_v_mi)) <= 1e-9)
+                    raw_v_mi = all_tr_vals_by_pi.get(mi[0], [])
+                    if len(raw_v_mi) >= 2:
+                        arr_v_mi = np.asarray(raw_v_mi, dtype=np.float64)
+                        scale_v_mi = max(float(np.max(np.abs(arr_v_mi))), 1e-12)
+                        is_const_tr = bool(float(np.std(arr_v_mi)) <= 1e-6 * scale_v_mi)
                 c_tight_list.append(bool(len(mi) == 1 and msim_k > 0.98 and is_const_tr))
                 c_prior_list.append(cnt_k / tot_cnt)
             tcent = _TypedCentroidSet(
@@ -3208,12 +3231,14 @@ def fit_transform_fold_num_km(
 
     # Route tr mentions strictly to typed tr centroids; filter sparse & constant clusters on tr ONLY
     use_cf_route = bool(use_copy_forward_dedup or use_paraphrase_numkm)
+    use_wide_unit = bool(use_paraphrase_numkm)
     agg_tr = _route_and_collect_mentions(
         tr_set,
         tcent,
         sim_threshold=eff_sim_threshold,
         use_vmf_bipartite=use_para_routing,
         use_copy_forward_dedup=use_cf_route,
+        use_wide_unit_scale=use_wide_unit,
     )
     min_patients = min(8, max(3, int(0.03 * n_tr)))
     min_multi_patients = max(8, int(0.05 * n_tr))
@@ -3296,6 +3321,7 @@ def fit_transform_fold_num_km(
         sim_threshold=eff_sim_threshold,
         use_vmf_bipartite=use_para_routing,
         use_copy_forward_dedup=use_cf_route,
+        use_wide_unit_scale=use_wide_unit,
     )
     agg_q = _route_and_collect_mentions(
         q_mentions_routed,
@@ -3303,6 +3329,7 @@ def fit_transform_fold_num_km(
         sim_threshold=eff_sim_threshold,
         use_vmf_bipartite=use_para_routing,
         use_copy_forward_dedup=use_cf_route,
+        use_wide_unit_scale=use_wide_unit,
     )
 
     V_tr, C_tr = _extract_split_matrices(
