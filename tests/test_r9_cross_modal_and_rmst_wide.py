@@ -763,12 +763,13 @@ def test_p1_f01_crossfit_null_calibration_and_p1_d08_reversal_symmetry() -> None
        _build_multipool_cross_modal_riesz_blocks passes at <= 3% under the null
        (down from 100% / 2,000/2,000 adaptive self-screening inflation!).
     """
-    # 1. Exact Astra #1f 128-row treatment-reversal fixture
+    # 1. Exact Astra #1f 128-row treatment-reversal fixture (with 2-dir Bonferroni P1-08:
+    # e_rev = 0.4 + 0.14*g yields Q ~ 9.48 > chi2.isf(0.005, 1) = 7.879 so both directions pass)
     grid = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], dtype=np.float64)
     XYZ_128 = np.vstack([grid] * 16)
     g128 = XYZ_128[:, 0] * XYZ_128[:, 1] * XYZ_128[:, 2]
     A_rev = (XYZ_128[:, 0] + 1.0) / 2.0
-    e_rev = 0.4 + 0.12 * g128
+    e_rev = 0.4 + 0.14 * g128
     pools_rev = [("tab", 0, 2), ("ts", 2, 3)]
     zf_1, ze_1, nf_1, zb_1, zeb_1, nb_1 = _build_multipool_cross_modal_riesz_blocks(
         XYZ_128, grid, pools_rev, None, None, A_rev, e_tr=e_rev,
@@ -781,6 +782,18 @@ def test_p1_f01_crossfit_null_calibration_and_p1_d08_reversal_symmetry() -> None
     assert nf_1 == nf_2 and nf_1 >= 1 and nb_1 == nb_2
     assert float(np.max(np.abs(zb_1 - zb_2))) < 1e-13
     assert float(np.max(np.abs(zeb_1 - zeb_2))) < 1e-13
+
+    # Verify exact 2-dir Bonferroni rejection on borderline Q = 6.97125567322 (p_raw=0.00828, 2*p_raw=0.01657 > 0.01)
+    e_rev_border = 0.4 + 0.12 * g128
+    _, _, nf_b1, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, A_rev, e_tr=e_rev_border,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    _, _, nf_b2, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        XYZ_128, grid, pools_rev, None, None, 1.0 - A_rev, e_tr=1.0 - e_rev_border,
+        marg_scores_fn=_marginal_relevance_scores,
+    )
+    assert nf_b1 == nf_b2 == 0
 
     # Zero-residual-norm guard (e_tr == A_rev -> residual cleanly omitted, finite output, exact swap symmetry)
     zf_z1, _, nf_z1, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
@@ -843,7 +856,8 @@ def test_p1_d08_m1i_canonical_physical_arm_and_32768row_fixture() -> None:
     pools_ab = [("tab", 0, 2), ("ts", 2, 3)]
     q_crit_1 = float(sp_stats.chi2.isf(0.01, df=1))
 
-    # 1. Exact 128-row fixture: verify exact Q = 6.97125567322 and 0.0 ULP under canonical orientation
+    # 1. Exact 128-row fixture: verify exact Q = 6.97125567322 (rejected under 2-dir Bonferroni
+    # 2*p_raw = 0.01657 > 0.01) and exact 0.0 ULP selection under canonical orientation at 0.14*g (Q ~ 9.48)
     XYZ_128 = np.vstack([grid] * 16)
     g128 = XYZ_128[:, 0] * XYZ_128[:, 1] * XYZ_128[:, 2]
     A_128 = (XYZ_128[:, 0] + 1.0) / 2.0
@@ -855,14 +869,15 @@ def test_p1_d08_m1i_canonical_physical_arm_and_32768row_fixture() -> None:
     A_phys_128_a = (A_128 != A_128[0]).astype(np.float64)
     A_phys_128_b = ((1.0 - A_128) != (1.0 - A_128)[0]).astype(np.float64)
     assert np.array_equal(A_phys_128_a, A_phys_128_b)
+    e_128_bonf = 0.4 + 0.14 * g128
     _, _, nf_128a, zb_128a, zeb_128a, nb_128a = _build_multipool_cross_modal_riesz_blocks(
-        XYZ_128, grid, pools_ab, None, None, A_128, e_tr=e_128,
-        t_phys_tr=A_phys_128_a, e_phys_tr=e_128,
+        XYZ_128, grid, pools_ab, None, None, A_128, e_tr=e_128_bonf,
+        t_phys_tr=A_phys_128_a, e_phys_tr=e_128_bonf,
         marg_scores_fn=_marginal_relevance_scores,
     )
     _, _, nf_128b, zb_128b, zeb_128b, nb_128b = _build_multipool_cross_modal_riesz_blocks(
-        XYZ_128, grid, pools_ab, None, None, 1.0 - A_128, e_tr=1.0 - e_128,
-        t_phys_tr=A_phys_128_b, e_phys_tr=e_128,
+        XYZ_128, grid, pools_ab, None, None, 1.0 - A_128, e_tr=1.0 - e_128_bonf,
+        t_phys_tr=A_phys_128_b, e_phys_tr=e_128_bonf,
         marg_scores_fn=_marginal_relevance_scores,
     )
     assert nf_128a == nf_128b == 1 and nb_128a == nb_128b == 1

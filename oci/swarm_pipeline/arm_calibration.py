@@ -191,53 +191,85 @@ def _fit_beta_calibration_binary(
 ) -> tuple[float, float, float]:
     """Globally strictly convex 2-slope Beta calibration (Kull et al. 2017) for skewed binary probabilities.
 
-    Models ``expit(a + b1 * log(p) - b2 * log(1 - p))`` using the mirror-symmetric
-    parameterization ``(a, b_mid, b_diff)`` with ``b1 = b_mid + 0.5*b_diff``,
-    ``b2 = b_mid - 0.5*b_diff`` so label swap ``(p, y) -> (1 - p, 1 - y)`` purely negates
-    ``(a, b_diff)`` and yields exact swap symmetry.
+    Optimizes ``expit(a + b1 * log(p) - b2 * log(1 - p))`` directly over the box-constrained
+    parameters ``(a, b1, b2) in alpha_bounds x [lo_s, hi_s]^2`` with complement-symmetric
+    ridge ``0.5*lam_alpha*a^2 + 0.5*lam_bmid*((b1+b2)/2 - 1)^2 + 0.5*lam_bdiff*(b1 - b2)^2``.
+    Solving directly over ``(a, b1, b2)`` satisfies exact box KKT optimality (zero post-clipping
+    distortion) while preserving exact label-swap equivariance ``(p, y) -> (1 - p, 1 - y)``
+    mapping ``(a, b1, b2) -> (-a, b2, b1)``.
     """
     n = max(int(len(y)), 1)
     inv_n = 1.0 / float(n)
     pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
     lp = np.log(pc)
     lq = np.log1p(-pc)
-    eta_sum = lp - lq      # logit(p) -> negates under p -> 1 - p
-    eta_diff = 0.5 * (lp + lq)  # symmetric log(p*(1-p))/2 -> invariant under p -> 1 - p
 
-    def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
-        a_v, bm, bd = float(par[0]), float(par[1]), float(par[2])
-        th = a_v + bm * eta_sum + bd * eta_diff
-        p = expit(th)
-        rw = w * (p - y)
-        val = (
-            float(np.sum(w * (np.logaddexp(0.0, th) - y * th))) * inv_n
-            + 0.5 * lam_alpha * a_v * a_v
-            + 0.5 * lam_bmid * (bm - 1.0) ** 2
-            + 0.5 * lam_bdiff * bd * bd
+    def _solve_one(lp_v: np.ndarray, lq_v: np.ndarray, y_v: np.ndarray) -> tuple[float, float, float] | None:
+        def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+            a_v, b1_v, b2_v = float(par[0]), float(par[1]), float(par[2])
+            th = a_v + b1_v * lp_v - b2_v * lq_v
+            p = expit(th)
+            rw = w * (p - y_v)
+            b_mid = 0.5 * (b1_v + b2_v)
+            b_diff = b1_v - b2_v
+            val = (
+                float(np.sum(w * (np.logaddexp(0.0, th) - y_v * th))) * inv_n
+                + 0.5 * lam_alpha * a_v * a_v
+                + 0.5 * lam_bmid * (b_mid - 1.0) ** 2
+                + 0.5 * lam_bdiff * b_diff * b_diff
+            )
+            g_a = float(np.sum(rw)) * inv_n + lam_alpha * a_v
+            g_b1 = float(np.sum(rw * lp_v)) * inv_n + 0.5 * lam_bmid * (b_mid - 1.0) + lam_bdiff * b_diff
+            g_b2 = -float(np.sum(rw * lq_v)) * inv_n + 0.5 * lam_bmid * (b_mid - 1.0) - lam_bdiff * b_diff
+            return val, np.array([g_a, g_b1, g_b2], dtype=np.float64)
+
+        x0 = np.array([0.0, 1.0, 1.0], dtype=np.float64)
+        v0 = _obj(x0)[0]
+        res = minimize(
+            _obj,
+            x0,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"ftol": 0.0, "gtol": 1e-13, "maxiter": 400},
         )
-        g_a = float(np.sum(rw)) * inv_n + lam_alpha * a_v
-        g_bm = float(np.sum(rw * eta_sum)) * inv_n + lam_bmid * (bm - 1.0)
-        g_bd = float(np.sum(rw * eta_diff)) * inv_n + lam_bdiff * bd
-        return val, np.array([g_a, g_bm, g_bd], dtype=np.float64)
+        if np.all(np.isfinite(res.x)):
+            x_sol = np.array(
+                [
+                    float(np.clip(res.x[0], alpha_bounds[0], alpha_bounds[1])),
+                    float(np.clip(res.x[1], lo_s, hi_s)),
+                    float(np.clip(res.x[2], lo_s, hi_s)),
+                ],
+                dtype=np.float64,
+            )
+            v_sol, g_sol = _obj(x_sol)
+            pg = np.zeros(3, dtype=np.float64)
+            for idx_k, (lo_k, hi_k) in enumerate(bounds):
+                if x_sol[idx_k] <= lo_k + 1e-12:
+                    pg[idx_k] = min(0.0, float(g_sol[idx_k]))
+                elif x_sol[idx_k] >= hi_k - 1e-12:
+                    pg[idx_k] = max(0.0, float(g_sol[idx_k]))
+                else:
+                    pg[idx_k] = float(g_sol[idx_k])
+            kkt_ok = bool(np.all(np.isfinite(pg)) and float(np.max(np.abs(pg))) <= 1e-6)
+            if math.isfinite(v_sol) and v_sol <= v0 + 1e-12 and (res.success or kkt_ok):
+                return float(x_sol[0]), float(x_sol[1]), float(x_sol[2])
+        return None
 
     lo_s, hi_s = float(slope_bounds[0]), float(slope_bounds[1])
-    x0 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    v0 = _obj(x0)[0]
-    res = minimize(
-        _obj,
-        x0,
-        jac=True,
-        method="L-BFGS-B",
-        bounds=[alpha_bounds, (lo_s, hi_s), (-(hi_s - lo_s), (hi_s - lo_s))],
-        options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
-    )
-    if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0 + 1e-12)):
-        a_h = float(np.clip(res.x[0], alpha_bounds[0], alpha_bounds[1]))
-        bm_h = float(np.clip(res.x[1], lo_s, hi_s))
-        bd_h = float(res.x[2])
-        b1_h = float(np.clip(bm_h + 0.5 * bd_h, lo_s, hi_s))
-        b2_h = float(np.clip(bm_h - 0.5 * bd_h, lo_s, hi_s))
-        return a_h, b1_h, b2_h
+    bounds = [alpha_bounds, (lo_s, hi_s), (lo_s, hi_s)]
+    sol_fwd = _solve_one(lp, lq, y)
+    sol_rev = _solve_one(lq, lp, 1.0 - y)
+    if sol_fwd is not None and sol_rev is not None:
+        return (
+            0.5 * (sol_fwd[0] - sol_rev[0]),
+            0.5 * (sol_fwd[1] + sol_rev[2]),
+            0.5 * (sol_fwd[2] + sol_rev[1]),
+        )
+    if sol_fwd is not None:
+        return sol_fwd
+    if sol_rev is not None:
+        return -sol_rev[0], sol_rev[2], sol_rev[1]
     return 0.0, 1.0, 1.0
 
 
@@ -679,7 +711,20 @@ def calibrate_arm_predictions(
         )
 
     # Continuous outcome: strictly affine-equivariant working scale
-    if n_a < 30 or ess_a < 30.0 or float(np.ptp(y_a)) == 0.0:
+    if n_a >= 1 and float(np.ptp(y_a)) == 0.0:
+        y_const = float(y_a[0])
+        return ArmCalibrationResult(
+            chosen="constant_outcome",
+            transformed=tuple(np.full(len(e), y_const, dtype=np.float64) for e in eval_list),
+            params={
+                "constant_value": y_const,
+                "stage_a_ess": float(ess_a),
+                "stage_a_weight_cap_used": False,
+            },
+            cv_losses={},
+            n_arm=n_a,
+        )
+    if n_a < 30 or ess_a < 30.0:
         return _identity_result("insufficient_continuous_arm_support")
     loc_a, sc_a = _robust_scale_relative(y_a)
     m_s = (mu_a - loc_a) / sc_a
@@ -916,7 +961,15 @@ def calibrate_continuous_midpoint_once(
     bc_va = np.asarray(b_va, dtype=np.float64).reshape(-1)
     bc_q = np.asarray(b_q, dtype=np.float64).reshape(-1)
     n_tr = int(len(bc_tr))
-    if n_tr < 36 or float(np.std(bc_tr)) < 1e-8 or float(np.ptp(Y_tr)) == 0.0:
+    if n_tr >= 1 and float(np.ptp(Y_tr)) == 0.0:
+        y_const = float(np.asarray(Y_tr, dtype=np.float64).reshape(-1)[0])
+        return (
+            np.full(len(bc_tr), y_const, dtype=np.float64),
+            np.full(len(bc_va), y_const, dtype=np.float64),
+            np.full(len(bc_q), y_const, dtype=np.float64),
+            {"chosen": "constant_outcome", "constant_value": y_const},
+        )
+    if n_tr < 36 or float(np.std(bc_tr)) < 1e-8:
         return bc_tr.copy(), bc_va.copy(), bc_q.copy(), {"chosen": "identity", "reason": "insufficient_cont_midpoint_support"}
 
     a_arr = np.asarray(A_tr, dtype=np.float64)

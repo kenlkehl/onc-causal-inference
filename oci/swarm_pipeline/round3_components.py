@@ -1266,6 +1266,7 @@ def _fit_tan_temp_anti_shrink(
     lam: float = 0.05,
     eta_clip: float = 0.01,
     alpha_max: float = 50.0,
+    tight_tol: bool = False,
 ) -> np.ndarray:
     """2-parameter Tan (2020) temperature calibration with gamma in [1.0, 2.5] anti-shrinkage."""
     n = max(len(ind_tr), 1)
@@ -1309,6 +1310,7 @@ def _fit_tan_anchored_bal(
     lam: float,
     eta_clip: float = 0.01,
     alpha_max: float = 50.0,
+    tight_tol: bool = False,
 ) -> np.ndarray:
     """Tan (2020) calibrated balancing anchored strictly at gamma=1.0: eta = eta0 + b0 + Z @ b."""
     n = max(len(ind_tr), 1)
@@ -1333,11 +1335,63 @@ def _fit_tan_anchored_bal(
 
     x0 = np.zeros(p + 1, dtype=np.float64)
     bnds = [(-4.0, 4.0)] + [(-8.0, 8.0)] * p
-    res = minimize(obj, x0, jac=True, method="L-BFGS-B", bounds=bnds, options={"maxiter": 150})
-    if not (res.success and np.all(np.isfinite(res.x))):
-        return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
-    b0 = float(res.x[0])
-    b = res.x[1:]
+    opts: dict[str, Any] = (
+        {"maxiter": 300, "ftol": 0.0, "gtol": 1e-12} if tight_tol else {"maxiter": 150}
+    )
+    res = minimize(obj, x0, jac=True, method="L-BFGS-B", bounds=bnds, options=opts)
+    if tight_tol:
+        kkt_ok = bool(
+            np.all(np.isfinite(res.x))
+            and (
+                res.success
+                or (
+                    math.isfinite(float(res.fun))
+                    and float(res.fun) <= float(obj(x0)[0]) + 1e-12
+                    and np.all(np.isfinite(res.jac))
+                    and float(np.max(np.abs(res.jac))) <= 1e-7
+                )
+            )
+        )
+        if not kkt_ok:
+            return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
+        x_pol = np.asarray(res.x, dtype=np.float64).copy()
+        if p <= 24:
+            Z_aug = np.column_stack([np.ones(n, dtype=np.float64), Z_tr])
+            reg_diag = np.full(p + 1, lam, dtype=np.float64)
+            reg_diag[0] = 0.05 * lam
+            lo_v = np.array([-4.0] + [-8.0] * p, dtype=np.float64)
+            hi_v = np.array([4.0] + [8.0] * p, dtype=np.float64)
+            eu_max = math.exp(u_max)
+            cur_loss, cur_grad = obj(x_pol)
+            for _ in range(5):
+                if float(np.max(np.abs(cur_grad))) <= 1e-14:
+                    break
+                if np.any(x_pol <= lo_v + 1e-9) or np.any(x_pol >= hi_v - 1e-9):
+                    break
+                u_cur = -(eta0_tr + Z_aug @ x_pol)
+                _, gd_cur = _tan_c2_exp_and_deriv(u_cur, u_max)
+                gd2 = np.where(u_cur <= u_max, gd_cur, eu_max)
+                w_h = (t_f * gd2) / float(n)
+                H = (Z_aug.T * w_h) @ Z_aug + np.diag(reg_diag)
+                try:
+                    step = np.linalg.solve(H, -cur_grad)
+                except np.linalg.LinAlgError:
+                    break
+                if not np.all(np.isfinite(step)):
+                    break
+                cand = np.clip(x_pol + step, lo_v, hi_v)
+                c_loss, c_grad = obj(cand)
+                if math.isfinite(c_loss) and c_loss <= cur_loss + 1e-15:
+                    x_pol, cur_loss, cur_grad = cand, c_loss, c_grad
+                else:
+                    break
+        b0 = float(x_pol[0])
+        b = x_pol[1:]
+    else:
+        if not (res.success and np.all(np.isfinite(res.x))):
+            return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
+        b0 = float(res.x[0])
+        b = res.x[1:]
     # Row-independent linear evaluation on ev
     n_e = int(Z_ev.shape[0])
     zb_e = np.zeros(n_e, dtype=np.float64)
@@ -1363,6 +1417,7 @@ def solve_tan_cal_simplex(
     eta_clip: float = 0.01,
     l2_reg: float = 1e-3,
     solve_simplex_fn: Callable[[int, Any], np.ndarray],
+    tight_polish: bool = False,
 ) -> np.ndarray:
     """Exact strictly convex Tan (2020) calibration stacking loss over candidate weights alpha."""
     n, k = A_mat.shape
@@ -1381,7 +1436,30 @@ def solve_tan_cal_simplex(
         grad = Ac.T @ d_al + l2_reg * w
         return loss, grad
 
-    return solve_simplex_fn(k, obj)
+    w_hat = solve_simplex_fn(k, obj)
+    if tight_polish and np.all(np.isfinite(w_hat)):
+        # Exact 1e-14 polish on active support (handles SLSQP ftol=1e-11 interior stopping cleanly)
+        act = np.flatnonzero(w_hat > 1e-8)
+        if len(act) == 2:
+            i0, i1 = int(act[0]), int(act[1])
+
+            def _d2(t: float) -> float:
+                ww = np.zeros(k, dtype=np.float64)
+                ww[i0] = t
+                ww[i1] = 1.0 - t
+                _, gg = obj(ww)
+                return float(gg[i0] - gg[i1])
+
+            g0, g1 = _d2(0.0), _d2(1.0)
+            if math.isfinite(g0) and math.isfinite(g1) and g0 < 0.0 < g1:
+                from scipy.optimize import brentq as _brentq_t
+                t_opt = float(_brentq_t(_d2, 0.0, 1.0, xtol=1e-14, rtol=1e-15, maxiter=100))
+                w_cand = np.zeros(k, dtype=np.float64)
+                w_cand[i0] = t_opt
+                w_cand[i1] = 1.0 - t_opt
+                if float(obj(w_cand)[0]) <= float(obj(w_hat)[0]) + 1e-15:
+                    w_hat = w_cand
+    return w_hat
 
 
 def _standardize_and_build_rkhs(
@@ -1830,6 +1908,7 @@ def _build_multipool_cross_modal_riesz_blocks(
     max_pool_axes: int = 10,
     max_cross: int = 16,
     max_cross_3way: int = 8,
+    diag_out: dict[str, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray, int]:
     """Strictly (X, A)-only multi-pool cross-modal Riesz interaction blocks across all active modalities.
 
@@ -1894,6 +1973,31 @@ def _build_multipool_cross_modal_riesz_blocks(
         m_comb = np.maximum(m1, m2)
         m_res = m2 if r_u is not None else m1
         return zt, ze, m_comb, m_res, keys
+
+    def _take_tie_safe(
+        ordered_items: Sequence[tuple[Any, int]], cap: int, max_first: int
+    ) -> list[int]:
+        """Take complete tied equivalence classes up to ``cap`` without splitting a tied class (P0-05)."""
+        if not ordered_items or cap <= 0:
+            return []
+        out_t: list[int] = []
+        i_t = 0
+        m_t = len(ordered_items)
+        while i_t < m_t:
+            ek_t = ordered_items[i_t][0]
+            j_t = i_t + 1
+            while j_t < m_t and ordered_items[j_t][0] == ek_t:
+                j_t += 1
+            g_len = j_t - i_t
+            if len(out_t) + g_len <= int(cap):
+                out_t.extend(ordered_items[k_t][1] for k_t in range(i_t, j_t))
+            elif len(out_t) == 0 and g_len <= int(max_first):
+                out_t.extend(ordered_items[k_t][1] for k_t in range(i_t, j_t))
+                break
+            else:
+                break
+            i_t = j_t
+        return out_t
 
     def _canonical_sign(vec: np.ndarray) -> float:
         s3 = float(np.sum(vec * vec * vec))
@@ -1984,10 +2088,14 @@ def _build_multipool_cross_modal_riesz_blocks(
                 U_pk[:, k_sv] *= sgn
                 Vt_pk[k_sv, :] *= sgn
         q_stat = float(n_t) * float(np.sum((U_pk.T @ t_u) ** 2))
+        two_dir = False
         if r_u is not None:
             q_stat = max(q_stat, float(n_t) * float(np.sum((U_pk.T @ r_u) ** 2)))
+            two_dir = abs(float(np.dot(t_u, r_u))) < 1.0 - 1e-6
         df_test = int(override_df) if (override_df is not None and int(override_df) >= df_eff) else df_eff
-        p_val = float(sp_stats.chi2.sf(q_stat, df=df_test))
+        p_raw = float(sp_stats.chi2.sf(q_stat, df=df_test))
+        # Exact 2-direction Bonferroni correction when scoring max(Q_t, Q_r) across distinct directions (P1-08)
+        p_val = min(1.0, 2.0 * p_raw) if two_dir else p_raw
         if not (math.isfinite(q_stat) and math.isfinite(p_val)):
             return None
         return q_stat, p_val, df_test, (W_h, U_pk, s_pk, Vt_pk, Be, He)
@@ -2328,18 +2436,15 @@ def _build_multipool_cross_modal_riesz_blocks(
 
         # Wide pool (> max_pool_axes): union of top-half treatment-marginal axes,
         # directly rescued zero-marginal cross-pool interaction parents (P1-R08),
-        # and rotation-safe unsupervised SVD axes (P1-D08):
-        # - distinct singular values (dim == 1): canonicalized signed PCs
-        # - tied eigenspaces (2 <= dim <= 20): complete indivisible orthogonal group
-        #   (block-norm clipped, group-chi2 screened, entering Tan L2 balancing together
-        #   so directional/sign info is preserved with exact rotation invariance) PLUS
-        #   isotropic norm ||P_tied x||_2^2
-        # - large tied eigenspaces (dim > 20): rotation-invariant signed projector
-        #   direction(s) V_tied^T U_tied^T t_u + isotropic norm ||P_tied x||_2^2 +
-        #   projector retained for cross-pool signed bilinear & quadratic-form projections.
+        # and rotation-safe unsupervised SVD axes (P1-D08). Complete tied equivalence
+        # classes are preserved at every hard boundary (P0-05).
         k_marg = max(1, int(max_pool_axes) // 2)
         k_pc = max(0, int(max_pool_axes) - k_marg)
-        ord_cols = sorted(range(p_raw), key=lambda jj: (-round(float(m_comb[jj]), 7), keys[jj]))[:k_marg]
+        marg_items = sorted(
+            (((-round(float(m_comb[jj]), 7), keys[jj]), jj) for jj in range(p_raw)),
+            key=lambda t: t[0],
+        )
+        ord_cols = _take_tie_safe(marg_items, k_marg, 2 * k_marg)
         seen_c = set(ord_cols)
         for rc in rescued_cols:
             if rc not in seen_c:
@@ -2533,14 +2638,20 @@ def _build_multipool_cross_modal_riesz_blocks(
                 s_idx = list(range(p_r))
             else:
                 k_m = scan_cap // 2
-                top_m = sorted(range(p_r), key=lambda jj: (-round(float(mc_r[jj]), 7), keys_r[jj]))[:k_m]
+                top_m_items = sorted(
+                    (((-round(float(mc_r[jj]), 7), keys_r[jj]), jj) for jj in range(p_r)),
+                    key=lambda t: t[0],
+                )
+                top_m = _take_tie_safe(top_m_items, k_m, scan_cap)
                 seen_s = set(top_m)
                 col_sd = np.std(zt_r, axis=0)
-                rem_v = sorted(
-                    (jj for jj in range(p_r) if jj not in seen_s),
-                    key=lambda jj: (-round(float(col_sd[jj]), 7), keys_r[jj]),
+                rem_budget = max(0, scan_cap - len(top_m))
+                rem_items = sorted(
+                    (((-round(float(col_sd[jj]), 7), keys_r[jj]), jj) for jj in range(p_r) if jj not in seen_s),
+                    key=lambda t: t[0],
                 )
-                s_idx = sorted(top_m + rem_v[: scan_cap - len(top_m)])
+                rem_sel = _take_tie_safe(rem_items, rem_budget, rem_budget)
+                s_idx = sorted(top_m + rem_sel)
             zc = zt_r[:, s_idx] - np.mean(zt_r[:, s_idx], axis=0, keepdims=True)
             scan_sub.append((zc, zc * zc, (zc.T @ t_u), s_idx))
         best_parent_score: list[dict[int, float]] = [{} for _ in range(len(raw_pools))]
@@ -2576,8 +2687,11 @@ def _build_multipool_cross_modal_riesz_blocks(
         for pidx, sc_map in enumerate(best_parent_score):
             if sc_map and raw_pools[pidx][1].shape[1] > int(max_pool_axes):
                 keys_p = raw_pools[pidx][5]
-                top_r = sorted(sc_map, key=lambda jj: (-sc_map[jj], keys_p[jj]))[:4]
-                rescued_by_pool[pidx] = top_r
+                resc_items = sorted(
+                    (((-sc_map[jj], keys_p[jj]), jj) for jj in sc_map),
+                    key=lambda t: t[0],
+                )
+                rescued_by_pool[pidx] = _take_tie_safe(resc_items, 6, 12)
 
     pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]], set[int]]] = []
     pool_n_pcs: list[int] = []
@@ -3280,21 +3394,23 @@ def _build_multipool_cross_modal_riesz_blocks(
     focused_pairs = [item for item in all_pairs if item[0] >= thr_univ or (item[2] and item[0] >= 2.71)][: int(max_cross)]
     broad_pairs = all_pairs[: int(max_cross)]
 
-    # Unified exact FWER=0.01 Bonferroni cutoff across ALL valid degree-3 blocks (M_blocks):
-    # strict unrounded IEEE-754 Q_B > q_crit for admission; deterministic near-tie total order
-    # (round(p_val, 14), -round(Q_B, 7), injective_block_tie_key) for ranking (P1-D08).
+    # Unified exact FWER=0.01 Bonferroni cutoff across ALL valid degree-3 blocks (M_blocks)
+    # including 2-direction multiplicity when r_u is distinct from t_u (P1-08).
     m_blocks_cub = float(max(n_valid_cubic_blocks, 1))
-    thr_3way_df1 = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=1))
+    two_dir_global = bool(r_u is not None and abs(float(np.dot(t_u, r_u))) < 1.0 - 1e-6)
+    alpha_cub_dir = 0.01 / (m_blocks_cub * (2.0 if two_dir_global else 1.0))
+    thr_3way_df1 = float(sp_stats.chi2.isf(alpha_cub_dir, df=1))
     passing_cubics: list[tuple[float, float, int, tuple[Any, ...], str, Any]] = []
     for sc_raw, tkey, pa, ja, pb, jb, pc, jc in all_scalar_triples:
         if sc_raw > thr_3way_df1:
-            pv = round(float(sp_stats.chi2.sf(sc_raw, df=1)), 14)
+            pv_raw = float(sp_stats.chi2.sf(sc_raw, df=1))
+            pv = round(min(1.0, 2.0 * pv_raw) if two_dir_global else pv_raw, 14)
             passing_cubics.append(
                 (pv, -round(sc_raw, 7), 1, ("T1_s", tkey, pa, ja, pb, jb, pc, jc), "scalar", (pa, ja, pb, jb, pc, jc))
             )
+    alpha_cub_blk = 0.01 / m_blocks_cub
     for p_vl, q_st, df_t, tkey, pay, sc_pars, td_pars in all_block_cubics:
-        thr_df = float(sp_stats.chi2.isf(0.01 / m_blocks_cub, df=df_t))
-        if q_st > thr_df:
+        if p_vl < alpha_cub_blk:
             passing_cubics.append(
                 (round(p_vl, 14), -round(q_st, 7), int(pay[1].shape[1]), tkey, "block", (pay, sc_pars, td_pars))
             )
@@ -3302,11 +3418,12 @@ def _build_multipool_cross_modal_riesz_blocks(
 
     # Exact Bonferroni cutoff for rotation-invariant degree-2 tied-eigenspace group interactions
     m_blocks_d2 = float(max(n_valid_tied_d2, 1))
+    alpha_d2_blk = 0.01 / m_blocks_d2
     focused_tied_d2 = sorted(
         (
             (round(p_vl, 14), -round(q_st, 7), tkey, pay, sc_pars, td_pars)
             for p_vl, q_st, df_t, tkey, pay, sc_pars, td_pars in tied_d2_hits
-            if q_st > float(sp_stats.chi2.isf(0.01 / m_blocks_d2, df=df_t))
+            if p_vl < alpha_d2_blk
         ),
         key=lambda item: (item[0], item[1], item[2]),
     )[:4]
@@ -3447,6 +3564,8 @@ def _build_multipool_cross_modal_riesz_blocks(
     Zfc3_t, Zfc3_e, n_foc3, parents_f3, tied_parents_f3 = _build_orth_cubics()
     Zfcg_t, Zfcg_e, n_focg, parents_fg, tied_parents_fg = _build_orth_tied_d2()
     n_foc = n_foc2 + n_foc3 + n_focg
+    if diag_out is not None:
+        diag_out["n_foc23"] = int(n_foc2 + n_foc3)
     parents_f = parents_f2 | parents_f3 | parents_fg
     tied_parents_f: list[tuple[int, int]] = []
     seen_tp_all: set[tuple[int, int]] = set()
@@ -3592,6 +3711,14 @@ def fit_calibrated_riesz_sl_arm(
     lam_lin_grid = (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
     cross_cfgs: tuple[tuple[str, float], ...] = (
+        ("direct_scalar_inter", 0.05),
+        ("direct_scalar_inter", 0.25),
+        ("direct_scalar_inter", 1.00),
+        ("direct_inter", 0.05),
+        ("direct_inter", 0.25),
+        ("direct_inter", 1.00),
+        ("direct_inter", 4.00),
+        ("focused", 0.002),
         ("focused", 0.01),
         ("focused", 0.05),
         ("focused", 0.25),
@@ -3721,6 +3848,7 @@ def fit_calibrated_riesz_sl_arm(
                             e_phys_sub_mj, int(sm), s_itr, e_phys_s[s_itr]
                         )
                     e_phys_itr_c = np.clip(np.asarray(e_phys_itr_raw, dtype=np.float64), eta_loss, 1.0 - eta_loss)
+                cross_diag_sub: dict[str, int] = {}
                 if use_multi_sub and sub_pools is not None:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_multipool_cross_modal_riesz_blocks(
                         x_fit,
@@ -3734,6 +3862,7 @@ def fit_calibrated_riesz_sl_arm(
                         e_phys_tr=e_phys_itr_c,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
+                        diag_out=cross_diag_sub,
                     )
                 elif st_t is not None and st_v is not None and st_t.shape[1] > 0:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_cross_modal_riesz_blocks(
@@ -3748,14 +3877,47 @@ def fit_calibrated_riesz_sl_arm(
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
+                    cross_diag_sub["n_foc23"] = int(n_foc)
                 else:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = empty_t, empty_v, 0, empty_t, empty_v, 0
 
                 if n_foc > 0 or n_brd > 0:
                     Zrb_t = np.hstack([Zn_t, Zbc_t]) if (n_brd > 0 and Zn_t.shape[1] > 0) else Zbc_t
                     Zrb_v = np.hstack([Zn_v, Zbc_v]) if (n_brd > 0 and Zn_v.shape[1] > 0) else Zbc_v
+                    pb_itr_c = float(np.clip(np.mean(t_s[s_itr]), 0.05, 0.95))
+                    eta_c_itr = np.full(int(s_itr.size), float(logit(pb_itr_c)), dtype=np.float64)
+                    eta_c_iva = np.full(int(s_iva.size), float(logit(pb_itr_c)), dtype=np.float64)
+                    n_foc23_sub = int(cross_diag_sub.get("n_foc23", n_foc))
                     for ci, (kind_c, lam_c) in enumerate(cross_cfgs):
-                        if kind_c == "focused" and n_foc > 0:
+                        if kind_c == "direct_scalar_inter" and n_foc23_sub > 0 and n_foc > 0 and Z_foc_t.shape[1] >= n_foc:
+                            cross_active_any[ci] = True
+                            c0_s = int(Z_foc_t.shape[1]) - n_foc
+                            c1_s = c0_s + min(n_foc23_sub, n_foc)
+                            in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
+                                Z_foc_t[:, c0_s:c1_s],
+                                Z_foc_v[:, c0_s:c1_s],
+                                eta_c_itr,
+                                eta_c_iva,
+                                t_s[s_itr],
+                                lam=lam_c,
+                                eta_clip=eta_fit,
+                                alpha_max=max_fit,
+                                tight_tol=True,
+                            )
+                        elif kind_c == "direct_inter" and n_foc > 0 and Z_foc_t.shape[1] >= n_foc:
+                            cross_active_any[ci] = True
+                            in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
+                                Z_foc_t[:, -n_foc:],
+                                Z_foc_v[:, -n_foc:],
+                                eta_c_itr,
+                                eta_c_iva,
+                                t_s[s_itr],
+                                lam=lam_c,
+                                eta_clip=eta_fit,
+                                alpha_max=max_fit,
+                                tight_tol=True,
+                            )
+                        elif kind_c == "focused" and n_foc > 0:
                             cross_active_any[ci] = True
                             in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
                                 Z_foc_t,
@@ -3766,6 +3928,7 @@ def fit_calibrated_riesz_sl_arm(
                                 lam=lam_c,
                                 eta_clip=eta_fit,
                                 alpha_max=max_fit,
+                                tight_tol=True,
                             )
                         elif kind_c == "rkhs_broad" and n_brd > 0:
                             cross_active_any[ci] = True
@@ -3805,7 +3968,12 @@ def fit_calibrated_riesz_sl_arm(
             in_mat_s = np.column_stack([anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]])
         in_mat_s = np.where(np.isfinite(in_mat_s), in_mat_s, anc_s[:, None])
         w_s = solve_tan_cal_simplex(
-            in_mat_s, t_s, eta_clip=eta_loss, l2_reg=1e-3, solve_simplex_fn=solve_simplex_fn
+            in_mat_s,
+            t_s,
+            eta_clip=eta_loss,
+            l2_reg=1e-3,
+            solve_simplex_fn=solve_simplex_fn,
+            tight_polish=include_cross_modal_interactions,
         )
 
         # Strictly split-tr-only ESS guard
@@ -3860,6 +4028,7 @@ def fit_calibrated_riesz_sl_arm(
                     if (t_phys_s is not None and e_phys_s is not None)
                     else None
                 )
+                cross_diag_f: dict[str, int] = {}
                 if use_multi_f and s_pool_slices is not None:
                     Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_multipool_cross_modal_riesz_blocks(
                         X_s,
@@ -3873,6 +4042,7 @@ def fit_calibrated_riesz_sl_arm(
                         e_phys_tr=e_phys_sc,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
+                        diag_out=cross_diag_f,
                     )
                 elif st_tf is not None and st_vf is not None and st_tf.shape[1] > 0:
                     Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_cross_modal_riesz_blocks(
@@ -3887,6 +4057,7 @@ def fit_calibrated_riesz_sl_arm(
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
+                    cross_diag_f["n_foc23"] = int(n_foc_f)
                 else:
                     Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = (
                         np.zeros((ns, 0), dtype=np.float64),
@@ -3896,9 +4067,42 @@ def fit_calibrated_riesz_sl_arm(
                         np.zeros((len(X_ev), 0), dtype=np.float64),
                         0,
                     )
-                if kind_c == "focused" and n_foc_f > 0:
+                n_foc23_f = int(cross_diag_f.get("n_foc23", n_foc_f))
+                if kind_c == "direct_scalar_inter" and n_foc23_f > 0 and n_foc_f > 0 and Z_foc_tf.shape[1] >= n_foc_f:
+                    pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
+                    eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
+                    eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
+                    c0_f = int(Z_foc_tf.shape[1]) - n_foc_f
+                    c1_f = c0_f + min(n_foc23_f, n_foc_f)
                     ev_cross_s = _fit_tan_anchored_bal(
-                        Z_foc_tf, Z_foc_vf, eta0_s, eta0_ev, t_s, lam=lam_c, eta_clip=eta_clip, alpha_max=a_max
+                        Z_foc_tf[:, c0_f:c1_f],
+                        Z_foc_vf[:, c0_f:c1_f],
+                        eta_cf_tr,
+                        eta_cf_ev,
+                        t_s,
+                        lam=lam_c,
+                        eta_clip=eta_clip,
+                        alpha_max=a_max,
+                        tight_tol=True,
+                    )
+                elif kind_c == "direct_inter" and n_foc_f > 0 and Z_foc_tf.shape[1] >= n_foc_f:
+                    pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
+                    eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
+                    eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
+                    ev_cross_s = _fit_tan_anchored_bal(
+                        Z_foc_tf[:, -n_foc_f:],
+                        Z_foc_vf[:, -n_foc_f:],
+                        eta_cf_tr,
+                        eta_cf_ev,
+                        t_s,
+                        lam=lam_c,
+                        eta_clip=eta_clip,
+                        alpha_max=a_max,
+                        tight_tol=True,
+                    )
+                elif kind_c == "focused" and n_foc_f > 0:
+                    ev_cross_s = _fit_tan_anchored_bal(
+                        Z_foc_tf, Z_foc_vf, eta0_s, eta0_ev, t_s, lam=lam_c, eta_clip=eta_clip, alpha_max=a_max, tight_tol=True
                     )
                 elif kind_c == "rkhs_broad" and n_brd_f > 0:
                     Zt_u = np.hstack([Zn_tf, Zbc_tf]) if Zn_tf.shape[1] > 0 else Zbc_tf

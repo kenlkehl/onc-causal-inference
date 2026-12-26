@@ -426,14 +426,15 @@ def _screen(
     use_correlated_screen: bool = False,
 ) -> tuple[np.ndarray, str]:
     n, p = x.shape
-    if use_correlated_screen and n >= p and p >= 2:
-        # Ledoit-Wolf / Wishart sphericity z-score: only invoke iterative
-        # forward-orthogonal screening when covariates show genuine non-isotropic
-        # correlation (>10 SD above isotropic null), leaving isotropic high-dim
-        # blocks on the exact 1-shot screen.
+    if use_correlated_screen and n >= p and p >= 2 and n >= 2:
+        # Centered-correlation sphericity diagnostic (approximate under clipping/non-Gaussianity;
+        # for independent centered Gaussian columns E[r_ij^2] = 1/(n-1), P1-08): only invoke
+        # iterative forward-orthogonal screening when covariates show strong non-isotropic
+        # correlation (>10 SD above centered null), leaving isotropic blocks on 1-shot screen.
         frob = _gram_frob_sq(x)
-        iso_e = float(p) + float(p * (p - 1)) / float(n)
-        iso_sd = 2.0 * math.sqrt(float(p * (p - 1))) / float(n)
+        denom_n = float(max(n - 1, 1))
+        iso_e = float(p) + float(p * (p - 1)) / denom_n
+        iso_sd = 2.0 * math.sqrt(float(p * (p - 1))) / denom_n
         if (frob - iso_e) > 10.0 * max(iso_sd, 1e-8):
             return _screen_iterative_correlated(x, a, y, censor_channel=censor_channel)
     full = np.ones(p, dtype=bool)
@@ -622,3 +623,13 @@ class WideScreen:
             self._splits[key] = scaler, train, names, keep
         scaler, train, names, keep = self._splits[key]
         return train, scaler.transform(self.raw[hold]), names, keep
+
+    def transform_external(
+        self, rows: np.ndarray, raw_ext: np.ndarray
+    ) -> tuple[np.ndarray, tuple[str, ...], np.ndarray]:
+        """Transform an external held-out matrix using the cached ``rows``-only scaler & mask."""
+        key = tuple(map(int, rows))
+        if key not in self._splits:
+            raise ValueError("WideScreen split must be fitted via pair() before transform_external()")
+        scaler, _, names, keep = self._splits[key]
+        return scaler.transform(raw_ext), names, keep

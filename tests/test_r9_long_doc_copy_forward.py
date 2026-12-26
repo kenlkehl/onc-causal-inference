@@ -539,8 +539,8 @@ def test_multi_note_6_to_9_cascading_copy_forward_with_trailing_neutral_notes() 
     auc_set = roc_auc_score(y_arr[32:], clf_s.predict_proba(Z_s_evs[0])[:, 1])
     assert auc_set >= 0.95, f"Expected recency-weighted sentence-set AUROC >= 0.95, got {auc_set:.3f}"
 
-    pi_base = prepare_phrase_inputs([h_base], None)
-    pi_perm = prepare_phrase_inputs([h_perm], None)
+    pi_base = prepare_phrase_inputs([h_base], None, use_copy_forward_dedup=True)
+    pi_perm = prepare_phrase_inputs([h_perm], None, use_copy_forward_dedup=True)
     assert pi_base.rows[0].novel == pi_perm.rows[0].novel
     assert len(pi_base.rows[0].novel) > 0  # captures -7d K_cur even with 2 trailing neutral notes at -3d/-1d!
     assert any("enlarging" in s or "resolved" in s or "responding" in s or "progression" in s for s in pi_base.rows[0].novel)

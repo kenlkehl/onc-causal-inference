@@ -61,7 +61,7 @@ def test_stage_a_binary_recalibrates_compressed_skewed_logits() -> None:
         outcome_type="binary",
     )
     p_cal = res.transformed[0]
-    assert res.chosen in ("temperature", "platt", "regularized_isotonic")
+    assert res.chosen in ("temperature", "platt", "beta_cal", "regularized_isotonic")
     assert np.all((p_cal > 0.0) & (p_cal < 1.0))
 
     raw_brier = float(np.mean((mu_raw[n_tr:] - p_true[n_tr:]) ** 2))
