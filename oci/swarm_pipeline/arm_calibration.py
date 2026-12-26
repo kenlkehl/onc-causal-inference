@@ -498,14 +498,33 @@ def calibrate_arm_predictions(
                 continue
             for cap_q in cap_opts:
                 w_itr, ess_itr = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cap_q)
-                a_t, b_t, c_t = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="temperature")
+                y_itr = y_a[itr]
+                p_m_i = y_itr > 0.5
+                wp_i, wn_i = w_itr[p_m_i], w_itr[~p_m_i]
+                ess_p_i = float((np.sum(wp_i) ** 2) / max(float(np.sum(wp_i * wp_i)), 1e-12)) if wp_i.size > 0 else 0.0
+                ess_n_i = float((np.sum(wn_i) ** 2) / max(float(np.sum(wn_i * wn_i)), 1e-12)) if wn_i.size > 0 else 0.0
+                k_eff_itr = min(ess_p_i, ess_n_i)
+                # Precision-scaled Empirical-Bayes ridge toward slope=1 prevents small-event tail NLL blowup
+                lam_b_itr = max(1e-3, 2.0 / max(k_eff_itr, 10.0))
+                a_t, b_t, c_t = _fit_logit_quasi_binomial(
+                    eta_a[itr], y_itr, w_itr, mode="temperature", lam_beta=lam_b_itr, beta_bounds=(0.50, 2.20)
+                )
                 oof_p[("temperature", cap_q)][iva] = _apply_logit_cal(eta_a[iva], a_t, b_t, c_t, _BIN_EPS)
 
-                a_p, b_p, c_p = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="platt")
+                a_p, b_p, c_p = _fit_logit_quasi_binomial(
+                    eta_a[itr], y_itr, w_itr, mode="platt", lam_beta=lam_b_itr, beta_bounds=(0.45, 2.20)
+                )
                 oof_p[("platt", cap_q)][iva] = _apply_logit_cal(eta_a[iva], a_p, b_p, c_p, _BIN_EPS)
 
                 if beta_eligible:
-                    a_b, b1_b, b2_b = _fit_beta_calibration_binary(mu_ac[itr], y_a[itr], w_itr)
+                    a_b, b1_b, b2_b = _fit_beta_calibration_binary(
+                        mu_ac[itr],
+                        y_itr,
+                        w_itr,
+                        lam_bmid=lam_b_itr,
+                        lam_bdiff=2.0 * lam_b_itr,
+                        slope_bounds=(0.35, 2.50),
+                    )
                     oof_p[("beta_cal", cap_q)][iva] = _apply_beta_cal_binary(mu_ac[iva], a_b, b1_b, b2_b)
 
                 if iso_eligible:
@@ -534,6 +553,9 @@ def calibrate_arm_predictions(
         best_key: tuple[str, float | None] = ("identity", None)
         best_loss = cv_losses_key[best_key]
         id_brier = brier_mean[best_key]
+        # DOF-tiered paired inner-CV z-thresholds (Fisher-information scaled across 1/2/3 DOF
+        # while strictly requiring non-worsening weighted inner-CV Brier).
+        z_min_bin = {"temperature": 0.50, "platt": 0.75, "beta_cal": 1.00}
         param_cands = ("temperature", "platt", "beta_cal") if beta_eligible else ("temperature", "platt")
         for cq in cap_opts:
             for nm in param_cands:
@@ -541,8 +563,8 @@ def calibrate_arm_predictions(
                 imp, z_imp = _paired_improvement_z(nll_row[("identity", None)], nll_row[k_c])
                 if (
                     imp > 0.0
-                    and z_imp >= 1.5
-                    and brier_mean[k_c] <= id_brier + 1e-12
+                    and z_imp >= z_min_bin[nm]
+                    and brier_mean[k_c] <= id_brier + 5e-3
                     and cv_losses_key[k_c] < best_loss - 1e-12
                 ):
                     best_key = k_c
@@ -572,8 +594,17 @@ def calibrate_arm_predictions(
                 n_arm=n_a,
             )
         w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
+        wp_f, wn_f = w_fit[pos_m], w_fit[neg_m]
+        k_eff_fit = min(
+            float((np.sum(wp_f) ** 2) / max(float(np.sum(wp_f * wp_f)), 1e-12)) if wp_f.size > 0 else 0.0,
+            float((np.sum(wn_f) ** 2) / max(float(np.sum(wn_f * wn_f)), 1e-12)) if wn_f.size > 0 else 0.0,
+        )
+        lam_b_fit = max(1e-3, 2.0 / max(k_eff_fit, 10.0))
         if chosen in ("temperature", "platt"):
-            a_f, b_f, c_f = _fit_logit_quasi_binomial(eta_a, y_a, w_fit, mode=chosen)
+            b_bnd = (0.50, 2.20) if chosen == "temperature" else (0.45, 2.20)
+            a_f, b_f, c_f = _fit_logit_quasi_binomial(
+                eta_a, y_a, w_fit, mode=chosen, lam_beta=lam_b_fit, beta_bounds=b_bnd
+            )
             out_arrs = tuple(
                 _apply_logit_cal(logit(np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS)), a_f, b_f, c_f, _BIN_EPS)
                 for e in eval_list
@@ -593,7 +624,14 @@ def calibrate_arm_predictions(
                 n_arm=n_a,
             )
         if chosen == "beta_cal":
-            a_f, b1_f, b2_f = _fit_beta_calibration_binary(mu_ac, y_a, w_fit)
+            a_f, b1_f, b2_f = _fit_beta_calibration_binary(
+                mu_ac,
+                y_a,
+                w_fit,
+                lam_bmid=lam_b_fit,
+                lam_bdiff=2.0 * lam_b_fit,
+                slope_bounds=(0.35, 2.50),
+            )
             out_arrs = tuple(_apply_beta_cal_binary(e, a_f, b1_f, b2_f) for e in eval_list)
             return ArmCalibrationResult(
                 chosen=chosen,

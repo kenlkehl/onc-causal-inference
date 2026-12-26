@@ -1320,16 +1320,18 @@ def _fit_tan_anchored_bal(
         return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
     t_f = np.asarray(ind_tr, dtype=np.float64)
 
+    lam_b0 = min(0.05 * lam, 1e-4) if tight_tol else (0.05 * lam)
+
     def obj(par: np.ndarray) -> tuple[float, np.ndarray]:
         b0 = float(par[0])
         b = par[1:]
         eta = eta0_tr + b0 + Z_tr @ b
         g_val, g_der = _tan_c2_exp_and_deriv(-eta, u_max)
         # Exact Tan (2020) calibrated balancing loss with C^2 continuation: FOC solves mean((T*alpha - 1)*Z) = 0!
-        loss = float(np.mean(t_f * g_val + (1.0 - t_f) * eta)) + 0.5 * lam * (float(np.dot(b, b)) + 0.05 * b0 * b0)
+        loss = float(np.mean(t_f * g_val + (1.0 - t_f) * eta)) + 0.5 * (lam * float(np.dot(b, b)) + lam_b0 * b0 * b0)
         d_eta = (-t_f * g_der + (1.0 - t_f)) / float(n)
         grad = np.zeros_like(par)
-        grad[0] = float(np.sum(d_eta)) + 0.05 * lam * b0
+        grad[0] = float(np.sum(d_eta)) + lam_b0 * b0
         grad[1:] = Z_tr.T @ d_eta + lam * b
         return loss, grad
 
@@ -1358,7 +1360,7 @@ def _fit_tan_anchored_bal(
         if p <= 24:
             Z_aug = np.column_stack([np.ones(n, dtype=np.float64), Z_tr])
             reg_diag = np.full(p + 1, lam, dtype=np.float64)
-            reg_diag[0] = 0.05 * lam
+            reg_diag[0] = lam_b0
             lo_v = np.array([-4.0] + [-8.0] * p, dtype=np.float64)
             hi_v = np.array([4.0] + [8.0] * p, dtype=np.float64)
             eu_max = math.exp(u_max)
@@ -3711,17 +3713,26 @@ def fit_calibrated_riesz_sl_arm(
     lam_lin_grid = (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
     cross_cfgs: tuple[tuple[str, float], ...] = (
+        ("direct_full", 0.05),
+        ("direct_full", 0.25),
+        ("direct_full", 0.50),
+        ("direct_full", 1.00),
+        ("direct_scalar_inter", 0.005),
+        ("direct_scalar_inter", 0.015),
         ("direct_scalar_inter", 0.05),
         ("direct_scalar_inter", 0.25),
         ("direct_scalar_inter", 1.00),
+        ("direct_inter", 0.015),
         ("direct_inter", 0.05),
         ("direct_inter", 0.25),
+        ("direct_inter", 0.50),
         ("direct_inter", 1.00),
         ("direct_inter", 4.00),
         ("focused", 0.002),
         ("focused", 0.01),
         ("focused", 0.05),
         ("focused", 0.25),
+        ("focused", 1.00),
         ("rkhs_broad", 0.10),
         ("rkhs_broad", 0.50),
         ("rkhs_broad", 2.00),
@@ -3888,8 +3899,29 @@ def fit_calibrated_riesz_sl_arm(
                     eta_c_itr = np.full(int(s_itr.size), float(logit(pb_itr_c)), dtype=np.float64)
                     eta_c_iva = np.full(int(s_iva.size), float(logit(pb_itr_c)), dtype=np.float64)
                     n_foc23_sub = int(cross_diag_sub.get("n_foc23", n_foc))
+                    p_light_cap = max(12, ns // 15)
                     for ci, (kind_c, lam_c) in enumerate(cross_cfgs):
-                        if kind_c == "direct_scalar_inter" and n_foc23_sub > 0 and n_foc > 0 and Z_foc_t.shape[1] >= n_foc:
+                        if kind_c == "direct_full" and ns >= 120 and n_foc > 0 and Z_foc_t.shape[1] > 0:
+                            cross_active_any[ci] = True
+                            in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
+                                Z_foc_t,
+                                Z_foc_v,
+                                eta_c_itr,
+                                eta_c_iva,
+                                t_s[s_itr],
+                                lam=lam_c,
+                                eta_clip=eta_fit,
+                                alpha_max=max_fit,
+                                tight_tol=True,
+                            )
+                        elif (
+                            kind_c == "direct_scalar_inter"
+                            and ns >= 120
+                            and n_foc23_sub > 0
+                            and n_foc > 0
+                            and Z_foc_t.shape[1] >= n_foc
+                            and (lam_c >= 0.04 or min(n_foc23_sub, n_foc) <= p_light_cap)
+                        ):
                             cross_active_any[ci] = True
                             c0_s = int(Z_foc_t.shape[1]) - n_foc
                             c1_s = c0_s + min(n_foc23_sub, n_foc)
@@ -3904,7 +3936,13 @@ def fit_calibrated_riesz_sl_arm(
                                 alpha_max=max_fit,
                                 tight_tol=True,
                             )
-                        elif kind_c == "direct_inter" and n_foc > 0 and Z_foc_t.shape[1] >= n_foc:
+                        elif (
+                            kind_c == "direct_inter"
+                            and ns >= 120
+                            and n_foc > 0
+                            and Z_foc_t.shape[1] >= n_foc
+                            and (lam_c >= 0.04 or n_foc <= p_light_cap)
+                        ):
                             cross_active_any[ci] = True
                             in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
                                 Z_foc_t[:, -n_foc:],
@@ -4068,7 +4106,30 @@ def fit_calibrated_riesz_sl_arm(
                         0,
                     )
                 n_foc23_f = int(cross_diag_f.get("n_foc23", n_foc_f))
-                if kind_c == "direct_scalar_inter" and n_foc23_f > 0 and n_foc_f > 0 and Z_foc_tf.shape[1] >= n_foc_f:
+                p_light_cap_f = max(12, ns // 15)
+                if kind_c == "direct_full" and ns >= 120 and n_foc_f > 0 and Z_foc_tf.shape[1] > 0:
+                    pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
+                    eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
+                    eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
+                    ev_cross_s = _fit_tan_anchored_bal(
+                        Z_foc_tf,
+                        Z_foc_vf,
+                        eta_cf_tr,
+                        eta_cf_ev,
+                        t_s,
+                        lam=lam_c,
+                        eta_clip=eta_clip,
+                        alpha_max=a_max,
+                        tight_tol=True,
+                    )
+                elif (
+                    kind_c == "direct_scalar_inter"
+                    and ns >= 120
+                    and n_foc23_f > 0
+                    and n_foc_f > 0
+                    and Z_foc_tf.shape[1] >= n_foc_f
+                    and (lam_c >= 0.04 or min(n_foc23_f, n_foc_f) <= p_light_cap_f)
+                ):
                     pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
                     eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
                     eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
@@ -4085,7 +4146,13 @@ def fit_calibrated_riesz_sl_arm(
                         alpha_max=a_max,
                         tight_tol=True,
                     )
-                elif kind_c == "direct_inter" and n_foc_f > 0 and Z_foc_tf.shape[1] >= n_foc_f:
+                elif (
+                    kind_c == "direct_inter"
+                    and ns >= 120
+                    and n_foc_f > 0
+                    and Z_foc_tf.shape[1] >= n_foc_f
+                    and (lam_c >= 0.04 or n_foc_f <= p_light_cap_f)
+                ):
                     pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
                     eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
                     eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
