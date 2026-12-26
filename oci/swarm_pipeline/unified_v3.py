@@ -14877,6 +14877,10 @@ class _OutsideInCausalPipelineBase:
                     folds=folds,
                     encounter_mode=self.encounter_mode,
                     encounter_rich=bool(getattr(self, "encounter_rich_features", False)),
+                    interaction_screen=bool(
+                        getattr(self, "use_feasibility_gates", False)
+                        or getattr(self, "use_stratified_bounds", False)
+                    ),
                 )
             support_diag = _check_conditional_rmst_support_and_bounds(
                 Z_support_ctx,
@@ -14966,6 +14970,7 @@ class _OutsideInCausalPipelineBase:
                         seed=seed,
                         folds=folds,
                         fold_split_seed_effective=int(seed) + 17,
+                        block_slices=support_block_slices,
                     )
                 if use_feas_gates:
                     from .feasibility import build_feasibility_extra, compute_shape_diagnostics
@@ -15437,6 +15442,7 @@ class _OutsideInCausalPipelineBase:
         pos_diag_extra: dict[str, Any] = {}
         bal_diag_precomputed: dict[str, Any] | None = None
         Z_adj_diag_precomputed: np.ndarray | None = None
+        Z_adj_diag_block_slices: dict[str, slice] | None = None
         postfit_feas: Any | None = None
         # Stage 1.5 (V3.4+): Treatment positivity / complete & partial separation support gate!
         # Withholds full-population ATE/CATE point estimates under demonstrable zero-overlap
@@ -16594,11 +16600,16 @@ class _OutsideInCausalPipelineBase:
                         bf_d, ModalityPresenceView.transform(mod_diag_map_p, mod_cache.ctx)
                     )
                 Z_adj_diag_precomputed = bf_d.concat()
+                Z_adj_diag_block_slices = {}
                 adj_nms_f: list[str] = []
+                _off_d = 0
                 for blk_k in bf_d.block_order:
-                    if bf_d.blocks[blk_k].shape[1] > 0:
+                    _w_d = int(bf_d.blocks[blk_k].shape[1])
+                    if _w_d > 0:
+                        Z_adj_diag_block_slices[str(blk_k)] = slice(_off_d, _off_d + _w_d)
+                        _off_d += _w_d
                         adj_nms_f.extend(
-                            bf_d.feature_names.get(blk_k, [f"{blk_k}__{j}" for j in range(bf_d.blocks[blk_k].shape[1])])
+                            bf_d.feature_names.get(blk_k, [f"{blk_k}__{j}" for j in range(_w_d)])
                         )
                 bal_diag_precomputed = _compute_full_adjustment_balance_diagnostics(
                     Z_adj_diag_precomputed,
@@ -16627,7 +16638,9 @@ class _OutsideInCausalPipelineBase:
                 )
                 n_wide_red = sum(1 for rec in (screening or []) if rec.get("reason") == "reduced")
                 wide_reduced_maj = bool(
-                    screening is not None and len(screening) > 0 and n_wide_red >= (len(screening) // 2) + 1
+                    screening is not None
+                    and len(screening) > 0
+                    and n_wide_red >= math.ceil(0.8 * len(screening))
                 )
                 # Swap-symmetric outer-OOF arm outcome skill (R^2 / Brier skill vs arm mean)
                 skill_arms: list[float] = []
@@ -16791,6 +16804,7 @@ class _OutsideInCausalPipelineBase:
                             seed=seed,
                             folds=folds,
                             fold_split_seed_effective=int(seed) + 17,
+                            block_slices=(Z_adj_diag_block_slices if Z_adj_diag_precomputed is not None else None),
                         )
                     )
                 else:

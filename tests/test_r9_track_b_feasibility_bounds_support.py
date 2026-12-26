@@ -3162,6 +3162,348 @@ def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3
     assert len(p_3.digest(st_3.study_id, "r9_unified", strict=True)) == 64
 
 
+def test_iter2_gate_i3_ipw_vs_riesz_and_gate_i2_dense_p_gt_n():
+    """Verify Iter-2 Cluster 4 fixes: Gate I3 IPW-overlap separation & Gate I2 p_treat < 0.01."""
+    n = 68
+    a = np.array([0] * 34 + [1] * 34, dtype=np.int64)
+    # 1. High-dim strong IV with overfit Riesz weights (ess_riesz < 6) under healthy IPW overlap
+    rng = np.random.default_rng(9921)
+    e_ok = np.clip(0.5 + rng.normal(0.0, 0.10, size=n), 0.25, 0.75)
+    al0_overfit = np.full(n, 1.0, dtype=np.float64)
+    al1_overfit = np.full(n, 1.0, dtype=np.float64)
+    al1_overfit[34:36] = 45.0  # drives Riesz ESS on arm 1 below 6.0 while IPW ESS stays > 25
+    sh_iv = {
+        "d_manual_varying": 216,
+        "effective_rank": 36.0,
+        "condition_number": 50.0,
+        "global_treat_p": 0.001,
+        "global_shared_conf_p": 0.92,
+    }
+    res_iv = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="continuous",
+        e_oof=e_ok,
+        e_oof_raw=e_ok,
+        alpha0_oof=al0_overfit,
+        alpha1_oof=al1_overfit,
+        eta_clip=0.02,
+        shape_diag=sh_iv,
+        wide_screen_reduced=False,
+        prop_auroc=0.78,
+        clip_rate=0.0,
+        max_smd=0.45,
+        rbf_mmd2_z=0.5,
+    )
+    assert res_iv.ate_abstained is False
+    assert "low_ess_warning" in res_iv.ate_warnings
+    assert res_iv.metrics["ess_arm1"] < 6.0  # frozen 27-key targeting ESS preserved
+    # Swap symmetry of Gate I2 + Gate I3
+    res_iv_sw = evaluate_postfit_ate_feasibility(
+        a_int=1 - a,
+        outcome_type="continuous",
+        e_oof=1.0 - e_ok,
+        e_oof_raw=1.0 - e_ok,
+        alpha0_oof=al1_overfit,
+        alpha1_oof=al0_overfit,
+        eta_clip=0.02,
+        shape_diag=sh_iv,
+        wide_screen_reduced=False,
+        prop_auroc=0.78,
+        clip_rate=0.0,
+        max_smd=0.45,
+        rbf_mmd2_z=0.5,
+    )
+    assert res_iv_sw.ate_abstained is False
+    assert res_iv_sw.ate_warnings == res_iv.ate_warnings
+
+    # 2. Genuine IPW overlap collapse STILL triggers Gate I3 cleanly
+    e_bad = np.full(n, 0.50, dtype=np.float64)
+    e_bad[34:39] = 0.05
+    e_bad[39:68] = 0.92
+    res_bad = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="continuous",
+        e_oof=e_bad,
+        e_oof_raw=e_bad,
+        alpha0_oof=1.0 / (1.0 - e_bad),
+        alpha1_oof=1.0 / e_bad,
+        eta_clip=0.05,
+        shape_diag={"d_manual_varying": 8, "effective_rank": 7.0, "condition_number": 3.0},
+        wide_screen_reduced=False,
+        prop_auroc=0.90,
+        clip_rate=0.10,
+        max_smd=0.60,
+        rbf_mmd2_z=4.5,
+    )
+    assert res_bad.ate_abstained is True
+    assert "collapsed_ess_infeasible" in res_bad.ate_abstention_reasons
+
+    # 3. Gate I2 dense p > n with p_treat = 0.008 < 0.01, p_shared = 0.003 < 0.025, low prop_auroc
+    sh_dense = {
+        "d_manual_varying": 216,
+        "effective_rank": 36.7,
+        "condition_number": 60.0,
+        "global_treat_p": 0.008,
+        "global_shared_conf_p": 0.003,
+    }
+    res_dense = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="continuous",
+        e_oof=e_ok,
+        e_oof_raw=e_ok,
+        alpha0_oof=1.0 / (1.0 - e_ok),
+        alpha1_oof=1.0 / e_ok,
+        eta_clip=0.05,
+        shape_diag=sh_dense,
+        wide_screen_reduced=False,
+        prop_auroc=0.56,
+        clip_rate=0.0,
+        max_smd=0.80,
+        rbf_mmd2_z=1.0,
+    )
+    assert res_dense.ate_abstained is True
+    assert "hostile_data_shape_infeasible" in res_dense.ate_abstention_reasons
+
+    # High-dim RCT (p_treat = 0.42) MUST NOT abstain
+    sh_rct = dict(sh_dense, global_treat_p=0.42, global_shared_conf_p=0.50)
+    res_rct = evaluate_postfit_ate_feasibility(
+        a_int=a,
+        outcome_type="continuous",
+        e_oof=e_ok,
+        e_oof_raw=e_ok,
+        alpha0_oof=1.0 / (1.0 - e_ok),
+        alpha1_oof=1.0 / e_ok,
+        eta_clip=0.05,
+        shape_diag=sh_rct,
+        wide_screen_reduced=False,
+        prop_auroc=0.52,
+        clip_rate=0.0,
+        max_smd=0.30,
+        rbf_mmd2_z=0.5,
+    )
+    assert res_rct.ate_abstained is False
+    assert "high_dim_unscreened_warning" in res_rct.ate_warnings
+
+
+def test_iter2_followup_support_multimodal_conjunction_bounds_and_invariances():
+    """Verify Iter-2 Cluster 3: symmetric block-index depth-2 GBDT + fold-local cut_k & exact invariances."""
+    from oci.swarm_pipeline.schema import PatientEncounter, PatientHistory
+    from oci.swarm_pipeline.unified_v3 import _swap_symmetric_folds
+
+    def _build_conjunction_rmst(seed: int, *, retained_in_wall: float = 0.0, mode: str = "enc"):
+        rng = np.random.default_rng(seed)
+        n, n_q = 720, 64
+        X_all = rng.standard_normal((n + n_q, 6))
+        a = rng.binomial(1, 0.5, size=n).astype(np.int64)
+        active_codes = ("SYNC1", "SYNC2", "SYNC3")
+        noise_codes = tuple(f"SYNN{k}" for k in range(10))
+        histories = []
+        in_wall = np.zeros(n + n_q, dtype=bool)
+        for i in range(n + n_q):
+            has_act = rng.random(3) < 0.55
+            has_noi = rng.random(len(noise_codes)) < 0.25
+            lab_v = float(rng.normal(0.0, 1.0))
+            if mode == "enc":
+                in_wall[i] = bool((X_all[i, 0] > 0.0) and (int(np.sum(has_act)) >= 2))
+            else:
+                in_wall[i] = bool((X_all[i, 0] > 0.0) and (lab_v > 0.0))
+            encs = []
+            for ci, present in enumerate(has_act):
+                if present:
+                    day = -float(rng.integers(5, 85))
+                    encs.append(PatientEncounter(day=day, setting="outpatient", icd10cm=(active_codes[ci],)))
+            for ni, present in enumerate(has_noi):
+                if present:
+                    day = -float(rng.integers(5, 300))
+                    encs.append(PatientEncounter(day=day, setting="outpatient", icd10cm=(noise_codes[ni],)))
+            histories.append(
+                PatientHistory(
+                    labs={"syn_biomarker": ((-7.0, lab_v),)},
+                    encounters=tuple(encs),
+                )
+            )
+        # Replace final query with unseen missing encounter feed (in enc mode)
+        if mode == "enc":
+            histories[n + n_q - 1] = PatientHistory(labs={"syn_biomarker": ((-7.0, 0.0),)}, encounters=None)
+            X_all[n + n_q - 1, 0] = 1.5  # high manual_0 -> ambiguous under missing encounter feed!
+
+        t_ev = rng.exponential(scale=1.6, size=n)
+        c_time = np.where(rng.random(n) < 0.15, rng.choice([0.50, 0.75], size=n), 2.0)
+        wall_arm1 = (a == 1) & in_wall[:n]
+        drop = wall_arm1 & (rng.random(n) >= retained_in_wall)
+        c_time = np.where(drop, 0.25, c_time)
+        t_obs = np.minimum(np.minimum(t_ev, c_time), 1.0)
+        ev_obs = ((t_ev <= c_time) & (t_obs < 1.0)).astype(np.int8)
+        study = FactualStudy(
+            study_id=f"syn_conj_{mode}_{seed}",
+            outcome_type="rmst",
+            modality="multimodal",
+            A_ctx=a,
+            Y_ctx=t_obs,
+            n_q=n_q,
+            X_manual_ctx=X_all[:n],
+            X_manual_q=X_all[n:],
+            histories_ctx=tuple(histories[:n]),
+            histories_q=tuple(histories[n:]),
+            event_time_ctx=t_obs,
+            event_indicator_ctx=ev_obs,
+            rmst_horizon=1.0,
+        )
+        return study, in_wall[:n], in_wall[n:]
+
+    # 1. Cross-modality manual x multi-code encounter wall: detection, bounds, and exact invariances
+    st, wall_ctx, wall_q = _build_conjunction_rmst(9931, retained_in_wall=0.0, mode="enc")
+    folds = _swap_symmetric_folds(st.A_ctx, 5, seed=17)
+    res = followup_support.screen_followup_support(
+        st,
+        st.A_ctx,
+        st.event_time_ctx,
+        st.event_indicator_ctx,
+        folds=folds,
+        encounter_mode="sequence",
+        encounter_rich=True,
+        interaction_screen=True,
+    )
+    assert len(res.hits) == 1
+    hit, mask = res.hits[0]
+    assert hit["arm"] == 1
+    assert hit["adjusted_timing_p"] < 0.05
+    assert hit["censor_survival_at_landmark"] < 0.08
+    assert hit["interior_censor_survival_h_minus"] == 0.0
+    # Sharp localization on observed queries + honest ambiguity on unseen encounter feed query
+    q_obs = slice(0, st.n_q - 1)
+    qR = float(np.sum(res.warning[q_obs] & wall_q[q_obs]) / max(int(np.sum(wall_q[q_obs])), 1))
+    qS = float(np.sum((~res.warning[q_obs]) & (~wall_q[q_obs])) / max(int(np.sum(~wall_q[q_obs])), 1))
+    assert qR >= 0.85 and qS >= 0.90, f"Weak localization: qR={qR:.3f}, qS={qS:.3f}"
+    assert res.warning[-1] is np.True_ and res.diagnostics["query_ambiguous"][-1] is True
+
+    # Regime C stratified bounds using verbatim fold_partitions shrink Manski width cleanly
+    ib = compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=st.A_ctx,
+        y_raw=st.Y_ctx,
+        t_norm_ctx=st.event_time_ctx,
+        ev_ctx=st.event_indicator_ctx,
+        horizon=1.0,
+        X_ctx=st.X_manual_ctx,
+        unsupported_mask_arm0=np.zeros(st.n_ctx, dtype=bool),
+        unsupported_mask_arm1=res.oof_masks[1],
+        fold_partitions_arm0=None,
+        fold_partitions_arm1=res.fold_partitions[1],
+        withdrawal_leaf_partitions_arm0=None,
+        withdrawal_leaf_partitions_arm1={k: [v] for k, v in res.fold_partitions[1].items()},
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+    )
+    assert ib["regime"] == "C"
+    assert ib["bound_width_stratified"] < 0.55 * ib["bound_width_manski"]
+
+    # Bit-exact query-batch independence (singleton vs batch across known & ambiguous rows)
+    for qi in (0, int(np.flatnonzero(wall_q[q_obs])[0]), st.n_q - 1):
+        st_1 = FactualStudy(
+            st.study_id, st.outcome_type, st.modality, st.A_ctx, st.Y_ctx, 1,
+            st.X_manual_ctx, st.X_manual_q[qi : qi + 1],
+            histories_ctx=st.histories_ctx, histories_q=(st.histories_q[qi],),
+            event_time_ctx=st.event_time_ctx, event_indicator_ctx=st.event_indicator_ctx,
+            rmst_horizon=1.0,
+        )
+        r1 = followup_support.screen_followup_support(
+            st_1, st.A_ctx, st.event_time_ctx, st.event_indicator_ctx,
+            folds=folds, encounter_mode="sequence", encounter_rich=True, interaction_screen=True,
+        )
+        assert r1.hits[0][0] == hit
+        assert r1.warning.tolist() == [bool(res.warning[qi])]
+        assert r1.diagnostics["query_localized"] == [res.diagnostics["query_localized"][qi]]
+        assert r1.diagnostics["query_ambiguous"] == [res.diagnostics["query_ambiguous"][qi]]
+
+    # Bit-exact column-permutation invariance
+    st_perm = FactualStudy(
+        st.study_id, st.outcome_type, st.modality, st.A_ctx, st.Y_ctx, st.n_q,
+        st.X_manual_ctx[:, ::-1], st.X_manual_q[:, ::-1],
+        histories_ctx=st.histories_ctx, histories_q=st.histories_q,
+        event_time_ctx=st.event_time_ctx, event_indicator_ctx=st.event_indicator_ctx,
+        rmst_horizon=1.0,
+    )
+    r_perm = followup_support.screen_followup_support(
+        st_perm, st.A_ctx, st.event_time_ctx, st.event_indicator_ctx,
+        folds=folds, encounter_mode="sequence", encounter_rich=True, interaction_screen=True,
+    )
+    assert r_perm.hits[0][0] == hit
+    np.testing.assert_array_equal(r_perm.hits[0][1], mask)
+    np.testing.assert_array_equal(r_perm.warning, res.warning)
+
+    # Bit-exact treatment-swap symmetry + horizon-scale invariance (H = 365)
+    a_sw = 1 - st.A_ctx
+    folds_sw = _swap_symmetric_folds(a_sw, 5, seed=17)
+    st_sw = FactualStudy(
+        st.study_id, st.outcome_type, st.modality, a_sw, st.Y_ctx * 365.0, st.n_q,
+        st.X_manual_ctx, st.X_manual_q,
+        histories_ctx=st.histories_ctx, histories_q=st.histories_q,
+        event_time_ctx=st.event_time_ctx * 365.0, event_indicator_ctx=st.event_indicator_ctx,
+        rmst_horizon=365.0,
+    )
+    r_sw = followup_support.screen_followup_support(
+        st_sw, a_sw, st.event_time_ctx, st.event_indicator_ctx,
+        folds=folds_sw, encounter_mode="sequence", encounter_rich=True, interaction_screen=True,
+    )
+    assert len(r_sw.hits) == 1
+    assert r_sw.hits[0][0]["arm"] == 0
+    assert r_sw.hits[0][0]["adjusted_timing_p"] == pytest.approx(hit["adjusted_timing_p"], abs=1e-12)
+    assert r_sw.hits[0][0]["t_supported_eff"] == pytest.approx(365.0 * hit["t_supported_eff"], rel=1e-12)
+    np.testing.assert_array_equal(r_sw.hits[0][1], mask)
+    np.testing.assert_array_equal(r_sw.warning, res.warning)
+
+    # 2. Matched identifiable sparse RMST control (20% retained) -> 0 false abstentions!
+    st_sp, _, _ = _build_conjunction_rmst(9932, retained_in_wall=0.20, mode="enc")
+    r_sp = followup_support.screen_followup_support(
+        st_sp, st_sp.A_ctx, st_sp.event_time_ctx, st_sp.event_indicator_ctx,
+        folds=_swap_symmetric_folds(st_sp.A_ctx, 5, seed=17),
+        encounter_mode="sequence", encounter_rich=True, interaction_screen=True,
+    )
+    assert not r_sp.hits and not r_sp.warning.any()
+
+    # 3. Symmetric 6-stream generality: manual x lab (longitudinal_ts) conjunction wall with encounter_mode='off'
+    st_lab, _, wall_q_lab = _build_conjunction_rmst(9933, retained_in_wall=0.0, mode="lab")
+    r_lab = followup_support.screen_followup_support(
+        st_lab, st_lab.A_ctx, st_lab.event_time_ctx, st_lab.event_indicator_ctx,
+        folds=_swap_symmetric_folds(st_lab.A_ctx, 5, seed=17),
+        encounter_mode="off", encounter_rich=False, interaction_screen=True,
+    )
+    assert len(r_lab.hits) == 1 and r_lab.hits[0][0]["arm"] == 1
+    qR_l = float(np.sum(r_lab.warning & wall_q_lab) / max(int(np.sum(wall_q_lab)), 1))
+    qS_l = float(np.sum((~r_lab.warning) & (~wall_q_lab)) / max(int(np.sum(~wall_q_lab)), 1))
+    assert qR_l >= 0.85 and qS_l >= 0.90, f"Lab conjunction weak localization: qR={qR_l:.3f}, qS={qS_l:.3f}"
+
+
+def test_iter2_stratified_bounds_block_balanced_svd_preserves_compact_clinical_block():
+    """Verify per-block SVD prevents wide noise streams from drowning out compact clinical blocks."""
+    rng = np.random.default_rng(9941)
+    n_tr, n_va = 200, 50
+    X_sig = rng.standard_normal((n_tr + n_va, 4))
+    X_wide_noise = rng.standard_normal((n_tr + n_va, 240))
+    X_all = np.hstack((X_sig, X_wide_noise))
+    tr_idx = np.arange(n_tr)
+    va_idx = np.arange(n_tr, n_tr + n_va)
+    # Test both Mapping[str, slice] and Sequence[tuple[str, int, int]] block_slices formats
+    for bs in (
+        {"manual": slice(0, 4), "enc": slice(4, 244)},
+        [("manual", 0, 4), ("enc", 4, 244)],
+    ):
+        Zt, Zv = stratified_bounds._prep_fold_x(X_all, tr_idx, va_idx, max_rank=32, block_slices=bs)
+        # Compact manual block (4 cols <= per_block_cap) is retained losslessly alongside enc PCs!
+        assert Zt.shape[1] == 4 + 16 and Zv.shape[1] == 4 + 16
+        # Verify exact linear recovery of signal block from Zt (R^2 > 0.999)
+        coef, *_ = np.linalg.lstsq(Zt, X_sig[:n_tr, 0], rcond=None)
+        pred_va = Zv @ coef
+        r2 = 1.0 - float(np.mean((X_sig[n_tr:, 0] - pred_va) ** 2)) / float(np.var(X_sig[n_tr:, 0]))
+        assert r2 > 0.999, f"Compact clinical signal lost in per-block SVD: R^2={r2:.4f}"
+
+
+
+
 
 
 

@@ -774,6 +774,8 @@ def evaluate_postfit_ate_feasibility(
 
     e_c = np.clip(np.asarray(e_oof, dtype=np.float64), max(eta_clip, 1e-4), 1.0 - max(eta_clip, 1e-4))
     a_max_r = min(1.0 / max(eta_clip, 1e-4), 50.0)
+    w_ipw0 = 1.0 / np.clip(1.0 - e_c, 1e-4, 1.0)
+    w_ipw1 = 1.0 / np.clip(e_c, 1e-4, 1.0)
     if (
         alpha0_oof is not None
         and alpha1_oof is not None
@@ -783,11 +785,13 @@ def evaluate_postfit_ate_feasibility(
         al0 = np.clip(np.asarray(alpha0_oof, dtype=np.float64), 1.0, a_max_r)
         al1 = np.clip(np.asarray(alpha1_oof, dtype=np.float64), 1.0, a_max_r)
     else:
-        al0 = 1.0 / np.clip(1.0 - e_c, 1e-4, 1.0)
-        al1 = 1.0 / np.clip(e_c, 1e-4, 1.0)
+        al0 = w_ipw0
+        al1 = w_ipw1
 
     ess0, ess_r0, lmax0 = _within_arm_ess_and_leverage(al0[m0])
     ess1, ess_r1, lmax1 = _within_arm_ess_and_leverage(al1[m1])
+    ess_ipw0, ess_ipw_r0, _ = _within_arm_ess_and_leverage(w_ipw0[m0])
+    ess_ipw1, ess_ipw_r1, _ = _within_arm_ess_and_leverage(w_ipw1[m1])
 
     if e_oof_raw is not None and np.all(np.isfinite(e_oof_raw)):
         er = np.clip(np.asarray(e_oof_raw, dtype=np.float64), 1e-4, 1.0 - 1e-4)
@@ -802,6 +806,8 @@ def evaluate_postfit_ate_feasibility(
 
     ess_rmst0: float | None = None
     ess_rmst1: float | None = None
+    ess_rmst_ipw0: float | None = None
+    ess_rmst_ipw1: float | None = None
     smd_active_mask: np.ndarray | None = None
     al0_smd = al0
     al1_smd = al1
@@ -820,6 +826,12 @@ def evaluate_postfit_ate_feasibility(
         res1 = m1 & resolved
         ess_rmst0 = _within_arm_ess_and_leverage(al0[res0] / g_safe[res0])[0] if np.any(res0) else 0.0
         ess_rmst1 = _within_arm_ess_and_leverage(al1[res1] / g_safe[res1])[0] if np.any(res1) else 0.0
+        ess_rmst_ipw0 = (
+            _within_arm_ess_and_leverage(w_ipw0[res0] / g_safe[res0])[0] if np.any(res0) else 0.0
+        )
+        ess_rmst_ipw1 = (
+            _within_arm_ess_and_leverage(w_ipw1[res1] / g_safe[res1])[0] if np.any(res1) else 0.0
+        )
         smd_active_mask = resolved
         al0_smd = al0 / g_safe
         al1_smd = al1 / g_safe
@@ -858,13 +870,14 @@ def evaluate_postfit_ate_feasibility(
     reasons: list[str] = []
     warnings_ate: list[str] = []
 
-    # Gate I2 (M1f P1-D02): Unscreened dense high-dim confounding requires treatment association
-    # AND hollow-kernel dual-permutation shared-subspace alignment (p_shared < 0.025, retaining
-    # both marginal IV and prognostic associations!) AND finite-sample inability to adjust.
+    # Gate I2 (M1f P1-D02 + Iter-2): Unscreened dense high-dim confounding requires
+    # global treatment association (p_treat < 0.01) AND hollow-kernel dual-permutation
+    # shared-subspace alignment (p_shared < 0.025, retaining both marginal IV and
+    # prognostic associations!) AND finite-sample inability to adjust.
     high_dim_unscreened = bool(
         (not wide_screen_reduced) and (d_eff >= 0.9 * float(n) or p_eff_over_n_min >= 0.70)
     )
-    treat_assoc = bool((p_treat_f < 0.01 and prop_auroc >= 0.62) or (p_treat_f < 0.002))
+    treat_assoc = bool(p_treat_f < 0.01)
     shared_assoc = bool(p_shared_f < 0.025)
     inability_to_adjust = bool(
         (n < 80 and p_eff_over_n_min >= 0.80)
@@ -885,19 +898,28 @@ def evaluate_postfit_ate_feasibility(
     elif (not wide_screen_reduced) and d_eff >= 0.9 * float(n):
         warnings_ate.append("high_dim_unscreened_warning")
 
-    # Gate I3 (M1f P1-D05): Ratio-guarded targeting ESS + pre-clipping LOO-1 raw ESS +
-    # coordinate-wise Hajek sandwich + Kish SMD corroboration heuristic.
+    # Gate I3 (M1f P1-D05 + Iter-2 overlap-IPW separation):
+    # Evaluate operational overlap collapse on base propensity IPW weights (and RMST
+    # IPW/IPCW weights) + pre-clipping LOO-1 raw IPW weights so overfit high-dim direct
+    # Riesz weights under healthy propensity overlap do not falsely abstain ATE (they
+    # still emit `low_ess_warning` below).
     ess_collapsed = False
     tail_corroborated = bool(clip_rate >= 0.05 or _weighted_smd_exceeds(0.25) or rbf_mmd2_z > 3.0)
+    severe_corroborated = bool(clip_rate >= 0.05 or _weighted_smd_exceeds(0.35) or rbf_mmd2_z > 4.0)
     for ess_a, ess_r_a, ess_rl_a, ess_rl_r_a, ess_rmst_a, n_arm_a in (
-        (ess0, ess_r0, ess_raw_loo0, ess_raw_loo_r0, ess_rmst0, n0),
-        (ess1, ess_r1, ess_raw_loo1, ess_raw_loo_r1, ess_rmst1, n1),
+        (ess_ipw0, ess_ipw_r0, ess_raw_loo0, ess_raw_loo_r0, ess_rmst_ipw0, n0),
+        (ess_ipw1, ess_ipw_r1, ess_raw_loo1, ess_raw_loo_r1, ess_rmst_ipw1, n1),
     ):
-        if (ess_a < 10.0 and ess_r_a < 0.50) or ess_a < 6.0:
+        if (
+            ess_a < 6.0
+            or (ess_a < 10.0 and ess_r_a < 0.20)
+            or (ess_a < 10.0 and ess_r_a < 0.35 and severe_corroborated)
+        ):
             ess_collapsed = True
         elif ess_rmst_a is not None and (
-            (ess_rmst_a < 8.0 and (ess_rmst_a / float(max(n_arm_a, 1))) < 0.50)
-            or ess_rmst_a < 5.0
+            ess_rmst_a < 5.0
+            or (ess_rmst_a < 8.0 and (ess_rmst_a / float(max(n_arm_a, 1))) < 0.25)
+            or (ess_rmst_a < 8.0 and (ess_rmst_a / float(max(n_arm_a, 1))) < 0.45 and severe_corroborated)
         ):
             ess_collapsed = True
         elif ess_r_a < 0.12 and ess_a < 30.0 and (clip_rate >= 0.10 or _weighted_smd_exceeds(0.30)):
@@ -912,9 +934,11 @@ def evaluate_postfit_ate_feasibility(
     if ess_collapsed:
         reasons.append("collapsed_ess_infeasible")
     else:
+        min_ess_any = min(ess0, ess1, ess_ipw0, ess_ipw1)
+        min_ess_r_any = min(ess_r0, ess_r1, ess_ipw_r0, ess_ipw_r1)
         low_ess = bool(
-            (min(ess0, ess1) < 30.0 and min(ess_r0, ess_r1) < 0.50)
-            or min(ess_r0, ess_r1) < 0.20
+            (min_ess_any < 30.0 and min_ess_r_any < 0.50)
+            or min_ess_r_any < 0.20
             or max(lmax0, lmax1) > 0.15
             or (
                 ess_rmst0 is not None

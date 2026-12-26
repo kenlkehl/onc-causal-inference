@@ -114,16 +114,16 @@ def _fit_ridge_regression(
     return y_mean + xvc @ (xc.T @ dual)
 
 
-def _prep_fold_x(
-    X_raw: np.ndarray | None,
+def _prep_single_block_x(
+    X_raw: np.ndarray,
     tr_idx: np.ndarray,
     va_idx: np.ndarray,
     *,
     max_rank: int = 32,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Strictly training-fold standardized, clipped, optional-SVD feature transform."""
+    """Strictly training-fold standardized, clipped, optional-SVD feature transform for one block."""
     n_tr, n_va = len(tr_idx), len(va_idx)
-    if X_raw is None or X_raw.ndim != 2 or X_raw.shape[1] == 0 or n_tr == 0:
+    if X_raw.ndim != 2 or X_raw.shape[1] == 0 or n_tr == 0:
         return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
     X_tr_raw = X_raw[tr_idx]
     X_va_raw = X_raw[va_idx]
@@ -162,6 +162,58 @@ def _prep_fold_x(
         else:
             return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
     return Zt, Zv
+
+
+def _prep_fold_x(
+    X_raw: np.ndarray | None,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    *,
+    max_rank: int = 32,
+    block_slices: Mapping[str, slice] | Sequence[tuple[str, int, int]] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly training-fold standardized, clipped, block-balanced SVD feature transform.
+
+    When ``block_slices`` is provided, each active modality block is standardized and
+    compressed independently (retaining compact blocks up to ``per_block_cap`` losslessly
+    and compressing wide blocks via per-block SVD), preventing high-dimensional streams
+    from drowning out compact clinical blocks in unweighted global SVD.
+    """
+    n_tr, n_va = len(tr_idx), len(va_idx)
+    if X_raw is None or X_raw.ndim != 2 or X_raw.shape[1] == 0 or n_tr == 0:
+        return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
+    if not block_slices:
+        return _prep_single_block_x(X_raw, tr_idx, va_idx, max_rank=max_rank)
+    d_tot = int(X_raw.shape[1])
+    raw_items: list[tuple[str, slice]] = []
+    if isinstance(block_slices, Mapping):
+        for bname, sl in block_slices.items():
+            if isinstance(sl, slice):
+                raw_items.append((str(bname), sl))
+    else:
+        for item in block_slices:
+            if isinstance(item, tuple) and len(item) == 3:
+                raw_items.append((str(item[0]), slice(int(item[1]), int(item[2]))))
+            elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], slice):
+                raw_items.append((str(item[0]), item[1]))
+    active_blocks: list[tuple[str, slice]] = []
+    for bname, sl in sorted(raw_items, key=lambda x: x[0]):
+        start, stop, step = sl.indices(d_tot)
+        if step == 1 and stop > start:
+            active_blocks.append((bname, slice(start, stop)))
+    if not active_blocks:
+        return _prep_single_block_x(X_raw, tr_idx, va_idx, max_rank=max_rank)
+    per_block_cap = max(12, int(max_rank) // max(len(active_blocks), 1))
+    tr_parts: list[np.ndarray] = []
+    va_parts: list[np.ndarray] = []
+    for _, sl in active_blocks:
+        zt_b, zv_b = _prep_single_block_x(X_raw[:, sl], tr_idx, va_idx, max_rank=per_block_cap)
+        if zt_b.shape[1] > 0:
+            tr_parts.append(zt_b)
+            va_parts.append(zv_b)
+    if not tr_parts:
+        return np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64)
+    return np.hstack(tr_parts), np.hstack(va_parts)
 
 
 def _fit_predict_rmst_fold_dr(
@@ -908,6 +960,7 @@ def _fold_local_arm_scores(
     withdrawal_leaves: Mapping[int, Sequence[tuple[np.ndarray, np.ndarray]]] | None = None,
     eta_b: float = 0.03,
     h_scale: float = 1.0,
+    block_slices: Mapping[str, slice] | Sequence[tuple[str, int, int]] | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -994,7 +1047,7 @@ def _fold_local_arm_scores(
                         rmst_s_ok = False
                 if rmst_s_ok:
                     # Strictly D_{-k}-internal OOF Rao-Blackwellized overlap check on S_a^{(k)}!
-                    Zt_s, Zv_s = _prep_fold_x(X_ctx, s_tr_idx, s_va_idx)
+                    Zt_s, Zv_s = _prep_fold_x(X_ctx, s_tr_idx, s_va_idx, block_slices=block_slices)
                     y_p_tr = is_arm_s.astype(np.float64)
                     e_s_tr_oof = np.clip(_inner_oof_propensity(Zt_s, y_p_tr, l2=3.0), 1e-4, 1.0 - 1e-4)
                     p_arm_s = float(np.mean(is_arm_s))
@@ -1119,7 +1172,7 @@ def _fold_local_arm_scores(
             n_oth_u = int(u_tr_idx.size - n_arm_u)
             # Step 1 (M1f P1-D06): Overall training eligibility checked ONCE up front
             if n_arm_u >= 10 and n_oth_u >= 5:
-                Zt_u, Zv_u = _prep_fold_x(X_ctx, u_tr_idx, u_va_idx)
+                Zt_u, Zv_u = _prep_fold_x(X_ctx, u_tr_idx, u_va_idx, block_slices=block_slices)
                 y_pu_tr = is_arm_u.astype(np.float64)
                 e_u_tr_oof = np.clip(_inner_oof_propensity(Zt_u, y_pu_tr, l2=3.0), eta_b, 1.0 - eta_b)
                 ess_u, _, _ = _within_arm_ess_and_leverage(1.0 / np.maximum(e_u_tr_oof[is_arm_u], eta_b))
@@ -1300,6 +1353,7 @@ def compute_stratified_identification_bounds(
     seed: int = 0,
     folds: np.ndarray | None = None,
     fold_split_seed_effective: int | None = None,
+    block_slices: Mapping[str, slice] | Sequence[tuple[str, int, int]] | None = None,
 ) -> dict[str, Any]:
     """Compute fold-local covariate-stratified identification bounds + valid population CIs.
 
@@ -1385,10 +1439,12 @@ def compute_stratified_identification_bounds(
             xi0_lo, _, _, _, sm0, ok0, _, _, _, _, _, _, _, _ = _fold_local_arm_scores(
                 0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
+                block_slices=block_slices,
             )
             xi1_lo, _, _, _, sm1, ok1, _, _, _, _, _, _, _, _ = _fold_local_arm_scores(
                 1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
+                block_slices=block_slices,
             )
             if ok0 and ok1 and sm0 > 0.0 and sm1 > 0.0:
                 diff_ov = xi1_lo[s_both] - xi0_lo[s_both]
@@ -1534,11 +1590,13 @@ def compute_stratified_identification_bounds(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm0, h_scale=h_scale,
+            block_slices=block_slices,
         )
         a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1, tw1, tm1, hc1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm1, h_scale=h_scale,
+            block_slices=block_slices,
         )
         arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
         arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}
