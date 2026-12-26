@@ -97,17 +97,60 @@ def _extract_canonical_sentences_split(
     histories: Sequence[Any] | None,
     *,
     return_weights: bool = False,
+    use_copy_forward_dedup: bool = False,
 ) -> Any:
-    """Extract canonical day-grouped deduplicated ALL, recency-weighted NOVEL, and long-note LATE_INTRA IDs.
+    """Extract canonical day-grouped deduplicated ALL, NOVEL, and (opt-in) LATE_INTRA sentence IDs.
 
-    Guarantees exact 0.0 invariance to same-day note permutation and duplicate-note bursts
-    because sentences are deduplicated per day with normalized lowercase markdown-cleaned keys
-    and cross-visit NOVEL is computed strictly across sorted unique pre-index days (day <= 0, finite),
-    weighted by continuous index-anchored recency exp((d - d_max) / 30.0) (bit-identical to uniform
-    on all 2-visit cohorts where all novel sentences share one day!).
+    When ``use_copy_forward_dedup=False`` (bare V35_BASE default), preserves exact legacy
+    V3.5 sentence extraction without markdown lowercase dedup, tau=30d recency weights, or
+    long-note intra-document splitting. When ``use_copy_forward_dedup=True`` (Round 9),
+    applies markdown-cleaned lowercase deduplication, continuous index-anchored recency
+    weighting exp((d - d_max) / 30.0), and long-note (>=12 segment) intra-note splitting.
     """
     if histories is None:
         return ([], (), (), (), (), ()) if return_weights else ([], (), (), ())
+    if not use_copy_forward_dedup:
+        uniq_l: list[str] = []
+        u2i_l: dict[str, int] = {}
+        pat_all_l: list[tuple[int, ...]] = []
+        pat_nov_l: list[tuple[int, ...]] = []
+        for h in histories:
+            by_day_l: dict[float, list[str]] = {}
+            for nt in (getattr(h, "notes", ()) or ()):
+                d = float(getattr(nt, "day", 1.0))
+                if not math.isfinite(d) or d > 0.0:
+                    continue
+                by_day_l.setdefault(d, []).append(str(getattr(nt, "text", "") or ""))
+            if not by_day_l:
+                pat_all_l.append(())
+                pat_nov_l.append(())
+                continue
+            days_l = sorted(by_day_l.keys())
+            seen_prev_l: set[str] = set()
+            all_ids_l: set[int] = set()
+            nov_ids_l: set[int] = set()
+            for i_d, d in enumerate(days_l):
+                day_sents_l: set[str] = set()
+                for txt in by_day_l[d]:
+                    for seg in _SENT_SPLIT_RE.split(txt):
+                        s = _WS_RE.sub(" ", seg).strip()
+                        if len(s) >= 3:
+                            day_sents_l.add(s)
+                for s in sorted(day_sents_l):
+                    uid = u2i_l.get(s)
+                    if uid is None:
+                        uid = len(uniq_l)
+                        u2i_l[s] = uid
+                        uniq_l.append(s)
+                    all_ids_l.add(uid)
+                    if i_d > 0 and s not in seen_prev_l:
+                        nov_ids_l.add(uid)
+                seen_prev_l.update(day_sents_l)
+            pat_all_l.append(tuple(sorted(all_ids_l)))
+            pat_nov_l.append(tuple(sorted(nov_ids_l)))
+        if return_weights:
+            return uniq_l, tuple(pat_all_l), tuple(pat_nov_l), None, None, None
+        return uniq_l, tuple(pat_all_l), tuple(pat_nov_l), None
     from .neural_text import _clean_markdown_text as _clean_md_s
 
     uniq: list[str] = []
@@ -286,6 +329,8 @@ def _encode_unique_sentences_fixed(
 def prepare_sentence_set_cache(
     study: Any,
     note_embedder: Any | None,
+    *,
+    use_copy_forward_dedup: bool = False,
 ) -> SentenceSetStudyCache:
     """Prepare strictly split-isolated canonical sentence-set caches for ctx and query.
 
@@ -301,7 +346,7 @@ def prepare_sentence_set_cache(
         return SentenceSetStudyCache(ctx=None, q=None, active=False, encoder_fingerprint=None)
 
     u_ctx, pall_ctx, pnov_ctx, plate_ctx, pnovw_ctx, platew_ctx = _extract_canonical_sentences_split(
-        h_ctx, return_weights=True
+        h_ctx, return_weights=True, use_copy_forward_dedup=use_copy_forward_dedup
     )
     E_ctx = _encode_unique_sentences_fixed(u_ctx, note_embedder)
     if E_ctx.shape[1] == 0:
@@ -322,7 +367,7 @@ def prepare_sentence_set_cache(
     q_split: SentenceSetSplit | None = None
     if h_q is not None:
         u_q, pall_q, pnov_q, plate_q, pnovw_q, platew_q = _extract_canonical_sentences_split(
-            h_q, return_weights=True
+            h_q, return_weights=True, use_copy_forward_dedup=use_copy_forward_dedup
         )
         if u_q:
             E_q = _encode_unique_sentences_fixed(u_q, note_embedder)
@@ -330,9 +375,9 @@ def prepare_sentence_set_cache(
                 E_q = np.zeros((0, d), dtype=np.float64)
                 pall_q = tuple(() for _ in h_q)
                 pnov_q = tuple(() for _ in h_q)
-                plate_q = tuple(() for _ in h_q)
-                pnovw_q = tuple(() for _ in h_q)
-                platew_q = tuple(() for _ in h_q)
+                plate_q = tuple(() for _ in h_q) if plate_q is not None else None
+                pnovw_q = tuple(() for _ in h_q) if pnovw_q is not None else None
+                platew_q = tuple(() for _ in h_q) if platew_q is not None else None
         else:
             E_q = np.zeros((0, d), dtype=np.float64)
         q_split = SentenceSetSplit(
@@ -1077,6 +1122,7 @@ def build_mkl_tensor_feature_dicts(
     use_centered_tensor: bool = False,
     sentence_spectra_out: dict[str, list[float]] | None = None,
     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
+    include_sem_and_struct_tensors: bool = False,
 ) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray]], dict[str, list[str]], tuple[str, ...]]:
     """Build per-modality clean structured + bounded K_T_set + Schur-product tensor blocks.
 
@@ -1147,6 +1193,46 @@ def build_mkl_tensor_feature_dicts(
                     f"mkl_{mnm}_x_t{kind}", Ks * Ktc,
                     [s * t for s, t in zip(Ks_evs, Ktc_evs, strict=True)],
                     tensor_rank, has_tr, has_evs,
+                )
+
+    if include_sem_and_struct_tensors:
+        # Semantic & lexical text Schur-product tensors across all active structured streams,
+        # plus all symmetric pairwise structured x structured Schur-product tensors (HG9-I2-1).
+        for tkey, ttag in (("text_embed_sem", "tsem"), ("text_svd", "tsvd")):
+            if tkey not in blocks_tr or blocks_tr[tkey].shape[1] == 0:
+                continue
+            ev_t = [
+                (be[tkey] if (be is not None and tkey in be) else None)
+                for be in blocks_evs
+            ]
+            res_t = _compute_structured_block_kernels(blocks_tr[tkey], ev_t)
+            if res_t is None:
+                continue
+            Kt_nl, Kt_nl_evs = _add_gram(
+                f"mkl_{ttag}_nl", res_t[2], res_t[3], min(32, max_rank_text)
+            )
+            for mnm, (_, _, Ks, Ks_evs) in struct_grams.items():
+                Ksc, Ksc_evs = double_center_masked_kernel(Ks, Ks_evs, None, None)
+                _add_gram(
+                    f"mkl_{mnm}_x_{ttag}",
+                    Ksc * Kt_nl,
+                    [s * t for s, t in zip(Ksc_evs, Kt_nl_evs, strict=True)],
+                    min(24, max_rank_tensor),
+                )
+        s_keys = sorted(struct_grams.keys())
+        for i_s in range(len(s_keys)):
+            m1 = s_keys[i_s]
+            _, _, K1, K1_evs = struct_grams[m1]
+            K1c, K1c_evs = double_center_masked_kernel(K1, K1_evs, None, None)
+            for j_s in range(i_s + 1, len(s_keys)):
+                m2 = s_keys[j_s]
+                _, _, K2, K2_evs = struct_grams[m2]
+                K2c, K2c_evs = double_center_masked_kernel(K2, K2_evs, None, None)
+                _add_gram(
+                    f"mkl_{m1}_x_{m2}",
+                    K1c * K2c,
+                    [a * b for a, b in zip(K1c_evs, K2c_evs, strict=True)],
+                    min(24, max_rank_tensor),
                 )
 
     order = tuple(b_tr.keys())
@@ -2412,39 +2498,49 @@ def _build_multipool_cross_modal_riesz_blocks(
         if hi > lo:
             grouped_idx.setdefault(str(p_nm), []).extend(range(lo, hi))
 
-    # P_txt uses sent_tr when active, else text_embed_sem / text_svd (<= 5 distinct pools total)
+    # Keep BOTH semantic/lexical text pool ("txt_sem") AND exact sentence-set pool ("txt_sent")
+    # so paraphrased text x structured interactions are never discarded when sent_tr is active.
     sent_prep = None
     if st_tr is not None and st_ev is not None and st_tr.ndim == 2 and st_tr.shape[1] > 0:
-        sent_prep = _prep_pool_raw(st_tr[:, : int(max_pool_axes)], st_ev[:, : int(max_pool_axes)], already_scaled=True)
+        sent_scan_cap = max(int(max_pool_axes), 32)
+        sent_prep = _prep_pool_raw(st_tr[:, :sent_scan_cap], st_ev[:, :sent_scan_cap], already_scaled=True)
 
     raw_pools: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[float, ...]]]] = []
     for p_nm in sorted(grouped_idx):
-        if sent_prep is not None and p_nm == "txt":
-            continue
         cols = grouped_idx[p_nm]
         prep = _prep_pool_raw(X_tr[:, cols], X_ev[:, cols], already_scaled=False)
         if prep is not None:
-            raw_pools.append((p_nm, *prep))
+            pool_tag = "txt_sem" if p_nm == "txt" else p_nm
+            raw_pools.append((pool_tag, *prep))
 
     if sent_prep is not None:
-        raw_pools.append(("txt", *sent_prep))
+        raw_pools.append(("txt_sent", *sent_prep))
 
     if len(raw_pools) < 2:
         return empty_res
 
     # Fast vectorized cross-pool rescue for low-variance zero-marginal pure interactions (P1-R08):
-    # scans up to 48 raw columns per pool in O(1) BLAS matmuls before pool axis capping.
+    # scans up to 192 raw columns per pool (union of top marginal + top variance + remaining)
+    # in O(1) BLAS matmuls before pool axis capping.
     rescued_by_pool: list[list[int]] = [[] for _ in range(len(raw_pools))]
     has_wide_pool = any(rp[1].shape[1] > int(max_pool_axes) for rp in raw_pools)
     if has_wide_pool:
-        scan_cap = 48
+        scan_cap = 192
         scan_sub: list[tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]] = []
         for _, zt_r, _, mc_r, _, keys_r in raw_pools:
             p_r = int(zt_r.shape[1])
             if p_r <= scan_cap:
                 s_idx = list(range(p_r))
             else:
-                s_idx = sorted(range(p_r), key=lambda jj: (-round(float(mc_r[jj]), 7), keys_r[jj]))[:scan_cap]
+                k_m = scan_cap // 2
+                top_m = sorted(range(p_r), key=lambda jj: (-round(float(mc_r[jj]), 7), keys_r[jj]))[:k_m]
+                seen_s = set(top_m)
+                col_sd = np.std(zt_r, axis=0)
+                rem_v = sorted(
+                    (jj for jj in range(p_r) if jj not in seen_s),
+                    key=lambda jj: (-round(float(col_sd[jj]), 7), keys_r[jj]),
+                )
+                s_idx = sorted(top_m + rem_v[: scan_cap - len(top_m)])
             zc = zt_r[:, s_idx] - np.mean(zt_r[:, s_idx], axis=0, keepdims=True)
             scan_sub.append((zc, zc * zc, (zc.T @ t_u), s_idx))
         best_parent_score: list[dict[int, float]] = [{} for _ in range(len(raw_pools))]

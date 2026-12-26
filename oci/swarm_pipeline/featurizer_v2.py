@@ -1025,6 +1025,7 @@ class StudyParseCacheV2:
     neural_cache: Any
     _histories_ctx_ref: Any
     _histories_q_ref: Any
+    use_copy_forward_dedup: bool = False
 
     def matches(
         self,
@@ -1035,6 +1036,7 @@ class StudyParseCacheV2:
         max_pre_scope: int,
         max_post_scope: int,
         embedder_token: str,
+        use_copy_forward_dedup: bool = False,
     ) -> bool:
         return (
             self.study_id == study.study_id
@@ -1045,6 +1047,7 @@ class StudyParseCacheV2:
             and self.max_pre_scope == max_pre_scope
             and self.max_post_scope == max_post_scope
             and self.embedder_token == embedder_token
+            and self.use_copy_forward_dedup == bool(use_copy_forward_dedup)
             and self._histories_ctx_ref is study.histories_ctx
             and self._histories_q_ref is study.histories_q
         )
@@ -1801,6 +1804,7 @@ def _parse_single_patient_v2(
     include_prefix_tokens: bool = True,
     max_pre_scope: int = 8,
     max_post_scope: int = 6,
+    use_copy_forward_dedup: bool = False,
 ) -> _ParsedPatientV2:
     """Pure, deterministic, row-independent parsing of one PatientHistory."""
     tau_s, tau_l = float(recency_taus[0]), float(recency_taus[1])
@@ -1960,17 +1964,20 @@ def _parse_single_patient_v2(
     type_days: dict[str, list[float]] = defaultdict(list)
     num_series: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
-    # Strip contiguous verbatim cross-visit carried-forward blocks before numeric extraction on later visits
-    from .neural_text import _clean_markdown_text as _clean_md_cf
-    from .neural_text import strip_copy_forward_blocks_for_numeric
+    if use_copy_forward_dedup:
+        # Strip contiguous verbatim cross-visit carried-forward blocks before numeric extraction on later visits
+        from .neural_text import _clean_markdown_text as _clean_md_cf
+        from .neural_text import strip_copy_forward_blocks_for_numeric
 
-    dedup_num_notes = strip_copy_forward_blocks_for_numeric(
-        [(float(nt.day), str(nt.text)) for nt in valid_notes],
-        strip_markdown=True,
-    )
-    for d_num, txt_num in dedup_num_notes:
-        for k, v in extract_note_numeric_mentions(txt_num):
-            num_series[k].append((d_num, v))
+        dedup_num_notes = strip_copy_forward_blocks_for_numeric(
+            [(float(nt.day), str(nt.text)) for nt in valid_notes],
+            strip_markdown=True,
+        )
+        for d_num, txt_num in dedup_num_notes:
+            for k, v in extract_note_numeric_mentions(txt_num):
+                num_series[k].append((d_num, v))
+    else:
+        _clean_md_cf = None  # type: ignore[assignment]
 
     for nt in valid_notes:
         d = float(nt.day)
@@ -1990,6 +1997,9 @@ def _parse_single_patient_v2(
         denom = float(n_tok) if n_tok > 0 else 1.0
         note_neg_rates.append(float(n_neg) / denom if n_tok > 0 else 0.0)
         note_unc_rates.append(float(n_unc) / denom if n_tok > 0 else 0.0)
+        if not use_copy_forward_dedup:
+            for k, v in extract_note_numeric_mentions(txt):
+                num_series[k].append((d, v))
 
     max_nd = note_days[-1]
     min_nd = note_days[0]
@@ -2093,82 +2103,106 @@ def _parse_single_patient_v2(
     if has_temporal_span:
         t_mid = 0.5 * (min_nd + max_nd)
         note_is_late = tuple(d > t_mid for d in note_days)
-        # Recency-weighted sequential cross-day copy-forward deduplication (tau = 30.0d, #812/#823):
-        # group strictly by distinct ascending days d_1 < ... < d_L <= 0, isolate novel clauses
-        # on d_l > d_1 absent from all d_r < d_l, and weight each novel day by exp((d_l - d_max_nov)/30)
-        # (bit-identical to unweighted on 2-visit cohorts where w_d == 1.0!).
-        by_day_cf: dict[float, set[str]] = {}
-        for nt in valid_notes:
-            by_day_cf.setdefault(float(nt.day), set()).add(_clean_md_cf(str(nt.text)))
-        seen_prev_cl: set[str] = set()
-        nov_by_day: list[tuple[float, list[str]]] = []
-        for d_pos_cf, d_cf in enumerate(sorted(by_day_cf.keys())):
-            day_cl: set[str] = set()
-            for clean_t in sorted(by_day_cf[d_cf]):
-                for raw_cl in _split_clauses_smart_colon(clean_t):
+        if use_copy_forward_dedup and _clean_md_cf is not None:
+            # Recency-weighted sequential cross-day copy-forward deduplication (tau = 30.0d, #812/#823):
+            # group strictly by distinct ascending days d_1 < ... < d_L <= 0, isolate novel clauses
+            # on d_l > d_1 absent from all d_r < d_l, and weight each novel day by exp((d_l - d_max_nov)/30)
+            # (bit-identical to unweighted on 2-visit cohorts where w_d == 1.0!).
+            by_day_cf: dict[float, set[str]] = {}
+            for nt in valid_notes:
+                by_day_cf.setdefault(float(nt.day), set()).add(_clean_md_cf(str(nt.text)))
+            seen_prev_cl: set[str] = set()
+            nov_by_day: list[tuple[float, list[str]]] = []
+            for d_pos_cf, d_cf in enumerate(sorted(by_day_cf.keys())):
+                day_cl: set[str] = set()
+                for clean_t in sorted(by_day_cf[d_cf]):
+                    for raw_cl in _split_clauses_smart_colon(clean_t):
+                        norm_cl = " ".join(raw_cl.lower().split())
+                        if norm_cl:
+                            day_cl.add(norm_cl)
+                if d_pos_cf > 0:
+                    day_nov = sorted(day_cl - seen_prev_cl)
+                    if day_nov:
+                        nov_by_day.append((d_cf, day_nov))
+                seen_prev_cl.update(day_cl)
+            if nov_by_day:
+                max_nov_d = nov_by_day[-1][0]
+                for d_cf, day_nov in nov_by_day:
+                    w_d = math.exp(max((d_cf - max_nov_d) / 30.0, -50.0))
+                    day_toks, _, _, _ = tokenize_clinical_scope(
+                        "; ".join(day_nov),
+                        include_prefix_tokens=include_prefix_tokens,
+                        max_pre_scope=max_pre_scope,
+                        max_post_scope=max_post_scope,
+                    )
+                    for tok, cnt in day_toks.items():
+                        if cnt > 0:
+                            novel_late_token_counts[tok] = novel_late_token_counts.get(tok, 0.0) + w_d * float(cnt)
+        else:
+            # Legacy V3.5 base (c8370880): early vs late midpoint clause deduplication
+            early_clauses: set[str] = set()
+            late_clauses: set[str] = set()
+            for nt, is_late_f in zip(valid_notes, note_is_late, strict=True):
+                for raw_cl in _split_clauses_smart_colon(str(nt.text)):
                     norm_cl = " ".join(raw_cl.lower().split())
-                    if norm_cl:
-                        day_cl.add(norm_cl)
-            if d_pos_cf > 0:
-                day_nov = sorted(day_cl - seen_prev_cl)
-                if day_nov:
-                    nov_by_day.append((d_cf, day_nov))
-            seen_prev_cl.update(day_cl)
-        if nov_by_day:
-            max_nov_d = nov_by_day[-1][0]
-            for d_cf, day_nov in nov_by_day:
-                w_d = math.exp(max((d_cf - max_nov_d) / 30.0, -50.0))
-                day_toks, _, _, _ = tokenize_clinical_scope(
-                    "; ".join(day_nov),
+                    if not norm_cl:
+                        continue
+                    if is_late_f:
+                        late_clauses.add(norm_cl)
+                    else:
+                        early_clauses.add(norm_cl)
+            novel_clauses = sorted(late_clauses - early_clauses)
+            if novel_clauses:
+                nov_toks_leg, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(novel_clauses),
                     include_prefix_tokens=include_prefix_tokens,
                     max_pre_scope=max_pre_scope,
                     max_post_scope=max_post_scope,
                 )
-                for tok, cnt in day_toks.items():
-                    if cnt > 0:
-                        novel_late_token_counts[tok] = novel_late_token_counts.get(tok, 0.0) + w_d * float(cnt)
+                novel_late_token_counts = {tok: float(cnt) for tok, cnt in nov_toks_leg.items() if cnt > 0}
     else:
         note_is_late = ()
-        # Within-note midpoint split for single-visit long copy-forward notes (>= 12 clauses;
-        # zero trigger on short single-visit notes!). Exact same-day note-order & burst invariant.
-        uniq_clean_single = sorted({_clean_md_cf(str(nt.text)) for nt in valid_notes})
-        early_cl_single: set[str] = set()
-        late_cl_single: set[str] = set()
-        for clean_t in uniq_clean_single:
-            cl_list = [
-                " ".join(raw_cl.lower().split())
-                for raw_cl in _split_clauses_smart_colon(clean_t)
-                if raw_cl.strip()
-            ]
-            if len(cl_list) >= 12:
-                has_long_intra_span = True
-                m_cl = len(cl_list) // 2
-                early_cl_single.update(cl_list[:m_cl])
-                late_cl_single.update(cl_list[m_cl:])
-        if has_long_intra_span:
-            if early_cl_single:
-                intra_early_token_counts, _, _, _ = tokenize_clinical_scope(
-                    "; ".join(sorted(early_cl_single)),
-                    include_prefix_tokens=include_prefix_tokens,
-                    max_pre_scope=max_pre_scope,
-                    max_post_scope=max_post_scope,
-                )
-            if late_cl_single:
-                intra_late_token_counts, _, _, _ = tokenize_clinical_scope(
-                    "; ".join(sorted(late_cl_single)),
-                    include_prefix_tokens=include_prefix_tokens,
-                    max_pre_scope=max_pre_scope,
-                    max_post_scope=max_post_scope,
-                )
-            nov_single = sorted(late_cl_single - early_cl_single)
-            if nov_single:
-                nov_s_toks, _, _, _ = tokenize_clinical_scope(
-                    "; ".join(nov_single),
-                    include_prefix_tokens=include_prefix_tokens,
-                    max_pre_scope=max_pre_scope,
-                    max_post_scope=max_post_scope,
-                )
-                novel_late_token_counts = {tok: float(cnt) for tok, cnt in nov_s_toks.items() if cnt > 0}
+        if use_copy_forward_dedup and _clean_md_cf is not None:
+            # Within-note midpoint split for single-visit long copy-forward notes (>= 12 clauses;
+            # zero trigger on short single-visit notes!). Exact same-day note-order & burst invariant.
+            uniq_clean_single = sorted({_clean_md_cf(str(nt.text)) for nt in valid_notes})
+            early_cl_single: set[str] = set()
+            late_cl_single: set[str] = set()
+            for clean_t in uniq_clean_single:
+                cl_list = [
+                    " ".join(raw_cl.lower().split())
+                    for raw_cl in _split_clauses_smart_colon(clean_t)
+                    if raw_cl.strip()
+                ]
+                if len(cl_list) >= 12:
+                    has_long_intra_span = True
+                    m_cl = len(cl_list) // 2
+                    early_cl_single.update(cl_list[:m_cl])
+                    late_cl_single.update(cl_list[m_cl:])
+            if has_long_intra_span:
+                if early_cl_single:
+                    intra_early_token_counts, _, _, _ = tokenize_clinical_scope(
+                        "; ".join(sorted(early_cl_single)),
+                        include_prefix_tokens=include_prefix_tokens,
+                        max_pre_scope=max_pre_scope,
+                        max_post_scope=max_post_scope,
+                    )
+                if late_cl_single:
+                    intra_late_token_counts, _, _, _ = tokenize_clinical_scope(
+                        "; ".join(sorted(late_cl_single)),
+                        include_prefix_tokens=include_prefix_tokens,
+                        max_pre_scope=max_pre_scope,
+                        max_post_scope=max_post_scope,
+                    )
+                nov_single = sorted(late_cl_single - early_cl_single)
+                if nov_single:
+                    nov_s_toks, _, _, _ = tokenize_clinical_scope(
+                        "; ".join(nov_single),
+                        include_prefix_tokens=include_prefix_tokens,
+                        max_pre_scope=max_pre_scope,
+                        max_post_scope=max_post_scope,
+                    )
+                    novel_late_token_counts = {tok: float(cnt) for tok, cnt in nov_s_toks.items() if cnt > 0}
 
     return _ParsedPatientV2(
         ts_val_stats=ts_val_stats,
@@ -3779,6 +3813,7 @@ class MultimodalLongitudinalFeaturizerV2:
         embed_sem_mean_dim: int = 24,
         embed_sem_rec_dim: int = 12,
         embed_drift_svd_dim: int = 16,
+        use_copy_forward_dedup: bool = False,
     ) -> None:
         if len(recency_taus) != 2 or recency_taus[0] <= 0 or recency_taus[1] <= 0:
             raise ValueError(f"recency_taus must be a 2-tuple of positive floats, got {recency_taus}")
@@ -3816,6 +3851,7 @@ class MultimodalLongitudinalFeaturizerV2:
         self.embed_sem_mean_dim = max(0, int(embed_sem_mean_dim))
         self.embed_sem_rec_dim = max(0, int(embed_sem_rec_dim))
         self.embed_drift_svd_dim = max(0, int(embed_drift_svd_dim))
+        self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
 
         self._fitted: bool = False
         self._reset_state()
@@ -3968,6 +4004,7 @@ class MultimodalLongitudinalFeaturizerV2:
             embed_sem_mean_dim=self.embed_sem_mean_dim,
             embed_sem_rec_dim=self.embed_sem_rec_dim,
             embed_drift_svd_dim=self.embed_drift_svd_dim,
+            use_copy_forward_dedup=self.use_copy_forward_dedup,
         )
 
     def _parse_histories(self, histories: Sequence[Any]) -> tuple[_ParsedPatientV2, ...]:
@@ -3978,6 +4015,7 @@ class MultimodalLongitudinalFeaturizerV2:
                 include_prefix_tokens=self.include_prefix_tokens,
                 max_pre_scope=self.max_pre_scope,
                 max_post_scope=self.max_post_scope,
+                use_copy_forward_dedup=self.use_copy_forward_dedup,
             )
             for h in histories
         )
@@ -4058,6 +4096,7 @@ class MultimodalLongitudinalFeaturizerV2:
             neural_cache=neural_cache,
             _histories_ctx_ref=study.histories_ctx,
             _histories_q_ref=study.histories_q,
+            use_copy_forward_dedup=self.use_copy_forward_dedup,
         )
 
     # ------------------------------------------------------------------
@@ -5347,6 +5386,7 @@ class MultimodalLongitudinalFeaturizerV2:
             max_pre_scope=self.max_pre_scope,
             max_post_scope=self.max_post_scope,
             embedder_token=self._embedder_cache_token(),
+            use_copy_forward_dedup=self.use_copy_forward_dedup,
         ):
             return cache
         return None

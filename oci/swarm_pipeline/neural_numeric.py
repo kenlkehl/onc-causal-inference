@@ -77,9 +77,12 @@ HTR_NUMBER_MAX_VALUE = 1e12
 _MAX_UNCOMMA_INT = 1_000_000.0  # 7+ contiguous digits without commas/units -> MRN/ID
 _UNARY_MINUS_PREV_CHARS = frozenset(" \t(:=<>[,;")
 
-# General clause splitter (preserves decimal points and comma-grouped thousands;
-# splits sentence-ending periods even after dates/numbers like "... on 2024-04-17. Next").
-_CLAUSE_SPLIT_RE = re.compile(r"(?:\n+|;\s+|\.(?:\s+|$)|(?:\s+-\s+))")
+# General clause splitters (preserves decimal points and comma-grouped thousands).
+# Legacy V3.5 base (c8370880) guards periods after digits; R9 opt-in splits sentence-ending
+# periods even after dates/numbers like "... on 2024-04-17. Next".
+_CLAUSE_SPLIT_RE_BASE = re.compile(r"(?:\n+|;\s+|(?<!\d)\.(?:\s+|$)|(?:\s+-\s+))")
+_CLAUSE_SPLIT_RE_R9 = re.compile(r"(?:\n+|;\s+|\.(?:\s+|$)|(?:\s+-\s+))")
+_CLAUSE_SPLIT_RE = _CLAUSE_SPLIT_RE_BASE
 # NOTE: Do NOT strip leading ASCII '-' when immediately preceding a digit/dot ("-3.5 kg").
 _CLAUSE_STRIP_CHARS_NO_MINUS = " \t\r\n*\u2022:|#`"
 _WS_RE = re.compile(r"\s+")
@@ -177,6 +180,32 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*mol\s*/\s*L\b{_NO_TRAIL_DIV}", re.I), "molar_conc", 1e3, "mmol/L"),
     # Pressure -> canonical "mmHg"
     (re.compile(rf"^\s*mm\s*Hg\b{_NO_TRAIL_DIV}", re.I), "pressure", 1.0, "mmHg"),
+    # Rate -> canonical "/min"
+    (re.compile(rf"^\s*(?:bpm|beats\s*/\s*min|breaths\s*/\s*min|/\s*min)\b{_NO_TRAIL_DIV}", re.I), "rate_min", 1.0, "/min"),
+    # Percent -> canonical "%"
+    (re.compile(rf"^\s*(?:%|percent\b|pct\b){_NO_TRAIL_DIV}", re.I), "percent", 1.0, "%"),
+    # Length -> canonical "cm" (whole-unit guard blocks cm2, mm^2, mm/hr, etc.)
+    (re.compile(rf"^\s*mm\b{_NO_TRAIL_LEN}", re.I), "length", 0.1, "cm"),
+    (re.compile(rf"^\s*cm\b{_NO_TRAIL_LEN}", re.I), "length", 1.0, "cm"),
+    (re.compile(rf"^\s*m\b{_NO_TRAIL_LEN}"), "length", 100.0, "cm"),
+    # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard blocks mg/kg/day)
+    (re.compile(rf"^\s*kg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
+    (re.compile(rf"^\s*lbs?\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
+    (re.compile(rf"^\s*(?:[gG][mM]|g)\b{_NO_TRAIL_DIV}"), "mass", 1.0, "g"),
+    (re.compile(rf"^\s*mg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-3, "g"),
+    (re.compile(rf"^\s*(?:ug|mcg|\u00b5g|\u03bcg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-6, "g"),
+    (re.compile(rf"^\s*ng\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-9, "g"),
+    (re.compile(rf"^\s*pg\b{_NO_TRAIL_DIV}", re.I), "mass", 1e-12, "g"),
+    # Volume -> canonical "mL"
+    (re.compile(rf"^\s*(?:uL|mcL|\u00b5L|\u03bcL)\b{_NO_TRAIL_DIV}", re.I), "volume", 1e-3, "mL"),
+    (re.compile(rf"^\s*(?:mL|ml|cc)\b{_NO_TRAIL_DIV}", re.I), "volume", 1.0, "mL"),
+    (re.compile(rf"^\s*dL\b{_NO_TRAIL_DIV}", re.I), "volume", 100.0, "mL"),
+    (re.compile(rf"^\s*(?:L|liters?)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
+)
+
+# Round 9 opt-in extended SI units (compound flow/rate/area/dose + spelled-out SI units + Gy).
+_UNIT_SPECS_R9: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
+    *_UNIT_SPECS[:19],
     # Compound physical flow/rate/area/dose units (checked BEFORE simple volume/mass units)
     (re.compile(rf"^\s*mL\s*/\s*min\s*/\s*1\.73\s*m(?:\^?2|\u00b2)\b{_NO_TRAIL_DIV}", re.I), "vol_rate_bsa", 1.0, "mL/min/1.73m2"),
     (re.compile(rf"^\s*mL\s*/\s*min\b{_NO_TRAIL_DIV}", re.I), "vol_rate", 1.0, "mL/min"),
@@ -189,12 +218,12 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*(?:bpm|beats\s*(?:/|per)\s*min(?:ute)?|breaths\s*(?:/|per)\s*min(?:ute)?|/\s*min)\b{_NO_TRAIL_DIV}", re.I), "rate_min", 1.0, "/min"),
     # Percent -> canonical "%"
     (re.compile(rf"^\s*(?:%|percent\b|pct\b){_NO_TRAIL_DIV}", re.I), "percent", 1.0, "%"),
-    # Length -> canonical "cm" (whole-unit guard blocks cm2, mm^2, mm/hr, etc.)
+    # Length -> canonical "cm"
     (re.compile(rf"^\s*(?:millimet(?:er|re)s?|mm)\b{_NO_TRAIL_LEN}", re.I), "length", 0.1, "cm"),
     (re.compile(rf"^\s*(?:centimet(?:er|re)s?|cm)\b{_NO_TRAIL_LEN}", re.I), "length", 1.0, "cm"),
     (re.compile(rf"^\s*met(?:er|re)s?\b{_NO_TRAIL_LEN}", re.I), "length", 100.0, "cm"),
     (re.compile(rf"^\s*m\b{_NO_TRAIL_LEN}"), "length", 100.0, "cm"),
-    # Mass -> canonical "g" (checked AFTER g/dL, mg/mL, mg/dL, etc.; whole-unit guard blocks mg/kg/day)
+    # Mass -> canonical "g"
     (re.compile(rf"^\s*(?:kilograms?|kg)\b{_NO_TRAIL_DIV}", re.I), "mass", 1e3, "g"),
     (re.compile(rf"^\s*(?:pounds?|lbs?)\b{_NO_TRAIL_DIV}", re.I), "mass", 453.59237, "g"),
     (re.compile(rf"^\s*grams?\b{_NO_TRAIL_DIV}", re.I), "mass", 1.0, "g"),
@@ -303,7 +332,9 @@ def compute_tokenizer_sha256(model_path: str | Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _parse_trailing_unit(raw: str, pos: int) -> tuple[int, str, float, str]:
+def _parse_trailing_unit(
+    raw: str, pos: int, *, extended_units: bool = False
+) -> tuple[int, str, float, str]:
     """Parse optional immediately following scientific multiplier + physical SI unit.
 
     Returns ``(end_pos, unit_family, multiplier_to_canonical, canonical_unit_str)``.
@@ -334,7 +365,8 @@ def _parse_trailing_unit(raw: str, pos: int) -> tuple[int, str, float, str]:
             return pos + m_sci.end(), "overflow", float("nan"), ""
         return pos + m_sci.end(), "count_per_vol", float(mult), "/uL"
 
-    for pat, fam, mult, canon in _UNIT_SPECS:
+    specs = _UNIT_SPECS_R9 if extended_units else _UNIT_SPECS
+    for pat, fam, mult, canon in specs:
         m_u = pat.match(tail)
         if m_u is not None:
             return pos + m_u.end(), fam, float(mult), canon
@@ -376,7 +408,9 @@ _DATE_KV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _excluded_spans(text: str) -> list[tuple[int, int]]:
+def _excluded_spans(
+    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for pat in (
         _DAY_MARKER_RE,
@@ -396,19 +430,20 @@ def _excluded_spans(text: str) -> list[tuple[int, int]]:
     for m in _SHORT_MD_DATE_RE.finditer(text):
         mo, dy = int(m.group(1)), int(m.group(2))
         if dy <= _MONTH_MAX_DAYS[mo]:
-            _, u_fam, _, _ = _parse_trailing_unit(text, m.end())
+            _, u_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
             if u_fam == "unknown":
-                # Purely syntactic key-value ratio guard (zero clinical keywords):
-                # explicit ": " or "= " immediately preceding a non-zero-padded ratio
-                # (e.g. "rating: 7/10", "score = 4/5") without a date-metadata key is
-                # a numeric ratio rather than a short calendar date ("f/u 3/20", "n/v 3/10").
-                prefix = text[: m.start()].rstrip()
                 is_kv_ratio = False
-                if prefix and prefix[-1] in (":", "=") and not m.group(1).startswith("0"):
-                    head_m = re.search(r"([A-Za-z][A-Za-z0-9_-]*)\s*$", prefix[:-1])
-                    head_tok = head_m.group(1).lower() if head_m is not None else ""
-                    if head_tok and head_tok not in _DATE_KV_KEYS:
-                        is_kv_ratio = True
+                if allow_kv_ratios:
+                    # Purely syntactic key-value ratio guard (zero clinical keywords):
+                    # explicit ": " or "= " immediately preceding a non-zero-padded ratio
+                    # (e.g. "rating: 7/10", "score = 4/5") without a date-metadata key is
+                    # a numeric ratio rather than a short calendar date ("f/u 3/20", "n/v 3/10").
+                    prefix = text[: m.start()].rstrip()
+                    if prefix and prefix[-1] in (":", "=") and not m.group(1).startswith("0"):
+                        head_m = re.search(r"([A-Za-z][A-Za-z0-9_-]*)\s*$", prefix[:-1])
+                        head_tok = head_m.group(1).lower() if head_m is not None else ""
+                        if head_tok and head_tok not in _DATE_KV_KEYS:
+                            is_kv_ratio = True
                 if not is_kv_ratio:
                     spans.append((m.start(), m.end()))
     m_bul = _LIST_BULLET_RE.match(text)
@@ -467,7 +502,9 @@ def _looks_like_date_tuple(raw_vals: Sequence[str]) -> bool:
     return False
 
 
-def _expand_parallel_slash_pairs(text: str) -> str:
+def _expand_parallel_slash_pairs(
+    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+) -> str:
     """Expand unambiguous parallel slash lists ('L1/L2 v1/v2 <unit>' -> 'L1 v1 <unit>, L2 v2 <unit>').
 
     Strictly syntactic (ZERO hardcoded clinical/lab names):
@@ -478,7 +515,7 @@ def _expand_parallel_slash_pairs(text: str) -> str:
     """
     if not text or "/" not in text:
         return text
-    blocked = _excluded_spans(text)
+    blocked = _excluded_spans(text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
     out_parts: list[str] = []
     cursor = 0
     changed = False
@@ -503,7 +540,7 @@ def _expand_parallel_slash_pairs(text: str) -> str:
         if any(lb in _UNIT_LIKE_SLASH_DENOMS for lb in low_labels[1:]):
             continue
         # Check optional shared trailing physical unit right after the last value
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
         has_unit = unit_fam not in ("unknown", "overflow")
         raw_unit_str = text[m.end() : unit_end].strip() if has_unit else ""
         # Require affirmative measurement evidence: physical unit OR explicit ':'/'=' with non-date values
@@ -551,7 +588,9 @@ _SLASH_NUMERIC_PAIR_RE = re.compile(
 )
 
 
-def _propagate_slash_numeric_trailing_unit(text: str) -> str:
+def _propagate_slash_numeric_trailing_unit(
+    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+) -> str:
     """Propagate a recognized trailing SI unit across a paired numeric slash ('120/80 mmHg').
 
     Strictly syntactic (ZERO clinical lexicon): protects excluded date/ID/range spans on the
@@ -560,7 +599,7 @@ def _propagate_slash_numeric_trailing_unit(text: str) -> str:
     """
     if not text or "/" not in text:
         return text
-    blocked = _excluded_spans(text)
+    blocked = _excluded_spans(text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
     out_parts: list[str] = []
     cursor = 0
     changed = False
@@ -569,7 +608,7 @@ def _propagate_slash_numeric_trailing_unit(text: str) -> str:
             continue
         if _overlaps_any(m.start(), m.end(), blocked):
             continue
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
         if unit_fam in ("unknown", "overflow"):
             continue
         raw_unit = text[m.end() : unit_end].strip()
@@ -585,7 +624,9 @@ def _propagate_slash_numeric_trailing_unit(text: str) -> str:
     return "".join(out_parts)
 
 
-def _propagate_shared_head_trailing_unit(text: str) -> str:
+def _propagate_shared_head_trailing_unit(
+    text: str, *, extended_units: bool = False
+) -> str:
     """Propagate a trailing physical unit across parallel phrases sharing the same head noun.
 
     Example: ``'left lesion 20, right lesion 25 mm'`` -> ``'left lesion 20 mm, right lesion 25 mm'``.
@@ -601,7 +642,7 @@ def _propagate_shared_head_trailing_unit(text: str) -> str:
     for m in _SHARED_HEAD_UNIT_LIST_RE.finditer(text):
         if m.start() < cursor:
             continue
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end())
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
         if unit_fam in ("unknown", "overflow"):
             continue
         raw_unit = text[m.end() : unit_end].strip()
@@ -632,11 +673,13 @@ def _detect_preceding_comparator(raw: str, pos: int) -> tuple[str, int]:
     return "=", pos
 
 
-def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
+def _find_clause_span_mentions(
+    raw: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+) -> list[_ParsedSpanMention]:
     """Find all valid numeric measurement spans in ``raw`` (after Unicode-minus normalization)."""
     if not raw or HTR_NUMBER_PATTERN.search(raw) is None:
         return []
-    blocked = _excluded_spans(raw)
+    blocked = _excluded_spans(raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
     kept: list[_ParsedSpanMention] = []
     consumed_until = 0
 
@@ -648,7 +691,9 @@ def _find_clause_span_mentions(raw: str) -> list[_ParsedSpanMention]:
         if _overlaps_any(ms, me, blocked):
             continue
         tok = m.group(0)
-        unit_end, unit_fam, unit_mult, canon_unit = _parse_trailing_unit(raw, me)
+        unit_end, unit_fam, unit_mult, canon_unit = _parse_trailing_unit(
+            raw, me, extended_units=extended_units
+        )
         if unit_fam == "overflow":
             consumed_until = unit_end
             continue
@@ -720,18 +765,29 @@ def _extract_masked_clause_mentions_full(
     clause: str,
     *,
     mask_token: str = "[MASK]",
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
 ) -> tuple[str, tuple[float, ...], tuple[str, ...], tuple[str, ...]]:
     """Extract canonicalized numeric measurements, unit families, and typed comparators."""
     raw = _propagate_slash_numeric_trailing_unit(
         _propagate_shared_head_trailing_unit(
-            _expand_parallel_slash_pairs(str(clause or "").replace("\u2212", "-"))
-        )
+            _expand_parallel_slash_pairs(
+                str(clause or "").replace("\u2212", "-"),
+                extended_units=extended_units,
+                allow_kv_ratios=allow_kv_ratios,
+            ),
+            extended_units=extended_units,
+        ),
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
     )
     if not raw:
         return "", (), (), ()
     if mask_token and mask_token in raw:
         raw = raw.replace(mask_token, " ")
-    kept = _find_clause_span_mentions(raw)
+    kept = _find_clause_span_mentions(
+        raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+    )
     if not kept:
         return raw, (), (), ()
 
@@ -761,7 +817,9 @@ def extract_masked_clause_mentions(
     return masked, vals
 
 
-def canonicalize_note_units_text(text: str) -> str:
+def canonicalize_note_units_text(
+    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+) -> str:
     """Row-independent SI physical unit canonicalization of raw clinical text (ZERO lab names).
 
     Replaces recognized ``<number><SI unit>`` spans (e.g. ``135 K/uL``, ``135 x10^3/uL``,
@@ -773,12 +831,21 @@ def canonicalize_note_units_text(text: str) -> str:
         return ""
     raw = _propagate_slash_numeric_trailing_unit(
         _propagate_shared_head_trailing_unit(
-            _expand_parallel_slash_pairs(str(text).replace("\u2212", "-"))
-        )
+            _expand_parallel_slash_pairs(
+                str(text).replace("\u2212", "-"),
+                extended_units=extended_units,
+                allow_kv_ratios=allow_kv_ratios,
+            ),
+            extended_units=extended_units,
+        ),
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
     )
     if HTR_NUMBER_PATTERN.search(raw) is None:
         return raw
-    kept = _find_clause_span_mentions(raw)
+    kept = _find_clause_span_mentions(
+        raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+    )
     if not kept:
         return raw
     parts: list[str] = []
@@ -799,7 +866,12 @@ def canonicalize_note_units_text(text: str) -> str:
     return "".join(parts)
 
 
-def canonicalize_study_notes_units(study: FactualStudy) -> FactualStudy:
+def canonicalize_study_notes_units(
+    study: FactualStudy,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+) -> FactualStudy:
     """Return a shallow FactualStudy copy with SI physical units canonicalized per note independently."""
     if study.histories_ctx is None and study.histories_q is None:
         return study
@@ -816,7 +888,9 @@ def canonicalize_study_notes_units(study: FactualStudy) -> FactualStudy:
                 PatientNote(
                     day=nt.day,
                     note_type=nt.note_type,
-                    text=canonicalize_note_units_text(nt.text),
+                    text=canonicalize_note_units_text(
+                        nt.text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+                    ),
                 )
                 for nt in h.notes
             )
@@ -891,18 +965,28 @@ def parse_patient_numeric_mentions(
     *,
     mask_token: str = "[MASK]",
     strip_markdown: bool = True,
-    max_mentions_per_patient: int = 2048,
+    max_mentions_per_patient: int | None = None,
     max_window_words: int = 44,
+    use_copy_forward_dedup: bool = False,
+    use_paraphrase_numkm: bool = False,
 ) -> list[RawPatientMention]:
     """Strictly row-independent & note-order-invariant parsing of one PatientHistory.
 
-    Filters strictly to pre-index notes (``day <= 0``), deduplicates exact same-day copies,
-    strips contiguous verbatim cross-visit carried-forward blocks from later visits (keeping
-    Visit 1 and short non-copy-forward notes intact), attaches within-note relative clause
-    position on long notes (>= 12 clauses), and returns canonical SI mentions.
+    Filters strictly to pre-index notes (``day <= 0``). When ``use_copy_forward_dedup`` or
+    ``use_paraphrase_numkm`` are False (legacy V3.5 base), matches ``c8370880`` bit-for-bit.
+    When enabled, deduplicates exact same-day copies, strips contiguous verbatim cross-visit
+    carried-forward blocks from later visits, tracks within-note relative clause position on
+    long notes (>= 12 clauses), and enables extended SI unit/date-boundary parsing.
     """
     if history is None:
         return []
+    r9_cf = bool(use_copy_forward_dedup)
+    r9_syntax = bool(use_copy_forward_dedup or use_paraphrase_numkm)
+    cap_m = (
+        int(max_mentions_per_patient)
+        if max_mentions_per_patient is not None
+        else (2048 if r9_syntax else 512)
+    )
     raw_notes = getattr(history, "notes", None) or ()
     seen_dt: set[tuple[float, str]] = set()
     norm_notes: list[tuple[float, str]] = []
@@ -920,44 +1004,58 @@ def parse_patient_numeric_mentions(
         if not math.isfinite(day) or day > 0.0:
             continue
         txt = _clean_markdown_text(txt_raw) if strip_markdown else txt_raw.strip()
-        if txt and (day, txt) not in seen_dt:
-            seen_dt.add((day, txt))
+        if not txt:
+            continue
+        if r9_cf:
+            if (day, txt) not in seen_dt:
+                seen_dt.add((day, txt))
+                norm_notes.append((day, txt))
+        else:
             norm_notes.append((day, txt))
 
     if not norm_notes:
         return []
 
-    from .neural_text import strip_copy_forward_blocks_for_numeric
+    if r9_cf:
+        from .neural_text import strip_copy_forward_blocks_for_numeric
 
-    norm_notes = strip_copy_forward_blocks_for_numeric(
-        norm_notes, strip_markdown=strip_markdown
-    )
-    if not norm_notes:
-        return []
+        norm_notes = strip_copy_forward_blocks_for_numeric(
+            norm_notes, strip_markdown=strip_markdown
+        )
+        if not norm_notes:
+            return []
+    else:
+        norm_notes.sort(key=lambda item: (item[0], item[1]))
 
     days = [d for d, _ in norm_notes]
     min_d, max_d = min(days), max(days)
     day_span = max_d - min_d
+    clause_re = _CLAUSE_SPLIT_RE_R9 if r9_syntax else _CLAUSE_SPLIT_RE_BASE
 
     out: list[RawPatientMention] = []
-    for day, txt in norm_notes:
-        base_note_pos = float((day - min_d) / day_span) if day_span > 1e-9 else 1.0
+    for n_idx, (day, txt) in enumerate(norm_notes):
+        if day_span > 1e-9:
+            base_note_pos = float((day - min_d) / day_span)
+        elif (not r9_cf) and len(norm_notes) > 1:
+            base_note_pos = float(n_idx) / float(len(norm_notes) - 1)
+        else:
+            base_note_pos = 1.0
         cleaned_txt = _DAY_MARKER_RE.sub(" ", txt)
-        pieces = _CLAUSE_SPLIT_RE.split(cleaned_txt)
+        pieces = clause_re.split(cleaned_txt)
         n_pieces = len(pieces)
-        is_long_note = n_pieces >= 12
+        is_long_note = r9_cf and (n_pieces >= 12)
         for p_idx, piece in enumerate(pieces):
             clause = _strip_clause_preserving_leading_minus(piece)
             if len(clause) < 3 or not any(ch.isalpha() for ch in clause) or not any(ch.isdigit() for ch in clause):
                 continue
             masked, vals, fams, cmps = _extract_masked_clause_mentions_full(
-                clause, mask_token=mask_token
+                clause,
+                mask_token=mask_token,
+                extended_units=r9_syntax,
+                allow_kv_ratios=r9_syntax,
             )
             if not vals:
                 continue
-            # On long notes (>= 12 clauses), track within-note relative clause position r_in in [0, 1]
-            # so later interval updates supersede earlier carried-forward readings inside the same note;
-            # on short notes (< 12 clauses), preserve exact day-based base_note_pos.
             clause_pos = (
                 float(p_idx) / float(max(n_pieces - 1, 1)) if is_long_note else base_note_pos
             )
@@ -976,9 +1074,11 @@ def parse_patient_numeric_mentions(
                         comparator=cmp_op,
                     )
                 )
-    if len(out) > max_mentions_per_patient:
+                if (not r9_syntax) and len(out) >= cap_m:
+                    return out
+    if r9_syntax and len(out) > cap_m:
         # Retain newest mentions rather than truncating the tail of long records
-        out = out[-max_mentions_per_patient:]
+        out = out[-cap_m:]
     return out
 
 
@@ -1112,6 +1212,8 @@ class NeuralNumericMentionEncoder:
         slot_mode: Literal["auto", "hidden", "splade_local"] = "auto",
         encode_fn: Callable[[Sequence[str]], Sequence[np.ndarray]] | None = None,
         encode_fn_id: str | None = None,
+        use_copy_forward_dedup: bool = False,
+        use_paraphrase_numkm: bool = False,
     ) -> None:
         self.model_name_or_path = (
             DEFAULT_CLINICAL_ENCODER_PATH
@@ -1131,6 +1233,8 @@ class NeuralNumericMentionEncoder:
         self.mask_token = str(mask_token)
         self.cpu_auto_template_budget = max(0, int(cpu_auto_template_budget))
         self.use_global_cache = bool(use_global_cache)
+        self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
+        self.use_paraphrase_numkm = bool(use_paraphrase_numkm)
         self._encode_fn = encode_fn
         self._encode_fn_id = encode_fn_id or (
             f"custom:{id(encode_fn)}" if encode_fn is not None else None
@@ -1904,7 +2008,11 @@ class NeuralNumericMentionEncoder:
 
         ctx_parsed = [
             parse_patient_numeric_mentions(
-                h, mask_token=self.mask_token, strip_markdown=self.strip_markdown
+                h,
+                mask_token=self.mask_token,
+                strip_markdown=self.strip_markdown,
+                use_copy_forward_dedup=self.use_copy_forward_dedup,
+                use_paraphrase_numkm=self.use_paraphrase_numkm,
             )
             for h in hist_ctx
         ]
@@ -1923,7 +2031,11 @@ class NeuralNumericMentionEncoder:
         q_parsed = (
             [
                 parse_patient_numeric_mentions(
-                    h, mask_token=self.mask_token, strip_markdown=self.strip_markdown
+                    h,
+                    mask_token=self.mask_token,
+                    strip_markdown=self.strip_markdown,
+                    use_copy_forward_dedup=self.use_copy_forward_dedup,
+                    use_paraphrase_numkm=self.use_paraphrase_numkm,
                 )
                 for h in hist_q
             ]
@@ -2317,6 +2429,7 @@ def _route_and_collect_mentions(
     *,
     sim_threshold: float,
     use_vmf_bipartite: bool = False,
+    use_copy_forward_dedup: bool = False,
 ) -> _ClusterRawAggregation:
     """Independently route each mention to its best COMPATIBLE fixed tr centroid (unit + scale veto).
 
@@ -2347,8 +2460,21 @@ def _route_and_collect_mentions(
                 unit_ok[aid, ci] = True
     sims_u_masked = np.where(unit_ok, sims_u, -2.0)
 
-    # Precompute per-cluster routing scale tolerance (allows broad biological tails, blocks cross-scale)
-    scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
+    # Precompute per-cluster routing scale tolerance: keep tight 2.8/3*IQR for unitless
+    # "unknown" clusters, while relaxing known physical SI unit families under vMF bipartite
+    # routing so wide-dynamic-range quantities (e.g., 100x-1000x tails) stay routed.
+    if use_vmf_bipartite:
+        scale_tols = np.asarray(
+            [
+                max(7.5, 4.0 * float(tcent.slog_iqrs[ci]))
+                if tcent.unit_families[ci] != "unknown"
+                else max(2.8, 3.0 * float(tcent.slog_iqrs[ci]))
+                for ci in range(k)
+            ],
+            dtype=np.float64,
+        )
+    else:
+        scale_tols = np.maximum(2.8, 3.0 * tcent.slog_iqrs)
 
     cell_day_hits: dict[tuple[int, int], dict[float, list[tuple[float, float, float]]]] = {}
     if use_vmf_bipartite and tcent.is_tight is not None and tcent.priors is not None and len(tcent.is_tight) == k:
@@ -2444,7 +2570,7 @@ def _route_and_collect_mentions(
         day_entries: list[tuple[float, float, float, float]] = []
         for nd in sorted(dmap.keys()):
             hits = dmap[nd]
-            if len(hits) >= 2:
+            if (use_copy_forward_dedup or use_vmf_bipartite) and len(hits) >= 2:
                 pos_vals = [npos for _, npos, _ in hits]
                 max_p, min_p = max(pos_vals), min(pos_vals)
                 # On long notes with separated early vs late same-cluster readings (gap >= 0.20),
@@ -2691,6 +2817,7 @@ def fit_transform_fold_num_km(
     seed_stop_sim: float | None = None,
     merge_sim: float | None = None,
     use_paraphrase_numkm: bool = False,
+    use_copy_forward_dedup: bool = False,
 ) -> FoldNumKMResult:
     """Fit typed NumKM STRICTLY on ``tr_idx`` and project ``tr``, ``va``, and ``q`` independently.
 
@@ -2969,7 +3096,13 @@ def fit_transform_fold_num_km(
                     fj = fam_groups[gj]
                     if not _units_compatible(fi, fj):
                         continue
-                    if not _scales_compatible(med_groups[gi], iqr_groups[gi], med_groups[gj], iqr_groups[gj], min_tol=1.5, iqr_mult=1.5):
+                    known_both = (fi != "unknown") and (fj != "unknown")
+                    s_min_tol = 4.5 if known_both else 1.5
+                    s_iqr_mult = 2.5 if known_both else 1.5
+                    if not _scales_compatible(
+                        med_groups[gi], iqr_groups[gi], med_groups[gj], iqr_groups[gj],
+                        min_tol=s_min_tol, iqr_mult=s_iqr_mult,
+                    ):
                         continue
                     if any((min(a, b), max(a, b)) in cannot_merge_pairs for a in mi for b in mj):
                         continue
@@ -2979,7 +3112,6 @@ def fit_transform_fold_num_km(
                     vj_r /= max(float(np.linalg.norm(vj_r)), 1e-12)
                     sim_c = float(vi_c @ vj_c)
                     sim_r = float(vi_r @ vj_r)
-                    known_both = (fi != "unknown") and (fj != "unknown")
                     if known_both:
                         max_mem_c = max(float(pool_dense_c[a] @ pool_dense_c[b]) for a in mi for b in mj)
                         pco = sum(pat_co_pairs.get((min(a, b), max(a, b)), 0) for a in mi for b in mj)
@@ -3033,7 +3165,13 @@ def fit_transform_fold_num_km(
                 c_embs_list.append(vc)
                 cnt_k = float(np.sum(pool_raw_counts[mi]))
                 msim_k = float(np.sum(pool_raw_counts[mi] * (pool_dense_c[mi] @ vc)) / max(cnt_k, 1.0))
-                c_tight_list.append(bool(len(mi) == 1 and msim_k > 0.98))
+                # Gate tight boilerplate shield on near-zero tr value spread so varying
+                # single-template clinical concepts still transfer to novel query paraphrases.
+                is_const_tr = False
+                if len(mi) == 1 and msim_k > 0.98:
+                    raw_v_mi = list(pd_vals.get(mi[0], {}).values())
+                    is_const_tr = bool(len(raw_v_mi) >= 2 and float(np.std(raw_v_mi)) <= 1e-9)
+                c_tight_list.append(bool(len(mi) == 1 and msim_k > 0.98 and is_const_tr))
                 c_prior_list.append(cnt_k / tot_cnt)
             tcent = _TypedCentroidSet(
                 embs=np.ascontiguousarray(np.stack(c_embs_list, axis=0), dtype=np.float64),
@@ -3069,8 +3207,13 @@ def fit_transform_fold_num_km(
         return empty
 
     # Route tr mentions strictly to typed tr centroids; filter sparse & constant clusters on tr ONLY
+    use_cf_route = bool(use_copy_forward_dedup or use_paraphrase_numkm)
     agg_tr = _route_and_collect_mentions(
-        tr_set, tcent, sim_threshold=eff_sim_threshold, use_vmf_bipartite=use_para_routing
+        tr_set,
+        tcent,
+        sim_threshold=eff_sim_threshold,
+        use_vmf_bipartite=use_para_routing,
+        use_copy_forward_dedup=use_cf_route,
     )
     min_patients = min(8, max(3, int(0.03 * n_tr)))
     min_multi_patients = max(8, int(0.05 * n_tr))
@@ -3148,10 +3291,18 @@ def fit_transform_fold_num_km(
 
     # Route va & q mentions independently against frozen typed tr centroids
     agg_va = _route_and_collect_mentions(
-        va_set, tcent, sim_threshold=eff_sim_threshold, use_vmf_bipartite=use_para_routing
+        va_set,
+        tcent,
+        sim_threshold=eff_sim_threshold,
+        use_vmf_bipartite=use_para_routing,
+        use_copy_forward_dedup=use_cf_route,
     )
     agg_q = _route_and_collect_mentions(
-        q_mentions_routed, tcent, sim_threshold=eff_sim_threshold, use_vmf_bipartite=use_para_routing
+        q_mentions_routed,
+        tcent,
+        sim_threshold=eff_sim_threshold,
+        use_vmf_bipartite=use_para_routing,
+        use_copy_forward_dedup=use_cf_route,
     )
 
     V_tr, C_tr = _extract_split_matrices(
