@@ -15162,6 +15162,7 @@ class _OutsideInCausalPipelineBase:
                     lexical_num_tr=bf_tr.blocks.get("text_numeric"),
                     enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                     preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                    use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                 )
                 bf_tr, bf_va, bf_q = _attach_fold_num_km_to_bundles(
                     bf_tr, bf_va, bf_q, fn_res, include_cadence=(not excl_cad)
@@ -16579,6 +16580,7 @@ class _OutsideInCausalPipelineBase:
                         lexical_num_tr=bf_d.blocks.get("text_numeric"),
                         enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                        use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                     )
                     bf_d, _, _ = _attach_fold_num_km_to_bundles(
                         bf_d, bf_d.slice_rows(all_idx_f[:1]), bf_d_q,
@@ -17153,6 +17155,7 @@ class _OutsideInCausalPipelineBase:
                         lexical_num_tr=bf_diag.blocks.get("text_numeric"),
                         enable_anisotropy_centering=bool(getattr(self, "num_km_enable_anisotropy_centering", True)),
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
+                        use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                     )
                     bf_diag, _, _ = _attach_fold_num_km_to_bundles(
                         bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
@@ -18003,6 +18006,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_modality_presence: bool = False,
         use_long_note_pos_pooling: bool = False,
         use_copy_forward_dedup: bool = False,
+        use_paraphrase_numkm: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -18021,6 +18025,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_modality_presence = bool(use_modality_presence)
         self.use_long_note_pos_pooling = bool(use_long_note_pos_pooling)
         self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
+        self.use_paraphrase_numkm = bool(use_paraphrase_numkm)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -18102,6 +18107,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_wide_screen": True,
             "use_long_note_pos_pooling": True,
             "use_copy_forward_dedup": True,
+            "use_paraphrase_numkm": True,
             "note_max_chunks_per_note": 20,
             "use_feasibility_gates": True,
             "use_stratified_bounds": True,

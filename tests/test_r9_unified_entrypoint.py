@@ -163,6 +163,7 @@ def test_round9_unified_entrypoint_flags_and_legacy_base_untouched() -> None:
     assert base.use_wide_screen is False
     assert base.use_long_note_pos_pooling is False
     assert base.use_copy_forward_dedup is False
+    assert base.use_paraphrase_numkm is False
     assert base.use_feasibility_gates is False
     assert base.use_stratified_bounds is False
     assert base.use_joint_support is False
@@ -177,6 +178,7 @@ def test_round9_unified_entrypoint_flags_and_legacy_base_untouched() -> None:
     assert r9.use_wide_screen is True
     assert r9.use_long_note_pos_pooling is True
     assert r9.use_copy_forward_dedup is True
+    assert r9.use_paraphrase_numkm is True
     assert r9.note_max_chunks_per_note == 20
     assert r9.use_feasibility_gates is True
     assert r9.use_stratified_bounds is True
