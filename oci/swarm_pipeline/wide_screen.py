@@ -44,15 +44,96 @@ def _pilot(
     return a - expit(x @ b[1:] + b[0]), r
 
 
+def _rmst_bj_and_censor_martingale(
+    t_raw: np.ndarray, ev_raw: np.ndarray, a: np.ndarray, horizon: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bounded arm-KM Buckley-James RMST imputation + censoring-martingale residual on training rows.
+
+    Strictly truncates at ``t_i = min(T_i, H) / H`` with ``ev_i = 0`` at ``t_i >= 1 - 1e-12``
+    for exact post-horizon and horizon-scale invariance, clamps remaining restricted survival
+    time to ``[0, 1 - t_i]``, and operates identically within arm 0 and arm 1 for exact
+    ``A <-> 1 - A`` swap symmetry.
+    """
+    h = float(horizon)
+    if not math.isfinite(h) or h <= 0.0:
+        raise ValueError(f"RMST wide_screen requires finite positive horizon, got {horizon!r}")
+    t = np.clip(np.asarray(t_raw, dtype=np.float64) / h, 0.0, 1.0)
+    at_h = t >= 1.0 - 1e-12
+    t = np.where(at_h, 1.0, t)
+    ev = np.where(at_h, 0, np.asarray(ev_raw, dtype=np.int8)).astype(np.int8)
+    assign = np.asarray(a, dtype=np.float64)
+    y_bj = np.zeros(len(t), dtype=np.float64)
+    m_cens = np.zeros(len(t), dtype=np.float64)
+
+    for arm in (0, 1):
+        idx = np.flatnonzero((assign >= 0.5) if arm == 1 else (assign < 0.5))
+        if idx.size == 0:
+            continue
+        ta = t[idx]
+        ea = ev[idx]
+        # 1. Exact marginal KM survival curve S_KM(u) for event times (events precede censoring at ties)
+        is_ev = (ea == 1) & (ta < 1.0 - 1e-12)
+        ev_times, ev_counts = np.unique(ta[is_ev], return_counts=True)
+        if ev_times.size > 0:
+            # At-risk count at t_k includes everyone with ta >= t_k
+            ta_sorted = np.sort(ta)
+            n_risk = len(ta) - np.searchsorted(ta_sorted, ev_times, side="left")
+            haz = np.clip(ev_counts / np.maximum(n_risk, 1), 0.0, 1.0)
+            s_vals = np.cumprod(1.0 - haz)
+            # Piecewise-constant integral R(t) = int_t^1 S_KM(u) du evaluated at every knot + endpoints
+            knots = np.concatenate(([0.0], ev_times, [1.0]))
+            s_levels = np.concatenate(([1.0], s_vals))  # S(u) on [knots[j], knots[j+1])
+            seg_areas = s_levels * np.diff(knots)
+            # tail_area[j] = int_{knots[j]}^1 S(u) du
+            tail_area = np.zeros(len(knots), dtype=np.float64)
+            tail_area[:-1] = np.cumsum(seg_areas[::-1])[::-1]
+            # For each row i in arm, find interval j such that knots[j] <= ta[i] < knots[j+1]
+            pos = np.searchsorted(ev_times, ta, side="right")  # in 0..len(ev_times)
+            s_at = s_levels[pos]
+            r_at = tail_area[pos] - s_at * (ta - knots[pos])
+            rem = np.clip(r_at / np.maximum(s_at, 1e-4), 0.0, 1.0 - ta)
+        else:
+            rem = 1.0 - ta
+        obs_complete = (ea == 1) | (ta >= 1.0 - 1e-12)
+        y_bj[idx] = np.where(obs_complete, ta, np.clip(ta + rem, 0.0, 1.0))
+
+        # 2. Exact Nelson-Aalen cumulative censoring hazard Lambda_C(t) and martingale residual M^C
+        is_c = (ea == 0) & (ta < 1.0 - 1e-12)
+        c_times, c_counts = np.unique(ta[is_c], return_counts=True)
+        if c_times.size > 0:
+            ta_sorted = np.sort(ta)
+            # Failures precede withdrawals at a tie; risk set at c_k is strictly later + withdrawals at c_k
+            later = len(ta) - np.searchsorted(ta_sorted, c_times, side="right")
+            c_risk = later + c_counts
+            lam_c = np.cumsum(c_counts / np.maximum(c_risk, 1))
+            # Failures precede withdrawals at a tie and leave the censoring risk set before c_k
+            c_pos = np.where(
+                ea == 1,
+                np.searchsorted(c_times, ta, side="left"),
+                np.searchsorted(c_times, ta, side="right"),
+            )
+            cum_haz = np.where(c_pos > 0, lam_c[np.maximum(c_pos - 1, 0)], 0.0)
+            mc_a = is_c.astype(np.float64) - cum_haz
+            mc_a -= float(np.mean(mc_a))
+            m_cens[idx] = mc_a
+    return y_bj, m_cens
+
+
 def _channels(
-    w: np.ndarray, r: np.ndarray, a: np.ndarray | None = None
+    w: np.ndarray,
+    r: np.ndarray,
+    a: np.ndarray | None = None,
+    extra: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Unit score directions for assignment, prognosis and differential slopes."""
+    """Unit score directions for assignment, prognosis, differential slopes, and optional censoring."""
     del a
-    v = np.column_stack((w, r, w * r))
+    cols = [w, r, w * r]
+    if extra is not None:
+        cols.append(extra)
+    v = np.column_stack(cols)
     v -= v.mean(axis=0)
     # Orthogonalize the channels before adding squared score contributions.
-    # Differential slopes can vanish when only one arm has response variation.
+    # Differential slopes or censoring can vanish when variation is absent.
     for j in range(v.shape[1]):
         prev = v[:, :j]
         v[:, j] -= prev @ (prev.T @ v[:, j])
@@ -143,7 +224,13 @@ def _diffuse(
     return bool(largest > m + 3.5 * math.sqrt(2.0 * var))
 
 
-def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, str]:
+def _screen(
+    x: np.ndarray,
+    a: np.ndarray,
+    y: np.ndarray,
+    *,
+    censor_channel: np.ndarray | None = None,
+) -> tuple[np.ndarray, str]:
     n, p = x.shape
     full = np.ones(p, dtype=bool)
     budget = max(6, math.ceil(math.sqrt(n)))
@@ -153,12 +240,13 @@ def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, st
     for step in range(3):
         d = np.column_stack((x[:, selected], extra))
         w, r = _pilot(d, a, y)
-        v = _channels(w, r, a)
+        v = _channels(w, r, a, extra=censor_channel)
         linear = x.T @ v
         supported = supported or bool(_joint(linear**2, 16.0 * p).any())
         if step == 2:
             break
-        selected |= _joint(linear[:, :2] ** 2, 4.0 * p)
+        main_cols = [0, 1, 3] if linear.shape[1] >= 4 else [0, 1]
+        selected |= _joint(linear[:, main_cols] ** 2, 4.0 * p)
         if step == 1:
             parents, extra = _parents(x, v, linear, selected)
             selected |= parents
@@ -177,12 +265,20 @@ def _screen(x: np.ndarray, a: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, st
 
 
 def select_columns(
-    z: np.ndarray, a: np.ndarray, y: np.ndarray
+    z: np.ndarray,
+    a: np.ndarray,
+    y: np.ndarray,
+    *,
+    event: np.ndarray | None = None,
+    horizon: float | None = None,
 ) -> tuple[np.ndarray, str]:
     """Choose a common subset for the nuisance and contrast stacks of one split.
 
     The input is the already imputed manual block, including missingness
     indicators. Every other modality keeps its original representation.
+    When ``event`` and ``horizon`` are provided (RMST survival), constructs
+    bounded arm-KM Buckley-James conditional RMST and censoring-martingale
+    channels strictly on the supplied training split.
     """
     n, p = z.shape
     full = np.ones(p, dtype=bool)
@@ -216,16 +312,22 @@ def select_columns(
             active[~fin_act[:, j], j] = mean
     x = _unit(np.clip(_unit(active), -5.0, 5.0))
     assign = np.asarray(a, dtype=float)
-    response = np.asarray(y, dtype=float).copy()
-    magnitude = np.max(np.abs(response))
-    if magnitude > np.finfo(float).max / n:
-        response /= magnitude
+    censor_ch: np.ndarray | None = None
+    if event is not None and horizon is not None:
+        response, m_cens = _rmst_bj_and_censor_martingale(y, event, assign, float(horizon))
+        if float(np.std(m_cens)) > 1e-10:
+            censor_ch = _unit(np.clip(_unit(m_cens[:, None]), -5.0, 5.0))[:, 0]
+    else:
+        response = np.asarray(y, dtype=float).copy()
+        magnitude = np.max(np.abs(response))
+        if magnitude > np.finfo(float).max / n:
+            response /= magnitude
     for arm in (0, 1):
         index = assign == arm
         response[index] -= response[index].mean()
     response = _unit(np.clip(_unit(response), -5.0, 5.0))
     try:
-        mask, reason = _screen(x, assign, response)
+        mask, reason = _screen(x, assign, response, censor_channel=censor_ch)
     except (ArithmeticError, np.linalg.LinAlgError):
         return full, "unstable"
     if reason == "reduced":
@@ -248,13 +350,21 @@ class WideScreen:
     assignment: np.ndarray
     response: np.ndarray
     raw: np.ndarray
+    event: np.ndarray | None = None
+    horizon: float | None = None
     _splits: dict[
         tuple[int, ...],
         tuple[_MultivariateMARManualScaler, np.ndarray, tuple[str, ...], np.ndarray],
     ] = field(default_factory=dict, init=False)
 
     def outer(self) -> tuple[np.ndarray, str]:
-        return select_columns(self.manual, self.assignment, self.response)
+        return select_columns(
+            self.manual,
+            self.assignment,
+            self.response,
+            event=self.event,
+            horizon=self.horizon,
+        )
 
     def pair(
         self, rows: np.ndarray, hold: np.ndarray
@@ -279,7 +389,14 @@ class WideScreen:
                 "manual_miss__" + self.names[int(j)].removeprefix("manual__")
                 for j in missing
             )
-            keep, _ = select_columns(train, self.assignment[rows], self.response[rows])
+            ev_sub = None if self.event is None else self.event[rows]
+            keep, _ = select_columns(
+                train,
+                self.assignment[rows],
+                self.response[rows],
+                event=ev_sub,
+                horizon=self.horizon,
+            )
             self._splits[key] = scaler, train, names, keep
         scaler, train, names, keep = self._splits[key]
         return train, scaler.transform(self.raw[hold]), names, keep

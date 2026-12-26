@@ -44,6 +44,7 @@ class _Baseline:
     repeated: frozenset[str]
     series: dict[_KEY, tuple[float, ...]]
     earlier: frozenset[str] = frozenset()
+    novel: frozenset[str] = frozenset()
 
 
 def _series_summary(values: Sequence[tuple[float, float]]) -> tuple[float, ...]:
@@ -98,30 +99,50 @@ def _numeric_channels(segment: str):
 
 
 def _parse_row(history: PatientHistory, exclude_cadence: bool) -> _Baseline:
+    from .neural_text import strip_copy_forward_blocks_for_numeric
+
     history.validate()
     numeric: dict[_KEY, list[tuple[float, float]]] = defaultdict(list)
     statements: dict[float, set[str]] = defaultdict(set)
-    for note in sorted(set(history.notes), key=lambda n: (n.day, n.text, n.note_type)):
+    dedup_notes = sorted(set(history.notes), key=lambda n: (n.day, n.text, n.note_type))
+    for note in dedup_notes:
         statements[note.day].update(sentence_set(PatientHistory(notes=(note,))))
-        for segment in _SENTENCE.split(str(note.text or "")):
+    # Strip contiguous verbatim cross-visit copy-forward blocks on later days before numeric extraction
+    num_notes = strip_copy_forward_blocks_for_numeric(
+        [(float(note.day), str(note.text or "")) for note in dedup_notes],
+        strip_markdown=True,
+    )
+    for d_num, txt_num in num_notes:
+        for segment in _SENTENCE.split(txt_num):
             for key, value in _numeric_channels(segment):
-                numeric[key].append((note.day, value))
+                numeric[key].append((d_num, value))
     series = {k: _series_summary(v) for k, v in numeric.items()}
     for stream in ("labs", "vitals", "pros"):
         for channel, points in getattr(history, stream).items():
             if points:
                 series[stream, str(channel)] = _series_summary(points)
     counts = Counter(s for values in statements.values() for s in values)
+    sorted_days = sorted(statements)
+    novel_recent: set[str] = set()
+    if len(sorted_days) >= 2 and not exclude_cadence:
+        max_d = sorted_days[-1]
+        seen_prev_s: set[str] = set()
+        for d_i, d in enumerate(sorted_days):
+            cur_s = statements[d]
+            if d_i > 0 and d >= max_d - 30.0:
+                novel_recent.update(cur_s - seen_prev_s)
+            seen_prev_s.update(cur_s)
     return _Baseline(
         frozenset(counts),
-        frozenset(statements[max(statements)])
-        if statements and not exclude_cadence
+        frozenset(statements[sorted_days[-1]])
+        if sorted_days and not exclude_cadence
         else frozenset(),
         frozenset(s for s, n in counts.items() if n > 1 and not exclude_cadence),
         series,
-        frozenset(s for d in sorted(statements)[:-1] for s in statements[d])
+        frozenset(s for d in sorted_days[:-1] for s in statements[d])
         if not exclude_cadence
         else frozenset(),
+        frozenset(novel_recent),
     )
 
 
@@ -246,9 +267,9 @@ def _basis_parts(
     changed = np.zeros(len(rows) - n, bool)
     views = [[row.statements for row in rows]]
     if any(row.earlier for row in rows[:n]):
-        for attr in ("latest", "earlier"):
+        for attr in ("latest", "earlier", "novel"):
             seq = [getattr(row, attr) for row in rows]
-            if all(seq[:n] != other[:n] for other in views):
+            if any(seq[:n]) and all(seq[:n] != other[:n] for other in views):
                 views.append(seq)
     for axes in views:
         tr, va, known, seen = fit_sentence_factors(
@@ -273,6 +294,7 @@ def _lexical_matrix(rows: Sequence[_Baseline], n: int) -> np.ndarray:
         found = {"s" + s for s in row.statements}
         found.update("l" + s for s in row.latest)
         found.update("r" + s for s in row.repeated)
+        found.update("n" + s for s in row.novel)
         for s in row.statements:
             if s not in cache:
                 words = s.split()

@@ -941,7 +941,10 @@ class _ParsedPatientV2:
     note_rec_weights_long: tuple[float, ...]   # index-anchored exp(d_last/tau_l) * softmax
     note_is_late: tuple[bool, ...]
     has_temporal_span: bool
-    novel_late_token_counts: dict[str, int] = field(default_factory=dict)
+    novel_late_token_counts: dict[str, float] = field(default_factory=dict)
+    intra_early_token_counts: dict[str, int] = field(default_factory=dict)
+    intra_late_token_counts: dict[str, int] = field(default_factory=dict)
+    has_long_intra_span: bool = False
 
 
 @dataclass(frozen=True)
@@ -1957,6 +1960,18 @@ def _parse_single_patient_v2(
     type_days: dict[str, list[float]] = defaultdict(list)
     num_series: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
+    # Strip contiguous verbatim cross-visit carried-forward blocks before numeric extraction on later visits
+    from .neural_text import _clean_markdown_text as _clean_md_cf
+    from .neural_text import strip_copy_forward_blocks_for_numeric
+
+    dedup_num_notes = strip_copy_forward_blocks_for_numeric(
+        [(float(nt.day), str(nt.text)) for nt in valid_notes],
+        strip_markdown=True,
+    )
+    for d_num, txt_num in dedup_num_notes:
+        for k, v in extract_note_numeric_mentions(txt_num):
+            num_series[k].append((d_num, v))
+
     for nt in valid_notes:
         d = float(nt.day)
         note_days.append(d)
@@ -1975,9 +1990,6 @@ def _parse_single_patient_v2(
         denom = float(n_tok) if n_tok > 0 else 1.0
         note_neg_rates.append(float(n_neg) / denom if n_tok > 0 else 0.0)
         note_unc_rates.append(float(n_unc) / denom if n_tok > 0 else 0.0)
-
-        for k, v in extract_note_numeric_mentions(txt):
-            num_series[k].append((d, v))
 
     max_nd = note_days[-1]
     min_nd = note_days[0]
@@ -2074,35 +2086,89 @@ def _parse_single_patient_v2(
     note_rec_weights_long = tuple(w * inv_wl_sum for w in raw_wl)
 
     has_temporal_span = span_nd > 1e-9
-    novel_late_token_counts: dict[str, int] = {}
+    novel_late_token_counts: dict[str, float] = {}
+    intra_early_token_counts: dict[str, int] = {}
+    intra_late_token_counts: dict[str, int] = {}
+    has_long_intra_span = False
     if has_temporal_span:
         t_mid = 0.5 * (min_nd + max_nd)
         note_is_late = tuple(d > t_mid for d in note_days)
-        # Domain-agnostic within-patient copy-forward deduplication:
-        # isolate unique clauses appearing in late notes that were absent from early notes.
-        # Set-based canonicalization guarantees exact 0.0 invariance to duplicate-note bursts
-        # and same-day note permutation.
-        early_clauses: set[str] = set()
-        late_clauses: set[str] = set()
-        for nt, is_late_f in zip(valid_notes, note_is_late, strict=True):
-            for raw_cl in _split_clauses_smart_colon(str(nt.text)):
-                norm_cl = " ".join(raw_cl.lower().split())
-                if not norm_cl:
-                    continue
-                if is_late_f:
-                    late_clauses.add(norm_cl)
-                else:
-                    early_clauses.add(norm_cl)
-        novel_clauses = sorted(late_clauses - early_clauses)
-        if novel_clauses:
-            novel_late_token_counts, _, _, _ = tokenize_clinical_scope(
-                "; ".join(novel_clauses),
-                include_prefix_tokens=include_prefix_tokens,
-                max_pre_scope=max_pre_scope,
-                max_post_scope=max_post_scope,
-            )
+        # Recency-weighted sequential cross-day copy-forward deduplication (tau = 30.0d, #812/#823):
+        # group strictly by distinct ascending days d_1 < ... < d_L <= 0, isolate novel clauses
+        # on d_l > d_1 absent from all d_r < d_l, and weight each novel day by exp((d_l - d_max_nov)/30)
+        # (bit-identical to unweighted on 2-visit cohorts where w_d == 1.0!).
+        by_day_cf: dict[float, set[str]] = {}
+        for nt in valid_notes:
+            by_day_cf.setdefault(float(nt.day), set()).add(_clean_md_cf(str(nt.text)))
+        seen_prev_cl: set[str] = set()
+        nov_by_day: list[tuple[float, list[str]]] = []
+        for d_pos_cf, d_cf in enumerate(sorted(by_day_cf.keys())):
+            day_cl: set[str] = set()
+            for clean_t in sorted(by_day_cf[d_cf]):
+                for raw_cl in _split_clauses_smart_colon(clean_t):
+                    norm_cl = " ".join(raw_cl.lower().split())
+                    if norm_cl:
+                        day_cl.add(norm_cl)
+            if d_pos_cf > 0:
+                day_nov = sorted(day_cl - seen_prev_cl)
+                if day_nov:
+                    nov_by_day.append((d_cf, day_nov))
+            seen_prev_cl.update(day_cl)
+        if nov_by_day:
+            max_nov_d = nov_by_day[-1][0]
+            for d_cf, day_nov in nov_by_day:
+                w_d = math.exp(max((d_cf - max_nov_d) / 30.0, -50.0))
+                day_toks, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(day_nov),
+                    include_prefix_tokens=include_prefix_tokens,
+                    max_pre_scope=max_pre_scope,
+                    max_post_scope=max_post_scope,
+                )
+                for tok, cnt in day_toks.items():
+                    if cnt > 0:
+                        novel_late_token_counts[tok] = novel_late_token_counts.get(tok, 0.0) + w_d * float(cnt)
     else:
         note_is_late = ()
+        # Within-note midpoint split for single-visit long copy-forward notes (>= 12 clauses;
+        # zero trigger on short single-visit notes!). Exact same-day note-order & burst invariant.
+        uniq_clean_single = sorted({_clean_md_cf(str(nt.text)) for nt in valid_notes})
+        early_cl_single: set[str] = set()
+        late_cl_single: set[str] = set()
+        for clean_t in uniq_clean_single:
+            cl_list = [
+                " ".join(raw_cl.lower().split())
+                for raw_cl in _split_clauses_smart_colon(clean_t)
+                if raw_cl.strip()
+            ]
+            if len(cl_list) >= 12:
+                has_long_intra_span = True
+                m_cl = len(cl_list) // 2
+                early_cl_single.update(cl_list[:m_cl])
+                late_cl_single.update(cl_list[m_cl:])
+        if has_long_intra_span:
+            if early_cl_single:
+                intra_early_token_counts, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(sorted(early_cl_single)),
+                    include_prefix_tokens=include_prefix_tokens,
+                    max_pre_scope=max_pre_scope,
+                    max_post_scope=max_post_scope,
+                )
+            if late_cl_single:
+                intra_late_token_counts, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(sorted(late_cl_single)),
+                    include_prefix_tokens=include_prefix_tokens,
+                    max_pre_scope=max_pre_scope,
+                    max_post_scope=max_post_scope,
+                )
+            nov_single = sorted(late_cl_single - early_cl_single)
+            if nov_single:
+                nov_s_toks, _, _, _ = tokenize_clinical_scope(
+                    "; ".join(nov_single),
+                    include_prefix_tokens=include_prefix_tokens,
+                    max_pre_scope=max_pre_scope,
+                    max_post_scope=max_post_scope,
+                )
+                novel_late_token_counts = {tok: float(cnt) for tok, cnt in nov_s_toks.items() if cnt > 0}
 
     return _ParsedPatientV2(
         ts_val_stats=ts_val_stats,
@@ -2124,6 +2190,9 @@ def _parse_single_patient_v2(
         note_is_late=note_is_late,
         has_temporal_span=has_temporal_span,
         novel_late_token_counts=novel_late_token_counts,
+        intra_early_token_counts=intra_early_token_counts,
+        intra_late_token_counts=intra_late_token_counts,
+        has_long_intra_span=has_long_intra_span,
     )
 
 
@@ -2234,10 +2303,47 @@ def _build_split_raw_csr_v2(
     np.log1p(all_csr.data, out=all_csr.data)
 
     early_csr = (P_early @ note_counts).tocsr()
+    late_csr = (P_late @ note_counts).tocsr()
+
+    # Merge single-visit long-note positional early/late halves when present
+    ie_indptr = np.zeros(n + 1, dtype=np.int64)
+    ie_indices: list[int] = []
+    ie_data: list[float] = []
+    il_indptr = np.zeros(n + 1, dtype=np.int64)
+    il_indices: list[int] = []
+    il_data: list[float] = []
+    for i, p in enumerate(parsed):
+        if (not p.has_temporal_span) and p.has_long_intra_span:
+            for tok, cnt in p.intra_early_token_counts.items():
+                j = get_id(tok)
+                if j is not None and cnt > 0:
+                    ie_indices.append(j)
+                    ie_data.append(float(cnt))
+            for tok, cnt in p.intra_late_token_counts.items():
+                j = get_id(tok)
+                if j is not None and cnt > 0:
+                    il_indices.append(j)
+                    il_data.append(float(cnt))
+        ie_indptr[i + 1] = len(ie_indices)
+        il_indptr[i + 1] = len(il_indices)
+    if ie_data:
+        ie_csr = sparse.csr_matrix(
+            (np.asarray(ie_data, dtype=np.float64), np.asarray(ie_indices, dtype=np.int64), ie_indptr),
+            shape=(n, n_symbols),
+            dtype=np.float64,
+        )
+        early_csr = (early_csr + ie_csr).tocsr()
+    if il_data:
+        il_csr = sparse.csr_matrix(
+            (np.asarray(il_data, dtype=np.float64), np.asarray(il_indices, dtype=np.int64), il_indptr),
+            shape=(n, n_symbols),
+            dtype=np.float64,
+        )
+        late_csr = (late_csr + il_csr).tocsr()
+
     early_csr.sort_indices()
     np.log1p(early_csr.data, out=early_csr.data)
 
-    late_csr = (P_late @ note_counts).tocsr()
     late_csr.sort_indices()
     np.log1p(late_csr.data, out=late_csr.data)
 
@@ -3892,6 +3998,10 @@ class MultimodalLongitudinalFeaturizerV2:
                     sym_set.update(d.keys())
                 if p.novel_late_token_counts:
                     sym_set.update(p.novel_late_token_counts.keys())
+                if p.intra_early_token_counts:
+                    sym_set.update(p.intra_early_token_counts.keys())
+                if p.intra_late_token_counts:
+                    sym_set.update(p.intra_late_token_counts.keys())
             ctx_symbols = tuple(sorted(sym_set))
             ctx_sym_to_id = {tok: j for j, tok in enumerate(ctx_symbols)}
             n_sym = len(ctx_symbols)
@@ -4546,6 +4656,10 @@ class MultimodalLongitudinalFeaturizerV2:
                         sym_set_local.update(d.keys())
                     if p.novel_late_token_counts:
                         sym_set_local.update(p.novel_late_token_counts.keys())
+                    if p.intra_early_token_counts:
+                        sym_set_local.update(p.intra_early_token_counts.keys())
+                    if p.intra_late_token_counts:
+                        sym_set_local.update(p.intra_late_token_counts.keys())
                 local_symbols = tuple(sorted(sym_set_local))
                 local_s2i = {tok: j for j, tok in enumerate(local_symbols)}
                 local_raw_csr = _build_split_raw_csr_v2(parsed, local_s2i, len(local_symbols))
@@ -4603,9 +4717,9 @@ class MultimodalLongitudinalFeaturizerV2:
                 dtype=np.float64,
             )
 
-            self._text_has_temporal_span = sum(1 for p in parsed if p.has_temporal_span) >= max(
-                2, int(0.02 * n)
-            )
+            self._text_has_temporal_span = sum(
+                1 for p in parsed if (p.has_temporal_span or p.has_long_intra_span)
+            ) >= max(2, int(0.02 * n))
             last_days = np.array([p.last_note_day for p in parsed if p.n_notes > 0], dtype=np.float64)
             has_day_variation = bool(last_days.size >= 2 and float(np.std(last_days)) > 1e-6)
             self._text_has_recency = self._text_has_temporal_span or has_day_variation
