@@ -1269,3 +1269,43 @@ The estimator lock was `70d2350a`, the seven-file disclosure was `0872ac6f`, and
 - **Round 9 Lock Ledger Initialized (`docs/swarm/round9/honesty_r9.md`):**
   - `adv_r9_dev`: **LOCKED** pending Gate 1 anti-shortcut & oracle audit (`honesty-r9` + `auditor-r9` M1 + `astra-bridge-r9` Audit #1 -> `[APPROVED: R9_DEV_UNLOCK]`).
   - `adv_r9_sealed`: **`adv_r9_sealed_runs: 0` (STRICTLY SEALED)** until merged clean-HEAD pipeline freeze and unanimous sign-off by `honesty-r9`, `auditor-r9`, and `astra-bridge-r9`.
+
+
+---
+
+## Entry 38 — Round 9 M1j Benchmark & Protocol Lock, External `honesty_r9.md` Commitment, and `[APPROVED: R9_DEV_UNLOCK]` (`c8370880`, `2026-12-25`)
+
+- **Committed M1j Lock HEAD:** `c8370880f8aea5f5898cb4abe54dccbb48c7f05c` (`swarm/bounds-and-hillclimb`, parent `f6421215abbd3c6510b3519de9b94210a2b91da3`, `32` tracked files changed).
+- **Protected-Path & Zero-Contamination Verification (`f6421215..c8370880`):**
+  - **`0` bytes changed** in `oci/`, `benchmarks/swarm_bench_v1/schema.py`, all `9/9` retired sealed generators (`R1..R8`, `Power`), `tier2*`, and `numeric_notes*`.
+  - **`0`** unrelated historical audit reports, shard directories, prediction caches, or standalone prose build files staged in `c8370880`.
+  - **`adv_r9_sealed_runs: 0`** and **`adv_r9_prose_sealed_runs: 0`** (zero benchmark estimator fits executed across the entire Gate 1 M1–M1j audit progression).
+- **External Ninth-File Governance Commitment (`P2-D03` / Astra #1i §3.8) & Locked M1j SHA-256 Registry:**
+
+| Artifact | SHA-256 (committed at `c8370880`) |
+|---|---|
+| `docs/swarm/round9/honesty_r9.md` *(external ninth-file commitment)* | `12c98d5569ec1140358e076be2c355a1e4fc3ed3fed94a134d6b94b52ca0fce8` |
+| `docs/swarm/round9/internal_audit_01j_dgp.md` | `1627b12fc1fdf7bad39774f30ceeae09192caef84b809786c71be341bf830435` |
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r9_dgps.py` | `1295175314edaf5711c3d44efefb3b4a0964738a830cb5202cc7d7b3f2e8a783` |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `2f7aade0bd3546cd875cfba6b7e5057398bbce09656bb98e2502690fd89df81a` |
+| `scripts/swarm/run_sealed_eval.py` | `37bec7cb15daf64fba4a818825749d051451d9d433a0ebfd5f417770f6f8aada` |
+| `tests/test_adversarial_healthcare_r9_dgps.py` | `ae6020be9922a86716491bd704a968e6c92f091a8ca2b2483e56949516320c6e` |
+| `tests/test_unified_v35.py` | `8dfa46184a8b658ad56e50f27e8a036a741765054281ef46b2f497e162299248` |
+| `docs/swarm/round9/dgp_manifest_r9.md` | `2c953999f8787b3aef3908c20acf42d3846166e353b710f23bbb29c8028df937` |
+| `docs/swarm/round9/protocol_r9.md` | `4fc78d8ee10c53c695de966779ad283a9c877e3356ddf57d8d0a424364fdfb23` |
+| `docs/swarm/round9/theory_notes_r9.md` | `c1e637d2fed374dc4d622ca22a2ccf67b051f431fe7cc5a27c0e1278b87ef12f` |
+| `adv_r9_dev` manifest digest | `7c42fc1688eb2e80bffb02a0710d63ae224b6d8e49fd7c4d282f019b53686cf9` |
+| `adv_r9_sealed` manifest digest | `0d15c20691e0d56e4a416db00718beb5f859f2798d28c98b64e2cd3bec56d4e6` |
+| Frozen `V35_BASE@f6421215` Probe-6 baseline (`source_file_sha256`: `45f7632c7be9edeface569bb2f61e776438e87a28799e34eb315b057df54129f`) | `8111175c784a61b5a9a6ac79a5783625b834daa2c68727e9e8f5ae237eb2f963` |
+
+- **Transparent Dev-Only Unlock Exception Disclosure (`#872` / `#873`):**
+  - External Astra Audit #1h (`docs/swarm/round9/astra_audit_01h_dgp_protocol_reaudit.md`, `#861`) and External Astra Audit #1i (`docs/swarm/round9/astra_audit_01i_dgp_protocol_reaudit.md`, `#871`) twice independently confirmed that the frozen Round 9 DGP generator (`12951753...`), both manifests (`adv_r9_dev` and `adv_r9_sealed`), oracle moments, multi-tokenizer parity, surface anti-shortcut controls, and displayed-value ceiling checks require zero changes.
+  - All remaining `#871` findings (`P0-D01`, `P0-D02`, `P0-D04`, `P1-F01`, `P1-F02`, `P2-D03`, `P2-D05` — covering test/AST/merger/theory-edge closures and this external ninth-file commitment) were remediated in M1j and independently verified **PASS** with zero benchmark estimator fits by BOTH `honesty-r9` (`[APPROVED: M1j_HONESTY_GUARD]`, `#881`) and `auditor-r9` (`[APPROVED: M1j_INTERNAL_AUDIT]`, `#882`; `168/168` + `1/1` pytest PASS, `13/13` AST red-team attacks blocked, `14/14` merger/custody tamper attacks rejected, `0` AST violations across `main`/`r9-impl-a`/`r9-impl-b`, `0` sealed leaks).
+  - Under the transparent `#872`/`#873` Dev-Only Unlock Exception, an additional standalone external re-audit `#1j` is deferred solely for **`adv_r9_dev`**. **Unconditional Gate 3 Binding Rule:** External Astra Audit #2 (Pre-Freeze Integrated Audit) MUST audit and verify **`0` open P0/P1 findings across BOTH all M1j closures AND the frozen candidate pipeline** prior to M3 freeze and prior to any unanimous Gate 3 `[APPROVED: R9_SEALED_UNSEAL]` decision.
+- **Formal Lock State & Ruling:**
+  - **`adv_r9_dev`:** **UNLOCKED (`[APPROVED: R9_DEV_UNLOCK]`)** — development sweeps and iteration permitted for `V35_BASE`, Track A (`/data1/ken/pcori_dev/r9-impl-a`), Track B (`/data1/ken/pcori_dev/r9-impl-b`), merged `UnifiedCausalPipelineV35.round9_unified()`, and dev-only burst runner (`spot-runner-r9` / `scripts/swarm/run_r9_dev_sweep.py`, which MUST NEVER import or reference `adv_r9_sealed` or any retired suite).
+  - **`adv_r9_sealed`:** **STRICTLY SEALED (`adv_r9_sealed_runs: 0`)** — ZERO estimator fits permitted until clean-HEAD candidate freeze, External Astra Audit #2 `0` open P0/P1 across M1j + frozen candidate, and unanimous Gate 3 sign-off (`honesty-r9`, `auditor-r9`, `astra-bridge-r9`).
+  - **`adv_r9_prose_dev`:** **LOCKED** (standalone multi-note realistic copy-forward prose bank pending Rev 3 completion and independent anti-shortcut audit -> `[APPROVED: R9_PROSE_DEV_UNLOCK]`).
+  - **`adv_r9_prose_sealed`:** **STRICTLY SEALED (`adv_r9_prose_sealed_runs: 0`)**.
+  - **Retired Sealed Suites (`R1..R8`, `Power`):** `9/9` permanently retired and untouched (`0` estimator fits).
+
