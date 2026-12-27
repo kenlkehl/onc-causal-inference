@@ -1529,6 +1529,159 @@ def test_p1_01f_dev_runner_rmst_normalized_horizon_full_arg_validate() -> None:
     assert ylo_b[2] == h_b and yhi_b[2] == h_b  # t >= H -> clipped to [H, H]
 
 
+def test_m4_hotfix_rmst_inactive_lrt_diag_streams_strict_v3_and_zero_ulp_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4 Option-B 1-line serialization hotfix regression (`round3_components.py:4647`):
+    on a small-n / low-censoring RMST study (< 12 pre-horizon censored rows) hitting the
+    inactive `empty_out['lrt_diag']` early exit, `round9_unified` MUST pass full-arg
+    `validate()` + strict v3 digest with `streams` populated AND preserve exact 0.0 ULP
+    statistical invariance relative to omitting `streams`."""
+    import types
+    from oci.swarm_pipeline import unified_v3 as uv3_mod
+    from oci.swarm_pipeline.schema import FactualStudy
+    from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+
+    rng = np.random.default_rng(20261227)
+    n_ctx, n_q = 64, 12
+    a_ctx = np.array([0, 1] * (n_ctx // 2), dtype=np.int8)
+    x_ctx = rng.normal(0.0, 1.0, size=(n_ctx, 3))
+    x_q = rng.normal(0.0, 1.0, size=(n_q, 3))
+    lin = 0.45 + 0.15 * x_ctx[:, 0] - 0.10 * x_ctx[:, 1] + 0.18 * a_ctx
+    ev_t = np.clip(lin + rng.normal(0.0, 0.08, size=n_ctx), 0.05, 0.95)
+    # Strictly < 12 pre-horizon censored rows (only 6 censored) -> hits empty_out["lrt_diag"]
+    ev_ind = np.ones(n_ctx, dtype=np.int8)
+    ev_ind[:6] = 0
+    h_val = 1.0
+
+    study = FactualStudy(
+        study_id="m4_hotfix_rmst_low_cens",
+        outcome_type="rmst",
+        modality="tabular_only",
+        A_ctx=a_ctx,
+        Y_ctx=ev_t.copy(),
+        n_q=n_q,
+        event_time_ctx=ev_t.copy(),
+        event_indicator_ctx=ev_ind.copy(),
+        rmst_horizon=h_val,
+        X_manual_ctx=x_ctx,
+        X_manual_q=x_q,
+    )
+
+    est = UnifiedCausalPipelineV35.round9_unified(n_fold_jobs=1, neural_device="cpu")
+    pred = est.fit_predict(study, seed=0)
+
+    lrt = pred.extra.get("rmst_support_lrt_diag")
+    assert isinstance(lrt, dict), f"Expected rmst_support_lrt_diag dict, got {lrt!r}"
+    assert lrt["active"] is False
+    assert lrt["streams"] == ["pool_surv", "arm_mkl_mart", "arm_l1_t88", "arm_lgb_t88"]
+
+    # Must pass full-arg validate() and BOTH strict v2 & strict v3 digests cleanly
+    y_lo, y_hi = adj._ctx_bounds_for_validate(study)
+    pred.validate(
+        study.n_q,
+        study.outcome_type,
+        horizon=h_val,
+        n_ctx=study.n_ctx,
+        ctx_outcome_scale=h_val,
+        a_ctx=study.A_ctx,
+        y_lo_ctx=y_lo,
+        y_hi_ctx=y_hi,
+        seed=0,
+        n_folds=5,
+    )
+    dig_v3 = pred.digest(study.study_id, "round9_unified", version="v3", strict=True)
+    dig_v2 = pred.digest(study.study_id, "round9_unified", version="v2", strict=True)
+    assert isinstance(dig_v3, str) and len(dig_v3) == 64
+    assert isinstance(dig_v2, str) and len(dig_v2) == 64
+
+    # Also verify full adjudicator single-prediction path
+    law_stub = types.SimpleNamespace(
+        law_id="synth_m4_hotfix_rmst_low_cens",
+        family_id="F5",
+        stress_family="F5_negctrl",
+        evaluation_group="clean_control",
+        outcome_type="rmst",
+        modality="tabular_only",
+        structurally_identified=True,
+        identification_status="identified_feasible",
+        ate_feasible=True,
+        ate_infeasibility_kind=None,
+        cate_feasible=False,
+        cate_is_null_or_underpowered=True,
+        has_unseen_capture_shift=False,
+    )
+    truth_stub = types.SimpleNamespace(
+        horizon=h_val,
+        outcome_scale=h_val,
+        ate_pop=0.18,
+        ate_query=0.18,
+        eif_se_n=0.05,
+        mu0_q=np.full(n_q, 0.45, dtype=np.float64),
+        mu1_q=np.full(n_q, 0.63, dtype=np.float64),
+        cate_q=np.full(n_q, 0.18, dtype=np.float64),
+        metadata={},
+    )
+    rec = adj._evaluate_single_prediction(
+        law=law_stub,
+        draw_idx=0,
+        control_kind="factual",
+        study=study,
+        truth=truth_stub,
+        pred=pred,
+        variant="round9_unified",
+        runtime_sec=0.01,
+        commit_sha=_TEST_G6_COMMIT,
+        study_digest="0" * 64,
+    )
+    assert rec["validation"]["full_arg_validated"] is True, rec["validation"]
+    assert rec["validation"]["validate_ok"] is True, rec["validation"]
+    assert rec["validation"]["strict_digest_ok"] is True, rec["validation"]
+
+    # Verify exact 0.0 ULP statistical invariance vs pre-hotfix empty_out["lrt_diag"] (without "streams")
+    orig_fn = uv3_mod.run_oof_rmst_censor_support_proposals
+
+    def _pre_hotfix_wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_fn(*args, **kwargs)
+        if isinstance(out.get("lrt_diag"), dict) and out["lrt_diag"].get("active") is False:
+            out = dict(out)
+            d_old = dict(out["lrt_diag"])
+            d_old.pop("streams", None)
+            out["lrt_diag"] = d_old
+        return out
+
+    monkeypatch.setattr(uv3_mod, "run_oof_rmst_censor_support_proposals", _pre_hotfix_wrapper)
+    pred_old = est.fit_predict(study, seed=0)
+
+    # Confirm exact historical strict v3 failure reproduces without "streams"
+    with pytest.raises(ValueError, match="Missing required r9_pred_digest_v2 key: 'streams'"):
+        pred_old.digest(study.study_id, "round9_unified", version="v3", strict=True)
+
+    # Confirm exact 0.0 ULP bit-identical numerical predictions
+    assert pred_old.ate == pred.ate or (math.isnan(pred_old.ate) and math.isnan(pred.ate))
+    assert pred_old.ate_se == pred.ate_se or (math.isnan(pred_old.ate_se) and math.isnan(pred.ate_se))
+    assert pred_old.ate_ci_low == pred.ate_ci_low or (
+        math.isnan(pred_old.ate_ci_low) and math.isnan(pred.ate_ci_low)
+    )
+    assert pred_old.ate_ci_high == pred.ate_ci_high or (
+        math.isnan(pred_old.ate_ci_high) and math.isnan(pred.ate_ci_high)
+    )
+    assert np.array_equal(pred_old.mu0, pred.mu0, equal_nan=True)
+    assert np.array_equal(pred_old.mu1, pred.mu1, equal_nan=True)
+    assert np.array_equal(pred_old.cate, pred.cate, equal_nan=True)
+    for ck in ("ctx_mu0_proj", "ctx_mu1_proj", "ctx_cate_proj"):
+        v_old = pred_old.extra.get(ck)
+        v_new = pred.extra.get(ck)
+        if v_new is None:
+            assert v_old is None
+        else:
+            assert np.array_equal(
+                np.asarray(v_old, dtype=np.float64),
+                np.asarray(v_new, dtype=np.float64),
+                equal_nan=True,
+            )
+
+
 def test_dev_sweep_script_zero_forbidden_references() -> None:
     src = Path(adj.__file__).read_text(encoding="utf-8")
     forbidden_pat = re.compile(

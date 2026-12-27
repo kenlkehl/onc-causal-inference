@@ -4645,6 +4645,7 @@ def run_oof_rmst_censor_support_proposals(
             "calibration_note": "bonferroni_adjusted_cross_fitted_screening_heuristic",
             "n_arms": 2,
             "n_streams": 4,
+            "streams": ["pool_surv", "arm_mkl_mart", "arm_l1_t88", "arm_lgb_t88"],
             "q_grid": list(q_grid),
             "checkpoints": list(checkpoints),
             "m_tot": m_tot,
