@@ -1397,6 +1397,13 @@ _FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES: frozenset[tuple[str, str, str, str]] =
             "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
             "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
         ),
+        # R9 Track A Iter-5 @ f54c89f2 (reviewed shrunk-proper Gibbs / pooled RMST / prob-vs-logit NLL producer diff)
+        (
+            "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
+            "67cfcd7cbd21f54387ca5061160629dbde49f5c3e997353cbb77f785469eab90",
+            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
+            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+        ),
     }
 )
 _FROZEN_POST_LOOP_WRITES_CHECK_SHA256: str = (
