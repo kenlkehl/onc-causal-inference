@@ -925,7 +925,11 @@ def fit_fold_local_positivity_partitions_full(
         if X_man is not None and X_man.ndim == 2 and X_man.shape[1] > 0:
             X_tr_m = X_man[tr_idx]
             X_va_m = X_man[va_idx]
-            disc_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
+            # Audit #2c P2-05C: Canonical training-partition deduplication (strictly D_{-k}-only!)
+            # collapses exact, affine-rescaled, and sign-flipped duplicate discrete predictors
+            # before 1D/2D cell screening & candidate budgeting so redundant representation
+            # neither blows the tied-class budget nor dilutes Bonferroni multiplicity.
+            dedup_groups: dict[bytes, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
             for j in range(X_tr_m.shape[1]):
                 col_t = X_tr_m[:, j]
                 fin_t = np.isfinite(col_t)
@@ -942,14 +946,44 @@ def fit_fold_local_positivity_partitions_full(
                     col_v = X_va_m[:, j]
                     fin_v = np.isfinite(col_v)
                     norm_v = np.where(fin_v, np.round((col_v - cmin) / span, 6), np.nan)
-                    disc_cols.append((j, norm_t, norm_v))
+                    # Canonical training partition IDs (0..L-1 by first finite appearance on tr_idx; -1 for NaN)
+                    lvl_map: dict[float, int] = {}
+                    canon_t = np.full(norm_t.shape[0], -1, dtype=np.int8)
+                    for r_i in np.flatnonzero(fin_t):
+                        lv_f = float(norm_t[r_i])
+                        cid = lvl_map.get(lv_f)
+                        if cid is None:
+                            cid = len(lvl_map)
+                            lvl_map[lv_f] = cid
+                        canon_t[r_i] = cid
+                    canon_v = np.full(norm_v.shape[0], -1, dtype=np.int8)
+                    for r_i in np.flatnonzero(fin_v):
+                        cid = lvl_map.get(float(norm_v[r_i]))
+                        if cid is not None:
+                            canon_v[r_i] = cid
+                    dedup_groups.setdefault(canon_t.tobytes(), []).append((canon_t, canon_v, norm_t, norm_v))
+
+            disc_cols: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            for k_idx, k_bytes in enumerate(sorted(dedup_groups.keys())):
+                grp_d = dedup_groups[k_bytes]
+                ct0 = grp_d[0][0]
+                cv0 = grp_d[0][1].copy()
+                if len(grp_d) > 1:
+                    # Permutation-invariant consensus on validation rows (identical for all exact/affine copies)
+                    for _, cv_other, _, _ in grp_d[1:]:
+                        cv0 = np.where(cv0 == cv_other, cv0, np.int8(-1))
+                # Row-order-invariant normalized values averaged across identical-partition members
+                nt_mean = np.mean(np.stack([g[2] for g in grp_d], axis=0), axis=0)
+                nv_mean = np.mean(np.stack([g[3] for g in grp_d], axis=0), axis=0)
+                disc_cols.append((k_idx, ct0.astype(np.float64), cv0.astype(np.float64), nt_mean, nv_mean))
+
             if disc_cols:
                 cands_1d: list[tuple[np.ndarray, np.ndarray]] = []
-                for _, nt, nv in disc_cols:
-                    for lv in np.unique(nt[np.isfinite(nt)]):
-                        mt = np.isfinite(nt) & (nt == lv)
+                for _, nt, nv, _, _ in disc_cols:
+                    for lv in np.unique(nt[nt >= 0]):
+                        mt = nt == lv
                         if int(np.sum(mt)) >= min_cell:
-                            cands_1d.append((mt, np.isfinite(nv) & (nv == lv)))
+                            cands_1d.append((mt, nv == lv))
                 m_1d = max(1, 2 * len(cands_1d))
                 for mt, mv in cands_1d:
                     cnt = int(np.sum(mt))
@@ -962,19 +996,20 @@ def fit_fold_local_positivity_partitions_full(
                         u1_tr |= mt
                         u1_va |= mv
                 if len(disc_cols) >= 2:
-                    # Audit #2b P0-05B: Permutation-invariant, treatment-swap-symmetric,
-                    # tied-class-safe candidate budget (zero positional [:16] truncation!).
+                    # Audit #2b P0-05B / Audit #2c P2-05C: Permutation-invariant, treatment-swap-symmetric,
+                    # tied-class-safe candidate budget (zero positional [:16] truncation; retains
+                    # permutation-invariant cluster summary if a genuinely distinct tied class exceeds budget).
                     _MAX_2D_DISC_COLS = 48
                     if len(disc_cols) <= _MAX_2D_DISC_COLS:
-                        dc_top = disc_cols
+                        dc_top = [(it[0], it[1], it[2]) for it in disc_cols]
                     else:
                         p_tr_global = float(np.mean(a_tr == 1))
-                        scored_dc: list[tuple[float, int, tuple[int, np.ndarray, np.ndarray]]] = []
+                        scored_dc: list[tuple[float, int, tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
                         for idx_dc, item_dc in enumerate(disc_cols):
-                            _, nt_sc, _ = item_dc
+                            _, nt_sc, _, _, _ = item_dc
                             best_sc = 0.0
-                            for lv_sc in np.unique(nt_sc[np.isfinite(nt_sc)]):
-                                m_sc = np.isfinite(nt_sc) & (nt_sc == lv_sc)
+                            for lv_sc in np.unique(nt_sc[nt_sc >= 0]):
+                                m_sc = nt_sc == lv_sc
                                 cnt_sc = int(np.sum(m_sc))
                                 if cnt_sc < min_cell:
                                     continue
@@ -994,29 +1029,50 @@ def fit_fold_local_positivity_partitions_full(
                                 end_grp += 1
                             grp_items = [scored_dc[r][2] for r in range(pos_sc, end_grp)]
                             if len(dc_top) + len(grp_items) <= _MAX_2D_DISC_COLS:
-                                dc_top.extend(grp_items)
+                                dc_top.extend((it[0], it[1], it[2]) for it in grp_items)
                             elif len(dc_top) == 0 and len(grp_items) <= 64:
-                                dc_top.extend(grp_items)
+                                dc_top.extend((it[0], it[1], it[2]) for it in grp_items)
                                 break
                             else:
+                                # Permutation-invariant cluster summary for an over-budget distinct tied class
+                                if len(dc_top) < _MAX_2D_DISC_COLS and len(grp_items) >= 2:
+                                    mat_t = np.stack([it[3] for it in grp_items], axis=1)
+                                    mat_v = np.stack([it[4] for it in grp_items], axis=1)
+                                    fin_ct = np.isfinite(mat_t)
+                                    cnt_ct = np.sum(fin_ct, axis=1)
+                                    sum_ct = np.sum(np.where(fin_ct, mat_t, 0.0), axis=1)
+                                    mean_t = np.where(cnt_ct > 0, sum_ct / np.maximum(cnt_ct, 1), np.nan)
+                                    fin_cv = np.isfinite(mat_v)
+                                    cnt_cv = np.sum(fin_cv, axis=1)
+                                    sum_cv = np.sum(np.where(fin_cv, mat_v, 0.0), axis=1)
+                                    mean_v = np.where(cnt_cv > 0, sum_cv / np.maximum(cnt_cv, 1), np.nan)
+                                    fm_t = np.isfinite(mean_t)
+                                    if int(np.sum(fm_t)) >= min_cell:
+                                        edges = np.unique(np.quantile(mean_t[fm_t], [0.25, 0.50, 0.75]))
+                                        if edges.size >= 1:
+                                            bin_t = np.where(fm_t, np.searchsorted(edges, mean_t, side="right").astype(np.float64), -1.0)
+                                            fm_v = np.isfinite(mean_v)
+                                            bin_v = np.where(fm_v, np.searchsorted(edges, mean_v, side="right").astype(np.float64), -1.0)
+                                            if len(np.unique(bin_t[bin_t >= 0])) >= 2:
+                                                dc_top.append((-1 - pos_sc, bin_t, bin_v))
                                 break
                             pos_sc = end_grp
                     cands_2d: list[tuple[np.ndarray, np.ndarray]] = []
                     for i1 in range(len(dc_top)):
                         _, nt1, nv1 = dc_top[i1]
-                        l1s = np.unique(nt1[np.isfinite(nt1)])
+                        l1s = np.unique(nt1[nt1 >= 0])
                         for i2 in range(i1 + 1, len(dc_top)):
                             _, nt2, nv2 = dc_top[i2]
-                            l2s = np.unique(nt2[np.isfinite(nt2)])
+                            l2s = np.unique(nt2[nt2 >= 0])
                             for lv1 in l1s:
-                                m1t = np.isfinite(nt1) & (nt1 == lv1)
+                                m1t = nt1 == lv1
                                 if int(np.sum(m1t)) < min_cell:
                                     continue
-                                m1v = np.isfinite(nv1) & (nv1 == lv1)
+                                m1v = nv1 == lv1
                                 for lv2 in l2s:
-                                    mt = m1t & np.isfinite(nt2) & (nt2 == lv2)
+                                    mt = m1t & (nt2 == lv2)
                                     if int(np.sum(mt)) >= min_cell:
-                                        cands_2d.append((mt, m1v & np.isfinite(nv2) & (nv2 == lv2)))
+                                        cands_2d.append((mt, m1v & (nv2 == lv2)))
                     m_2d = max(1, 2 * len(cands_2d))
                     for mt, mv in cands_2d:
                         cnt = int(np.sum(mt))

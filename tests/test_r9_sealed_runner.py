@@ -64,7 +64,11 @@ def _mock_clean_provenance() -> dict[str, Any]:
 def _mock_r9_extra(
     *, state: str, n_ctx: int = 8, n_q: int = 4, outcome_type: str = "binary"
 ) -> dict[str, Any]:
-    """Build a schema-complete, JSON-clean R9 pred.extra passing strict r9_pred_digest_v2."""
+    """Build a schema-complete, JSON-clean R9 pred.extra passing strict r9_pred_digest_v3 & P1-02C bounds."""
+    n0 = n_ctx // 2
+    n1 = n_ctx - n0
+    n_loo0 = n0 if n0 <= 2 else n0 - 1
+    n_loo1 = n1 if n1 <= 2 else n1 - 1
     diag_base: dict[str, Any] = {
         "oof_selection": None,
         "prop_weights": None,
@@ -79,14 +83,14 @@ def _mock_r9_extra(
         "sentence_nystrom_active": False,
         "balance_max_smd": 0.05,
         "propensity_clip_rate": 0.0,
-        "riesz_ess_arm0": float(n_ctx) * 0.8,
-        "riesz_ess_arm1": float(n_ctx) * 0.8,
+        "riesz_ess_arm0": float(n0) * 0.8,
+        "riesz_ess_arm1": float(n1) * 0.8,
         "riesz_balance_residual_arm0": 0.01,
         "riesz_balance_residual_arm1": 0.01,
         "riesz_sum_inv_median_dev": 0.0,
         "riesz_sum_inv_max_dev": 0.0,
         "nu_ipw": 0.0,
-        "ess_ate_harmonic_diag": float(n_ctx) * 0.8,
+        "ess_ate_harmonic_diag": float(min(n0, n1)) * 0.8,
         "query_positivity_supported": None,
         "followup_unsupported_query_mask": None,
         "rmst_support_lrt_diag": None,
@@ -122,27 +126,27 @@ def _mock_r9_extra(
     }
     feas_metrics: dict[str, Any] = {
         "n_ctx": n_ctx,
-        "n0": n_ctx // 2,
-        "n1": n_ctx - n_ctx // 2,
+        "n0": n0,
+        "n1": n1,
         "d_manual_varying": 4,
         "effective_rank": 3.5,
-        "p_eff_over_n_min": 0.5,
+        "p_eff_over_n_min": 3.5 / max(min(n0, n1), 1),
         "wide_screen_reduced": False,
         "global_treat_p": 0.5,
         "global_shared_conf_p": 0.5,
-        "ess_arm0": float(n_ctx) * 0.4,
-        "ess_arm1": float(n_ctx) * 0.4,
+        "ess_arm0": float(n0) * 0.8,
+        "ess_arm1": float(n1) * 0.8,
         "ess_ratio_arm0": 0.8,
         "ess_ratio_arm1": 0.8,
-        "ess_raw_loo1_arm0": float(n_ctx) * 0.4,
-        "ess_raw_loo1_arm1": float(n_ctx) * 0.4,
+        "ess_raw_loo1_arm0": float(n_loo0) * 0.8,
+        "ess_raw_loo1_arm1": float(n_loo1) * 0.8,
         "ess_raw_loo1_ratio_arm0": 0.8,
         "ess_raw_loo1_ratio_arm1": 0.8,
         "ess_rmst_arm0": None,
         "ess_rmst_arm1": None,
-        "max_weight_share_arm0": 0.25,
-        "max_weight_share_arm1": 0.25,
-        "n_eff_cate_overlap": float(n_ctx) * 0.4,
+        "max_weight_share_arm0": 0.35,
+        "max_weight_share_arm1": 0.35,
+        "n_eff_cate_overlap": float(n_ctx) * 0.2,
         "cate_mdes_oracle_1dof_lb": 0.1,
         "cate_oof_dr_blp_slope": 1.0,
         "cate_oof_dr_blp_se": 0.1,
@@ -465,6 +469,7 @@ def _populate_mock_sealed_run(root: Path) -> tuple[set[tuple[str, str, int, str]
                 "worktree_content_sha256": prov["worktree_content_sha256"],
                 "outcome_type": "binary",
                 "has_ctx_notes": has_notes,
+                "runtime_sec": 1.5,
                 "oracle": {"horizon": None},
                 "validation": {
                     "validate_ok": True,
@@ -484,6 +489,16 @@ def _populate_mock_sealed_run(root: Path) -> tuple[set[tuple[str, str, int, str]
                         "ate_ci_high": float(pred.ate_ci_high),
                     }
                 ),
+                "arrays": (
+                    {}
+                    if ab
+                    else {
+                        "mu0_pred": pred.mu0.tolist(),
+                        "mu1_pred": pred.mu1.tolist(),
+                        "cate_pred": pred.cate.tolist(),
+                    }
+                ),
+                "diagnostics": {"abstained": ab},
                 "prediction_artifact": art,
             }
             mod._atomic_write_json(
@@ -517,10 +532,16 @@ def _populate_mock_sealed_run(root: Path) -> tuple[set[tuple[str, str, int, str]
             "schema_version": mod.SEALED_RUN_SCHEMA_VERSION,
             "suite": mod.SUITE_NAME,
             "blind_sealed_status": "ACTIVE",
+            "calendar_wall_time_sec": 3.0,
+            "sum_job_wall_time_sec": round(1.5 * len(commitments), 2),
             "emission_commitments_sha256": comm_sha,
             "code_provenance": prov,
         },
     )
+    claim_p = mod._acquire_one_shot_execution_claim(
+        root, provenance=prov, resume_interrupted_run=False
+    )
+    mod._complete_one_shot_execution_claim(claim_p, emission_commitments_sha256=comm_sha)
     return expected_keys, comm_sha
 
 
@@ -531,9 +552,15 @@ def _populate_mock_sealed_run(root: Path) -> tuple[set[tuple[str, str, int, str]
 
 def test_fail_closed_without_confirm_flag(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="confirm_sealed_unseal=True"):
-        mod.run_r9_sealed_evaluation(tmp_path / "out", confirm_sealed_unseal=False)
+        mod.run_r9_sealed_evaluation(
+            tmp_path / "out", confirm_sealed_unseal=False, expected_git_head=_MOCK_HEAD
+        )
     with pytest.raises(RuntimeError, match="confirm_sealed_unseal=True"):
-        mod.run_r9_sealed_evaluation(tmp_path / "out", confirm_sealed_unseal="True")  # type: ignore[arg-type]
+        mod.run_r9_sealed_evaluation(
+            tmp_path / "out",
+            confirm_sealed_unseal="True",  # type: ignore[arg-type]
+            expected_git_head=_MOCK_HEAD,
+        )
     with pytest.raises(SystemExit):
         mod.main(["--output-dir", str(tmp_path / "out")])
 
@@ -672,6 +699,7 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
     run_dir = tmp_path / "sealed_run"
     exp_keys, comm_sha = _populate_mock_sealed_run(run_dir)
 
+    # P0-04C Experiment A: Structural-only verification MUST NOT claim authoritative_sealed_verified=True!
     rep = mod.verify_sealed_run(
         run_dir,
         expected_git_head=_MOCK_HEAD,
@@ -681,10 +709,13 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
         recompute_scorecard=False,
         write_report=True,
     )
-    assert rep["authoritative_sealed_verified"] is True
+    assert rep["structural_integrity_verified"] is True
+    assert rep["authoritative_sealed_verified"] is False
+    assert "oracle_rescore_not_performed" in rep["authoritative_missing_requirements"]
     assert rep["npz_artifacts_verified"] == len(exp_keys)
     assert rep["r9_strict_v2_verified"] == 3
     assert rep["text_controls_verified"] is True
+    assert rep["one_shot_claim_verified"] is True
     assert (run_dir / "verification_report.json").is_file()
 
     # Tamper 1: wrong pinned commitments SHA
@@ -694,6 +725,7 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256="f" * 64,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
 
     # Tamper 2: mutate ate_pred in one job JSON
@@ -708,6 +740,35 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
+        )
+    j_path.write_text(j_orig, encoding="utf-8")
+
+    # Tamper 2b (P0-04C): mutate prediction array mu0_pred in job JSON -> caught even in structural mode!
+    j_arr = json.loads(j_orig)
+    j_arr["arrays"]["mu0_pred"][0] = 0.99
+    j_path.write_text(json.dumps(j_arr), encoding="utf-8")
+    with pytest.raises(ValueError, match="Prediction array tamper/mismatch"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            recompute_scorecard=False,
+        )
+    j_path.write_text(j_orig, encoding="utf-8")
+
+    # Tamper 2c (P0-04C): mutate runtime_sec in job JSON -> caught by sum_job_wall_time_sec check!
+    j_rt = json.loads(j_orig)
+    j_rt["runtime_sec"] = 999.0
+    j_path.write_text(json.dumps(j_rt), encoding="utf-8")
+    with pytest.raises(ValueError, match="Job runtime sum mismatch/tamper"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
     j_path.write_text(j_orig, encoding="utf-8")
 
@@ -721,10 +782,11 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
     npz_file.write_bytes(npz_orig)
 
-    # Tamper 4: dirty git_dirty=True in run_meta.json
+    # Tamper 4: dirty git_dirty=True OR estimator_tree_matches_frozen=False in run_meta.json
     meta_path = run_dir / "run_meta.json"
     meta_orig = meta_path.read_text(encoding="utf-8")
     m_obj = json.loads(meta_orig)
@@ -736,6 +798,18 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
+        )
+    m_tree = json.loads(meta_orig)
+    m_tree["code_provenance"]["estimator_tree_matches_frozen"] = False
+    meta_path.write_text(json.dumps(m_tree), encoding="utf-8")
+    with pytest.raises(ValueError, match="estimator_tree_matches_frozen must be True"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
     meta_path.write_text(meta_orig, encoding="utf-8")
 
@@ -751,6 +825,7 @@ def test_verify_sealed_run_pass_and_tamper_rejection(tmp_path: Path) -> None:
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
     tc_path.write_text(tc_orig, encoding="utf-8")
 
@@ -844,6 +919,7 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
             "worktree_content_sha256": prov["worktree_content_sha256"],
             "outcome_type": study.outcome_type,
             "has_ctx_notes": False,
+            "runtime_sec": float(runtime_sec),
             "oracle": {"horizon": None},
             "validation": {
                 "validate_ok": True,
@@ -861,6 +937,12 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
                 "pehe_scaled": float(np.mean((pred.cate - 0.125) ** 2) ** 0.5),
                 "binary_ece": 0.021 if is_r9 else 0.055,
             },
+            "diagnostics": {"selected_alpha": 1.0 if is_r9 else 0.0},
+            "arrays": {
+                "mu0_pred": pred.mu0.tolist(),
+                "mu1_pred": pred.mu1.tolist(),
+                "cate_pred": pred.cate.tolist(),
+            },
             "wall_eval": None,
             "manski_ci_eval": None,
         }
@@ -869,10 +951,12 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
         cand_recs: dict[str, Any], base_recs: dict[str, Any]
     ) -> dict[str, Any]:
         pehe_c = cand_recs["mock_s3__d0__factual"]["metrics"]["pehe_scaled"]
+        ece_c = cand_recs["mock_s3__d0__factual"]["metrics"]["binary_ece"]
         return {
             "gates": {
                 f"gate{i}": {
                     "passed": True,
+                    "binary": {"ece": {"cand_full": ece_c}} if i == 3 else None,
                     "checks": {"mock_pehe_ok": pehe_c < 0.5, "base_present": bool(base_recs)},
                 }
                 for i in range(1, 6)
@@ -934,34 +1018,65 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
         run_dir / "scorecard_d8_strict.json", _mock_scorer(cand_recs_disk, base_recs_disk)
     )
     mod._atomic_write_json(
+        run_dir / "frozen_text_controls.json",
+        {"schema_version": "r9_frozen_text_controls_v1", "suite": mod.SUITE_NAME, "entries": []},
+    )
+    mod._atomic_write_json(
         run_dir / "run_meta.json",
         {
             "schema_version": mod.SEALED_RUN_SCHEMA_VERSION,
             "suite": mod.SUITE_NAME,
             "blind_sealed_status": "ACTIVE",
+            "calendar_wall_time_sec": 2.0,
+            "sum_job_wall_time_sec": 2.0,
             "emission_commitments_sha256": comm_sha,
             "code_provenance": prov,
         },
     )
+    claim_p = mod._acquire_one_shot_execution_claim(
+        run_dir, provenance=prov, resume_interrupted_run=False
+    )
+    mod._complete_one_shot_execution_claim(claim_p, emission_commitments_sha256=comm_sha)
 
     def _provider(lid: str, di: int, ck: str) -> tuple[Any, FactualStudy, Any]:
         return lid, st_s3, None
 
-    # 1. Clean pass with independent oracle rescore + full-arg validate
+    # 1. Clean pass with independent oracle rescore + full-arg validate + pinned anchors + claim
     rep = mod.verify_sealed_run(
         run_dir,
         expected_git_head=_MOCK_HEAD,
         expected_commitments_sha256=comm_sha,
         expected_job_keys=exp_keys,
-        require_text_controls=False,
+        require_text_controls=True,
         recompute_scorecard=True,
         oracle_provider=_provider,
         evaluator_fn=_mock_eval,
         scorer_fn=_mock_scorer,
     )
+    assert rep["structural_integrity_verified"] is True
     assert rep["authoritative_sealed_verified"] is True
+    assert rep["authoritative_missing_requirements"] == []
     assert rep["oracle_rescore_verified"] is True
+    assert rep["full_scorecard_verified"] is True
+    assert rep["one_shot_claim_verified"] is True
     assert rep["oracle_rescore_full_arg_count"] == 1
+
+    # 1b (P0-04C): Unpinned expected_commitments_sha256 or expected_git_head MUST NOT claim authoritative!
+    rep_unpinned = mod.verify_sealed_run(
+        run_dir,
+        expected_git_head=None,
+        expected_commitments_sha256=None,
+        expected_job_keys=exp_keys,
+        require_text_controls=True,
+        recompute_scorecard=True,
+        oracle_provider=_provider,
+        evaluator_fn=_mock_eval,
+        scorer_fn=_mock_scorer,
+    )
+    assert rep_unpinned["structural_integrity_verified"] is True
+    assert rep_unpinned["authoritative_sealed_verified"] is False
+    assert "unpinned_expected_git_head" in rep_unpinned["authoritative_missing_requirements"]
+    assert "unpinned_expected_commitments_sha256" in rep_unpinned["authoritative_missing_requirements"]
 
     # 2. Tamper a NON-ATE metric (binary_ece) inside jobs/*.json -> MUST be caught!
     j_path = jobs_root / "round9_unified" / "mock_s3__d0__factual.json"
@@ -975,7 +1090,7 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
-            require_text_controls=False,
+            require_text_controls=True,
             recompute_scorecard=True,
             oracle_provider=_provider,
             evaluator_fn=_mock_eval,
@@ -983,19 +1098,53 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
         )
     j_path.write_text(j_orig, encoding="utf-8")
 
-    # 3. Tamper scorecard_d8_strict.json gate checks dict -> MUST be caught!
-    sc_path = run_dir / "scorecard_d8_strict.json"
-    sc_orig = sc_path.read_text(encoding="utf-8")
-    sc_bad = json.loads(sc_orig)
-    sc_bad["gates"]["gate2"]["checks"]["mock_pehe_ok"] = False
-    sc_path.write_text(json.dumps(sc_bad), encoding="utf-8")
-    with pytest.raises(ValueError, match="gate2.checks mismatch"):
+    # 2b (P0-04C Experiment B): Tamper diagnostics inside jobs/*.json -> MUST be caught!
+    j_diag = json.loads(j_orig)
+    j_diag["diagnostics"]["selected_alpha"] = 0.0
+    j_path.write_text(json.dumps(j_diag), encoding="utf-8")
+    with pytest.raises(ValueError, match="diagnostics"):
         mod.verify_sealed_run(
             run_dir,
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
-            require_text_controls=False,
+            require_text_controls=True,
+            recompute_scorecard=True,
+            oracle_provider=_provider,
+            evaluator_fn=_mock_eval,
+            scorer_fn=_mock_scorer,
+        )
+    j_path.write_text(j_orig, encoding="utf-8")
+
+    # 3. Tamper scorecard_d8_strict.json numeric Gate 3 summary (keeping booleans/checks identical!) -> MUST be caught!
+    sc_path = run_dir / "scorecard_d8_strict.json"
+    sc_orig = sc_path.read_text(encoding="utf-8")
+    sc_num = json.loads(sc_orig)
+    sc_num["gates"]["gate3"]["binary"]["ece"]["cand_full"] = 0.0001
+    sc_path.write_text(json.dumps(sc_num), encoding="utf-8")
+    with pytest.raises(ValueError, match="Recomputed scorecard_d8_strict mismatch"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            require_text_controls=True,
+            recompute_scorecard=True,
+            oracle_provider=_provider,
+            evaluator_fn=_mock_eval,
+            scorer_fn=_mock_scorer,
+        )
+    # Also tamper gate checks dict -> MUST be caught!
+    sc_bad = json.loads(sc_orig)
+    sc_bad["gates"]["gate2"]["checks"]["mock_pehe_ok"] = False
+    sc_path.write_text(json.dumps(sc_bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="gate2.checks"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            require_text_controls=True,
             recompute_scorecard=True,
             oracle_provider=_provider,
             evaluator_fn=_mock_eval,
@@ -1021,7 +1170,7 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
-            require_text_controls=False,
+            require_text_controls=True,
             recompute_scorecard=True,
             oracle_provider=lambda lid, di, ck: (lid, st_mut, None),
             evaluator_fn=_mock_eval,
@@ -1057,14 +1206,17 @@ def test_hg9_m4_2_retirement_guard_blocks_run_but_allows_verify(tmp_path: Path) 
             restore_attr = None
 
         with pytest.raises(RuntimeError, match="permanently retired"):
-            mod.run_r9_sealed_evaluation(run_dir, confirm_sealed_unseal=True)
+            mod.run_r9_sealed_evaluation(
+                run_dir, confirm_sealed_unseal=True, expected_git_head=_MOCK_HEAD
+            )
         rep = mod.verify_sealed_run(
             run_dir,
             expected_git_head=_MOCK_HEAD,
             expected_commitments_sha256=comm_sha,
             expected_job_keys=exp_keys,
+            recompute_scorecard=False,
         )
-        assert rep["authoritative_sealed_verified"] is True
+        assert rep["structural_integrity_verified"] is True
     finally:
         if restore_attr is not None:
             restore_attr[0].RETIRED_CONSUMED_SEALED_SUITES = restore_attr[1]
@@ -1116,6 +1268,7 @@ def _import_run_sealed_eval_for_test():
             stub._sanitize_json = mod._json_safe  # type: ignore[attr-defined]
             for fn in (
                 "_build_estimator",
+                "_expected_config_fields_for_method",
                 "_extract_record",
                 "_method_name_for_variant",
                 "_peak_vram_gib",
@@ -1185,6 +1338,7 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
         sid = f"r9_5state_{label}"
         expected_v3 = pred.digest(sid, "round9_unified", version="v3", strict=True)
         expected_v2 = pred.digest(sid, "round9_unified", version="v2", strict=True)
+        assert expected_v2 != expected_v3
         art = rse.save_prediction_artifact(
             pred,
             tmp_path / "rse_preds",
@@ -1193,10 +1347,14 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
             method="round9_unified",
             seed=0,
         )
-        assert art["prediction_digest_v2"] == expected_v3
+        # P0-04C Part 1: Separate authentic strict v2 and strict v3 fields cleanly!
+        assert art["prediction_digest_v2"] == expected_v2
+        assert art["prediction_digest_v3"] == expected_v3
         assert art["prediction_sha256"] == expected_v3
         pred_rt, meta_rt = rse._load_prediction_from_npz(tmp_path / "rse_preds" / art["file"])
-        assert meta_rt["prediction_digest_v2"] == expected_v3
+        assert meta_rt["prediction_digest_version"] == "v3"
+        assert meta_rt["prediction_digest_v2"] == expected_v2
+        assert meta_rt["prediction_digest_v3"] == expected_v3
         assert pred_rt.digest(sid, "round9_unified") == expected_v3
         assert pred_rt.digest(sid, "round9_unified", version="v3", strict=True) == expected_v3
         assert pred_rt.digest(sid, "round9_unified", version="v2", strict=True) == expected_v2
@@ -1405,3 +1563,339 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
             )
             assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
             assert msg_f == "ok"
+
+
+def test_p1_04c_hardcoded_baseline_and_durable_one_shot_claim(tmp_path: Path) -> None:
+    """P1-04C: No caller override of FROZEN_ESTIMATOR_BASELINE_COMMIT or --force; mandatory
+    --expected-git-head on unseal; durable atomic one-shot claim blocks double runs while
+    delimiting recovery strictly to matching in_progress provenance."""
+    # 1. CLI MUST reject removed --frozen-estimator-commit and --force flags
+    with pytest.raises(SystemExit):
+        mod.main(["--dry-run-plan", "--frozen-estimator-commit", ""])
+    with pytest.raises(SystemExit):
+        mod.main(
+            [
+                "--confirm-sealed-unseal",
+                "--output-dir",
+                str(tmp_path / "x"),
+                "--expected-git-head",
+                _MOCK_HEAD,
+                "--force",
+            ]
+        )
+    # CLI MUST reject --confirm-sealed-unseal without --expected-git-head
+    with pytest.raises(SystemExit):
+        mod.main(["--confirm-sealed-unseal", "--output-dir", str(tmp_path / "x")])
+    # Python API MUST reject missing/invalid expected_git_head
+    with pytest.raises(ValueError, match="expected_git_head"):
+        mod.run_r9_sealed_evaluation(
+            tmp_path / "x", confirm_sealed_unseal=True, expected_git_head=""
+        )
+
+    # 2. Provenance verification MUST reject tampered frozen_estimator_commit
+    bad_fec = _mock_clean_provenance()
+    bad_fec["frozen_estimator_commit"] = "0" * 40
+    ok_fec, msg_fec = mod.verify_clean_frozen_provenance(
+        bad_fec, expected_git_head=_MOCK_HEAD, require_estimator_tree_match=True
+    )
+    assert ok_fec is False and "frozen_estimator_commit mismatch" in msg_fec
+
+    # 3. Durable atomic one-shot execution claim lifecycle
+    claim_dir = tmp_path / "one_shot_dir"
+    prov = _mock_clean_provenance()
+    claim_p = mod._acquire_one_shot_execution_claim(
+        claim_dir, provenance=prov, resume_interrupted_run=False
+    )
+    assert claim_p.is_file()
+    c0 = json.loads(claim_p.read_text(encoding="utf-8"))
+    assert c0["status"] == "in_progress" and c0["recovery_count"] == 0
+
+    # Second un-resumed run MUST fail closed!
+    with pytest.raises(RuntimeError, match="durable one-shot claim already exists"):
+        mod._acquire_one_shot_execution_claim(
+            claim_dir, provenance=prov, resume_interrupted_run=False
+        )
+
+    # Interrupted recovery with mismatched provenance MUST fail closed!
+    prov_other = dict(prov, git_head="9" * 40)
+    with pytest.raises(RuntimeError, match="claim provenance mismatch"):
+        mod._acquire_one_shot_execution_claim(
+            claim_dir, provenance=prov_other, resume_interrupted_run=True
+        )
+
+    # Interrupted recovery with bit-identical provenance succeeds and increments recovery_count
+    mod._acquire_one_shot_execution_claim(
+        claim_dir, provenance=prov, resume_interrupted_run=True
+    )
+    c1 = json.loads(claim_p.read_text(encoding="utf-8"))
+    assert c1["status"] == "in_progress" and c1["recovery_count"] == 1
+
+    # Completion locks claim permanently — EVEN --resume-interrupted-run MUST fail closed!
+    mod._complete_one_shot_execution_claim(claim_p, emission_commitments_sha256="a" * 64)
+    c2 = json.loads(claim_p.read_text(encoding="utf-8"))
+    assert c2["status"] == "completed" and c2["emission_commitments_sha256"] == "a" * 64
+    with pytest.raises(RuntimeError, match="completed runs can NEVER be re-executed"):
+        mod._acquire_one_shot_execution_claim(
+            claim_dir, provenance=prov, resume_interrupted_run=True
+        )
+
+
+def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> None:
+    """P0-04C Part 1: Verify run_sealed_eval.merge_sealed_shards accepts genuine strict v2
+    AND genuine strict v3 across all 5 canonical R9 states, and REJECTS cross-version tamper."""
+    rse = _import_run_sealed_eval_for_test()
+    preds_dir = tmp_path / "preds"
+    preds_dir.mkdir()
+
+    s1_a = _mock_pred("S1")
+    s1_a.extra["identification_bounds"].update(
+        {
+            "regime": "A",
+            "stratified_ate_bound": None,
+            "stratified_ate_ci_bound": None,
+            "bound_width_stratified": None,
+            "width_reduction_vs_manski": None,
+            "identified_set_ci_bound": [-0.7, 0.5],
+            "ate_bound_low": -0.6,
+            "ate_bound_high": 0.4,
+            "bound_width_ci": 1.2,
+            "pre_fallback_ate_bound": None,
+            "pre_fallback_arm0_bound": None,
+            "pre_fallback_arm1_bound": None,
+            "ctx_arm0_score_lo": None,
+            "ctx_arm0_score_hi": None,
+            "ctx_arm1_score_lo": None,
+            "ctx_arm1_score_hi": None,
+            "ctx_supported_mask_arm0": None,
+            "ctx_supported_mask_arm1": None,
+            "ctx_targ_weights_arm0": None,
+            "ctx_targ_weights_arm1": None,
+            "ctx_fold_ids": None,
+            "fold_arm_supported_counts": [[0, 0] for _ in range(5)],
+            "fold_demoted_arms": [[True, True] for _ in range(5)],
+            "fold_arm_tr_support_metrics": None,
+            "stratified_assumptions": None,
+            "supported_mass_arm0": 0.0,
+            "supported_mass_arm1": 0.0,
+        }
+    )
+    s1_b = _mock_pred("S1")
+    s1_c = _mock_pred("S1")
+    s1_c.extra["identification_bounds"].update(
+        {
+            "regime": "C",
+            "stratified_assumptions": "rmst_followup_wall",
+            "ctx_row_t_max_arm0": [1.0] * 6 + [0.5] * 2,
+            "ctx_row_t_max_arm1": [1.0] * 6 + [0.5] * 2,
+            "ctx_row_horizon_class_arm0": [1] * 6 + [0] * 2,
+            "ctx_row_horizon_class_arm1": [1] * 6 + [0] * 2,
+        }
+    )
+    states = (("S1_A", s1_a), ("S1_B", s1_b), ("S1_C", s1_c), ("S2", _mock_pred("S2")), ("S3", _mock_pred("S3")))
+
+    # Build both genuine v3 (from save_prediction_artifact) and genuine v2-only .npz artifacts
+    for label, pred in states:
+        sid = f"r9_merge_{label}"
+        art_v3 = rse.save_prediction_artifact(
+            pred, preds_dir, suite="mock_r9", study_id=sid, method="round9_unified", seed=0
+        )
+        v2_exp = pred.digest(sid, "round9_unified", version="v2", strict=True)
+        v3_exp = pred.digest(sid, "round9_unified", version="v3", strict=True)
+        assert art_v3["prediction_digest_v2"] == v2_exp
+        assert art_v3["prediction_digest_v3"] == v3_exp
+        assert art_v3["prediction_sha256"] == v3_exp
+        # Verify cross-version inequality holds on all 5 states
+        assert v2_exp != v3_exp
+        # Verify genuine v2-only NPZ round-trip matches explicit version="v2"
+        pred_rt, meta_rt = rse._load_prediction_from_npz(preds_dir / art_v3["file"])
+        assert pred_rt.digest(sid, "round9_unified", version="v2", strict=True) == v2_exp
+        assert pred_rt.digest(sid, "round9_unified", version="v3", strict=True) == v3_exp
+        assert meta_rt["prediction_digest_v2"] == v2_exp
+        assert meta_rt["prediction_digest_v3"] == v3_exp
+
+    # Live merge_sealed_shards check for genuine v2-only, genuine v3-dual, AND cross-version rejection!
+    prov_fake = {
+        "git_head": _MOCK_HEAD,
+        "git_dirty": False,
+        "git_modified_count": 0,
+        "git_diff_sha256": "clean",
+        "untracked_files_sha256": "none",
+        "worktree_content_sha256": mod.compute_worktree_content_sha256(_MOCK_HEAD, "clean", "none"),
+        "benchmark_manifests": {"mock_key": _MOCK_MANIFEST},
+        "clinical_encoder_provenance": {
+            "weights_sha256": _MOCK_ENC_W,
+            "tokenizer_sha256": _MOCK_ENC_T,
+        },
+    }
+    orig_active = rse.ACTIVE_FRESH_SEALED_SUITES
+    orig_specs = dict(rse.ACTIVE_SUITE_SPECS)
+    orig_vsig = rse._validate_and_sig_provenance
+    orig_vpay = rse._validate_record_payload
+    try:
+        rse._validate_and_sig_provenance = lambda p, context="": (
+            p["git_head"],
+            p["worktree_content_sha256"],
+        )
+        rse._validate_record_payload = lambda r, context="": []
+        rse.ACTIVE_FRESH_SEALED_SUITES = frozenset({"mock_r9_ver"})
+
+        def _run_merge_case(case_name: str, *, mode: str, pred_in: CausalPrediction | None = None) -> None:
+            cdir = tmp_path / f"case_{case_name}"
+            pdir = cdir / "preds"
+            pdir.mkdir(parents=True)
+            pred = pred_in if pred_in is not None else _mock_pred("S3")
+            sid = f"sid_{case_name}"
+            method = "round9_unified"
+            art = rse.save_prediction_artifact(
+                pred, pdir, suite="mock_r9_ver", study_id=sid, method=method, seed=0
+            )
+            v2_exp = pred.digest(sid, method, version="v2", strict=True)
+            v3_exp = pred.digest(sid, method, version="v3", strict=True)
+            if mode == "v2_only":
+                # Re-pack NPZ digest_meta_json as a genuine v2-only artifact
+                npz_p = pdir / art["file"]
+                with np.load(npz_p, allow_pickle=False) as z:
+                    kw = {k: z[k] for k in z.files}
+                dm = json.loads(str(kw["digest_meta_json"].item()))
+                dm.pop("prediction_digest_v3", None)
+                dm["prediction_digest_version"] = "v2"
+                dm["prediction_digest_v2"] = v2_exp
+                b_sha = rse._compute_prediction_bundle_sha256(v2_exp, dm["audit_diagnostics_sha256"])
+                dm["prediction_bundle_sha256"] = b_sha
+                kw["digest_meta_json"] = np.asarray(json.dumps(dm, sort_keys=True, allow_nan=False))
+                np.savez_compressed(npz_p, **kw)
+                art = dict(art)
+                art.pop("prediction_digest_v3", None)
+                art["prediction_digest_v2"] = v2_exp
+                art["prediction_sha256"] = v2_exp
+                art["prediction_bundle_sha256"] = b_sha
+                art["npz_file_sha256"] = hashlib.sha256(npz_p.read_bytes()).hexdigest()
+            elif mode == "cross_v3_in_v2":
+                # Stuff v3 digest into prediction_digest_v2 -> MUST be rejected!
+                art = dict(art)
+                art["prediction_digest_v2"] = v3_exp
+            elif mode == "cross_v2_in_v3":
+                # Stuff v2 digest into prediction_digest_v3 -> MUST be rejected!
+                art = dict(art)
+                art["prediction_digest_v3"] = v2_exp
+
+            # Build minimal shard record matching _ACTIVE_RECORD_EXACT_KEYS
+            pred_rt, _ = rse._load_prediction_from_npz(pdir / art["file"])
+            adiag = rse._load_audit_diagnostics_from_npz(pdir / art["file"])
+            ab_case = bool(pred_rt.extra.get("abstained", False))
+            exp_cfg = {"mock_cfg": True}
+            mil_sum = rse._sanitize_json(
+                rse.compute_unconditional_mil_weight_summary(
+                    {
+                        "method": method,
+                        "estimator_config": exp_cfg,
+                        "prop_weights": adiag["prop_weights"],
+                        "outcome_arm0_weights": adiag["outcome_arm0_weights"],
+                        "outcome_arm1_weights": adiag["outcome_arm1_weights"],
+                        "cate_weights": adiag["cate_weights"],
+                    }
+                )
+            )
+            rec = {k: None for k in rse._ACTIVE_RECORD_EXACT_KEYS}
+            rec.update(
+                {
+                    "suite": "mock_r9_ver",
+                    "study_id": sid,
+                    "law_id": "law_0",
+                    "draw_idx": 0,
+                    "method": method,
+                    "seed": 0,
+                    "modality": "tabular_only",
+                    "outcome_type": "binary",
+                    "identification_stratum": "identified",
+                    "n_ctx": 8,
+                    "n_q": 4,
+                    "abstained": ab_case,
+                    "ate_pred": None if ab_case else float(pred_rt.ate),
+                    "ate_se": None if ab_case else float(pred_rt.ate_se),
+                    "ate_ci_low": None if ab_case else float(pred_rt.ate_ci_low),
+                    "ate_ci_high": None if ab_case else float(pred_rt.ate_ci_high),
+                    "pred_cate_sd": None if ab_case else float(np.std(pred_rt.cate)),
+                    "ate_true": 0.1875,
+                    "ate_err": None if ab_case else 0.0,
+                    "ate_abs_err": None if ab_case else 0.0,
+                    "ate_abs_err_scaled": None if ab_case else 0.0,
+                    "ci_covers": None if ab_case else True,
+                    "ci_width": None if ab_case else float(pred_rt.ate_ci_high - pred_rt.ate_ci_low),
+                    "pehe": None if ab_case else 0.0,
+                    "pehe_scaled": None if ab_case else 0.0,
+                    "flat_pehe": None if ab_case else 0.1,
+                    "beats_flat": None if ab_case else True,
+                    "runtime_sec": 1.0,
+                    "peak_vram_gib": None,
+                    "input_digest": "e" * 64,
+                    "prediction_sha256": art["prediction_sha256"],
+                    "audit_diagnostics_sha256": art["audit_diagnostics_sha256"],
+                    "prediction_bundle_sha256": art["prediction_bundle_sha256"],
+                    "estimator_config": exp_cfg,
+                    "code_provenance": prov_fake,
+                    "mil_weight_summary": mil_sum,
+                    "use_neural_text_effective": False,
+                }
+            )
+            for dk in rse._RECORD_AUDIT_DIAG_KEYS:
+                rec[dk] = adiag[dk]
+            rec = {k: v for k, v in rec.items() if k in rse._ACTIVE_RECORD_EXACT_KEYS}
+            if "prediction_digest_v2" in art:
+                rec["prediction_digest_v2"] = art["prediction_digest_v2"]
+            if "prediction_digest_v3" in art:
+                rec["prediction_digest_v3"] = art["prediction_digest_v3"]
+
+            comm_ent = rse._make_emission_commitment_entry(
+                art, suite="mock_r9_ver", code_provenance=prov_fake, manifest_key="mock_key"
+            )
+            comm_p = cdir / "comm.jsonl"
+            comm_p.write_text(json.dumps(comm_ent, sort_keys=True) + "\n", encoding="utf-8")
+            comm_sha = hashlib.sha256(comm_p.read_bytes()).hexdigest()
+            rse.ACTIVE_SUITE_SPECS["mock_r9_ver"] = {
+                "expected_git_head": _MOCK_HEAD,
+                "expected_encoder_weights_sha256": _MOCK_ENC_W,
+                "expected_encoder_tokenizer_sha256": _MOCK_ENC_T,
+                "manifest_key": "mock_key",
+                "manifest_sha256": _MOCK_MANIFEST,
+                "expected_n_draws": 1,
+                "expected_mil_inner_folds": 3,
+                "expected_estimator_configs": {method: exp_cfg},
+                "emission_commitments": comm_p,
+                "emission_commitments_sha256": comm_sha,
+            }
+            sp = cdir / "shard.json"
+            sp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "auditable_sealed_eval_shard_v2",
+                        "plan_version": "p",
+                        "suite": "mock_r9_ver",
+                        "blind_sealed_status": "ACTIVE",
+                        "n_draws": 1,
+                        "seed": 0,
+                        "mil_inner_folds": 3,
+                        "wall_time_sec": 2.0,
+                        "code_provenance": prov_fake,
+                        "prediction_artifacts": [art],
+                        "frozen_text_controls": [],
+                        "records": [rec],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rse.merge_sealed_shards([sp], cdir / "merged.json", predictions_dir=pdir)
+
+        for label, pred_st in states:
+            _run_merge_case(f"v3_dual_{label}", mode="v3_dual", pred_in=pred_st)
+            _run_merge_case(f"v2_only_{label}", mode="v2_only", pred_in=pred_st)
+        with pytest.raises(ValueError, match="prediction_digest_v2"):
+            _run_merge_case("cross_v3_in_v2", mode="cross_v3_in_v2")
+        with pytest.raises(ValueError, match="prediction_digest_v3"):
+            _run_merge_case("cross_v2_in_v3", mode="cross_v2_in_v3")
+    finally:
+        rse.ACTIVE_FRESH_SEALED_SUITES = orig_active
+        rse.ACTIVE_SUITE_SPECS.clear()
+        rse.ACTIVE_SUITE_SPECS.update(orig_specs)
+        rse._validate_and_sig_provenance = orig_vsig
+        rse._validate_record_payload = orig_vpay

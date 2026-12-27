@@ -1853,14 +1853,14 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "sentence_nystrom_active": False,
             "balance_max_smd": 0.05,
             "propensity_clip_rate": 0.0,
-            "riesz_ess_arm0": 50.0,
-            "riesz_ess_arm1": 50.0,
+            "riesz_ess_arm0": 2.5,
+            "riesz_ess_arm1": 2.5,
             "riesz_balance_residual_arm0": 0.01,
             "riesz_balance_residual_arm1": 0.01,
             "riesz_sum_inv_median_dev": 0.02,
             "riesz_sum_inv_max_dev": 0.05,
-            "nu_ipw": 40.0,
-            "ess_ate_harmonic_diag": 50.0,
+            "nu_ipw": 5.0,
+            "ess_ate_harmonic_diag": 5.0,
             "query_positivity_supported": [True, True, True, True],
             "followup_unsupported_query_mask": None,
             "rmst_support_lrt_diag": None,
@@ -1896,16 +1896,20 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         }
 
     def _base_feas_metrics(n_c: int = 6):
+        n0_b = n_c // 2
+        n1_b = n_c - n0_b
+        n_loo0_b = n0_b if n0_b <= 2 else (n0_b - 1)
+        n_loo1_b = n1_b if n1_b <= 2 else (n1_b - 1)
         return {
-            "n_ctx": n_c, "n0": n_c // 2, "n1": n_c - n_c // 2, "d_manual_varying": 3,
-            "effective_rank": 2.5, "p_eff_over_n_min": 0.5, "wide_screen_reduced": False,
+            "n_ctx": n_c, "n0": n0_b, "n1": n1_b, "d_manual_varying": 3,
+            "effective_rank": 2.5, "p_eff_over_n_min": 2.5 / float(max(min(n0_b, n1_b), 1)), "wide_screen_reduced": False,
             "global_treat_p": 0.5, "global_shared_conf_p": 0.5,
-            "ess_arm0": 3.0, "ess_arm1": 3.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
-            "ess_raw_loo1_arm0": 3.0, "ess_raw_loo1_arm1": 3.0,
+            "ess_arm0": float(n0_b), "ess_arm1": float(n1_b), "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+            "ess_raw_loo1_arm0": float(n_loo0_b), "ess_raw_loo1_arm1": float(n_loo1_b),
             "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
             "ess_rmst_arm0": None, "ess_rmst_arm1": None,
-            "max_weight_share_arm0": 0.35, "max_weight_share_arm1": 0.35,
-            "n_eff_cate_overlap": 6.0, "cate_mdes_oracle_1dof_lb": 0.2,
+            "max_weight_share_arm0": 1.0 / float(max(n0_b, 1)), "max_weight_share_arm1": 1.0 / float(max(n1_b, 1)),
+            "n_eff_cate_overlap": 0.25 * float(n_c), "cate_mdes_oracle_1dof_lb": 0.2,
             "cate_oof_dr_blp_slope": 0.0, "cate_oof_dr_blp_se": 0.1,
             "cate_oof_rob_blp_slope": 0.0, "cate_oof_rob_blp_se": 0.1,
         }
@@ -2383,7 +2387,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("diag.sentence_nystrom_active", lambda e: e.__setitem__("sentence_nystrom_active", True)),
         ("diag.balance_max_smd", lambda e: e.__setitem__("balance_max_smd", 0.43)),
         ("diag.propensity_clip_rate", lambda e: e.__setitem__("propensity_clip_rate", 0.16)),
-        ("diag.riesz_ess_arm0", lambda e: e.__setitem__("riesz_ess_arm0", 49.0)),
+        ("diag.riesz_ess_arm0", lambda e: e.__setitem__("riesz_ess_arm0", 2.4)),
         ("diag.query_positivity_supported", lambda e: e.__setitem__("query_positivity_supported", [False, True, True, True])),
         ("diag.rmst_support_lrt_diag", lambda e: e["rmst_support_lrt_diag"].__setitem__("n_hits", 1)),
         ("diag.unassessed_small_cell_warning", lambda e: e.__setitem__("unassessed_small_cell_warning", True)),
@@ -2455,10 +2459,31 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("css.any_unseen_query_capture_state", lambda e: e["capture_state_shift"].__setitem__("any_unseen_query_capture_state", False)),
         ("css.cohort_shift_warning", lambda e: e["capture_state_shift"].__setitem__("cohort_shift_warning", True)),
     ]
+    d_ref_v2 = _mk_s1(ex_s1).digest("study_x", "r9_unified", version="v2", strict=True)
+    # Cross-state single-field mutations (rejected by Audit #2c P0-03C strict v3, still hashed in v2!)
+    cross_state_labels = {
+        "ib.regime",
+        "ib.tier1_ub_ate_bound",
+        "ib.ctx_tier1_ub_arm0_score_lo",
+        "ib.ctx_tier1_ub_arm0_score_hi",
+        "ib.ctx_tier1_ub_arm1_score_lo",
+        "ib.ctx_tier1_ub_arm1_score_hi",
+        "ib.ctx_row_t_max_arm0",
+        "ib.ctx_row_t_max_arm1",
+        "ib.ctx_row_horizon_class_arm0",
+        "ib.ctx_row_horizon_class_arm1",
+        "ib.crossover_fallback",
+    }
     for label, fn in mutations:
         ex_m = json.loads(json.dumps(ex_s1))
         fn(ex_m)
-        assert _mk_s1(ex_m).digest("study_x", "r9_unified", strict=True) != d_ref, f"r9_pred_digest_v2 missed mutation: {label}"
+        pm_m = _mk_s1(ex_m)
+        if label in cross_state_labels:
+            assert pm_m.digest("study_x", "r9_unified", version="v2", strict=True) != d_ref_v2, f"v2 missed {label}"
+            with pytest.raises(ValueError):
+                pm_m.digest("study_x", "r9_unified", version="v3", strict=True)
+        else:
+            assert pm_m.digest("study_x", "r9_unified", strict=True) != d_ref, f"r9_pred_digest_v3 missed mutation: {label}"
 
     # Byte-level canonicalization & strict type-tag checks (M1i P1-D09):
     p_neg0 = CausalPrediction(
@@ -2610,6 +2635,7 @@ def test_m1g_p0_f01_e2e_singleton_duplicated_subset_permuted_s3_batch_invariance
 
 def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
     """Freeze 4 golden byte-exact SHA-256 test vectors (S1-A, S1-B, S2, S3) for M1j 7-section r9_pred_digest_v2 (P1-D09)."""
+    import copy
     import hashlib
     import struct
     from oci.swarm_pipeline.schema import encode_r9_digest_payload_v2
@@ -3100,7 +3126,7 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
     }
 
     for lbl, (pred, expected_sha) in fixtures.items():
-        pred.validate(2, "binary", n_ctx=4)
+        # Frozen v2 golden vectors MUST stay 100% byte-exact on version="v2"
         pl = pred.build_r9_digest_payload_v2(f"golden_{lbl}", "r9_unified", strict=True)
         b_prod = encode_r9_digest_payload_v2(pl)
         b_ref = _ref_map(pl, spec)
@@ -3108,10 +3134,19 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
         got = pred.digest(f"golden_{lbl}", "r9_unified", version="v2", strict=True)
         assert got == expected_sha, f"Golden SHA-256 mismatch on {lbl}: {got} != {expected_sha}"
         assert got == hashlib.sha256(b_ref).hexdigest()
-        # Versioned v3 default also succeeds cleanly and is cryptographically distinct from v2
-        got_v3 = pred.digest(f"golden_{lbl}", "r9_unified", version="v3", strict=True)
+        # Audit #2c P1-02C: strict v3 & validate enforce AM-GM n_eff_cate_overlap <= 0.25 * n_ctx
+        with pytest.raises(ValueError, match="n_eff_cate_overlap"):
+            pred.digest(f"golden_{lbl}", "r9_unified", version="v3", strict=True)
+        ex_v3 = copy.deepcopy(pred.extra)
+        ex_v3["feasibility"]["metrics"]["n_eff_cate_overlap"] = 1.0
+        pred_v3 = CausalPrediction(
+            pred.mu0, pred.mu1, pred.cate, pred.ate, pred.ate_se,
+            pred.ate_ci_low, pred.ate_ci_high, pred.propensity_q, ex_v3,
+        )
+        pred_v3.validate(2, "binary", n_ctx=4)
+        got_v3 = pred_v3.digest(f"golden_{lbl}", "r9_unified", version="v3", strict=True)
         assert len(got_v3) == 64 and got_v3 != expected_sha
-        assert pred.digest(f"golden_{lbl}", "r9_unified", strict=True) == got_v3
+        assert pred_v3.digest(f"golden_{lbl}", "r9_unified", strict=True) == got_v3
 
 
 def test_m1h_p1_d09_live_e2e_validate_and_strict_digest_across_s1a_s1b_s1c_s2_s3():
@@ -3910,11 +3945,11 @@ def test_audit2b_all_track_b_remediations():
                 "effective_rank": 1.0, "p_eff_over_n_min": 0.0125, "wide_screen_reduced": False,
                 "global_treat_p": 0.5, "global_shared_conf_p": 0.5,
                 "ess_arm0": 80.0, "ess_arm1": 80.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
-                "ess_raw_loo1_arm0": 80.0, "ess_raw_loo1_arm1": 80.0,
+                "ess_raw_loo1_arm0": 79.0, "ess_raw_loo1_arm1": 79.0,
                 "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
                 "ess_rmst_arm0": 80.0, "ess_rmst_arm1": 80.0,
                 "max_weight_share_arm0": 0.0125, "max_weight_share_arm1": 0.0125,
-                "n_eff_cate_overlap": 160.0, "cate_mdes_oracle_1dof_lb": 0.25,
+                "n_eff_cate_overlap": 40.0, "cate_mdes_oracle_1dof_lb": 0.25,
                 "cate_oof_dr_blp_slope": 0.0, "cate_oof_dr_blp_se": 0.1,
                 "cate_oof_rob_blp_slope": 0.0, "cate_oof_rob_blp_se": 0.1,
             },
@@ -4006,7 +4041,15 @@ def test_audit2b_all_track_b_remediations():
         "empirical_support_status": "operational_infeasible",
         "ate_abstention_reasons": ["insufficient_sample_size"],
     })
-    p_sm_ex["feasibility"]["metrics"].update({"n_ctx": 16, "n0": 8, "n1": 8})
+    p_sm_ex["feasibility"]["metrics"].update({
+        "n_ctx": 16, "n0": 8, "n1": 8, "p_eff_over_n_min": 0.125,
+        "ess_arm0": 8.0, "ess_arm1": 8.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+        "ess_raw_loo1_arm0": 7.0, "ess_raw_loo1_arm1": 7.0,
+        "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
+        "ess_rmst_arm0": None, "ess_rmst_arm1": None,
+        "max_weight_share_arm0": 0.125, "max_weight_share_arm1": 0.125,
+        "n_eff_cate_overlap": 4.0,
+    })
     p_sm = CausalPrediction(
         mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
         ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
@@ -4089,6 +4132,338 @@ def test_audit2b_all_track_b_remediations():
     p_leg_bad.extra["identification_bounds"]["ate_bound_high"] = 75.0
     with pytest.raises(ValueError, match="exact_cell_standardized_sensitivity_bound"):
         p_leg_bad.validate(2, "rmst", horizon=365.0)
+
+
+def test_audit2c_all_track_b_remediations():
+    """Targeted regression tests for ALL External Astra Audit #2c Track B findings (P0-03C, P1-02C, P2-04C, P2-05C)."""
+    import copy
+    from oci.swarm_pipeline.stratified_bounds import _swap_symmetric_folds_local
+
+    # --- 1. P0-03C: Null pre_fallback_* CANNOT bypass factual score/horizon/narrowed-interval authentication ---
+    n_c = 160
+    a_c = (np.arange(n_c) % 2).astype(np.int64)
+    folds_c = _swap_symmetric_folds_local(a_c, 2, seed=17)
+    t_c = np.zeros(n_c, dtype=np.float64)
+    ev_c = np.zeros(n_c, dtype=np.int8)
+    for kv in (0, 1):
+        for av in (0, 1):
+            idx_ka = np.flatnonzero((folds_c == kv) & (a_c == av))
+            t_c[idx_ka[:36]] = 0.3
+            ev_c[idx_ka[:36]] = 1
+            t_c[idx_ka[36]] = 0.6
+            ev_c[idx_ka[36]] = 0
+            t_c[idx_ka[37:]] = 1.0
+            ev_c[idx_ka[37:]] = 0
+    fp_c = {
+        kv: (np.zeros(int(np.sum(folds_c != kv)), dtype=bool), np.zeros(int(np.sum(folds_c == kv)), dtype=bool))
+        for kv in (0, 1)
+    }
+    ib_c = compute_stratified_identification_bounds(
+        outcome_type="rmst", a_int=a_c, y_raw=t_c, t_norm_ctx=t_c, ev_ctx=ev_c,
+        horizon=1.0, X_ctx=np.zeros((n_c, 1)),
+        fold_partitions_arm0=fp_c, fold_partitions_arm1=fp_c,
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False, seed=0, folds=folds_c, fold_split_seed_effective=17,
+        require_explicit_fold_partitions=True,
+    )
+    assert ib_c["regime"] == "C"
+    y_lo_c = t_c.copy()
+    y_hi_c = np.where((ev_c == 1) | (t_c >= 1.0 - 1e-12), t_c, 1.0)
+    base_ex_c = {
+        "abstained": True, "point_estimate_withheld": True,
+        "abstention_reason": "insufficient_conditional_followup_support",
+        "cate_abstained": True, "cate_abstention_reason": "ate_abstained", "selected_alpha": 0.0,
+        "ctx_mu0_proj": None, "ctx_mu1_proj": None, "ctx_cate_proj": None, "ctx_ate_coherence_err": None,
+        "query_structural_supported": [False, False], "warnings": [],
+        "ate_bound_low": ib_c["ate_bound_low"], "ate_bound_high": ib_c["ate_bound_high"],
+        "manski_ate_bound": ib_c["manski_ate_bound"], "identification_bounds": ib_c,
+        "feasibility": {
+            "empirical_support_status": "empirical_followup_wall", "ate_feasible": False,
+            "ate_abstained": True, "ate_abstention_reasons": ["insufficient_conditional_followup_support"],
+            "ate_warnings": [], "cate_feasible": False, "cate_abstained": True,
+            "cate_abstention_reason": "ate_abstained", "cate_warnings": [],
+            "metrics": {
+                "n_ctx": n_c, "n0": 80, "n1": 80, "d_manual_varying": 1,
+                "effective_rank": 1.0, "p_eff_over_n_min": 0.0125, "wide_screen_reduced": False,
+                "global_treat_p": 0.5, "global_shared_conf_p": 0.5,
+                "ess_arm0": 80.0, "ess_arm1": 80.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+                "ess_raw_loo1_arm0": 79.0, "ess_raw_loo1_arm1": 79.0,
+                "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
+                "ess_rmst_arm0": 80.0, "ess_rmst_arm1": 80.0,
+                "max_weight_share_arm0": 0.0125, "max_weight_share_arm1": 0.0125,
+                "n_eff_cate_overlap": 40.0, "cate_mdes_oracle_1dof_lb": 0.25,
+                "cate_oof_dr_blp_slope": 0.0, "cate_oof_dr_blp_se": 0.1,
+                "cate_oof_rob_blp_slope": 0.0, "cate_oof_rob_blp_se": 0.1,
+            },
+        },
+        "capture_state_shift": {
+            "per_stream": {
+                s: {"ctx_rate": 1.0 if s == "manual" else 0.0, "q_rate": 1.0 if s == "manual" else 0.0, "abs_shift": 0.0, "unseen_q_count": 0}
+                for s in ("manual", "notes", "encounters", "labs", "vitals", "pros")
+            },
+            "unseen_modality_capture_query_mask": [False, False],
+            "unseen_joint_pattern_query_mask": [False, False],
+            "any_unseen_query_capture_state": False, "cohort_shift_warning": False,
+        },
+        "oof_selection": None, "prop_weights": None, "outcome_arm0_weights": None, "outcome_arm1_weights": None,
+        "cate_weights": None, "riesz_weights_arm0": None, "riesz_weights_arm1": None,
+        "neural_text_active": False, "neural_numeric_active": False, "n_text_num_neural_cols_mean": 0.0,
+        "sentence_nystrom_active": False, "balance_max_smd": None, "propensity_clip_rate": None,
+        "riesz_ess_arm0": None, "riesz_ess_arm1": None, "riesz_balance_residual_arm0": None,
+        "riesz_balance_residual_arm1": None, "riesz_sum_inv_median_dev": None, "riesz_sum_inv_max_dev": None,
+        "nu_ipw": None, "ess_ate_harmonic_diag": None, "query_positivity_supported": None,
+        "followup_unsupported_query_mask": None, "rmst_support_lrt_diag": None,
+        "unassessed_small_cell_warning": None, "neural_mil_active": False, "neural_mil_requested_mode": None,
+        "neural_mil_mode": None, "neural_mil_integration_mode": None, "neural_mil_inner_folds": None,
+        "neural_mil_sl_active_folds": None, "neural_mil_effective_unfreeze_layers": None,
+        "neural_mil_n_features": None, "neural_mil_dina_accepted_folds": None,
+        "neural_mil_dina_accepted_fits": None, "neural_mil_dina_total_fits": None,
+        "neural_mil_weights_sha256": None, "neural_mil_tokenizer_sha256": None,
+        "mil_weight_summary": {
+            "prop_mil_weight": None, "prop_stack_eligible": False,
+            "arm0_mil_weight": None, "arm0_stack_eligible": False,
+            "arm1_mil_weight": None, "arm1_stack_eligible": False,
+            "cate_mil_weight": None, "cate_stack_eligible": False,
+        },
+        "n_num_km_clusters_mean": None, "num_km_anisotropy_centering_applied": None,
+        "num_km_eff_sim_threshold": None, "num_km_eff_seed_stop_sim": None, "num_km_eff_merge_sim": None,
+    }
+    p_base_c = CausalPrediction(
+        mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+        ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+        propensity_q=np.array([0.5, 0.5]), extra=base_ex_c,
+    )
+    p_base_c.validate(2, "rmst", horizon=1.0, n_ctx=n_c, a_ctx=a_c, y_lo_ctx=y_lo_c, y_hi_ctx=y_hi_c, seed=0, n_folds=2)
+    assert len(p_base_c.digest("p003c", "r9_unified", version="v3", strict=True)) == 64
+
+    # Find two distinct arm-0 unsupported Case U-B rows to exchange
+    hc0 = np.asarray(ib_c["ctx_row_horizon_class_arm0"], dtype=np.int64)
+    ub0_idx = np.flatnonzero(hc0 == 0)
+    s0l_arr = np.asarray(ib_c["ctx_arm0_score_lo"], dtype=np.float64)
+    i_sw, j_sw = int(ub0_idx[0]), int(ub0_idx[np.flatnonzero(np.abs(s0l_arr[ub0_idx] - s0l_arr[ub0_idx[0]]) > 1e-6)[0]])
+
+    def _swap_scores(ex_d):
+        for k_s in ("ctx_arm0_score_lo", "ctx_arm0_score_hi"):
+            v_s = list(ex_d["identification_bounds"][k_s])
+            v_s[i_sw], v_s[j_sw] = v_s[j_sw], v_s[i_sw]
+            ex_d["identification_bounds"][k_s] = v_s
+
+    def _narrow_interval(ex_d):
+        ib_n = ex_d["identification_bounds"]
+        ib_n["pre_fallback_arm0_bound"] = None
+        ib_n["stratified_ate_bound"] = [-0.01, 0.01]
+        ib_n["ate_bound_low"] = -0.01
+        ib_n["ate_bound_high"] = 0.01
+        ib_n["bound_width_stratified"] = 0.02
+        wm = float(ib_n["bound_width_manski"])
+        ib_n["width_reduction_vs_manski"] = (wm - 0.02) / wm
+        ex_d["ate_bound_low"] = -0.01
+        ex_d["ate_bound_high"] = 0.01
+
+    p003c_attacks = [
+        ("null_pf_arm0_only", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", None)),
+        ("null_pf_arm1_only", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm1_bound", None)),
+        ("null_pf_ate_only", lambda e: e["identification_bounds"].__setitem__("pre_fallback_ate_bound", None)),
+        ("swap_plus_null_pf_arm0", lambda e: (_swap_scores(e), e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", None))),
+        (
+            "swap_null_pf_and_drop_horizons",
+            lambda e: (
+                _swap_scores(e),
+                e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", None),
+                [e["identification_bounds"].__setitem__(k, None) for k in ("ctx_row_t_max_arm0", "ctx_row_t_max_arm1", "ctx_row_horizon_class_arm0", "ctx_row_horizon_class_arm1")],
+            ),
+        ),
+        (
+            "null_pf_and_drop_scores",
+            lambda e: (
+                e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", None),
+                [e["identification_bounds"].__setitem__(k, None) for k in ("ctx_arm0_score_lo", "ctx_arm0_score_hi", "ctx_arm1_score_lo", "ctx_arm1_score_hi")],
+            ),
+        ),
+        ("fabricated_98pct_narrow_interval", _narrow_interval),
+    ]
+    for lbl_a, atk_fn in p003c_attacks:
+        ex_a = copy.deepcopy(base_ex_c)
+        atk_fn(ex_a)
+        pa = CausalPrediction(
+            p_base_c.mu0, p_base_c.mu1, p_base_c.cate, p_base_c.ate, p_base_c.ate_se,
+            p_base_c.ate_ci_low, p_base_c.ate_ci_high, p_base_c.propensity_q, ex_a,
+        )
+        with pytest.raises(ValueError, match="."):
+            pa.validate(2, "rmst", horizon=1.0, n_ctx=n_c, a_ctx=a_c, y_lo_ctx=y_lo_c, y_hi_ctx=y_hi_c, seed=0, n_folds=2)
+        with pytest.raises(ValueError, match="."):
+            pa.digest(f"p003c_{lbl_a}", "r9_unified", version="v3", strict=True)
+
+    # --- 2. P1-02C: Semantically impossible positive feasibility metrics rejected in validate & strict v3 ---
+    ex_s3_c = copy.deepcopy(base_ex_c)
+    ex_s3_c.update({
+        "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+        "cate_abstained": False, "cate_abstention_reason": None, "selected_alpha": 0.5,
+        "ctx_mu0_proj": [0.2, 0.4] * 80, "ctx_mu1_proj": [0.3, 0.7] * 80,
+        "ctx_cate_proj": [0.1, 0.3] * 80, "ctx_ate_coherence_err": 0.0,
+        "query_structural_supported": [True, True],
+        "ate_bound_low": None, "ate_bound_high": None, "manski_ate_bound": None,
+        "identification_bounds": None,
+        "riesz_ess_arm0": 75.0, "riesz_ess_arm1": 75.0, "nu_ipw": 150.0, "ess_ate_harmonic_diag": 150.0,
+    })
+    ex_s3_c["feasibility"].update({
+        "empirical_support_status": "supported_point_identified",
+        "ate_feasible": True, "ate_abstained": False, "ate_abstention_reasons": [],
+        "cate_feasible": True, "cate_abstained": False, "cate_abstention_reason": None,
+    })
+    p_s3_c = CausalPrediction(
+        mu0=np.array([0.2, 0.4]), mu1=np.array([0.3, 0.7]), cate=np.array([0.1, 0.3]),
+        ate=0.2, ate_se=0.05, ate_ci_low=0.1, ate_ci_high=0.3,
+        propensity_q=np.array([0.5, 0.5]), extra=ex_s3_c,
+    )
+    p_s3_c.validate(2, "binary", n_ctx=n_c, a_ctx=a_c)
+    assert len(p_s3_c.digest("p102c_ok", "r9_unified", version="v3", strict=True)) == 64
+
+    p102c_both_attacks = [
+        ("ess_arm0_1e8", lambda e: e["feasibility"]["metrics"].__setitem__("ess_arm0", 1e8)),
+        ("n_eff_cate_1e7", lambda e: e["feasibility"]["metrics"].__setitem__("n_eff_cate_overlap", 1e7)),
+        ("n_eff_cate_above_quarter", lambda e: e["feasibility"]["metrics"].__setitem__("n_eff_cate_overlap", 100.0)),
+        ("ess_ratio_mismatch", lambda e: e["feasibility"]["metrics"].__setitem__("ess_ratio_arm0", 0.01)),
+        ("ess_loo1_above_n_minus_1", lambda e: e["feasibility"]["metrics"].__setitem__("ess_raw_loo1_arm0", 80.0)),
+        ("ess_loo1_ratio_mismatch", lambda e: e["feasibility"]["metrics"].__setitem__("ess_raw_loo1_ratio_arm0", 0.5)),
+        ("ess_rmst_above_n0", lambda e: e["feasibility"]["metrics"].__setitem__("ess_rmst_arm0", 85.0)),
+        ("lmax_below_inv_ess", lambda e: e["feasibility"]["metrics"].__setitem__("max_weight_share_arm0", 0.005)),
+        ("riesz_ess_above_n0", lambda e: e.__setitem__("riesz_ess_arm0", 85.0)),
+        ("nu_ipw_above_n", lambda e: e.__setitem__("nu_ipw", 200.0)),
+        ("harmonic_ess_above_n", lambda e: e.__setitem__("ess_ate_harmonic_diag", 200.0)),
+        ("effective_rank_above_d", lambda e: e["feasibility"]["metrics"].__setitem__("effective_rank", 5.0)),
+    ]
+    for lbl_m, fn_m in p102c_both_attacks:
+        em = copy.deepcopy(ex_s3_c)
+        fn_m(em)
+        pm = CausalPrediction(p_s3_c.mu0, p_s3_c.mu1, p_s3_c.cate, p_s3_c.ate, p_s3_c.ate_se, p_s3_c.ate_ci_low, p_s3_c.ate_ci_high, p_s3_c.propensity_q, em)
+        with pytest.raises(ValueError):
+            pm.validate(2, "binary", n_ctx=n_c, a_ctx=a_c)
+        with pytest.raises(ValueError):
+            pm.digest(f"p102c_{lbl_m}", "r9_unified", version="v3", strict=True)
+
+    # Arm counts 15/145 contradicted by authentic balanced a_ctx (80/80) MUST fail validate(a_ctx=a_c)
+    ex_arm_lie = copy.deepcopy(ex_s3_c)
+    ex_arm_lie["feasibility"]["metrics"].update({
+        "n0": 15, "n1": 145, "p_eff_over_n_min": 1.0 / 15.0,
+        "ess_arm0": 15.0, "ess_arm1": 145.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+        "ess_raw_loo1_arm0": 14.0, "ess_raw_loo1_arm1": 144.0,
+        "ess_rmst_arm0": 15.0, "ess_rmst_arm1": 145.0,
+        "max_weight_share_arm0": 1.0 / 15.0, "max_weight_share_arm1": 1.0 / 145.0,
+    })
+    ex_arm_lie["riesz_ess_arm0"] = 14.0
+    p_arm_lie = CausalPrediction(p_s3_c.mu0, p_s3_c.mu1, p_s3_c.cate, p_s3_c.ate, p_s3_c.ate_se, p_s3_c.ate_ci_low, p_s3_c.ate_ci_high, p_s3_c.propensity_q, ex_arm_lie)
+    with pytest.raises(ValueError, match="feasibility.metrics.n0"):
+        p_arm_lie.validate(2, "binary", n_ctx=n_c, a_ctx=a_c)
+    # p_eff_over_n_min cross-field mismatch rejected by validate()
+    ex_peff_lie = copy.deepcopy(ex_s3_c)
+    ex_peff_lie["feasibility"]["metrics"]["p_eff_over_n_min"] = 0.005
+    p_peff_lie = CausalPrediction(p_s3_c.mu0, p_s3_c.mu1, p_s3_c.cate, p_s3_c.ate, p_s3_c.ate_se, p_s3_c.ate_ci_low, p_s3_c.ate_ci_high, p_s3_c.propensity_q, ex_peff_lie)
+    with pytest.raises(ValueError, match="p_eff_over_n_min"):
+        p_peff_lie.validate(2, "binary", n_ctx=n_c, a_ctx=a_c)
+
+    # --- 3. P2-04C: Non-default n_folds=2 on n=20 and n=22 balanced binary cohorts ---
+    for n_bal in (20, 22):
+        n_half = n_bal // 2
+        a_bal = np.array([0] * n_half + [1] * n_half, dtype=np.int64)
+        y_bal = np.array([0.0, 1.0] * n_half, dtype=np.float64)
+        f_bal2 = _swap_symmetric_folds_local(a_bal, 2, seed=17)
+        ib_bal2 = compute_stratified_identification_bounds(
+            outcome_type="binary", a_int=a_bal, y_raw=y_bal, t_norm_ctx=None, ev_ctx=None,
+            horizon=None, X_ctx=None, abstention_reasons=["insufficient_sample_size"],
+            positivity_failed=False, seed=0, folds=f_bal2, fold_split_seed_effective=17,
+        )
+        assert ib_bal2["n_folds_effective"] == 2
+        ex_b2 = copy.deepcopy(base_ex_c)
+        ex_b2.update({
+            "abstention_reason": "insufficient_sample_size",
+            "ate_bound_low": ib_bal2["ate_bound_low"], "ate_bound_high": ib_bal2["ate_bound_high"],
+            "manski_ate_bound": ib_bal2["manski_ate_bound"], "identification_bounds": ib_bal2,
+        })
+        ex_b2["feasibility"].update({
+            "empirical_support_status": "operational_infeasible",
+            "ate_abstention_reasons": ["insufficient_sample_size"],
+        })
+        ex_b2["feasibility"]["metrics"].update({
+            "n_ctx": n_bal, "n0": n_half, "n1": n_half, "p_eff_over_n_min": 1.0 / float(n_half),
+            "ess_arm0": float(n_half), "ess_arm1": float(n_half), "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+            "ess_raw_loo1_arm0": float(n_half - 1), "ess_raw_loo1_arm1": float(n_half - 1),
+            "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
+            "ess_rmst_arm0": None, "ess_rmst_arm1": None,
+            "max_weight_share_arm0": 1.0 / float(n_half), "max_weight_share_arm1": 1.0 / float(n_half),
+            "n_eff_cate_overlap": 0.25 * float(n_bal),
+        })
+        p_b2 = CausalPrediction(
+            mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=np.array([0.5, 0.5]), extra=ex_b2,
+        )
+        p_b2.validate(2, "binary", n_ctx=n_bal, a_ctx=a_bal, y_lo_ctx=y_bal, y_hi_ctx=y_bal, seed=0, n_folds=2)
+        with pytest.raises(ValueError, match="n_folds_effective"):
+            p_b2.validate(2, "binary", n_ctx=n_bal, a_ctx=a_bal, y_lo_ctx=y_bal, y_hi_ctx=y_bal, seed=0, n_folds=5)
+
+    # --- 4. P2-05C: Redundant representation invariance (1, 28, 33, 50 copies + sign-flip/scale/reversal/swap) ---
+    from oci.swarm_pipeline.joint_support import fit_fold_local_positivity_partitions_full
+    n_x = 600
+    g_x = np.arange(n_x) % 4
+    x0 = (g_x >= 2).astype(np.float64)
+    x1 = ((g_x % 2) == 1).astype(np.float64)
+    a_x = np.zeros(n_x, dtype=np.int64)
+    rng_x = np.random.default_rng(2026)
+    for cell_v in range(4):
+        idx_cv = np.flatnonzero(g_x == cell_v)
+        if cell_v == 3:
+            a_x[idx_cv] = 1  # exact arm-0 positivity wall in (x0=1, x1=1)
+        elif cell_v == 0:
+            a_x[idx_cv] = 0  # exact arm-1 positivity wall in (x0=0, x1=0) -> exact 0 marginal imbalance!
+        else:
+            a_x[idx_cv] = rng_x.binomial(1, 0.5, size=idx_cv.size)
+    folds_x = (np.arange(n_x) % 5).astype(np.int64)
+
+    def _u0_u1_fold_counts(X_mat: np.ndarray, a_vec: np.ndarray) -> tuple[list[int], list[int]]:
+        st_x = FactualStudy("p205c", "binary", "tabular_only", a_vec, np.zeros(n_x), 4, X_mat, X_mat[:4])
+        fp0_x, fp1_x = fit_fold_local_positivity_partitions_full(st_x, None, folds_x)
+        return (
+            [int(np.sum(fp0_x[k][1])) for k in range(5)],
+            [int(np.sum(fp1_x[k][1])) for k in range(5)],
+        )
+
+    ref_u0, ref_u1 = _u0_u1_fold_counts(np.column_stack([x0, x1]), a_x)
+    assert all(c > 0 for c in ref_u0), f"Expected non-zero XOR arm-0 wall, got {ref_u0}"
+    for k_rep in (28, 33, 50):
+        # Mix exact copies, positively rescaled copies, and sign-flipped copies
+        cols_rep = []
+        for r_i in range(k_rep):
+            if r_i % 3 == 0:
+                cols_rep.append(x0)
+                cols_rep.append(x1)
+            elif r_i % 3 == 1:
+                cols_rep.append(7.5 * x0 - 3.0)
+                cols_rep.append(4.2 * x1 + 1.5)
+            else:
+                cols_rep.append(1.0 - x0)
+                cols_rep.append(-2.0 * x1 + 5.0)
+        X_rep = np.column_stack(cols_rep)
+        cnt_fwd0, cnt_fwd1 = _u0_u1_fold_counts(X_rep, a_x)
+        cnt_rev0, cnt_rev1 = _u0_u1_fold_counts(X_rep[:, ::-1].copy(), a_x)
+        assert cnt_fwd0 == ref_u0 and cnt_fwd1 == ref_u1, f"P2-05C failed for {k_rep} copies: {cnt_fwd0} != {ref_u0}"
+        assert cnt_rev0 == ref_u0 and cnt_rev1 == ref_u1, f"P2-05C reversal failed for {k_rep} copies: {cnt_rev0} != {ref_u0}"
+        # Treatment-swap symmetry: arm-1 counts under 1-a equal arm-0 counts under a
+        cnt_sw0, cnt_sw1 = _u0_u1_fold_counts(X_rep, 1 - a_x)
+        assert cnt_sw1 == ref_u0 and cnt_sw0 == ref_u1, f"P2-05C swap symmetry failed for {k_rep} copies"
+
+    # Genuinely distinct 70-column over-budget tied discrete block stays reversal- & swap-invariant
+    rng_d = np.random.default_rng(77)
+    X_70 = rng_d.integers(0, 2, size=(n_x, 70)).astype(np.float64)
+    st70_f = FactualStudy("p205c_70f", "binary", "tabular_only", a_x, np.zeros(n_x), 4, X_70, X_70[:4])
+    st70_r = FactualStudy("p205c_70r", "binary", "tabular_only", a_x, np.zeros(n_x), 4, X_70[:, ::-1].copy(), X_70[:4, ::-1].copy())
+    st70_s = FactualStudy("p205c_70s", "binary", "tabular_only", 1 - a_x, np.zeros(n_x), 4, X_70, X_70[:4])
+    fp0_70f, fp1_70f = fit_fold_local_positivity_partitions_full(st70_f, None, folds_x)
+    fp0_70r, fp1_70r = fit_fold_local_positivity_partitions_full(st70_r, None, folds_x)
+    fp0_70s, fp1_70s = fit_fold_local_positivity_partitions_full(st70_s, None, folds_x)
+    for k in range(5):
+        assert np.array_equal(fp0_70f[k][1], fp0_70r[k][1]) and np.array_equal(fp1_70f[k][1], fp1_70r[k][1])
+        assert np.array_equal(fp0_70f[k][1], fp1_70s[k][1]) and np.array_equal(fp1_70f[k][1], fp0_70s[k][1])
 
 
 

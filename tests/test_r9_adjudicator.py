@@ -775,15 +775,59 @@ def test_dev_vs_d8_strict_threshold_boundaries() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _build_frozen_9_gate6_probes(*, all_pass: bool = True) -> list[ProbeResult]:
+    """Build a schema-complete 9-probe frozen Gate 6 roster matching run_r9_strict_invariance_probes."""
+    details_by_name: dict[str, dict[str, Any]] = {
+        "treatment_swap_equivariance": {"by_outcome": {"binary": 0.0}, "max_norm_err": 0.0, "tol": 1e-6},
+        "continuous_affine_equivariance": {
+            "by_transform": {"neg": 0.0},
+            "components": {"ate": 0.0},
+            "include_negative": True,
+            "max_norm_err": 0.0,
+            "tol": 1e-6,
+        },
+        "column_permutation_and_coding_invariance": {"components": {"ate": 0.0}, "max_err": 0.0, "tol": 1e-4},
+        "query_batch_independence": {"components": {"ate": 0.0}, "max_err": 0.0, "tol": 0.0},
+        "confounded_null_and_prognostic_pair_falsification": {
+            "conf_null_pos": {"ate": 0.0},
+            "conf_null_rev": {"ate": 0.0},
+            "prog_pair_null": {"opened": False},
+            "rct_null": {"opened": False},
+        },
+        "text_note_order_and_boilerplate_invariance": {
+            "boilerplate_shift": 0.0,
+            "note_order_max_err": 0.0,
+            "tol": 1e-6,
+        },
+        "small_n_stability": {"binary": {"abstained": True}, "continuous": {"abstained": True}},
+        "rmst_swap_and_horizon_equivariance": {
+            "horizon_scale_norm_err": 0.0,
+            "swap_norm_err": 0.0,
+            "tol": 1e-6,
+        },
+        "high_dim_noise_do_no_harm_multiseed": {
+            "baseline_git_head": adj.FROZEN_R9_PROBE6_BASELINE_GIT_HEAD,
+            "baseline_sha256": adj.FROZEN_R9_PROBE6_BASELINE_SHA256,
+            "mean_pehe_clean": 0.28,
+            "mean_pehe_noisy": 0.33,
+            "mean_flat_pehe": 0.54,
+            "n_seeds": 5,
+            "per_seed": [{"seed": s, "pehe_clean": 0.28, "pehe_noisy": 0.33} for s in range(5)],
+        },
+    }
+    probes: list[ProbeResult] = []
+    for idx, pname in enumerate(adj.FROZEN_R9_GATE6_MANDATORY_PROBES):
+        ok = True if all_pass else (idx != 0)
+        probes.append(ProbeResult(name=pname, passed=ok, mandatory=True, details=details_by_name[pname]))
+    return probes
+
+
 def test_m2_adj_2_run_gate6_probes_uses_report_passed(monkeypatch: pytest.MonkeyPatch) -> None:
     import benchmarks.swarm_bench_v1.anti_cheating as ac
 
     fake_report = ProbeSuiteReport(
         passed=True,
-        probes=[
-            ProbeResult(name="p1", passed=True, mandatory=True, details={"err": 0.0}),
-            ProbeResult(name="p2", passed=True, mandatory=True, details={"err": 0.0}),
-        ],
+        probes=_build_frozen_9_gate6_probes(all_pass=True),
     )
     monkeypatch.setattr(adj, "_build_estimator", lambda variant, overrides: object())
     monkeypatch.setattr(ac, "get_frozen_v35_base_probe6_baseline", lambda: {"baseline_id": "mock"})
@@ -791,8 +835,9 @@ def test_m2_adj_2_run_gate6_probes_uses_report_passed(monkeypatch: pytest.Monkey
 
     out = adj._run_gate6_probes("round9_unified", {})
     assert out["passed"] is True
-    assert out["n_passed"] == 2
-    assert out["n_total"] == 2
+    assert out["n_passed"] == 9
+    assert out["n_total"] == 9
+    assert out["roster_verified"] is True
     assert out["summary"]["passed"] is True
 
 
@@ -922,19 +967,20 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
 
     laws, cand, base = _build_all_passing_suite(n_draws=4)
 
-    # 1. Both ProbeSuiteReport.summary_dict() map format AND list format normalize identically.
+    # 1. Both ProbeSuiteReport.summary_dict() map format AND list format normalize identically
+    #    for the exact frozen 9-probe mandatory Gate 6 roster!
     rep = ProbeSuiteReport(
         passed=True,
-        probes=[
-            ProbeResult(name="probe_1_row_perm", passed=True, mandatory=True, details={"max_diff": 0.0}),
-            ProbeResult(name="probe_6_honest_null", passed=True, mandatory=True, details={"fpr": 0.0}),
-        ],
+        probes=_build_frozen_9_gate6_probes(all_pass=True),
     )
     g6_summary_path = tmp_path / "gate6_summary.json"
     g6_summary_path.write_text(json.dumps(rep.summary_dict()), encoding="utf-8")
 
     out_dir = tmp_path / "sweep_out"
-    out_dir.mkdir()
+    (out_dir / "jobs").mkdir(parents=True)
+    # Write a couple of job JSONs to verify jobs_sha256_manifest.json emission
+    (out_dir / "jobs" / "syn_f1_bin__d0__factual.json").write_text('{"job_key":"syn_f1_bin__d0__factual"}\n', encoding="utf-8")
+    (out_dir / "jobs" / "syn_f1_bin__d1__factual.json").write_text('{"job_key":"syn_f1_bin__d1__factual"}\n', encoding="utf-8")
 
     def _fake_compute_dev_scorecard(
         cand_dir: Path,
@@ -968,42 +1014,89 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
 
     sc_json = json.loads((out_dir / "scorecard.json").read_text(encoding="utf-8"))
     sc_md = (out_dir / "scorecard.md").read_text(encoding="utf-8")
+    jman_path = out_dir / "jobs_sha256_manifest.json"
+    assert jman_path.is_file()
+    jman = json.loads(jman_path.read_text(encoding="utf-8"))
+    assert jman["n_jobs"] == 2
+    assert len(jman["aggregate_sha256"]) == 64
+    assert sc_json["jobs_manifest_sha256"] == jman["aggregate_sha256"]
+    assert f"**Jobs Manifest SHA-256:** `{jman['aggregate_sha256']}`" in sc_md
+
     g6 = sc_json["gates"]["gate6"]
     assert g6["passed"] is True
-    assert g6["n_passed"] == 2
-    assert g6["n_total"] == 2
+    assert g6["n_passed"] == 9
+    assert g6["n_total"] == 9
+    assert g6["roster_verified"] is True
     assert len(g6["source_sha256"]) == 64
-    assert [p["name"] for p in g6["probes"]] == ["probe_1_row_perm", "probe_6_honest_null"]
+    assert [p["name"] for p in g6["probes"]] == list(adj.FROZEN_R9_GATE6_MANDATORY_PROBES)
     assert (out_dir / "gate6_probes.json").exists()
-    assert "| **Gate 6 (Invariance + Probe 6)** | `PASS` | 2/2 probes |" in sc_md
-    assert "- **Gate 6 (`PASS`):** failed=[] (2/2 probes)" in sc_md
+    assert "| **Gate 6 (Invariance + Probe 6)** | `PASS` | 9/9 probes |" in sc_md
+    assert "- **Gate 6 (`PASS`):** failed=[] (9/9 probes)" in sc_md
     assert "## Gate 6 Strict Invariance & Probe 6" in sc_md
-    assert "| `probe_1_row_perm` | `True` | `PASS` |" in sc_md
-    assert "| `probe_6_honest_null` | `True` | `PASS` |" in sc_md
+    assert "| `treatment_swap_equivariance` | `True` | `PASS` |" in sc_md
+    assert "| `high_dim_noise_do_no_harm_multiseed` | `True` | `PASS` |" in sc_md
 
     # List format (the written gate6_probes.json itself) also round-trips cleanly.
     reloaded = adj._load_gate6_json(out_dir / "gate6_probes.json")
     assert reloaded["passed"] is True
-    assert reloaded["n_passed"] == 2
-    assert reloaded["n_total"] == 2
+    assert reloaded["n_passed"] == 9
+    assert reloaded["n_total"] == 9
 
-    # 2. Fail closed when top-level 'passed' contradicts a failed mandatory probe.
-    bad_g6_path = tmp_path / "gate6_tampered.json"
-    bad_g6_path.write_text(
-        json.dumps(
+    # 2. P1-03C: Reject Astra's exact non-mandatory unknown single-probe counterexample!
+    with pytest.raises(ValueError, match="probe roster mismatch"):
+        adj._normalize_gate6_report(
             {
                 "passed": True,
-                "probes": {
-                    "probe_1_row_perm": {"passed": False, "mandatory": True, "details": {}},
-                },
+                "probes": [{"name": "other", "mandatory": False, "passed": False, "details": {"x": 1}}],
             }
-        ),
-        encoding="utf-8",
-    )
+        )
+
+    # 3. P1-03C: Reject missing probe (8/9), extra probe (10/9), and mandatory=False on any frozen probe!
+    full_list = [
+        {"name": p.name, "passed": p.passed, "mandatory": True, "details": dict(p.details)}
+        for p in _build_frozen_9_gate6_probes(all_pass=True)
+    ]
+    with pytest.raises(ValueError, match="probe roster mismatch"):
+        adj._normalize_gate6_report({"passed": True, "probes": full_list[:-1]})
+    with pytest.raises(ValueError, match="probe roster mismatch"):
+        adj._normalize_gate6_report(
+            {
+                "passed": True,
+                "probes": full_list
+                + [{"name": "extra_probe", "passed": True, "mandatory": True, "details": {"x": 1}}],
+            }
+        )
+    bad_mand = [dict(p) for p in full_list]
+    bad_mand[0]["mandatory"] = False
+    with pytest.raises(ValueError, match="must have mandatory=True"):
+        adj._normalize_gate6_report({"passed": True, "probes": bad_mand})
+
+    # 4. P1-03C: Reject tampered Probe 6 baseline SHA-256, missing detail keys, and mismatched commit_sha!
+    bad_p6 = [dict(p, details=dict(p["details"])) for p in full_list]
+    bad_p6[-1]["details"]["baseline_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="baseline_sha256 mismatch"):
+        adj._normalize_gate6_report({"passed": True, "probes": bad_p6})
+
+    bad_det = [dict(p, details=dict(p["details"])) for p in full_list]
+    bad_det[0]["details"] = {"only_bogus": 1}
+    with pytest.raises(ValueError, match="missing required evidence keys"):
+        adj._normalize_gate6_report({"passed": True, "probes": bad_det})
+
+    with pytest.raises(ValueError, match="commit_sha mismatch"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": full_list, "commit_sha": "a" * 40},
+            expected_commit_sha="b" * 40,
+        )
+
+    # 5. Fail closed when top-level 'passed' contradicts a failed mandatory probe.
+    bad_pass = [dict(p) for p in full_list]
+    bad_pass[0]["passed"] = False
+    bad_g6_path = tmp_path / "gate6_tampered.json"
+    bad_g6_path.write_text(json.dumps({"passed": True, "probes": bad_pass}), encoding="utf-8")
     with pytest.raises(ValueError, match="disagrees with mandatory probes"):
         adj._load_gate6_json(bad_g6_path)
 
-    # 3. Reject conflicting --run-gate6-probes and --gate6-json flags.
+    # 6. Reject conflicting --run-gate6-probes and --gate6-json flags.
     with pytest.raises(ValueError, match="Pass at most one"):
         adj.main(
             [

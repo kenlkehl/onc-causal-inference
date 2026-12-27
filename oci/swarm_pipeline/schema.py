@@ -556,7 +556,11 @@ class CausalPrediction:
                     if int(n_folds) <= 1 or n_min_nf < 2 or n_nf_r < 2:
                         exp_n_f = 1
                     else:
-                        k_base = int(n_folds) if n_min_nf >= 20 else (min(int(n_folds), 3) if n_min_nf >= 10 else 2)
+                        k_base = (
+                            int(n_folds)
+                            if n_min_nf >= 20
+                            else (min(int(n_folds), 3) if n_min_nf >= 10 else min(int(n_folds), 2))
+                        )
                         exp_n_f = max(2, min(k_base, n_nf_r))
                     if int(n_f_eff) != exp_n_f:
                         raise ValueError(
@@ -1082,7 +1086,9 @@ class CausalPrediction:
                         )
                         if zero_unsup_v and not bool(ib.get("degenerate_fallback", False)):
                             raise ValueError("All-supported ctx masks on abstained Regime B/C require degenerate_fallback=True")
-                        # Exact deterministic fallback-trigger reconstruction when pre_fallback_* fields present (M1g P1-D09)
+                        # Audit #2c P0-03C: Unconditionally require pre_fallback_* on bounded R9 Regimes B/C
+                        # and enforce each state-specific evidence contract independently (never skip score,
+                        # horizon/class, Tier-1, or targeting-weight reconstruction if a pre-fallback bound is missing!).
                         pf_ate = ib.get("pre_fallback_ate_bound")
                         pf_a0 = ib.get("pre_fallback_arm0_bound")
                         pf_a1 = ib.get("pre_fallback_arm1_bound")
@@ -1093,6 +1099,31 @@ class CausalPrediction:
                             raise ValueError("crossover_fallback=True requires non-None tier1_ub_ate_bound")
                         if (not cb_flag) and t1_ub is not None:
                             raise ValueError("crossover_fallback=False requires tier1_ub_ate_bound=None")
+                        pf_tuple = (pf_ate, pf_a0, pf_a1)
+                        if is_r9_contract and abstained and outcome_type != "continuous":
+                            if not all(x is not None for x in pf_tuple):
+                                raise ValueError(
+                                    f"Regime {regime_v} unconditionally requires pre_fallback_ate_bound, "
+                                    "pre_fallback_arm0_bound, and pre_fallback_arm1_bound non-None"
+                                )
+                        elif any(x is not None for x in pf_tuple) and not all(x is not None for x in pf_tuple):
+                            raise ValueError(
+                                "pre_fallback_ate_bound, pre_fallback_arm0_bound, and pre_fallback_arm1_bound "
+                                "must be all present or all None"
+                            )
+                        ub_bad_v = False
+                        if t1_ub is not None:
+                            if not isinstance(t1_ub, (list, tuple)) or len(t1_ub) != 2:
+                                raise ValueError("tier1_ub_ate_bound must be a 2-element [lo, hi] bound")
+                            l_ub_v, u_ub_v = float(t1_ub[0]), float(t1_ub[1])
+                            if not (math.isfinite(l_ub_v) and math.isfinite(u_ub_v)):
+                                raise ValueError("tier1_ub_ate_bound contains non-finite bound")
+                            d_lo_ub = -h_ref * (1.0 + 1e-6)
+                            d_hi_ub = h_ref * (1.0 + 1e-6)
+                            if l_ub_v < d_lo_ub or l_ub_v > d_hi_ub or u_ub_v < d_lo_ub or u_ub_v > d_hi_ub:
+                                raise ValueError(f"tier1_ub_ate_bound out of [-H, H]: [{l_ub_v}, {u_ub_v}]")
+                            ub_bad_v = bool(u_ub_v <= l_ub_v + 1e-12 * h_ref)
+                        l_r = u_r = l0_r = u0_r = l1_r = u1_r = None
                         if pf_ate is not None and pf_a0 is not None and pf_a1 is not None:
                             for p_lbl, p_val, p_is_ate in (
                                 ("pre_fallback_ate_bound", pf_ate, True),
@@ -1117,18 +1148,6 @@ class CausalPrediction:
                                 raise ValueError(
                                     f"crossover_fallback={cb_flag} inconsistent with reconstructed trigger {exp_cb}"
                                 )
-                            ub_bad_v = False
-                            if t1_ub is not None:
-                                if not isinstance(t1_ub, (list, tuple)) or len(t1_ub) != 2:
-                                    raise ValueError("tier1_ub_ate_bound must be a 2-element [lo, hi] bound")
-                                l_ub_v, u_ub_v = float(t1_ub[0]), float(t1_ub[1])
-                                if not (math.isfinite(l_ub_v) and math.isfinite(u_ub_v)):
-                                    raise ValueError("tier1_ub_ate_bound contains non-finite bound")
-                                d_lo_ub = -h_ref * (1.0 + 1e-6)
-                                d_hi_ub = h_ref * (1.0 + 1e-6)
-                                if l_ub_v < d_lo_ub or l_ub_v > d_hi_ub or u_ub_v < d_lo_ub or u_ub_v > d_hi_ub:
-                                    raise ValueError(f"tier1_ub_ate_bound out of [-H, H]: [{l_ub_v}, {u_ub_v}]")
-                                ub_bad_v = bool(u_ub_v <= l_ub_v + 1e-12 * h_ref)
                             exp_db = bool(
                                 zero_unsup_v or (exp_cb and ub_bad_v) or ((regime_v == "B") and raw_bad_v)
                             )
@@ -1143,121 +1162,127 @@ class CausalPrediction:
                             elif cb_flag and (not db_flag):
                                 if abs(s_lo - float(t1_ub[0])) > 1e-12 or abs(s_hi - float(t1_ub[1])) > 1e-12:
                                     raise ValueError("Tier-1 fallback stratified_ate_bound != tier1_ub_ate_bound")
-                            # Primary pre-clamping score vector reconstruction (M1h P1-D09 / Audit #2b P0-06B)
-                            sc_keys = (
-                                "ctx_arm0_score_lo",
-                                "ctx_arm0_score_hi",
-                                "ctx_arm1_score_lo",
-                                "ctx_arm1_score_hi",
+                        # Independent Regime B vs Regime C per-row horizon/class presence contract (Audit #2c P0-03C)
+                        h_keys = (
+                            "ctx_row_t_max_arm0",
+                            "ctx_row_t_max_arm1",
+                            "ctx_row_horizon_class_arm0",
+                            "ctx_row_horizon_class_arm1",
+                        )
+                        if regime_v == "B" and any(ib.get(hk) is not None for hk in h_keys):
+                            raise ValueError("Regime B requires ctx_row_t_max_arm* and ctx_row_horizon_class_arm* all None")
+                        if regime_v == "C" and is_r9_contract and abstained and not all(ib.get(hk) is not None for hk in h_keys):
+                            raise ValueError(
+                                "Regime C unconditionally requires all 4 ctx_row_t_max/horizon_class vectors non-None"
                             )
-                            sc_present = [ib.get(k) is not None for k in sc_keys]
-                            if is_r9_contract and abstained and regime_v in ("B", "C") and not all(sc_present):
-                                raise ValueError(
-                                    f"Regime {regime_v} requires all 4 primary score vectors ctx_arm*_score_* non-None"
-                                )
-                            if any(sc_present) and not all(sc_present):
-                                raise ValueError("ctx_arm*_score_* vectors must be all present or all None")
-                            s0l = s0h = s1l = s1h = None
-                            if all(sc_present):
-                                s0l = np.asarray(ib["ctx_arm0_score_lo"], dtype=np.float64).reshape(-1)
-                                s0h = np.asarray(ib["ctx_arm0_score_hi"], dtype=np.float64).reshape(-1)
-                                s1l = np.asarray(ib["ctx_arm1_score_lo"], dtype=np.float64).reshape(-1)
-                                s1h = np.asarray(ib["ctx_arm1_score_hi"], dtype=np.float64).reshape(-1)
-                                if not (s0l.size == s0h.size == s1l.size == s1h.size and s0l.size > 0):
-                                    raise ValueError("ctx_arm*_score_* vectors must be equal-length non-empty")
-                                if not (
-                                    np.all(np.isfinite(s0l))
-                                    and np.all(np.isfinite(s0h))
-                                    and np.all(np.isfinite(s1l))
-                                    and np.all(np.isfinite(s1h))
+                        # Primary pre-clamping score vector reconstruction (M1h P1-D09 / Audit #2b P0-06B / #2c P0-03C)
+                        sc_keys = (
+                            "ctx_arm0_score_lo",
+                            "ctx_arm0_score_hi",
+                            "ctx_arm1_score_lo",
+                            "ctx_arm1_score_hi",
+                        )
+                        sc_present = [ib.get(k) is not None for k in sc_keys]
+                        if is_r9_contract and abstained and regime_v in ("B", "C") and not all(sc_present):
+                            raise ValueError(
+                                f"Regime {regime_v} requires all 4 primary score vectors ctx_arm*_score_* non-None"
+                            )
+                        if any(sc_present) and not all(sc_present):
+                            raise ValueError("ctx_arm*_score_* vectors must be all present or all None")
+                        s0l = s0h = s1l = s1h = None
+                        if all(sc_present):
+                            s0l = np.asarray(ib["ctx_arm0_score_lo"], dtype=np.float64).reshape(-1)
+                            s0h = np.asarray(ib["ctx_arm0_score_hi"], dtype=np.float64).reshape(-1)
+                            s1l = np.asarray(ib["ctx_arm1_score_lo"], dtype=np.float64).reshape(-1)
+                            s1h = np.asarray(ib["ctx_arm1_score_hi"], dtype=np.float64).reshape(-1)
+                            if not (s0l.size == s0h.size == s1l.size == s1h.size and s0l.size > 0):
+                                raise ValueError("ctx_arm*_score_* vectors must be equal-length non-empty")
+                            if not (
+                                np.all(np.isfinite(s0l))
+                                and np.all(np.isfinite(s0h))
+                                and np.all(np.isfinite(s1l))
+                                and np.all(np.isfinite(s1h))
+                            ):
+                                raise ValueError("ctx_arm*_score_* vectors must be finite")
+                            if n_ctx is not None and s0l.size != n_ctx:
+                                raise ValueError("ctx_arm*_score_* length != n_ctx")
+                            # M1i/M1j P1-D09: supported-row lo == hi equality!
+                            if cm0 is not None and len(cm0) == s0l.size:
+                                m0_b = np.asarray(cm0, dtype=bool)
+                                if np.any(m0_b) and float(np.max(np.abs(s0l[m0_b] - s0h[m0_b]))) > 1e-12:
+                                    raise ValueError("Supported arm-0 rows must satisfy ctx_arm0_score_lo == ctx_arm0_score_hi")
+                            if cm1 is not None and len(cm1) == s1l.size:
+                                m1_b = np.asarray(cm1, dtype=bool)
+                                if np.any(m1_b) and float(np.max(np.abs(s1l[m1_b] - s1h[m1_b]))) > 1e-12:
+                                    raise ValueError("Supported arm-1 rows must satisfy ctx_arm1_score_lo == ctx_arm1_score_hi")
+                            # M1j P1-D09 / Audit #2b P0-06B: Regime B vs Regime C per-row horizon & Case U-B raw-data authentication
+                            hc_arrs: dict[int, np.ndarray] = {}
+                            if regime_v == "C":
+                                if not all(ib.get(hk) is not None for hk in h_keys):
+                                    raise ValueError(
+                                        "Regime C unconditionally requires all 4 ctx_row_t_max/horizon_class vectors non-None"
+                                    )
+                                uniq_f_h = sorted(set(cfolds)) if cfolds is not None else []
+                                f_to_idx = {fv: fi for fi, fv in enumerate(uniq_f_h)}
+                                for arm_h, tk_h, ck_h, sl_h, sh_h, cm_h in (
+                                    (0, "ctx_row_t_max_arm0", "ctx_row_horizon_class_arm0", s0l, s0h, cm0),
+                                    (1, "ctx_row_t_max_arm1", "ctx_row_horizon_class_arm1", s1l, s1h, cm1),
                                 ):
-                                    raise ValueError("ctx_arm*_score_* vectors must be finite")
-                                if n_ctx is not None and s0l.size != n_ctx:
-                                    raise ValueError("ctx_arm*_score_* length != n_ctx")
-                                # M1i/M1j P1-D09: supported-row lo == hi equality!
-                                if cm0 is not None and len(cm0) == s0l.size:
-                                    m0_b = np.asarray(cm0, dtype=bool)
-                                    if np.any(m0_b) and float(np.max(np.abs(s0l[m0_b] - s0h[m0_b]))) > 1e-12:
-                                        raise ValueError("Supported arm-0 rows must satisfy ctx_arm0_score_lo == ctx_arm0_score_hi")
-                                if cm1 is not None and len(cm1) == s1l.size:
-                                    m1_b = np.asarray(cm1, dtype=bool)
-                                    if np.any(m1_b) and float(np.max(np.abs(s1l[m1_b] - s1h[m1_b]))) > 1e-12:
-                                        raise ValueError("Supported arm-1 rows must satisfy ctx_arm1_score_lo == ctx_arm1_score_hi")
-                                # M1j P1-D09 / Audit #2b P0-06B: Regime B vs Regime C per-row horizon & Case U-B raw-data authentication
-                                h_keys = (
-                                    "ctx_row_t_max_arm0",
-                                    "ctx_row_t_max_arm1",
-                                    "ctx_row_horizon_class_arm0",
-                                    "ctx_row_horizon_class_arm1",
-                                )
-                                if regime_v == "B" and any(ib.get(hk) is not None for hk in h_keys):
-                                    raise ValueError("Regime B requires ctx_row_t_max_arm* and ctx_row_horizon_class_arm* all None")
-                                hc_arrs: dict[int, np.ndarray] = {}
-                                if regime_v == "C":
-                                    if not all(ib.get(hk) is not None for hk in h_keys):
-                                        raise ValueError(
-                                            "Regime C unconditionally requires all 4 ctx_row_t_max/horizon_class vectors non-None"
-                                        )
-                                    uniq_f_h = sorted(set(cfolds)) if cfolds is not None else []
-                                    f_to_idx = {fv: fi for fi, fv in enumerate(uniq_f_h)}
-                                    for arm_h, tk_h, ck_h, sl_h, sh_h, cm_h in (
-                                        (0, "ctx_row_t_max_arm0", "ctx_row_horizon_class_arm0", s0l, s0h, cm0),
-                                        (1, "ctx_row_t_max_arm1", "ctx_row_horizon_class_arm1", s1l, s1h, cm1),
-                                    ):
-                                        tm_v = np.asarray(ib[tk_h], dtype=np.float64).reshape(-1)
-                                        hc_v = np.asarray(ib[ck_h], dtype=np.int64).reshape(-1)
-                                        if tm_v.size != s0l.size or hc_v.size != s0l.size:
-                                            raise ValueError(f"{tk_h}/{ck_h} length mismatch with ctx_arm*_score_*")
-                                        if not np.all(np.isfinite(tm_v)) or float(np.min(tm_v)) < -1e-12 or float(np.max(tm_v)) > h_ref + 1e-12:
-                                            raise ValueError(f"{tk_h} must be finite in [0, {h_ref}]")
-                                        if not np.all((hc_v == 0) | (hc_v == 1) | (hc_v == 2)):
-                                            raise ValueError(f"{ck_h} values must be in {{0, 1, 2}}")
-                                        hc_arrs[arm_h] = hc_v
-                                        if cm_h is not None and cfolds is not None and f_tr_metrics is not None:
-                                            for i_r in range(s0l.size):
-                                                sup_i = bool(cm_h[i_r])
-                                                k_idx = f_to_idx[cfolds[i_r]]
-                                                elig_i = bool(f_tr_metrics[k_idx][arm_h]["case_ua_eligible_tr"])
-                                                t_i = float(tm_v[i_r])
-                                                if sup_i or (elig_i and t_i >= h_ref):
-                                                    exp_c = 2
-                                                elif (not elig_i) or t_i <= 0.0:
-                                                    exp_c = 0
-                                                else:
-                                                    exp_c = 1
-                                                if int(hc_v[i_r]) != exp_c:
-                                                    raise ValueError(
-                                                        f"{ck_h}[{i_r}]={int(hc_v[i_r])} != expected {exp_c}"
-                                                    )
-                                                if exp_c == 2 and abs(float(sl_h[i_r]) - float(sh_h[i_r])) > 1e-12:
-                                                    raise ValueError(
-                                                        f"Regime C class-2 row {i_r} arm {arm_h} must have score_lo == score_hi"
-                                                    )
-                                if a_ctx is not None and y_lo_ctx is not None and y_hi_ctx is not None:
-                                    a_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
-                                    yl_r = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
-                                    yh_r = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
-                                    if a_r.size == s0l.size and yl_r.size == s0l.size and yh_r.size == s0l.size:
-                                        for arm_u, sl_u, sh_u, cm_u in (
-                                            (0, s0l, s0h, cm0),
-                                            (1, s1l, s1h, cm1),
-                                        ):
-                                            if regime_v == "B" and cm_u is not None:
-                                                ub_mask = ~np.asarray(cm_u, dtype=bool)
-                                            elif regime_v == "C" and arm_u in hc_arrs:
-                                                ub_mask = hc_arrs[arm_u] == 0
+                                    tm_v = np.asarray(ib[tk_h], dtype=np.float64).reshape(-1)
+                                    hc_v = np.asarray(ib[ck_h], dtype=np.int64).reshape(-1)
+                                    if tm_v.size != s0l.size or hc_v.size != s0l.size:
+                                        raise ValueError(f"{tk_h}/{ck_h} length mismatch with ctx_arm*_score_*")
+                                    if not np.all(np.isfinite(tm_v)) or float(np.min(tm_v)) < -1e-12 or float(np.max(tm_v)) > h_ref + 1e-12:
+                                        raise ValueError(f"{tk_h} must be finite in [0, {h_ref}]")
+                                    if not np.all((hc_v == 0) | (hc_v == 1) | (hc_v == 2)):
+                                        raise ValueError(f"{ck_h} values must be in {{0, 1, 2}}")
+                                    hc_arrs[arm_h] = hc_v
+                                    if cm_h is not None and cfolds is not None and f_tr_metrics is not None:
+                                        for i_r in range(s0l.size):
+                                            sup_i = bool(cm_h[i_r])
+                                            k_idx = f_to_idx[cfolds[i_r]]
+                                            elig_i = bool(f_tr_metrics[k_idx][arm_h]["case_ua_eligible_tr"])
+                                            t_i = float(tm_v[i_r])
+                                            if sup_i or (elig_i and t_i >= h_ref):
+                                                exp_c = 2
+                                            elif (not elig_i) or t_i <= 0.0:
+                                                exp_c = 0
                                             else:
-                                                ub_mask = np.zeros(s0l.size, dtype=bool)
-                                            if np.any(ub_mask):
-                                                exp_l = np.where(a_r[ub_mask] == arm_u, yl_r[ub_mask], 0.0)
-                                                exp_h = np.where(a_r[ub_mask] == arm_u, yh_r[ub_mask], h_ref)
-                                                if (
-                                                    float(np.max(np.abs(sl_u[ub_mask] - exp_l))) > 1e-12
-                                                    or float(np.max(np.abs(sh_u[ub_mask] - exp_h))) > 1e-12
-                                                ):
-                                                    raise ValueError(
-                                                        f"Regime {regime_v} Stage-0 Case U-B row scores mismatch raw context on arm {arm_u}"
-                                                    )
+                                                exp_c = 1
+                                            if int(hc_v[i_r]) != exp_c:
+                                                raise ValueError(
+                                                    f"{ck_h}[{i_r}]={int(hc_v[i_r])} != expected {exp_c}"
+                                                )
+                                            if exp_c == 2 and abs(float(sl_h[i_r]) - float(sh_h[i_r])) > 1e-12:
+                                                raise ValueError(
+                                                    f"Regime C class-2 row {i_r} arm {arm_h} must have score_lo == score_hi"
+                                                )
+                            if a_ctx is not None and y_lo_ctx is not None and y_hi_ctx is not None:
+                                a_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                                yl_r = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
+                                yh_r = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
+                                if a_r.size == s0l.size and yl_r.size == s0l.size and yh_r.size == s0l.size:
+                                    for arm_u, sl_u, sh_u, cm_u in (
+                                        (0, s0l, s0h, cm0),
+                                        (1, s1l, s1h, cm1),
+                                    ):
+                                        if regime_v == "B" and cm_u is not None:
+                                            ub_mask = ~np.asarray(cm_u, dtype=bool)
+                                        elif regime_v == "C" and arm_u in hc_arrs:
+                                            ub_mask = hc_arrs[arm_u] == 0
+                                        else:
+                                            ub_mask = np.zeros(s0l.size, dtype=bool)
+                                        if np.any(ub_mask):
+                                            exp_l = np.where(a_r[ub_mask] == arm_u, yl_r[ub_mask], 0.0)
+                                            exp_h = np.where(a_r[ub_mask] == arm_u, yh_r[ub_mask], h_ref)
+                                            if (
+                                                float(np.max(np.abs(sl_u[ub_mask] - exp_l))) > 1e-12
+                                                or float(np.max(np.abs(sh_u[ub_mask] - exp_h))) > 1e-12
+                                            ):
+                                                raise ValueError(
+                                                    f"Regime {regime_v} Stage-0 Case U-B row scores mismatch raw context on arm {arm_u}"
+                                                )
+                            if l_r is not None and u_r is not None and l0_r is not None and u0_r is not None and l1_r is not None and u1_r is not None:
                                 rec_a0l = float(np.clip(float(np.mean(s0l)), 0.0, h_ref))
                                 rec_a0h = float(np.clip(float(np.mean(s0h)), 0.0, h_ref))
                                 rec_a1l = float(np.clip(float(np.mean(s1l)), 0.0, h_ref))
@@ -1270,133 +1295,133 @@ class CausalPrediction:
                                     raise ValueError("pre_fallback_arm1_bound != clip(mean(ctx_arm1_score_*))")
                                 if abs(rec_atel - l_r) > 1e-12 or abs(rec_ateh - u_r) > 1e-12:
                                     raise ValueError("pre_fallback_ate_bound != clip(mean(ctx_arm1 - ctx_arm0))")
-                            t1_keys = (
-                                "ctx_tier1_ub_arm0_score_lo",
-                                "ctx_tier1_ub_arm0_score_hi",
-                                "ctx_tier1_ub_arm1_score_lo",
-                                "ctx_tier1_ub_arm1_score_hi",
-                            )
-                            t1_present = [ib.get(k) is not None for k in t1_keys]
-                            if (not cb_flag) and any(t1_present):
-                                raise ValueError("crossover_fallback=False requires ctx_tier1_ub_arm*_score_* all None")
-                            if cb_flag and is_r9_contract and not all(t1_present):
-                                raise ValueError("crossover_fallback=True requires all 4 ctx_tier1_ub_arm*_score_* non-None")
-                            if cb_flag and any(t1_present) and not all(t1_present):
-                                raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be all present or all None")
-                            u0l = u0h = u1l = u1h = None
-                            if cb_flag and t1_ub is not None and all(t1_present):
-                                u0l = np.asarray(ib["ctx_tier1_ub_arm0_score_lo"], dtype=np.float64).reshape(-1)
-                                u0h = np.asarray(ib["ctx_tier1_ub_arm0_score_hi"], dtype=np.float64).reshape(-1)
-                                u1l = np.asarray(ib["ctx_tier1_ub_arm1_score_lo"], dtype=np.float64).reshape(-1)
-                                u1h = np.asarray(ib["ctx_tier1_ub_arm1_score_hi"], dtype=np.float64).reshape(-1)
-                                if not (u0l.size == u0h.size == u1l.size == u1h.size and u0l.size > 0):
-                                    raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be equal-length non-empty")
-                                if not (
-                                    np.all(np.isfinite(u0l))
-                                    and np.all(np.isfinite(u0h))
-                                    and np.all(np.isfinite(u1l))
-                                    and np.all(np.isfinite(u1h))
+                        t1_keys = (
+                            "ctx_tier1_ub_arm0_score_lo",
+                            "ctx_tier1_ub_arm0_score_hi",
+                            "ctx_tier1_ub_arm1_score_lo",
+                            "ctx_tier1_ub_arm1_score_hi",
+                        )
+                        t1_present = [ib.get(k) is not None for k in t1_keys]
+                        if (not cb_flag) and any(t1_present):
+                            raise ValueError("crossover_fallback=False requires ctx_tier1_ub_arm*_score_* all None")
+                        if cb_flag and is_r9_contract and not all(t1_present):
+                            raise ValueError("crossover_fallback=True requires all 4 ctx_tier1_ub_arm*_score_* non-None")
+                        if cb_flag and any(t1_present) and not all(t1_present):
+                            raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be all present or all None")
+                        u0l = u0h = u1l = u1h = None
+                        if cb_flag and t1_ub is not None and all(t1_present):
+                            u0l = np.asarray(ib["ctx_tier1_ub_arm0_score_lo"], dtype=np.float64).reshape(-1)
+                            u0h = np.asarray(ib["ctx_tier1_ub_arm0_score_hi"], dtype=np.float64).reshape(-1)
+                            u1l = np.asarray(ib["ctx_tier1_ub_arm1_score_lo"], dtype=np.float64).reshape(-1)
+                            u1h = np.asarray(ib["ctx_tier1_ub_arm1_score_hi"], dtype=np.float64).reshape(-1)
+                            if not (u0l.size == u0h.size == u1l.size == u1h.size and u0l.size > 0):
+                                raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be equal-length non-empty")
+                            if not (
+                                np.all(np.isfinite(u0l))
+                                and np.all(np.isfinite(u0h))
+                                and np.all(np.isfinite(u1l))
+                                and np.all(np.isfinite(u1h))
+                            ):
+                                raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be finite")
+                            if n_ctx is not None and u0l.size != n_ctx:
+                                raise ValueError("ctx_tier1_ub_arm*_score_* length != n_ctx")
+                            # M1i P1-D09: Tier-1 supported-row preservation!
+                            if s0l is not None and cm0 is not None and len(cm0) == u0l.size:
+                                m0_b = np.asarray(cm0, dtype=bool)
+                                if np.any(m0_b) and (
+                                    float(np.max(np.abs(u0l[m0_b] - s0l[m0_b]))) > 1e-12
+                                    or float(np.max(np.abs(u0h[m0_b] - s0h[m0_b]))) > 1e-12
                                 ):
-                                    raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be finite")
-                                if n_ctx is not None and u0l.size != n_ctx:
-                                    raise ValueError("ctx_tier1_ub_arm*_score_* length != n_ctx")
-                                # M1i P1-D09: Tier-1 supported-row preservation!
-                                if s0l is not None and cm0 is not None and len(cm0) == u0l.size:
-                                    m0_b = np.asarray(cm0, dtype=bool)
-                                    if np.any(m0_b) and (
-                                        float(np.max(np.abs(u0l[m0_b] - s0l[m0_b]))) > 1e-12
-                                        or float(np.max(np.abs(u0h[m0_b] - s0h[m0_b]))) > 1e-12
-                                    ):
-                                        raise ValueError("Tier-1 crossover scores must preserve supported arm-0 rows identically")
-                                if s1l is not None and cm1 is not None and len(cm1) == u1l.size:
-                                    m1_b = np.asarray(cm1, dtype=bool)
-                                    if np.any(m1_b) and (
-                                        float(np.max(np.abs(u1l[m1_b] - s1l[m1_b]))) > 1e-12
-                                        or float(np.max(np.abs(u1h[m1_b] - s1h[m1_b]))) > 1e-12
-                                    ):
-                                        raise ValueError("Tier-1 crossover scores must preserve supported arm-1 rows identically")
-                                rec_ubl = float(np.clip(float(np.mean(u1l - u0h)), -h_ref, h_ref))
-                                rec_ubh = float(np.clip(float(np.mean(u1h - u0l)), -h_ref, h_ref))
-                                if abs(rec_ubl - float(t1_ub[0])) > 1e-12 or abs(rec_ubh - float(t1_ub[1])) > 1e-12:
-                                    raise ValueError("tier1_ub_ate_bound != clip(mean(ctx_tier1_ub_arm*))")
-                                if a_ctx is not None and y_lo_ctx is not None and y_hi_ctx is not None:
-                                    a_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
-                                    yl_r = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
-                                    yh_r = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
-                                    if a_r.size == u0l.size and yl_r.size == u0l.size and yh_r.size == u0l.size:
-                                        for arm_u, ul_u, uh_u, cm_u in ((0, u0l, u0h, cm0), (1, u1l, u1h, cm1)):
-                                            if cm_u is not None:
-                                                ub_m = ~np.asarray(cm_u, dtype=bool)
-                                                if np.any(ub_m):
-                                                    exp_l = np.where(a_r[ub_m] == arm_u, yl_r[ub_m], 0.0)
-                                                    exp_h = np.where(a_r[ub_m] == arm_u, yh_r[ub_m], h_ref)
-                                                    if (
-                                                        float(np.max(np.abs(ul_u[ub_m] - exp_l))) > 1e-12
-                                                        or float(np.max(np.abs(uh_u[ub_m] - exp_h))) > 1e-12
-                                                    ):
-                                                        raise ValueError(
-                                                            f"Regime C Tier-1 Case U-B unsupported scores mismatch raw context on arm {arm_u}"
-                                                        )
-                            # M1i P1-D09 / Audit #2b P0-06B: Targeting-weight validation & exact released-branch CI reconstruction!
-                            tw0_raw = ib.get("ctx_targ_weights_arm0")
-                            tw1_raw = ib.get("ctx_targ_weights_arm1")
-                            if is_r9_contract and abstained and regime_v in ("B", "C") and (tw0_raw is None or tw1_raw is None):
-                                raise ValueError(
-                                    f"Regime {regime_v} requires both ctx_targ_weights_arm0 and ctx_targ_weights_arm1 non-None"
-                                )
-                            if (tw0_raw is None) != (tw1_raw is None):
-                                raise ValueError("ctx_targ_weights_arm0 and ctx_targ_weights_arm1 must both be present or both None")
-                            if tw0_raw is not None and tw1_raw is not None:
-                                tw0_a = np.asarray(tw0_raw, dtype=np.float64).reshape(-1)
-                                tw1_a = np.asarray(tw1_raw, dtype=np.float64).reshape(-1)
-                                if tw0_a.size != tw1_a.size or tw0_a.size == 0:
-                                    raise ValueError("ctx_targ_weights_arm0/1 must be non-empty equal-length vectors")
-                                if n_ctx is not None and tw0_a.size != n_ctx:
-                                    raise ValueError("ctx_targ_weights_arm0/1 length != n_ctx")
-                                if not (np.all(np.isfinite(tw0_a)) and np.all(np.isfinite(tw1_a))):
-                                    raise ValueError("ctx_targ_weights_arm0/1 must be finite")
-                                if float(np.min(tw0_a)) < 0.0 or float(np.min(tw1_a)) < 0.0:
-                                    raise ValueError("ctx_targ_weights_arm0/1 must be nonnegative")
-                                a_arr_v = None if a_ctx is None else np.asarray(a_ctx, dtype=np.int64).reshape(-1)
-                                if (not db_flag) and cm0 is not None and cm1 is not None and len(cm0) == tw0_a.size:
-                                    act_scores = (u0l, u0h, u1l, u1h) if (cb_flag and u0l is not None) else (s0l, s0h, s1l, s1h)
-                                    if act_scores[0] is not None:
-                                        from .stratified_bounds import _sparse_boundary_valid_ci
+                                    raise ValueError("Tier-1 crossover scores must preserve supported arm-0 rows identically")
+                            if s1l is not None and cm1 is not None and len(cm1) == u1l.size:
+                                m1_b = np.asarray(cm1, dtype=bool)
+                                if np.any(m1_b) and (
+                                    float(np.max(np.abs(u1l[m1_b] - s1l[m1_b]))) > 1e-12
+                                    or float(np.max(np.abs(u1h[m1_b] - s1h[m1_b]))) > 1e-12
+                                ):
+                                    raise ValueError("Tier-1 crossover scores must preserve supported arm-1 rows identically")
+                            rec_ubl = float(np.clip(float(np.mean(u1l - u0h)), -h_ref, h_ref))
+                            rec_ubh = float(np.clip(float(np.mean(u1h - u0l)), -h_ref, h_ref))
+                            if abs(rec_ubl - float(t1_ub[0])) > 1e-12 or abs(rec_ubh - float(t1_ub[1])) > 1e-12:
+                                raise ValueError("tier1_ub_ate_bound != clip(mean(ctx_tier1_ub_arm*))")
+                            if a_ctx is not None and y_lo_ctx is not None and y_hi_ctx is not None:
+                                a_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                                yl_r = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
+                                yh_r = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
+                                if a_r.size == u0l.size and yl_r.size == u0l.size and yh_r.size == u0l.size:
+                                    for arm_u, ul_u, uh_u, cm_u in ((0, u0l, u0h, cm0), (1, u1l, u1h, cm1)):
+                                        if cm_u is not None:
+                                            ub_m = ~np.asarray(cm_u, dtype=bool)
+                                            if np.any(ub_m):
+                                                exp_l = np.where(a_r[ub_m] == arm_u, yl_r[ub_m], 0.0)
+                                                exp_h = np.where(a_r[ub_m] == arm_u, yh_r[ub_m], h_ref)
+                                                if (
+                                                    float(np.max(np.abs(ul_u[ub_m] - exp_l))) > 1e-12
+                                                    or float(np.max(np.abs(uh_u[ub_m] - exp_h))) > 1e-12
+                                                ):
+                                                    raise ValueError(
+                                                        f"Regime C Tier-1 Case U-B unsupported scores mismatch raw context on arm {arm_u}"
+                                                    )
+                        # M1i P1-D09 / Audit #2b P0-06B / #2c P0-03C: Targeting-weight validation & exact released-branch CI reconstruction!
+                        tw0_raw = ib.get("ctx_targ_weights_arm0")
+                        tw1_raw = ib.get("ctx_targ_weights_arm1")
+                        if is_r9_contract and abstained and regime_v in ("B", "C") and (tw0_raw is None or tw1_raw is None):
+                            raise ValueError(
+                                f"Regime {regime_v} requires both ctx_targ_weights_arm0 and ctx_targ_weights_arm1 non-None"
+                            )
+                        if (tw0_raw is None) != (tw1_raw is None):
+                            raise ValueError("ctx_targ_weights_arm0 and ctx_targ_weights_arm1 must both be present or both None")
+                        if tw0_raw is not None and tw1_raw is not None:
+                            tw0_a = np.asarray(tw0_raw, dtype=np.float64).reshape(-1)
+                            tw1_a = np.asarray(tw1_raw, dtype=np.float64).reshape(-1)
+                            if tw0_a.size != tw1_a.size or tw0_a.size == 0:
+                                raise ValueError("ctx_targ_weights_arm0/1 must be non-empty equal-length vectors")
+                            if n_ctx is not None and tw0_a.size != n_ctx:
+                                raise ValueError("ctx_targ_weights_arm0/1 length != n_ctx")
+                            if not (np.all(np.isfinite(tw0_a)) and np.all(np.isfinite(tw1_a))):
+                                raise ValueError("ctx_targ_weights_arm0/1 must be finite")
+                            if float(np.min(tw0_a)) < 0.0 or float(np.min(tw1_a)) < 0.0:
+                                raise ValueError("ctx_targ_weights_arm0/1 must be nonnegative")
+                            a_arr_v = None if a_ctx is None else np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                            if (not db_flag) and cm0 is not None and cm1 is not None and len(cm0) == tw0_a.size:
+                                act_scores = (u0l, u0h, u1l, u1h) if (cb_flag and u0l is not None) else (s0l, s0h, s1l, s1h)
+                                if act_scores[0] is not None:
+                                    from .stratified_bounds import _sparse_boundary_valid_ci
 
-                                        def _kish_neff(tw_v: np.ndarray, mask_l: Sequence[bool], arm_id: int) -> float:
-                                            mb = np.asarray(mask_l, dtype=bool)
-                                            if not np.any(mb):
-                                                return float(max(tw_v.size, 1))
-                                            sel = (mb & (a_arr_v == arm_id)) if (a_arr_v is not None and a_arr_v.size == tw_v.size) else (mb & (tw_v > 0.0))
-                                            ws = tw_v[sel]
-                                            s1 = float(np.sum(ws))
-                                            s2 = float(np.sum(ws * ws))
-                                            if ws.size == 0 or s1 <= 1e-12 or s2 <= 0.0:
-                                                return 1.0
-                                            return max(1.0, min(float(max(tw_v.size, 1)), (s1 * s1) / s2))
+                                    def _kish_neff(tw_v: np.ndarray, mask_l: Sequence[bool], arm_id: int) -> float:
+                                        mb = np.asarray(mask_l, dtype=bool)
+                                        if not np.any(mb):
+                                            return float(max(tw_v.size, 1))
+                                        sel = (mb & (a_arr_v == arm_id)) if (a_arr_v is not None and a_arr_v.size == tw_v.size) else (mb & (tw_v > 0.0))
+                                        ws = tw_v[sel]
+                                        s1 = float(np.sum(ws))
+                                        s2 = float(np.sum(ws * ws))
+                                        if ws.size == 0 or s1 <= 1e-12 or s2 <= 0.0:
+                                            return 1.0
+                                        return max(1.0, min(float(max(tw_v.size, 1)), (s1 * s1) / s2))
 
-                                        ne0_v = _kish_neff(tw0_a, cm0, 0)
-                                        ne1_v = _kish_neff(tw1_a, cm1, 1)
-                                        ne_v = max(1.0, min(float(max(tw0_a.size, 1)), min(ne0_v, ne1_v)))
-                                        z_lo_act = act_scores[2] - act_scores[1]
-                                        z_hi_act = act_scores[3] - act_scores[0]
-                                        exp_cl, exp_ch, exp_sl, exp_sh = _sparse_boundary_valid_ci(
-                                            z_lo_act, z_hi_act, n_eff=ne_v, h_scale=h_ref, alpha=0.05
+                                    ne0_v = _kish_neff(tw0_a, cm0, 0)
+                                    ne1_v = _kish_neff(tw1_a, cm1, 1)
+                                    ne_v = max(1.0, min(float(max(tw0_a.size, 1)), min(ne0_v, ne1_v)))
+                                    z_lo_act = act_scores[2] - act_scores[1]
+                                    z_hi_act = act_scores[3] - act_scores[0]
+                                    exp_cl, exp_ch, exp_sl, exp_sh = _sparse_boundary_valid_ci(
+                                        z_lo_act, z_hi_act, n_eff=ne_v, h_scale=h_ref, alpha=0.05
+                                    )
+                                    sc_b = ib.get("stratified_ate_ci_bound")
+                                    id_b = ib.get("identified_set_ci_bound")
+                                    if sc_b is not None and (
+                                        abs(float(sc_b[0]) - exp_cl) > 1e-9 or abs(float(sc_b[1]) - exp_ch) > 1e-9
+                                    ):
+                                        raise ValueError(
+                                            f"stratified_ate_ci_bound {sc_b} != reconstructed [{exp_cl}, {exp_ch}]"
                                         )
-                                        sc_b = ib.get("stratified_ate_ci_bound")
-                                        id_b = ib.get("identified_set_ci_bound")
-                                        if sc_b is not None and (
-                                            abs(float(sc_b[0]) - exp_cl) > 1e-9 or abs(float(sc_b[1]) - exp_ch) > 1e-9
-                                        ):
-                                            raise ValueError(
-                                                f"stratified_ate_ci_bound {sc_b} != reconstructed [{exp_cl}, {exp_ch}]"
-                                            )
-                                        if id_b is not None and (
-                                            abs(float(id_b[0]) - exp_sl) > 1e-9 or abs(float(id_b[1]) - exp_sh) > 1e-9
-                                        ):
-                                            raise ValueError(
-                                                f"identified_set_ci_bound {id_b} != reconstructed [{exp_sl}, {exp_sh}]"
-                                            )
+                                    if id_b is not None and (
+                                        abs(float(id_b[0]) - exp_sl) > 1e-9 or abs(float(id_b[1]) - exp_sh) > 1e-9
+                                    ):
+                                        raise ValueError(
+                                            f"identified_set_ci_bound {id_b} != reconstructed [{exp_sl}, {exp_sh}]"
+                                        )
                         if db_flag:
                             s_lo, s_hi = float(ib["stratified_ate_bound"][0]), float(ib["stratified_ate_bound"][1])
                             sc_lo, sc_hi = float(ib["stratified_ate_ci_bound"][0]), float(ib["stratified_ate_ci_bound"][1])
@@ -1520,10 +1545,16 @@ class CausalPrediction:
                             )
                         if isinstance(uq_c, bool) or not isinstance(uq_c, int) or uq_c < 0 or uq_c > n_q:
                             raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}].unseen_q_count invalid: {uq_c!r}")
-            # Audit #2a P1-09 / Audit #2b P1-06B: Enforce strict semantic domains on stacking weights,
-            # feasibility metrics, diagnostic scalars, and closed parent OOF schemas.
+            # Audit #2a P1-09 / Audit #2b P1-06B / Audit #2c P0-03C + P1-02C: Enforce strict semantic
+            # domains, ESS/overlap upper bounds, arm-count authentication, ratio identities, and closed OOF schemas.
             if is_r9_contract:
-                _validate_r9_semantic_domains(self.extra, n_ctx=n_ctx)
+                _validate_r9_semantic_domains(
+                    self.extra,
+                    n_ctx=n_ctx,
+                    a_ctx=a_ctx,
+                    strict_v3=True,
+                    check_cross_field_rank=True,
+                )
             # Context-only exhaustive 3-state {S1, S2, S3} truth table (M1g P0-F01 / P1-D09)
             if isinstance(feas, Mapping):
                 if "point_estimate_withheld" in self.extra:
@@ -1914,7 +1945,7 @@ class CausalPrediction:
         else:
             raise ValueError(f"r9_pred_digest_v2 rmst_support_lrt_diag expected mapping or None, got {type(lrt_raw).__name__}")
         if strict:
-            _validate_r9_semantic_domains(ex, n_ctx=None)
+            _validate_r9_semantic_domains(ex, n_ctx=None, strict_v3=False)
 
         if "balance_max_smd" in ex:
             bal_smd_raw = ex["balance_max_smd"]
@@ -2105,6 +2136,8 @@ class CausalPrediction:
         """
         pl = self.build_r9_digest_payload_v2(study_id, method_name, strict=strict)
         ex = self.extra if isinstance(self.extra, Mapping) else {}
+        if strict:
+            _validate_r9_semantic_domains(ex, n_ctx=None, strict_v3=True)
         pl["schema_version"] = "r9_pred_digest_v3"
 
         oof_pl = pl["diagnostics"]["oof_selection"]
@@ -2709,8 +2742,15 @@ def _normalize_tr_metrics_v3(raw_tr: Any) -> Any:
     return out
 
 
-def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = None) -> None:
-    """Enforce Audit #2b P1-06B semantic domains on stacking weights, feasibility metrics, and OOF schemas."""
+def _validate_r9_semantic_domains(
+    ex: Mapping[str, Any],
+    *,
+    n_ctx: int | None = None,
+    a_ctx: np.ndarray | Sequence[int] | None = None,
+    strict_v3: bool = False,
+    check_cross_field_rank: bool = False,
+) -> None:
+    """Enforce Audit #2b P1-06B & Audit #2c P0-03C/P1-02C semantic domains, ESS bounds, and OOF schemas."""
     # 1. Stacking weight maps: nonnegative finite simplex weights in [0, 1]
     for wk in (
         "prop_weights",
@@ -2741,7 +2781,10 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
                 if abs(w_sum - 1.0) > 1e-4:
                     raise ValueError(f"extra.{wk} simplex weight sum {w_sum} != 1.0")
 
-    # 2. Feasibility metrics admissible domains (nonnegative counts/ESS, bounded [0, 1] ratios/p-values)
+    # 2. Feasibility metrics admissible domains, upper bounds, ratio identities & arm-count authentication (P1-02C)
+    n_c_m: int | None = int(n_ctx) if n_ctx is not None else None
+    n0_m: int | None = None
+    n1_m: int | None = None
     feas = ex.get("feasibility")
     if isinstance(feas, Mapping):
         fm = feas.get("metrics")
@@ -2751,6 +2794,12 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
                 if iv is not None:
                     if isinstance(iv, (bool, np.bool_)) or not isinstance(iv, (int, np.integer)) or int(iv) < 0:
                         raise ValueError(f"feasibility.metrics.{ik} must be non-negative int, got {iv!r}")
+            if fm.get("n_ctx") is not None:
+                n_c_m = int(fm["n_ctx"])
+            if fm.get("n0") is not None:
+                n0_m = int(fm["n0"])
+            if fm.get("n1") is not None:
+                n1_m = int(fm["n1"])
             if fm.get("n_ctx") is not None and fm.get("n0") is not None and fm.get("n1") is not None:
                 if int(fm["n0"]) + int(fm["n1"]) != int(fm["n_ctx"]):
                     raise ValueError(
@@ -2758,6 +2807,23 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
                     )
                 if n_ctx is not None and int(fm["n_ctx"]) != int(n_ctx):
                     raise ValueError(f"feasibility.metrics.n_ctx={fm['n_ctx']} != n_ctx={n_ctx}")
+            if a_ctx is not None:
+                a_fm = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                exp_n_a = int(a_fm.size)
+                exp_n0_a = int(np.sum(a_fm == 0))
+                exp_n1_a = int(np.sum(a_fm == 1))
+                if fm.get("n_ctx") is not None and int(fm["n_ctx"]) != exp_n_a:
+                    raise ValueError(f"feasibility.metrics.n_ctx={fm['n_ctx']} != len(a_ctx)={exp_n_a}")
+                if fm.get("n0") is not None and int(fm["n0"]) != exp_n0_a:
+                    raise ValueError(f"feasibility.metrics.n0={fm['n0']} != sum(a_ctx==0)={exp_n0_a}")
+                if fm.get("n1") is not None and int(fm["n1"]) != exp_n1_a:
+                    raise ValueError(f"feasibility.metrics.n1={fm['n1']} != sum(a_ctx==1)={exp_n1_a}")
+                if n_c_m is None:
+                    n_c_m = exp_n_a
+                if n0_m is None:
+                    n0_m = exp_n0_a
+                if n1_m is None:
+                    n1_m = exp_n1_a
             for nn_k in (
                 "effective_rank",
                 "p_eff_over_n_min",
@@ -2802,7 +2868,105 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
                     if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)) or not math.isfinite(float(vv)):
                         raise ValueError(f"feasibility.metrics.{fin_k} must be finite float, got {vv!r}")
 
-    # 3. Top-level nonnegative / finite / bounded diagnostic scalars
+            # Cauchy-Schwarz upper bounds, ratio identities, and leverage coupling per arm (P1-02C)
+            for arm_idx, n_a in ((0, n0_m), (1, n1_m)):
+                if n_a is None:
+                    continue
+                ess_k = f"ess_arm{arm_idx}"
+                rat_k = f"ess_ratio_arm{arm_idx}"
+                loo_k = f"ess_raw_loo1_arm{arm_idx}"
+                lrat_k = f"ess_raw_loo1_ratio_arm{arm_idx}"
+                rmst_k = f"ess_rmst_arm{arm_idx}"
+                lmax_k = f"max_weight_share_arm{arm_idx}"
+                ess_v = fm.get(ess_k)
+                rat_v = fm.get(rat_k)
+                loo_v = fm.get(loo_k)
+                lrat_v = fm.get(lrat_k)
+                rmst_v = fm.get(rmst_k)
+                lmax_v = fm.get(lmax_k)
+                if ess_v is not None:
+                    ef = float(ess_v)
+                    cap_a = 1e-9 if n_a == 0 else float(n_a) + 1e-6
+                    if ef > cap_a:
+                        raise ValueError(f"feasibility.metrics.{ess_k}={ef} exceeds n{arm_idx}={n_a}")
+                    if rat_v is not None:
+                        exp_r = (ef / float(n_a)) if n_a > 0 else 0.0
+                        if abs(float(rat_v) - exp_r) > 1e-5:
+                            raise ValueError(
+                                f"feasibility.metrics.{rat_k}={float(rat_v)} != {ess_k}/n{arm_idx}={exp_r}"
+                            )
+                    if lmax_v is not None and n_a > 0:
+                        lm = float(lmax_v)
+                        if ef > 1e-9:
+                            if lm < (1.0 / float(n_a)) - 1e-6:
+                                raise ValueError(
+                                    f"feasibility.metrics.{lmax_k}={lm} < 1/n{arm_idx}={1.0 / float(n_a)}"
+                                )
+                            if lm < (1.0 / ef) - 1e-6:
+                                raise ValueError(
+                                    f"feasibility.metrics.{lmax_k}={lm} < 1/{ess_k}={1.0 / ef}"
+                                )
+                            if ef > (1.0 / (lm * lm)) + 1e-4:
+                                raise ValueError(
+                                    f"feasibility.metrics.{ess_k}={ef} > 1/{lmax_k}^2={1.0 / (lm * lm)}"
+                                )
+                        elif abs(lm - 1.0) > 1e-6:
+                            raise ValueError(
+                                f"feasibility.metrics.{lmax_k}={lm} must be 1.0 when {ess_k}==0"
+                            )
+                n_loo = n_a if n_a <= 2 else (n_a - 1)
+                if loo_v is not None:
+                    lf = float(loo_v)
+                    cap_loo = 1e-9 if n_loo == 0 else float(n_loo) + 1e-6
+                    if lf > cap_loo:
+                        raise ValueError(
+                            f"feasibility.metrics.{loo_k}={lf} exceeds eligible LOO-1 arm size {n_loo}"
+                        )
+                    if lrat_v is not None:
+                        exp_rl = (lf / float(n_loo)) if n_loo > 0 else 0.0
+                        if abs(float(lrat_v) - exp_rl) > 1e-5:
+                            raise ValueError(
+                                f"feasibility.metrics.{lrat_k}={float(lrat_v)} != {loo_k}/{n_loo}={exp_rl}"
+                            )
+                if rmst_v is not None:
+                    rf_m = float(rmst_v)
+                    cap_r = 1e-9 if n_a == 0 else float(n_a) + 1e-6
+                    if rf_m > cap_r:
+                        raise ValueError(f"feasibility.metrics.{rmst_k}={rf_m} exceeds n{arm_idx}={n_a}")
+
+            # AM-GM overlap bound: n_eff_cate_overlap = sum(e*(1-e)) <= 0.25 * n_ctx (v3/validate); <= n_ctx on legacy v2
+            if n_c_m is not None and fm.get("n_eff_cate_overlap") is not None:
+                ne_f = float(fm["n_eff_cate_overlap"])
+                cap_ne = (0.25 * float(n_c_m)) if strict_v3 else float(n_c_m)
+                if ne_f > cap_ne + 1e-6:
+                    raise ValueError(
+                        f"feasibility.metrics.n_eff_cate_overlap={ne_f} exceeds admissible upper bound {cap_ne}"
+                    )
+
+            # Effective rank and p_eff_over_n_min bounds & exact ratio identity
+            if n_c_m is not None and fm.get("d_manual_varying") is not None and fm.get("effective_rank") is not None:
+                dv_m = int(fm["d_manual_varying"])
+                max_rk = float(min(max(n_c_m - 1, 0), dv_m)) if n_c_m > 0 else 0.0
+                rk_f = float(fm["effective_rank"])
+                if rk_f > max_rk + 1e-6:
+                    raise ValueError(
+                        f"feasibility.metrics.effective_rank={rk_f} exceeds min(n_ctx-1, d_manual_varying)={max_rk}"
+                    )
+                if fm.get("p_eff_over_n_min") is not None and n0_m is not None and n1_m is not None:
+                    n_min_m = max(min(n0_m, n1_m), 1)
+                    pf_f = float(fm["p_eff_over_n_min"])
+                    if pf_f > (max_rk / float(n_min_m)) + 1e-6:
+                        raise ValueError(
+                            f"feasibility.metrics.p_eff_over_n_min={pf_f} exceeds max_rank/n_min={max_rk / float(n_min_m)}"
+                        )
+                    if check_cross_field_rank:
+                        exp_pf = rk_f / float(n_min_m)
+                        if abs(pf_f - exp_pf) > 1e-5:
+                            raise ValueError(
+                                f"feasibility.metrics.p_eff_over_n_min={pf_f} != effective_rank/max(min(n0,n1),1)={exp_pf}"
+                            )
+
+    # 3. Top-level nonnegative / finite / bounded diagnostic scalars + ESS support upper bounds
     for d_nn in (
         "balance_max_smd",
         "riesz_ess_arm0",
@@ -2818,6 +2982,20 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
             fv = float(vv)
             if (not math.isfinite(fv)) or fv < 0.0:
                 raise ValueError(f"extra.{d_nn} must be finite >= 0, got {fv!r}")
+    if n0_m is not None and ex.get("riesz_ess_arm0") is not None:
+        if float(ex["riesz_ess_arm0"]) > (1e-9 if n0_m == 0 else float(n0_m) + 1e-6):
+            raise ValueError(f"extra.riesz_ess_arm0={float(ex['riesz_ess_arm0'])} exceeds n0={n0_m}")
+    if n1_m is not None and ex.get("riesz_ess_arm1") is not None:
+        if float(ex["riesz_ess_arm1"]) > (1e-9 if n1_m == 0 else float(n1_m) + 1e-6):
+            raise ValueError(f"extra.riesz_ess_arm1={float(ex['riesz_ess_arm1'])} exceeds n1={n1_m}")
+    if n_c_m is not None and ex.get("nu_ipw") is not None:
+        if float(ex["nu_ipw"]) > (1e-9 if n_c_m == 0 else float(n_c_m) + 1e-6):
+            raise ValueError(f"extra.nu_ipw={float(ex['nu_ipw'])} exceeds n_ctx={n_c_m}")
+    if n_c_m is not None and ex.get("ess_ate_harmonic_diag") is not None:
+        if float(ex["ess_ate_harmonic_diag"]) > (1e-9 if n_c_m == 0 else float(n_c_m) + 1e-6):
+            raise ValueError(
+                f"extra.ess_ate_harmonic_diag={float(ex['ess_ate_harmonic_diag'])} exceeds n_ctx={n_c_m}"
+            )
     for d_fin in (
         "riesz_balance_residual_arm0",
         "riesz_balance_residual_arm1",
@@ -2849,6 +3027,70 @@ def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = 
                 raise ValueError(f"oof_selection.krogh_vedelsby_bag_amb_unit must be finite float >= 0, got {bv!r}")
             if (not math.isfinite(float(bv))) or float(bv) < 0.0:
                 raise ValueError(f"oof_selection.krogh_vedelsby_bag_amb_unit must be finite >= 0, got {bv!r}")
+
+    # 5. Audit #2c P0-03C: Enforce mandatory Regime B/C structural evidence presence on strict v3 digests & validate()
+    if strict_v3 and bool(ex.get("abstained", False)):
+        ib_raw = ex.get("identification_bounds")
+        if isinstance(ib_raw, Mapping):
+            reg_v = ib_raw.get("regime")
+            if reg_v in ("B", "C"):
+                for req_k in (
+                    "n_folds_effective",
+                    "fold_split_seed_effective",
+                    "fold_arm_supported_counts",
+                    "fold_demoted_arms",
+                    "fold_arm_tr_support_metrics",
+                    "pre_fallback_ate_bound",
+                    "pre_fallback_arm0_bound",
+                    "pre_fallback_arm1_bound",
+                    "ctx_arm0_score_lo",
+                    "ctx_arm0_score_hi",
+                    "ctx_arm1_score_lo",
+                    "ctx_arm1_score_hi",
+                    "ctx_targ_weights_arm0",
+                    "ctx_targ_weights_arm1",
+                ):
+                    if ib_raw.get(req_k) is None:
+                        raise ValueError(
+                            f"Abstained Regime {reg_v} unconditionally requires identification_bounds.{req_k} non-None"
+                        )
+                h_ks = (
+                    "ctx_row_t_max_arm0",
+                    "ctx_row_t_max_arm1",
+                    "ctx_row_horizon_class_arm0",
+                    "ctx_row_horizon_class_arm1",
+                )
+                if reg_v == "C":
+                    for hk in h_ks:
+                        if ib_raw.get(hk) is None:
+                            raise ValueError(
+                                f"Abstained Regime C unconditionally requires identification_bounds.{hk} non-None"
+                            )
+                else:
+                    for hk in h_ks:
+                        if ib_raw.get(hk) is not None:
+                            raise ValueError(
+                                f"Abstained Regime B requires identification_bounds.{hk} is None"
+                            )
+                t1_ks = (
+                    "tier1_ub_ate_bound",
+                    "ctx_tier1_ub_arm0_score_lo",
+                    "ctx_tier1_ub_arm0_score_hi",
+                    "ctx_tier1_ub_arm1_score_lo",
+                    "ctx_tier1_ub_arm1_score_hi",
+                )
+                if bool(ib_raw.get("crossover_fallback", False)):
+                    for tk in t1_ks:
+                        if ib_raw.get(tk) is None:
+                            raise ValueError(
+                                f"crossover_fallback=True unconditionally requires identification_bounds.{tk} non-None"
+                            )
+                else:
+                    for tk in t1_ks:
+                        if ib_raw.get(tk) is not None:
+                            raise ValueError(
+                                f"crossover_fallback=False requires identification_bounds.{tk} is None"
+                            )
 
 
 _R9_TR_METRICS_V3_ENCODER = _r9_map(

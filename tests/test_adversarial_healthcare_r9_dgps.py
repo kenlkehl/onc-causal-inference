@@ -2709,6 +2709,33 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
             "        mu0_qf[:] = mu1_qf\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
             1,
         ),
+        # Audit #2c P0-02C: ALL 3 External Astra #2c post-loop real-source mutations (U:17452-17459)
+        # PLUS list-append container escape & TMLE helper mutation!
+        "p0_02c_post_loop_positional_clip_out": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        np.clip(mu0_oof, 0.0, 0.0, mu0_oof)\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02c_post_loop_augassign_alias": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        leak = mu0_oof\n        leak *= 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02c_post_loop_container_dict_alias": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            '        tmp = {}\n        tmp["x"] = mu0_oof\n        tmp["x"][:] = 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n',
+            1,
+        ),
+        "p0_02c_post_loop_container_list_append": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        tmp = []\n        tmp.append(mu0_oof)\n        tmp[0][:] = 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02c_tmle_helper_augassign_mu0": real_u3_src.replace(
+            "    ate = psi1 - psi0\n",
+            "    mu0_oof *= 0.0\n    ate = psi1 - psi0\n",
+            1,
+        ),
     }
     for m_nm, m_src in u3_mutations.items():
         assert m_src != real_u3_src, f"Mutation {m_nm} was a no-op!"
@@ -2716,6 +2743,29 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
         evil_u3_p.parent.mkdir(parents=True, exist_ok=True)
         evil_u3_p.write_text(m_src, encoding="utf-8")
         assert not audit_estimator_source([evil_u3_p]).passed, f"Failed to block unified_v3 mutation {m_nm}!"
+
+    # Audit #2c P0-02C: Verify Layer-2 standalone `_stmts_mutate_or_escape_aliases` ALSO independently rejects
+    # all 3 Astra #2c post-loop mutation classes (even without the Layer-1 full-function SHA-256 commitment!).
+    import ast as _ast
+    from benchmarks.swarm_bench_v1.anti_cheating import (
+        _POST_LOOP_ARM_READONLY_CALLEES,
+        _stmts_mutate_or_escape_aliases,
+    )
+
+    for tag, snippet in (
+        ("positional_clip_out", "np.clip(mu0_oof, 0.0, 0.0, mu0_oof)\n"),
+        ("positional_isfinite_out", "np.isfinite(mu0_oof, mu0_oof)\n"),
+        ("augassign_alias", "leak = mu0_oof\nleak *= 0.0\n"),
+        ("container_dict_alias", "tmp = {}\ntmp['x'] = mu0_oof\ntmp['x'][:] = 0.0\n"),
+        ("container_list_append", "tmp = []\ntmp.append(mu0_oof)\ntmp[0][:] = 0.0\n"),
+        ("container_attr_alias", "box.x = mu0_oof\nbox.x[:] = 0.0\n"),
+        ("starred_clip_out", "np.clip(mu0_oof, *(0.0, 0.0, mu0_oof))\n"),
+    ):
+        assert _stmts_mutate_or_escape_aliases(
+            _ast.parse(snippet).body,
+            frozenset({"mu0_oof", "mu1_oof", "mu0_qf", "mu1_qf"}),
+            allowed_readonly_callees=_POST_LOOP_ARM_READONLY_CALLEES,
+        ), f"Standalone Layer-2 alias checker failed to catch P0-02C mutation {tag}!"
 
     # M1i/M1j P0-D02 (#857 M1h-AST-1/3, #860 M1h-AST-4..6, Astra #1h & #1i (ix)-(xii)): Real-source mutations on ALL
     # remaining scoped-exemption modules (`oci/__init__.py`, `featurizer.py`, `neural_text.py`, `round8_factual.py`, `tinyoncbert.py`)!

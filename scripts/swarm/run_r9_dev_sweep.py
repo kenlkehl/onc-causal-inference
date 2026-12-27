@@ -2994,6 +2994,8 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     lines.append(f"- **Threshold Profile:** `{prof}`")
     if sc.get("dev_manifest_sha256"):
         lines.append(f"- **Dev Manifest SHA-256:** `{sc['dev_manifest_sha256']}`")
+    if sc.get("jobs_manifest_sha256"):
+        lines.append(f"- **Jobs Manifest SHA-256:** `{sc['jobs_manifest_sha256']}`")
     lines.append(
         f"- **Factual Coverage:** `{cand['n_factual_done']}/{cand['n_factual_expected']}` done, "
         f"`{cand['n_errors']}` errors, `{cand['n_invalid_states']}` invalid states, "
@@ -3143,8 +3145,88 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+FROZEN_R9_GATE6_MANDATORY_PROBES: tuple[str, ...] = (
+    "treatment_swap_equivariance",
+    "continuous_affine_equivariance",
+    "column_permutation_and_coding_invariance",
+    "query_batch_independence",
+    "confounded_null_and_prognostic_pair_falsification",
+    "text_note_order_and_boilerplate_invariance",
+    "small_n_stability",
+    "rmst_swap_and_horizon_equivariance",
+    "high_dim_noise_do_no_harm_multiseed",
+)
+
+FROZEN_R9_GATE6_REQUIRED_DETAIL_KEYS: dict[str, tuple[str, ...]] = {
+    "treatment_swap_equivariance": ("by_outcome", "max_norm_err", "tol"),
+    "continuous_affine_equivariance": ("by_transform", "components", "max_norm_err", "tol"),
+    "column_permutation_and_coding_invariance": ("components", "max_err", "tol"),
+    "query_batch_independence": ("components", "max_err", "tol"),
+    "confounded_null_and_prognostic_pair_falsification": ("conf_null_pos", "conf_null_rev", "prog_pair_null", "rct_null"),
+    "text_note_order_and_boilerplate_invariance": ("boilerplate_shift", "note_order_max_err", "tol"),
+    "small_n_stability": ("binary", "continuous"),
+    "rmst_swap_and_horizon_equivariance": ("horizon_scale_norm_err", "swap_norm_err", "tol"),
+    "high_dim_noise_do_no_harm_multiseed": (
+        "baseline_git_head",
+        "baseline_sha256",
+        "mean_pehe_clean",
+        "mean_pehe_noisy",
+        "mean_flat_pehe",
+        "n_seeds",
+        "per_seed",
+    ),
+}
+
+FROZEN_R9_PROBE6_BASELINE_GIT_HEAD = "f6421215abbd3c6510b3519de9b94210a2b91da3"
+FROZEN_R9_PROBE6_BASELINE_SHA256 = (
+    "8111175c784a61b5a9a6ac79a5783625b834daa2c68727e9e8f5ae237eb2f963"
+)
+
+
+def _write_jobs_sha256_manifest(
+    out_dir: Path,
+    *,
+    commit_sha: str | None = None,
+    variant: str | None = None,
+) -> dict[str, Any] | None:
+    jobs_dir = out_dir / "jobs"
+    if not jobs_dir.is_dir():
+        return None
+    job_files = sorted(
+        p for p in jobs_dir.glob("*.json") if p.is_file() and not p.name.startswith(".")
+    )
+    if not job_files:
+        return None
+    file_hashes: dict[str, str] = {}
+    agg = hashlib.sha256()
+    for jp in job_files:
+        h = hashlib.sha256(jp.read_bytes()).hexdigest()
+        file_hashes[jp.name] = h
+        agg.update(f"{jp.name}:{h}\n".encode("utf-8"))
+    manifest = {
+        "schema_version": "r9_dev_jobs_sha256_manifest_v1",
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "variant": variant,
+        "commit_sha": commit_sha,
+        "n_jobs": len(file_hashes),
+        "aggregate_sha256": agg.hexdigest(),
+        "files": file_hashes,
+    }
+    _atomic_write_json(out_dir / "jobs_sha256_manifest.json", manifest)
+    return manifest
+
+
 def _write_scorecard_artifacts(out_dir: Path, sc: dict[str, Any]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    cand = sc.get("candidate") if isinstance(sc.get("candidate"), Mapping) else {}
+    jman = _write_jobs_sha256_manifest(
+        out_dir,
+        commit_sha=cand.get("commit_sha"),
+        variant=cand.get("variant"),
+    )
+    if jman is not None:
+        sc["jobs_manifest_sha256"] = jman["aggregate_sha256"]
+        sc["jobs_manifest_n_files"] = int(jman["n_jobs"])
     _atomic_write_json(out_dir / "scorecard.json", sc)
     (out_dir / "scorecard.md").write_text(render_scorecard_markdown(sc), encoding="utf-8")
     csv_path = out_dir / "per_law.csv"
@@ -3163,63 +3245,117 @@ def _normalize_gate6_report(
     *,
     source_path: str | None = None,
     source_sha256: str | None = None,
+    expected_commit_sha: str | None = None,
+    expected_variant: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError("Gate 6 report JSON must decode to a JSON object")
     raw_passed = raw.get("passed")
-    if not isinstance(raw_passed, bool):
-        raise ValueError("Gate 6 report JSON missing boolean 'passed'")
+    if type(raw_passed) is not bool:
+        raise ValueError("Gate 6 report JSON missing strict boolean 'passed'")
     raw_probes = raw.get("probes")
-    probes_out: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
+    probes_by_name: dict[str, dict[str, Any]] = {}
     if isinstance(raw_probes, list):
         for item in raw_probes:
             if not isinstance(item, Mapping):
                 raise ValueError("Gate 6 probe entry must be a JSON object")
             name = item.get("name")
             passed = item.get("passed")
-            mandatory = item.get("mandatory", True)
+            mandatory = item.get("mandatory")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("Gate 6 probe entry missing non-empty string 'name'")
-            if name in seen_names:
+            if name in probes_by_name:
                 raise ValueError(f"Duplicate Gate 6 probe name: {name!r}")
-            if not isinstance(passed, bool) or not isinstance(mandatory, bool):
-                raise ValueError(f"Gate 6 probe {name!r} has non-boolean passed/mandatory")
-            seen_names.add(name)
-            probes_out.append(
-                {
-                    "name": name,
-                    "passed": passed,
-                    "mandatory": mandatory,
-                    "details": _json_safe(item.get("details", {})),
-                }
-            )
+            if type(passed) is not bool or type(mandatory) is not bool:
+                raise ValueError(f"Gate 6 probe {name!r} has missing or non-boolean passed/mandatory")
+            details = item.get("details")
+            if not isinstance(details, Mapping) or not details:
+                raise ValueError(f"Gate 6 probe {name!r} missing non-empty mapping 'details'")
+            probes_by_name[name] = {
+                "name": name,
+                "passed": passed,
+                "mandatory": mandatory,
+                "details": _json_safe(dict(details)),
+            }
     elif isinstance(raw_probes, Mapping):
         for name, item in raw_probes.items():
             if not isinstance(name, str) or not name.strip() or not isinstance(item, Mapping):
                 raise ValueError(f"Invalid Gate 6 probe map entry for {name!r}")
+            if name in probes_by_name:
+                raise ValueError(f"Duplicate Gate 6 probe name: {name!r}")
             passed = item.get("passed")
-            mandatory = item.get("mandatory", True)
-            if not isinstance(passed, bool) or not isinstance(mandatory, bool):
-                raise ValueError(f"Gate 6 probe {name!r} has non-boolean passed/mandatory")
-            seen_names.add(name)
-            probes_out.append(
-                {
-                    "name": name,
-                    "passed": passed,
-                    "mandatory": mandatory,
-                    "details": _json_safe(item.get("details", {})),
-                }
-            )
+            mandatory = item.get("mandatory")
+            if type(passed) is not bool or type(mandatory) is not bool:
+                raise ValueError(f"Gate 6 probe {name!r} has missing or non-boolean passed/mandatory")
+            details = item.get("details")
+            if not isinstance(details, Mapping) or not details:
+                raise ValueError(f"Gate 6 probe {name!r} missing non-empty mapping 'details'")
+            probes_by_name[name] = {
+                "name": name,
+                "passed": passed,
+                "mandatory": mandatory,
+                "details": _json_safe(dict(details)),
+            }
     else:
         raise ValueError("Gate 6 report JSON 'probes' must be a list or mapping")
 
-    if not probes_out:
-        raise ValueError("Gate 6 report JSON contains zero probes")
+    # P1-03C: Fail-closed authentication of exact frozen 9-probe mandatory Gate 6 roster & schemas!
+    expected_set = set(FROZEN_R9_GATE6_MANDATORY_PROBES)
+    got_set = set(probes_by_name.keys())
+    if got_set != expected_set:
+        missing = sorted(expected_set - got_set)
+        extra = sorted(got_set - expected_set)
+        raise ValueError(
+            f"Gate 6 probe roster mismatch: missing={missing}, unexpected={extra} "
+            f"(must match exact {len(FROZEN_R9_GATE6_MANDATORY_PROBES)} frozen mandatory probes)"
+        )
+
+    probes_out: list[dict[str, Any]] = []
+    for pname in FROZEN_R9_GATE6_MANDATORY_PROBES:
+        pr = probes_by_name[pname]
+        if pr["mandatory"] is not True:
+            raise ValueError(
+                f"Gate 6 frozen probe {pname!r} must have mandatory=True, got {pr['mandatory']!r}"
+            )
+        req_keys = FROZEN_R9_GATE6_REQUIRED_DETAIL_KEYS[pname]
+        det = pr["details"]
+        miss_dk = [k for k in req_keys if k not in det]
+        if miss_dk:
+            raise ValueError(
+                f"Gate 6 probe {pname!r} details missing required evidence keys: {miss_dk}"
+            )
+        if pname == "high_dim_noise_do_no_harm_multiseed":
+            per_seed = det.get("per_seed")
+            if not isinstance(per_seed, list) or len(per_seed) != 5:
+                raise ValueError(
+                    f"Gate 6 Probe 6 'per_seed' must be a 5-seed list, got {type(per_seed).__name__} len={len(per_seed) if isinstance(per_seed, list) else 'n/a'}"
+                )
+            if det.get("baseline_git_head") != FROZEN_R9_PROBE6_BASELINE_GIT_HEAD:
+                raise ValueError(
+                    f"Gate 6 Probe 6 baseline_git_head mismatch: got {det.get('baseline_git_head')!r}"
+                )
+            if det.get("baseline_sha256") != FROZEN_R9_PROBE6_BASELINE_SHA256:
+                raise ValueError(
+                    f"Gate 6 Probe 6 baseline_sha256 mismatch: got {det.get('baseline_sha256')!r}"
+                )
+        probes_out.append(pr)
+
+    raw_commit = raw.get("commit_sha")
+    if expected_commit_sha and isinstance(raw_commit, str) and raw_commit.strip():
+        if raw_commit.strip() != expected_commit_sha.strip():
+            raise ValueError(
+                f"Gate 6 report commit_sha mismatch: got {raw_commit!r}, expected {expected_commit_sha!r}"
+            )
+    raw_var = raw.get("variant")
+    if expected_variant and isinstance(raw_var, str) and raw_var.strip():
+        if raw_var.strip() != expected_variant.strip():
+            raise ValueError(
+                f"Gate 6 report variant mismatch: got {raw_var!r}, expected {expected_variant!r}"
+            )
 
     n_total = len(probes_out)
     n_passed = sum(1 for p in probes_out if p["passed"])
-    expected_passed = all(p["passed"] for p in probes_out if p["mandatory"])
+    expected_passed = all(p["passed"] for p in probes_out)
     if raw_passed is not expected_passed:
         raise ValueError(
             f"Gate 6 report 'passed'={raw_passed} disagrees with mandatory probes ({expected_passed})"
@@ -3233,6 +3369,7 @@ def _normalize_gate6_report(
         "passed": bool(expected_passed),
         "n_passed": int(n_passed),
         "n_total": int(n_total),
+        "roster_verified": True,
         "probes": probes_out,
         "summary": {
             "passed": bool(expected_passed),
@@ -3246,6 +3383,14 @@ def _normalize_gate6_report(
             },
         },
     }
+    if isinstance(raw_commit, str) and raw_commit.strip():
+        out["commit_sha"] = raw_commit.strip()
+    elif expected_commit_sha:
+        out["commit_sha"] = expected_commit_sha.strip()
+    if isinstance(raw_var, str) and raw_var.strip():
+        out["variant"] = raw_var.strip()
+    elif expected_variant:
+        out["variant"] = expected_variant.strip()
     if source_path is not None:
         out["source_path"] = source_path
     elif isinstance(raw.get("source_path"), str):
@@ -3257,11 +3402,22 @@ def _normalize_gate6_report(
     return out
 
 
-def _load_gate6_json(path: Path) -> dict[str, Any]:
+def _load_gate6_json(
+    path: Path,
+    *,
+    expected_commit_sha: str | None = None,
+    expected_variant: str | None = None,
+) -> dict[str, Any]:
     raw_bytes = path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
-    return _normalize_gate6_report(raw, source_path=str(path), source_sha256=sha)
+    return _normalize_gate6_report(
+        raw,
+        source_path=str(path),
+        source_sha256=sha,
+        expected_commit_sha=expected_commit_sha,
+        expected_variant=expected_variant,
+    )
 
 
 def _run_gate6_probes(variant: str, overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -3283,13 +3439,16 @@ def _run_gate6_probes(variant: str, overrides: Mapping[str, Any]) -> dict[str, A
         }
         for p in rep.probes
     ]
-    return {
-        "passed": bool(rep.passed),
-        "n_passed": sum(1 for p in rep.probes if p.passed),
-        "n_total": len(rep.probes),
-        "probes": probes_out,
-        "summary": _json_safe(rep.summary_dict()),
-    }
+    return _normalize_gate6_report(
+        {
+            "passed": bool(rep.passed),
+            "n_passed": sum(1 for p in rep.probes if p.passed),
+            "n_total": len(rep.probes),
+            "probes": probes_out,
+            "variant": variant,
+        },
+        expected_variant=variant,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3493,10 +3652,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
         )
 
+    exp_commit_g6: str | None = args.commit_sha.strip() or None
+    if exp_commit_g6 is None and (out_dir / "run_meta.json").is_file():
+        try:
+            rm_g6 = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+            if isinstance(rm_g6, Mapping) and isinstance(rm_g6.get("commit_sha"), str):
+                exp_commit_g6 = rm_g6["commit_sha"].strip() or None
+        except Exception:
+            pass
     gate6_rep: dict[str, Any] | None = None
     if args.gate6_json is not None:
         g6_src = args.gate6_json.resolve()
-        gate6_rep = _load_gate6_json(g6_src)
+        gate6_rep = _load_gate6_json(
+            g6_src,
+            expected_commit_sha=exp_commit_g6,
+            expected_variant=args.variant if not args.score_only else None,
+        )
         dest_g6 = (out_dir / "gate6_probes.json").resolve()
         if g6_src != dest_g6:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -3504,9 +3675,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.run_gate6_probes and not args.score_only:
         print("[r9-dev-sweep] Running Gate-6 strict invariance probes + Probe 6...", flush=True)
         gate6_rep = _run_gate6_probes(args.variant, overrides)
+        if exp_commit_g6:
+            gate6_rep["commit_sha"] = exp_commit_g6
         _atomic_write_json(out_dir / "gate6_probes.json", gate6_rep)
     elif (out_dir / "gate6_probes.json").exists():
-        gate6_rep = _load_gate6_json(out_dir / "gate6_probes.json")
+        gate6_rep = _load_gate6_json(
+            out_dir / "gate6_probes.json",
+            expected_commit_sha=exp_commit_g6,
+        )
 
     sc = compute_dev_scorecard(
         out_dir,

@@ -51,11 +51,13 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
 import traceback
 from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 import numpy as np
 
@@ -103,6 +105,8 @@ EXPECTED_TOTAL_JOBS = 2 * EXPECTED_FACTUAL_PER_VARIANT + EXPECTED_NUMERIC_ABLATI
 
 EMISSION_COMMITMENT_SCHEMA_VERSION = "r9_emission_commitment_v1"
 SEALED_RUN_SCHEMA_VERSION = "r9_sealed_eval_v1"
+ONE_SHOT_CLAIM_SCHEMA_VERSION = "r9_sealed_one_shot_claim_v1"
+ONE_SHOT_CLAIM_FILENAME = "one_shot_execution_claim.json"
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -349,8 +353,9 @@ def verify_clean_frozen_provenance(
     expected_generator_sha256: str | None = EXPECTED_GENERATOR_SHA256,
     expected_encoder_weights_sha256: str = EXPECTED_ENCODER_WEIGHTS_SHA256,
     expected_encoder_tokenizer_sha256: str = EXPECTED_ENCODER_TOKENIZER_SHA256,
+    expected_frozen_estimator_commit: str | None = FROZEN_ESTIMATOR_BASELINE_COMMIT,
     require_manifest: bool = True,
-    require_estimator_tree_match: bool = False,
+    require_estimator_tree_match: bool = True,
 ) -> tuple[bool, str]:
     """Fail-closed provenance verification over git cleanliness, hashes, encoder, and manifest."""
     if not isinstance(prov, Mapping) or not prov:
@@ -392,11 +397,29 @@ def verify_clean_frozen_provenance(
     if not isinstance(raw_wt, str) or raw_wt.strip() != expected_wt:
         return False, f"worktree_content_sha256 mismatch: {raw_wt!r} != {expected_wt!r}"
 
-    if require_estimator_tree_match and prov.get("estimator_tree_matches_frozen") is not True:
-        return (
-            False,
-            f"estimator_tree_matches_frozen must be True, got {prov.get('estimator_tree_matches_frozen')!r}",
-        )
+    if require_estimator_tree_match:
+        if (
+            not isinstance(expected_frozen_estimator_commit, str)
+            or not _HEX40_RE.match(expected_frozen_estimator_commit.strip())
+        ):
+            return (
+                False,
+                f"invalid expected_frozen_estimator_commit={expected_frozen_estimator_commit!r}",
+            )
+        raw_fec = prov.get("frozen_estimator_commit")
+        if (
+            not isinstance(raw_fec, str)
+            or raw_fec.strip() != expected_frozen_estimator_commit.strip()
+        ):
+            return (
+                False,
+                f"frozen_estimator_commit mismatch: got {raw_fec!r}, expected {expected_frozen_estimator_commit.strip()!r}",
+            )
+        if prov.get("estimator_tree_matches_frozen") is not True:
+            return (
+                False,
+                f"estimator_tree_matches_frozen must be True, got {prov.get('estimator_tree_matches_frozen')!r}",
+            )
 
     enc = prov.get("clinical_encoder_provenance")
     if not isinstance(enc, Mapping):
@@ -1097,7 +1120,6 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
     job_path = Path(task["job_path"])
     commit_path = Path(task["commit_path"])
     predictions_dir = Path(task["predictions_dir"])
-    force = bool(task["force"])
 
     laws_by_id = {lw.law_id: lw for lw in get_adversarial_healthcare_r9_sealed_eval_laws()}
     law = laws_by_id[law_id]
@@ -1118,8 +1140,8 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
     full_key = f"{variant}__{job_key}"
     require_v2_strict = variant == "round9_unified"
 
-    # Safe resume check: require existing job JSON, commitment JSON, AND valid .npz digest match
-    if not force and job_path.exists() and commit_path.exists():
+    # P1-04C: Safe resume ONLY (no force overwrite on one-shot sealed evaluations!)
+    if job_path.exists() and commit_path.exists():
         try:
             existing_job = json.loads(job_path.read_text(encoding="utf-8"))
             existing_comm = json.loads(commit_path.read_text(encoding="utf-8"))
@@ -1303,6 +1325,196 @@ def _json_values_match(
     return False, f"{path}: type mismatch {type(submitted).__name__} vs {type(fresh).__name__}"
 
 
+_ALL_DETERMINISTIC_JOB_KEYS: tuple[str, ...] = (
+    "job_key",
+    "status",
+    "variant",
+    "commit_sha",
+    "law_id",
+    "family_id",
+    "stress_family",
+    "evaluation_group",
+    "outcome_type",
+    "modality",
+    "draw_idx",
+    "control_kind",
+    "n_ctx",
+    "n_q",
+    "study_input_digest",
+    "oracle",
+    "validation",
+    "decision",
+    "metrics",
+    "wall_eval",
+    "manski_ci_eval",
+    "diagnostics",
+    "arrays",
+)
+
+
+def _strip_nondeterministic_scorecard_fields(sc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of a scorecard excluding only timestamps & filesystem path strings."""
+    out = json.loads(json.dumps(sc, allow_nan=False))
+    out.pop("generated_utc", None)
+    if isinstance(out.get("candidate"), dict):
+        out["candidate"].pop("dir", None)
+    if isinstance(out.get("baseline"), dict):
+        out["baseline"].pop("dir", None)
+    if isinstance(out.get("gates"), dict):
+        out["gates"].pop("gate6", None)
+    return out
+
+
+def _acquire_one_shot_execution_claim(
+    output_dir: Path,
+    *,
+    provenance: Mapping[str, Any],
+    resume_interrupted_run: bool,
+) -> Path:
+    """P1-04C: Atomically claim exclusive one-shot execution before running any sealed job."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    claim_path = output_dir / ONE_SHOT_CLAIM_FILENAME
+    enc = provenance["clinical_encoder_provenance"]
+    now_iso = _utc_now_iso()
+
+    if not resume_interrupted_run:
+        payload = {
+            "schema_version": ONE_SHOT_CLAIM_SCHEMA_VERSION,
+            "suite": SUITE_NAME,
+            "status": "in_progress",
+            "claimed_utc": now_iso,
+            "completed_utc": None,
+            "run_nonce": uuid.uuid4().hex,
+            "pid": int(os.getpid()),
+            "hostname": socket.gethostname(),
+            "recovery_count": 0,
+            "git_head": str(provenance["git_head"]),
+            "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
+            "frozen_estimator_commit": str(provenance["frozen_estimator_commit"]),
+            "manifest_sha256": str(provenance["adv_r9_sealed_manifest_sha256"]),
+            "generator_sha256": str(provenance["adv_r9_sealed_generator_sha256"]),
+            "encoder_weights_sha256": str(enc["weights_sha256"]),
+            "encoder_tokenizer_sha256": str(enc["tokenizer_sha256"]),
+            "emission_commitments_sha256": None,
+        }
+        raw_bytes = (
+            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        try:
+            fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc:
+            existing_status = "unknown"
+            try:
+                existing_status = str(
+                    json.loads(claim_path.read_text(encoding="utf-8")).get("status")
+                )
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Refusing execution: durable one-shot claim already exists at {claim_path} "
+                f"(status={existing_status!r}). Use --resume-interrupted-run ONLY to recover "
+                "an interrupted in_progress run with bit-identical provenance."
+            ) from exc
+        try:
+            os.write(fd, raw_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return claim_path
+
+    # Delimited recovery path for interrupted runs ONLY
+    if not claim_path.is_file():
+        raise RuntimeError(
+            f"Refusing --resume-interrupted-run: no existing claim found at {claim_path}"
+        )
+    existing = json.loads(claim_path.read_text(encoding="utf-8"))
+    if not isinstance(existing, Mapping) or existing.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION:
+        raise RuntimeError(f"Corrupt one-shot claim at {claim_path}")
+    if existing.get("status") != "in_progress":
+        raise RuntimeError(
+            f"Refusing --resume-interrupted-run: one-shot claim status is {existing.get('status')!r} "
+            "(completed runs can NEVER be re-executed!)"
+        )
+    for k_chk, exp_v in (
+        ("suite", SUITE_NAME),
+        ("git_head", str(provenance["git_head"])),
+        ("worktree_content_sha256", str(provenance["worktree_content_sha256"])),
+        ("frozen_estimator_commit", str(provenance["frozen_estimator_commit"])),
+        ("manifest_sha256", str(provenance["adv_r9_sealed_manifest_sha256"])),
+        ("generator_sha256", str(provenance["adv_r9_sealed_generator_sha256"])),
+        ("encoder_weights_sha256", str(enc["weights_sha256"])),
+        ("encoder_tokenizer_sha256", str(enc["tokenizer_sha256"])),
+    ):
+        if str(existing.get(k_chk) or "") != exp_v:
+            raise RuntimeError(
+                f"Refusing --resume-interrupted-run: claim provenance mismatch on {k_chk}: "
+                f"claim={existing.get(k_chk)!r} vs current={exp_v!r}"
+            )
+    updated = dict(existing)
+    updated["recovery_count"] = int(existing.get("recovery_count", 0)) + 1
+    updated["last_resumed_utc"] = now_iso
+    updated["pid"] = int(os.getpid())
+    updated["hostname"] = socket.gethostname()
+    _atomic_write_json(claim_path, updated, sanitize=False)
+    return claim_path
+
+
+def _complete_one_shot_execution_claim(
+    claim_path: Path, *, emission_commitments_sha256: str
+) -> None:
+    existing = json.loads(claim_path.read_text(encoding="utf-8"))
+    if existing.get("status") != "in_progress":
+        raise RuntimeError(f"Cannot complete claim in status {existing.get('status')!r}")
+    updated = dict(existing)
+    updated["status"] = "completed"
+    updated["completed_utc"] = _utc_now_iso()
+    updated["emission_commitments_sha256"] = str(emission_commitments_sha256)
+    _atomic_write_json(claim_path, updated, sanitize=False)
+
+
+def _verify_one_shot_execution_claim(
+    output_dir: Path,
+    *,
+    exp_head: str,
+    exp_wt: str,
+    exp_man: str,
+    exp_gen: str | None,
+    exp_enc_w: str,
+    exp_enc_t: str,
+    comm_file_sha: str,
+) -> bool:
+    claim_path = output_dir / ONE_SHOT_CLAIM_FILENAME
+    if not claim_path.is_file():
+        return False
+    claim = json.loads(claim_path.read_text(encoding="utf-8"))
+    if not isinstance(claim, Mapping):
+        raise ValueError(f"Invalid one-shot claim JSON at {claim_path}")
+    if claim.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION:
+        raise ValueError(f"Invalid one-shot claim schema_version={claim.get('schema_version')!r}")
+    if claim.get("status") != "completed":
+        raise ValueError(
+            f"One-shot execution claim at {claim_path} is not completed: status={claim.get('status')!r}"
+        )
+    checks = [
+        ("suite", SUITE_NAME),
+        ("git_head", exp_head),
+        ("worktree_content_sha256", exp_wt),
+        ("frozen_estimator_commit", FROZEN_ESTIMATOR_BASELINE_COMMIT),
+        ("manifest_sha256", exp_man),
+        ("encoder_weights_sha256", exp_enc_w),
+        ("encoder_tokenizer_sha256", exp_enc_t),
+        ("emission_commitments_sha256", comm_file_sha),
+    ]
+    if exp_gen is not None:
+        checks.append(("generator_sha256", exp_gen))
+    for k_chk, exp_v in checks:
+        if str(claim.get(k_chk) or "") != exp_v:
+            raise ValueError(
+                f"One-shot execution claim mismatch on {k_chk}: claim={claim.get(k_chk)!r} vs expected={exp_v!r}"
+            )
+    return True
+
+
 def verify_sealed_run(
     output_dir: Path,
     *,
@@ -1315,7 +1527,7 @@ def verify_sealed_run(
     expected_job_keys: set[tuple[str, str, int, str]] | None = None,
     expected_total_jobs: int = EXPECTED_TOTAL_JOBS,
     require_text_controls: bool = True,
-    recompute_scorecard: bool = False,
+    recompute_scorecard: bool = True,
     oracle_provider: Callable[[str, int, str], tuple[Any, FactualStudy, Any]] | None = None,
     evaluator_fn: Callable[..., dict[str, Any]] | None = None,
     scorer_fn: Callable[[Mapping[str, dict[str, Any]], Mapping[str, dict[str, Any]]], dict[str, Any]]
@@ -1324,9 +1536,14 @@ def verify_sealed_run(
 ) -> dict[str, Any]:
     """Fail-closed offline verification of all pulled shards, `.npz` digests, commitments, and provenance.
 
-    Returns a verification report with `authoritative_sealed_verified=True` ONLY when every
-    provenance, roster, `.npz` byte/digest, commitment bijection, validation, and text-control
-    check succeeds. Raises `ValueError` on ANY failure!
+    Clearly distinguishes `structural_integrity_verified` from `authoritative_sealed_verified`:
+      - Raises `ValueError` on ANY tampered/corrupt artifact, provenance mismatch, digest failure,
+        runtime inconsistency, array mismatch, or oracle/scorecard mismatch.
+      - Sets `authoritative_sealed_verified=True` ONLY when independently anchored provenance
+        (`expected_git_head`, `expected_commitments_sha256`, `estimator_tree_matches_frozen=True`,
+        pinned `FROZEN_ESTIMATOR_BASELINE_COMMIT`), exact job roster, text controls, durable
+        completed one-shot claim, full-arg oracle rescore of all candidate jobs, and complete
+        deep scorecard reconciliation ALL succeed!
     """
     output_dir = Path(output_dir)
     meta_path = output_dir / "run_meta.json"
@@ -1350,15 +1567,32 @@ def verify_sealed_run(
         expected_generator_sha256=expected_generator_sha256,
         expected_encoder_weights_sha256=expected_encoder_weights_sha256,
         expected_encoder_tokenizer_sha256=expected_encoder_tokenizer_sha256,
+        expected_frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT,
         require_manifest=True,
+        require_estimator_tree_match=True,
     )
     if not prov_ok:
         raise ValueError(f"Provenance verification failed: {prov_reason}")
+
+    # Validate run_meta wall-time fields when present (reject negative/non-finite/inverted timestamps)
+    for wk in ("calendar_wall_time_sec", "sum_job_wall_time_sec"):
+        if wk in run_meta and run_meta[wk] is not None:
+            wv = run_meta[wk]
+            if isinstance(wv, bool) or not isinstance(wv, (int, float)) or not math.isfinite(float(wv)) or float(wv) < 0.0:
+                raise ValueError(f"Invalid run_meta.{wk}={wv!r}")
+    if run_meta.get("run_start_utc") and run_meta.get("run_end_utc"):
+        t_st = dt.datetime.fromisoformat(str(run_meta["run_start_utc"]))
+        t_en = dt.datetime.fromisoformat(str(run_meta["run_end_utc"]))
+        if t_en < t_st:
+            raise ValueError(
+                f"Invalid run_meta timestamps: run_end_utc {run_meta['run_end_utc']!r} < run_start_utc {run_meta['run_start_utc']!r}"
+            )
 
     assert isinstance(prov, Mapping)
     exp_head = str(prov["git_head"])
     exp_wt = str(prov["worktree_content_sha256"])
     exp_man = str(prov["adv_r9_sealed_manifest_sha256"])
+    exp_gen = prov.get("adv_r9_sealed_generator_sha256")
     exp_enc_w = str(prov["clinical_encoder_provenance"]["weights_sha256"])
     exp_enc_t = str(prov["clinical_encoder_provenance"]["tokenizer_sha256"])
 
@@ -1432,6 +1666,7 @@ def verify_sealed_run(
         commitments[ck] = dict(ent)
 
     # Roster completeness check
+    exact_roster_verified = False
     if expected_job_keys is not None:
         if set(commitments.keys()) != set(expected_job_keys):
             miss = sorted(set(expected_job_keys) - set(commitments.keys()))
@@ -1439,6 +1674,7 @@ def verify_sealed_run(
             raise ValueError(
                 f"Commitment roster mismatch: missing={miss[:5]} (n={len(miss)}), extra={extra[:5]} (n={len(extra)})"
             )
+        exact_roster_verified = True
     elif len(commitments) != int(expected_total_jobs):
         raise ValueError(
             f"Incomplete sealed roster: got {len(commitments)} commitments, expected {expected_total_jobs}"
@@ -1474,6 +1710,8 @@ def verify_sealed_run(
     verified_npz_count = 0
     r9_full_arg_validated = 0
     r9_strict_v2_verified = 0
+    r9_job_count = 0
+    sum_job_runtimes = 0.0
 
     for ck, comm in sorted(commitments.items()):
         variant, law_id, draw_idx, control_kind = ck
@@ -1496,6 +1734,11 @@ def verify_sealed_run(
             raise ValueError(f"Job worktree_content_sha256 mismatch for {ck}")
         if str(rec.get("study_input_digest") or "") != str(comm["study_input_digest"]):
             raise ValueError(f"Job study_input_digest mismatch for {ck}")
+        rt_val = rec.get("runtime_sec")
+        if rt_val is not None:
+            if isinstance(rt_val, bool) or not isinstance(rt_val, (int, float)) or not math.isfinite(float(rt_val)) or float(rt_val) < 0.0:
+                raise ValueError(f"Invalid negative/non-finite job runtime_sec={rt_val!r} for {ck}")
+            sum_job_runtimes += float(rt_val)
 
         # Verify .npz byte hash + reload + recompute digest & scalars from disk!
         npz_path = predictions_dir / str(comm["npz_file"])
@@ -1556,6 +1799,7 @@ def verify_sealed_run(
             ):
                 raise ValueError(f"Job prediction_artifact commitment mismatch for {ck}")
         if is_r9:
+            r9_job_count += 1
             if not val_blk.get("validate_ok"):
                 raise ValueError(f"round9_unified validate_ok is False for {ck}")
             if not val_blk.get("full_arg_validated"):
@@ -1593,6 +1837,23 @@ def verify_sealed_run(
                     raise ValueError(
                         f"Scalar tamper/mismatch for {ck} field {rec_k}: record={rv!r} vs npz={npz_v!r}"
                     )
+            # P0-04C: Cross-check submitted prediction arrays directly against .npz even in structural mode!
+            arr_blk = rec.get("arrays")
+            if isinstance(arr_blk, Mapping):
+                for arr_k, npz_arr in (
+                    ("mu0_pred", pred_npz.mu0),
+                    ("mu1_pred", pred_npz.mu1),
+                    ("cate_pred", pred_npz.cate),
+                ):
+                    if arr_k in arr_blk and arr_blk[arr_k] is not None:
+                        ok_a, msg_a = _json_values_match(
+                            arr_blk[arr_k],
+                            [float(x) for x in np.asarray(npz_arr, dtype=np.float64).reshape(-1).tolist()],
+                            path=f"{ck}.arrays.{arr_k}",
+                            tol=1e-9,
+                        )
+                        if not ok_a:
+                            raise ValueError(f"Prediction array tamper/mismatch against .npz: {msg_a}")
 
         if control_kind == "factual" and bool(rec.get("has_ctx_notes")):
             note_bearing_factual_studies[str(comm["study_id"])] = (law_id, draw_idx)
@@ -1604,6 +1865,15 @@ def verify_sealed_run(
         preds_by_key[ck] = pred_npz
         recs_by_key[ck] = rec
         verified_npz_count += 1
+
+    # P0-04C: Cross-check sum_job_wall_time_sec in run_meta against sum of individual job runtime_sec
+    if "sum_job_wall_time_sec" in run_meta and run_meta["sum_job_wall_time_sec"] is not None:
+        meta_sum_wt = float(run_meta["sum_job_wall_time_sec"])
+        if not math.isclose(meta_sum_wt, round(sum_job_runtimes, 2), rel_tol=1e-6, abs_tol=0.15):
+            raise ValueError(
+                f"Job runtime sum mismatch/tamper: run_meta.sum_job_wall_time_sec={meta_sum_wt} vs "
+                f"sum(job runtime_sec)={round(sum_job_runtimes, 2)}"
+            )
 
     # Verify frozen_text_controls.json coverage & bounded R^2
     tc_verified = False
@@ -1642,12 +1912,13 @@ def verify_sealed_run(
         tc_verified = True
 
     scorecard_recomputed = False
+    full_scorecard_verified = False
     oracle_rescore_verified = False
     oracle_rescore_full_arg_count = 0
     scorecard_summary: dict[str, Any] | None = None
     if recompute_scorecard:
-        # HG9-M4-1: Independent oracle rescore + study_input_digest + full-arg validate
-        # + exact non-ATE/decision/validation/wall comparison directly from `.npz`!
+        # HG9-M4-1 + P0-04C: Independent oracle rescore + canonical exact roster + study_input_digest
+        # + full-arg validate + COMPLETE deterministic job & scorecard reconciliation from `.npz`!
         sealed_laws_for_score: tuple[Any, ...] | None = None
         eval_fn_eff = evaluator_fn
         prov_fn_eff = oracle_provider
@@ -1658,6 +1929,27 @@ def verify_sealed_run(
             )
 
             sealed_laws_for_score = tuple(get_adversarial_healthcare_r9_sealed_eval_laws())
+            # Enforce exact canonical 432-job roster when caller omitted expected_job_keys
+            if not exact_roster_verified:
+                canonical_keys: set[tuple[str, str, int, str]] = set()
+                for v_c in EXPECTED_VARIANTS:
+                    for lw_c in sealed_laws_for_score:
+                        for d_c in lw_c.draws:
+                            canonical_keys.add((v_c, lw_c.law_id, int(d_c), "factual"))
+                for lw_c in sealed_laws_for_score:
+                    if lw_c.family_id == "f3_numeric_notes":
+                        for d_c in lw_c.draws:
+                            for ctrl_c in EXPECTED_NUMERIC_ABLATION_CONTROLS:
+                                canonical_keys.add(("round9_unified", lw_c.law_id, int(d_c), ctrl_c))
+                if set(commitments.keys()) != canonical_keys:
+                    miss_c = sorted(canonical_keys - set(commitments.keys()))
+                    extra_c = sorted(set(commitments.keys()) - canonical_keys)
+                    raise ValueError(
+                        f"Canonical adv_r9_sealed roster mismatch: missing={miss_c[:5]} (n={len(miss_c)}), "
+                        f"extra={extra_c[:5]} (n={len(extra_c)})"
+                    )
+                exact_roster_verified = True
+
             laws_by_id_v = {lw.law_id: lw for lw in sealed_laws_for_score}
             raw_cache: dict[tuple[str, int], tuple[Any, FactualStudy, Any]] = {}
 
@@ -1702,6 +1994,11 @@ def verify_sealed_run(
                 raise ValueError(
                     f"Oracle study_id mismatch for {ck}: fresh={st_o.study_id!r} vs comm={comm['study_id']!r}"
                 )
+            fresh_has_notes = bool(_study_has_ctx_notes(st_o))
+            if "has_ctx_notes" in rec_disk and rec_disk["has_ctx_notes"] is not fresh_has_notes:
+                raise ValueError(
+                    f"Oracle has_ctx_notes mismatch for {ck}: disk={rec_disk['has_ctx_notes']!r} vs fresh={fresh_has_notes!r}"
+                )
             if variant == "round9_unified":
                 used_full = validate_prediction_full_args(pred_npz, st_o)
                 if not used_full:
@@ -1722,7 +2019,8 @@ def verify_sealed_run(
                     study_digest=fresh_sdig,
                 )
             )
-            for sec_k in ("metrics", "decision", "validation", "wall_eval", "manski_ci_eval"):
+            # P0-04C: Compare ALL consequential deterministic job sections (incl. arrays, diagnostics, oracle!)
+            for sec_k in _ALL_DETERMINISTIC_JOB_KEYS:
                 if sec_k in fresh_rec or sec_k in rec_disk:
                     ok_sec, msg_sec = _json_values_match(
                         rec_disk.get(sec_k),
@@ -1756,24 +2054,32 @@ def verify_sealed_run(
                 base_dir_str=str(jobs_root / "v35_base"),
             )
         sc_disk_path = output_dir / "scorecard_d8_strict.json"
-        if sc_disk_path.is_file():
-            sc_disk = json.loads(sc_disk_path.read_text(encoding="utf-8"))
-            for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
-                if sc["gates"][gk]["passed"] != sc_disk["gates"][gk]["passed"]:
-                    raise ValueError(
-                        f"Recomputed scorecard {gk}.passed mismatch vs disk!"
-                    )
-                chk_ok, chk_msg = _json_values_match(
-                    sc_disk["gates"][gk].get("checks"),
-                    sc["gates"][gk].get("checks"),
-                    path=f"scorecard.{gk}.checks",
-                    tol=1e-9,
-                )
-                if not chk_ok:
-                    raise ValueError(
-                        f"Recomputed scorecard {gk}.checks mismatch vs disk: {chk_msg}"
-                    )
+        if not sc_disk_path.is_file():
+            raise ValueError(
+                f"Missing required scorecard_d8_strict.json at {sc_disk_path} during oracle verification"
+            )
+        sc_disk = json.loads(sc_disk_path.read_text(encoding="utf-8"))
+        # Authenticate Gate 6 report inside scorecard_d8_strict.json if present
+        g6_disk = (sc_disk.get("gates") or {}).get("gate6")
+        if g6_disk is not None:
+            from scripts.swarm import run_r9_dev_sweep as dev_adj
+
+            dev_adj._normalize_gate6_report(g6_disk, expected_commit_sha=exp_head)
+        # P0-04C: Full deep numerical & structural scorecard reconciliation (not just booleans/checks!)
+        sc_disk_cmp = _strip_nondeterministic_scorecard_fields(sc_disk)
+        sc_fresh_cmp = _strip_nondeterministic_scorecard_fields(sc)
+        sc_ok, sc_msg = _json_values_match(
+            sc_disk_cmp,
+            sc_fresh_cmp,
+            path="scorecard_d8_strict",
+            tol=1e-9,
+        )
+        if not sc_ok:
+            raise ValueError(
+                f"Recomputed scorecard_d8_strict mismatch vs disk: {sc_msg}"
+            )
         scorecard_recomputed = True
+        full_scorecard_verified = True
         oracle_rescore_verified = True
         scorecard_summary = {
             gk: {
@@ -1785,14 +2091,51 @@ def verify_sealed_run(
             for gk in ("gate1", "gate2", "gate3", "gate4", "gate5")
         }
 
+    one_shot_claim_verified = _verify_one_shot_execution_claim(
+        output_dir,
+        exp_head=exp_head,
+        exp_wt=exp_wt,
+        exp_man=exp_man,
+        exp_gen=str(exp_gen) if exp_gen is not None else None,
+        exp_enc_w=exp_enc_w,
+        exp_enc_t=exp_enc_t,
+        comm_file_sha=comm_file_sha,
+    )
+
+    # P0-04C: Strictly separate structural_integrity_verified from authoritative_sealed_verified!
+    authoritative_missing: list[str] = []
+    if expected_git_head is None:
+        authoritative_missing.append("unpinned_expected_git_head")
+    if expected_commitments_sha256 is None:
+        authoritative_missing.append("unpinned_expected_commitments_sha256")
+    if not exact_roster_verified:
+        authoritative_missing.append("unverified_exact_job_roster")
+    if not require_text_controls or not tc_verified:
+        authoritative_missing.append("text_controls_not_verified")
+    if not recompute_scorecard or not oracle_rescore_verified:
+        authoritative_missing.append("oracle_rescore_not_performed")
+    if oracle_rescore_full_arg_count != r9_job_count:
+        authoritative_missing.append("incomplete_oracle_full_arg_validation")
+    if not full_scorecard_verified:
+        authoritative_missing.append("full_scorecard_not_verified")
+    if not one_shot_claim_verified:
+        authoritative_missing.append("one_shot_claim_missing_or_unverified")
+    authoritative_sealed_verified = len(authoritative_missing) == 0
+
     report = {
-        "schema_version": "r9_sealed_verification_v1",
+        "schema_version": "r9_sealed_verification_v2",
         "verified_utc": _utc_now_iso(),
         "suite": SUITE_NAME,
         "output_dir": str(output_dir),
-        "authoritative_sealed_verified": True,
+        "structural_integrity_verified": True,
+        "authoritative_sealed_verified": authoritative_sealed_verified,
+        "authoritative_missing_requirements": authoritative_missing,
         "provenance_verified": True,
+        "estimator_tree_matches_frozen": True,
+        "frozen_estimator_commit": FROZEN_ESTIMATOR_BASELINE_COMMIT,
         "roster_complete": True,
+        "exact_roster_verified": exact_roster_verified,
+        "one_shot_claim_verified": one_shot_claim_verified,
         "npz_artifacts_verified": verified_npz_count,
         "r9_full_arg_validated": r9_full_arg_validated,
         "r9_strict_v2_verified": r9_strict_v2_verified,
@@ -1801,6 +2144,7 @@ def verify_sealed_run(
         "text_controls_verified": tc_verified,
         "text_controls_count": tc_count,
         "scorecard_recomputed": scorecard_recomputed,
+        "full_scorecard_verified": full_scorecard_verified,
         "oracle_rescore_verified": oracle_rescore_verified,
         "oracle_rescore_full_arg_count": oracle_rescore_full_arg_count,
         "scorecard_gate_summary": scorecard_summary,
@@ -1888,18 +2232,32 @@ def run_r9_sealed_evaluation(
     output_dir: Path,
     *,
     confirm_sealed_unseal: bool,
+    expected_git_head: str,
     n_workers: int = 160,
-    expected_git_head: str | None = None,
-    frozen_estimator_commit: str | None = FROZEN_ESTIMATOR_BASELINE_COMMIT,
-    force: bool = False,
+    resume_interrupted_run: bool = False,
     run_gate6_probes: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed one-shot prospective evaluation driver for `adv_r9_sealed` (432 jobs + controls)."""
+    """Fail-closed one-shot prospective evaluation driver for `adv_r9_sealed` (432 jobs + controls).
+
+    P1-04C:
+      - Always binds `frozen_estimator_commit = FROZEN_ESTIMATOR_BASELINE_COMMIT` (cannot be
+        overridden or cleared by caller).
+      - Requires explicit 40-hex `expected_git_head`.
+      - Disallows forced overwriting of completed jobs.
+      - Atomically acquires a durable `one_shot_execution_claim.json` before any job runs
+        (with delimited `--resume-interrupted-run` recovery strictly for in_progress runs
+        matching bit-identical provenance).
+    """
     if confirm_sealed_unseal is not True:
         raise RuntimeError(
             "Refusing to access or execute adv_r9_sealed without strict confirm_sealed_unseal=True "
             "(--confirm-sealed-unseal)."
         )
+    if not isinstance(expected_git_head, str) or not _HEX40_RE.match(expected_git_head.strip()):
+        raise ValueError(
+            f"Refusing adv_r9_sealed execution without valid 40-hex expected_git_head, got {expected_git_head!r}"
+        )
+    expected_git_head = expected_git_head.strip()
 
     # HG9-M4-2: Automatic post-M4 retirement guard synced with run_sealed_eval.py
     if SUITE_NAME in _get_retired_sealed_suites(REPO_ROOT):
@@ -1912,7 +2270,7 @@ def run_r9_sealed_evaluation(
     prov = capture_r9_sealed_provenance(
         REPO_ROOT,
         include_live_manifest=True,
-        frozen_estimator_commit=frozen_estimator_commit,
+        frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT,
     )
     ok_prov, msg_prov = verify_clean_frozen_provenance(
         prov,
@@ -1921,11 +2279,20 @@ def run_r9_sealed_evaluation(
         expected_generator_sha256=EXPECTED_GENERATOR_SHA256,
         expected_encoder_weights_sha256=EXPECTED_ENCODER_WEIGHTS_SHA256,
         expected_encoder_tokenizer_sha256=EXPECTED_ENCODER_TOKENIZER_SHA256,
+        expected_frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT,
         require_manifest=True,
-        require_estimator_tree_match=bool(frozen_estimator_commit),
+        require_estimator_tree_match=True,
     )
     if not ok_prov:
         raise RuntimeError(f"Refusing adv_r9_sealed execution: {msg_prov}")
+
+    output_dir = Path(output_dir)
+    # P1-04C: Acquire durable single-use execution claim atomically BEFORE loading/running any job!
+    claim_path = _acquire_one_shot_execution_claim(
+        output_dir,
+        provenance=prov,
+        resume_interrupted_run=bool(resume_interrupted_run),
+    )
 
     from benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps import (
         get_adversarial_healthcare_r9_sealed_eval_laws,
@@ -1940,7 +2307,6 @@ def run_r9_sealed_evaluation(
     if any(len(lw.draws) != EXPECTED_N_DRAWS for lw in sealed_laws):
         raise RuntimeError(f"All sealed laws must have exactly {EXPECTED_N_DRAWS} draws")
 
-    output_dir = Path(output_dir)
     predictions_dir = output_dir / "predictions"
     jobs_root = output_dir / "jobs"
     commits_dir = output_dir / "commitments"
@@ -1967,7 +2333,6 @@ def run_r9_sealed_evaluation(
                         "job_path": str(jobs_root / variant / f"{job_key}.json"),
                         "commit_path": str(commits_dir / f"{variant}__{job_key}.json"),
                         "predictions_dir": str(predictions_dir),
-                        "force": force,
                     }
                 )
     for lw in sealed_laws:
@@ -1988,7 +2353,6 @@ def run_r9_sealed_evaluation(
                             "job_path": str(jobs_root / "round9_unified" / f"{job_key}.json"),
                             "commit_path": str(commits_dir / f"round9_unified__{job_key}.json"),
                             "predictions_dir": str(predictions_dir),
-                            "force": force,
                         }
                     )
 
@@ -2132,9 +2496,11 @@ def run_r9_sealed_evaluation(
             f"adv_r9_sealed finished with {n_errors} job error(s); refusing authoritative verification"
         )
 
+    _complete_one_shot_execution_claim(claim_path, emission_commitments_sha256=comm_file_sha)
+
     ver_report = verify_sealed_run(
         output_dir,
-        expected_git_head=expected_git_head or str(prov["git_head"]),
+        expected_git_head=expected_git_head,
         expected_commitments_sha256=comm_file_sha,
         expected_job_keys=expected_keys,
         require_text_controls=True,
@@ -2190,24 +2556,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--expected-git-head",
         type=str,
         default=None,
-        help="Optional 40-hex pinned git HEAD SHA-1 required for execution/verification.",
-    )
-    parser.add_argument(
-        "--frozen-estimator-commit",
-        type=str,
-        default=FROZEN_ESTIMATOR_BASELINE_COMMIT,
-        help="Pinned M3 commit whose oci/ and benchmarks/ trees must match HEAD identically.",
+        help="40-hex pinned git HEAD SHA-1 (REQUIRED for --confirm-sealed-unseal and authoritative --verify-only).",
     )
     parser.add_argument(
         "--expected-commitments-sha256",
         type=str,
         default=None,
-        help="Optional pinned 64-hex SHA-256 of emission_commitments.jsonl for --verify-only.",
+        help="Pinned 64-hex SHA-256 of emission_commitments.jsonl (REQUIRED for authoritative --verify-only).",
     )
     parser.add_argument(
-        "--recompute-scorecard",
+        "--structural-only",
         action="store_true",
-        help="During --verify-only, also recompute d8_strict scorecard from verified jobs.",
+        help="During --verify-only, skip oracle rescore & full scorecard recomputation (sets authoritative_sealed_verified=False).",
     )
     parser.add_argument(
         "--run-gate6-probes",
@@ -2215,9 +2575,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Also run frozen Gate-6 strict invariance probes on round9_unified.",
     )
     parser.add_argument(
-        "--force",
+        "--resume-interrupted-run",
         action="store_true",
-        help="Re-run jobs even if verified checkpoints already exist.",
+        help="Recover an interrupted in_progress one-shot execution claim matching bit-identical provenance.",
     )
     args = parser.parse_args(argv)
 
@@ -2225,13 +2585,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         prov = capture_r9_sealed_provenance(
             REPO_ROOT,
             include_live_manifest=False,
-            frozen_estimator_commit=args.frozen_estimator_commit or None,
+            frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT,
         )
         ok_p, msg_p = verify_clean_frozen_provenance(
             prov,
             expected_git_head=args.expected_git_head,
+            expected_frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT,
             require_manifest=False,
-            require_estimator_tree_match=bool(args.frozen_estimator_commit),
+            require_estimator_tree_match=True,
         )
         plan = {
             "schema_version": SEALED_RUN_SCHEMA_VERSION,
@@ -2244,6 +2605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "expected_generator_sha256": EXPECTED_GENERATOR_SHA256,
             "expected_encoder_weights_sha256": EXPECTED_ENCODER_WEIGHTS_SHA256,
             "expected_encoder_tokenizer_sha256": EXPECTED_ENCODER_TOKENIZER_SHA256,
+            "frozen_estimator_commit": FROZEN_ESTIMATOR_BASELINE_COMMIT,
             "clean_provenance_ok": ok_p,
             "clean_provenance_detail": msg_p,
             "code_provenance": prov,
@@ -2258,7 +2620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output_dir,
             expected_git_head=args.expected_git_head,
             expected_commitments_sha256=args.expected_commitments_sha256,
-            recompute_scorecard=bool(args.recompute_scorecard),
+            recompute_scorecard=not bool(args.structural_only),
             write_report=True,
         )
         print(json.dumps(rep, indent=2, sort_keys=True, allow_nan=False))
@@ -2271,14 +2633,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.output_dir is None:
         raise SystemExit("--output-dir is required when executing adv_r9_sealed")
+    if not args.expected_git_head:
+        raise SystemExit("--expected-git-head is REQUIRED when executing adv_r9_sealed")
 
     rep = run_r9_sealed_evaluation(
         args.output_dir,
         confirm_sealed_unseal=True,
-        n_workers=int(args.n_workers),
         expected_git_head=args.expected_git_head,
-        frozen_estimator_commit=args.frozen_estimator_commit or None,
-        force=bool(args.force),
+        n_workers=int(args.n_workers),
+        resume_interrupted_run=bool(args.resume_interrupted_run),
         run_gate6_probes=bool(args.run_gate6_probes),
     )
     print(json.dumps(rep, indent=2, sort_keys=True, allow_nan=False))

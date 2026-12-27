@@ -1041,15 +1041,25 @@ def _expr_aliases_names(expr: ast.AST, aliases: set[str]) -> bool:
     return False
 
 
+def _root_name(expr: ast.AST) -> str | None:
+    """Return root `ast.Name.id` beneath nested `Subscript`/`Attribute` chains (else None)."""
+    cur: ast.AST = expr
+    while isinstance(cur, (ast.Subscript, ast.Attribute)):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
 def _stmts_mutate_or_escape_aliases(
     stmts: Sequence[ast.stmt],
     seed_names: frozenset[str],
     *,
-    allowed_readonly_callees: frozenset[str],
+    allowed_readonly_callees: Mapping[str, int],
     allowed_readonly_methods: frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True iff `stmts` alias-and-mutate, directly mutate, or pass to unapproved callees
-    any variable in `seed_names` (including transitive aliases, views, slices, containers, and `out=`)."""
+    """Return True iff `stmts` alias-and-mutate, augmented-assign, container-escape, directly mutate,
+    or pass to unapproved callees (or with positional/keyword `out` or `*`/`**` unpacking) any
+    variable in `seed_names` (closes Astra #2c P0-02C: positional NumPy output args, augmented
+    assignment through alias, and container-held alias writes!)."""
     aliases: set[str] = set(seed_names)
     changed = True
     while changed:
@@ -1062,6 +1072,10 @@ def _stmts_mutate_or_escape_aliases(
                             if nm not in aliases:
                                 aliases.add(nm)
                                 changed = True
+                        rnm = _root_name(tgt)
+                        if rnm is not None and rnm not in aliases:
+                            aliases.add(rnm)
+                            changed = True
                 elif (
                     isinstance(sub, ast.AnnAssign)
                     and sub.value is not None
@@ -1071,6 +1085,10 @@ def _stmts_mutate_or_escape_aliases(
                         if nm not in aliases:
                             aliases.add(nm)
                             changed = True
+                    rnm = _root_name(sub.target)
+                    if rnm is not None and rnm not in aliases:
+                        aliases.add(rnm)
+                        changed = True
                 elif isinstance(sub, ast.NamedExpr) and _expr_aliases_names(sub.value, aliases):
                     if sub.target.id not in aliases:
                         aliases.add(sub.target.id)
@@ -1092,10 +1110,41 @@ def _stmts_mutate_or_escape_aliases(
                                 if nm not in aliases:
                                     aliases.add(nm)
                                     changed = True
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    # Propagate container/object root whenever an alias is inserted via an unapproved
+                    # method call (e.g. `lst.append(mu0_oof)`, `d.setdefault("x", mu0_oof)`, `d.update(...)`),
+                    # never tainting module namespaces of approved read-only callees like `np.asarray`!
+                    callee_m = _dotted_callee_name(sub.func)
+                    if callee_m not in allowed_readonly_callees and (
+                        any(_expr_aliases_names(a, aliases) for a in sub.args)
+                        or any(_expr_aliases_names(kw.value, aliases) for kw in sub.keywords)
+                    ):
+                        rnm = _root_name(sub.func.value)
+                        if rnm is not None and rnm not in aliases:
+                            aliases.add(rnm)
+                            changed = True
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    # Propagate default-arg parameters bound from an alias (`def f(x=mu0_oof): ...`)
+                    pos_args = list(sub.args.posonlyargs) + list(sub.args.args)
+                    n_def = len(sub.args.defaults)
+                    if n_def:
+                        for arg_node, def_val in zip(pos_args[-n_def:], sub.args.defaults, strict=True):
+                            if _expr_aliases_names(def_val, aliases) and arg_node.arg not in aliases:
+                                aliases.add(arg_node.arg)
+                                changed = True
+                    for kw_arg, kw_def in zip(sub.args.kwonlyargs, sub.args.kw_defaults, strict=True):
+                        if kw_def is not None and _expr_aliases_names(kw_def, aliases) and kw_arg.arg not in aliases:
+                            aliases.add(kw_arg.arg)
+                            changed = True
 
     for stmt in stmts:
         for sub in ast.walk(stmt):
-            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            if isinstance(sub, ast.AugAssign):
+                # Reject ANY in-place augmented assignment on an alias, slice, or container-held alias
+                # (closes Astra #2c `leak = mu0_oof; leak *= 0.0`!).
+                if _expr_aliases_names(sub.target, aliases):
+                    return True
+            elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
                 if _expr_aliases_names(sub.value, aliases):
                     return True
             elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
@@ -1114,6 +1163,12 @@ def _stmts_mutate_or_escape_aliases(
                 if direct_alias_arg:
                     callee = _dotted_callee_name(sub.func)
                     if callee not in allowed_readonly_callees:
+                        return True
+                    # Reject starred `*args` / `**kwargs` unpacking AND excess positional args
+                    # (closes Astra #2c positional NumPy output arg `np.clip(mu0_oof, 0.0, 0.0, mu0_oof)`!).
+                    if any(isinstance(a, ast.Starred) for a in sub.args) or any(kw.arg is None for kw in sub.keywords):
+                        return True
+                    if len(sub.args) > allowed_readonly_callees[callee]:
                         return True
     return False
 
@@ -1369,40 +1424,44 @@ _FROZEN_CONSUMER_PREFIXES: tuple[tuple[str, ...], ...] = (
         _FROZEN_MU1_ASSIGN_AST,
     ),
 )
-# P0-02B: Atomic normalized AST SHA-256 commitments per reviewed `unified_v3.py` revision:
-#   (ofr_cls_sha, fit_outer_fold_universe_sha, prep_for_sha, consumer_for_sha)
-# Authenticates the COMPLETE reviewed producer, argument-construction loop, dispatch, and
-# consumer loop atomically (prevents cross-revision splicing AND blocks ANY mutation inside
-# `_fit_outer_fold_universe`, `prep_for` / `fold_kwargs_list.append`, or the consumer loop!).
-_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES: frozenset[tuple[str, str, str, str]] = frozenset(
+# P0-02B / P0-02C: Atomic normalized AST SHA-256 commitments per reviewed `unified_v3.py` revision:
+#   (ofr_cls_sha, fit_outer_fold_universe_sha, fit_valid_study_sha, honest_tmle_sha, tmle_arm_exact_sha)
+# Authenticates the COMPLETE reviewed producer, argument-construction loop, dispatch, consumer loop,
+# EVERY pre-loop & post-loop statement inside `_fit_valid_study`, AND both TMLE helper callees atomically!
+# Leaves ZERO unauthenticated statements anywhere in the `mu0_oof`/`mu1_oof`/`mu0_qf`/`mu1_qf` lifecycle.
+_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES: frozenset[tuple[str, str, str, str, str]] = frozenset(
     {
         # V35_BASE @ f6421215 / c8370880
         (
             "b4e63266c68976582ca9cc5cd41c957f2597a6ba8765f7b6ec00cee802e2d069",
             "b9e02b2a53ad02cb0565de71076ef0f27ab959036d3fa9f8ba791b1ea40eded9",
-            "ee2b0bf282444091913d74efa43569f1f442856ff129a7f7009cfc27795548d5",
-            "f1456b994a854f0894437136266a9f783a6b709a3862eaef18536ed0be855665",
+            "5bd36a8d1bc1a088dfb82deba25e6d0d81bf60cd9af0f7361b4820e7298362af",
+            "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
+            "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
         ),
         # R9 M3 @ 14895d96
         (
             "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
             "03e12745aca5b8a0b2ddc50038b7d2e4c8c1546d360d69c49f33eed241419259",
-            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
-            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+            "04a2c02226220bf9fa0d29d16b993b6b24232822f0bce11a3883fadbe75b8013",
+            "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
+            "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
         ),
-        # R9 Track A Audit #2b Remediation @ c3a5630d (reviewed P1-02B/P1-03B/P2-03B producer diff)
+        # R9 M3b @ c3a5630d (reviewed P1-02B/P1-03B/P2-03B producer diff)
         (
             "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
             "51aebc70a2b29a9315ce6f8e7abaca18d9581f8b6fda4baa7a9da4b4175f7b67",
-            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
-            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+            "d7b6ab4e10ee263b539b6087aa77a558170204f510929026fd0eda5d9453b9fc",
+            "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
+            "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
         ),
-        # R9 Track A Iter-5 @ f54c89f2 (reviewed shrunk-proper Gibbs / pooled RMST / prob-vs-logit NLL producer diff)
+        # R9 M3c @ 7ee4de96 / 7efe116e (reviewed Iter-5 producer diff)
         (
             "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
             "67cfcd7cbd21f54387ca5061160629dbde49f5c3e997353cbb77f785469eab90",
-            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
-            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+            "d7b6ab4e10ee263b539b6087aa77a558170204f510929026fd0eda5d9453b9fc",
+            "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
+            "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
         ),
     }
 )
@@ -1447,33 +1506,29 @@ _FROZEN_DISPATCH_DICT_CORE_ASTS: dict[str, str] = {
     "mode": ast.dump(ast.parse("self._mode", mode="eval").body, include_attributes=False),
     "seed": ast.dump(ast.parse("seed", mode="eval").body, include_attributes=False),
 }
-_POST_LOOP_ARM_READONLY_CALLEES: frozenset[str] = frozenset(
-    {
-        "np.asarray",
-        "np.all",
-        "np.isfinite",
-        "np.mean",
-        "np.std",
-        "np.var",
-        "np.min",
-        "np.max",
-        "np.clip",
-        "len",
-        "_honest_tmle_ate_and_ci",
-    }
-)
-_TMLE_HELPER_READONLY_CALLEES: frozenset[str] = frozenset(
-    {
-        "_tmle_arm_exact",
-        "np.clip",
-        "np.mean",
-        "np.sum",
-        "np.asarray",
-        "np.all",
-        "np.isfinite",
-        "len",
-    }
-)
+_POST_LOOP_ARM_READONLY_CALLEES: dict[str, int] = {
+    "np.asarray": 1,
+    "np.all": 1,
+    "np.isfinite": 1,
+    "np.mean": 1,
+    "np.std": 1,
+    "np.var": 1,
+    "np.min": 1,
+    "np.max": 1,
+    "np.clip": 3,
+    "len": 1,
+    "_honest_tmle_ate_and_ci": 6,
+}
+_TMLE_HELPER_READONLY_CALLEES: dict[str, int] = {
+    "_tmle_arm_exact": 4,
+    "np.clip": 3,
+    "np.mean": 1,
+    "np.sum": 1,
+    "np.asarray": 1,
+    "np.all": 1,
+    "np.isfinite": 1,
+    "len": 1,
+}
 _FROZEN_DATACLASS_DEC_AST: str = ast.dump(ast.parse("@dataclass\nclass _X: pass").body[0].decorator_list[0], include_attributes=False)  # type: ignore[attr-defined]
 _FROZEN_FROZEN_DATACLASS_DEC_AST: str = ast.dump(ast.parse("@dataclass(frozen=True)\nclass _X: pass").body[0].decorator_list[0], include_attributes=False)  # type: ignore[attr-defined]
 
@@ -1768,14 +1823,16 @@ def _allowed_fold_result_attr_nodes(
     if for_stmt.orelse:
         return set()
 
-    # P0-02B: Atomic normalized AST SHA-256 authentication of the COMPLETE reviewed producer
-    # (`_OuterFoldResult` + `_fit_outer_fold_universe`), argument-construction loop (`prep_for`),
-    # consumer loop (`for_stmt`), and immediate post-loop completeness verification!
+    # P0-02B / P0-02C: Atomic normalized AST SHA-256 authentication of the COMPLETE reviewed producer
+    # (`_OuterFoldResult` + `_fit_outer_fold_universe`), COMPLETE `_fit_valid_study` lifecycle
+    # (pre-loop, argument-construction loop, dispatch, consumer loop, completeness checks, & ALL
+    # post-loop code!), AND both TMLE helper callees (`_honest_tmle_ate_and_ci`, `_tmle_arm_exact`)!
     region_tuple = (
         _ast_sha256(ofr_cls, strip_docstring=True),
         _ast_sha256(fit_fn, strip_docstring=True),
-        _ast_sha256(prep_for, strip_docstring=False),
-        _ast_sha256(for_stmt, strip_docstring=False),
+        _ast_sha256(fn_node, strip_docstring=True),
+        _ast_sha256(tmle_fn, strip_docstring=True),
+        _ast_sha256(tmle_arm_fn, strip_docstring=True),
     )
     if region_tuple not in _FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES:
         return set()

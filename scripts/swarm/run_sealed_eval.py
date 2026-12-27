@@ -648,14 +648,19 @@ def save_prediction_artifact(
     )
     is_r9 = _is_r9_extra(ex)
     pred_digest_v2: str | None = None
+    pred_digest_v3: str | None = None
+    pred_digest_version: str | None = None
     if is_r9:
         dig_params = inspect.signature(pred.digest).parameters
         if "version" not in dig_params or "strict" not in dig_params:
             raise ValueError(
-                f"R9 prediction artifact for {study_id}:{method} requires CausalPrediction.digest(..., strict=True)"
+                f"R9 prediction artifact for {study_id}:{method} requires CausalPrediction.digest(..., version=..., strict=True)"
             )
-        pred_digest_v2 = str(pred.digest(study_id, method, strict=True))
-        pred_sha = pred_digest_v2
+        # P0-04C: Separate explicit strict v2 and strict v3 digests cleanly — never store v3 under v2!
+        pred_digest_v2 = str(pred.digest(study_id, method, version="v2", strict=True))
+        pred_digest_v3 = str(pred.digest(study_id, method, version="v3", strict=True))
+        pred_digest_version = "v3"
+        pred_sha = pred_digest_v3
         r9_extra_str = json.dumps(dict(ex), sort_keys=True, separators=(",", ":"), allow_nan=False)
     else:
         pred_sha = pred.digest(study_id, method)
@@ -670,8 +675,12 @@ def save_prediction_artifact(
         "audit_diagnostics_sha256": audit_diag_sha,
         "prediction_bundle_sha256": bundle_sha,
     }
+    if pred_digest_version is not None:
+        digest_meta_payload["prediction_digest_version"] = pred_digest_version
     if pred_digest_v2 is not None:
         digest_meta_payload["prediction_digest_v2"] = pred_digest_v2
+    if pred_digest_v3 is not None:
+        digest_meta_payload["prediction_digest_v3"] = pred_digest_v3
     save_kw: dict[str, Any] = {
         "mu0": np.asarray(pred.mu0, dtype=np.float64),
         "mu1": np.asarray(pred.mu1, dtype=np.float64),
@@ -712,6 +721,8 @@ def save_prediction_artifact(
     }
     if pred_digest_v2 is not None:
         art_out["prediction_digest_v2"] = pred_digest_v2
+    if pred_digest_v3 is not None:
+        art_out["prediction_digest_v3"] = pred_digest_v3
     return art_out
 
 
@@ -1492,6 +1503,8 @@ def run_laws_shard(
                     rec["prediction_bundle_sha256"] = art["prediction_bundle_sha256"]
                     if "prediction_digest_v2" in art:
                         rec["prediction_digest_v2"] = art["prediction_digest_v2"]
+                    if "prediction_digest_v3" in art:
+                        rec["prediction_digest_v3"] = art["prediction_digest_v3"]
                     pred_artifacts.append(art)
                     # M1i P0-D04: Immediately record independent emission-time commitment ledger line!
                     comm_path = (
@@ -2108,7 +2121,27 @@ def merge_sealed_shards(
                     f"NPZ metadata mismatch in {npz_p.name}: got {(meta_npz.get('study_id'), meta_npz.get('method'))}, "
                     f"expected {(r['study_id'], r['method'])}"
                 )
-            if pred_npz.digest(meta_npz["study_id"], meta_npz["method"]) != rec_sha:
+            is_r9_npz = _is_r9_extra(pred_npz.extra)
+            if is_r9_npz:
+                has_v3_hint = bool(
+                    ("prediction_digest_v3" in r)
+                    or ("prediction_digest_v3" in art)
+                    or ("prediction_digest_v3" in meta_npz)
+                    or (meta_npz.get("prediction_digest_version") == "v3")
+                )
+                has_v2_only_hint = (not has_v3_hint) and bool(
+                    ("prediction_digest_v2" in r)
+                    or ("prediction_digest_v2" in art)
+                    or ("prediction_digest_v2" in meta_npz)
+                    or (meta_npz.get("prediction_digest_version") == "v2")
+                )
+                sha_ver = "v2" if has_v2_only_hint else "v3"
+                recomputed_pred_sha = pred_npz.digest(
+                    meta_npz["study_id"], meta_npz["method"], version=sha_ver, strict=True
+                )
+            else:
+                recomputed_pred_sha = pred_npz.digest(meta_npz["study_id"], meta_npz["method"])
+            if recomputed_pred_sha != rec_sha:
                 raise ValueError(f"Prediction artifact SHA-256 verification failed for {npz_p}")
             # Cross-check EVERY artifact inventory field against reconstructed prediction & record (M1i P0-D04)!
             ab_npz = bool(meta_npz.get("extra", {}).get("abstained", False))
@@ -2153,22 +2186,31 @@ def merge_sealed_shards(
             # method-specific activation/MIL constraints, AND fail-closed mandatory `prediction_digest_v2`!
             if merged_blind_status_pre == "ACTIVE":
                 req_v2_pre = bool(act_spec_loop.get("require_pred_digest_v2", False)) if act_spec_loop else False
+                req_v3_pre = bool(act_spec_loop.get("require_pred_digest_v3", False)) if act_spec_loop else False
+                has_v3_key = bool(
+                    req_v3_pre
+                    or ("prediction_digest_v3" in r)
+                    or ("prediction_digest_v3" in art)
+                )
                 has_v2_key = bool(
                     req_v2_pre
-                    or _is_r9_extra(pred_npz.extra)
                     or ("prediction_digest_v2" in r)
                     or ("prediction_digest_v2" in art)
+                    or (is_r9_npz and not has_v3_key)
                 )
-                allowed_rec_keys = _ACTIVE_RECORD_EXACT_KEYS | ({"prediction_digest_v2"} if has_v2_key else set())
+                extra_dig_keys: set[str] = set()
+                if has_v2_key:
+                    extra_dig_keys.add("prediction_digest_v2")
+                if has_v3_key:
+                    extra_dig_keys.add("prediction_digest_v3")
+                allowed_rec_keys = _ACTIVE_RECORD_EXACT_KEYS | extra_dig_keys
                 if set(r.keys()) != allowed_rec_keys:
                     raise ValueError(
                         f"ACTIVE record closed schema mismatch for {rk_art}: "
                         f"extra={sorted(set(r.keys()) - allowed_rec_keys)}, "
                         f"missing={sorted(allowed_rec_keys - set(r.keys()))}"
                     )
-                allowed_art_keys = _STANDARD_ARTIFACT_INVENTORY_KEYS | (
-                    {"prediction_digest_v2"} if has_v2_key else set()
-                )
+                allowed_art_keys = _STANDARD_ARTIFACT_INVENTORY_KEYS | extra_dig_keys
                 if set(art.keys()) != allowed_art_keys:
                     raise ValueError(
                         f"ACTIVE artifact inventory key mismatch for {rk_art}: "
@@ -2510,27 +2552,48 @@ def merge_sealed_shards(
                 if not ms_ok:
                     raise ValueError(f"ACTIVE mil_weight_summary mismatch for {rk_art}: {ms_msg}")
 
-                # Fail-closed R9 prediction_digest_v2 verification (P0-03B Part C: real digest(..., version="v2", strict=True)!)
+                # P0-04C: Fail-closed version-separated R9 digest verification (strict v2 vs strict v3; ZERO cross-version confusion!)
                 req_v2 = bool(act_spec_loop.get("require_pred_digest_v2", False)) if act_spec_loop else False
+                req_v3 = bool(act_spec_loop.get("require_pred_digest_v3", False)) if act_spec_loop else False
                 is_r9_pred = _is_r9_extra(pred_npz.extra)
-                if req_v2 or is_r9_pred or ("prediction_digest_v2" in r) or ("prediction_digest_v2" in art):
+                check_v3 = bool(req_v3 or ("prediction_digest_v3" in r) or ("prediction_digest_v3" in art))
+                check_v2 = bool(
+                    req_v2
+                    or ("prediction_digest_v2" in r)
+                    or ("prediction_digest_v2" in art)
+                    or (is_r9_pred and not check_v3)
+                )
+                if check_v2 or check_v3:
+                    dig_params = inspect.signature(pred_npz.digest).parameters
+                    if "version" not in dig_params or "strict" not in dig_params:
+                        raise ValueError(
+                            f"ACTIVE versioned prediction_digest verification required for {rk_art} but "
+                            "CausalPrediction.digest(..., version=..., strict=True) is unavailable"
+                        )
+                if check_v2:
                     v2_rec = r.get("prediction_digest_v2")
                     v2_art = art.get("prediction_digest_v2")
                     if not isinstance(v2_rec, str) or not _HEX64_RE.match(v2_rec) or v2_rec != v2_art:
                         raise ValueError(f"ACTIVE prediction_digest_v2 missing or mismatched for {rk_art}")
                     if is_r9_pred and str(meta_npz.get("prediction_digest_v2") or "") != v2_rec:
                         raise ValueError(f"ACTIVE NPZ digest_meta_json.prediction_digest_v2 mismatch for {rk_art}")
-                    dig_params = inspect.signature(pred_npz.digest).parameters
-                    if "version" not in dig_params or "strict" not in dig_params:
-                        raise ValueError(
-                            f"ACTIVE prediction_digest_v2 verification required for {rk_art} but "
-                            "CausalPrediction.digest(..., strict=True) is unavailable"
-                        )
                     recomputed_v2 = pred_npz.digest(
-                        meta_npz["study_id"], meta_npz["method"], strict=True
+                        meta_npz["study_id"], meta_npz["method"], version="v2", strict=True
                     )
                     if not isinstance(recomputed_v2, str) or not _HEX64_RE.match(recomputed_v2) or recomputed_v2 != v2_rec:
                         raise ValueError(f"ACTIVE prediction_digest_v2 verification failed for {rk_art}")
+                if check_v3:
+                    v3_rec = r.get("prediction_digest_v3")
+                    v3_art = art.get("prediction_digest_v3")
+                    if not isinstance(v3_rec, str) or not _HEX64_RE.match(v3_rec) or v3_rec != v3_art:
+                        raise ValueError(f"ACTIVE prediction_digest_v3 missing or mismatched for {rk_art}")
+                    if is_r9_pred and str(meta_npz.get("prediction_digest_v3") or "") != v3_rec:
+                        raise ValueError(f"ACTIVE NPZ digest_meta_json.prediction_digest_v3 mismatch for {rk_art}")
+                    recomputed_v3 = pred_npz.digest(
+                        meta_npz["study_id"], meta_npz["method"], version="v3", strict=True
+                    )
+                    if not isinstance(recomputed_v3, str) or not _HEX64_RE.match(recomputed_v3) or recomputed_v3 != v3_rec:
+                        raise ValueError(f"ACTIVE prediction_digest_v3 verification failed for {rk_art}")
             # Read-only oracle rescore cross-check when suite laws are available (authenticates ALL deterministic fields!)
             if oracle_lookup:
                 lid_r = str(r.get("law_id") or "")
@@ -2601,6 +2664,8 @@ def merge_sealed_shards(
                         pub_rec[diag_k] = audit_diag_npz[diag_k]
                     if "prediction_digest_v2" in r:
                         pub_rec["prediction_digest_v2"] = r["prediction_digest_v2"]
+                    if "prediction_digest_v3" in r:
+                        pub_rec["prediction_digest_v3"] = r["prediction_digest_v3"]
                     regenerated_active_records.append(_sanitize_json(pub_rec))
             pred_artifacts_verified += 1
         if merged_blind_status_pre == "ACTIVE" and eff_commitments_map is not None:
