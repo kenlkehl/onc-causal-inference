@@ -252,7 +252,7 @@ def _fit_beta_calibration_binary(
                 else:
                     pg[idx_k] = float(g_sol[idx_k])
             kkt_ok = bool(np.all(np.isfinite(pg)) and float(np.max(np.abs(pg))) <= 1e-6)
-            if math.isfinite(v_sol) and v_sol <= v0 + 1e-12 and (res.success or kkt_ok):
+            if math.isfinite(v_sol) and v_sol <= v0 + 1e-12 and kkt_ok:
                 return float(x_sol[0]), float(x_sol[1]), float(x_sol[2])
         return None
 
@@ -553,8 +553,8 @@ def calibrate_arm_predictions(
         best_key: tuple[str, float | None] = ("identity", None)
         best_loss = cv_losses_key[best_key]
         id_brier = brier_mean[best_key]
-        # DOF-tiered paired inner-CV z-thresholds (Fisher-information scaled across 1/2/3 DOF
-        # while strictly requiring non-worsening weighted inner-CV Brier).
+        # DOF-tiered paired inner-CV z-thresholds (1/2/3 DOF) with bounded parametric
+        # weighted-Brier slack (+5e-3) and strict non-worsening Brier (+1e-12) for isotonic.
         z_min_bin = {"temperature": 0.50, "platt": 0.75, "beta_cal": 1.00}
         param_cands = ("temperature", "platt", "beta_cal") if beta_eligible else ("temperature", "platt")
         for cq in cap_opts:
