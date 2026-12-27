@@ -265,14 +265,15 @@ def _ctx_bounds_for_validate(study: FactualStudy) -> tuple[np.ndarray | None, np
             and study.rmst_horizon is not None
         )
         h_val = float(study.rmst_horizon)
-        t = np.clip(np.asarray(study.event_time_ctx, dtype=np.float64), 0.0, h_val)
-        ev = np.where(
-            t >= h_val - 1e-12,
-            np.int8(0),
-            np.asarray(study.event_indicator_ctx, dtype=np.int8),
+        if not (math.isfinite(h_val) and h_val > 0.0):
+            raise ValueError(f"RMST horizon must be finite and > 0, got {h_val!r}")
+        t_norm = np.asarray(study.event_time_ctx, dtype=np.float64) / h_val
+        y_lo = np.clip(t_norm, 0.0, 1.0) * h_val
+        observed = (
+            (np.asarray(study.event_indicator_ctx) == 1)
+            & (t_norm < 1.0 - 1e-12)
         )
-        y_lo = t.copy()
-        y_hi = np.where(ev == 1, t, h_val)
+        y_hi = np.where(observed, y_lo, h_val)
         return y_lo, y_hi
     return None, None
 

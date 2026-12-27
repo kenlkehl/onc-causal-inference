@@ -1404,6 +1404,131 @@ def test_binary_logit_calibration_newton_kkt_polish_recovers_lbfgsb_abnormal(
     assert cal_bad_citl["degenerate"] is True
 
 
+def test_p1_01f_dev_runner_rmst_normalized_horizon_full_arg_validate() -> None:
+    """Audit #2f P1-01F: Dev runner `_ctx_bounds_for_validate` and `_evaluate_single_prediction`
+    MUST use normalized RMST horizon membership (`t / H < 1.0 - 1e-12`), matching the
+    estimator (`unified_v3.py` / `stratified_bounds.py`) across all horizon scales."""
+    import types
+    from oci.swarm_pipeline.schema import FactualStudy
+    from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+
+    est = UnifiedCausalPipelineV35.round9_unified(n_fold_jobs=1, neural_device="cpu")
+    a_ctx = np.array([0, 1] * 8, dtype=np.int8)
+    x_ctx = np.ones((16, 1), dtype=np.float64)
+    x_q = np.ones((2, 1), dtype=np.float64)
+    ev_all = np.ones(16, dtype=np.int8)
+
+    cases: list[tuple[str, float, np.ndarray, np.ndarray, tuple[float, float] | None]] = [
+        ("h_1e-30", 1e-30, np.full(16, 0.3 * 1e-30, dtype=np.float64), ev_all, (-0.5e-30, 0.5e-30)),
+        ("h_1e-14", 1e-14, np.full(16, 0.3 * 1e-14, dtype=np.float64), ev_all, (-0.5e-14, 0.5e-14)),
+        ("h_1e-12", 1e-12, np.full(16, 0.3 * 1e-12, dtype=np.float64), ev_all, (-0.5e-12, 0.5e-12)),
+        ("h_1e-10", 1e-10, np.full(16, 0.3 * 1e-10, dtype=np.float64), ev_all, (-0.5e-10, 0.5e-10)),
+        (
+            "h_1e-6_near_horizon_5e-13",
+            1e-6,
+            np.full(16, 1e-6 - 5e-13, dtype=np.float64),
+            ev_all,
+            None,
+        ),
+        ("h_1.0", 1.0, np.full(16, 0.3, dtype=np.float64), ev_all, (-0.5, 0.5)),
+        ("h_1000.0", 1000.0, np.full(16, 300.0, dtype=np.float64), ev_all, (-500.0, 500.0)),
+    ]
+
+    for label, h_val, ev_t, ev_ind, expected_manski in cases:
+        study = FactualStudy(
+            study_id=f"p1_01f_dev_{label}",
+            outcome_type="rmst",
+            modality="tabular_only",
+            A_ctx=a_ctx,
+            Y_ctx=ev_t.copy(),
+            n_q=2,
+            event_time_ctx=ev_t.copy(),
+            event_indicator_ctx=ev_ind.copy(),
+            rmst_horizon=h_val,
+            X_manual_ctx=x_ctx,
+            X_manual_q=x_q,
+        )
+        y_lo, y_hi = adj._ctx_bounds_for_validate(study)
+        assert y_lo is not None and y_hi is not None
+        # Observed events strictly below H * (1 - 1e-12) MUST have exact point bounds y_lo == y_hi
+        assert np.allclose(y_lo, ev_t, rtol=1e-12, atol=0.0), label
+        assert np.allclose(y_hi, y_lo, rtol=1e-12, atol=0.0), label
+
+        pred = est.fit_predict(study, seed=0)
+        if expected_manski is not None:
+            mb = pred.extra["identification_bounds"]["manski_ate_bound"]
+            assert math.isclose(float(mb[0]), expected_manski[0], rel_tol=1e-12, abs_tol=0.0), label
+            assert math.isclose(float(mb[1]), expected_manski[1], rel_tol=1e-12, abs_tol=0.0), label
+
+        law_stub = types.SimpleNamespace(
+            law_id=f"synth_rmst_{label}",
+            family_id="F4",
+            stress_family="F4_small_n",
+            evaluation_group="infeasible_trap",
+            outcome_type="rmst",
+            modality="tabular_only",
+            structurally_identified=True,
+            identification_status="structurally_identified_infeasible",
+            ate_feasible=False,
+            ate_infeasibility_kind="tiny_sample_size",
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+            has_unseen_capture_shift=False,
+        )
+        truth_stub = types.SimpleNamespace(
+            horizon=h_val,
+            outcome_scale=h_val,
+            ate_pop=0.0,
+            ate_query=0.0,
+            eif_se_n=0.1 * h_val,
+            mu0_q=np.zeros(2, dtype=np.float64),
+            mu1_q=np.zeros(2, dtype=np.float64),
+            cate_q=np.zeros(2, dtype=np.float64),
+            metadata={},
+        )
+        rec = adj._evaluate_single_prediction(
+            law=law_stub,
+            draw_idx=0,
+            control_kind="factual",
+            study=study,
+            truth=truth_stub,
+            pred=pred,
+            variant="round9_unified",
+            runtime_sec=0.01,
+            commit_sha=_TEST_G6_COMMIT,
+            study_digest="0" * 64,
+        )
+        val = rec["validation"]
+        assert val["full_arg_validated"] is True, (label, val)
+        assert val["validate_ok"] is True, (label, val)
+        assert val["validate_error"] is None, (label, val)
+        assert val["strict_digest_ok"] is True, (label, val)
+        assert val["state"] == "S1", (label, val)
+        assert val["state_issues"] == [], (label, val)
+
+    # Also verify normalized boundary parity: event at H * (1 - 5e-13) has t_norm >= 1 - 1e-12 -> censored at H
+    h_b = 1e-6
+    t_b = np.array([h_b * (1.0 - 5e-7), h_b * (1.0 - 5e-13), 1.5 * h_b], dtype=np.float64)
+    st_b = FactualStudy(
+        study_id="p1_01f_dev_boundary",
+        outcome_type="rmst",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1, 0], dtype=np.int8),
+        Y_ctx=np.minimum(t_b, h_b),
+        n_q=1,
+        event_time_ctx=t_b,
+        event_indicator_ctx=np.array([1, 1, 1], dtype=np.int8),
+        rmst_horizon=h_b,
+        X_manual_ctx=np.ones((3, 1), dtype=np.float64),
+        X_manual_q=np.ones((1, 1), dtype=np.float64),
+    )
+    ylo_b, yhi_b = adj._ctx_bounds_for_validate(st_b)
+    assert ylo_b is not None and yhi_b is not None
+    assert yhi_b[0] == ylo_b[0]  # t_norm = 1 - 5e-7 < 1 - 1e-12 -> observed
+    assert yhi_b[1] == h_b       # t_norm = 1 - 5e-13 >= 1 - 1e-12 -> upper bound H
+    assert ylo_b[2] == h_b and yhi_b[2] == h_b  # t >= H -> clipped to [H, H]
+
+
 def test_dev_sweep_script_zero_forbidden_references() -> None:
     src = Path(adj.__file__).read_text(encoding="utf-8")
     forbidden_pat = re.compile(

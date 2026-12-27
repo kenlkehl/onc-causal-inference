@@ -2466,6 +2466,10 @@ def test_audit2e_p0_01d_and_p0_02d_closures(tmp_path: Path) -> None:
 
     # 7d. Worker guard: missing ledger checkpoint fails BEFORE reaching _build_r9_estimator;
     #     fresh worker (allow_resume=False) refuses pre-existing checkpoint!
+    # P2-03F: Pre-import dev adjudicator BEFORE substituting fake_dgps_m into sys.modules so
+    # this test passes identically when invoked in complete isolation (`-k test_audit2e...`).
+    from scripts.swarm import run_r9_dev_sweep as _preloaded_dev_adj  # noqa: F401
+
     orig_dgps_m = sys.modules.get("benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps")
     fake_dgps_m = types.ModuleType("benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps")
     st_stub = FactualStudy(
@@ -2537,3 +2541,78 @@ def test_audit2e_p0_01d_and_p0_02d_closures(tmp_path: Path) -> None:
         mod._acquire_one_shot_execution_claim(
             out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
         )
+
+
+def test_p1_01f_sealed_runner_rmst_normalized_horizon_full_arg_validate() -> None:
+    """Audit #2f P1-01F: Sealed runner `_ctx_bounds_for_validate` and
+    `validate_prediction_full_args` MUST use normalized RMST horizon membership
+    (`t / H < 1.0 - 1e-12`) consistent with the estimator and dev runner."""
+    from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
+    from scripts.swarm import run_r9_dev_sweep as dev_adj
+
+    est = UnifiedCausalPipelineV35.round9_unified(n_fold_jobs=1, neural_device="cpu")
+    a_ctx = np.array([0, 1] * 8, dtype=np.int8)
+    x_ctx = np.ones((16, 1), dtype=np.float64)
+    x_q = np.ones((2, 1), dtype=np.float64)
+    ev_all = np.ones(16, dtype=np.int8)
+
+    cases: list[tuple[str, float, np.ndarray, tuple[float, float] | None]] = [
+        ("h_1e-30", 1e-30, np.full(16, 0.3 * 1e-30, dtype=np.float64), (-0.5e-30, 0.5e-30)),
+        ("h_1e-14", 1e-14, np.full(16, 0.3 * 1e-14, dtype=np.float64), (-0.5e-14, 0.5e-14)),
+        ("h_1e-12", 1e-12, np.full(16, 0.3 * 1e-12, dtype=np.float64), (-0.5e-12, 0.5e-12)),
+        ("h_1e-10", 1e-10, np.full(16, 0.3 * 1e-10, dtype=np.float64), (-0.5e-10, 0.5e-10)),
+        ("h_1e-6_near_horizon_5e-13", 1e-6, np.full(16, 1e-6 - 5e-13, dtype=np.float64), None),
+        ("h_1.0", 1.0, np.full(16, 0.3, dtype=np.float64), (-0.5, 0.5)),
+        ("h_1000.0", 1000.0, np.full(16, 300.0, dtype=np.float64), (-500.0, 500.0)),
+    ]
+
+    for label, h_val, ev_t, expected_manski in cases:
+        study = FactualStudy(
+            study_id=f"p1_01f_sealed_{label}",
+            outcome_type="rmst",
+            modality="tabular_only",
+            A_ctx=a_ctx,
+            Y_ctx=ev_t.copy(),
+            n_q=2,
+            event_time_ctx=ev_t.copy(),
+            event_indicator_ctx=ev_all.copy(),
+            rmst_horizon=h_val,
+            X_manual_ctx=x_ctx,
+            X_manual_q=x_q,
+        )
+        s_lo, s_hi = mod._ctx_bounds_for_validate(study)
+        d_lo, d_hi = dev_adj._ctx_bounds_for_validate(study)
+        assert s_lo is not None and s_hi is not None and d_lo is not None and d_hi is not None
+        assert np.array_equal(s_lo, d_lo), label
+        assert np.array_equal(s_hi, d_hi), label
+        assert np.array_equal(s_hi, s_lo), label
+
+        pred = est.fit_predict(study, seed=0)
+        if expected_manski is not None:
+            mb = pred.extra["identification_bounds"]["manski_ate_bound"]
+            assert np.isclose(float(mb[0]), expected_manski[0], rtol=1e-12, atol=0.0), label
+            assert np.isclose(float(mb[1]), expected_manski[1], rtol=1e-12, atol=0.0), label
+
+        full_arg = mod.validate_prediction_full_args(pred, study, seed=0, n_folds=5)
+        assert full_arg is True, label
+        dig = pred.digest(study.study_id, "round9_unified", strict=True)
+        assert isinstance(dig, str) and len(dig) == 64, label
+
+    # Non-positive / non-finite horizon MUST fail closed in both runners
+    bad_study = FactualStudy(
+        study_id="p1_01f_bad_h",
+        outcome_type="rmst",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1], dtype=np.int8),
+        Y_ctx=np.array([0.0, 0.0], dtype=np.float64),
+        n_q=1,
+        event_time_ctx=np.array([0.0, 0.0], dtype=np.float64),
+        event_indicator_ctx=np.array([1, 1], dtype=np.int8),
+        rmst_horizon=0.0,
+        X_manual_ctx=np.ones((2, 1), dtype=np.float64),
+        X_manual_q=np.ones((1, 1), dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="RMST horizon must be finite and > 0"):
+        mod._ctx_bounds_for_validate(bad_study)
+    with pytest.raises(ValueError, match="RMST horizon must be finite and > 0"):
+        dev_adj._ctx_bounds_for_validate(bad_study)
