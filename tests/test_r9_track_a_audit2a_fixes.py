@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +27,7 @@ import tempfile
 
 import numpy as np
 import pytest
+from scipy import stats as sp_stats
 from scipy.linalg import hadamard
 from scipy.special import expit
 
@@ -58,6 +60,7 @@ from oci.swarm_pipeline.unified_v3 import (
     _fit_additive_multiscale_1d_rkhs_model,
     _fit_outer_fold_universe,
     _fit_wide_view_balanced_gibbs,
+    _swap_symmetric_folds,
     _harmonic_1d_cate_rao_scores,
     _marginal_relevance_scores,
     _modality_balanced_screen_cols,
@@ -802,35 +805,58 @@ def test_p1_03b_binary_midpoint_deployed_objective_exact_factorial() -> None:
 
 
 def test_p1_05b_adaptive_projector_two_dir_bonferroni() -> None:
-    """P1-05B: Adaptive cross-fitted 1D projector applies exact 2-direction Bonferroni across (t, t-e)."""
-    rng = np.random.default_rng(9)
+    """P1-05B: Cutoff-reversing Q in (6.635, 7.879) verifies live 2-dir Bonferroni rejection."""
     n, d = 128, 24
-    # Orthonormal 24-dim tied eigenspace triggers _crossfit_adaptive_1d_projector('lin') (dim > 20)
+    rng = np.random.default_rng(283)
+    # Orthonormal 24-dim tied eigenspace triggers _crossfit_adaptive_1d_projector("lin") (dim > 20)
     G = rng.normal(size=(n, d))
     G -= np.mean(G, axis=0, keepdims=True)
-    Q, _ = np.linalg.qr(G)
-    Ba = Q * np.sqrt(float(n))
+    Q_m, _ = np.linalg.qr(G)
+    Ba = Q_m * math.sqrt(float(n))
     t_arr = (np.arange(n) % 2).astype(np.float64)
-    # Non-constant propensity produces distinct second direction r_u = (t - e) / ||t - e||
-    e_tr = np.clip(0.5 + 0.25 * np.sin(np.arange(n, dtype=np.float64) * 0.3), 0.1, 0.9)
-    # Under pure null with 2-dir Bonferroni, the adaptive linear projector is strictly bounded
-    # by 2 * chi2.sf(q, df=1). Verify via two pools (pool 0 = tied d=24, pool 1 = scalar) so
-    # _build_multipool_cross_modal_riesz_blocks executes _crossfit_adaptive_1d_projector.
+    e_tr = np.clip(0.5 + 0.08 * np.sin(np.arange(n, dtype=np.float64) * 0.3), 0.1, 0.9)
+    res_arr = t_arr - e_tr
+
+    # Exact production SeedSequence([20260908, 128, 24, 1]) cross-fitted statistic lies strictly
+    # inside the cutoff-reversing band (6.635, 7.879): p_raw < 0.01 < 2 * p_raw!
+    perm = np.random.default_rng(np.random.SeedSequence([20260908, n, d, 1])).permutation(n)
+    I0, I1 = np.sort(perm[::2]), np.sort(perm[1::2])
+
+    def _q_lin(v_raw: np.ndarray) -> float:
+        zs = []
+        for idx_val, idx_fit in ((I0, I1), (I1, I0)):
+            vf = v_raw[idx_fit] - np.mean(v_raw[idx_fit])
+            vv = v_raw[idx_val] - np.mean(v_raw[idx_val])
+            vf_u, vv_u = vf / np.linalg.norm(vf), vv / np.linalg.norm(vv)
+            w_f = Q_m[idx_fit].T @ vf_u
+            w_f /= np.linalg.norm(w_f)
+            q_v = Q_m[idx_val] @ w_f
+            q_c = q_v - np.mean(q_v)
+            zs.append(math.sqrt(len(idx_val)) * float(np.dot(q_c / np.linalg.norm(q_c), vv_u)))
+        z_cf = 0.5 * (zs[0] + zs[1])
+        return z_cf * z_cf
+
+    q_t = _q_lin(t_arr)
+    q_r = _q_lin(res_arr)
+    best_q = max(q_t, q_r)
+    p_raw = float(sp_stats.chi2.sf(best_q, df=1))
+    p_adj = min(1.0, 2.0 * p_raw)
+    assert 6.635 < q_t < 7.879 and 6.635 < best_q < 7.879
+    assert p_raw < 0.01 < p_adj
+
+    # Live production call: 1-dir (e_tr=None, p=p_raw<0.01) ADMITS the tied adaptive 1D projector,
+    # whereas 2-dir (e_tr non-constant, p=2*p_raw>0.01) REJECTS it cleanly!
     X_other = rng.normal(size=(n, 2))
     X_all = np.hstack([Ba, X_other])
     pools = [("p0", 0, d), ("p1", d, d + 2)]
-    Z_foc, _, n_foc, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+    Z_1dir, _, _, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
+        X_all, X_all[:10], pools, None, None, t_arr, e_tr=None
+    )
+    Z_2dir, _, _, _, _, _ = _build_multipool_cross_modal_riesz_blocks(
         X_all, X_all[:10], pools, None, None, t_arr, e_tr=e_tr
     )
-    assert np.all(np.isfinite(Z_foc))
-    # Verify exact 2-direction Bonferroni inside _crossfit_adaptive_1d_projector directly via Astra's
-    # default_rng(9) 128x24 replay: single-dir p=0.006838 -> Bonferroni p=0.013676 > 0.01 (rejected!)
-    import inspect
-    import oci.swarm_pipeline.round3_components as r3c
-
-    src = inspect.getsource(r3c._build_multipool_cross_modal_riesz_blocks)
-    assert "two_dir_cf =" in src and "min(1.0, 2.0 * p_raw)" in src
-    assert "cf_lin[1] < 0.01" in src and "cf_f[1] < 0.01" in src
+    assert np.all(np.isfinite(Z_1dir)) and np.all(np.isfinite(Z_2dir))
+    assert Z_1dir.shape[1] == Z_2dir.shape[1] + 1
 
 
 def test_p2_03b_strict_kkt_projection_verification() -> None:
@@ -907,3 +933,133 @@ def test_iter5_shrunk_proper_gibbs_pooled_rmst_and_const_midpoint() -> None:
     )
     assert d_m["chosen"] in ("identity", "intercept_only")
     assert set((d_m.get("cv_nll") or {}).keys()) <= {"identity", "intercept_only"}
+
+
+def test_audit2c_track_a_remediations() -> None:
+    """Audit #2c Track A fixes: P1-01C, P2-01C, P2-02C, P2-03C, P2-04C, and P2-03B."""
+    import oci.swarm_pipeline.unified_v3 as u3
+
+    rng = np.random.default_rng(2026)
+
+    # 1. P2-01C: Scale-relative (1e-10 / -1e-10 / 1e+10) invariance & exact unit simplex sum
+    n_g = 60
+    W_g = rng.choice([-0.5, 0.5], size=n_g)
+    d_g = rng.normal(size=n_g)
+    rc_g = W_g * d_g + 0.3 * rng.normal(size=n_g)
+    wp_g = np.ones(n_g, dtype=np.float64)
+    C_g = np.column_stack([d_g, 2.5 * d_g + rng.normal(size=n_g)])
+    P_g = C_g * W_g[:, None]
+    w_1 = _fit_wide_view_balanced_gibbs(P_g, C_g, rc_g, wp_g, ["a", "b"], non_wide_temp_mult=4.0, shrunk_proper=True)
+    for sc in (1e-10, -1e-10, 1e10):
+        w_sc = _fit_wide_view_balanced_gibbs(
+            sc * P_g, sc * C_g, sc * rc_g, wp_g, ["a", "b"], non_wide_temp_mult=4.0, shrunk_proper=True
+        )
+        assert float(np.max(np.abs(w_1 - w_sc))) <= 1e-14
+    w_6 = _fit_wide_view_balanced_gibbs(
+        np.tile(P_g, (1, 3)), np.tile(C_g, (1, 3)), rc_g, wp_g, [f"e{i}" for i in range(6)], shrunk_proper=True
+    )
+    assert abs(float(np.sum(w_6)) - 1.0) <= 1e-15
+
+    # 2. P2-02C: Exact algebraic LOO intercept + full hat diagonal -> 0.0 focal self-dependence
+    X_const = np.ones((24, 4), dtype=np.float64)
+    t_alt = (np.arange(24) % 2).astype(np.float64)
+    t_flip0 = t_alt.copy()
+    t_flip0[0] = 1.0 - t_flip0[0]
+    e_c1 = _strict_xa_loo_propensity(X_const, None, None, t_alt, eta_clip=0.05)
+    e_c2 = _strict_xa_loo_propensity(X_const, None, None, t_flip0, eta_clip=0.05)
+    assert abs(float(e_c1[0] - e_c2[0])) == 0.0
+    assert abs(float(e_c1[0]) - 12.0 / 23.0) <= 1e-15
+    X_var = rng.normal(size=(24, 4))
+    Q_orth, _ = np.linalg.qr(rng.normal(size=(4, 4)))
+    e_v = _strict_xa_loo_propensity(X_var, None, None, t_alt, eta_clip=0.05)
+    e_v_sw = _strict_xa_loo_propensity(X_var, None, None, 1.0 - t_alt, eta_clip=0.05)
+    e_v_rot = _strict_xa_loo_propensity(X_var @ Q_orth, None, None, t_alt, eta_clip=0.05)
+    assert float(np.max(np.abs((1.0 - e_v) - e_v_sw))) <= 1e-14
+    assert float(np.max(np.abs(e_v - e_v_rot))) <= 1e-13
+
+    # 3. P2-03C: Boundary-clipped flat midpoint (logit=-13) stays exact identity
+    b_flat = np.full(60, expit(-13.0), dtype=np.float64)
+    y_fl = np.ones(60, dtype=np.float64)
+    y_fl[:5] = 0.0
+    _, _, _, dg_fl = _calibrate_binary_midpoint_r9(
+        b_flat, b_flat[:5], b_flat[:5], np.full(60, 0.32), np.ones(60), y_fl,
+        np.full(60, 0.5), np.arange(60) % 3, constant_contrast=True,
+    )
+    assert dg_fl["chosen"] == "identity"
+
+    # 4. P2-03B: Non-tight Tan balancing satisfies explicit box-projected KKT check
+    Z_t = rng.normal(size=(160, 6))
+    t_t = rng.binomial(1, expit(0.5 * Z_t[:, 0])).astype(np.float64)
+    al_nt = _fit_tan_anchored_bal(Z_t, Z_t[:10], np.zeros(160), np.zeros(10), t_t, lam=0.25, tight_tol=False)
+    assert np.all(np.isfinite(al_nt)) and np.all(al_nt >= 1.0)
+
+    # 5. P2-04C: Non-default n_folds=2 on n=20/22 matches schema validator & strict v3 digest
+    for n_b in (20, 22):
+        rng_b = np.random.default_rng(n_b)
+        X_b = rng_b.normal(size=(n_b, 4))
+        A_b = np.array([0, 1] * (n_b // 2), dtype=np.int64)
+        Y_b = rng_b.binomial(1, 0.5, size=n_b).astype(np.float64)
+        st_b = schema.FactualStudy(
+            study_id=f"p2_04c_{n_b}", outcome_type="binary", modality="tabular_only",
+            n_q=6, X_manual_ctx=X_b, X_manual_q=X_b[:6], A_ctx=A_b, Y_ctx=Y_b,
+        )
+        est2 = UnifiedCausalPipelineV35.round9_unified(n_folds=2, n_fold_jobs=1, neural_device="cpu")
+        pred_b = est2.fit_predict(st_b, seed=0)
+        bnds = pred_b.extra.get("identification_bounds") or {}
+        assert int(bnds["n_folds_effective"]) == 2
+        pred_b.validate(6, "binary", n_ctx=n_b, a_ctx=A_b, seed=0, n_folds=2)
+        assert len(pred_b.digest(st_b.study_id, "r9_unified", version="v3", strict=True)) == 64
+
+    # 6. P1-01C: Exact 0.0 excluded-inner-fold Y[iva] isolation in binary midpoint calibration
+    rng_i = np.random.default_rng(77)
+    n_tr = 120
+    X_tr = rng_i.normal(size=(n_tr, 6))
+    X_va = rng_i.normal(size=(24, 6))
+    X_q = rng_i.normal(size=(16, 6))
+    A_tr = rng_i.binomial(1, expit(0.5 * X_tr[:, 0])).astype(np.int64)
+    in_folds = _swap_symmetric_folds(A_tr, 3, seed=19)
+    Y1 = rng_i.binomial(1, expit(0.6 * X_tr[:, 0] + 0.5 * A_tr)).astype(np.float64)
+    Y2 = Y1.copy()
+    iva0 = in_folds == 0
+    Y1[iva0] = A_tr[iva0].astype(np.float64)
+    Y2[iva0] = (1 - A_tr[iva0]).astype(np.float64)
+    bf_tr = _BlockBundle({"manual": X_tr}, {"manual": [f"x{j}" for j in range(6)]}, ("manual",))
+    bf_va = _BlockBundle({"manual": X_va}, {"manual": [f"x{j}" for j in range(6)]}, ("manual",))
+    bf_q = _BlockBundle({"manual": X_q}, {"manual": [f"x{j}" for j in range(6)]}, ("manual",))
+
+    orig_mid = u3._calibrate_binary_midpoint_r9
+    captured: list[dict[str, np.ndarray]] = []
+
+    def _spy_mid(b_tr, b_va, b_q, tau_tr, A_t, Y_t, e_t, inf, **kw):
+        ctx = kw.get("inner_fold_ctx")
+        assert ctx is not None and 0 in ctx
+        idx_c, b_itr_c, e_itr_c, tau_0 = ctx[0]
+        captured.append({
+            "b_iva": b_tr[inf == 0].copy(),
+            "b_itr": b_itr_c.copy(),
+            "e_itr": e_itr_c.copy(),
+            "tau_0": np.array([tau_0], dtype=np.float64),
+            "Y_itr": Y_t[idx_c].copy(),
+        })
+        return orig_mid(b_tr, b_va, b_q, tau_tr, A_t, Y_t, e_t, inf, **kw)
+
+    u3._calibrate_binary_midpoint_r9 = _spy_mid
+    try:
+        for Y_cur in (Y1, Y2):
+            _fit_outer_fold_universe(
+                fold_k=0, bf_tr=bf_tr, bf_va=bf_va, bf_q=bf_q,
+                A_tr_int=A_tr, Y_tr_raw=Y_cur,
+                t_tr_norm=None, ev_tr=None,
+                outcome_type="binary", mode="full",
+                alpha_grid=(0.0, 1.0), rmst_n_bins=16, cf_trees=80, seed=0,
+                v33_deep=True, v34_hardened=True, v35_enhanced=True,
+                in_folds_override=in_folds,
+                use_arm_calibration=True, use_wide_two_tier_cate=True,
+                use_r9_nonlinear_screen=True,
+            )
+    finally:
+        u3._calibrate_binary_midpoint_r9 = orig_mid
+
+    assert len(captured) == 2
+    for key in ("b_iva", "b_itr", "e_itr", "tau_0", "Y_itr"):
+        assert float(np.max(np.abs(captured[0][key] - captured[1][key]))) == 0.0

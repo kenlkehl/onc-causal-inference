@@ -4406,38 +4406,49 @@ def _fit_wide_view_balanced_gibbs(
       1. Forms the reduced-view Leung-Barron Gibbs consensus ``p_red``.
       2. Compares ``p_red`` 1-on-1 against ``wide_2tier_r`` on unscaled proper R-loss with equal
          0.5/0.5 view prior and temperature ``2 * T``, eliminating Red-Bus/Blue-Bus bias.
-    When ``shrunk_proper=True`` (non-wide continuous/binary): scores each surviving expert on
-    the exact proper R-loss of its bounded damped deployment ``b_o_j * P_j`` with
-    ``b_o_j = clip(num_j / den_j, 0, 1)`` and deploys ``w_out[j+1] = gw_j * b_o_j`` with
-    residual mass ``1 - sum(gw_j * b_o_j)`` placed on ``null_anchor`` (exact objective-deployment
-    consistency, exact simplex sum=1, automatic damping of over-dispersed experts without noise
-    amplification). Strictly swap-, affine- (incl. c < 0), permutation-, and query-batch-invariant.
+    When ``shrunk_proper=True`` (non-wide continuous): scores each surviving expert on the exact
+    proper R-loss of its smooth second-order damped deployment ``b_dep_j * P_j`` with
+    ``b_o_j = clip(r_j, 0, 1)``, ``r_j = num_j / den_j``, and ``b_dep_j = 2*b_o_j / (1 + b_o_j^2)``
+    (exact gain ``4*r_j^4/(1+r_j^2)^2 * den_j / sum(wp) > 0`` for ``0 < r_j <= 1`` and
+    ``(2*r_j - 1) * den_j / sum(wp) > 0`` for ``r_j > 1`` where ``b_dep_j = 1``), deploying
+    ``w_out[j+1] = gw_j * b_dep_j`` with residual mass on ``null_anchor``. Rescales internally
+    by ``sqrt(l0)`` for exact degree-0 positive/negative scale invariance down to arbitrary
+    positive floating-point scales (P2-01C).
     """
     n_exp = int(P_exp.shape[1])
     w_out = np.zeros(n_exp + 1, dtype=np.float64)
     if n_exp == 0 or len(rc) < 4:
         w_out[0] = 1.0
         return w_out
-    wp_sum = max(float(np.sum(wp)), 1e-12)
-    l0 = float(np.sum(wp * (rc * rc))) / wp_sum
-    if (not math.isfinite(l0)) or l0 <= 1e-18:
+    wp_sum = float(np.sum(wp))
+    if (not math.isfinite(wp_sum)) or wp_sum <= 0.0:
         w_out[0] = 1.0
         return w_out
+    l0_raw = float(np.sum(wp * (rc * rc))) / wp_sum
+    if (not math.isfinite(l0_raw)) or l0_raw <= 0.0:
+        w_out[0] = 1.0
+        return w_out
+    # Scale-invariant internal normalization by s_rc = sqrt(l0_raw) -> l0 == 1.0 identically (P2-01C)
+    s_rc = math.sqrt(l0_raw)
+    rc_s = rc / s_rc
+    P_s = P_exp / s_rc
+    C_s = C_exp / s_rc
+    l0 = 1.0
 
     def _loss_raw(p_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        num = (wp * rc) @ p_mat
+        num = (wp * rc_s) @ p_mat
         den = wp @ (p_mat * p_mat)
         l_raw = l0 - (2.0 * num - den) / wp_sum
         return l_raw, num, den
 
-    l_raw, num, den = _loss_raw(P_exp)
-    valid = (den > 1e-18) & (np.std(C_exp, axis=0) > 1e-8)
-    surv = np.flatnonzero(valid & np.isfinite(l_raw) & (num > 0.10 * den + 1e-12 * l0 * wp_sum))
+    l_raw, num, den = _loss_raw(P_s)
+    valid = (den > 1e-18 * wp_sum) & (np.std(C_s, axis=0) > 1e-8)
+    surv = np.flatnonzero(valid & np.isfinite(l_raw) & (num > 0.10 * den + 1e-12 * wp_sum))
     if surv.size == 0:
         w_out[0] = 1.0
         return w_out
 
-    t_gibbs = max(8.0 * l0 / float(max(len(rc), 1)), 1e-12 * l0)
+    t_gibbs = max(8.0 / float(max(len(rc_s), 1)), 1e-12)
     wide_idx = [int(j) for j in surv if str(active_names[int(j)]) == "wide_2tier_r"]
     red_idx = [int(j) for j in surv if str(active_names[int(j)]) != "wide_2tier_r"]
 
@@ -4449,26 +4460,28 @@ def _fit_wide_view_balanced_gibbs(
         gw_r /= max(float(np.sum(gw_r)), 1e-12)
 
         # Step 2: 1-on-1 view comparison of reduced-view consensus vs full-space wide_2tier_r
-        p_red = P_exp[:, red_arr] @ gw_r
+        p_red = P_s[:, red_arr] @ gw_r
         j_w = wide_idx[0]
-        p_pair = np.column_stack([p_red, P_exp[:, j_w]])
+        p_pair = np.column_stack([p_red, P_s[:, j_w]])
         l_pair, _, _ = _loss_raw(p_pair)
-        t_pair = max(2.0 * t_gibbs, 1e-12 * l0)
+        t_pair = max(2.0 * t_gibbs, 1e-12)
         dl_p = l_pair - float(np.min(l_pair))
         gw_p = np.exp(-np.clip(dl_p / t_pair, 0.0, 50.0))
         gw_p /= max(float(np.sum(gw_p)), 1e-12)
         w_out[red_arr + 1] = float(gw_p[0]) * gw_r
         w_out[j_w + 1] = float(gw_p[1])
+        w_sum_f = float(np.sum(w_out))
+        if w_sum_f > 0.0:
+            w_out /= w_sum_f
         return w_out
 
-    t_nw = max(float(non_wide_temp_mult) * l0 / float(max(len(rc), 1)), 1e-12 * l0)
+    t_nw = max(float(non_wide_temp_mult) / float(max(len(rc_s), 1)), 1e-12)
     if shrunk_proper:
         # Zero-magic-constant smooth second-order bagging shrinkage b_dep = 2 * b_o / (1 + b_o^2)
-        # mapping [0, 1] -> [0, 1] without clipping (since 2*b_o <= 1 + b_o^2 identically, with
-        # db_dep/db_o = 0 at b_o = 1 preserving calibrated experts at full amplitude while damping
-        # over-dispersed experts), yielding strictly positive exact deployed proper R-loss gain
-        # 4 * b_o^4 / (1 + b_o^2)^2 * den / sum(wp) > 0 for every b_o > 0.
-        b_o = np.clip(num[surv] / np.maximum(den[surv], 1e-18), 0.0, 1.0)
+        # mapping [0, 1] -> [0, 1] without clipping (db_dep/db_o = 0 at b_o = 1). Exact deployed
+        # proper R-loss gain is 4*r^4/(1+r^2)^2 * den / wp_sum for 0 < r <= 1 and (2*r - 1)*den / wp_sum
+        # for r > 1 (where b_o = b_dep = 1), strictly positive for every r > 0 (P2-01C).
+        b_o = np.clip(num[surv] / np.maximum(den[surv], 1e-18 * wp_sum), 0.0, 1.0)
         b_dep = (2.0 * b_o) / (1.0 + b_o * b_o)
         l_score = l0 - (2.0 * b_dep * num[surv] - (b_dep * b_dep) * den[surv]) / wp_sum
     else:
@@ -4483,6 +4496,9 @@ def _fit_wide_view_balanced_gibbs(
     gw_n = gw / gw_sum
     w_out[surv + 1] = gw_n * b_dep
     w_out[0] = max(0.0, 1.0 - float(np.sum(w_out[1:])))
+    w_sum_f = float(np.sum(w_out))
+    if w_sum_f > 0.0:
+        w_out /= w_sum_f
     return w_out
 
 
@@ -8794,6 +8810,8 @@ class _PooledRMSTCensorModel:
             else None
         )
         self.has_cox = True
+        # Pooled Poisson-LGB intentionally retains smooth depth=4 / num_leaves=11 / n_estimators=70
+        # trees (use_r9_nonlinear_screen=False) on 2-fold half-splits to prevent survival overfit.
         self.lgb_pos = helper._fit_lgb_discrete_hazard(
             X_pos, t_norm, ev, is_censor=self.is_censor, seed=self.seed + 811,
             use_r9_nonlinear_screen=False,
@@ -12451,6 +12469,7 @@ def _calibrate_binary_midpoint_r9(
     *,
     z_min_override: Mapping[str, float] | None = None,
     constant_contrast: bool = False,
+    inner_fold_ctx: Mapping[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Inner-CV-gated Round 9 binary counterfactual midpoint calibration (#924 P1-04 / #1024 P1-03B).
 
@@ -12522,17 +12541,26 @@ def _calibrate_binary_midpoint_r9(
             db_dth = b_cal * (1.0 - b_cal)
             t_lim = np.maximum(2.0 * np.minimum(b_cal - eps_b, 1.0 - eps_b - b_cal), 0.0)
             t_eff = np.clip(t_sub, -t_lim, t_lim)
-            pf = np.clip(b_cal + s_arm * t_eff, eps_b, 1.0 - eps_b)
+            pf_raw = b_cal + s_arm * t_eff
+            pf = np.clip(pf_raw, eps_b, 1.0 - eps_b)
             nll = float(np.sum(w_n * (-(y_sub * np.log(pf) + (1.0 - y_sub) * np.log1p(-pf))))) * inv_ns
-            # Exact piecewise subgradient d(pf)/d(b_cal)
+            # Exact piecewise subgradient d(pf)/d(b_cal); strictly 0 where clipped flat (P2-03C)
             inside = np.abs(t_sub) < t_lim
             lo_half = b_cal <= 0.5
             same_sign = (s_arm * np.sign(t_sub)) > 0.0
-            dpf_db = np.where(
+            dpf_db_raw = np.where(
                 inside,
                 1.0,
                 np.where(lo_half, np.where(same_sign, 2.0, 0.0), np.where(same_sign, 0.0, 2.0)),
             )
+            active_pf = (
+                (th > -25.0)
+                & (th < 25.0)
+                & (pf_raw > eps_b)
+                & (pf_raw < 1.0 - eps_b)
+                & (t_lim > 0.0)
+            )
+            dpf_db = np.where(active_pf, dpf_db_raw, 0.0)
             dl_dpf = -(y_sub / pf) + ((1.0 - y_sub) / (1.0 - pf))
             d_th = w_n * dl_dpf * dpf_db * db_dth * inv_ns
             return nll, d_th
@@ -12620,12 +12648,41 @@ def _calibrate_binary_midpoint_r9(
     for fv in uniq:
         itr = in_folds != fv
         iva = in_folds == fv
+        # Strictly I_fv-free split inputs when inner_fold_ctx is supplied (P1-01C: exact 0.0
+        # dependence of candidate factual predictions on Y[iva]!).
+        if inner_fold_ctx is not None and int(fv) in inner_fold_ctx:
+            idx_c, b_itr_raw, e_itr_raw, tau_fv_raw = inner_fold_ctx[int(fv)]
+            if len(idx_c) == int(np.sum(itr)) and np.array_equal(idx_c, np.where(itr)[0]):
+                b_itr_i = np.clip(np.asarray(b_itr_raw, dtype=np.float64), 1e-4, 1.0 - 1e-4)
+                z_itr_i = logit(b_itr_i)
+                e_i_arr = np.clip(np.asarray(e_itr_raw, dtype=np.float64), 0.01, 0.99)
+                t_val_fv = float(np.clip(tau_fv_raw, -0.98, 0.98))
+                tc_itr_i = np.full(int(np.sum(itr)), t_val_fv, dtype=np.float64)
+                tc_iva_i = np.full(int(np.sum(iva)), t_val_fv, dtype=np.float64)
+            else:
+                b_itr_i = bc_tr[itr]
+                z_itr_i = zc_tr[itr]
+                e_i_arr = e_clip_arr[itr]
+                tc_itr_i = tc[itr]
+                tc_iva_i = tc[iva]
+        else:
+            b_itr_i = bc_tr[itr]
+            z_itr_i = zc_tr[itr]
+            e_i_arr = e_clip_arr[itr]
+            tc_itr_i = tc[itr]
+            tc_iva_i = tc[iva]
+
         if int(np.sum(itr)) < 16 or float(np.std(y_arr[itr])) <= 1e-12:
+            pf_fb_i = np.clip(bc_tr[iva] + (a_arr[iva] - 0.5) * tc_iva_i, 1e-5, 1.0 - 1e-5)
+            for nm in oof_pf:
+                oof_pf[nm][iva] = pf_fb_i
             continue
-        # Strictly itr-only IPW arm target moments (exact A <-> 1 - A & Y <-> 1 - Y equivariance)
+        # Strictly itr-only IPW arm target moments & weights (exact A <-> 1 - A & Y <-> 1 - Y equivariance)
         a_i_arr = a_arr[itr]
         y_i_arr = y_arr[itr]
-        e_i_arr = e_clip_arr[itr]
+        wr_i = 0.5 * (a_i_arr / e_i_arr + (1.0 - a_i_arr) / (1.0 - e_i_arr))
+        wcf_i = np.minimum(wr_i, float(np.quantile(wr_i, 0.98)))
+        wcf_i /= max(float(np.mean(wcf_i)), 1e-12)
         w0_i = (1.0 - a_i_arr) / (1.0 - e_i_arr)
         w1_i = a_i_arr / e_i_arr
         s0_i = float(np.sum(w0_i))
@@ -12637,10 +12694,10 @@ def _calibrate_binary_midpoint_r9(
         hi_b_i = max(1.0 - 1e-5, p0_i, p1_i)
 
         def _deploy_fold_pf(b_tr_c: np.ndarray, b_va_c: np.ndarray) -> np.ndarray:
-            u0_tr_c = b_tr_c - 0.5 * tc[itr]
-            u1_tr_c = b_tr_c + 0.5 * tc[itr]
-            u0_va_c = b_va_c - 0.5 * tc[iva]
-            u1_va_c = b_va_c + 0.5 * tc[iva]
+            u0_tr_c = b_tr_c - 0.5 * tc_itr_i
+            u1_tr_c = b_tr_c + 0.5 * tc_itr_i
+            u0_va_c = b_va_c - 0.5 * tc_iva_i
+            u1_va_c = b_va_c + 0.5 * tc_iva_i
             if is_const_tau:
                 m0_c, m1_c, _ = project_constant_contrast_box_and_moments(
                     u0_tr_c, u1_tr_c, u0_va_c, u1_va_c, p0_i, p1_i, is_bounded=True, lo=0.0, hi=1.0
@@ -12651,10 +12708,10 @@ def _calibrate_binary_midpoint_r9(
                 )
             return np.clip(np.where(a_arr[iva] >= 0.5, m1_c, m0_c), 1e-5, 1.0 - 1e-5)
 
-        oof_pf["identity"][iva] = _deploy_fold_pf(bc_tr[itr], bc_tr[iva])
+        oof_pf["identity"][iva] = _deploy_fold_pf(b_itr_i, bc_tr[iva])
         for nm in mid_cands:
-            a_i, b_i, c_i = _fit_cand(zc_tr[itr], y_arr[itr], a_arr[itr], tc[itr], wcf[itr], nm)
-            b_itr_cand = np.clip(expit(np.clip(a_i + b_i * (zc_tr[itr] - c_i), -25.0, 25.0)), 1e-5, 1.0 - 1e-5)
+            a_i, b_i, c_i = _fit_cand(z_itr_i, y_i_arr, a_i_arr, tc_itr_i, wcf_i, nm)
+            b_itr_cand = np.clip(expit(np.clip(a_i + b_i * (z_itr_i - c_i), -25.0, 25.0)), 1e-5, 1.0 - 1e-5)
             b_iva_cand = np.clip(expit(np.clip(a_i + b_i * (zc_tr[iva] - c_i), -25.0, 25.0)), 1e-5, 1.0 - 1e-5)
             oof_pf[nm][iva] = _deploy_fold_pf(b_itr_cand, b_iva_cand)
 
@@ -14357,6 +14414,7 @@ def _fit_outer_fold_universe(
     arm_cal_diag_k: dict[str, Any] = {}
     w0_cal_ref_k: np.ndarray | None = None
     w1_cal_ref_k: np.ndarray | None = None
+    mu_cal_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     if use_arm_calibration:
         mu0_in_pre = mu0_in.copy()
         mu1_in_pre = mu1_in.copy()
@@ -14419,16 +14477,10 @@ def _fit_outer_fold_universe(
                     sub_f_cal = sub_calibration[mi_f].folds
                 else:
                     sub_f_cal = None
-                evals_0 = (
-                    (mu0_in_pre[iva_f], mu0_va_ext_by_fold[mi_f])
-                    if ((not is_rmst) and mi_f in mu0_va_ext_by_fold)
-                    else (mu0_in_pre[iva_f],)
-                )
-                evals_1 = (
-                    (mu1_in_pre[iva_f], mu1_va_ext_by_fold[mi_f])
-                    if ((not is_rmst) and mi_f in mu1_va_ext_by_fold)
-                    else (mu1_in_pre[iva_f],)
-                )
+                has_va_ext_0 = (not is_rmst) and (mi_f in mu0_va_ext_by_fold)
+                has_va_ext_1 = (not is_rmst) and (mi_f in mu1_va_ext_by_fold)
+                evals_0 = (mu0_in_pre[iva_f], m0_mj, mu0_va_ext_by_fold[mi_f]) if has_va_ext_0 else (mu0_in_pre[iva_f], m0_mj)
+                evals_1 = (mu1_in_pre[iva_f], m1_mj, mu1_va_ext_by_fold[mi_f]) if has_va_ext_1 else (mu1_in_pre[iva_f], m1_mj)
                 c0_m = calibrate_arm_predictions(
                     m0_mj,
                     y_mj,
@@ -14449,10 +14501,16 @@ def _fit_outer_fold_universe(
                 )
                 mu0_in_cal[iva_f] = c0_m.transformed[0]
                 mu1_in_cal[iva_f] = c1_m.transformed[0]
-                if len(c0_m.transformed) > 1:
-                    mu0_va_ext_by_fold[mi_f] = c0_m.transformed[1]
-                if len(c1_m.transformed) > 1:
-                    mu1_va_ext_by_fold[mi_f] = c1_m.transformed[1]
+                ord_c = np.argsort(idx_mj)
+                mu_cal_mj_by_fold[mi_f] = (
+                    idx_mj[ord_c],
+                    c0_m.transformed[1][ord_c],
+                    c1_m.transformed[1][ord_c],
+                )
+                if has_va_ext_0:
+                    mu0_va_ext_by_fold[mi_f] = c0_m.transformed[2]
+                if has_va_ext_1:
+                    mu1_va_ext_by_fold[mi_f] = c1_m.transformed[2]
             mu0_in = mu0_in_cal
             mu1_in = mu1_in_cal
 
@@ -15170,9 +15228,9 @@ def _fit_outer_fold_universe(
                     non_wide_temp_mult=8.0,
                 )
             elif use_wide_two_tier_cate and (not is_bin) and (not is_rmst):
-                # Bag-adjusted Shrunk-Proper Leung-Barron Gibbs (T = 4 * l0 / n) on non-wide continuous:
-                # preserves full amplitude on calibrated experts (b_o >= 0.58) while damping
-                # over-dispersed experts on exact deployed proper R-loss.
+                # Smooth zero-magic-constant Shrunk-Proper Leung-Barron Gibbs (T = 4*l0/n,
+                # b_dep = 2*b_o / (1 + b_o^2)) on non-wide continuous: preserves full amplitude on
+                # calibrated experts while damping over-dispersed experts on exact deployed R-loss.
                 w_m = _fit_wide_view_balanced_gibbs(
                     C_itr_m[:, 1:] * W_m_a[:, None],
                     C_itr_m[:, 1:],
@@ -15500,8 +15558,29 @@ def _fit_outer_fold_universe(
         # Hold the SINGLE calibrated prognostic midpoint (bc0) fixed across alpha=0 and ALL alpha>0
         # so a midpoint improvement can NEVER trigger the CATE gate under a constant effect!
         if outcome_type == "binary" and use_arm_calibration:
+            # Strictly I_fv-free inner-fold Stage-A-calibrated midpoint & propensity/ATE from
+            # (mu_cal_mj_by_fold, stage5_mj) guarantee exact 0.0 excluded-fold Y[iva] isolation
+            # while matching the exact post-Stage-A space of b0_in[iva] (P1-01C).
+            bin_mid_inner_ctx: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] | None = None
+            if v34_hardened and stage5_mj:
+                bin_mid_inner_ctx = {}
+                for mi, info in stage5_mj.items():
+                    mi_int = int(mi)
+                    if mi_int in mu_cal_mj_by_fold:
+                        idx_c_m, m0_cal_m, m1_cal_m = mu_cal_mj_by_fold[mi_int]
+                        b_itr_m = np.clip(0.5 * (m0_cal_m + m1_cal_m), 1e-4, 1.0 - 1e-4)
+                    else:
+                        idx_c_m = np.asarray(info["itr"], dtype=np.int64)
+                        b_itr_m = np.clip(0.5 * (info["mu0_s"] + info["mu1_s"]), 1e-4, 1.0 - 1e-4)
+                    bin_mid_inner_ctx[mi_int] = (
+                        idx_c_m,
+                        b_itr_m,
+                        np.asarray(info["e"], dtype=np.float64),
+                        float(info["ate_raw"] / y_scale_k),
+                    )
             bc0_in, bc0_va, bc0_q, bin_mid_diag = _calibrate_binary_midpoint_r9(
-                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds, constant_contrast=True
+                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds,
+                constant_contrast=True, inner_fold_ctx=bin_mid_inner_ctx,
             )
             arm_cal_diag_k["binary_midpoint"] = bin_mid_diag
         elif outcome_type == "binary":
@@ -16620,7 +16699,8 @@ class _OutsideInCausalPipelineBase:
             if use_strat_bnds:
                 from .stratified_bounds import compute_stratified_identification_bounds
 
-                k_pf = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
+                k_base_pf = int(self.n_folds) if n_min_arm >= 20 else (min(int(self.n_folds), 3) if n_min_arm >= 10 else 2)
+                k_pf = max(2, min(k_base_pf, n))
                 folds_pf = (
                     _swap_symmetric_folds(a_int, k_pf, seed=seed + 17)
                     if n_min_arm >= 2
@@ -16678,7 +16758,8 @@ class _OutsideInCausalPipelineBase:
         if prefit_feas is not None and prefit_feas.ate_abstained:
             return _global_prefit_abstain(prefit_feas.ate_abstention_reasons[0], prefit_feas)
 
-        K = self.n_folds if n_min_arm >= 20 else (3 if n_min_arm >= 10 else 2)
+        k_base_cv = int(self.n_folds) if n_min_arm >= 20 else (min(int(self.n_folds), 3) if n_min_arm >= 10 else 2)
+        K = max(2, min(k_base_cv, n))
         if self._v32_hardened:
             if n_min_arm < max(4, 2 * K):
                 return _global_prefit_abstain("insufficient_arm_support_for_cv", prefit_feas)

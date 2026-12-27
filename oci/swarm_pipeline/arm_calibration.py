@@ -555,7 +555,7 @@ def calibrate_arm_predictions(
         id_brier = brier_mean[best_key]
         # DOF-tiered paired inner-CV z-thresholds (1/2/3 DOF) with adaptive proper-scoring
         # Brier guard: prevents noise double-shrinkage on small NLL noise while allowing
-        # genuine severe over-confidence rescue (large NLL drop, bounded <= 3e-3 Brier slack).
+        # genuine severe over-confidence rescue (large NLL drop, bounded <= 8e-3 Brier slack).
         z_min_bin = {"temperature": 0.85, "platt": 1.35, "beta_cal": 1.65}
         param_cands = ("temperature", "platt", "beta_cal") if beta_eligible else ("temperature", "platt")
         for cq in cap_opts:
