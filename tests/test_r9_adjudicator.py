@@ -1109,6 +1109,46 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
         )
 
 
+def test_binary_logit_calibration_newton_kkt_polish_recovers_lbfgsb_abnormal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Damped 2x2 Newton-Raphson + KKT polish recovers from L-BFGS-B ABNORMAL line-search
+    false failures while preserving exact degenerate=True detection on constant/non-finite arms."""
+    rng = np.random.default_rng(42)
+    z_true = rng.normal(0.0, 2.2, size=256)
+    mu_hat = 1.0 / (1.0 + np.exp(-z_true))
+    mu_star = 1.0 / (1.0 + np.exp(-(-0.15 + 0.8735 * z_true)))
+
+    cal_ref = adj.binary_logit_calibration(mu_hat, mu_star)
+    assert cal_ref["degenerate"] is False
+    assert cal_ref["slope"] == pytest.approx(0.8735, abs=1e-4)
+
+    # Simulate Fortran L-BFGS-B ABNORMAL status=2 (res.success=False) near optimum
+    class _AbnormalRes:
+        def __init__(self, x0: np.ndarray) -> None:
+            self.success = False
+            self.status = 2
+            self.x = np.asarray(x0, dtype=np.float64) + 1e-3
+
+    monkeypatch.setattr(adj, "minimize", lambda fn, x0, **kw: _AbnormalRes(x0))
+    cal_polished = adj.binary_logit_calibration(mu_hat, mu_star)
+    assert cal_polished["degenerate"] is False
+    assert cal_polished["slope"] == pytest.approx(cal_ref["slope"], abs=1e-9)
+    assert cal_polished["intercept"] == pytest.approx(cal_ref["intercept"], abs=1e-9)
+    assert cal_polished["citl"] == pytest.approx(cal_ref["citl"], abs=1e-9)
+
+    # Truly constant predictions while truth varies -> MUST still flag degenerate=True!
+    cal_const = adj.binary_logit_calibration(np.full_like(mu_star, 0.5), mu_star)
+    assert cal_const["degenerate"] is True
+
+    # Non-finite predictions -> MUST flag degenerate=True with NaN slope!
+    bad = mu_hat.copy()
+    bad[0] = np.nan
+    cal_nan = adj.binary_logit_calibration(bad, mu_star)
+    assert cal_nan["degenerate"] is True
+    assert math.isnan(cal_nan["slope"])
+
+
 def test_dev_sweep_script_zero_forbidden_references() -> None:
     src = Path(adj.__file__).read_text(encoding="utf-8")
     forbidden_pat = re.compile(

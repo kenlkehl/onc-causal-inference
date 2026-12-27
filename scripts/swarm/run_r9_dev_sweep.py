@@ -494,12 +494,33 @@ def fractional_decile_ece(pred: np.ndarray, true: np.ndarray, n_bins: int = 10) 
 def binary_logit_calibration(
     mu_hat: np.ndarray, mu_star: np.ndarray
 ) -> dict[str, Any]:
-    """Ridge-stabilized quasi-binomial calibration slope & CITL (protocol_r9.md §3.3)."""
-    p = np.clip(np.asarray(mu_hat, dtype=np.float64).reshape(-1), 1e-4, 1.0 - 1e-4)
-    y = np.clip(np.asarray(mu_star, dtype=np.float64).reshape(-1), 1e-6, 1.0 - 1e-6)
+    """Ridge-stabilized quasi-binomial calibration slope & CITL (protocol_r9.md §3.3).
+
+    Runs L-BFGS-B first and polishes with exact damped Newton-Raphson (IRLS) on the
+    identical strictly convex ridge-stabilized objective whenever L-BFGS-B hits a
+    line-search false failure or residual gradient > 1e-10, certifying convergence by
+    explicit finite KKT condition (max|grad| <= 1e-7).
+    """
+    raw_hat = np.asarray(mu_hat, dtype=np.float64).reshape(-1)
+    raw_star = np.asarray(mu_star, dtype=np.float64).reshape(-1)
+    if (
+        raw_hat.size == 0
+        or raw_hat.size != raw_star.size
+        or not (np.all(np.isfinite(raw_hat)) and np.all(np.isfinite(raw_star)))
+    ):
+        return {
+            "slope": float("nan"),
+            "intercept": float("nan"),
+            "citl": float("nan"),
+            "degenerate": True,
+            "std_eta": float("nan"),
+        }
+
+    p = np.clip(raw_hat, 1e-4, 1.0 - 1e-4)
+    y = np.clip(raw_star, 1e-6, 1.0 - 1e-6)
     eta = np.log(p / (1.0 - p))
     std_eta = float(np.std(eta))
-    std_y = float(np.std(mu_star))
+    std_y = float(np.std(raw_star))
     reg = 1e-6
 
     def _obj_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
@@ -517,12 +538,65 @@ def binary_logit_calibration(
         gb = float(np.mean(diff * eta)) + 2.0 * reg * (b - 1.0)
         return loss, np.array([ga, gb], dtype=np.float64)
 
+    def _hess_2d(theta: np.ndarray) -> np.ndarray:
+        a, b = float(theta[0]), float(theta[1])
+        z = a + b * eta
+        sig = np.where(
+            z >= 0.0,
+            1.0 / (1.0 + np.exp(-z)),
+            np.exp(z) / (1.0 + np.exp(z)),
+        )
+        w = sig * (1.0 - sig)
+        h00 = float(np.mean(w)) + 2.0 * reg
+        h01 = float(np.mean(w * eta))
+        h11 = float(np.mean(w * eta * eta)) + 2.0 * reg
+        return np.array([[h00, h01], [h01, h11]], dtype=np.float64)
+
+    x_init = np.array([0.0, 1.0], dtype=np.float64)
     res = minimize(
         _obj_grad,
-        x0=np.array([0.0, 1.0], dtype=np.float64),
+        x0=x_init,
         method="L-BFGS-B",
         jac=True,
         options={"ftol": 1e-12, "gtol": 1e-10, "maxiter": 500},
+    )
+    f0, _ = _obj_grad(x_init)
+    th = (
+        np.asarray(res.x, dtype=np.float64).copy()
+        if (np.all(np.isfinite(res.x)) and _obj_grad(res.x)[0] <= f0 + 1e-12)
+        else x_init.copy()
+    )
+    cur_f, cur_g = _obj_grad(th)
+    if (not res.success) or (not np.all(np.isfinite(cur_g))) or float(np.max(np.abs(cur_g))) > 1e-10:
+        for _ in range(40):
+            if (not np.all(np.isfinite(cur_g))) or float(np.max(np.abs(cur_g))) <= 1e-12:
+                break
+            H = _hess_2d(th)
+            try:
+                step = np.linalg.solve(H, -cur_g)
+            except np.linalg.LinAlgError:
+                break
+            if not np.all(np.isfinite(step)):
+                break
+            dg = float(np.dot(cur_g, step))
+            if dg >= 0.0:
+                break
+            alpha = 1.0
+            accepted = False
+            for _ in range(30):
+                cand = th + alpha * step
+                cf, cg = _obj_grad(cand)
+                if math.isfinite(cf) and cf <= cur_f + 1e-4 * alpha * dg:
+                    th, cur_f, cur_g = cand, cf, cg
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+    kkt_ok = bool(
+        np.all(np.isfinite(th))
+        and np.all(np.isfinite(cur_g))
+        and float(np.max(np.abs(cur_g))) <= 1e-7
     )
 
     def _citl_obj_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
@@ -538,6 +612,15 @@ def binary_logit_calibration(
         ga = float(np.mean(sig - y)) + 2.0 * reg * a
         return loss, np.array([ga], dtype=np.float64)
 
+    def _citl_hess(a_val: float) -> float:
+        z = a_val + eta
+        sig = np.where(
+            z >= 0.0,
+            1.0 / (1.0 + np.exp(-z)),
+            np.exp(z) / (1.0 + np.exp(z)),
+        )
+        return float(np.mean(sig * (1.0 - sig))) + 2.0 * reg
+
     res_citl = minimize(
         _citl_obj_grad,
         x0=np.array([0.0], dtype=np.float64),
@@ -545,15 +628,47 @@ def binary_logit_calibration(
         jac=True,
         options={"ftol": 1e-12, "gtol": 1e-10, "maxiter": 500},
     )
-
-    degenerate = bool((not res.success) or (std_eta <= 1e-6 and std_y > 0.02))
-    slope = float(res.x[1]) if (res.success and np.isfinite(res.x[1])) else float("nan")
-    intercept = float(res.x[0]) if (res.success and np.isfinite(res.x[0])) else float("nan")
-    citl = (
-        float(res_citl.x[0])
-        if (res_citl.success and np.isfinite(res_citl.x[0]))
-        else float("nan")
+    a_init = np.array([0.0], dtype=np.float64)
+    fc0, _ = _citl_obj_grad(a_init)
+    th_c = (
+        np.asarray(res_citl.x, dtype=np.float64).copy()
+        if (np.all(np.isfinite(res_citl.x)) and _citl_obj_grad(res_citl.x)[0] <= fc0 + 1e-12)
+        else a_init.copy()
     )
+    cf_c, cg_c = _citl_obj_grad(th_c)
+    if (not res_citl.success) or (not np.all(np.isfinite(cg_c))) or float(abs(cg_c[0])) > 1e-10:
+        for _ in range(40):
+            if (not np.all(np.isfinite(cg_c))) or float(abs(cg_c[0])) <= 1e-12:
+                break
+            hc = _citl_hess(float(th_c[0]))
+            if not math.isfinite(hc) or hc <= 0.0:
+                break
+            step_c = -float(cg_c[0]) / hc
+            dg_c = float(cg_c[0]) * step_c
+            if dg_c >= 0.0:
+                break
+            alpha = 1.0
+            accepted = False
+            for _ in range(30):
+                cand_c = np.array([float(th_c[0]) + alpha * step_c], dtype=np.float64)
+                nfc, ngc = _citl_obj_grad(cand_c)
+                if math.isfinite(nfc) and nfc <= cf_c + 1e-4 * alpha * dg_c:
+                    th_c, cf_c, cg_c = cand_c, nfc, ngc
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+    citl_ok = bool(
+        np.all(np.isfinite(th_c))
+        and np.all(np.isfinite(cg_c))
+        and float(abs(cg_c[0])) <= 1e-7
+    )
+
+    degenerate = bool((not kkt_ok) or (std_eta <= 1e-6 and std_y > 0.02))
+    slope = float(th[1]) if kkt_ok else float("nan")
+    intercept = float(th[0]) if kkt_ok else float("nan")
+    citl = float(th_c[0]) if citl_ok else float("nan")
     return {
         "slope": slope,
         "intercept": intercept,
