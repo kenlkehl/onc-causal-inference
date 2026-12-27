@@ -109,8 +109,10 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 
 # Process-wide pure content-hash memoization cache:
 # key = sha256(encoder_fingerprint + "\x00" + canonical_text) -> (unit_emb_fp32, raw_norm_float)
+# Positional long-doc cache uses a separate table + domain tag so raw vs dedup views never collide.
 _GLOBAL_CACHE_LOCK = threading.Lock()
 _GLOBAL_NOTE_CACHE: OrderedDict[str, tuple[np.ndarray, float]] = OrderedDict()
+_GLOBAL_POS_CACHE: OrderedDict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray, bool]] = OrderedDict()
 _HF_FROZEN_MODEL_CACHE: dict[tuple[str, str, str], tuple[Any, Any]] = {}
 _GLOBAL_CACHE_HITS = 0
 _GLOBAL_CACHE_MISSES = 0
@@ -121,6 +123,7 @@ def clear_global_note_cache() -> None:
     global _GLOBAL_CACHE_HITS, _GLOBAL_CACHE_MISSES
     with _GLOBAL_CACHE_LOCK:
         _GLOBAL_NOTE_CACHE.clear()
+        _GLOBAL_POS_CACHE.clear()
         _HF_FROZEN_MODEL_CACHE.clear()
         _GLOBAL_CACHE_HITS = 0
         _GLOBAL_CACHE_MISSES = 0
@@ -156,6 +159,148 @@ def _clean_markdown_text(text: str) -> str:
     if "\n\n\n" in out:
         out = _MULTI_NL_RE.sub("\n\n", out)
     return out.strip()
+
+
+def _split_doc_segments(text: str, *, strip_markdown: bool = True) -> list[tuple[str, str]]:
+    """Split a note into ordered (cleaned_segment, lower_norm_key) pairs using pure punctuation/newline boundaries."""
+    cleaned = _clean_markdown_text(text) if strip_markdown else str(text)
+    segs: list[tuple[str, str]] = []
+    for raw_seg in _SENT_SPLIT_RE.split(cleaned):
+        cs = _WS_COLLAPSE_RE.sub(" ", raw_seg).strip()
+        if not cs:
+            continue
+        segs.append((cs, cs.lower()))
+    return segs
+
+
+def extract_cross_visit_novel_notes(
+    notes_with_days: Sequence[tuple[float, str]],
+    *,
+    strip_markdown: bool = True,
+) -> list[tuple[float, str]]:
+    """Domain-general chronological cross-visit verbatim sentence/paragraph deduplication.
+
+    Groups strictly by distinct ascending pre-index days ``d_1 < d_2 < ... < d_L <= 0``.
+    On each later day ``d_l`` (``l >= 2``), drops segments whose normalized text appeared
+    verbatim on any strictly earlier day ``d_r < d_l`` while PRESERVING natural within-note
+    document order. Same-day novel documents are deduplicated and sorted canonically for
+    exact 0.0 invariance to same-day note permutation and duplicate-note bursts.
+    """
+    by_day: dict[float, list[str]] = {}
+    for day_f, raw_t in notes_with_days:
+        if not math.isfinite(day_f) or day_f > 0.0:
+            continue
+        by_day.setdefault(float(day_f), []).append(str(raw_t))
+    uniq_days = sorted(by_day.keys())
+    if len(uniq_days) < 2:
+        return []
+
+    seen_earlier: set[str] = set()
+    out: list[tuple[float, str]] = []
+    for d_pos, day_f in enumerate(uniq_days):
+        day_keys: set[str] = set()
+        day_novel_docs: set[str] = set()
+        for raw_t in by_day[day_f]:
+            segs = _split_doc_segments(raw_t, strip_markdown=strip_markdown)
+            for _, nk in segs:
+                day_keys.add(nk)
+            if d_pos > 0:
+                seen_in_note: set[str] = set()
+                kept: list[str] = []
+                for cs, nk in segs:
+                    if nk not in seen_earlier and nk not in seen_in_note:
+                        kept.append(cs)
+                        seen_in_note.add(nk)
+                if kept:
+                    day_novel_docs.add(" ".join(kept))
+        seen_earlier.update(day_keys)
+        for doc in sorted(day_novel_docs):
+            out.append((day_f, doc))
+    return out
+
+
+def strip_copy_forward_blocks_for_numeric(
+    notes_with_days: Sequence[tuple[float, str]],
+    *,
+    strip_markdown: bool = True,
+    min_block_segments: int = 2,
+    min_single_segment_chars: int = 100,
+) -> list[tuple[float, str]]:
+    """Strip verbatim multi-sentence/long-paragraph carried-forward blocks from later visits only.
+
+    Guarantees:
+    - Earliest pre-index visit ``d_1`` is NEVER modified.
+    - Short isolated repeated measurements (1 short sentence < ``min_single_segment_chars``)
+      are NEVER stripped, preserving non-copy-forward longitudinal numeric notes verbatim.
+    - Contiguous carried-forward blocks (``>= min_block_segments`` consecutive verbatim
+      matching segments OR a single verbatim matching segment ``>= min_single_segment_chars``)
+      copied from strictly earlier days ``d_r < d_l`` are stripped from day ``d_l`` when
+      non-empty text remains.
+    - Strictly day-grouped with canonical same-day ordering (exact 0.0 note-order invariance).
+    """
+    by_day: dict[float, list[str]] = {}
+    for day_f, raw_t in notes_with_days:
+        if not math.isfinite(day_f) or day_f > 0.0:
+            continue
+        by_day.setdefault(float(day_f), []).append(str(raw_t))
+    uniq_days = sorted(by_day.keys())
+    if not uniq_days:
+        return []
+    if len(uniq_days) == 1:
+        d0 = uniq_days[0]
+        return [(d0, txt) for txt in sorted(by_day[d0])]
+
+    seen_earlier: set[str] = set()
+    out: list[tuple[float, str]] = []
+    min_blk = max(2, int(min_block_segments))
+    min_ch = max(40, int(min_single_segment_chars))
+    for d_pos, day_f in enumerate(uniq_days):
+        day_texts = sorted(by_day[day_f])
+        day_keys: set[str] = set()
+        if d_pos == 0:
+            for raw_t in day_texts:
+                for _, nk in _split_doc_segments(raw_t, strip_markdown=strip_markdown):
+                    day_keys.add(nk)
+                out.append((day_f, raw_t))
+            seen_earlier.update(day_keys)
+            continue
+
+        day_out: list[str] = []
+        for raw_t in day_texts:
+            segs = _split_doc_segments(raw_t, strip_markdown=strip_markdown)
+            for _, nk in segs:
+                day_keys.add(nk)
+            if not segs:
+                continue
+            m_s = len(segs)
+            is_match = [nk in seen_earlier for _, nk in segs]
+            drop = [False] * m_s
+            idx = 0
+            while idx < m_s:
+                if not is_match[idx]:
+                    idx += 1
+                    continue
+                end = idx + 1
+                while end < m_s and is_match[end]:
+                    end += 1
+                run_len = end - idx
+                max_seg_len = max(len(segs[k][1]) for k in range(idx, end))
+                if run_len >= min_blk or max_seg_len >= min_ch:
+                    for k in range(idx, end):
+                        drop[k] = True
+                idx = end
+            kept = [segs[k][0] for k in range(m_s) if not drop[k]]
+            if any(drop):
+                # Pure copy-forward interim notes on later days (kept == []) are omitted
+                # cleanly rather than restoring phantom Visit-1 copies (HG9-LD4 / #823).
+                if kept:
+                    day_out.append("\n".join(kept))
+            else:
+                day_out.append(raw_t)
+        seen_earlier.update(day_keys)
+        for txt in sorted(day_out):
+            out.append((day_f, txt))
+    return out
 
 
 def resolve_offline_encoder(
@@ -450,6 +595,9 @@ class PatientNeuralBatch:
     max_embeds: np.ndarray | None = None  # shape (n, D), float64, optional patient-level max pool
     novel_embeds: np.ndarray | None = None  # shape (n, D), float64, optional cross-visit novel-sentence pool
     has_novel: np.ndarray | None = None  # shape (n,), bool
+    chunk_late_embeds: np.ndarray | None = None  # shape (n, D), float64, position-aware late-chunk pool
+    chunk_intra_drift_embeds: np.ndarray | None = None  # shape (n, D), float64, within-note late-early drift
+    has_long_notes: np.ndarray | None = None  # shape (n,), bool
 
     @property
     def n_samples(self) -> int:
@@ -483,6 +631,21 @@ class PatientNeuralBatch:
             has_novel=(
                 np.ascontiguousarray(self.has_novel[idx], dtype=bool)
                 if self.has_novel is not None
+                else None
+            ),
+            chunk_late_embeds=(
+                np.ascontiguousarray(self.chunk_late_embeds[idx], dtype=np.float64)
+                if self.chunk_late_embeds is not None
+                else None
+            ),
+            chunk_intra_drift_embeds=(
+                np.ascontiguousarray(self.chunk_intra_drift_embeds[idx], dtype=np.float64)
+                if self.chunk_intra_drift_embeds is not None
+                else None
+            ),
+            has_long_notes=(
+                np.ascontiguousarray(self.has_long_notes[idx], dtype=bool)
+                if self.has_long_notes is not None
                 else None
             ),
         )
@@ -593,6 +756,10 @@ class FrozenClinicalNoteEmbedder:
         semantic_recency_dim: int = 16,
         drift_svd_dim: int = 16,
         novel_svd_dim: int = 0,
+        enable_positional_chunk_pooling: bool = False,
+        use_copy_forward_dedup: bool = False,
+        semantic_chunk_late_dim: int = 16,
+        drift_chunk_intra_dim: int = 12,
         clip_value: float = 10.0,
         semantic_block_name: str = DEFAULT_SEMANTIC_BLOCK_NAME,
         drift_block_name: str = DEFAULT_DRIFT_BLOCK_NAME,
@@ -628,6 +795,10 @@ class FrozenClinicalNoteEmbedder:
         self.semantic_recency_dim = max(0, int(semantic_recency_dim))
         self.drift_svd_dim = max(0, int(drift_svd_dim))
         self.novel_svd_dim = max(0, int(novel_svd_dim))
+        self.enable_positional_chunk_pooling = bool(enable_positional_chunk_pooling)
+        self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
+        self.semantic_chunk_late_dim = max(0, int(semantic_chunk_late_dim))
+        self.drift_chunk_intra_dim = max(0, int(drift_chunk_intra_dim))
         self.clip_value = float(clip_value)
         self.semantic_block_name = str(semantic_block_name)
         self.drift_block_name = str(drift_block_name)
@@ -640,6 +811,7 @@ class FrozenClinicalNoteEmbedder:
 
         # Instance-local cache used when use_global_cache=False (or shared across clone()?)
         self._local_cache: dict[str, tuple[np.ndarray, float]] = {}
+        self._local_pos_cache: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray, bool]] = {}
         self._last_encode_stats: dict[str, float] = {}
         self._last_peak_vram_gib: float = 0.0
 
@@ -676,6 +848,17 @@ class FrozenClinicalNoteEmbedder:
         self._novel_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
         self._novel_s_rms: float = 1.0
 
+        self._has_long_notes: bool = False
+        self._chunk_late_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._chunk_late_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
+        self._chunk_late_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._chunk_late_s_rms: float = 1.0
+
+        self._chunk_intra_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._chunk_intra_proj: np.ndarray = np.zeros((0, 0), dtype=np.float64)
+        self._chunk_intra_s_mu: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._chunk_intra_s_rms: float = 1.0
+
         self._traj_scaler: _FoldRobustScalarScaler = _FoldRobustScalarScaler(clip_value=self.clip_value)
         self._sem_feat_names: list[str] = []
         self._drift_feat_names: list[str] = []
@@ -699,6 +882,10 @@ class FrozenClinicalNoteEmbedder:
             pool_suffix += f"|cp={self.chunk_pooling}|pp={self.patient_pooling}"
         if self.chunk_overlap > 0:
             pool_suffix += f"|ov={self.chunk_overlap}"
+        if self.enable_positional_chunk_pooling:
+            pool_suffix += "|pos=v1"
+        if self.use_copy_forward_dedup:
+            pool_suffix += "|cf=v1"
         if self._encode_fn is not None:
             return (
                 f"fn={self._encode_fn_id}|md={int(self.strip_markdown)}{pool_suffix}"
@@ -730,6 +917,10 @@ class FrozenClinicalNoteEmbedder:
             semantic_recency_dim=self.semantic_recency_dim,
             drift_svd_dim=self.drift_svd_dim,
             novel_svd_dim=self.novel_svd_dim,
+            enable_positional_chunk_pooling=self.enable_positional_chunk_pooling,
+            use_copy_forward_dedup=self.use_copy_forward_dedup,
+            semantic_chunk_late_dim=self.semantic_chunk_late_dim,
+            drift_chunk_intra_dim=self.drift_chunk_intra_dim,
             clip_value=self.clip_value,
             semantic_block_name=self.semantic_block_name,
             drift_block_name=self.drift_block_name,
@@ -741,15 +932,17 @@ class FrozenClinicalNoteEmbedder:
         if not self.use_global_cache:
             # Share pure per-note content cache (zero cross-row statistics) across fold clones
             other._local_cache = self._local_cache
+            other._local_pos_cache = self._local_pos_cache
         return other
 
     # ------------------------------------------------------------------
     # Stage 1: Row-independent deterministic note encoding & caching
     # ------------------------------------------------------------------
 
-    def _canonicalize_and_hash(self, text: str) -> tuple[str, str]:
+    def _canonicalize_and_hash(self, text: str, *, cache_domain: str = "raw") -> tuple[str, str]:
         canon = _clean_markdown_text(text) if self.strip_markdown else str(text)
-        payload = f"{self.encoder_fingerprint}\x00{canon}".encode("utf-8", errors="replace")
+        dom_tag = "" if cache_domain == "raw" else f"|dom={cache_domain}"
+        payload = f"{self.encoder_fingerprint}{dom_tag}\x00{canon}".encode("utf-8", errors="replace")
         return canon, hashlib.sha256(payload).hexdigest()
 
     def _cache_get(self, key: str) -> tuple[np.ndarray, float] | None:
@@ -779,6 +972,38 @@ class FrozenClinicalNoteEmbedder:
         else:
             for key, emb_f32, norm_f in items:
                 self._local_cache[key] = (emb_f32, float(norm_f))
+
+    def _pos_cache_get(
+        self, key: str
+    ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, bool] | None:
+        global _GLOBAL_CACHE_HITS
+        if self.use_global_cache:
+            with _GLOBAL_CACHE_LOCK:
+                val = _GLOBAL_POS_CACHE.get(key)
+                if val is not None:
+                    _GLOBAL_POS_CACHE.move_to_end(key)
+                    _GLOBAL_CACHE_HITS += 1
+                    return val
+            return None
+        return self._local_pos_cache.get(key)
+
+    def _pos_cache_put_many(
+        self, items: Sequence[tuple[str, np.ndarray, float, np.ndarray, np.ndarray, bool]]
+    ) -> None:
+        global _GLOBAL_CACHE_MISSES
+        if not items:
+            return
+        if self.use_global_cache:
+            with _GLOBAL_CACHE_LOCK:
+                for key, emb_f32, norm_f, late_f32, intra_f32, is_long in items:
+                    _GLOBAL_POS_CACHE[key] = (emb_f32, float(norm_f), late_f32, intra_f32, bool(is_long))
+                    _GLOBAL_POS_CACHE.move_to_end(key)
+                    _GLOBAL_CACHE_MISSES += 1
+                while len(_GLOBAL_POS_CACHE) > _MAX_GLOBAL_CACHE_ENTRIES:
+                    _GLOBAL_POS_CACHE.popitem(last=False)
+        else:
+            for key, emb_f32, norm_f, late_f32, intra_f32, is_long in items:
+                self._local_pos_cache[key] = (emb_f32, float(norm_f), late_f32, intra_f32, bool(is_long))
 
     def _resolve_torch_device_and_dtype(self, torch_mod: Any) -> tuple[Any, Any, bool]:
         has_cuda = bool(torch_mod.cuda.is_available())
@@ -916,14 +1141,31 @@ class FrozenClinicalNoteEmbedder:
         if hidden <= 0:
             raise RuntimeError(f"Could not determine hidden_size for model {self.model_name_or_path!r}")
 
-        # Group strictly by (bucket_len, original_sorted_chunk_idx) for deterministic batching
+        # Bit-exact chunk-level deduplication BEFORE transformer forward pass:
+        # identical (bucket_len, token_ids) chunks (e.g. cascading copy-forward blocks & shared
+        # boilerplate shells across 6-9-note charts) are encoded ONCE and scattered identically.
+        uniq_chunk_seqs: list[list[int]] = []
+        uniq_chunk_buckets: list[int] = []
+        chunk_to_uniq: list[int] = []
+        chunk_key_to_uid: dict[tuple[int, tuple[int, ...]], int] = {}
+        for ci in range(n_chunks):
+            ckey = (chunk_buckets[ci], tuple(chunk_seqs[ci]))
+            uid_c = chunk_key_to_uid.get(ckey)
+            if uid_c is None:
+                uid_c = len(uniq_chunk_seqs)
+                chunk_key_to_uid[ckey] = uid_c
+                uniq_chunk_seqs.append(chunk_seqs[ci])
+                uniq_chunk_buckets.append(chunk_buckets[ci])
+            chunk_to_uniq.append(uid_c)
+
+        # Group unique chunks strictly by (bucket_len, canonical_sorted_order) for deterministic batching
         bucket_groups: dict[int, list[int]] = {}
-        for ci, b_len in enumerate(chunk_buckets):
-            bucket_groups.setdefault(b_len, []).append(ci)
+        for uci, b_len in enumerate(uniq_chunk_buckets):
+            bucket_groups.setdefault(b_len, []).append(uci)
 
         chunk_dim = hidden * 2 if self.pooling == "mean_max" else hidden
-        chunk_embs = np.zeros((n_chunks, chunk_dim), dtype=np.float32)
-        chunk_norms = np.zeros(n_chunks, dtype=np.float32)
+        uniq_chunk_embs = np.zeros((len(uniq_chunk_seqs), chunk_dim), dtype=np.float32)
+        uniq_chunk_norms = np.zeros(len(uniq_chunk_seqs), dtype=np.float32)
 
         bs_cap = self.batch_size
         t_enc0 = time.perf_counter()
@@ -937,8 +1179,8 @@ class FrozenClinicalNoteEmbedder:
                         inp_np = np.full((bs, b_len), pad_id, dtype=np.int64)
                         mask_np = np.zeros((bs, b_len), dtype=np.int64)
                         content_np = np.zeros((bs, b_len), dtype=bool)
-                        for r, ci in enumerate(idxs):
-                            s = chunk_seqs[ci]
+                        for r, uci in enumerate(idxs):
+                            s = uniq_chunk_seqs[uci]
                             sl = len(s)
                             inp_np[r, :sl] = s
                             mask_np[r, :sl] = 1
@@ -999,11 +1241,14 @@ class FrozenClinicalNoteEmbedder:
                             raise ValueError(f"Unknown pooling {self.pooling!r}")
 
                         norms_np = norms.cpu().numpy()
-                        for r, ci in enumerate(idxs):
-                            chunk_embs[ci] = unit[r]
-                            chunk_norms[ci] = norms_np[r]
+                        for r, uci in enumerate(idxs):
+                            uniq_chunk_embs[uci] = unit[r]
+                            uniq_chunk_norms[uci] = norms_np[r]
 
                         del inp_t, mask_t, out, pooled_f, norms
+
+            chunk_embs = uniq_chunk_embs[np.asarray(chunk_to_uniq, dtype=np.int64)]
+            chunk_norms = uniq_chunk_norms[np.asarray(chunk_to_uniq, dtype=np.int64)]
 
             if use_cuda:
                 torch.cuda.synchronize(dev)
@@ -1020,27 +1265,18 @@ class FrozenClinicalNoteEmbedder:
                 model.to("cpu")
                 torch.cuda.empty_cache()
 
-        # Chunk pooling back to per-note unit embeddings + mean raw norm
+        # Chunk pooling back to per-note unit embeddings + zero-extra-pass positional pools
         n_notes = len(missing_texts)
-        note_mean = np.zeros((n_notes, chunk_dim), dtype=np.float64)
-        note_max = np.full((n_notes, chunk_dim), -np.inf, dtype=np.float64)
-        note_norms = np.zeros(n_notes, dtype=np.float64)
-        note_wsum = np.zeros(n_notes, dtype=np.float64)
-        for ci in range(n_chunks):
-            ni = chunk_note_idx[ci]
-            w = chunk_weights[ci]
-            ce64 = chunk_embs[ci].astype(np.float64)
-            note_mean[ni] += w * ce64
-            note_max[ni] = np.maximum(note_max[ni], ce64)
-            note_norms[ni] += w * float(chunk_norms[ci])
-            note_wsum[ni] += w
-
-        note_wsum = np.maximum(note_wsum, 1e-12)
-        note_mean /= note_wsum[:, None]
-        note_norms /= note_wsum
-        note_mean = np.divide(note_mean, np.maximum(np.linalg.norm(note_mean, axis=1, keepdims=True), 1e-12))
-        note_max = np.where(np.isfinite(note_max), note_max, 0.0)
-        note_max = np.divide(note_max, np.maximum(np.linalg.norm(note_max, axis=1, keepdims=True), 1e-12))
+        note_mean, note_max, note_norms, note_late, note_intra, note_is_long = (
+            self._pool_ordered_chunks(
+                n_notes=n_notes,
+                chunk_dim=chunk_dim,
+                chunk_embs=chunk_embs,
+                chunk_norms=chunk_norms,
+                chunk_note_idx=chunk_note_idx,
+                chunk_weights=chunk_weights,
+            )
+        )
 
         if self.chunk_pooling == "mean":
             note_embs = note_mean
@@ -1061,17 +1297,179 @@ class FrozenClinicalNoteEmbedder:
             "peak_reserved_gib": float(peak_res),
             "used_cuda": 1.0 if use_cuda else 0.0,
         }
-        return note_embs.astype(np.float32), note_norms.astype(np.float64), stats
+        return (
+            note_embs.astype(np.float32),
+            note_norms.astype(np.float64),
+            note_late.astype(np.float32),
+            note_intra.astype(np.float32),
+            note_is_long,
+            stats,
+        )
+
+    def _pool_ordered_chunks(
+        self,
+        *,
+        n_notes: int,
+        chunk_dim: int,
+        chunk_embs: np.ndarray,
+        chunk_norms: np.ndarray,
+        chunk_note_idx: Sequence[int],
+        chunk_weights: Sequence[float],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Pool ordered chunks per note into (mean, max, norms, late_pos, intra_drift, is_long)."""
+        note_chunks: list[list[int]] = [[] for _ in range(n_notes)]
+        for ci, ni in enumerate(chunk_note_idx):
+            note_chunks[int(ni)].append(ci)
+
+        note_mean = np.zeros((n_notes, chunk_dim), dtype=np.float64)
+        note_max = np.zeros((n_notes, chunk_dim), dtype=np.float64)
+        note_norms = np.zeros(n_notes, dtype=np.float64)
+        d_out = chunk_dim * 2 if self.chunk_pooling == "mean_max" else chunk_dim
+        note_late = np.zeros((n_notes, d_out), dtype=np.float64)
+        note_intra = np.zeros((n_notes, d_out), dtype=np.float64)
+        note_is_long = np.zeros(n_notes, dtype=bool)
+
+        for ni in range(n_notes):
+            c_list = note_chunks[ni]
+            m = len(c_list)
+            if m == 0:
+                continue
+            E_c = np.asarray(chunk_embs[c_list], dtype=np.float64)  # (m, chunk_dim)
+            w_c = np.asarray([chunk_weights[ci] for ci in c_list], dtype=np.float64)
+            n_c = np.asarray([chunk_norms[ci] for ci in c_list], dtype=np.float64)
+            w_sum = max(float(np.sum(w_c)), 1e-12)
+            mn = np.sum(E_c * w_c[:, None], axis=0) / w_sum
+            mn_n = float(np.linalg.norm(mn))
+            if mn_n > 1e-12:
+                mn = mn / mn_n
+            mx = np.max(E_c, axis=0)
+            mx_n = float(np.linalg.norm(mx))
+            if mx_n > 1e-12:
+                mx = mx / mx_n
+            note_mean[ni] = mn
+            note_max[ni] = mx
+            note_norms[ni] = float(np.sum(w_c * n_c)) / w_sum
+
+            if m == 1:
+                if self.chunk_pooling == "mean_max":
+                    cat = np.concatenate([mn, mx])
+                    cn = float(np.linalg.norm(cat))
+                    note_late[ni] = cat / max(cn, 1e-12)
+                else:
+                    note_late[ni] = mn if self.chunk_pooling == "mean" else mx
+                continue
+
+            note_is_long[ni] = True
+            # Strict midpoint split m_half = m // 2 into early=[0, m_half) vs late=[m_half, m)
+            # (zero tail-footer upweighting: handles randomized interior updates at 55-88% + trailing footer!)
+            m_half = max(1, m // 2)
+            E_early = E_c[:m_half]
+            E_late = E_c[m_half:]
+            w_e = w_c[:m_half]
+            w_l = w_c[m_half:]
+
+            e_hm = np.sum(E_early * w_e[:, None], axis=0) / max(float(np.sum(w_e)), 1e-12)
+            e_hm = e_hm / max(float(np.linalg.norm(e_hm)), 1e-12)
+            l_hm = np.sum(E_late * w_l[:, None], axis=0) / max(float(np.sum(w_l)), 1e-12)
+            l_hm = l_hm / max(float(np.linalg.norm(l_hm)), 1e-12)
+
+            e_hx = np.max(E_early, axis=0)
+            e_hx = e_hx / max(float(np.linalg.norm(e_hx)), 1e-12)
+            l_hx = np.max(E_late, axis=0)
+            l_hx = l_hx / max(float(np.linalg.norm(l_hx)), 1e-12)
+
+            if self.chunk_pooling == "mean_max":
+                cat_l = np.concatenate([l_hm, l_hx])
+                note_late[ni] = cat_l / max(float(np.linalg.norm(cat_l)), 1e-12)
+                note_intra[ni] = np.concatenate([l_hm - e_hm, l_hx - e_hx])
+            else:
+                # Sharp late-half max resists trailing neutral boilerplate while isolating late-half truth
+                note_late[ni] = l_hx
+                note_intra[ni] = 0.5 * (l_hx - e_hx) + 0.5 * (l_hm - e_hm)
+
+        return note_mean, note_max, note_norms, note_late, note_intra, note_is_long
 
     def _encode_missing_with_custom_fn(
         self, missing_texts: list[str]
-    ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
         assert self._encode_fn is not None
         t0 = time.perf_counter()
+        n_notes = len(missing_texts)
+        if self.enable_positional_chunk_pooling and self.chunk_strategy != "head":
+            # Deterministic word-window chunking for custom encode_fn when notes exceed 180 words
+            word_win = max(64, int(round(0.75 * float(self.max_length))))
+            word_ov = max(0, min(int(self.chunk_overlap), word_win // 3))
+            chunk_texts: list[str] = []
+            chunk_note_idx: list[int] = []
+            chunk_weights: list[float] = []
+            for ni, txt in enumerate(missing_texts):
+                words = txt.split()
+                if len(words) <= word_win:
+                    chunk_texts.append(txt)
+                    chunk_note_idx.append(ni)
+                    chunk_weights.append(float(max(len(words), 1)))
+                else:
+                    cap = max(2, int(self.max_chunks_per_note))
+                    stride = max(1, word_win - word_ov)
+                    n_c = min(cap, max(2, 1 + math.ceil((len(words) - word_win) / float(stride))))
+                    span = len(words) - word_win
+                    starts = [int(round(k * span / float(n_c - 1))) for k in range(n_c)]
+                    for st_w in starts:
+                        seg = words[st_w : st_w + word_win]
+                        chunk_texts.append(" ".join(seg))
+                        chunk_note_idx.append(ni)
+                        chunk_weights.append(float(len(seg)))
+            raw_c = np.asarray(self._encode_fn(chunk_texts), dtype=np.float64)
+            if raw_c.ndim != 2 or raw_c.shape[0] != len(chunk_texts):
+                raise ValueError(
+                    f"Custom encode_fn returned shape {raw_c.shape}, expected ({len(chunk_texts)}, D)"
+                )
+            if not np.all(np.isfinite(raw_c)):
+                raw_c = np.nan_to_num(raw_c, nan=0.0, posinf=0.0, neginf=0.0)
+            c_norms = np.linalg.norm(raw_c, axis=1)
+            c_unit = np.divide(raw_c, np.maximum(c_norms[:, None], 1e-12))
+            note_mean, note_max, note_norms, note_late, note_intra, note_is_long = (
+                self._pool_ordered_chunks(
+                    n_notes=n_notes,
+                    chunk_dim=int(c_unit.shape[1]),
+                    chunk_embs=c_unit.astype(np.float32),
+                    chunk_norms=c_norms.astype(np.float32),
+                    chunk_note_idx=chunk_note_idx,
+                    chunk_weights=chunk_weights,
+                )
+            )
+            if self.chunk_pooling == "mean":
+                unit = note_mean
+            elif self.chunk_pooling == "max":
+                unit = note_max
+            else:
+                unit = np.hstack([note_mean, note_max])
+                unit = np.divide(unit, np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-12))
+            dt = time.perf_counter() - t0
+            stats = {
+                "n_encoded": float(n_notes),
+                "n_chunks": float(len(chunk_texts)),
+                "chunks_per_note": float(len(chunk_texts)) / max(float(n_notes), 1.0),
+                "t_load_s": 0.0,
+                "t_tok_s": 0.0,
+                "t_encode_s": float(dt),
+                "peak_alloc_gib": 0.0,
+                "peak_reserved_gib": 0.0,
+                "used_cuda": 0.0,
+            }
+            return (
+                unit.astype(np.float32),
+                note_norms.astype(np.float64),
+                note_late.astype(np.float32),
+                note_intra.astype(np.float32),
+                note_is_long,
+                stats,
+            )
+
         raw = np.asarray(self._encode_fn(missing_texts), dtype=np.float64)
-        if raw.ndim != 2 or raw.shape[0] != len(missing_texts):
+        if raw.ndim != 2 or raw.shape[0] != n_notes:
             raise ValueError(
-                f"Custom encode_fn returned shape {raw.shape}, expected ({len(missing_texts)}, D)"
+                f"Custom encode_fn returned shape {raw.shape}, expected ({n_notes}, D)"
             )
         if not np.all(np.isfinite(raw)):
             raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
@@ -1079,8 +1477,8 @@ class FrozenClinicalNoteEmbedder:
         unit = np.divide(raw, np.maximum(norms[:, None], 1e-12))
         dt = time.perf_counter() - t0
         stats = {
-            "n_encoded": float(len(missing_texts)),
-            "n_chunks": float(len(missing_texts)),
+            "n_encoded": float(n_notes),
+            "n_chunks": float(n_notes),
             "chunks_per_note": 1.0,
             "t_load_s": 0.0,
             "t_tok_s": 0.0,
@@ -1089,9 +1487,105 @@ class FrozenClinicalNoteEmbedder:
             "peak_reserved_gib": 0.0,
             "used_cuda": 0.0,
         }
-        return unit.astype(np.float32), norms.astype(np.float64), stats
+        return (
+            unit.astype(np.float32),
+            norms.astype(np.float64),
+            unit.astype(np.float32),
+            np.zeros_like(unit, dtype=np.float32),
+            np.zeros(n_notes, dtype=bool),
+            stats,
+        )
 
-    def encode_texts(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    def _encode_texts_detailed(
+        self,
+        texts: Sequence[str],
+        *,
+        cache_domain: str = "raw",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Deterministically encode notes with domain-isolated cache + positional chunk pools."""
+        n = len(texts)
+        if n == 0:
+            d = self._embed_dim if self._embed_dim > 0 else 0
+            z = np.zeros((0, d), dtype=np.float64)
+            return z, np.zeros(0, dtype=np.float64), z.copy(), z.copy(), np.zeros(0, dtype=bool)
+
+        keys: list[str] = []
+        canon_by_key: dict[str, str] = {}
+        cached_map: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray, bool]] = {}
+        missing_keys: list[str] = []
+        seen_missing: set[str] = set()
+
+        for raw_t in texts:
+            canon, key = self._canonicalize_and_hash(str(raw_t), cache_domain=cache_domain)
+            keys.append(key)
+            if key in cached_map or key in seen_missing:
+                continue
+            hit = self._pos_cache_get(key)
+            if hit is not None:
+                cached_map[key] = hit
+            else:
+                seen_missing.add(key)
+                canon_by_key[key] = canon
+                missing_keys.append(key)
+
+        if missing_keys:
+            missing_keys.sort(key=lambda k: (len(canon_by_key[k]), k))
+            missing_texts = [canon_by_key[k] for k in missing_keys]
+            if self._encode_fn is not None:
+                embs_f32, norms_f64, late_f32, intra_f32, is_long_arr, stats = (
+                    self._encode_missing_with_custom_fn(missing_texts)
+                )
+            else:
+                embs_f32, norms_f64, late_f32, intra_f32, is_long_arr, stats = (
+                    self._encode_missing_with_transformer(missing_texts)
+                )
+            self._last_encode_stats = stats
+            self._last_peak_vram_gib = max(
+                self._last_peak_vram_gib, float(stats.get("peak_reserved_gib", 0.0))
+            )
+            to_store: list[tuple[str, np.ndarray, float, np.ndarray, np.ndarray, bool]] = []
+            for idx, key in enumerate(missing_keys):
+                v = np.ascontiguousarray(embs_f32[idx], dtype=np.float32)
+                nm = float(norms_f64[idx])
+                vl = np.ascontiguousarray(late_f32[idx], dtype=np.float32)
+                vi = np.ascontiguousarray(intra_f32[idx], dtype=np.float32)
+                il = bool(is_long_arr[idx])
+                cached_map[key] = (v, nm, vl, vi, il)
+                to_store.append((key, v, nm, vl, vi, il))
+            self._pos_cache_put_many(to_store)
+        else:
+            self._last_encode_stats = {
+                "n_encoded": 0.0,
+                "n_chunks": 0.0,
+                "chunks_per_note": 0.0,
+                "t_load_s": 0.0,
+                "t_tok_s": 0.0,
+                "t_encode_s": 0.0,
+                "peak_alloc_gib": 0.0,
+                "peak_reserved_gib": 0.0,
+                "used_cuda": 0.0,
+            }
+
+        first_vec = cached_map[keys[0]][0]
+        d = int(first_vec.shape[0])
+        if self._embed_dim == 0:
+            self._embed_dim = d
+
+        out_embs = np.zeros((n, d), dtype=np.float64)
+        out_norms = np.zeros(n, dtype=np.float64)
+        out_late = np.zeros((n, d), dtype=np.float64)
+        out_intra = np.zeros((n, d), dtype=np.float64)
+        out_long = np.zeros(n, dtype=bool)
+        for i, key in enumerate(keys):
+            v, nm, vl, vi, il = cached_map[key]
+            out_embs[i] = v.astype(np.float64)
+            out_norms[i] = nm
+            out_late[i] = vl.astype(np.float64)
+            out_intra[i] = vi.astype(np.float64)
+            out_long[i] = il
+        return out_embs, out_norms, out_late, out_intra, out_long
+
+    def encode_texts(self, texts: Sequence[str], *, cache_domain: str = "raw") -> tuple[np.ndarray, np.ndarray]:
         """Deterministically encode note strings with SHA-256 content-hash caching.
 
         Returns ``(unit_embeddings, raw_norms)`` where ``unit_embeddings`` has shape
@@ -1110,7 +1604,7 @@ class FrozenClinicalNoteEmbedder:
         seen_missing: set[str] = set()
 
         for raw_t in texts:
-            canon, key = self._canonicalize_and_hash(str(raw_t))
+            canon, key = self._canonicalize_and_hash(str(raw_t), cache_domain=cache_domain)
             keys.append(key)
             if key in cached_map or key in seen_missing:
                 continue
@@ -1128,9 +1622,9 @@ class FrozenClinicalNoteEmbedder:
             missing_keys.sort(key=lambda k: (len(canon_by_key[k]), k))
             missing_texts = [canon_by_key[k] for k in missing_keys]
             if self._encode_fn is not None:
-                embs_f32, norms_f64, stats = self._encode_missing_with_custom_fn(missing_texts)
+                embs_f32, norms_f64, _, _, _, stats = self._encode_missing_with_custom_fn(missing_texts)
             else:
-                embs_f32, norms_f64, stats = self._encode_missing_with_transformer(missing_texts)
+                embs_f32, norms_f64, _, _, _, stats = self._encode_missing_with_transformer(missing_texts)
 
             self._last_encode_stats = stats
             self._last_peak_vram_gib = max(
@@ -1203,7 +1697,11 @@ class FrozenClinicalNoteEmbedder:
         per_pat_novel: list[list[tuple[float, str]]] = []
         unique_texts: list[str] = []
         text_to_uid: dict[str, int] = {}
+        unique_novel_texts: list[str] = []
+        novel_to_uid: dict[str, int] = {}
         collect_novel = self.novel_svd_dim > 0
+        use_cf_dedup = bool(self.use_copy_forward_dedup)
+        use_pos_pool = bool(self.enable_positional_chunk_pooling)
 
         for h in histories:
             raw_notes = getattr(h, "notes", ()) or ()
@@ -1226,35 +1724,45 @@ class FrozenClinicalNoteEmbedder:
             # group strictly by distinct days d_1 < ... < d_L <= 0 and define N(d_l) = S(d_l) \ U_{r<l} S(d_r).
             pat_novel: list[tuple[float, str]] = []
             if collect_novel and valid:
-                by_day: dict[float, list[str]] = {}
-                for day_f, _, txt in valid:
-                    by_day.setdefault(day_f, []).append(txt)
-                uniq_days = sorted(by_day.keys())
-                if len(uniq_days) >= 2:
-                    seen_keys: set[str] = set()
-                    for d_pos, day_f in enumerate(uniq_days):
-                        day_sents: dict[str, str] = {}
-                        for raw_t in by_day[day_f]:
-                            cleaned = _clean_markdown_text(raw_t) if self.strip_markdown else raw_t
-                            for seg in _SENT_SPLIT_RE.split(cleaned):
-                                cs = _WS_COLLAPSE_RE.sub(" ", seg).strip()
-                                if not cs:
-                                    continue
-                                nk = cs.lower()
-                                prev_cs = day_sents.get(nk)
-                                if prev_cs is None or cs < prev_cs:
-                                    day_sents[nk] = cs
-                        if d_pos == 0:
-                            seen_keys.update(day_sents.keys())
-                        else:
-                            nov_list = sorted(day_sents[nk] for nk in day_sents if nk not in seen_keys)
-                            seen_keys.update(day_sents.keys())
-                            if nov_list:
-                                nov_doc = " ".join(nov_list)
-                                pat_novel.append((day_f, nov_doc))
-                                if nov_doc not in text_to_uid:
-                                    text_to_uid[nov_doc] = len(unique_texts)
-                                    unique_texts.append(nov_doc)
+                if use_cf_dedup:
+                    pat_novel = extract_cross_visit_novel_notes(
+                        [(day_f, txt) for day_f, _, txt in valid],
+                        strip_markdown=self.strip_markdown,
+                    )
+                    for _, nov_doc in pat_novel:
+                        if nov_doc not in novel_to_uid:
+                            novel_to_uid[nov_doc] = len(unique_novel_texts)
+                            unique_novel_texts.append(nov_doc)
+                else:
+                    by_day: dict[float, list[str]] = {}
+                    for day_f, _, txt in valid:
+                        by_day.setdefault(day_f, []).append(txt)
+                    uniq_days = sorted(by_day.keys())
+                    if len(uniq_days) >= 2:
+                        seen_keys: set[str] = set()
+                        for d_pos, day_f in enumerate(uniq_days):
+                            day_sents: dict[str, str] = {}
+                            for raw_t in by_day[day_f]:
+                                cleaned = _clean_markdown_text(raw_t) if self.strip_markdown else raw_t
+                                for seg in _SENT_SPLIT_RE.split(cleaned):
+                                    cs = _WS_COLLAPSE_RE.sub(" ", seg).strip()
+                                    if not cs:
+                                        continue
+                                    nk = cs.lower()
+                                    prev_cs = day_sents.get(nk)
+                                    if prev_cs is None or cs < prev_cs:
+                                        day_sents[nk] = cs
+                            if d_pos == 0:
+                                seen_keys.update(day_sents.keys())
+                            else:
+                                nov_list = sorted(day_sents[nk] for nk in day_sents if nk not in seen_keys)
+                                seen_keys.update(day_sents.keys())
+                                if nov_list:
+                                    nov_doc = " ".join(nov_list)
+                                    pat_novel.append((day_f, nov_doc))
+                                    if nov_doc not in text_to_uid:
+                                        text_to_uid[nov_doc] = len(unique_texts)
+                                        unique_texts.append(nov_doc)
             per_pat_novel.append(pat_novel)
 
         if not unique_texts:
@@ -1270,9 +1778,31 @@ class FrozenClinicalNoteEmbedder:
                 encode_stats=dict(self._last_encode_stats),
                 novel_embeds=(np.zeros((n, 0), dtype=np.float64) if collect_novel else None),
                 has_novel=(np.zeros(n, dtype=bool) if collect_novel else None),
+                chunk_late_embeds=(np.zeros((n, 0), dtype=np.float64) if use_pos_pool else None),
+                chunk_intra_drift_embeds=(np.zeros((n, 0), dtype=np.float64) if use_pos_pool else None),
+                has_long_notes=(np.zeros(n, dtype=bool) if use_pos_pool else None),
             )
 
-        uniq_embs, uniq_norms = self.encode_texts(unique_texts)
+        if use_pos_pool:
+            uniq_embs, uniq_norms, uniq_late, uniq_intra, uniq_is_long = self._encode_texts_detailed(
+                unique_texts, cache_domain="raw"
+            )
+        else:
+            uniq_embs, uniq_norms = self.encode_texts(unique_texts, cache_domain="raw")
+            uniq_late = uniq_intra = None
+            uniq_is_long = None
+
+        if use_cf_dedup and unique_novel_texts:
+            # Separate domain-tagged cache prevents any raw vs deduped cache key collision (HG9-LD2)
+            if use_pos_pool:
+                nov_embs_uniq, _, _, _, _ = self._encode_texts_detailed(
+                    unique_novel_texts, cache_domain="novel_dedup"
+                )
+            else:
+                nov_embs_uniq, _ = self.encode_texts(unique_novel_texts, cache_domain="novel_dedup")
+        else:
+            nov_embs_uniq = None
+
         d = int(uniq_embs.shape[1])
 
         mean_embeds = np.zeros((n, d), dtype=np.float64)
@@ -1280,11 +1810,14 @@ class FrozenClinicalNoteEmbedder:
         recency_embeds = np.zeros((n, d), dtype=np.float64)
         drift_embeds = np.zeros((n, d), dtype=np.float64)
         novel_embeds = np.zeros((n, d), dtype=np.float64) if collect_novel else None
+        chunk_late_embeds = np.zeros((n, d), dtype=np.float64) if use_pos_pool else None
+        chunk_intra_drift_embeds = np.zeros((n, d), dtype=np.float64) if use_pos_pool else None
         traj_scalars = np.zeros((n, n_scalars), dtype=np.float64)
         has_notes = np.zeros(n, dtype=bool)
         has_multi_notes = np.zeros(n, dtype=bool)
         has_temporal_span = np.zeros(n, dtype=bool)
         has_novel = np.zeros(n, dtype=bool) if collect_novel else None
+        has_long_notes = np.zeros(n, dtype=bool) if use_pos_pool else None
 
         inv_tau = 1.0 / self.recency_tau_days
 
@@ -1382,13 +1915,22 @@ class FrozenClinicalNoteEmbedder:
             )
 
             # 5. Cross-visit deduplicated novel-sentence recency pool (day d_l, l >= 2)
+            # Continuous index-anchored recency (tau_nov = 30d when copy-forward dedup enabled)
+            # attenuates distant interim neutral notes while keeping recent updates co-equal with
+            # any trailing neutral admin notes (HG9-LD4 / #823).
             if collect_novel and novel_embeds is not None and has_novel is not None:
                 pat_nov = per_pat_novel[i]
                 if pat_nov:
                     nov_days = np.array([item[0] for item in pat_nov], dtype=np.float64)
-                    nov_uids = [text_to_uid[item[1]] for item in pat_nov]
-                    E_nov = uniq_embs[nov_uids]
-                    w_nov = np.exp(np.maximum((nov_days - float(nov_days[-1])) * inv_tau, -50.0))
+                    if use_cf_dedup and nov_embs_uniq is not None:
+                        nov_uids = [novel_to_uid[item[1]] for item in pat_nov]
+                        E_nov = nov_embs_uniq[nov_uids]
+                        inv_tau_nov = 1.0 / 30.0
+                    else:
+                        nov_uids = [text_to_uid[item[1]] for item in pat_nov]
+                        E_nov = uniq_embs[nov_uids]
+                        inv_tau_nov = inv_tau
+                    w_nov = np.exp(np.maximum((nov_days - float(nov_days[-1])) * inv_tau_nov, -50.0))
                     w_nov /= max(float(np.sum(w_nov)), 1e-12)
                     nv = w_nov @ E_nov
                     nv_norm = float(np.linalg.norm(nv))
@@ -1396,6 +1938,59 @@ class FrozenClinicalNoteEmbedder:
                         nv = nv / nv_norm
                     novel_embeds[i] = nv
                     has_novel[i] = True
+
+            # 6. Within-note positional late-chunk & early-vs-late drift (strictly long notes):
+            # Group strictly by unique (day, text) first (exact 0.0 duplicate-note burst invariance),
+            # average within each day, and pool across distinct days via continuous recency tau=30d
+            # (never restricting to d == max_d, defeating trailing neutral admin notes).
+            if (
+                use_pos_pool
+                and uniq_late is not None
+                and uniq_intra is not None
+                and uniq_is_long is not None
+                and chunk_late_embeds is not None
+                and chunk_intra_drift_embeds is not None
+                and has_long_notes is not None
+            ):
+                inv_tau_pos = 1.0 / 30.0
+                by_day_all_u: dict[float, list[int]] = {}
+                by_day_long_u: dict[float, list[int]] = {}
+                seen_day_uid: set[tuple[float, int]] = set()
+                for day_f_i, _, txt_i in valid:
+                    uid_i = text_to_uid[txt_i]
+                    du_key = (day_f_i, uid_i)
+                    if du_key in seen_day_uid:
+                        continue
+                    seen_day_uid.add(du_key)
+                    by_day_all_u.setdefault(day_f_i, []).append(uid_i)
+                    if bool(uniq_is_long[uid_i]):
+                        by_day_long_u.setdefault(day_f_i, []).append(uid_i)
+
+                if by_day_long_u:
+                    has_long_notes[i] = True
+                    l_days = sorted(by_day_long_u.keys())
+                    l_max_d = float(l_days[-1])
+                    lw = np.exp(np.maximum((np.asarray(l_days, dtype=np.float64) - l_max_d) * inv_tau_pos, -50.0))
+                    lw /= max(float(np.sum(lw)), 1e-12)
+                    L_day = np.vstack([np.mean(uniq_late[by_day_long_u[dd]], axis=0) for dd in l_days])
+                    I_day = np.vstack([np.mean(uniq_intra[by_day_long_u[dd]], axis=0) for dd in l_days])
+                    cl_v = lw @ L_day
+                    cl_norm = float(np.linalg.norm(cl_v))
+                    if cl_norm > 1e-12:
+                        cl_v = cl_v / cl_norm
+                    chunk_late_embeds[i] = cl_v
+                    chunk_intra_drift_embeds[i] = lw @ I_day
+                elif by_day_all_u:
+                    a_days = sorted(by_day_all_u.keys())
+                    a_max_d = float(a_days[-1])
+                    aw = np.exp(np.maximum((np.asarray(a_days, dtype=np.float64) - a_max_d) * inv_tau_pos, -50.0))
+                    aw /= max(float(np.sum(aw)), 1e-12)
+                    L_day_a = np.vstack([np.mean(uniq_late[by_day_all_u[dd]], axis=0) for dd in a_days])
+                    cl_v = aw @ L_day_a
+                    cl_norm = float(np.linalg.norm(cl_v))
+                    if cl_norm > 1e-12:
+                        cl_v = cl_v / cl_norm
+                    chunk_late_embeds[i] = cl_v
 
         return PatientNeuralBatch(
             mean_embeds=np.ascontiguousarray(mean_embeds, dtype=np.float64),
@@ -1412,6 +2007,19 @@ class FrozenClinicalNoteEmbedder:
                 np.ascontiguousarray(novel_embeds, dtype=np.float64) if novel_embeds is not None else None
             ),
             has_novel=(np.ascontiguousarray(has_novel, dtype=bool) if has_novel is not None else None),
+            chunk_late_embeds=(
+                np.ascontiguousarray(chunk_late_embeds, dtype=np.float64)
+                if chunk_late_embeds is not None
+                else None
+            ),
+            chunk_intra_drift_embeds=(
+                np.ascontiguousarray(chunk_intra_drift_embeds, dtype=np.float64)
+                if chunk_intra_drift_embeds is not None
+                else None
+            ),
+            has_long_notes=(
+                np.ascontiguousarray(has_long_notes, dtype=bool) if has_long_notes is not None else None
+            ),
         )
 
     def prepare_cache(self, study: Any) -> NeuralStudyCache:
@@ -1540,6 +2148,15 @@ class FrozenClinicalNoteEmbedder:
             self._novel_proj = np.zeros((d, 0), dtype=np.float64)
             self._novel_s_mu = np.zeros(0, dtype=np.float64)
             self._novel_s_rms = 1.0
+            self._has_long_notes = False
+            self._chunk_late_mu = np.zeros(d, dtype=np.float64)
+            self._chunk_late_proj = np.zeros((d, 0), dtype=np.float64)
+            self._chunk_late_s_mu = np.zeros(0, dtype=np.float64)
+            self._chunk_late_s_rms = 1.0
+            self._chunk_intra_mu = np.zeros(d, dtype=np.float64)
+            self._chunk_intra_proj = np.zeros((d, 0), dtype=np.float64)
+            self._chunk_intra_s_mu = np.zeros(0, dtype=np.float64)
+            self._chunk_intra_s_rms = 1.0
             self._sem_feat_names = []
             self._drift_feat_names = []
             self._fitted = True
@@ -1557,6 +2174,13 @@ class FrozenClinicalNoteEmbedder:
             and batch.novel_embeds is not None
             and batch.has_novel is not None
             and int(np.sum(batch.has_novel)) >= min_temporal
+        )
+        self._has_long_notes = bool(
+            self.enable_positional_chunk_pooling
+            and batch.chunk_late_embeds is not None
+            and batch.chunk_intra_drift_embeds is not None
+            and batch.has_long_notes is not None
+            and int(np.sum(batch.has_long_notes)) >= min_temporal
         )
 
         # --- Block 1: neural_semantic_svd (mean/max SVD + recency-shift SVD, block-RMS scaled) ---
@@ -1628,6 +2252,26 @@ class FrozenClinicalNoteEmbedder:
             self._rec_s_mu = np.zeros(0, dtype=np.float64)
             self._rec_s_rms = 1.0
 
+        # Position-aware late-half chunk SVD (ONLY emitted when multi-chunk long notes exist in tr)
+        if self._has_long_notes and self.semantic_chunk_late_dim > 0 and batch.chunk_late_embeds is not None:
+            self._chunk_late_mu, self._chunk_late_proj, S_cl = _fit_dense_centered_svd(
+                batch.chunk_late_embeds, batch.has_notes, self.semantic_chunk_late_dim
+            )
+            if S_cl.shape[1] > 0:
+                Z_cl, self._chunk_late_s_mu, self._chunk_late_s_rms = _rms_standardize_fit(
+                    S_cl, clip_value=self.clip_value
+                )
+                sem_parts.append(Z_cl)
+                sem_names.extend(f"nsem__chunk_late_{j:02d}" for j in range(Z_cl.shape[1]))
+            else:
+                self._chunk_late_s_mu = np.zeros(0, dtype=np.float64)
+                self._chunk_late_s_rms = 1.0
+        else:
+            self._chunk_late_mu = np.zeros(d, dtype=np.float64)
+            self._chunk_late_proj = np.zeros((d, 0), dtype=np.float64)
+            self._chunk_late_s_mu = np.zeros(0, dtype=np.float64)
+            self._chunk_late_s_rms = 1.0
+
         Z_sem = np.hstack(sem_parts) if sem_parts else np.zeros((n, 0), dtype=np.float64)
         self._sem_feat_names = sem_names
 
@@ -1672,6 +2316,31 @@ class FrozenClinicalNoteEmbedder:
             self._novel_proj = np.zeros((d, 0), dtype=np.float64)
             self._novel_s_mu = np.zeros(0, dtype=np.float64)
             self._novel_s_rms = 1.0
+
+        # Within-note early-vs-late chunk drift SVD (ONLY emitted when multi-chunk long notes exist in tr)
+        if (
+            self._has_long_notes
+            and self.drift_chunk_intra_dim > 0
+            and batch.chunk_intra_drift_embeds is not None
+            and batch.has_long_notes is not None
+        ):
+            self._chunk_intra_mu, self._chunk_intra_proj, S_ci = _fit_dense_centered_svd(
+                batch.chunk_intra_drift_embeds, batch.has_long_notes, self.drift_chunk_intra_dim
+            )
+            if S_ci.shape[1] > 0:
+                Z_ci, self._chunk_intra_s_mu, self._chunk_intra_s_rms = _rms_standardize_fit(
+                    S_ci, clip_value=self.clip_value
+                )
+                drift_parts.append(Z_ci)
+                drift_names.extend(f"ndrift__chunk_intra_{j:02d}" for j in range(Z_ci.shape[1]))
+            else:
+                self._chunk_intra_s_mu = np.zeros(0, dtype=np.float64)
+                self._chunk_intra_s_rms = 1.0
+        else:
+            self._chunk_intra_mu = np.zeros(d, dtype=np.float64)
+            self._chunk_intra_proj = np.zeros((d, 0), dtype=np.float64)
+            self._chunk_intra_s_mu = np.zeros(0, dtype=np.float64)
+            self._chunk_intra_s_rms = 1.0
 
         if self._has_multi:
             Z_traj = self._traj_scaler.fit_transform(batch.traj_scalars)
@@ -1727,9 +2396,12 @@ class FrozenClinicalNoteEmbedder:
             rec_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             drift_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             novel_e = np.zeros((n, self._embed_dim), dtype=np.float64)
+            chunk_late_e = np.zeros((n, self._embed_dim), dtype=np.float64)
+            chunk_intra_e = np.zeros((n, self._embed_dim), dtype=np.float64)
             has_notes = np.zeros(n, dtype=bool)
             has_span = np.zeros(n, dtype=bool)
             has_nov = np.zeros(n, dtype=bool)
+            has_long = np.zeros(n, dtype=bool)
             traj_sc = np.zeros((n, len(SEMANTIC_TRAJ_SCALAR_NAMES)), dtype=np.float64)
         else:
             if batch.embed_dim != self._embed_dim:
@@ -1745,11 +2417,26 @@ class FrozenClinicalNoteEmbedder:
                 if batch.novel_embeds is not None
                 else np.zeros((n, self._embed_dim), dtype=np.float64)
             )
+            chunk_late_e = (
+                batch.chunk_late_embeds
+                if batch.chunk_late_embeds is not None
+                else mean_e
+            )
+            chunk_intra_e = (
+                batch.chunk_intra_drift_embeds
+                if batch.chunk_intra_drift_embeds is not None
+                else np.zeros((n, self._embed_dim), dtype=np.float64)
+            )
             has_notes = batch.has_notes
             has_span = batch.has_temporal_span
             has_nov = (
                 batch.has_novel
                 if batch.has_novel is not None
+                else np.zeros(n, dtype=bool)
+            )
+            has_long = (
+                batch.has_long_notes
+                if batch.has_long_notes is not None
                 else np.zeros(n, dtype=bool)
             )
             traj_sc = batch.traj_scalars
@@ -1771,6 +2458,13 @@ class FrozenClinicalNoteEmbedder:
             sem_parts.append(
                 _rms_standardize_transform(S_rec, self._rec_s_mu, self._rec_s_rms, clip_value=self.clip_value)
             )
+        if self._has_long_notes and self._chunk_late_proj.shape[1] > 0:
+            S_cl = _transform_dense_centered_svd(chunk_late_e, has_notes, self._chunk_late_mu, self._chunk_late_proj)
+            sem_parts.append(
+                _rms_standardize_transform(
+                    S_cl, self._chunk_late_s_mu, self._chunk_late_s_rms, clip_value=self.clip_value
+                )
+            )
         Z_sem = np.hstack(sem_parts) if sem_parts else np.zeros((n, 0), dtype=np.float64)
 
         drift_parts: list[np.ndarray] = []
@@ -1783,6 +2477,13 @@ class FrozenClinicalNoteEmbedder:
             S_nov = _transform_dense_centered_svd(novel_e, has_nov, self._novel_mu, self._novel_proj)
             drift_parts.append(
                 _rms_standardize_transform(S_nov, self._novel_s_mu, self._novel_s_rms, clip_value=self.clip_value)
+            )
+        if self._has_long_notes and self._chunk_intra_proj.shape[1] > 0:
+            S_ci = _transform_dense_centered_svd(chunk_intra_e, has_long, self._chunk_intra_mu, self._chunk_intra_proj)
+            drift_parts.append(
+                _rms_standardize_transform(
+                    S_ci, self._chunk_intra_s_mu, self._chunk_intra_s_rms, clip_value=self.clip_value
+                )
             )
         if self._has_multi and np.any(self._traj_scaler.keep_mask):
             drift_parts.append(self._traj_scaler.transform(traj_sc))
@@ -1801,6 +2502,12 @@ class FrozenClinicalNoteEmbedder:
             recency_tau_days=self.recency_tau_days,
         ):
             if self.novel_svd_dim > 0 and cache.ctx_embeds is not None and cache.ctx_embeds.novel_embeds is None:
+                return None
+            if (
+                self.enable_positional_chunk_pooling
+                and cache.ctx_embeds is not None
+                and cache.ctx_embeds.chunk_late_embeds is None
+            ):
                 return None
             return cache
         return None

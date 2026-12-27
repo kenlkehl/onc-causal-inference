@@ -2107,7 +2107,7 @@ def test_v35_astra_4915faa0_f49_3_non_mil_small_n_m2_stage6_isolation_and_rmst_e
     tr = np.where(uv._swap_symmetric_folds(A, 5, seed=17) != 0)[0]
     in_f = uv._swap_symmetric_folds(A[tr], 2, seed=101)
     itr0 = np.where(in_f != 0)[0]
-    sf0 = uv._swap_symmetric_folds(A[tr[itr0]], 2, seed=547)
+    sf0 = uv._auxiliary_partition(uv._swap_symmetric_folds(A[tr[itr0]], 2, seed=419))
     idx_sva = sf0 == 0
     sva_global = tr[itr0[idx_sva]]
 

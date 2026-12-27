@@ -54,6 +54,9 @@ _MAX_TERMS = 20
 _RICH_MAX_TERMS = 64
 _RICH_MAX_PAIRS = 16
 _RICH_MAX_ORDER_TERMS = 10
+_RICH_MAX_RATE_TERMS = 16
+_RICH_MAX_OBS_MULT = 4.0
+_RICH_RATE_EB_M0 = 2.0
 _RECENCY_WINDOWS = (
     ("w30", 30.0),
     ("w90", 90.0),
@@ -321,6 +324,42 @@ def _presence(
     return row, obs_visits, both_observed
 
 
+def _fit_rate_priors(
+    histories: Sequence[PatientHistory],
+    terms: tuple[_Term, ...],
+) -> tuple[float, ...]:
+    """Training-split observed-visit prevalence priors for EB-shrunk rich rates."""
+    n_rates = min(len(terms), _RICH_MAX_RATE_TERMS)
+    if n_rates == 0:
+        return ()
+    indices = {terms[j]: j for j in range(n_rates)}
+    tot_counts = [0] * n_rates
+    tot_obs = [0, 0, 0]
+    for history in histories:
+        if not history.encounters:
+            continue
+        for visit in history.encounters:
+            if visit.setting is not None:
+                tot_obs[0] += 1
+            if visit.icd10cm is not None:
+                tot_obs[1] += 1
+            if visit.cpt is not None:
+                tot_obs[2] += 1
+            for source, values in enumerate(_channels(visit)):
+                for value in values:
+                    j = indices.get((source, value))
+                    if j is not None:
+                        tot_counts[j] += 1
+    priors: list[float] = []
+    for j in range(n_rates):
+        source = terms[j][0]
+        sys_idx = 1 if source == 3 else source
+        obs = tot_obs[sys_idx]
+        p_bar = (tot_counts[j] / obs) if obs > 0 else 0.0
+        priors.append(min(1.0, max(0.0, float(p_bar))))
+    return tuple(priors)
+
+
 def _raw(
     histories: Sequence[PatientHistory],
     mode: EncounterMode,
@@ -328,6 +367,7 @@ def _raw(
     *,
     rich: bool = False,
     pairs: tuple[_Pair, ...] = (),
+    rate_priors: tuple[float, ...] = (),
 ) -> np.ndarray:
     """Build a bounded dense view. Undefined cells receive neutral fold means later."""
     content = mode in ("bag", "sequence")
@@ -335,9 +375,11 @@ def _raw(
     p = len(_PRESENCE) + (len(_RICH_PRESENCE) if rich else 0)
     k = len(terms)
     r = len(pairs) if (content and rich) else 0
+    n_rates = min(k, _RICH_MAX_RATE_TERMS) if (content and rich) else 0
     first = p + len(_BURDEN) if content else p
     terms_end = first + k
-    end = terms_end + r
+    pairs_end = terms_end + r
+    end = pairs_end + n_rates
     order_pairs = _order_pairs(terms) if (timed and rich) else ()
     q = len(order_pairs)
 
@@ -347,7 +389,8 @@ def _raw(
     total_cols = seq_overlap + len(_OVERLAP) if timed else end
     seq_win = total_cols
     seq_age2 = seq_win + len(_RECENCY_WINDOWS) * k
-    seq_pair_age = seq_age2 + k
+    seq_age3 = seq_age2 + k
+    seq_pair_age = seq_age3 + k
     seq_after = seq_pair_age + r
     seq_rich_overlap = seq_after + q
     if timed and rich:
@@ -384,6 +427,7 @@ def _raw(
         order = [0] * k
         last = [-math.inf] * k
         second_last = [-math.inf] * k
+        third_last = [-math.inf] * k
         win_counts = [[0] * k for _ in range(n_win_kinds)] if (timed and rich) else []
         n_win = [0] * n_win_kinds if (timed and rich) else []
         obs_win = [[0, 0, 0] for _ in range(n_win_kinds)] if (timed and rich) else []
@@ -433,6 +477,7 @@ def _raw(
                         if timed:
                             order[j] += rank
                             if rich:
+                                third_last[j] = second_last[j]
                                 second_last[j] = last[j]
                                 for w in active_wins:
                                     win_counts[w][j] += 1
@@ -483,13 +528,20 @@ def _raw(
             if obs:
                 raw[i, p + source] = math.log1p(len(distinct[source]))
                 if source:
-                    raw[i, p + source + 2] = math.log1p(totals[source] * (n / obs))
+                    mult_s = min(n / obs, _RICH_MAX_OBS_MULT) if rich else (n / obs)
+                    raw[i, p + source + 2] = math.log1p(totals[source] * mult_s)
 
         for j, (source, _) in enumerate(terms):
             sys_idx = 1 if source == 3 else source
             obs = obs_visits[sys_idx]
             if obs:
-                raw[i, first + j] = math.log1p(counts[j] * (n / obs))
+                mult_j = min(n / obs, _RICH_MAX_OBS_MULT) if rich else (n / obs)
+                raw[i, first + j] = math.log1p(counts[j] * mult_j)
+                if rich and j < n_rates:
+                    p_prior = rate_priors[j] if j < len(rate_priors) else 0.0
+                    raw[i, pairs_end + j] = (counts[j] + _RICH_RATE_EB_M0 * p_prior) / (
+                        obs + _RICH_RATE_EB_M0
+                    )
             if timed and counts[j]:
                 raw[i, seq_order + j] = order[j] / (max(1, n - 1) * counts[j])
                 raw[i, seq_age + j] = math.log1p(-last[j])
@@ -499,18 +551,20 @@ def _raw(
                         if n_win[w] == 0:
                             raw[i, seq_win + w * k + j] = 0.0
                         elif obs_win[w][sys_idx]:
+                            mult_w = min(n_win[w] / obs_win[w][sys_idx], _RICH_MAX_OBS_MULT)
                             raw[i, seq_win + w * k + j] = math.log1p(
-                                win_counts[w][j] * (n_win[w] / obs_win[w][sys_idx])
+                                win_counts[w][j] * mult_w
                             )
                 if counts[j] >= 2:
                     raw[i, seq_age2 + j] = math.log1p(-second_last[j])
+                if counts[j] >= 3:
+                    raw[i, seq_age3 + j] = math.log1p(-third_last[j])
 
         if r:
             for m in range(r):
                 if both_observed:
-                    raw[i, terms_end + m] = math.log1p(
-                        pair_counts[m] * (n / both_observed)
-                    )
+                    mult_p = min(n / both_observed, _RICH_MAX_OBS_MULT) if rich else (n / both_observed)
+                    raw[i, terms_end + m] = math.log1p(pair_counts[m] * mult_p)
                 if timed and pair_counts[m]:
                     raw[i, seq_pair_age + m] = math.log1p(-pair_last[m])
 
@@ -539,7 +593,14 @@ def _layout(
     if mode in ("bag", "sequence"):
         labels = [f"{_SOURCES[source]}_{j:02d}" for j, (source, _) in enumerate(terms)]
         pair_labels = [f"pair_{m:02d}" for m in range(len(pairs))] if rich else []
-        columns.extend(("bag", name) for name in (*_BURDEN, *labels, *pair_labels))
+        rate_labels = (
+            [f"rate_{labels[j]}" for j in range(min(len(labels), _RICH_MAX_RATE_TERMS))]
+            if rich
+            else []
+        )
+        columns.extend(
+            ("bag", name) for name in (*_BURDEN, *labels, *pair_labels, *rate_labels)
+        )
         if mode == "sequence":
             for kind in ("order", "age"):
                 columns.extend(("sequence", f"{kind}_{label}") for label in labels)
@@ -550,6 +611,7 @@ def _layout(
                         ("sequence", f"{wname}_{label}") for label in labels
                     )
                 columns.extend(("sequence", f"age2_{label}") for label in labels)
+                columns.extend(("sequence", f"age3_{label}") for label in labels)
                 columns.extend(("sequence", f"age_{plabel}") for plabel in pair_labels)
                 for a, b in _order_pairs(terms):
                     columns.append(("sequence", f"after_{labels[a]}_{labels[b]}"))
@@ -570,6 +632,7 @@ class EncounterFeatureMap:
     _scales: tuple[float, ...] = field(repr=False)
     _rich: bool = field(default=False, repr=False)
     _pairs: tuple[_Pair, ...] = field(default=(), repr=False)
+    _rate_priors: tuple[float, ...] = field(default=(), repr=False)
 
     def vocabulary_metadata(self) -> dict[str, tuple[str, str]]:
         """Ordered slot_name -> (source_name, code) mapping for cross-fold auditing."""
@@ -592,6 +655,7 @@ class EncounterFeatureMap:
                 self._terms,
                 rich=self._rich,
                 pairs=self._pairs,
+                rate_priors=self._rate_priors,
             )[:, self._keep]
         )
 
@@ -635,8 +699,15 @@ def fit_encounter_features(
         if (rich and mode in ("bag", "sequence"))
         else ()
     )
+    rate_priors = (
+        _fit_rate_priors(train, terms)
+        if (rich and mode in ("bag", "sequence"))
+        else ()
+    )
     columns = _layout(mode, terms, rich=rich, pairs=pairs)
-    raw = _raw(train, mode, terms, rich=rich, pairs=pairs)
+    raw = _raw(
+        train, mode, terms, rich=rich, pairs=pairs, rate_priors=rate_priors
+    )
     n_defined = np.maximum(1, np.isfinite(raw).sum(axis=0))
     means = np.nansum(raw, axis=0) / n_defined
     sd = np.sqrt(np.nansum((raw - means) ** 2, axis=0) / n_defined)
@@ -660,4 +731,5 @@ def fit_encounter_features(
         tuple(float(scales[j]) for j in keep),
         _rich=rich,
         _pairs=pairs,
+        _rate_priors=rate_priors,
     )
