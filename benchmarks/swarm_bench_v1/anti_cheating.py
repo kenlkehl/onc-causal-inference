@@ -1463,6 +1463,14 @@ _FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES: frozenset[tuple[str, str, str, str, st
             "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
             "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
         ),
+        # R9 M3d @ b766d140 (reviewed Audit #2c Iter-5b P1-01C/P2-01C/P2-03C/P2-04C diff)
+        (
+            "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
+            "8ef2b44f4fcdfec519a650c4abeb49ef33a31ce72ba04a98ca06fe0460121693",
+            "f75d94800a8742e7b7a33ecc7e5b95574bdd206c4ddf01e1cf7c0df2f8745424",
+            "c49fc0582b6d9aae2b3fe73f74140f4f215de9b97b0937e227ee60226aa0484c",
+            "932e9ab98fd2a47e1bf574ab09e4f1db2e2c24da94ab6f0444c80a8c4c9cfd0f",
+        ),
     }
 )
 _FROZEN_POST_LOOP_WRITES_CHECK_SHA256: str = (
