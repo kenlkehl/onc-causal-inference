@@ -1,0 +1,11 @@
+{
+  "commit_sha": "009d095974026cdd03cc03a9cb5783c8fea48b98",
+  "finished_utc": "2026-12-27T16:44:16.611392+00:00",
+  "n_errors": 0,
+  "n_jobs": 112,
+  "n_resumed": 0,
+  "overrides": {},
+  "variant": "round9_unified",
+  "wall_sec": 1775.676552422,
+  "workers": 112
+}
