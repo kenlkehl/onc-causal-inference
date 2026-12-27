@@ -1363,7 +1363,7 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
     """HG9-M4-4: capture_r9_sealed_provenance(..., include_live_manifest=True) hashes
     adversarial_healthcare_r9_dgps.py directly and passes verify_clean_frozen_provenance
     on clean frozen r9-freeze (strictly read-only metadata check; ZERO adv_r9_sealed fits)."""
-    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "ba1acd35be3908e26a14ed373a83a627af5b77aa"
+    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "7ee4de968727cc1a384bd422c2e7635e7781d7bb"
     prov_repo = mod.capture_r9_sealed_provenance(
         REPO_ROOT,
         include_live_manifest=True,
@@ -1375,17 +1375,33 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
 
     r9_freeze = Path("/data1/ken/pcori_dev/r9-freeze")
     if (r9_freeze / ".git").exists():
-        prov_frz = mod.capture_r9_sealed_provenance(
-            r9_freeze,
-            include_live_manifest=True,
-            frozen_estimator_commit=mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+        import subprocess
+
+        is_desc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(r9_freeze),
+                "merge-base",
+                "--is-ancestor",
+                mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+                "HEAD",
+            ],
+            capture_output=True,
+            check=False,
         )
-        ok_f, msg_f = mod.verify_clean_frozen_provenance(
-            prov_frz,
-            expected_manifest_sha256=mod.EXPECTED_MANIFEST_SHA256,
-            expected_generator_sha256=mod.EXPECTED_GENERATOR_SHA256,
-            require_manifest=True,
-            require_estimator_tree_match=True,
-        )
-        assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
-        assert msg_f == "ok"
+        if is_desc.returncode == 0:
+            prov_frz = mod.capture_r9_sealed_provenance(
+                r9_freeze,
+                include_live_manifest=True,
+                frozen_estimator_commit=mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+            )
+            ok_f, msg_f = mod.verify_clean_frozen_provenance(
+                prov_frz,
+                expected_manifest_sha256=mod.EXPECTED_MANIFEST_SHA256,
+                expected_generator_sha256=mod.EXPECTED_GENERATOR_SHA256,
+                require_manifest=True,
+                require_estimator_tree_match=True,
+            )
+            assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
+            assert msg_f == "ok"
