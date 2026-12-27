@@ -1309,3 +1309,28 @@ The estimator lock was `70d2350a`, the seven-file disclosure was `0872ac6f`, and
   - **`adv_r9_prose_sealed`:** **STRICTLY SEALED (`adv_r9_prose_sealed_runs: 0`)**.
   - **Retired Sealed Suites (`R1..R8`, `Power`):** `9/9` permanently retired and untouched (`0` estimator fits).
 
+
+
+---
+
+## Entry 39 — Round 9 M3 Clean Freeze Verification & Gate 3 Honesty Co-Signature `[APPROVED: R9_SEALED_UNSEAL]` (`14895d96`, `2026-12-26`)
+
+- **Frozen M3 Candidate HEAD:** `14895d96cde5c476dfd78b3c26144c9d86c2bea2` (`swarm/bounds-and-hillclimb`, verified strictly read-only in spotless worktree `/data1/ken/pcori_dev/r9-freeze` with `PYTHONDONTWRITEBYTECODE=1`).
+- **Provenance & Clean-Worktree Verification (`r9-freeze` @ `14895d96`):**
+  - `git_head`: `14895d96cde5c476dfd78b3c26144c9d86c2bea2` (`git_dirty=False`; pre- and post-audit `git status --porcelain --ignored` completely empty).
+  - `worktree_content_sha256`: `0a6239ce6f6a57a62e5b3843456047f2e1998149e3ad0a54bfbecd2d3d747f5b`.
+  - `scripts/swarm/run_sealed_eval.py::_check_clean_frozen_provenance(..., require_live_git_ok=True)`: **`(True, "ok")`**.
+  - `git diff cb2227a9..14895d96 -- oci/`: **empty (`0` bytes)** (`oci/` bit-identical to `#1013`-cleared Iter-4 commit `cb2227a95c217c6c6fa8c2f20380d029240f045f`, which passed full conceptual-overfitting/leakage scrutiny, bare `V35_BASE` M1j parity `ate_diff = 6.22e-15`, `9/9` Gate 6 strict invariance probes, `46/46` Track A + `42/42` Track B pytest, and Sweep 5 `112/112` strict validate+digest).
+  - `git diff c8370880..14895d96 -- benchmarks/ scripts/swarm/run_sealed_eval.py docs/swarm/round9/dgp_manifest_r9.md docs/swarm/round9/protocol_r9.md`: **empty (`0` bytes)**.
+  - Zero standalone prose DGP/asset/test files in `r9-freeze` (quarantined `adv_r9_prose_dev` remains strictly LOCKED per External Astra Prose Audit #1 `#967`, `adv_r9_prose_sealed_runs: 0`).
+- **Protected-Path, Custody, Static Hygiene & Secrecy Firewall Audit (`14895d96`):**
+  - All M1j SHA-256 commitments carried bit-exact unchanged: `adversarial_healthcare_r9_dgps.py` (`12951753...`), `anti_cheating.py` (`2f7aade0...`), `run_sealed_eval.py` (`37bec7cb...`), `dgp_manifest_r9.md` (`2c953999...`), `protocol_r9.md` (`4fc78d8e...`), `adv_r9_dev` manifest (`7c42fc16...`), and `adv_r9_sealed` manifest (`0d15c206...`); all `9/9` retired sealed generators (`R1..R8`, `Power`) bit-exact untouched (`0` fits).
+  - `scripts/swarm/run_sealed_eval.py` fail-closed custody intact: `ACTIVE_FRESH_SEALED_SUITES = frozenset()`, `9/9` prior suites in `RETIRED_CONSUMED_SEALED_SUITES`.
+  - `audit_estimator_source` PASS (`0` violations across `oci/swarm_pipeline`, `oci/__init__.py`, `oci/cli.py`, `oci/longitudinal/tinyoncbert.py`); `0` active `np.empty(`; `0` active `benchmarks` imports; `0` sealed/retired/prose references in `run_r9_dev_sweep.py` (`1e92cb4b...`) or `test_r9_adjudicator.py` (`36cc372a...`).
+  - **Secrecy Firewall & Strict JSON:** **`25/25`** committed files in `r9-freeze` (all R9 docs including `theory_notes_r9.md` `2b13ff83...`, `honesty_guard_log.md` Entry 37+, `run_r9_dev_sweep.py`, `test_r9_adjudicator.py`, and ALL `15` dev sweep scorecard files across `v35_base_c8370880` and `iter1..iter4`) verified **`0` sealed leaks**; **`5/5`** `scorecard.json` files pass strict RFC-8259 (`allow_nan=False`).
+  - **Zero Pre-Freeze Sealed Execution Verified:** **`adv_r9_sealed_runs: 0`** and **`adv_r9_prose_sealed_runs: 0`** across all worktrees under `/data1/ken/pcori_dev/`.
+- **Gate 3 Ruling (`honesty-r9`):**
+  - **`honesty-r9` issues `[APPROVED: R9_SEALED_UNSEAL]`** for the single one-shot frozen evaluation of `UnifiedCausalPipelineV35.round9_unified()` vs `V35_BASE` (plus Gate-5 paired numeric ablations & `frozen_text_controls`) at clean freeze `14895d96` on `adv_r9_sealed` (`0 -> 1`), **STRICTLY CONTINGENT ON:**
+    1. Unanimous Gate 3 co-signature by **`auditor-r9` (Internal Pre-Freeze Audit #3)** AND **`astra-bridge-r9` (External Astra Pre-Freeze Audit #2b returning `0` open P0/P1 across BOTH all M1j closures AND frozen `14895d96`)**;
+    2. Pre-launch Honesty Guard audit of the staged `scripts/swarm/run_r9_sealed_eval.py` (verifying `0` edits to `oci/` or `benchmarks/` vs `14895d96`, fail-closed `--confirm-sealed-unseal` + clean `.git` provenance + `0d15c206...` manifest pinning + `emission_commitments.jsonl` + `r9_pred_digest_v2` + `d8_strict` scoring);
+    3. Formal coordinator `[UNSEAL_AUTHORIZED]`, immediate deletion of `oci-r9-spot-cpu` upon shard pull, and immediate permanent retirement of `adv_r9_sealed` into `RETIRED_CONSUMED_SEALED_SUITES` in `scripts/swarm/run_sealed_eval.py` post-run.
