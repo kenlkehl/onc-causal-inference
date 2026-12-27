@@ -509,12 +509,26 @@ class CausalPrediction:
         if isinstance(self.extra, Mapping):
             ib = self.extra.get("identification_bounds")
             feas = self.extra.get("feasibility")
+            if is_r9_contract and abstained and outcome_type != "continuous" and not isinstance(ib, Mapping):
+                raise ValueError(
+                    "Abstained R9 bounded prediction requires non-None identification_bounds mapping"
+                )
+            if is_r9_contract and not isinstance(ib, Mapping):
+                if any(
+                    self.extra.get(k_alias) is not None
+                    for k_alias in ("ate_bound_low", "ate_bound_high", "manski_ate_bound")
+                ):
+                    raise ValueError(
+                        "Top-level ate_bound_low/high or manski_ate_bound requires identification_bounds mapping"
+                    )
             if isinstance(ib, Mapping):
                 h_ref = (
                     1.0
                     if outcome_type == "binary"
                     else (float(horizon) if (outcome_type == "rmst" and horizon is not None) else 1.0)
                 )
+                tol_9 = 1e-9 * h_ref
+                tol_12 = 1e-12 * h_ref
                 # Mask-authenticated context support masks, fold IDs, per-fold counts & demotions (M1g §2.5 / P1-D09)
                 cm0 = ib.get("ctx_supported_mask_arm0")
                 cm1 = ib.get("ctx_supported_mask_arm1")
@@ -658,151 +672,19 @@ class CausalPrediction:
                         f"Regime {ib.get('regime')} requires non-None identification_bounds.fold_arm_tr_support_metrics"
                     )
                 if f_tr_metrics is not None and f_demoted is not None:
-                    if not isinstance(f_tr_metrics, (list, tuple)) or len(f_tr_metrics) != len(f_demoted):
-                        raise ValueError("fold_arm_tr_support_metrics length mismatch with fold_demoted_arms")
-                    req_tr_k_v2 = {
-                        "n_sup_tr",
-                        "ess_rb_tr",
-                        "f_ext_tr",
-                        "km_g_h_tr",
-                        "has_residual_wall_tr",
-                        "global_arm_failed_tr",
-                        "n_unsup_arm_tr",
-                        "ess_unsup_tr",
-                        "t_pool_tr",
-                        "min_elig_t_raw_tr",
-                        "t_fb_tr",
-                        "min_t_max_tr",
-                        "all_full_demoted_tr",
-                        "case_ua_eligible_tr",
-                    }
-                    req_tr_k_v3 = req_tr_k_v2 | {"has_censoring_tr", "n_at_risk_h_tr"}
-                    uniq_f_tr = sorted(set(cfolds)) if cfolds is not None else list(range(len(f_demoted)))
-                    regime_tr = ib.get("regime")
-                    for idx_f, pair_m in enumerate(f_tr_metrics):
-                        if not isinstance(pair_m, (list, tuple)) or len(pair_m) != 2:
-                            raise ValueError("fold_arm_tr_support_metrics entries must be [dict, dict]")
-                        n_fk_rows = (
-                            sum(1 for fv in cfolds if fv == uniq_f_tr[idx_f])
-                            if (cfolds is not None and idx_f < len(uniq_f_tr))
-                            else None
-                        )
-                        for arm_i in (0, 1):
-                            md = pair_m[arm_i]
-                            if not isinstance(md, Mapping):
-                                raise ValueError(
-                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must be mapping"
-                                )
-                            md_keys = set(md.keys())
-                            if outcome_type == "rmst" and is_r9_contract:
-                                if md_keys != req_tr_k_v3:
-                                    raise ValueError(
-                                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 16 keys "
-                                        f"(including has_censoring_tr and n_at_risk_h_tr)"
-                                    )
-                            elif md_keys not in (req_tr_k_v2, req_tr_k_v3):
-                                raise ValueError(
-                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 14 (v2) or 16 (v3) keys"
-                                )
-                            km_v = md["km_g_h_tr"]
-                            n_sup_v = int(md["n_sup_tr"])
-                            ess_rb_v = float(md["ess_rb_tr"])
-                            f_ext_v = float(md["f_ext_tr"])
-                            # Audit #2b P1-04B: Exact RMST at-risk count & censoring reconstruction
-                            rmst_ok_v = True
-                            if outcome_type == "rmst":
-                                if km_v is None or (not math.isfinite(float(km_v))) or float(km_v) < -1e-12 or float(km_v) > 1.0 + 1e-12:
-                                    raise ValueError(
-                                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].km_g_h_tr invalid: {km_v!r}"
-                                    )
-                                if md_keys == req_tr_k_v3:
-                                    has_c_v = md["has_censoring_tr"]
-                                    n_rk_v = md["n_at_risk_h_tr"]
-                                    if not isinstance(has_c_v, bool):
-                                        raise ValueError(
-                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].has_censoring_tr must be bool"
-                                        )
-                                    if isinstance(n_rk_v, bool) or not isinstance(n_rk_v, int) or n_rk_v < 0 or n_rk_v > max(n_sup_v, 0):
-                                        raise ValueError(
-                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_at_risk_h_tr invalid: {n_rk_v!r} (n_sup_tr={n_sup_v})"
-                                        )
-                                    if (not has_c_v) and abs(float(km_v) - 1.0) > 1e-12:
-                                        raise ValueError(
-                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] has_censoring_tr=False requires km_g_h_tr == 1.0"
-                                        )
-                                    rmst_ok_v = bool((not has_c_v) or (float(km_v) >= 0.05 and int(n_rk_v) >= 5))
-                                else:
-                                    rmst_ok_v = bool(float(km_v) >= 0.05)
-                            local_ok = bool(
-                                n_sup_v >= 10
-                                and ess_rb_v >= 0.35
-                                and (float(n_sup_v) * ess_rb_v) >= 8.0
-                                and f_ext_v < 0.05
-                                and (not bool(md["has_residual_wall_tr"]))
-                                and rmst_ok_v
-                            )
-                            exp_dem = bool(not local_ok)
-                            if bool(f_demoted[idx_f][arm_i]) != exp_dem:
-                                raise ValueError(
-                                    f"fold_demoted_arms[{idx_f}][{arm_i}]={f_demoted[idx_f][arm_i]} != "
-                                    f"(not local_ok)={exp_dem}"
-                                )
-                            # M1j P1-D09 Stage-1 global-demotion precedence
-                            if exp_dem:
-                                if (
-                                    bool(md["case_ua_eligible_tr"])
-                                    or bool(md["all_full_demoted_tr"])
-                                    or md["t_pool_tr"] is not None
-                                    or md["min_elig_t_raw_tr"] is not None
-                                    or md["t_fb_tr"] is not None
-                                    or md["min_t_max_tr"] is not None
-                                ):
-                                    raise ValueError(
-                                        f"fold_demoted_arms[{idx_f}][{arm_i}]=True takes precedence over Case U-A"
-                                    )
-                            ess_u_v = md["ess_unsup_tr"]
-                            exp_ua = bool(
-                                regime_tr == "C"
-                                and (not exp_dem)
-                                and int(md["n_unsup_arm_tr"]) >= 10
-                                and ess_u_v is not None
-                                and float(ess_u_v) >= 8.0
-                            )
-                            if bool(md["case_ua_eligible_tr"]) != exp_ua:
-                                raise ValueError(
-                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].case_ua_eligible_tr="
-                                    f"{md['case_ua_eligible_tr']} != {exp_ua}"
-                                )
-                            min_t_v = md["min_t_max_tr"]
-                            exp_all_full = bool(
-                                exp_ua
-                                and min_t_v is not None
-                                and float(min_t_v) >= h_ref
-                            )
-                            if bool(md["all_full_demoted_tr"]) != exp_all_full:
-                                raise ValueError(
-                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].all_full_demoted_tr="
-                                    f"{md['all_full_demoted_tr']} != {exp_all_full}"
-                                )
-                            if exp_all_full and f_counts is not None and n_fk_rows is not None:
-                                if int(f_counts[idx_f][arm_i]) != n_fk_rows:
-                                    raise ValueError(
-                                        f"all_full_demoted_tr=True requires fold_arm_supported_counts[{idx_f}][{arm_i}]"
-                                        f"== {n_fk_rows}, got {f_counts[idx_f][arm_i]}"
-                                    )
-                            if exp_ua:
-                                t_p_v = md["t_pool_tr"]
-                                t_m_v = md["min_elig_t_raw_tr"]
-                                t_f_v = md["t_fb_tr"]
-                                if t_p_v is None or t_f_v is None:
-                                    raise ValueError("case_ua_eligible_tr=True requires non-None t_pool_tr and t_fb_tr")
-                                if float(t_p_v) < -1e-12 or float(t_p_v) > h_ref + 1e-12:
-                                    raise ValueError(f"Invalid Case U-A t_pool_tr={t_p_v} outside [0, {h_ref}]")
-                                exp_tfb = float(t_p_v) if t_m_v is None else min(float(t_p_v), float(t_m_v))
-                                if abs(float(t_f_v) - exp_tfb) > 1e-12:
-                                    raise ValueError(
-                                        f"t_fb_tr={t_f_v} != min(t_pool_tr={t_p_v}, min_elig_t_raw_tr={t_m_v})={exp_tfb}"
-                                    )
+                    _validate_fold_tr_support_metrics(
+                        f_tr_metrics,
+                        f_demoted=f_demoted,
+                        f_counts=f_counts,
+                        cfolds=cfolds,
+                        regime_tr=ib.get("regime"),
+                        outcome_type=outcome_type,
+                        is_r9_contract=is_r9_contract,
+                        h_ref=(h_ref if outcome_type in ("binary", "rmst") else None),
+                        h_ub=(h_ref if outcome_type in ("binary", "rmst") else None),
+                        h_scale=h_ref,
+                        a_ctx=a_ctx,
+                    )
                 if is_r9_contract and abstained and outcome_type != "continuous":
                     if cm0 is None or cm1 is None or cfolds is None:
                         raise ValueError(
@@ -848,26 +730,45 @@ class CausalPrediction:
                         )
                         mb_raw = ib.get("manski_ate_bound")
                         if mb_raw is not None:
-                            if abs(float(mb_raw[0]) - exp_ml) > 1e-9 * max(h_ref, 1.0) or abs(
+                            if abs(float(mb_raw[0]) - exp_ml) > tol_9 or abs(
                                 float(mb_raw[1]) - exp_mh
-                            ) > 1e-9 * max(h_ref, 1.0):
+                            ) > tol_9:
                                 raise ValueError(
                                     f"identification_bounds.manski_ate_bound={mb_raw} != reconstructed [{exp_ml}, {exp_mh}]"
                                 )
                         mci_raw = ib.get("manski_ate_ci_bound")
                         if mci_raw is not None:
-                            if abs(float(mci_raw[0]) - exp_mci_l) > 1e-9 * max(h_ref, 1.0) or abs(
+                            if abs(float(mci_raw[0]) - exp_mci_l) > tol_9 or abs(
                                 float(mci_raw[1]) - exp_mci_h
-                            ) > 1e-9 * max(h_ref, 1.0):
+                            ) > tol_9:
                                 raise ValueError(
                                     f"identification_bounds.manski_ate_ci_bound={mci_raw} != reconstructed [{exp_mci_l}, {exp_mci_h}]"
+                                )
+                        if outcome_type == "rmst" and is_r9_contract:
+                            exp_mr0_l, exp_mr0_h = float(np.mean(m0_lo_r)), float(np.mean(m0_hi_r))
+                            exp_mr1_l, exp_mr1_h = float(np.mean(m1_lo_r)), float(np.mean(m1_hi_r))
+                            mr0_raw = ib.get("manski_rmst0_bound")
+                            mr1_raw = ib.get("manski_rmst1_bound")
+                            if mr0_raw is not None and (
+                                abs(float(mr0_raw[0]) - exp_mr0_l) > tol_9
+                                or abs(float(mr0_raw[1]) - exp_mr0_h) > tol_9
+                            ):
+                                raise ValueError(
+                                    f"identification_bounds.manski_rmst0_bound={mr0_raw} != reconstructed [{exp_mr0_l}, {exp_mr0_h}]"
+                                )
+                            if mr1_raw is not None and (
+                                abs(float(mr1_raw[0]) - exp_mr1_l) > tol_9
+                                or abs(float(mr1_raw[1]) - exp_mr1_h) > tol_9
+                            ):
+                                raise ValueError(
+                                    f"identification_bounds.manski_rmst1_bound={mr1_raw} != reconstructed [{exp_mr1_l}, {exp_mr1_h}]"
                                 )
                         if regime_v == "A":
                             id_set_raw = ib.get("identified_set_ci_bound")
                             if id_set_raw is not None:
-                                if abs(float(id_set_raw[0]) - exp_mset_l) > 1e-9 * max(h_ref, 1.0) or abs(
+                                if abs(float(id_set_raw[0]) - exp_mset_l) > tol_9 or abs(
                                     float(id_set_raw[1]) - exp_mset_h
-                                ) > 1e-9 * max(h_ref, 1.0):
+                                ) > tol_9:
                                     raise ValueError(
                                         f"Regime A identified_set_ci_bound={id_set_raw} != reconstructed [{exp_mset_l}, {exp_mset_h}]"
                                     )
@@ -880,6 +781,10 @@ class CausalPrediction:
                         "stratified_ate_bound",
                         "stratified_ate_ci_bound",
                         "identified_set_ci_bound",
+                        "rmst0_bound",
+                        "rmst1_bound",
+                        "manski_rmst0_bound",
+                        "manski_rmst1_bound",
                         "ate_bound_low",
                         "ate_bound_high",
                         "bound_width_stratified",
@@ -924,9 +829,9 @@ class CausalPrediction:
                         lo_v, hi_v = float(pair_val[0]), float(pair_val[1])
                         if not (math.isfinite(lo_v) and math.isfinite(hi_v)):
                             raise ValueError(f"{label} contains non-finite bound: [{lo_v}, {hi_v}]")
-                        if lo_v > hi_v + 1e-12:
+                        if lo_v > hi_v + tol_12:
                             raise ValueError(f"{label} reversed: lo={lo_v} > hi={hi_v}")
-                        if require_positive_width and hi_v <= lo_v + 1e-12 * h_ref:
+                        if require_positive_width and hi_v <= lo_v + tol_12:
                             raise ValueError(
                                 f"{label} must have strict positive width: [{lo_v}, {hi_v}]"
                             )
@@ -973,7 +878,7 @@ class CausalPrediction:
                         if ib.get(k_plug) is not None and ib.get(k_ci) is not None:
                             p_lo, p_hi = float(ib[k_plug][0]), float(ib[k_plug][1])
                             c_lo, c_hi = float(ib[k_ci][0]), float(ib[k_ci][1])
-                            if c_lo > p_lo + 1e-9 or c_hi < p_hi - 1e-9:
+                            if c_lo > p_lo + tol_9 or c_hi < p_hi - tol_9:
                                 raise ValueError(
                                     f"identification_bounds.{k_ci} [{c_lo}, {c_hi}] does not nest "
                                     f"{k_plug} [{p_lo}, {p_hi}]"
@@ -986,27 +891,35 @@ class CausalPrediction:
                     ):
                         m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
                         s_lo, s_hi = float(ib["identified_set_ci_bound"][0]), float(ib["identified_set_ci_bound"][1])
-                        if s_lo > m_lo + 1e-9 or s_hi < m_hi - 1e-9:
+                        if s_lo > m_lo + tol_9 or s_hi < m_hi - tol_9:
                             raise ValueError(
                                 f"identification_bounds.identified_set_ci_bound [{s_lo}, {s_hi}] does not nest "
                                 f"manski_ate_bound [{m_lo}, {m_hi}]"
                             )
                     for k_arm in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
                         if ib.get(k_arm) is not None:
+                            if is_r9_contract and outcome_type == "binary":
+                                raise ValueError(f"Binary outcome must not emit identification_bounds.{k_arm}")
                             _check_pair(ib[k_arm], f"identification_bounds.{k_arm}", is_ate=False)
+                    if is_r9_contract and abstained and outcome_type == "rmst":
+                        for k_arm in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
+                            if ib.get(k_arm) is None:
+                                raise ValueError(
+                                    f"Abstained R9 RMST prediction requires identification_bounds.{k_arm} non-None"
+                                )
                     ib_lo = ib.get("ate_bound_low")
                     ib_hi = ib.get("ate_bound_high")
                     if (ib_lo is None) != (ib_hi is None):
                         raise ValueError("identification_bounds ate_bound_low/high must both be None or both set")
                     if ib_lo is not None and ib_hi is not None:
                         _check_pair((ib_lo, ib_hi), "identification_bounds.ate_bound", is_ate=True)
-                        if abstained and float(ib_hi) <= float(ib_lo) + 1e-12 * h_ref:
+                        if abstained and float(ib_hi) <= float(ib_lo) + tol_12:
                             raise ValueError(
                                 f"Abstained bounded study has degenerate zero-width ATE bound [{ib_lo}, {ib_hi}]"
                             )
                         if ib.get("stratified_ate_bound") is not None:
                             s_lo, s_hi = float(ib["stratified_ate_bound"][0]), float(ib["stratified_ate_bound"][1])
-                            if abs(float(ib_lo) - s_lo) > 1e-9 or abs(float(ib_hi) - s_hi) > 1e-9:
+                            if abs(float(ib_lo) - s_lo) > tol_9 or abs(float(ib_hi) - s_hi) > tol_9:
                                 raise ValueError(
                                     "identification_bounds.ate_bound_low/high inconsistent with stratified_ate_bound"
                                 )
@@ -1014,13 +927,13 @@ class CausalPrediction:
                             # AUD-M3-P0-1: Legacy bare UnifiedCausalPipelineV35() RMST abstention (regime_v is None)
                             ec_b = ib["exact_cell_standardized_sensitivity_bound"]
                             ec_lo, ec_hi = float(ec_b[0]), float(ec_b[1])
-                            if abs(float(ib_lo) - ec_lo) > 1e-9 or abs(float(ib_hi) - ec_hi) > 1e-9:
+                            if abs(float(ib_lo) - ec_lo) > tol_9 or abs(float(ib_hi) - ec_hi) > tol_9:
                                 raise ValueError(
                                     "identification_bounds.ate_bound_low/high inconsistent with exact_cell_standardized_sensitivity_bound"
                                 )
                         elif ib.get("manski_ate_bound") is not None:
                             m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
-                            if abs(float(ib_lo) - m_lo) > 1e-9 or abs(float(ib_hi) - m_hi) > 1e-9:
+                            if abs(float(ib_lo) - m_lo) > tol_9 or abs(float(ib_hi) - m_hi) > tol_9:
                                 raise ValueError(
                                     "identification_bounds.ate_bound_low/high inconsistent with manski_ate_bound"
                                 )
@@ -1035,7 +948,7 @@ class CausalPrediction:
                             raise ValueError(f"identification_bounds.{kf} must be bool")
                     if ib.get("bound_width_manski") is not None and ib.get("manski_ate_bound") is not None:
                         w_m = float(ib["manski_ate_bound"][1]) - float(ib["manski_ate_bound"][0])
-                        if abs(float(ib["bound_width_manski"]) - w_m) > 1e-9:
+                        if abs(float(ib["bound_width_manski"]) - w_m) > tol_9:
                             raise ValueError("identification_bounds.bound_width_manski inconsistent with manski_ate_bound")
                     if regime_v == "A":
                         if isinstance(feas, Mapping) and feas.get("empirical_support_status") != "operational_infeasible":
@@ -1157,10 +1070,10 @@ class CausalPrediction:
                                 )
                             s_lo, s_hi = float(ib["stratified_ate_bound"][0]), float(ib["stratified_ate_bound"][1])
                             if (not cb_flag) and (not db_flag):
-                                if abs(s_lo - l_r) > 1e-12 or abs(s_hi - u_r) > 1e-12:
+                                if abs(s_lo - l_r) > tol_12 or abs(s_hi - u_r) > tol_12:
                                     raise ValueError("No-fallback stratified_ate_bound != pre_fallback_ate_bound")
                             elif cb_flag and (not db_flag):
-                                if abs(s_lo - float(t1_ub[0])) > 1e-12 or abs(s_hi - float(t1_ub[1])) > 1e-12:
+                                if abs(s_lo - float(t1_ub[0])) > tol_12 or abs(s_hi - float(t1_ub[1])) > tol_12:
                                     raise ValueError("Tier-1 fallback stratified_ate_bound != tier1_ub_ate_bound")
                         # Independent Regime B vs Regime C per-row horizon/class presence contract (Audit #2c P0-03C)
                         h_keys = (
@@ -1209,11 +1122,11 @@ class CausalPrediction:
                             # M1i/M1j P1-D09: supported-row lo == hi equality!
                             if cm0 is not None and len(cm0) == s0l.size:
                                 m0_b = np.asarray(cm0, dtype=bool)
-                                if np.any(m0_b) and float(np.max(np.abs(s0l[m0_b] - s0h[m0_b]))) > 1e-12:
+                                if np.any(m0_b) and float(np.max(np.abs(s0l[m0_b] - s0h[m0_b]))) > tol_12:
                                     raise ValueError("Supported arm-0 rows must satisfy ctx_arm0_score_lo == ctx_arm0_score_hi")
                             if cm1 is not None and len(cm1) == s1l.size:
                                 m1_b = np.asarray(cm1, dtype=bool)
-                                if np.any(m1_b) and float(np.max(np.abs(s1l[m1_b] - s1h[m1_b]))) > 1e-12:
+                                if np.any(m1_b) and float(np.max(np.abs(s1l[m1_b] - s1h[m1_b]))) > tol_12:
                                     raise ValueError("Supported arm-1 rows must satisfy ctx_arm1_score_lo == ctx_arm1_score_hi")
                             # M1j P1-D09 / Audit #2b P0-06B: Regime B vs Regime C per-row horizon & Case U-B raw-data authentication
                             hc_arrs: dict[int, np.ndarray] = {}
@@ -1232,7 +1145,7 @@ class CausalPrediction:
                                     hc_v = np.asarray(ib[ck_h], dtype=np.int64).reshape(-1)
                                     if tm_v.size != s0l.size or hc_v.size != s0l.size:
                                         raise ValueError(f"{tk_h}/{ck_h} length mismatch with ctx_arm*_score_*")
-                                    if not np.all(np.isfinite(tm_v)) or float(np.min(tm_v)) < -1e-12 or float(np.max(tm_v)) > h_ref + 1e-12:
+                                    if not np.all(np.isfinite(tm_v)) or float(np.min(tm_v)) < -tol_12 or float(np.max(tm_v)) > h_ref + tol_12:
                                         raise ValueError(f"{tk_h} must be finite in [0, {h_ref}]")
                                     if not np.all((hc_v == 0) | (hc_v == 1) | (hc_v == 2)):
                                         raise ValueError(f"{ck_h} values must be in {{0, 1, 2}}")
@@ -1253,7 +1166,7 @@ class CausalPrediction:
                                                 raise ValueError(
                                                     f"{ck_h}[{i_r}]={int(hc_v[i_r])} != expected {exp_c}"
                                                 )
-                                            if exp_c == 2 and abs(float(sl_h[i_r]) - float(sh_h[i_r])) > 1e-12:
+                                            if exp_c == 2 and abs(float(sl_h[i_r]) - float(sh_h[i_r])) > tol_12:
                                                 raise ValueError(
                                                     f"Regime C class-2 row {i_r} arm {arm_h} must have score_lo == score_hi"
                                                 )
@@ -1276,8 +1189,8 @@ class CausalPrediction:
                                             exp_l = np.where(a_r[ub_mask] == arm_u, yl_r[ub_mask], 0.0)
                                             exp_h = np.where(a_r[ub_mask] == arm_u, yh_r[ub_mask], h_ref)
                                             if (
-                                                float(np.max(np.abs(sl_u[ub_mask] - exp_l))) > 1e-12
-                                                or float(np.max(np.abs(sh_u[ub_mask] - exp_h))) > 1e-12
+                                                float(np.max(np.abs(sl_u[ub_mask] - exp_l))) > tol_12
+                                                or float(np.max(np.abs(sh_u[ub_mask] - exp_h))) > tol_12
                                             ):
                                                 raise ValueError(
                                                     f"Regime {regime_v} Stage-0 Case U-B row scores mismatch raw context on arm {arm_u}"
@@ -1289,11 +1202,11 @@ class CausalPrediction:
                                 rec_a1h = float(np.clip(float(np.mean(s1h)), 0.0, h_ref))
                                 rec_atel = float(np.clip(float(np.mean(s1l - s0h)), -h_ref, h_ref))
                                 rec_ateh = float(np.clip(float(np.mean(s1h - s0l)), -h_ref, h_ref))
-                                if abs(rec_a0l - l0_r) > 1e-12 or abs(rec_a0h - u0_r) > 1e-12:
+                                if abs(rec_a0l - l0_r) > tol_12 or abs(rec_a0h - u0_r) > tol_12:
                                     raise ValueError("pre_fallback_arm0_bound != clip(mean(ctx_arm0_score_*))")
-                                if abs(rec_a1l - l1_r) > 1e-12 or abs(rec_a1h - u1_r) > 1e-12:
+                                if abs(rec_a1l - l1_r) > tol_12 or abs(rec_a1h - u1_r) > tol_12:
                                     raise ValueError("pre_fallback_arm1_bound != clip(mean(ctx_arm1_score_*))")
-                                if abs(rec_atel - l_r) > 1e-12 or abs(rec_ateh - u_r) > 1e-12:
+                                if abs(rec_atel - l_r) > tol_12 or abs(rec_ateh - u_r) > tol_12:
                                     raise ValueError("pre_fallback_ate_bound != clip(mean(ctx_arm1 - ctx_arm0))")
                         t1_keys = (
                             "ctx_tier1_ub_arm0_score_lo",
@@ -1329,20 +1242,20 @@ class CausalPrediction:
                             if s0l is not None and cm0 is not None and len(cm0) == u0l.size:
                                 m0_b = np.asarray(cm0, dtype=bool)
                                 if np.any(m0_b) and (
-                                    float(np.max(np.abs(u0l[m0_b] - s0l[m0_b]))) > 1e-12
-                                    or float(np.max(np.abs(u0h[m0_b] - s0h[m0_b]))) > 1e-12
+                                    float(np.max(np.abs(u0l[m0_b] - s0l[m0_b]))) > tol_12
+                                    or float(np.max(np.abs(u0h[m0_b] - s0h[m0_b]))) > tol_12
                                 ):
                                     raise ValueError("Tier-1 crossover scores must preserve supported arm-0 rows identically")
                             if s1l is not None and cm1 is not None and len(cm1) == u1l.size:
                                 m1_b = np.asarray(cm1, dtype=bool)
                                 if np.any(m1_b) and (
-                                    float(np.max(np.abs(u1l[m1_b] - s1l[m1_b]))) > 1e-12
-                                    or float(np.max(np.abs(u1h[m1_b] - s1h[m1_b]))) > 1e-12
+                                    float(np.max(np.abs(u1l[m1_b] - s1l[m1_b]))) > tol_12
+                                    or float(np.max(np.abs(u1h[m1_b] - s1h[m1_b]))) > tol_12
                                 ):
                                     raise ValueError("Tier-1 crossover scores must preserve supported arm-1 rows identically")
                             rec_ubl = float(np.clip(float(np.mean(u1l - u0h)), -h_ref, h_ref))
                             rec_ubh = float(np.clip(float(np.mean(u1h - u0l)), -h_ref, h_ref))
-                            if abs(rec_ubl - float(t1_ub[0])) > 1e-12 or abs(rec_ubh - float(t1_ub[1])) > 1e-12:
+                            if abs(rec_ubl - float(t1_ub[0])) > tol_12 or abs(rec_ubh - float(t1_ub[1])) > tol_12:
                                 raise ValueError("tier1_ub_ate_bound != clip(mean(ctx_tier1_ub_arm*))")
                             if a_ctx is not None and y_lo_ctx is not None and y_hi_ctx is not None:
                                 a_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
@@ -1356,8 +1269,8 @@ class CausalPrediction:
                                                 exp_l = np.where(a_r[ub_m] == arm_u, yl_r[ub_m], 0.0)
                                                 exp_h = np.where(a_r[ub_m] == arm_u, yh_r[ub_m], h_ref)
                                                 if (
-                                                    float(np.max(np.abs(ul_u[ub_m] - exp_l))) > 1e-12
-                                                    or float(np.max(np.abs(uh_u[ub_m] - exp_h))) > 1e-12
+                                                    float(np.max(np.abs(ul_u[ub_m] - exp_l))) > tol_12
+                                                    or float(np.max(np.abs(uh_u[ub_m] - exp_h))) > tol_12
                                                 ):
                                                     raise ValueError(
                                                         f"Regime C Tier-1 Case U-B unsupported scores mismatch raw context on arm {arm_u}"
@@ -1411,13 +1324,13 @@ class CausalPrediction:
                                     sc_b = ib.get("stratified_ate_ci_bound")
                                     id_b = ib.get("identified_set_ci_bound")
                                     if sc_b is not None and (
-                                        abs(float(sc_b[0]) - exp_cl) > 1e-9 or abs(float(sc_b[1]) - exp_ch) > 1e-9
+                                        abs(float(sc_b[0]) - exp_cl) > tol_9 or abs(float(sc_b[1]) - exp_ch) > tol_9
                                     ):
                                         raise ValueError(
                                             f"stratified_ate_ci_bound {sc_b} != reconstructed [{exp_cl}, {exp_ch}]"
                                         )
                                     if id_b is not None and (
-                                        abs(float(id_b[0]) - exp_sl) > 1e-9 or abs(float(id_b[1]) - exp_sh) > 1e-9
+                                        abs(float(id_b[0]) - exp_sl) > tol_9 or abs(float(id_b[1]) - exp_sh) > tol_9
                                     ):
                                         raise ValueError(
                                             f"identified_set_ci_bound {id_b} != reconstructed [{exp_sl}, {exp_sh}]"
@@ -1427,14 +1340,14 @@ class CausalPrediction:
                             sc_lo, sc_hi = float(ib["stratified_ate_ci_bound"][0]), float(ib["stratified_ate_ci_bound"][1])
                             if ib.get("manski_ate_bound") is not None:
                                 m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
-                                matches_manski = abs(s_lo - m_lo) <= 1e-9 and abs(s_hi - m_hi) <= 1e-9
-                                matches_full = abs(s_lo + h_ref) <= 1e-9 and abs(s_hi - h_ref) <= 1e-9
+                                matches_manski = abs(s_lo - m_lo) <= tol_9 and abs(s_hi - m_hi) <= tol_9
+                                matches_full = abs(s_lo + h_ref) <= tol_9 and abs(s_hi - h_ref) <= tol_9
                                 if not (matches_manski or matches_full):
                                     raise ValueError("degenerate_fallback=True requires stratified_ate_bound == manski_ate_bound (or [-H, +H])")
                             if ib.get("manski_ate_ci_bound") is not None:
                                 mc_lo, mc_hi = float(ib["manski_ate_ci_bound"][0]), float(ib["manski_ate_ci_bound"][1])
-                                matches_mci = abs(sc_lo - mc_lo) <= 1e-9 and abs(sc_hi - mc_hi) <= 1e-9
-                                matches_fci = abs(sc_lo + h_ref) <= 1e-9 and abs(sc_hi - h_ref) <= 1e-9
+                                matches_mci = abs(sc_lo - mc_lo) <= tol_9 and abs(sc_hi - mc_hi) <= tol_9
+                                matches_fci = abs(sc_lo + h_ref) <= tol_9 and abs(sc_hi - h_ref) <= tol_9
                                 if not (matches_mci or matches_fci):
                                     raise ValueError("degenerate_fallback=True requires stratified_ate_ci_bound == manski_ate_ci_bound (or [-H, +H])")
                         if cb_flag and (not db_flag):
@@ -1443,11 +1356,11 @@ class CausalPrediction:
                     if ib.get("stratified_ate_bound") is not None:
                         w_s = float(ib["stratified_ate_bound"][1]) - float(ib["stratified_ate_bound"][0])
                         if ib.get("bound_width_stratified") is not None:
-                            if abs(float(ib["bound_width_stratified"]) - w_s) > 1e-9:
+                            if abs(float(ib["bound_width_stratified"]) - w_s) > tol_9:
                                 raise ValueError("identification_bounds.bound_width_stratified inconsistent with stratified_ate_bound")
                         if ib.get("bound_width_ci") is not None and ib.get("stratified_ate_ci_bound") is not None:
                             w_ci = float(ib["stratified_ate_ci_bound"][1]) - float(ib["stratified_ate_ci_bound"][0])
-                            if abs(float(ib["bound_width_ci"]) - w_ci) > 1e-9:
+                            if abs(float(ib["bound_width_ci"]) - w_ci) > tol_9:
                                 raise ValueError("identification_bounds.bound_width_ci inconsistent with stratified_ate_ci_bound")
                         if (
                             ib.get("width_reduction_vs_manski") is not None
@@ -1467,18 +1380,33 @@ class CausalPrediction:
                             raise ValueError("Regime A (stratified_ate_bound=None) requires width_reduction_vs_manski=None")
                         if ib.get("bound_width_ci") is not None and ib.get("manski_ate_ci_bound") is not None:
                             w_mci = float(ib["manski_ate_ci_bound"][1]) - float(ib["manski_ate_ci_bound"][0])
-                            if abs(float(ib["bound_width_ci"]) - w_mci) > 1e-9:
+                            if abs(float(ib["bound_width_ci"]) - w_mci) > tol_9:
                                 raise ValueError("Regime A bound_width_ci inconsistent with manski_ate_ci_bound")
                     # Top-level duplicated fields must match identification_bounds when both are set
                     if self.extra.get("manski_ate_bound") is not None and ib.get("manski_ate_bound") is not None:
                         t_lo, t_hi = _check_pair(self.extra["manski_ate_bound"], "extra.manski_ate_bound", is_ate=True)
                         i_lo, i_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
-                        if abs(t_lo - i_lo) > 1e-9 or abs(t_hi - i_hi) > 1e-9:
+                        if abs(t_lo - i_lo) > tol_9 or abs(t_hi - i_hi) > tol_9:
                             raise ValueError("extra.manski_ate_bound inconsistent with identification_bounds.manski_ate_bound")
                     for k_dup in ("ate_bound_low", "ate_bound_high"):
                         if self.extra.get(k_dup) is not None and ib.get(k_dup) is not None:
-                            if abs(float(self.extra[k_dup]) - float(ib[k_dup])) > 1e-9:
+                            if abs(float(self.extra[k_dup]) - float(ib[k_dup])) > tol_9:
                                 raise ValueError(f"extra.{k_dup} inconsistent with identification_bounds.{k_dup}")
+                    if is_r9_contract and abstained and regime_v in ("A", "B", "C"):
+                        fm_ab = feas.get("metrics") if isinstance(feas, Mapping) else None
+                        n0_ab = int(fm_ab["n0"]) if isinstance(fm_ab, Mapping) and fm_ab.get("n0") is not None else None
+                        n1_ab = int(fm_ab["n1"]) if isinstance(fm_ab, Mapping) and fm_ab.get("n1") is not None else None
+                        _validate_rmst_arm_bounds(
+                            ib,
+                            regime_v=regime_v,
+                            outcome_type=outcome_type,
+                            h_exact=h_ref,
+                            h_lb=h_ref,
+                            h_ub=h_ref,
+                            h_scale=h_ref,
+                            n0_m=n0_ab,
+                            n1_m=n1_ab,
+                        )
             q_sup = self.extra.get("query_structural_supported")
             if q_sup is not None:
                 if not isinstance(q_sup, (list, tuple)) or len(q_sup) != n_q or not all(isinstance(v, bool) for v in q_sup):
@@ -1548,11 +1476,17 @@ class CausalPrediction:
             # Audit #2a P1-09 / Audit #2b P1-06B / Audit #2c P0-03C + P1-02C: Enforce strict semantic
             # domains, ESS/overlap upper bounds, arm-count authentication, ratio identities, and closed OOF schemas.
             if is_r9_contract:
+                h_ref_sem = (
+                    1.0
+                    if outcome_type == "binary"
+                    else (float(horizon) if (outcome_type == "rmst" and horizon is not None) else None)
+                )
                 _validate_r9_semantic_domains(
                     self.extra,
                     n_ctx=n_ctx,
                     a_ctx=a_ctx,
                     outcome_type=outcome_type,
+                    h_ref=h_ref_sem,
                     strict_v3=True,
                     check_cross_field_rank=True,
                 )
@@ -2155,6 +2089,13 @@ class CausalPrediction:
             pl["identification_bounds"]["fold_arm_tr_support_metrics"] = _normalize_tr_metrics_v3(raw_tr_m)
         else:
             pl["identification_bounds"]["fold_arm_tr_support_metrics"] = None
+        for k_arm_b in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
+            raw_ab = ib_raw.get(k_arm_b) if isinstance(ib_raw, Mapping) else None
+            if raw_ab is not None and not isinstance(raw_ab, (list, tuple)):
+                raise ValueError(
+                    f"r9_pred_digest_v3 {k_arm_b} expected list/tuple or None, got {type(raw_ab).__name__}"
+                )
+            pl["identification_bounds"][k_arm_b] = None if raw_ab is None else list(raw_ab)
         return pl
 
     def digest(
@@ -2743,12 +2684,497 @@ def _normalize_tr_metrics_v3(raw_tr: Any) -> Any:
     return out
 
 
+def _min_clipped_ipw_ess(n_w: int, r_max: float = 1e4) -> float:
+    """Exact discrete Kantorovich lower bound on Kish ESS for n_w weights in [1.0, r_max]."""
+    if n_w <= 0:
+        return 0.0
+    if n_w == 1:
+        return 1.0
+    r = float(r_max)
+    x_star = float(n_w) / (r + 1.0)
+    cand_k = {
+        1,
+        n_w - 1,
+        max(1, min(n_w - 1, int(math.floor(x_star)))),
+        max(1, min(n_w - 1, int(math.ceil(x_star)))),
+    }
+    best = float(n_w)
+    for k in cand_k:
+        num = float(k) * r + float(n_w - k)
+        den = float(k) * r * r + float(n_w - k)
+        val = (num * num) / den
+        if val < best:
+            best = val
+    return best
+
+
+def _max_clipped_ipw_share(n_w: int, r_max: float = 1e4) -> float:
+    """Exact upper bound on normalized maximum weight share for n_w weights in [1.0, r_max]."""
+    if n_w <= 1:
+        return 1.0
+    r = float(r_max)
+    return r / (r + float(n_w - 1))
+
+
+def _validate_fold_tr_support_metrics(
+    f_tr_metrics: Any,
+    *,
+    f_demoted: Sequence[Sequence[bool]],
+    f_counts: Sequence[Sequence[int]] | None,
+    cfolds: Sequence[int] | None,
+    regime_tr: str | None,
+    outcome_type: str | None,
+    is_r9_contract: bool,
+    h_ref: float | None,
+    h_ub: float | None,
+    h_scale: float,
+    a_ctx: np.ndarray | Sequence[int] | None = None,
+) -> None:
+    """Shared fold_arm_tr_support_metrics validator (100% parity between validate() and strict v3)."""
+    if not isinstance(f_tr_metrics, (list, tuple)) or len(f_tr_metrics) != len(f_demoted):
+        raise ValueError("fold_arm_tr_support_metrics length mismatch with fold_demoted_arms")
+    req_tr_k_v2 = {
+        "n_sup_tr",
+        "ess_rb_tr",
+        "f_ext_tr",
+        "km_g_h_tr",
+        "has_residual_wall_tr",
+        "global_arm_failed_tr",
+        "n_unsup_arm_tr",
+        "ess_unsup_tr",
+        "t_pool_tr",
+        "min_elig_t_raw_tr",
+        "t_fb_tr",
+        "min_t_max_tr",
+        "all_full_demoted_tr",
+        "case_ua_eligible_tr",
+    }
+    req_tr_k_v3 = req_tr_k_v2 | {"has_censoring_tr", "n_at_risk_h_tr"}
+    uniq_f_tr = sorted(set(cfolds)) if cfolds is not None else list(range(len(f_demoted)))
+    n_ib = len(cfolds) if cfolds is not None else None
+    cf_arr = np.asarray(cfolds, dtype=np.int64) if cfolds is not None else None
+    a_arr = (
+        np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+        if (a_ctx is not None and n_ib is not None and len(a_ctx) == n_ib)
+        else None
+    )
+    tol_12 = 1e-12 * max(float(h_scale), 1e-300)
+    h_lim = h_ref if h_ref is not None else h_ub
+
+    for idx_f, pair_m in enumerate(f_tr_metrics):
+        if not isinstance(pair_m, (list, tuple)) or len(pair_m) != 2:
+            raise ValueError("fold_arm_tr_support_metrics entries must be [dict, dict]")
+        n_fk_rows = (
+            int(np.sum(cf_arr == uniq_f_tr[idx_f]))
+            if (cf_arr is not None and idx_f < len(uniq_f_tr))
+            else None
+        )
+        n_tr_k = (n_ib - n_fk_rows) if (n_ib is not None and n_fk_rows is not None) else None
+        for arm_i in (0, 1):
+            md = pair_m[arm_i]
+            if not isinstance(md, Mapping):
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must be mapping"
+                )
+            md_keys = set(md.keys())
+            is_rmst_tr = bool(
+                outcome_type == "rmst"
+                or regime_tr == "C"
+                or (md.get("km_g_h_tr") is not None)
+            )
+            if is_rmst_tr and is_r9_contract:
+                if md_keys != req_tr_k_v3:
+                    raise ValueError(
+                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 16 keys "
+                        "(including has_censoring_tr and n_at_risk_h_tr)"
+                    )
+            elif md_keys not in (req_tr_k_v2, req_tr_k_v3):
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 14 (v2) or 16 (v3) keys"
+                )
+            raw_n_sup = md["n_sup_tr"]
+            raw_n_unsup = md["n_unsup_arm_tr"]
+            raw_ess_rb = md["ess_rb_tr"]
+            raw_f_ext = md["f_ext_tr"]
+            if isinstance(raw_n_sup, (bool, np.bool_)) or not isinstance(raw_n_sup, (int, np.integer)):
+                raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_sup_tr must be int")
+            if isinstance(raw_n_unsup, (bool, np.bool_)) or not isinstance(raw_n_unsup, (int, np.integer)):
+                raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_unsup_arm_tr must be int")
+            if isinstance(raw_ess_rb, (bool, np.bool_)) or not isinstance(raw_ess_rb, (int, float, np.integer, np.floating)):
+                raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_rb_tr must be float")
+            if isinstance(raw_f_ext, (bool, np.bool_)) or not isinstance(raw_f_ext, (int, float, np.integer, np.floating)):
+                raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].f_ext_tr must be float")
+            n_sup_v = int(raw_n_sup)
+            n_unsup_v = int(raw_n_unsup)
+            ess_rb_v = float(raw_ess_rb)
+            f_ext_v = float(raw_f_ext)
+            if (not math.isfinite(ess_rb_v)) or ess_rb_v < 0.0:
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_rb_tr must be finite >= 0, got {ess_rb_v}"
+                )
+            if (not math.isfinite(f_ext_v)) or f_ext_v < -1e-9 or f_ext_v > 1.0 + 1e-9:
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].f_ext_tr out of [0, 1]: {f_ext_v}"
+                )
+            if n_sup_v < 0 or n_unsup_v < 0:
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] counts must be >= 0 "
+                    f"(n_sup_tr={n_sup_v}, n_unsup_arm_tr={n_unsup_v})"
+                )
+            if n_tr_k is not None:
+                if n_sup_v > n_tr_k:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_sup_tr={n_sup_v} exceeds n_tr={n_tr_k}"
+                    )
+                if n_unsup_v > n_tr_k:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_unsup_arm_tr={n_unsup_v} exceeds n_tr={n_tr_k}"
+                    )
+            n_tr_arm_k = (
+                int(np.sum((cf_arr != uniq_f_tr[idx_f]) & (a_arr == arm_i)))
+                if (a_arr is not None and cf_arr is not None and idx_f < len(uniq_f_tr))
+                else None
+            )
+            if n_tr_arm_k is not None:
+                if n_sup_v > n_tr_arm_k:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_sup_tr={n_sup_v} exceeds arm training count {n_tr_arm_k}"
+                    )
+                if n_unsup_v > n_tr_arm_k:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_unsup_arm_tr={n_unsup_v} exceeds arm training count {n_tr_arm_k}"
+                    )
+            for b_k in ("has_residual_wall_tr", "global_arm_failed_tr", "all_full_demoted_tr", "case_ua_eligible_tr"):
+                if not isinstance(md[b_k], bool):
+                    raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].{b_k} must be bool")
+
+            km_v = md["km_g_h_tr"]
+            rmst_ok_v = True
+            if is_rmst_tr:
+                if km_v is None or isinstance(km_v, bool) or (not math.isfinite(float(km_v))) or float(km_v) < -1e-12 or float(km_v) > 1.0 + 1e-12:
+                    raise ValueError(
+                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].km_g_h_tr invalid: {km_v!r}"
+                    )
+                if md_keys == req_tr_k_v3:
+                    has_c_v = md["has_censoring_tr"]
+                    n_rk_v = md["n_at_risk_h_tr"]
+                    if not isinstance(has_c_v, bool):
+                        raise ValueError(
+                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].has_censoring_tr must be bool"
+                        )
+                    if isinstance(n_rk_v, bool) or not isinstance(n_rk_v, int) or n_rk_v < 0 or n_rk_v > max(n_sup_v, 0):
+                        raise ValueError(
+                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_at_risk_h_tr invalid: {n_rk_v!r} (n_sup_tr={n_sup_v})"
+                        )
+                    if (not has_c_v) and abs(float(km_v) - 1.0) > 1e-12:
+                        raise ValueError(
+                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] has_censoring_tr=False requires km_g_h_tr == 1.0"
+                        )
+                    rmst_ok_v = bool((not has_c_v) or (float(km_v) >= 0.05 and int(n_rk_v) >= 5))
+                else:
+                    rmst_ok_v = bool(float(km_v) >= 0.05)
+
+            local_ok = bool(
+                n_sup_v >= 10
+                and ess_rb_v >= 0.35
+                and (float(n_sup_v) * ess_rb_v) >= 8.0
+                and f_ext_v < 0.05
+                and (not bool(md["has_residual_wall_tr"]))
+                and rmst_ok_v
+            )
+            exp_dem = bool(not local_ok)
+            if bool(f_demoted[idx_f][arm_i]) != exp_dem:
+                raise ValueError(
+                    f"fold_demoted_arms[{idx_f}][{arm_i}]={f_demoted[idx_f][arm_i]} != "
+                    f"(not local_ok)={exp_dem}"
+                )
+            if exp_dem and f_counts is not None and int(f_counts[idx_f][arm_i]) != 0:
+                raise ValueError(
+                    f"fold_demoted_arms[{idx_f}][{arm_i}]=True requires supported count == 0"
+                )
+
+            # Audit #2e P1-01D: Exact producer bounds on fold counts and ess_rb_tr (demoted vs non-demoted!)
+            if n_tr_k is not None:
+                if not exp_dem:
+                    if n_sup_v + n_unsup_v > n_tr_k:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] non-demoted "
+                            f"n_sup_tr+n_unsup_arm_tr={n_sup_v + n_unsup_v} > n_tr={n_tr_k}"
+                        )
+                    if n_tr_arm_k is not None and (n_sup_v + n_unsup_v) != n_tr_arm_k:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] non-demoted "
+                            f"n_sup_tr+n_unsup_arm_tr={n_sup_v + n_unsup_v} != n_tr_arm={n_tr_arm_k}"
+                        )
+                else:
+                    if n_sup_v > n_unsup_v:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] demoted "
+                            f"n_sup_tr={n_sup_v} > n_unsup_arm_tr={n_unsup_v}"
+                        )
+                    if n_tr_arm_k is not None and n_unsup_v != n_tr_arm_k:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] demoted "
+                            f"n_unsup_arm_tr={n_unsup_v} != n_tr_arm={n_tr_arm_k}"
+                        )
+                if n_sup_v < 10 or (n_tr_k - n_sup_v) < 5 or n_tr_k < 16:
+                    if ess_rb_v > 1e-12 or abs(f_ext_v - 1.0) > 1e-12 or not bool(md["has_residual_wall_tr"]):
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] ineligible training support "
+                            f"(n_sup_tr={n_sup_v}, n_tr={n_tr_k}) requires ess_rb_tr==0, f_ext_tr==1, has_residual_wall_tr==True"
+                        )
+                else:
+                    s_max_tr = (n_tr_k - n_unsup_v) if (not exp_dem) else n_tr_k
+                    ess_rb_ub = (float(s_max_tr) * (1.0 - 1e-4)) / float(n_sup_v)
+                    if ess_rb_v > ess_rb_ub + 1e-6:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_rb_tr={ess_rb_v} "
+                            f"exceeds producer upper bound {ess_rb_ub:.6f}"
+                        )
+
+            ess_u_v = md["ess_unsup_tr"]
+            if ess_u_v is not None:
+                if isinstance(ess_u_v, (bool, np.bool_)) or not isinstance(ess_u_v, (int, float, np.integer, np.floating)):
+                    raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_unsup_tr must be float")
+                ess_u_f = float(ess_u_v)
+                if (not math.isfinite(ess_u_f)) or ess_u_f < 0.0:
+                    raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_unsup_tr must be finite >= 0")
+                if ess_u_f != 0.0 and ess_u_f < 1.0 - 1e-6:
+                    raise ValueError(f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_unsup_tr={ess_u_f} violates Kish ESS >= 1")
+                if ess_u_f > float(n_unsup_v) + 1e-6:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_unsup_tr={ess_u_f} exceeds n_unsup_arm_tr={n_unsup_v}"
+                    )
+
+            # M1j P1-D09 Stage-1 global-demotion precedence
+            if exp_dem:
+                if (
+                    bool(md["case_ua_eligible_tr"])
+                    or bool(md["all_full_demoted_tr"])
+                    or md["t_pool_tr"] is not None
+                    or md["min_elig_t_raw_tr"] is not None
+                    or md["t_fb_tr"] is not None
+                    or md["min_t_max_tr"] is not None
+                ):
+                    raise ValueError(
+                        f"fold_demoted_arms[{idx_f}][{arm_i}]=True takes precedence over Case U-A"
+                    )
+            exp_ua = bool(
+                regime_tr == "C"
+                and (not exp_dem)
+                and n_unsup_v >= 10
+                and ess_u_v is not None
+                and float(ess_u_v) >= 8.0
+            )
+            if bool(md["case_ua_eligible_tr"]) != exp_ua:
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].case_ua_eligible_tr="
+                    f"{md['case_ua_eligible_tr']} != {exp_ua}"
+                )
+            min_t_v = md["min_t_max_tr"]
+            if not exp_ua:
+                if (
+                    bool(md["all_full_demoted_tr"])
+                    or md["t_pool_tr"] is not None
+                    or md["min_elig_t_raw_tr"] is not None
+                    or md["t_fb_tr"] is not None
+                    or min_t_v is not None
+                ):
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] case_ua_eligible_tr=False forbids Case U-A horizons"
+                    )
+            else:
+                t_p_v = md["t_pool_tr"]
+                t_m_v = md["min_elig_t_raw_tr"]
+                t_f_v = md["t_fb_tr"]
+                if t_p_v is None or t_f_v is None or min_t_v is None:
+                    raise ValueError("case_ua_eligible_tr=True requires non-None t_pool_tr, t_fb_tr, min_t_max_tr")
+                for h_nm, h_val in (("t_pool_tr", t_p_v), ("t_fb_tr", t_f_v), ("min_t_max_tr", min_t_v)):
+                    hf_v = float(h_val)
+                    if (not math.isfinite(hf_v)) or hf_v < -tol_12 or (h_lim is not None and hf_v > float(h_lim) + tol_12):
+                        raise ValueError(f"Invalid Case U-A {h_nm}={hf_v} outside [0, {h_lim}]")
+                if t_m_v is not None:
+                    tm_f = float(t_m_v)
+                    if (not math.isfinite(tm_f)) or tm_f < -tol_12 or (h_lim is not None and tm_f > float(h_lim) + tol_12):
+                        raise ValueError(f"Invalid Case U-A min_elig_t_raw_tr={tm_f} outside [0, {h_lim}]")
+                exp_tfb = float(t_p_v) if t_m_v is None else min(float(t_p_v), float(t_m_v))
+                if abs(float(t_f_v) - exp_tfb) > tol_12:
+                    raise ValueError(
+                        f"t_fb_tr={t_f_v} != min(t_pool_tr={t_p_v}, min_elig_t_raw_tr={t_m_v})={exp_tfb}"
+                    )
+                if h_ref is not None:
+                    exp_all_full = bool(float(min_t_v) >= float(h_ref))
+                    if bool(md["all_full_demoted_tr"]) != exp_all_full:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].all_full_demoted_tr="
+                            f"{md['all_full_demoted_tr']} != {exp_all_full}"
+                        )
+                if bool(md["all_full_demoted_tr"]) and f_counts is not None and n_fk_rows is not None:
+                    if int(f_counts[idx_f][arm_i]) != n_fk_rows:
+                        raise ValueError(
+                            f"all_full_demoted_tr=True requires fold_arm_supported_counts[{idx_f}][{arm_i}]"
+                            f"== {n_fk_rows}, got {f_counts[idx_f][arm_i]}"
+                        )
+
+
+def _validate_rmst_arm_bounds(
+    ib: Mapping[str, Any],
+    *,
+    regime_v: str,
+    outcome_type: str | None,
+    h_exact: float | None,
+    h_lb: float,
+    h_ub: float,
+    h_scale: float,
+    n0_m: int | None = None,
+    n1_m: int | None = None,
+) -> None:
+    """Authenticate the 4 RMST arm-bound fields across validate() and strict v3 (Audit #2e P1-01D)."""
+    arm_keys = ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound")
+    present = [ib.get(k) is not None for k in arm_keys]
+    if any(present) and not all(present):
+        raise ValueError(
+            "identification_bounds.{rmst0_bound,rmst1_bound,manski_rmst0_bound,manski_rmst1_bound} "
+            "must be all present or all None"
+        )
+    f_tr_m = ib.get("fold_arm_tr_support_metrics")
+    has_km_tr = bool(
+        isinstance(f_tr_m, (list, tuple))
+        and any(
+            isinstance(pair, (list, tuple))
+            and any(isinstance(md, Mapping) and md.get("km_g_h_tr") is not None for md in pair)
+            for pair in f_tr_m
+        )
+    )
+    must_have = bool(outcome_type == "rmst" or regime_v == "C" or has_km_tr)
+    if must_have and not all(present):
+        raise ValueError(
+            "RMST identification_bounds unconditionally requires rmst0_bound, rmst1_bound, "
+            "manski_rmst0_bound, and manski_rmst1_bound non-None"
+        )
+    if not all(present):
+        return
+    if outcome_type == "binary":
+        raise ValueError("Binary outcome must not emit RMST arm bounds")
+
+    tol_9 = 1e-9 * max(float(h_scale), 1e-300)
+    tol_12 = 1e-12 * max(float(h_scale), 1e-300)
+    parsed: dict[str, tuple[float, float]] = {}
+    for k in arm_keys:
+        v = ib[k]
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f"identification_bounds.{k} must be a 2-element [lo, hi] bound")
+        lo_v, hi_v = float(v[0]), float(v[1])
+        if not (math.isfinite(lo_v) and math.isfinite(hi_v)):
+            raise ValueError(f"identification_bounds.{k} must be finite")
+        if lo_v < -tol_9 or lo_v > hi_v + tol_12:
+            raise ValueError(f"identification_bounds.{k} invalid ordering/sign: [{lo_v}, {hi_v}]")
+        if h_exact is not None and hi_v > float(h_exact) * (1.0 + 1e-6):
+            raise ValueError(f"identification_bounds.{k} exceeds horizon {h_exact}: [{lo_v}, {hi_v}]")
+        elif hi_v > float(h_ub) * (1.0 + 1e-6) + tol_9:
+            raise ValueError(f"identification_bounds.{k} exceeds physical horizon bound: [{lo_v}, {hi_v}]")
+        parsed[k] = (lo_v, hi_v)
+
+    r0_l, r0_h = parsed["rmst0_bound"]
+    r1_l, r1_h = parsed["rmst1_bound"]
+    mr0_l, mr0_h = parsed["manski_rmst0_bound"]
+    mr1_l, mr1_h = parsed["manski_rmst1_bound"]
+
+    # 1. Manski ATE vs Manski per-arm identity
+    mb_v = ib.get("manski_ate_bound")
+    if mb_v is not None:
+        m_lo, m_hi = float(mb_v[0]), float(mb_v[1])
+        exp_m_lo = mr1_l - mr0_h
+        exp_m_hi = mr1_h - mr0_l
+        degen_m = bool(
+            (n0_m is not None and n1_m is not None and min(n0_m, n1_m) < 1)
+            or (exp_m_hi <= exp_m_lo + 1e-12 * h_scale)
+        )
+        if not degen_m:
+            if abs(m_lo - exp_m_lo) > tol_9 or abs(m_hi - exp_m_hi) > tol_9:
+                raise ValueError(
+                    f"identification_bounds.manski_ate_bound={mb_v} inconsistent with "
+                    f"manski_rmst1_bound - manski_rmst0_bound = [{exp_m_lo}, {exp_m_hi}]"
+                )
+        else:
+            matches_diff = abs(m_lo - exp_m_lo) <= tol_9 and abs(m_hi - exp_m_hi) <= tol_9
+            matches_sym = abs(m_lo + m_hi) <= tol_9 and m_hi > 0.0
+            if not (matches_diff or matches_sym):
+                raise ValueError("Degenerate manski_ate_bound inconsistent with manski_rmst0/1_bound")
+
+    # 2. Branch-exact authentication of rmst0_bound & rmst1_bound (stratified_bounds.py:1945-2003)
+    cb_v = bool(ib.get("crossover_fallback", False))
+    db_v = bool(ib.get("degenerate_fallback", False))
+    if regime_v == "A":
+        if abs(r0_l - mr0_l) > tol_9 or abs(r0_h - mr0_h) > tol_9:
+            raise ValueError("Regime A rmst0_bound != manski_rmst0_bound")
+        if abs(r1_l - mr1_l) > tol_9 or abs(r1_h - mr1_h) > tol_9:
+            raise ValueError("Regime A rmst1_bound != manski_rmst1_bound")
+    elif db_v:
+        m0_ok = abs(r0_l - mr0_l) <= tol_9 and abs(r0_h - mr0_h) <= tol_9
+        m1_ok = abs(r1_l - mr1_l) <= tol_9 and abs(r1_h - mr1_h) <= tol_9
+        f0_ok = abs(r0_l) <= tol_9 and (
+            abs(r0_h - float(h_exact)) <= tol_9 if h_exact is not None else (h_lb - tol_9 <= r0_h <= h_ub + tol_9)
+        )
+        f1_ok = abs(r1_l) <= tol_9 and (
+            abs(r1_h - float(h_exact)) <= tol_9 if h_exact is not None else (h_lb - tol_9 <= r1_h <= h_ub + tol_9)
+        )
+        if not ((m0_ok and m1_ok) or (f0_ok and f1_ok)):
+            raise ValueError("degenerate_fallback=True requires rmst0/1_bound == manski_rmst0/1_bound (or [0, H])")
+    elif not cb_v:
+        pf0 = ib.get("pre_fallback_arm0_bound")
+        pf1 = ib.get("pre_fallback_arm1_bound")
+        if pf0 is not None and (abs(r0_l - float(pf0[0])) > tol_9 or abs(r0_h - float(pf0[1])) > tol_9):
+            raise ValueError(
+                f"No-fallback rmst0_bound={[r0_l, r0_h]} != pre_fallback_arm0_bound={pf0}"
+            )
+        if pf1 is not None and (abs(r1_l - float(pf1[0])) > tol_9 or abs(r1_h - float(pf1[1])) > tol_9):
+            raise ValueError(
+                f"No-fallback rmst1_bound={[r1_l, r1_h]} != pre_fallback_arm1_bound={pf1}"
+            )
+    else:
+        # Regime C Tier-1 crossover_fallback=True, degenerate_fallback=False
+        for arm_lbl, r_lo, r_hi, mr_lo, mr_hi, kl_u, kh_u in (
+            ("rmst0_bound", r0_l, r0_h, mr0_l, mr0_h, "ctx_tier1_ub_arm0_score_lo", "ctx_tier1_ub_arm0_score_hi"),
+            ("rmst1_bound", r1_l, r1_h, mr1_l, mr1_h, "ctx_tier1_ub_arm1_score_lo", "ctx_tier1_ub_arm1_score_hi"),
+        ):
+            ul_raw = ib.get(kl_u)
+            uh_raw = ib.get(kh_u)
+            if ul_raw is None or uh_raw is None:
+                continue
+            m_ul = float(np.mean(np.asarray(ul_raw, dtype=np.float64)))
+            m_uh = float(np.mean(np.asarray(uh_raw, dtype=np.float64)))
+            if h_exact is not None:
+                c_ul = float(np.clip(m_ul, 0.0, float(h_exact)))
+                c_uh = float(np.clip(m_uh, 0.0, float(h_exact)))
+                if c_ul > c_uh:
+                    c_ul, c_uh = mr_lo, mr_hi
+                if abs(r_lo - c_ul) > tol_9 or abs(r_hi - c_uh) > tol_9:
+                    raise ValueError(
+                        f"Tier-1 {arm_lbl}={[r_lo, r_hi]} != reconstructed [{c_ul}, {c_uh}]"
+                    )
+            else:
+                if m_ul > m_uh + tol_12:
+                    if abs(r_lo - mr_lo) > tol_9 or abs(r_hi - mr_hi) > tol_9:
+                        raise ValueError(f"Tier-1 inverted {arm_lbl} != manski_{arm_lbl}")
+                else:
+                    for mv_u, rv_u in ((m_ul, r_lo), (m_uh, r_hi)):
+                        if abs(mv_u - rv_u) > tol_9:
+                            at_0 = rv_u <= tol_9 and mv_u < 0.0
+                            at_h = mv_u > rv_u + tol_9 and (h_lb - tol_9 <= rv_u <= h_ub + tol_9)
+                            if not (at_0 or at_h):
+                                raise ValueError(
+                                    f"Tier-1 {arm_lbl} endpoint {rv_u} inconsistent with mean({kl_u}/{kh_u})={mv_u}"
+                                )
+
+
 def _validate_r9_semantic_domains(
     ex: Mapping[str, Any],
     *,
     n_ctx: int | None = None,
     a_ctx: np.ndarray | Sequence[int] | None = None,
     outcome_type: str | None = None,
+    h_ref: float | None = None,
     strict_v3: bool = False,
     check_cross_field_rank: bool = False,
 ) -> None:
@@ -2910,10 +3336,17 @@ def _validate_r9_semantic_domains(
                         )
                 if ess_v is not None:
                     ef = float(ess_v)
-                    if 1e-9 < ef < 1.0 - 1e-6:
+                    if ef != 0.0 and ef < 1.0 - 1e-6:
                         raise ValueError(
                             f"feasibility.metrics.{ess_k}={ef} violates positive Kish ESS >= 1.0 lower bound"
                         )
+                    if n_a > 0:
+                        ess_k_min = _min_clipped_ipw_ess(n_a, 1e4)
+                        if ef < ess_k_min - 1e-9:
+                            raise ValueError(
+                                f"feasibility.metrics.{ess_k}={ef} below clipped-IPW Kantorovich lower bound "
+                                f"{ess_k_min:.6f} for n{arm_idx}={n_a}"
+                            )
                     cap_a = 1e-9 if n_a == 0 else float(n_a) + 1e-6
                     if ef > cap_a:
                         raise ValueError(f"feasibility.metrics.{ess_k}={ef} exceeds n{arm_idx}={n_a}")
@@ -2925,7 +3358,13 @@ def _validate_r9_semantic_domains(
                             )
                     if lmax_v is not None and n_a > 0:
                         lm = float(lmax_v)
-                        if ef > 1e-9:
+                        m_k_max = _max_clipped_ipw_share(n_a, 1e4)
+                        if lm > m_k_max + 1e-9:
+                            raise ValueError(
+                                f"feasibility.metrics.{lmax_k}={lm} exceeds clipped-IPW upper bound "
+                                f"{m_k_max:.6f} for n{arm_idx}={n_a}"
+                            )
+                        if ef > 0.0:
                             if lm < (1.0 / float(n_a)) - 1e-6:
                                 raise ValueError(
                                     f"feasibility.metrics.{lmax_k}={lm} < 1/n{arm_idx}={1.0 / float(n_a)}"
@@ -2965,10 +3404,17 @@ def _validate_r9_semantic_domains(
                 n_loo = n_a if n_a <= 2 else (n_a - 1)
                 if loo_v is not None:
                     lf = float(loo_v)
-                    if 1e-9 < lf < 1.0 - 1e-6:
+                    if lf != 0.0 and lf < 1.0 - 1e-6:
                         raise ValueError(
                             f"feasibility.metrics.{loo_k}={lf} violates positive Kish ESS >= 1.0 lower bound"
                         )
+                    if n_loo > 0:
+                        loo_k_min = _min_clipped_ipw_ess(n_loo, 1e4)
+                        if lf < loo_k_min - 1e-9:
+                            raise ValueError(
+                                f"feasibility.metrics.{loo_k}={lf} below clipped-IPW Kantorovich lower bound "
+                                f"{loo_k_min:.6f} for n_loo={n_loo}"
+                            )
                     cap_loo = 1e-9 if n_loo == 0 else float(n_loo) + 1e-6
                     if lf > cap_loo:
                         raise ValueError(
@@ -2982,7 +3428,7 @@ def _validate_r9_semantic_domains(
                             )
                 if rmst_v is not None:
                     rf_m = float(rmst_v)
-                    if 1e-9 < rf_m < 1.0 - 1e-6:
+                    if rf_m != 0.0 and rf_m < 1.0 - 1e-6:
                         raise ValueError(
                             f"feasibility.metrics.{rmst_k}={rf_m} violates positive Kish ESS >= 1.0 lower bound"
                         )
@@ -2999,7 +3445,13 @@ def _validate_r9_semantic_domains(
                         f"feasibility.metrics.n_eff_cate_overlap={ne_f} exceeds admissible upper bound {cap_ne}"
                     )
 
-            # Effective rank and p_eff_over_n_min bounds & exact ratio identity (enforced on BOTH validate & strict v3)
+            # Effective rank (>= 1 when nonzero for PSD spectrum) and p_eff_over_n_min bounds & exact ratio identity
+            if fm.get("effective_rank") is not None:
+                rk_chk = float(fm["effective_rank"])
+                if rk_chk != 0.0 and rk_chk < 1.0 - 1e-6:
+                    raise ValueError(
+                        f"feasibility.metrics.effective_rank={rk_chk} violates nonzero PSD effective rank >= 1.0"
+                    )
             if n_c_m is not None and fm.get("d_manual_varying") is not None and fm.get("effective_rank") is not None:
                 dv_m = int(fm["d_manual_varying"])
                 max_rk = float(min(max(n_c_m - 1, 0), dv_m)) if n_c_m > 0 else 0.0
@@ -3022,7 +3474,7 @@ def _validate_r9_semantic_domains(
                                 f"feasibility.metrics.p_eff_over_n_min={pf_f} != effective_rank/max(min(n0,n1),1)={exp_pf}"
                             )
 
-    # 3. Top-level nonnegative / finite / bounded diagnostic scalars + ESS support & >= 1.0 bounds
+    # 3. Top-level nonnegative / finite / bounded diagnostic scalars + ESS support & >= 1.0 / Kantorovich bounds
     for d_nn in (
         "balance_max_smd",
         "riesz_ess_arm0",
@@ -3038,17 +3490,26 @@ def _validate_r9_semantic_domains(
             fv = float(vv)
             if (not math.isfinite(fv)) or fv < 0.0:
                 raise ValueError(f"extra.{d_nn} must be finite >= 0, got {fv!r}")
-            if d_nn in ("riesz_ess_arm0", "riesz_ess_arm1", "nu_ipw") and (1e-9 < fv < 1.0 - 1e-6):
+            if d_nn in ("riesz_ess_arm0", "riesz_ess_arm1", "nu_ipw") and (fv != 0.0 and fv < 1.0 - 1e-6):
                 raise ValueError(f"extra.{d_nn}={fv} violates positive Kish ESS >= 1.0 lower bound")
     if n0_m is not None and ex.get("riesz_ess_arm0") is not None:
-        if float(ex["riesz_ess_arm0"]) > (1e-9 if n0_m == 0 else float(n0_m) + 1e-6):
-            raise ValueError(f"extra.riesz_ess_arm0={float(ex['riesz_ess_arm0'])} exceeds n0={n0_m}")
+        r0_f = float(ex["riesz_ess_arm0"])
+        if r0_f > (1e-9 if n0_m == 0 else float(n0_m) + 1e-6):
+            raise ValueError(f"extra.riesz_ess_arm0={r0_f} exceeds n0={n0_m}")
+        if n0_m > 0 and r0_f < _min_clipped_ipw_ess(n0_m, 1e4) - 1e-9:
+            raise ValueError(f"extra.riesz_ess_arm0={r0_f} below clipped-weight Kantorovich lower bound for n0={n0_m}")
     if n1_m is not None and ex.get("riesz_ess_arm1") is not None:
-        if float(ex["riesz_ess_arm1"]) > (1e-9 if n1_m == 0 else float(n1_m) + 1e-6):
-            raise ValueError(f"extra.riesz_ess_arm1={float(ex['riesz_ess_arm1'])} exceeds n1={n1_m}")
+        r1_f = float(ex["riesz_ess_arm1"])
+        if r1_f > (1e-9 if n1_m == 0 else float(n1_m) + 1e-6):
+            raise ValueError(f"extra.riesz_ess_arm1={r1_f} exceeds n1={n1_m}")
+        if n1_m > 0 and r1_f < _min_clipped_ipw_ess(n1_m, 1e4) - 1e-9:
+            raise ValueError(f"extra.riesz_ess_arm1={r1_f} below clipped-weight Kantorovich lower bound for n1={n1_m}")
     if n_c_m is not None and ex.get("nu_ipw") is not None:
-        if float(ex["nu_ipw"]) > (1e-9 if n_c_m == 0 else float(n_c_m) + 1e-6):
-            raise ValueError(f"extra.nu_ipw={float(ex['nu_ipw'])} exceeds n_ctx={n_c_m}")
+        nu_f = float(ex["nu_ipw"])
+        if nu_f > (1e-9 if n_c_m == 0 else float(n_c_m) + 1e-6):
+            raise ValueError(f"extra.nu_ipw={nu_f} exceeds n_ctx={n_c_m}")
+        if n_c_m > 0 and nu_f < _min_clipped_ipw_ess(n_c_m, 1e4) - 1e-9:
+            raise ValueError(f"extra.nu_ipw={nu_f} below clipped-weight Kantorovich lower bound for n_ctx={n_c_m}")
     if n_c_m is not None and ex.get("ess_ate_harmonic_diag") is not None:
         if float(ex["ess_ate_harmonic_diag"]) > (1e-9 if n_c_m == 0 else float(n_c_m) + 1e-6):
             raise ValueError(
@@ -3091,10 +3552,15 @@ def _validate_r9_semantic_domains(
             if (not math.isfinite(float(bv))) or float(bv) < 0.0:
                 raise ValueError(f"oof_selection.krogh_vedelsby_bag_amb_unit must be finite >= 0, got {bv!r}")
 
-    # 5. Audit #2c P0-03C / Audit #2d P1-01D: Enforce COMPLETE structural evidence presence AND
-    # internal arithmetic self-consistency on abstained R9 predictions in strict v3 & validate().
+    # 5. Audit #2c P0-03C / Audit #2d-2e P1-01D & P1-01E: Enforce COMPLETE structural evidence
+    # presence, scale-invariant tolerances, physical horizon bounds, and 100% validate() <-> strict v3 parity.
     if strict_v3 and bool(ex.get("abstained", False)):
         ib_raw = ex.get("identification_bounds")
+        if not isinstance(ib_raw, Mapping):
+            if outcome_type in ("binary", "rmst") or any(
+                ex.get(ak) is not None for ak in ("ate_bound_low", "ate_bound_high", "manski_ate_bound")
+            ):
+                raise ValueError("Abstained R9 bounded prediction requires non-None identification_bounds mapping")
         if isinstance(ib_raw, Mapping):
             reg_v = ib_raw.get("regime")
             has_any_bounded = any(
@@ -3105,6 +3571,10 @@ def _validate_r9_semantic_domains(
                     "stratified_ate_bound",
                     "stratified_ate_ci_bound",
                     "identified_set_ci_bound",
+                    "rmst0_bound",
+                    "rmst1_bound",
+                    "manski_rmst0_bound",
+                    "manski_rmst1_bound",
                     "ate_bound_low",
                     "ate_bound_high",
                     "bound_width_manski",
@@ -3183,6 +3653,11 @@ def _validate_r9_semantic_domains(
                     c1_exp = int(np.sum(m1_arr[f_mask]))
                     if int(fc_v[fi_u][0]) != c0_exp or int(fc_v[fi_u][1]) != c1_exp:
                         raise ValueError("fold_arm_supported_counts inconsistent with ctx_supported_mask_arm0/1 & ctx_fold_ids")
+                    for arm_fd in (0, 1):
+                        if bool(fd_v[fi_u][arm_fd]) and int(fc_v[fi_u][arm_fd]) != 0:
+                            raise ValueError(
+                                f"fold_demoted_arms[{fi_u}][{arm_fd}]=True requires supported count == 0"
+                            )
                 if not is_bounded_ib:
                     # Unbounded continuous abstention (Regime A or B): all bounded/fallback flags must be False/None
                     if bool(ib_raw.get("crossover_fallback", False)) or bool(ib_raw.get("degenerate_fallback", False)):
@@ -3194,6 +3669,7 @@ def _validate_r9_semantic_domains(
                 for req_bnd in (
                     "manski_ate_bound",
                     "manski_ate_ci_bound",
+                    "identified_set_ci_bound",
                     "ate_bound_low",
                     "ate_bound_high",
                     "bound_width_manski",
@@ -3203,30 +3679,121 @@ def _validate_r9_semantic_domains(
                         raise ValueError(
                             f"Abstained bounded Regime {reg_v} unconditionally requires identification_bounds.{req_bnd} non-None"
                         )
-                # Manski bound & width arithmetic
+                # Manski & identified-set CI parsing
                 mb_v = ib_raw["manski_ate_bound"]
                 mci_v = ib_raw["manski_ate_ci_bound"]
-                if not (isinstance(mb_v, (list, tuple)) and len(mb_v) == 2 and isinstance(mci_v, (list, tuple)) and len(mci_v) == 2):
-                    raise ValueError("manski_ate_bound and manski_ate_ci_bound must be 2-element [lo, hi]")
+                id_v = ib_raw["identified_set_ci_bound"]
+                if not (
+                    isinstance(mb_v, (list, tuple)) and len(mb_v) == 2
+                    and isinstance(mci_v, (list, tuple)) and len(mci_v) == 2
+                    and isinstance(id_v, (list, tuple)) and len(id_v) == 2
+                ):
+                    raise ValueError("manski_ate_bound, manski_ate_ci_bound, and identified_set_ci_bound must be 2-element [lo, hi]")
                 m_lo, m_hi = float(mb_v[0]), float(mb_v[1])
                 mc_lo, mc_hi = float(mci_v[0]), float(mci_v[1])
-                if not (math.isfinite(m_lo) and math.isfinite(m_hi) and math.isfinite(mc_lo) and math.isfinite(mc_hi)):
-                    raise ValueError("manski bounds must be finite")
-                if m_lo > m_hi + 1e-12 or mc_lo > m_lo + 1e-9 or mc_hi < m_hi - 1e-9:
-                    raise ValueError("manski_ate_bound / manski_ate_ci_bound ordering invalid")
+                id_lo, id_hi = float(id_v[0]), float(id_v[1])
+                if not (
+                    math.isfinite(m_lo) and math.isfinite(m_hi)
+                    and math.isfinite(mc_lo) and math.isfinite(mc_hi)
+                    and math.isfinite(id_lo) and math.isfinite(id_hi)
+                ):
+                    raise ValueError("manski / identified_set bounds must be finite")
                 w_m = m_hi - m_lo
-                if abs(float(ib_raw["bound_width_manski"]) - w_m) > 1e-9:
+
+                # Audit #2e P1-01E: Compute scale-invariant physical horizon bounds [h_lb, h_ub] strictly
+                # from bounded physical quantities (0.5*w_m <= H <= w_m; NEVER max(s0h_d), NEVER unhalved w_m,
+                # and ZERO max(1.0, ...) floor so H=1e-14/1e-30 validates cleanly!).
+                phys_vals: list[float] = [
+                    0.5 * max(w_m, 0.0),
+                    abs(m_lo), abs(m_hi),
+                    abs(mc_lo), abs(mc_hi),
+                    0.5 * max(mc_hi - mc_lo, 0.0),
+                    abs(id_lo), abs(id_hi),
+                    0.5 * max(id_hi - id_lo, 0.0),
+                ]
+                for b_ate_k in ("stratified_ate_bound", "stratified_ate_ci_bound", "pre_fallback_ate_bound", "tier1_ub_ate_bound"):
+                    bv_p = ib_raw.get(b_ate_k)
+                    if isinstance(bv_p, (list, tuple)) and len(bv_p) == 2:
+                        b0_f, b1_f = float(bv_p[0]), float(bv_p[1])
+                        if math.isfinite(b0_f) and math.isfinite(b1_f):
+                            phys_vals.extend([abs(b0_f), abs(b1_f), 0.5 * max(b1_f - b0_f, 0.0)])
+                for b_arm_k in (
+                    "pre_fallback_arm0_bound", "pre_fallback_arm1_bound",
+                    "rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound",
+                ):
+                    bv_a = ib_raw.get(b_arm_k)
+                    if isinstance(bv_a, (list, tuple)) and len(bv_a) == 2:
+                        b0_f, b1_f = float(bv_a[0]), float(bv_a[1])
+                        if math.isfinite(b0_f) and math.isfinite(b1_f):
+                            phys_vals.extend([max(b0_f, 0.0), max(b1_f, 0.0)])
+                for tk_p in ("ctx_row_t_max_arm0", "ctx_row_t_max_arm1"):
+                    tv_p = ib_raw.get(tk_p)
+                    if tv_p is not None and len(tv_p) > 0:
+                        t_arr_p = np.asarray(tv_p, dtype=np.float64)
+                        if np.all(np.isfinite(t_arr_p)):
+                            phys_vals.append(max(float(np.max(t_arr_p)), 0.0))
+                h_lb = max(phys_vals) if phys_vals else 0.0
+                if h_ref is not None and math.isfinite(float(h_ref)) and float(h_ref) > 0.0:
+                    h_exact: float | None = float(h_ref)
+                    h_lb_eff = float(h_ref)
+                    h_ub_eff = float(h_ref)
+                else:
+                    h_exact = None
+                    if outcome_type == "binary":
+                        h_exact = 1.0
+                    elif reg_v == "B" and ib_raw.get("rmst0_bound") is None:
+                        f_tr_chk = ib_raw.get("fold_arm_tr_support_metrics")
+                        if isinstance(f_tr_chk, (list, tuple)) and all(
+                            isinstance(pr, (list, tuple))
+                            and all(isinstance(md, Mapping) and md.get("km_g_h_tr") is None for md in pr)
+                            for pr in f_tr_chk
+                        ):
+                            h_exact = 1.0
+                    elif reg_v == "C":
+                        tm_exact_vals: list[float] = []
+                        for tk_e, ck_e, cm_e in (
+                            ("ctx_row_t_max_arm0", "ctx_row_horizon_class_arm0", m0_arr),
+                            ("ctx_row_t_max_arm1", "ctx_row_horizon_class_arm1", m1_arr),
+                        ):
+                            tv_e = ib_raw.get(tk_e)
+                            cv_e = ib_raw.get(ck_e)
+                            if tv_e is not None and cv_e is not None and len(tv_e) == n_ib and len(cv_e) == n_ib:
+                                ta_e = np.asarray(tv_e, dtype=np.float64)
+                                ca_e = np.asarray(cv_e, dtype=np.int64)
+                                c2_m = cm_e | (ca_e == 2)
+                                if np.any(c2_m) and np.all(np.isfinite(ta_e[c2_m])):
+                                    tm_exact_vals.extend(ta_e[c2_m].tolist())
+                        if tm_exact_vals:
+                            h_c2_min = min(tm_exact_vals)
+                            h_c2_max = max(tm_exact_vals)
+                            if h_c2_max > 0.0 and (h_c2_max - h_c2_min) <= 1e-12 * h_c2_max:
+                                h_exact = float(h_c2_max)
+                    if h_exact is not None:
+                        h_lb_eff = h_exact
+                        h_ub_eff = h_exact
+                    else:
+                        h_lb_eff = h_lb
+                        h_ub_eff = max(w_m, h_lb)
+                h_scale_d = h_exact if h_exact is not None else max(h_lb_eff, 1e-300)
+                tol_9 = 1e-9 * h_scale_d
+                tol_12 = 1e-12 * h_scale_d
+
+                if m_lo > m_hi + tol_12 or mc_lo > m_lo + tol_9 or mc_hi < m_hi - tol_9:
+                    raise ValueError("manski_ate_bound / manski_ate_ci_bound ordering invalid")
+                if id_lo > id_hi + tol_12:
+                    raise ValueError("identified_set_ci_bound reversed")
+                if abs(float(ib_raw["bound_width_manski"]) - w_m) > tol_9:
                     raise ValueError("identification_bounds.bound_width_manski != manski_ate_bound[1] - manski_ate_bound[0]")
                 # Top-level alias checks
                 al_lo = float(ib_raw["ate_bound_low"])
                 al_hi = float(ib_raw["ate_bound_high"])
-                if ex.get("ate_bound_low") is not None and abs(float(ex["ate_bound_low"]) - al_lo) > 1e-9:
+                if ex.get("ate_bound_low") is not None and abs(float(ex["ate_bound_low"]) - al_lo) > tol_9:
                     raise ValueError("extra.ate_bound_low != identification_bounds.ate_bound_low")
-                if ex.get("ate_bound_high") is not None and abs(float(ex["ate_bound_high"]) - al_hi) > 1e-9:
+                if ex.get("ate_bound_high") is not None and abs(float(ex["ate_bound_high"]) - al_hi) > tol_9:
                     raise ValueError("extra.ate_bound_high != identification_bounds.ate_bound_high")
                 if ex.get("manski_ate_bound") is not None:
                     ex_mb = ex["manski_ate_bound"]
-                    if abs(float(ex_mb[0]) - m_lo) > 1e-9 or abs(float(ex_mb[1]) - m_hi) > 1e-9:
+                    if abs(float(ex_mb[0]) - m_lo) > tol_9 or abs(float(ex_mb[1]) - m_hi) > tol_9:
                         raise ValueError("extra.manski_ate_bound != identification_bounds.manski_ate_bound")
 
                 if reg_v == "A":
@@ -3236,9 +3803,11 @@ def _validate_r9_semantic_domains(
                         raise ValueError("Regime A requires fold_demoted_arms all [True, True]")
                     if bool(ib_raw.get("crossover_fallback", False)) or bool(ib_raw.get("degenerate_fallback", False)):
                         raise ValueError("Regime A requires crossover_fallback=False and degenerate_fallback=False")
-                    if abs(al_lo - m_lo) > 1e-9 or abs(al_hi - m_hi) > 1e-9:
+                    if id_lo > m_lo + tol_9 or id_hi < m_hi - tol_9:
+                        raise ValueError("Regime A identified_set_ci_bound does not nest manski_ate_bound")
+                    if abs(al_lo - m_lo) > tol_9 or abs(al_hi - m_hi) > tol_9:
                         raise ValueError("Regime A requires ate_bound_low/high == manski_ate_bound")
-                    if abs(float(ib_raw["bound_width_ci"]) - (mc_hi - mc_lo)) > 1e-9:
+                    if abs(float(ib_raw["bound_width_ci"]) - (mc_hi - mc_lo)) > tol_9:
                         raise ValueError("Regime A requires bound_width_ci == manski_ate_ci_bound width")
                     for none_k in (
                         "stratified_ate_bound",
@@ -3267,6 +3836,17 @@ def _validate_r9_semantic_domains(
                     ):
                         if ib_raw.get(none_k) is not None:
                             raise ValueError(f"Regime A requires identification_bounds.{none_k} is None")
+                    _validate_rmst_arm_bounds(
+                        ib_raw,
+                        regime_v="A",
+                        outcome_type=outcome_type,
+                        h_exact=h_exact,
+                        h_lb=h_lb_eff,
+                        h_ub=h_ub_eff,
+                        h_scale=h_scale_d,
+                        n0_m=n0_m,
+                        n1_m=n1_m,
+                    )
                 else:
                     # Regimes B and C
                     for req_k in (
@@ -3289,6 +3869,21 @@ def _validate_r9_semantic_domains(
                             raise ValueError(
                                 f"Abstained Regime {reg_v} unconditionally requires identification_bounds.{req_k} non-None"
                             )
+                    # Audit #2e P1-01D: Shared fold_arm_tr_support_metrics & fold_demoted_arms validation in strict v3!
+                    f_tr_d = ib_raw["fold_arm_tr_support_metrics"]
+                    _validate_fold_tr_support_metrics(
+                        f_tr_d,
+                        f_demoted=fd_v,
+                        f_counts=fc_v,
+                        cfolds=cf_v,
+                        regime_tr=reg_v,
+                        outcome_type=outcome_type,
+                        is_r9_contract=True,
+                        h_ref=h_exact,
+                        h_ub=h_ub_eff,
+                        h_scale=h_scale_d,
+                        a_ctx=a_ctx,
+                    )
                     h_ks = (
                         "ctx_row_t_max_arm0",
                         "ctx_row_t_max_arm1",
@@ -3328,7 +3923,7 @@ def _validate_r9_semantic_domains(
                                 raise ValueError(
                                     f"crossover_fallback=False requires identification_bounds.{tk} is None"
                                 )
-                    # Internal stratified bound, width, reduction, and pre-fallback consistency (Audit #2d P1-01D)
+                    # Internal stratified bound, nesting, width, reduction, and pre-fallback consistency
                     sb_v = ib_raw["stratified_ate_bound"]
                     sci_v = ib_raw["stratified_ate_ci_bound"]
                     pf_ate_v = ib_raw["pre_fallback_ate_bound"]
@@ -3339,45 +3934,57 @@ def _validate_r9_semantic_domains(
                     l_r, u_r = float(pf_ate_v[0]), float(pf_ate_v[1])
                     l0_r, u0_r = float(pf_a0_v[0]), float(pf_a0_v[1])
                     l1_r, u1_r = float(pf_a1_v[0]), float(pf_a1_v[1])
-                    if s_lo > s_hi + 1e-12 or sc_lo > s_lo + 1e-9 or sc_hi < s_hi - 1e-9:
+                    if s_lo > s_hi + tol_12 or sc_lo > s_lo + tol_9 or sc_hi < s_hi - tol_9:
                         raise ValueError("stratified_ate_bound / stratified_ate_ci_bound ordering invalid")
+                    if id_lo > s_lo + tol_9 or id_hi < s_hi - tol_9 or id_lo > sc_lo + tol_9 or id_hi < sc_hi - tol_9:
+                        raise ValueError("identified_set_ci_bound does not nest stratified_ate_bound/stratified_ate_ci_bound")
                     w_s = s_hi - s_lo
-                    if abs(al_lo - s_lo) > 1e-9 or abs(al_hi - s_hi) > 1e-9:
+                    if abs(al_lo - s_lo) > tol_9 or abs(al_hi - s_hi) > tol_9:
                         raise ValueError("Regime B/C ate_bound_low/high != stratified_ate_bound")
-                    if abs(float(ib_raw["bound_width_stratified"]) - w_s) > 1e-9:
+                    if abs(float(ib_raw["bound_width_stratified"]) - w_s) > tol_9:
                         raise ValueError("identification_bounds.bound_width_stratified != stratified_ate_bound width")
-                    if abs(float(ib_raw["bound_width_ci"]) - (sc_hi - sc_lo)) > 1e-9:
+                    if abs(float(ib_raw["bound_width_ci"]) - (sc_hi - sc_lo)) > tol_9:
                         raise ValueError("identification_bounds.bound_width_ci != stratified_ate_ci_bound width")
-                    exp_red = (w_m - w_s) / max(w_m, 1e-12) if w_m > 1e-12 else 0.0
+                    exp_red = (w_m - w_s) / max(w_m, 1e-12) if w_m > 1e-12 * h_scale_d else 0.0
                     if abs(float(ib_raw["width_reduction_vs_manski"]) - exp_red) > 1e-7:
                         raise ValueError("identification_bounds.width_reduction_vs_manski inconsistent with widths")
-                    # Reconstruct fallback flags & enforce final-interval consistency with pre-fallback / Tier-1 / Manski
+                    # Reconstruct fallback flags using actual horizon scale (ZERO 1.0 floor -> H=1e-14/1e-30 PASS!)
                     zero_unsup_d = bool(np.all(m0_arr) and np.all(m1_arr))
-                    h_scale_est = max(1.0, abs(m_lo), abs(m_hi), w_m)
-                    raw_bad_d = bool((u_r <= l_r + 1e-12 * h_scale_est) or (u0_r < l0_r) or (u1_r < l1_r))
-                    exp_cb_d = bool((reg_v == "C") and (not zero_unsup_d) and raw_bad_d)
-                    if cb_v != exp_cb_d:
-                        raise ValueError(f"crossover_fallback={cb_v} inconsistent with pre_fallback bounds ({exp_cb_d})")
-                    ub_bad_d = False
+                    eps_lo_d = 1e-12 * h_lb_eff
+                    eps_hi_d = 1e-12 * h_ub_eff
+                    raw_bad_lo = bool((u_r <= l_r + eps_lo_d) or (u0_r < l0_r) or (u1_r < l1_r))
+                    raw_bad_hi = bool((u_r <= l_r + eps_hi_d) or (u0_r < l0_r) or (u1_r < l1_r))
+                    cb_ok_set = {
+                        bool((reg_v == "C") and (not zero_unsup_d) and rb)
+                        for rb in (raw_bad_lo, raw_bad_hi)
+                    }
+                    if cb_v not in cb_ok_set:
+                        raise ValueError(f"crossover_fallback={cb_v} inconsistent with pre_fallback bounds ({cb_ok_set})")
+                    ub_bad_lo = ub_bad_hi = False
                     if cb_v:
                         t1_v = ib_raw["tier1_ub_ate_bound"]
-                        ub_bad_d = bool(float(t1_v[1]) <= float(t1_v[0]) + 1e-12 * h_scale_est)
-                    exp_db_d = bool(zero_unsup_d or (exp_cb_d and ub_bad_d) or ((reg_v == "B") and raw_bad_d))
-                    if db_v != exp_db_d:
-                        raise ValueError(f"degenerate_fallback={db_v} inconsistent with pre_fallback bounds ({exp_db_d})")
+                        ub_bad_lo = bool(float(t1_v[1]) <= float(t1_v[0]) + eps_lo_d)
+                        ub_bad_hi = bool(float(t1_v[1]) <= float(t1_v[0]) + eps_hi_d)
+                    db_ok_set = {
+                        bool(zero_unsup_d or (cb_v and ubb) or ((reg_v == "B") and rb))
+                        for rb in (raw_bad_lo, raw_bad_hi)
+                        for ubb in (ub_bad_lo, ub_bad_hi)
+                    }
+                    if db_v not in db_ok_set:
+                        raise ValueError(f"degenerate_fallback={db_v} inconsistent with pre_fallback bounds ({db_ok_set})")
                     if (not cb_v) and (not db_v):
-                        if abs(s_lo - l_r) > 1e-12 or abs(s_hi - u_r) > 1e-12:
+                        if abs(s_lo - l_r) > tol_12 or abs(s_hi - u_r) > tol_12:
                             raise ValueError("No-fallback stratified_ate_bound != pre_fallback_ate_bound")
                     elif cb_v and (not db_v):
                         t1_v = ib_raw["tier1_ub_ate_bound"]
-                        if abs(s_lo - float(t1_v[0])) > 1e-12 or abs(s_hi - float(t1_v[1])) > 1e-12:
+                        if abs(s_lo - float(t1_v[0])) > tol_12 or abs(s_hi - float(t1_v[1])) > tol_12:
                             raise ValueError("Tier-1 fallback stratified_ate_bound != tier1_ub_ate_bound")
                     elif db_v:
-                        matches_m = abs(s_lo - m_lo) <= 1e-9 and abs(s_hi - m_hi) <= 1e-9
-                        matches_sym = abs(s_lo + s_hi) <= 1e-9 and s_hi >= max(abs(m_lo), abs(m_hi)) - 1e-9
+                        matches_m = abs(s_lo - m_lo) <= tol_9 and abs(s_hi - m_hi) <= tol_9
+                        matches_sym = abs(s_lo + s_hi) <= tol_9 and s_hi >= max(abs(m_lo), abs(m_hi)) - tol_9
                         if not (matches_m or matches_sym):
                             raise ValueError("degenerate_fallback=True requires stratified_ate_bound == manski_ate_bound (or [-H, +H])")
-                    # Score vector lengths, supported-row lo == hi, and mean consistency
+                    # Score & targeting weight validation (including non-negativity of targeting weights!)
                     s0l_d = np.asarray(ib_raw["ctx_arm0_score_lo"], dtype=np.float64).reshape(-1)
                     s0h_d = np.asarray(ib_raw["ctx_arm0_score_hi"], dtype=np.float64).reshape(-1)
                     s1l_d = np.asarray(ib_raw["ctx_arm1_score_lo"], dtype=np.float64).reshape(-1)
@@ -3386,55 +3993,93 @@ def _validate_r9_semantic_domains(
                     tw1_d = np.asarray(ib_raw["ctx_targ_weights_arm1"], dtype=np.float64).reshape(-1)
                     if not (s0l_d.size == s0h_d.size == s1l_d.size == s1h_d.size == tw0_d.size == tw1_d.size == n_ib):
                         raise ValueError("Regime B/C score/weight vectors must match ctx_fold_ids length")
-                    if np.any(m0_arr) and float(np.max(np.abs(s0l_d[m0_arr] - s0h_d[m0_arr]))) > 1e-12:
+                    if not (np.all(np.isfinite(tw0_d)) and np.all(np.isfinite(tw1_d))):
+                        raise ValueError("ctx_targ_weights_arm0/1 must be finite")
+                    if float(np.min(tw0_d)) < 0.0 or float(np.min(tw1_d)) < 0.0:
+                        raise ValueError("ctx_targ_weights_arm0/1 must be nonnegative")
+                    if np.any(m0_arr) and float(np.max(np.abs(s0l_d[m0_arr] - s0h_d[m0_arr]))) > tol_12:
                         raise ValueError("Supported arm-0 rows must satisfy ctx_arm0_score_lo == ctx_arm0_score_hi")
-                    if np.any(m1_arr) and float(np.max(np.abs(s1l_d[m1_arr] - s1h_d[m1_arr]))) > 1e-12:
+                    if np.any(m1_arr) and float(np.max(np.abs(s1l_d[m1_arr] - s1h_d[m1_arr]))) > tol_12:
                         raise ValueError("Supported arm-1 rows must satisfy ctx_arm1_score_lo == ctx_arm1_score_hi")
-                    # Verify pre_fallback bounds against score means (exact whenever strictly inside (0, H) / (-H, H))
-                    h_min_obs = max(
-                        w_m,
-                        abs(m_lo),
-                        abs(m_hi),
-                        float(np.max(s0h_d)) if s0h_d.size else 0.0,
-                        float(np.max(s1h_d)) if s1h_d.size else 0.0,
-                    )
+                    # Audit #2e P1-01E: Verify pre_fallback bounds against score means WITHOUT using max(s*h_d) as H!
                     for mean_v, pf_v_sc, lbl_pf in (
                         (float(np.mean(s0l_d)), l0_r, "pre_fallback_arm0_bound[0]"),
                         (float(np.mean(s0h_d)), u0_r, "pre_fallback_arm0_bound[1]"),
                         (float(np.mean(s1l_d)), l1_r, "pre_fallback_arm1_bound[0]"),
                         (float(np.mean(s1h_d)), u1_r, "pre_fallback_arm1_bound[1]"),
                     ):
-                        if pf_v_sc < -1e-9:
+                        if pf_v_sc < -tol_9:
                             raise ValueError(f"{lbl_pf} cannot be negative")
-                        if abs(mean_v - pf_v_sc) > 1e-12:
-                            at_zero_clip = (pf_v_sc <= 1e-12 and mean_v < 0.0)
-                            at_hi_clip = (mean_v > pf_v_sc + 1e-12 and pf_v_sc >= h_min_obs - 1e-9)
+                        if h_exact is not None:
+                            exp_clip = float(np.clip(mean_v, 0.0, h_exact))
+                            if abs(exp_clip - pf_v_sc) > tol_12:
+                                raise ValueError(
+                                    f"{lbl_pf}={pf_v_sc} != clip(mean(ctx_arm*_score_*), 0, {h_exact})={exp_clip}"
+                                )
+                        elif abs(mean_v - pf_v_sc) > tol_12:
+                            at_zero_clip = (pf_v_sc <= tol_12 and mean_v < 0.0)
+                            at_hi_clip = (mean_v > pf_v_sc + tol_12 and (h_lb_eff - tol_9 <= pf_v_sc <= h_ub_eff + tol_9))
                             if not (at_zero_clip or at_hi_clip):
                                 raise ValueError(f"{lbl_pf}={pf_v_sc} inconsistent with mean(ctx_arm*_score_*)={mean_v}")
                     for mean_a, pf_a_sc, lbl_pa in (
                         (float(np.mean(s1l_d - s0h_d)), l_r, "pre_fallback_ate_bound[0]"),
                         (float(np.mean(s1h_d - s0l_d)), u_r, "pre_fallback_ate_bound[1]"),
                     ):
-                        if abs(mean_a - pf_a_sc) > 1e-12:
+                        if h_exact is not None:
+                            exp_clip_a = float(np.clip(mean_a, -h_exact, h_exact))
+                            if abs(exp_clip_a - pf_a_sc) > tol_12:
+                                raise ValueError(
+                                    f"{lbl_pa}={pf_a_sc} != clip(mean(ctx_arm1-ctx_arm0), +/-{h_exact})={exp_clip_a}"
+                                )
+                        elif abs(mean_a - pf_a_sc) > tol_12:
                             clipped_toward_zero = (
-                                (mean_a < pf_a_sc - 1e-12 and pf_a_sc <= -h_min_obs + 1e-9)
-                                or (mean_a > pf_a_sc + 1e-12 and pf_a_sc >= h_min_obs - 1e-9)
+                                (mean_a < pf_a_sc - tol_12 and (-h_ub_eff - tol_9 <= pf_a_sc <= -h_lb_eff + tol_9))
+                                or (mean_a > pf_a_sc + tol_12 and (h_lb_eff - tol_9 <= pf_a_sc <= h_ub_eff + tol_9))
                             )
                             if not clipped_toward_zero:
                                 raise ValueError(f"{lbl_pa}={pf_a_sc} inconsistent with mean(ctx_arm1 - ctx_arm0)={mean_a}")
                     if reg_v == "C":
-                        for tk_d, ck_d in (
-                            ("ctx_row_t_max_arm0", "ctx_row_horizon_class_arm0"),
-                            ("ctx_row_t_max_arm1", "ctx_row_horizon_class_arm1"),
+                        f_to_idx_d = {fv_k: fi_k for fi_k, fv_k in enumerate(uniq_cf)}
+                        for arm_d, tk_d, ck_d, sl_d, sh_d, cm_d in (
+                            (0, "ctx_row_t_max_arm0", "ctx_row_horizon_class_arm0", s0l_d, s0h_d, cm0_v),
+                            (1, "ctx_row_t_max_arm1", "ctx_row_horizon_class_arm1", s1l_d, s1h_d, cm1_v),
                         ):
                             tm_d = np.asarray(ib_raw[tk_d], dtype=np.float64).reshape(-1)
                             hc_d = np.asarray(ib_raw[ck_d], dtype=np.int64).reshape(-1)
                             if tm_d.size != n_ib or hc_d.size != n_ib:
                                 raise ValueError(f"{tk_d}/{ck_d} length != ctx_fold_ids length")
-                            if not np.all(np.isfinite(tm_d)) or float(np.min(tm_d)) < -1e-12:
-                                raise ValueError(f"{tk_d} must be finite >= 0")
+                            if not np.all(np.isfinite(tm_d)) or float(np.min(tm_d)) < -tol_12 or float(np.max(tm_d)) > h_ub_eff + tol_12:
+                                raise ValueError(f"{tk_d} must be finite in [0, {h_ub_eff}]")
                             if not np.all((hc_d == 0) | (hc_d == 1) | (hc_d == 2)):
                                 raise ValueError(f"{ck_d} values must be in {{0, 1, 2}}")
+                            for i_r in range(n_ib):
+                                sup_i = bool(cm_d[i_r])
+                                k_idx_d = f_to_idx_d[cf_v[i_r]]
+                                elig_i = bool(f_tr_d[k_idx_d][arm_d]["case_ua_eligible_tr"])
+                                t_i = float(tm_d[i_r])
+                                got_c = int(hc_d[i_r])
+                                if h_exact is not None:
+                                    if sup_i or (elig_i and t_i >= h_exact):
+                                        exp_c = 2
+                                    elif (not elig_i) or t_i <= 0.0:
+                                        exp_c = 0
+                                    else:
+                                        exp_c = 1
+                                    if got_c != exp_c:
+                                        raise ValueError(f"{ck_d}[{i_r}]={got_c} != expected {exp_c}")
+                                else:
+                                    if sup_i:
+                                        if got_c != 2:
+                                            raise ValueError(f"{ck_d}[{i_r}]={got_c} != expected 2 (supported)")
+                                    elif (not elig_i) or t_i <= 0.0:
+                                        if got_c != 0:
+                                            raise ValueError(f"{ck_d}[{i_r}]={got_c} != expected 0 (ineligible/zero horizon)")
+                                    elif t_i < h_lb_eff - tol_9 and got_c != 1:
+                                        raise ValueError(f"{ck_d}[{i_r}]={got_c} != expected 1 (interior horizon)")
+                                if got_c == 2 and abs(float(sl_d[i_r]) - float(sh_d[i_r])) > tol_12:
+                                    raise ValueError(
+                                        f"Regime C class-2 row {i_r} arm {arm_d} must have score_lo == score_hi"
+                                    )
                     if cb_v:
                         u0l_d = np.asarray(ib_raw["ctx_tier1_ub_arm0_score_lo"], dtype=np.float64).reshape(-1)
                         u0h_d = np.asarray(ib_raw["ctx_tier1_ub_arm0_score_hi"], dtype=np.float64).reshape(-1)
@@ -3447,13 +4092,28 @@ def _validate_r9_semantic_domains(
                             (float(np.mean(u1l_d - u0h_d)), float(t1_v[0]), "tier1_ub_ate_bound[0]"),
                             (float(np.mean(u1h_d - u0l_d)), float(t1_v[1]), "tier1_ub_ate_bound[1]"),
                         ):
-                            if abs(mean_u - t1_sc) > 1e-12:
+                            if h_exact is not None:
+                                exp_u = float(np.clip(mean_u, -h_exact, h_exact))
+                                if abs(exp_u - t1_sc) > tol_12:
+                                    raise ValueError(f"{lbl_u}={t1_sc} != clip(mean(ctx_tier1_ub_arm*))={exp_u}")
+                            elif abs(mean_u - t1_sc) > tol_12:
                                 clipped_u = (
-                                    (mean_u < t1_sc - 1e-12 and t1_sc < 0.0)
-                                    or (mean_u > t1_sc + 1e-12 and t1_sc > 0.0)
+                                    (mean_u < t1_sc - tol_12 and (-h_ub_eff - tol_9 <= t1_sc <= -h_lb_eff + tol_9))
+                                    or (mean_u > t1_sc + tol_12 and (h_lb_eff - tol_9 <= t1_sc <= h_ub_eff + tol_9))
                                 )
                                 if not clipped_u:
                                     raise ValueError(f"{lbl_u}={t1_sc} inconsistent with mean(ctx_tier1_ub_arm*)={mean_u}")
+                    _validate_rmst_arm_bounds(
+                        ib_raw,
+                        regime_v=reg_v,
+                        outcome_type=outcome_type,
+                        h_exact=h_exact,
+                        h_lb=h_lb_eff,
+                        h_ub=h_ub_eff,
+                        h_scale=h_scale_d,
+                        n0_m=n0_m,
+                        n1_m=n1_m,
+                    )
 
 
 _R9_TR_METRICS_V3_ENCODER = _r9_map(
@@ -3597,6 +4257,10 @@ _R9_DIGEST_V3_ENCODER = _r9_map(
                 "stratified_ate_bound": _r9_opt(_r9_list(_r9_enc_float)),
                 "stratified_ate_ci_bound": _r9_opt(_r9_list(_r9_enc_float)),
                 "identified_set_ci_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "rmst0_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "rmst1_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "manski_rmst0_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "manski_rmst1_bound": _r9_opt(_r9_list(_r9_enc_float)),
                 "ate_bound_low": _r9_opt(_r9_enc_float),
                 "ate_bound_high": _r9_opt(_r9_enc_float),
                 "bound_width_manski": _r9_opt(_r9_enc_float),

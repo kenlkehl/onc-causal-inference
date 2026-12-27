@@ -925,88 +925,53 @@ def fit_fold_local_positivity_partitions_full(
         if X_man is not None and X_man.ndim == 2 and X_man.shape[1] > 0:
             X_tr_m = X_man[tr_idx]
             X_va_m = X_man[va_idx]
-            # Audit #2c P2-05C / Audit #2d P1-04D: Canonical training-partition deduplication
-            # (strictly D_{-k}-only!) collapses exact, affine-rescaled, sign-flipped, and
-            # arbitrarily relabeled duplicate discrete predictors before 1D/2D screening &
-            # budgeting. Each distinct partition gets a strictly coding-invariant (relabeling-
-            # and complement-invariant) training rarity profile computed solely from ct0/cv0 so
-            # adding complementary copies or complementing any subset of predictors NEVER cancels
-            # or alters the over-budget tied-class cluster summary.
+            # Audit #2c P2-05C / Audit #2d-2e P1-04D: Exact finite-value discrete partition
+            # canonicalization WITHOUT 6-decimal rounding (strictly D_{-k}-only!).
+            # Any injective relabeling (e.g. [0,1,2] <-> [0,1,1e7], complements x <-> 1-x,
+            # sign flips, affine rescaling) maps to the exact bit-identical (canon_t, canon_v).
             dedup_groups: dict[bytes, list[tuple[np.ndarray, np.ndarray]]] = {}
             for j in range(X_tr_m.shape[1]):
                 col_t = X_tr_m[:, j]
                 fin_t = np.isfinite(col_t)
                 if int(np.sum(fin_t)) < min_cell:
                     continue
-                vals_t = col_t[fin_t]
-                cmin, cmax = float(np.min(vals_t)), float(np.max(vals_t))
-                span = cmax - cmin
-                if span <= 1e-12:
-                    continue
-                norm_t = np.where(fin_t, np.round((col_t - cmin) / span, 6), np.nan)
-                u_lvls = np.unique(norm_t[fin_t])
-                if 2 <= len(u_lvls) <= 8:
+                vals_t = np.where(col_t[fin_t] == 0.0, 0.0, col_t[fin_t])
+                u_raw = np.unique(vals_t)
+                if 2 <= len(u_raw) <= 8:
                     col_v = X_va_m[:, j]
                     fin_v = np.isfinite(col_v)
-                    norm_v = np.where(fin_v, np.round((col_v - cmin) / span, 6), np.nan)
                     # Canonical training partition IDs (0..L-1 by first finite appearance on tr_idx; -1 for NaN)
                     lvl_map: dict[float, int] = {}
-                    canon_t = np.full(norm_t.shape[0], -1, dtype=np.int8)
+                    canon_t = np.full(col_t.shape[0], -1, dtype=np.int8)
                     for r_i in np.flatnonzero(fin_t):
-                        lv_f = float(norm_t[r_i])
+                        lv_f = 0.0 if float(col_t[r_i]) == 0.0 else float(col_t[r_i])
                         cid = lvl_map.get(lv_f)
                         if cid is None:
                             cid = len(lvl_map)
                             lvl_map[lv_f] = cid
                         canon_t[r_i] = cid
-                    canon_v = np.full(norm_v.shape[0], -1, dtype=np.int8)
+                    canon_v = np.full(col_v.shape[0], -1, dtype=np.int8)
                     for r_i in np.flatnonzero(fin_v):
-                        cid = lvl_map.get(float(norm_v[r_i]))
+                        lv_v = 0.0 if float(col_v[r_i]) == 0.0 else float(col_v[r_i])
+                        cid = lvl_map.get(lv_v)
                         if cid is not None:
                             canon_v[r_i] = cid
                     dedup_groups.setdefault(canon_t.tobytes(), []).append((canon_t, canon_v))
 
-            disc_cols: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            disc_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
             for k_idx, k_bytes in enumerate(sorted(dedup_groups.keys())):
                 grp_d = dedup_groups[k_bytes]
                 ct0 = grp_d[0][0]
                 cv0 = grp_d[0][1].copy()
                 if len(grp_d) > 1:
-                    # Permutation-invariant consensus on validation rows (identical for all exact/affine/complement copies)
+                    # Permutation-invariant consensus on validation rows (identical for all exact/relabelled/complement copies)
                     for _, cv_other in grp_d[1:]:
                         cv0 = np.where(cv0 == cv_other, cv0, np.int8(-1))
-                # Coding-, complement-, relabeling-, row-, and column-permutation-invariant training score
-                # derived strictly from ct0 frequencies on D_{-k} (Audit #2d P1-04D):
-                #   - Binary (L==2) with c_0 != c_1: minority indicator (1.0 rare level, 0.0 majority level)
-                #   - Binary tie (c_0 == c_1): neutral 0.5
-                #   - Multi-level (L>=3): training rarity 1.0 - freq(level)
-                fin_ct0 = ct0 >= 0
-                u_cids, cnt_cids = np.unique(ct0[fin_ct0], return_counts=True)
-                n_fin_c = float(np.sum(cnt_cids))
-                score_by_cid: dict[int, float] = {}
-                if u_cids.size == 2:
-                    if int(cnt_cids[0]) < int(cnt_cids[1]):
-                        score_by_cid[int(u_cids[0])] = 1.0
-                        score_by_cid[int(u_cids[1])] = 0.0
-                    elif int(cnt_cids[1]) < int(cnt_cids[0]):
-                        score_by_cid[int(u_cids[0])] = 0.0
-                        score_by_cid[int(u_cids[1])] = 1.0
-                    else:
-                        score_by_cid[int(u_cids[0])] = 0.5
-                        score_by_cid[int(u_cids[1])] = 0.5
-                else:
-                    for cid_u, cnt_u in zip(u_cids.tolist(), cnt_cids.tolist()):
-                        score_by_cid[int(cid_u)] = 1.0 - float(cnt_u) / max(n_fin_c, 1.0)
-                inv_t = np.full(ct0.shape[0], np.nan, dtype=np.float64)
-                inv_v = np.full(cv0.shape[0], np.nan, dtype=np.float64)
-                for cid_u, sc_u in score_by_cid.items():
-                    inv_t[ct0 == cid_u] = sc_u
-                    inv_v[cv0 == cid_u] = sc_u
-                disc_cols.append((k_idx, ct0.astype(np.float64), cv0.astype(np.float64), inv_t, inv_v))
+                disc_cols.append((k_idx, ct0.astype(np.float64), cv0.astype(np.float64)))
 
             if disc_cols:
                 cands_1d: list[tuple[np.ndarray, np.ndarray]] = []
-                for _, nt, nv, _, _ in disc_cols:
+                for _, nt, nv in disc_cols:
                     for lv in np.unique(nt[nt >= 0]):
                         mt = nt == lv
                         if int(np.sum(mt)) >= min_cell:
@@ -1023,17 +988,18 @@ def fit_fold_local_positivity_partitions_full(
                         u1_tr |= mt
                         u1_va |= mv
                 if len(disc_cols) >= 2:
-                    # Audit #2b P0-05B / Audit #2c P2-05C: Permutation-invariant, treatment-swap-symmetric,
-                    # tied-class-safe candidate budget (zero positional [:16] truncation; retains
-                    # permutation-invariant cluster summary if a genuinely distinct tied class exceeds budget).
+                    # Audit #2b P0-05B / Audit #2e P1-04D: Permutation-invariant, treatment-swap-symmetric,
+                    # injective-relabeling-invariant candidate budget (zero positional [:16] truncation;
+                    # centered one-hot partition Gram / spectral SVD summary for genuinely distinct
+                    # over-budget tied classes, preserving balanced 50/50 binary features cleanly!).
                     _MAX_2D_DISC_COLS = 48
                     if len(disc_cols) <= _MAX_2D_DISC_COLS:
-                        dc_top = [(it[0], it[1], it[2]) for it in disc_cols]
+                        dc_top = list(disc_cols)
                     else:
                         p_tr_global = float(np.mean(a_tr == 1))
-                        scored_dc: list[tuple[float, int, tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
+                        scored_dc: list[tuple[float, int, tuple[int, np.ndarray, np.ndarray]]] = []
                         for idx_dc, item_dc in enumerate(disc_cols):
-                            _, nt_sc, _, _, _ = item_dc
+                            _, nt_sc, _ = item_dc
                             best_sc = 0.0
                             for lv_sc in np.unique(nt_sc[nt_sc >= 0]):
                                 m_sc = nt_sc == lv_sc
@@ -1056,32 +1022,126 @@ def fit_fold_local_positivity_partitions_full(
                                 end_grp += 1
                             grp_items = [scored_dc[r][2] for r in range(pos_sc, end_grp)]
                             if len(dc_top) + len(grp_items) <= _MAX_2D_DISC_COLS:
-                                dc_top.extend((it[0], it[1], it[2]) for it in grp_items)
+                                dc_top.extend(grp_items)
                             elif len(dc_top) == 0 and len(grp_items) <= 64:
-                                dc_top.extend((it[0], it[1], it[2]) for it in grp_items)
+                                dc_top.extend(grp_items)
                                 break
                             else:
-                                # Permutation-invariant cluster summary for an over-budget distinct tied class
+                                # Centered one-hot partition Gram / spectral SVD summary (P1-04D):
+                                # 100% invariant to column reversal, duplicates, complements, half-complements,
+                                # arbitrary injective level recodings, row permutation, and A <-> 1 - A.
                                 if len(dc_top) < _MAX_2D_DISC_COLS and len(grp_items) >= 2:
-                                    mat_t = np.stack([it[3] for it in grp_items], axis=1)
-                                    mat_v = np.stack([it[4] for it in grp_items], axis=1)
-                                    fin_ct = np.isfinite(mat_t)
-                                    cnt_ct = np.sum(fin_ct, axis=1)
-                                    sum_ct = np.sum(np.where(fin_ct, mat_t, 0.0), axis=1)
-                                    mean_t = np.where(cnt_ct > 0, sum_ct / np.maximum(cnt_ct, 1), np.nan)
-                                    fin_cv = np.isfinite(mat_v)
-                                    cnt_cv = np.sum(fin_cv, axis=1)
-                                    sum_cv = np.sum(np.where(fin_cv, mat_v, 0.0), axis=1)
-                                    mean_v = np.where(cnt_cv > 0, sum_cv / np.maximum(cnt_cv, 1), np.nan)
-                                    fm_t = np.isfinite(mean_t)
-                                    if int(np.sum(fm_t)) >= min_cell:
-                                        edges = np.unique(np.quantile(mean_t[fm_t], [0.25, 0.50, 0.75]))
-                                        if edges.size >= 1:
-                                            bin_t = np.where(fm_t, np.searchsorted(edges, mean_t, side="right").astype(np.float64), -1.0)
-                                            fm_v = np.isfinite(mean_v)
-                                            bin_v = np.where(fm_v, np.searchsorted(edges, mean_v, side="right").astype(np.float64), -1.0)
-                                            if len(np.unique(bin_t[bin_t >= 0])) >= 2:
-                                                dc_top.append((-1 - pos_sc, bin_t, bin_v))
+                                    n_t_g = int(tr_idx.size)
+                                    n_v_g = int(va_idx.size)
+                                    h_tr_blks: list[np.ndarray] = []
+                                    h_va_blks: list[np.ndarray] = []
+                                    any_obs_t = np.zeros(n_t_g, dtype=bool)
+                                    any_obs_v = np.zeros(n_v_g, dtype=bool)
+                                    for _, ct_g, cv_g in grp_items:
+                                        fin_g = ct_g >= 0
+                                        u_g = np.unique(ct_g[fin_g])
+                                        if u_g.size < 2:
+                                            continue
+                                        any_obs_t |= fin_g
+                                        fin_vg = cv_g >= 0
+                                        any_obs_v |= fin_vg
+                                        L_g = int(u_g.size)
+                                        ht = np.zeros((n_t_g, L_g), dtype=np.float64)
+                                        hv = np.zeros((n_v_g, L_g), dtype=np.float64)
+                                        n_fin_g = float(max(int(np.sum(fin_g)), 1))
+                                        for col_l, lv_g in enumerate(u_g.tolist()):
+                                            pi_l = float(np.sum(ct_g == lv_g)) / n_fin_g
+                                            ht[fin_g, col_l] = (ct_g[fin_g] == lv_g).astype(np.float64) - pi_l
+                                            hv[fin_vg, col_l] = (cv_g[fin_vg] == lv_g).astype(np.float64) - pi_l
+                                        fnorm = float(np.linalg.norm(ht, ord="fro"))
+                                        if math.isfinite(fnorm) and fnorm > 1e-12:
+                                            h_tr_blks.append(ht / fnorm)
+                                            h_va_blks.append(hv / fnorm)
+                                    if h_tr_blks:
+                                        scale_m = 1.0 / math.sqrt(float(len(h_tr_blks)))
+                                        H_tr = np.hstack(h_tr_blks) * scale_m
+                                        H_va = np.hstack(h_va_blks) * scale_m
+                                        try:
+                                            U_s, s_s, Vt_s = np.linalg.svd(H_tr, full_matrices=False)
+                                        except np.linalg.LinAlgError:
+                                            U_s = np.zeros((n_t_g, 0), dtype=np.float64)
+                                            s_s = np.zeros(0, dtype=np.float64)
+                                            Vt_s = np.zeros((0, H_tr.shape[1]), dtype=np.float64)
+                                        if s_s.size > 0 and float(s_s[0]) > 1e-12:
+                                            is_simple = bool(
+                                                s_s.size == 1 or (float(s_s[0] - s_s[1]) > 1e-8 * float(s_s[0]))
+                                            )
+                                            if is_simple:
+                                                # Project BOTH tr and va through the identical Vt[0]/s[0] operator
+                                                # so identical feature rows never diverge by float64 ULP roundoff!
+                                                sc_t = (H_tr @ Vt_s[0]) / float(s_s[0])
+                                                sc_v = (H_va @ Vt_s[0]) / float(s_s[0])
+                                                # Row-permutation-invariant canonical sign orientation
+                                                obs_s = sc_t[any_obs_t]
+                                                s_min = float(np.min(obs_s)) if obs_s.size else 0.0
+                                                s_max = float(np.max(obs_s)) if obs_s.size else 0.0
+                                                flip_s = False
+                                                if abs(s_min) > abs(s_max) + 1e-12:
+                                                    flip_s = True
+                                                elif abs(abs(s_min) - abs(s_max)) <= 1e-12:
+                                                    s3 = float(np.sum(obs_s * obs_s * obs_s)) if obs_s.size else 0.0
+                                                    if s3 < -1e-12:
+                                                        flip_s = True
+                                                    elif abs(s3) <= 1e-12:
+                                                        nz_s = np.flatnonzero(np.abs(sc_t) > 1e-10)
+                                                        if nz_s.size > 0 and float(sc_t[int(nz_s[0])]) < 0.0:
+                                                            flip_s = True
+                                                if flip_s:
+                                                    sc_t = -sc_t
+                                                    sc_v = -sc_v
+                                                sc_scale = max(float(np.max(np.abs(sc_t[any_obs_t]))) if obs_s.size else 0.0, 1e-12)
+                                                sc_t = np.where(np.abs(sc_t) <= 1e-10 * sc_scale, 0.0, sc_t)
+                                                sc_v = np.where(np.abs(sc_v) <= 1e-10 * sc_scale, 0.0, sc_v)
+                                                # 1. Exact centered spectral sign bisection
+                                                bt_s = np.where(any_obs_t, (sc_t >= 0.0).astype(np.float64), -1.0)
+                                                bv_s = np.where(any_obs_v, (sc_v >= 0.0).astype(np.float64), -1.0)
+                                                if (
+                                                    int(np.sum(bt_s == 0.0)) >= min_cell
+                                                    and int(np.sum(bt_s == 1.0)) >= min_cell
+                                                ):
+                                                    dc_top.append((-1 - 2 * pos_sc, bt_s, bv_s))
+                                            else:
+                                                # Tied leading eigenspace: exact O(r)-invariant spectral leverage
+                                                r_tie = int(np.sum(s_s >= float(s_s[0]) * (1.0 - 1e-8)))
+                                                r_tie = max(1, min(r_tie, int(U_s.shape[1])))
+                                                proj_t = (H_tr @ Vt_s[:r_tie].T) / float(s_s[0])
+                                                proj_v = (H_va @ Vt_s[:r_tie].T) / float(s_s[0])
+                                                sc_t = np.sum(proj_t ** 2, axis=1)
+                                                sc_v = np.sum(proj_v ** 2, axis=1)
+                                            # 2. Gap-midpoint 4-quartile spectral binning (never splits an atom on 1-ULP roundoff!)
+                                            if len(dc_top) < _MAX_2D_DISC_COLS and int(np.sum(any_obs_t)) >= min_cell:
+                                                obs_vals = np.sort(sc_t[any_obs_t])
+                                                obs_span = max(float(obs_vals[-1] - obs_vals[0]), 1e-12) if obs_vals.size >= 2 else 1e-12
+                                                gap_eps = 1e-10 * obs_span
+                                                mid_edges: list[float] = []
+                                                for q_p in (0.25, 0.50, 0.75):
+                                                    qv = float(np.quantile(obs_vals, q_p))
+                                                    lo_part = obs_vals[obs_vals < qv - gap_eps]
+                                                    hi_part = obs_vals[obs_vals >= qv - gap_eps]
+                                                    if lo_part.size > 0 and hi_part.size > 0:
+                                                        me = 0.5 * (float(lo_part[-1]) + float(hi_part[0]))
+                                                        if not mid_edges or me > mid_edges[-1] + gap_eps:
+                                                            mid_edges.append(me)
+                                                if mid_edges:
+                                                    edges = np.asarray(mid_edges, dtype=np.float64)
+                                                    bin_t = np.where(
+                                                        any_obs_t,
+                                                        np.searchsorted(edges, sc_t, side="right").astype(np.float64),
+                                                        -1.0,
+                                                    )
+                                                    bin_v = np.where(
+                                                        any_obs_v,
+                                                        np.searchsorted(edges, sc_v, side="right").astype(np.float64),
+                                                        -1.0,
+                                                    )
+                                                    n_bins_obs = len(np.unique(bin_t[bin_t >= 0]))
+                                                    if n_bins_obs >= (3 if is_simple else 2):
+                                                        dc_top.append((-2 - 2 * pos_sc, bin_t, bin_v))
                                 break
                             pos_sc = end_grp
                     cands_2d: list[tuple[np.ndarray, np.ndarray]] = []

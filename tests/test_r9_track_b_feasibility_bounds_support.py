@@ -2076,26 +2076,26 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     ).validate(1, "binary", n_ctx=n_ctx)
 
     # 2. Mask-authenticated Regime B prediction with supported lo==hi, targeting weights, & exact CI reconstruction!
-    s0l_b = [0.3, 0.3, 0.3, 0.0, 0.0, 0.3]
-    s0h_b = [0.3, 0.3, 0.3, 1.0, 1.0, 0.3]
-    s1l_b = [0.4, 0.4, 0.4, 0.4, 0.4, 0.4]
-    s1h_b = [0.4, 0.4, 0.4, 0.4, 0.4, 0.4]
-    tw0_b = [2.0, 2.0, 2.0, 0.0, 0.0, 0.0]
-    tw1_b = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
-    # Exact Stage-0 bounds from primary scores:
-    # arm0: mean(s0l)=1.2/6=0.2, mean(s0h)=3.2/6=0.533333...; arm1: [0.4, 0.4]
-    # ATE: mean(s1l - s0h) = -0.8/6, mean(s1h - s0l) = +1.2/6 = 0.2
+    # Use n_ctx_s1=48 (24 rows/fold -> n_tr_k=24) so fold_arm_tr_support_metrics satisfies exact Audit #2e bounds!
+    n_rep_s1 = 8
+    n_ctx_s1 = 6 * n_rep_s1
+    s0l_b = [0.3, 0.3, 0.3, 0.0, 0.0, 0.3] * n_rep_s1
+    s0h_b = [0.3, 0.3, 0.3, 1.0, 1.0, 0.3] * n_rep_s1
+    s1l_b = [0.4, 0.4, 0.4, 0.4, 0.4, 0.4] * n_rep_s1
+    s1h_b = [0.4, 0.4, 0.4, 0.4, 0.4, 0.4] * n_rep_s1
+    tw0_b = [2.0, 2.0, 2.0, 0.0, 0.0, 0.0] * n_rep_s1
+    tw1_b = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0] * n_rep_s1
     z_lo_b = np.array(s1l_b) - np.array(s0h_b)
     z_hi_b = np.array(s1h_b) - np.array(s0l_b)
     pf_ate_b = [float(np.mean(z_lo_b)), float(np.mean(z_hi_b))]
     pf_a0_b = [float(np.mean(s0l_b)), float(np.mean(s0h_b))]
     pf_a1_b = [float(np.mean(s1l_b)), float(np.mean(s1h_b))]
-    # Kish ESS: arm0 has 3 equal weights -> 3.0; arm1 has 6 equal weights -> 6.0 -> n_eff = 3.0!
+    # Kish ESS: arm0 has 24 equal weights -> 24.0; arm1 has 48 equal weights -> 48.0 -> n_eff = 24.0!
     ci_lo_b, ci_hi_b, set_lo_b, set_hi_b = _sparse_boundary_valid_ci(
-        z_lo_b, z_hi_b, n_eff=3.0, h_scale=1.0, alpha=0.05
+        z_lo_b, z_hi_b, n_eff=float(3 * n_rep_s1), h_scale=1.0, alpha=0.05
     )
 
-    def _tr_m_ok(n_s=20, ess_r=0.8, f_e=0.0, g_fail=False, n_u=6):
+    def _tr_m_ok(n_s=12, ess_r=0.8, f_e=0.0, g_fail=False, n_u=4):
         return {
             "n_sup_tr": n_s, "ess_rb_tr": ess_r, "f_ext_tr": f_e,
             "km_g_h_tr": None, "has_residual_wall_tr": False, "global_arm_failed_tr": g_fail,
@@ -2141,7 +2141,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "cate_abstained": True,
             "cate_abstention_reason": "ate_abstained",
             "cate_warnings": [],
-            "metrics": _base_feas_metrics(n_ctx),
+            "metrics": _base_feas_metrics(n_ctx_s1),
         },
         "identification_bounds": {
             "regime": "B",
@@ -2178,14 +2178,14 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "width_reduction_vs_manski": 1.0 - (pf_ate_b[1] - pf_ate_b[0]),
             "supported_mass_arm0": 0.5,
             "supported_mass_arm1": 1.0,
-            "ctx_supported_mask_arm0": [True, True, True, False, False, False],
-            "ctx_supported_mask_arm1": [True, True, True, True, True, True],
-            "ctx_fold_ids": [0, 1, 0, 1, 0, 1],
-            "fold_arm_supported_counts": [[2, 3], [1, 3]],
+            "ctx_supported_mask_arm0": [True, True, True, False, False, False] * n_rep_s1,
+            "ctx_supported_mask_arm1": [True, True, True, True, True, True] * n_rep_s1,
+            "ctx_fold_ids": [0, 1, 0, 1, 0, 1] * n_rep_s1,
+            "fold_arm_supported_counts": [[2 * n_rep_s1, 3 * n_rep_s1], [1 * n_rep_s1, 3 * n_rep_s1]],
             "fold_demoted_arms": [[False, False], [False, False]],
             "fold_arm_tr_support_metrics": [
-                [_tr_m_ok(20, 0.8), _tr_m_ok(22, 0.85)],
-                [_tr_m_ok(18, 0.75, 0.01), _tr_m_ok(21, 0.82)],
+                [_tr_m_ok(12, 0.8), _tr_m_ok(14, 0.85)],
+                [_tr_m_ok(11, 0.75, 0.01), _tr_m_ok(13, 0.82)],
             ],
             "crossover_fallback": False,
             "degenerate_fallback": False,
@@ -2211,73 +2211,78 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         )
 
     p_s1 = _mk_s1(ex_s1)
-    p_s1.validate(n_q, "binary", n_ctx=n_ctx)
+    p_s1.validate(n_q, "binary", n_ctx=n_ctx_s1)
     d_ref = p_s1.digest("study_x", "r9_unified", strict=True)
 
     # Mask-recomputed mass mismatch MUST fail validation!
     bad_mass = json.loads(json.dumps(ex_s1))
     bad_mass["identification_bounds"]["supported_mass_arm0"] = 0.75
     with pytest.raises(ValueError, match="supported_mass_arm0"):
-        _mk_s1(bad_mass).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_mass).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # All-supported masks on abstained Regime B without degenerate_fallback=True MUST fail!
     bad_allsup = json.loads(json.dumps(ex_s1))
-    bad_allsup["identification_bounds"]["ctx_supported_mask_arm0"] = [True] * n_ctx
+    bad_allsup["identification_bounds"]["ctx_supported_mask_arm0"] = [True] * n_ctx_s1
     bad_allsup["identification_bounds"]["supported_mass_arm0"] = 1.0
-    bad_allsup["identification_bounds"]["fold_arm_supported_counts"] = [[3, 3], [3, 3]]
+    bad_allsup["identification_bounds"]["fold_arm_supported_counts"] = [[3 * n_rep_s1, 3 * n_rep_s1], [3 * n_rep_s1, 3 * n_rep_s1]]
     with pytest.raises(ValueError, match="degenerate_fallback"):
-        _mk_s1(bad_allsup).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_allsup).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # crossover_fallback=True without tier1_ub_ate_bound or on Regime B MUST fail!
     bad_cross = json.loads(json.dumps(ex_s1))
     bad_cross["identification_bounds"]["crossover_fallback"] = True
     bad_cross["identification_bounds"]["tier1_ub_ate_bound"] = list(pf_ate_b)
     with pytest.raises(ValueError, match="crossover_fallback"):
-        _mk_s1(bad_cross).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_cross).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # Joint inconsistency: fold_arm_supported_counts, fold_demoted_arms, pre_fallback, supported lo==hi, CI reconstruction!
     bad_fc = json.loads(json.dumps(ex_s1))
-    bad_fc["identification_bounds"]["fold_arm_supported_counts"] = [[1, 3], [2, 3]]
+    bad_fc["identification_bounds"]["fold_arm_supported_counts"] = [[1 * n_rep_s1, 3 * n_rep_s1], [2 * n_rep_s1, 3 * n_rep_s1]]
     with pytest.raises(ValueError, match="fold_arm_supported_counts"):
-        _mk_s1(bad_fc).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_fc).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     bad_fd = json.loads(json.dumps(ex_s1))
     bad_fd["identification_bounds"]["fold_demoted_arms"] = [[True, False], [False, False]]
     with pytest.raises(ValueError, match="fold_demoted_arms"):
-        _mk_s1(bad_fd).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_fd).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     bad_pf = json.loads(json.dumps(ex_s1))
     bad_pf["identification_bounds"]["pre_fallback_ate_bound"] = [-0.1, 0.2]
     with pytest.raises(ValueError, match="pre_fallback_ate_bound"):
-        _mk_s1(bad_pf).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_pf).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # M1i P1-D09: Supported-row lo == hi violation MUST fail!
     bad_sup_eq = json.loads(json.dumps(ex_s1))
     bad_sup_eq["identification_bounds"]["ctx_arm0_score_hi"][0] = 0.35
     with pytest.raises(ValueError, match="ctx_arm0_score_lo == ctx_arm0_score_hi"):
-        _mk_s1(bad_sup_eq).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_sup_eq).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # M1i P1-D09: Forged stratified_ate_ci_bound violating targeting-weight CI reconstruction MUST fail!
     bad_ci_rec = json.loads(json.dumps(ex_s1))
     bad_ci_rec["identification_bounds"]["stratified_ate_ci_bound"] = [ci_lo_b - 0.01, ci_hi_b]
     bad_ci_rec["identification_bounds"]["bound_width_ci"] = ci_hi_b - (ci_lo_b - 0.01)
     with pytest.raises(ValueError, match="stratified_ate_ci_bound"):
-        _mk_s1(bad_ci_rec).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_ci_rec).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
-    # M1i P1-D09: 13-key fold_arm_tr_support_metrics biconditional & Case U-A predicate checks!
+    # M1i P1-D09: 14-key fold_arm_tr_support_metrics biconditional & Case U-A predicate checks!
     bad_tr_bic = json.loads(json.dumps(ex_s1))
     bad_tr_bic["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]["n_sup_tr"] = 4
     bad_tr_bic["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]["global_arm_failed_tr"] = True
     with pytest.raises(ValueError, match="fold_demoted_arms"):
-        _mk_s1(bad_tr_bic).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_tr_bic).validate(n_q, "binary", n_ctx=n_ctx_s1)
 
     # Regime C crossover_fallback=True with preserved supported rows passes; altered supported row or bad Case U-A fails!
     ok_reg_c_cb = json.loads(json.dumps(ex_s1))
     ib_c = ok_reg_c_cb["identification_bounds"]
     ib_c["regime"] = "C"
-    # Stage-0 inverted on unsupported rows 3,4 while supported rows 0,1,2 keep lo==hi==0.3!
-    ib_c["ctx_arm0_score_lo"] = [0.3, 0.3, 0.3, 0.8, 0.8, 0.3]
-    ib_c["ctx_arm0_score_hi"] = [0.3, 0.3, 0.3, 0.5, 0.5, 0.3]
+    for f_pair in ib_c["fold_arm_tr_support_metrics"]:
+        for md_c in f_pair:
+            md_c["km_g_h_tr"] = 1.0
+            md_c["has_censoring_tr"] = False
+            md_c["n_at_risk_h_tr"] = int(md_c["n_sup_tr"])
+    # Stage-0 inverted on unsupported rows while supported rows keep lo==hi==0.3!
+    ib_c["ctx_arm0_score_lo"] = [0.3, 0.3, 0.3, 0.8, 0.8, 0.3] * n_rep_s1
+    ib_c["ctx_arm0_score_hi"] = [0.3, 0.3, 0.3, 0.5, 0.5, 0.3] * n_rep_s1
     ib_c["pre_fallback_arm0_bound"] = [float(np.mean(ib_c["ctx_arm0_score_lo"])), float(np.mean(ib_c["ctx_arm0_score_hi"]))]
     ib_c["pre_fallback_arm1_bound"] = list(pf_a1_b)
     ib_c["pre_fallback_ate_bound"] = [
@@ -2290,30 +2295,38 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     ib_c["ctx_tier1_ub_arm0_score_hi"] = list(s0h_b)
     ib_c["ctx_tier1_ub_arm1_score_lo"] = list(s1l_b)
     ib_c["ctx_tier1_ub_arm1_score_hi"] = list(s1h_b)
-    ib_c["ctx_row_t_max_arm0"] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-    ib_c["ctx_row_t_max_arm1"] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    ib_c["ctx_row_horizon_class_arm0"] = [2, 2, 2, 0, 0, 0]
-    ib_c["ctx_row_horizon_class_arm1"] = [2, 2, 2, 2, 2, 2]
-    _mk_s1(ok_reg_c_cb).validate(n_q, "binary", n_ctx=n_ctx)
+    ib_c["rmst0_bound"] = list(pf_a0_b)
+    ib_c["rmst1_bound"] = list(pf_a1_b)
+    ib_c["manski_rmst0_bound"] = [0.25, 0.75]
+    ib_c["manski_rmst1_bound"] = [0.25, 0.75]
+    ib_c["ctx_row_t_max_arm0"] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0] * n_rep_s1
+    ib_c["ctx_row_t_max_arm1"] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0] * n_rep_s1
+    ib_c["ctx_row_horizon_class_arm0"] = [2, 2, 2, 0, 0, 0] * n_rep_s1
+    ib_c["ctx_row_horizon_class_arm1"] = [2, 2, 2, 2, 2, 2] * n_rep_s1
+    _mk_s1(ok_reg_c_cb).validate(n_q, "rmst", horizon=1.0, n_ctx=n_ctx_s1)
     bad_reg_c_pres = json.loads(json.dumps(ok_reg_c_cb))
     bad_reg_c_pres["identification_bounds"]["ctx_tier1_ub_arm0_score_lo"][0] = 0.25
     with pytest.raises(ValueError, match="preserve supported arm-0 rows"):
-        _mk_s1(bad_reg_c_pres).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_reg_c_pres).validate(n_q, "rmst", horizon=1.0, n_ctx=n_ctx_s1)
     bad_reg_c_ua = json.loads(json.dumps(ok_reg_c_cb))
     bad_reg_c_ua["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]["case_ua_eligible_tr"] = True
     with pytest.raises(ValueError, match="case_ua_eligible_tr"):
-        _mk_s1(bad_reg_c_ua).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_reg_c_ua).validate(n_q, "rmst", horizon=1.0, n_ctx=n_ctx_s1)
 
     # M1j P1-D09: Regime C Stage-0 Case U-B raw-data check on ineligible fold & zero-horizon rows!
     from oci.swarm_pipeline.stratified_bounds import _manski_kl_exact_ci, _swap_symmetric_folds_local
 
-    a_ub_t = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
-    y_ub_t = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    a_ub_t = np.array(([0, 0, 0, 1, 1, 1] * n_rep_s1), dtype=np.int64)
+    y_ub_t = np.array(([0.0, 1.0, 0.0, 1.0, 0.0, 1.0] * n_rep_s1), dtype=np.float64)
     f_ub_t = _swap_symmetric_folds_local(a_ub_t, 2, seed=17).tolist()
-    zm_lo_ub = np.where(a_ub_t == 1, y_ub_t, 0.0) - np.where(a_ub_t == 0, y_ub_t, 1.0)
-    zm_hi_ub = np.where(a_ub_t == 1, y_ub_t, 1.0) - np.where(a_ub_t == 0, y_ub_t, 0.0)
+    m0_lo_ub = np.where(a_ub_t == 0, y_ub_t, 0.0)
+    m0_hi_ub = np.where(a_ub_t == 0, y_ub_t, 1.0)
+    m1_lo_ub = np.where(a_ub_t == 1, y_ub_t, 0.0)
+    m1_hi_ub = np.where(a_ub_t == 1, y_ub_t, 1.0)
+    zm_lo_ub = m1_lo_ub - m0_hi_ub
+    zm_hi_ub = m1_hi_ub - m0_lo_ub
     ml_ub, mh_ub = float(np.mean(zm_lo_ub)), float(np.mean(zm_hi_ub))
-    mci_l_ub, mci_h_ub, _, _ = _manski_kl_exact_ci(zm_lo_ub, zm_hi_ub, ml_ub, mh_ub, n=6, h_scale=1.0, alpha=0.05)
+    mci_l_ub, mci_h_ub, _, _ = _manski_kl_exact_ci(zm_lo_ub, zm_hi_ub, ml_ub, mh_ub, n=n_ctx_s1, h_scale=1.0, alpha=0.05)
     bad_reg_c_ub = json.loads(json.dumps(ok_reg_c_cb))
     ib_ub = bad_reg_c_ub["identification_bounds"]
     ib_ub["ctx_fold_ids"] = f_ub_t
@@ -2324,29 +2337,32 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         for kf in (0, 1)
     ]
     ib_ub["fold_demoted_arms"] = [[False, False], [False, False]]
-    ib_ub["fold_arm_tr_support_metrics"][1][0] = dict(ib_ub["fold_arm_tr_support_metrics"][0][0])
+    for fk_u in (0, 1):
+        for arm_u in (0, 1):
+            n_tr_au = int(np.sum((np.asarray(f_ub_t) != fk_u) & (a_ub_t == arm_u)))
+            ib_ub["fold_arm_tr_support_metrics"][fk_u][arm_u].update({
+                "n_sup_tr": n_tr_au, "n_unsup_arm_tr": 0, "n_at_risk_h_tr": n_tr_au,
+            })
     ib_ub["manski_ate_bound"] = [ml_ub, mh_ub]
     ib_ub["manski_ate_ci_bound"] = [mci_l_ub, mci_h_ub]
+    ib_ub["manski_rmst0_bound"] = [float(np.mean(m0_lo_ub)), float(np.mean(m0_hi_ub))]
+    ib_ub["manski_rmst1_bound"] = [float(np.mean(m1_lo_ub)), float(np.mean(m1_hi_ub))]
     ib_ub["bound_width_manski"] = mh_ub - ml_ub
     ib_ub["width_reduction_vs_manski"] = ((mh_ub - ml_ub) - ib_ub["bound_width_stratified"]) / max(mh_ub - ml_ub, 1e-12)
     bad_reg_c_ub["manski_ate_bound"] = [ml_ub, mh_ub]
-    ib_ub["ctx_row_t_max_arm0"] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-    ib_ub["ctx_row_t_max_arm1"] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    ib_ub["ctx_row_horizon_class_arm0"] = [2, 2, 2, 0, 0, 0]
-    ib_ub["ctx_row_horizon_class_arm1"] = [2, 2, 2, 2, 2, 2]
-    # Arm-0 class==0 rows (3,4,5) have forged Stage-0 scores [0.8, 0.8, 0.3] != raw Case U-B [0.0, 0.0, 0.0] -> REJECTED!
+    # Arm-0 class==0 rows have forged Stage-0 scores [0.8, 0.8, 0.3] != raw Case U-B -> REJECTED!
     with pytest.raises(ValueError, match="Case U-B row scores mismatch"):
         _mk_s1(bad_reg_c_ub).validate(
-            n_q, "binary", n_ctx=n_ctx,
+            n_q, "rmst", horizon=1.0, n_ctx=n_ctx_s1,
             a_ctx=a_ub_t, y_lo_ctx=y_ub_t, y_hi_ctx=y_ub_t, seed=0,
         )
 
     # M1j P1-D09: Exact t_fb_tr == min(t_pool_tr, min_elig_t_raw_tr) check!
     bad_tfb = json.loads(json.dumps(ok_reg_c_cb))
     m00 = bad_tfb["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]
-    m00.update({"n_unsup_arm_tr": 12, "ess_unsup_tr": 10.0, "case_ua_eligible_tr": True, "t_pool_tr": 0.6, "min_elig_t_raw_tr": 0.4, "t_fb_tr": 0.5, "min_t_max_tr": 0.3})
+    m00.update({"n_sup_tr": 12, "n_unsup_arm_tr": 12, "n_at_risk_h_tr": 12, "ess_unsup_tr": 10.0, "case_ua_eligible_tr": True, "t_pool_tr": 0.6, "min_elig_t_raw_tr": 0.4, "t_fb_tr": 0.5, "min_t_max_tr": 0.3})
     with pytest.raises(ValueError, match="t_fb_tr="):
-        _mk_s1(bad_tfb).validate(n_q, "binary", n_ctx=n_ctx)
+        _mk_s1(bad_tfb).validate(n_q, "rmst", horizon=1.0, n_ctx=n_ctx_s1)
 
     bad_coh = json.loads(json.dumps(ok_s3))
     bad_coh["ctx_ate_coherence_err"] = 0.05
@@ -2364,9 +2380,9 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("cate_abstained", lambda e: e.__setitem__("cate_abstained", False)),
         ("cate_abstention_reason", lambda e: e.__setitem__("cate_abstention_reason", "other")),
         ("selected_alpha", lambda e: e.__setitem__("selected_alpha", 0.25)),
-        ("ctx_mu0_proj", lambda e: e.__setitem__("ctx_mu0_proj", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])),
-        ("ctx_mu1_proj", lambda e: e.__setitem__("ctx_mu1_proj", [0.2, 0.3, 0.4, 0.5, 0.6, 0.7])),
-        ("ctx_cate_proj", lambda e: e.__setitem__("ctx_cate_proj", [0.1] * 6)),
+        ("ctx_mu0_proj", lambda e: e.__setitem__("ctx_mu0_proj", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6] * n_rep_s1)),
+        ("ctx_mu1_proj", lambda e: e.__setitem__("ctx_mu1_proj", [0.2, 0.3, 0.4, 0.5, 0.6, 0.7] * n_rep_s1)),
+        ("ctx_cate_proj", lambda e: e.__setitem__("ctx_cate_proj", [0.1] * n_ctx_s1)),
         ("ctx_ate_coherence_err", lambda e: e.__setitem__("ctx_ate_coherence_err", 0.001)),
         ("query_structural_supported", lambda e: e.__setitem__("query_structural_supported", [False, False, True, False])),
         ("warnings", lambda e: e.__setitem__("warnings", ["low_ess_warning", "extra_warn"])),
@@ -2419,20 +2435,20 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("ib.pre_fallback_arm0_bound", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm0_bound", [0.21, 0.5])),
         ("ib.pre_fallback_arm1_bound", lambda e: e["identification_bounds"].__setitem__("pre_fallback_arm1_bound", [0.31, 0.5])),
         ("ib.tier1_ub_ate_bound", lambda e: e["identification_bounds"].__setitem__("tier1_ub_ate_bound", [-0.25, 0.35])),
-        ("ib.ctx_arm0_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_arm0_score_lo", [0.21] * 6)),
-        ("ib.ctx_arm0_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_arm0_score_hi", [0.51] * 6)),
-        ("ib.ctx_arm1_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_arm1_score_lo", [0.31] * 6)),
-        ("ib.ctx_arm1_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_arm1_score_hi", [0.51] * 6)),
-        ("ib.ctx_tier1_ub_arm0_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm0_score_lo", [0.2] * 6)),
-        ("ib.ctx_tier1_ub_arm0_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm0_score_hi", [0.5] * 6)),
-        ("ib.ctx_tier1_ub_arm1_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm1_score_lo", [0.3] * 6)),
-        ("ib.ctx_tier1_ub_arm1_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm1_score_hi", [0.5] * 6)),
-        ("ib.ctx_targ_weights_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_targ_weights_arm0", [1.5] * 6)),
-        ("ib.ctx_targ_weights_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_targ_weights_arm1", [1.5] * 6)),
-        ("ib.ctx_row_t_max_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_row_t_max_arm0", [0.5] * 6)),
-        ("ib.ctx_row_t_max_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_row_t_max_arm1", [0.5] * 6)),
-        ("ib.ctx_row_horizon_class_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_row_horizon_class_arm0", [0] * 6)),
-        ("ib.ctx_row_horizon_class_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_row_horizon_class_arm1", [2] * 6)),
+        ("ib.ctx_arm0_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_arm0_score_lo", [0.21] * n_ctx_s1)),
+        ("ib.ctx_arm0_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_arm0_score_hi", [0.51] * n_ctx_s1)),
+        ("ib.ctx_arm1_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_arm1_score_lo", [0.31] * n_ctx_s1)),
+        ("ib.ctx_arm1_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_arm1_score_hi", [0.51] * n_ctx_s1)),
+        ("ib.ctx_tier1_ub_arm0_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm0_score_lo", [0.2] * n_ctx_s1)),
+        ("ib.ctx_tier1_ub_arm0_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm0_score_hi", [0.5] * n_ctx_s1)),
+        ("ib.ctx_tier1_ub_arm1_score_lo", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm1_score_lo", [0.3] * n_ctx_s1)),
+        ("ib.ctx_tier1_ub_arm1_score_hi", lambda e: e["identification_bounds"].__setitem__("ctx_tier1_ub_arm1_score_hi", [0.5] * n_ctx_s1)),
+        ("ib.ctx_targ_weights_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_targ_weights_arm0", [1.5] * n_ctx_s1)),
+        ("ib.ctx_targ_weights_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_targ_weights_arm1", [1.5] * n_ctx_s1)),
+        ("ib.ctx_row_t_max_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_row_t_max_arm0", [0.5] * n_ctx_s1)),
+        ("ib.ctx_row_t_max_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_row_t_max_arm1", [0.5] * n_ctx_s1)),
+        ("ib.ctx_row_horizon_class_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_row_horizon_class_arm0", [0] * n_ctx_s1)),
+        ("ib.ctx_row_horizon_class_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_row_horizon_class_arm1", [2] * n_ctx_s1)),
         ("ib.stratified_assumptions", lambda e: e["identification_bounds"].__setitem__("stratified_assumptions", "other")),
         ("ib.ate_bound_low", lambda e: e["identification_bounds"].__setitem__("ate_bound_low", -0.21)),
         ("ib.ate_bound_high", lambda e: e["identification_bounds"].__setitem__("ate_bound_high", 0.31)),
@@ -2442,10 +2458,10 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         ("ib.width_reduction_vs_manski", lambda e: e["identification_bounds"].__setitem__("width_reduction_vs_manski", 0.49)),
         ("ib.supported_mass_arm0", lambda e: e["identification_bounds"].__setitem__("supported_mass_arm0", 0.49)),
         ("ib.supported_mass_arm1", lambda e: e["identification_bounds"].__setitem__("supported_mass_arm1", 0.99)),
-        ("ib.ctx_supported_mask_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm0", [False, True, True, False, False, False])),
-        ("ib.ctx_supported_mask_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm1", [False, True, True, True, True, True])),
-        ("ib.ctx_fold_ids", lambda e: e["identification_bounds"].__setitem__("ctx_fold_ids", [1, 0, 0, 1, 0, 1])),
-        ("ib.fold_arm_supported_counts", lambda e: e["identification_bounds"].__setitem__("fold_arm_supported_counts", [[1, 3], [2, 3]])),
+        ("ib.ctx_supported_mask_arm0", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm0", [False, True, True, False, False, False] * n_rep_s1)),
+        ("ib.ctx_supported_mask_arm1", lambda e: e["identification_bounds"].__setitem__("ctx_supported_mask_arm1", [False, True, True, True, True, True] * n_rep_s1)),
+        ("ib.ctx_fold_ids", lambda e: e["identification_bounds"].__setitem__("ctx_fold_ids", [1, 0, 0, 1, 0, 1] + [0, 1, 0, 1, 0, 1] * (n_rep_s1 - 1))),
+        ("ib.fold_arm_supported_counts", lambda e: e["identification_bounds"].__setitem__("fold_arm_supported_counts", [[1 * n_rep_s1, 3 * n_rep_s1], [2 * n_rep_s1, 3 * n_rep_s1]])),
         ("ib.fold_demoted_arms", lambda e: e["identification_bounds"].__setitem__("fold_demoted_arms", [[True, False], [False, False]])),
         ("ib.fold_arm_tr_support_metrics", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].__setitem__("n_unsup_arm_tr", 7)),
         ("ib.crossover_fallback", lambda e: e["identification_bounds"].__setitem__("crossover_fallback", True)),
@@ -2472,6 +2488,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "ib.manski_ate_bound",
         "ib.stratified_ate_bound",
         "ib.stratified_ate_ci_bound",
+        "ib.identified_set_ci_bound",
         "ib.pre_fallback_ate_bound",
         "ib.pre_fallback_arm0_bound",
         "ib.pre_fallback_arm1_bound",
@@ -2499,6 +2516,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "ib.ctx_supported_mask_arm0",
         "ib.ctx_supported_mask_arm1",
         "ib.fold_arm_supported_counts",
+        "ib.fold_demoted_arms",
         "ib.crossover_fallback",
         "ib.degenerate_fallback",
     }
@@ -3162,16 +3180,50 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
         got = pred.digest(f"golden_{lbl}", "r9_unified", version="v2", strict=True)
         assert got == expected_sha, f"Golden SHA-256 mismatch on {lbl}: {got} != {expected_sha}"
         assert got == hashlib.sha256(b_ref).hexdigest()
-        # Audit #2c P1-02C: strict v3 & validate enforce AM-GM n_eff_cate_overlap <= 0.25 * n_ctx
+        # Audit #2c P1-02C / Audit #2e P1-01D: strict v3 & validate enforce AM-GM n_eff_cate_overlap <= 0.25 * n_ctx
+        # and exact fold_arm_tr_support_metrics training count bounds while preserving all 4 frozen v2 goldens bit-exact!
         with pytest.raises(ValueError, match="n_eff_cate_overlap"):
             pred.digest(f"golden_{lbl}", "r9_unified", version="v3", strict=True)
         ex_v3 = copy.deepcopy(pred.extra)
-        ex_v3["feasibility"]["metrics"]["n_eff_cate_overlap"] = 1.0
+        n_ctx_v3 = 4
+        if lbl == "S1_B":
+            # Scale S1_B to realistic n_ctx=40 (n_tr=20/fold) for strict v3 validation while keeping v2 golden untouched!
+            n_ctx_v3 = 40
+            ex_v3["feasibility"]["metrics"].update({
+                "n_ctx": 40, "n0": 20, "n1": 20, "p_eff_over_n_min": 0.1,
+                "ess_arm0": 20.0, "ess_arm1": 20.0, "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+                "ess_raw_loo1_arm0": 19.0, "ess_raw_loo1_arm1": 19.0,
+                "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
+                "max_weight_share_arm0": 0.05, "max_weight_share_arm1": 0.05,
+                "n_eff_cate_overlap": 10.0,
+            })
+            ib_v3 = ex_v3["identification_bounds"]
+            for lk in (
+                "ctx_arm0_score_lo", "ctx_arm0_score_hi", "ctx_arm1_score_lo", "ctx_arm1_score_hi",
+                "ctx_targ_weights_arm0", "ctx_targ_weights_arm1",
+                "ctx_supported_mask_arm0", "ctx_supported_mask_arm1", "ctx_fold_ids",
+            ):
+                ib_v3[lk] = ib_v3[lk] * 10
+            ib_v3["fold_arm_supported_counts"] = [[20, 20], [0, 20]]
+            v3_cl, v3_ch, v3_sl, v3_sh = _sparse_boundary_valid_ci(
+                np.array(ib_v3["ctx_arm1_score_lo"]) - np.array(ib_v3["ctx_arm0_score_hi"]),
+                np.array(ib_v3["ctx_arm1_score_hi"]) - np.array(ib_v3["ctx_arm0_score_lo"]),
+                n_eff=20.0, h_scale=1.0, alpha=0.05,
+            )
+            ib_v3["stratified_ate_ci_bound"] = [v3_cl, v3_ch]
+            ib_v3["identified_set_ci_bound"] = [v3_sl, v3_sh]
+            ib_v3["bound_width_ci"] = v3_ch - v3_cl
+            ib_v3["fold_arm_tr_support_metrics"] = [
+                [_g_tr(10, 0.85, 0.0, False, False), _g_tr(10, 0.875, 0.0, False, False)],
+                [_g_tr(0, 0.0, 1.0, True, True), _g_tr(10, 0.875, 0.0, False, False)],
+            ]
+        else:
+            ex_v3["feasibility"]["metrics"]["n_eff_cate_overlap"] = 1.0
         pred_v3 = CausalPrediction(
             pred.mu0, pred.mu1, pred.cate, pred.ate, pred.ate_se,
             pred.ate_ci_low, pred.ate_ci_high, pred.propensity_q, ex_v3,
         )
-        pred_v3.validate(2, "binary", n_ctx=4)
+        pred_v3.validate(2, "binary", n_ctx=n_ctx_v3)
         got_v3 = pred_v3.digest(f"golden_{lbl}", "r9_unified", version="v3", strict=True)
         assert len(got_v3) == 64 and got_v3 != expected_sha
         assert pred_v3.digest(f"golden_{lbl}", "r9_unified", strict=True) == got_v3
@@ -4022,13 +4074,20 @@ def test_audit2b_all_track_b_remediations():
     p_14.validate(2, "rmst", horizon=1.0, n_ctx=n_14, a_ctx=a_14, y_lo_ctx=y_lo_14, y_hi_ctx=y_hi_14, seed=0, n_folds=2)
     d14_v3 = p_14.digest("p104b_s1c", "r9_unified", version="v3", strict=True)
     assert len(d14_v3) == 64 and len(encode_r9_digest_payload_v3(p_14.build_r9_digest_payload_v3("p104b_s1c", "r9_unified", strict=True))) > 0
-    # Tampering n_at_risk_h_tr changes v3 digest AND fails validate
+    # Tampering n_at_risk_h_tr changes v3 digest AND fails BOTH validate and strict v3 when contradicting demotion;
+    # a demotion-preserving n_at_risk_h_tr change (3 -> 4) still passes both and changes strict v3 digest!
     ex_tamper_rk = copy.deepcopy(p_14_ex)
     ex_tamper_rk["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]["n_at_risk_h_tr"] = 10
     p_trk = CausalPrediction(p_14.mu0, p_14.mu1, p_14.cate, p_14.ate, p_14.ate_se, p_14.ate_ci_low, p_14.ate_ci_high, p_14.propensity_q, ex_tamper_rk)
-    assert p_trk.digest("p104b_s1c", "r9_unified", version="v3", strict=True) != d14_v3
+    assert p_trk.digest("p104b_s1c", "r9_unified", version="v3", strict=False) != d14_v3
+    with pytest.raises(ValueError, match="fold_demoted_arms"):
+        p_trk.digest("p104b_s1c", "r9_unified", version="v3", strict=True)
     with pytest.raises(ValueError, match="fold_demoted_arms"):
         p_trk.validate(2, "rmst", horizon=1.0, n_ctx=n_14, a_ctx=a_14, y_lo_ctx=y_lo_14, y_hi_ctx=y_hi_14, seed=0, n_folds=2)
+    ex_valid_rk = copy.deepcopy(p_14_ex)
+    ex_valid_rk["identification_bounds"]["fold_arm_tr_support_metrics"][0][0]["n_at_risk_h_tr"] = 4
+    p_vrk = CausalPrediction(p_14.mu0, p_14.mu1, p_14.cate, p_14.ate, p_14.ate_se, p_14.ate_ci_low, p_14.ate_ci_high, p_14.propensity_q, ex_valid_rk)
+    assert p_vrk.digest("p104b_s1c", "r9_unified", version="v3", strict=True) != d14_v3
 
     # --- 4. P0-06B: Missing evidence bypasses ALL fail closed ---
     p006b_muts = [
@@ -4732,7 +4791,7 @@ def test_audit2d_all_track_b_remediations():
         )
 
     c0_orig, c1_orig, m0_orig, m1_orig = _run_4d(X_orig, a_4d)
-    assert c0_orig == [42, 43, 46, 48, 43], f"Unexpected baseline P1-04D counts: {c0_orig}"
+    assert c0_orig == [60, 60, 60, 60, 60], f"Unexpected baseline P1-04D counts: {c0_orig}"
     # 1. Column reversal
     c0_rev, c1_rev, m0_rev, m1_rev = _run_4d(X_orig[:, ::-1].copy(), a_4d)
     assert c0_rev == c0_orig and c1_rev == c1_orig
@@ -4757,6 +4816,333 @@ def test_audit2d_all_track_b_remediations():
     # 5. Treatment-swap symmetry
     c0_sw, c1_sw, _, _ = _run_4d(X_comp_add, 1 - a_4d)
     assert c0_sw == c1_orig and c1_sw == c0_orig
+
+
+def test_audit2e_all_track_b_remediations():
+    """Targeted regression tests for ALL External Astra Audit #2e Track B findings (P1-01E, P1-01D, P1-02D, P1-04D)."""
+    import copy
+    from oci.swarm_pipeline.joint_support import fit_fold_local_positivity_partitions_full
+    from oci.swarm_pipeline.stratified_bounds import _swap_symmetric_folds_local
+
+    def _base_diag_e(n_c: int, n0: int, n1: int):
+        n_loo0 = n0 if n0 <= 2 else (n0 - 1)
+        n_loo1 = n1 if n1 <= 2 else (n1 - 1)
+        return {
+            "oof_selection": None, "prop_weights": None, "outcome_arm0_weights": None,
+            "outcome_arm1_weights": None, "cate_weights": None, "riesz_weights_arm0": None,
+            "riesz_weights_arm1": None, "neural_text_active": False, "neural_numeric_active": False,
+            "n_text_num_neural_cols_mean": 0.0, "sentence_nystrom_active": False,
+            "balance_max_smd": None, "propensity_clip_rate": None,
+            "riesz_ess_arm0": None, "riesz_ess_arm1": None,
+            "riesz_balance_residual_arm0": None, "riesz_balance_residual_arm1": None,
+            "riesz_sum_inv_median_dev": None, "riesz_sum_inv_max_dev": None,
+            "nu_ipw": None, "ess_ate_harmonic_diag": None,
+            "query_positivity_supported": None, "followup_unsupported_query_mask": None,
+            "rmst_support_lrt_diag": None, "unassessed_small_cell_warning": None,
+            "neural_mil_active": False, "neural_mil_requested_mode": None, "neural_mil_mode": None,
+            "neural_mil_integration_mode": None, "neural_mil_inner_folds": None,
+            "neural_mil_sl_active_folds": None, "neural_mil_effective_unfreeze_layers": None,
+            "neural_mil_n_features": None, "neural_mil_dina_accepted_folds": None,
+            "neural_mil_dina_accepted_fits": None, "neural_mil_dina_total_fits": None,
+            "neural_mil_weights_sha256": None, "neural_mil_tokenizer_sha256": None,
+            "mil_weight_summary": {
+                "prop_mil_weight": None, "prop_stack_eligible": False,
+                "arm0_mil_weight": None, "arm0_stack_eligible": False,
+                "arm1_mil_weight": None, "arm1_stack_eligible": False,
+                "cate_mil_weight": None, "cate_stack_eligible": False,
+            },
+            "n_num_km_clusters_mean": None, "num_km_anisotropy_centering_applied": None,
+            "num_km_eff_sim_threshold": None, "num_km_eff_seed_stop_sim": None, "num_km_eff_merge_sim": None,
+            "capture_state_shift": {
+                "per_stream": {
+                    s: {"ctx_rate": 1.0 if s == "manual" else 0.0, "q_rate": 1.0 if s == "manual" else 0.0, "abs_shift": 0.0, "unseen_q_count": 0}
+                    for s in ("manual", "notes", "encounters", "labs", "vitals", "pros")
+                },
+                "unseen_modality_capture_query_mask": [False, False],
+                "unseen_joint_pattern_query_mask": [False, False],
+                "any_unseen_query_capture_state": False, "cohort_shift_warning": False,
+            },
+            "feasibility": {
+                "empirical_support_status": "empirical_followup_wall",
+                "ate_feasible": False, "ate_abstained": True,
+                "ate_abstention_reasons": ["insufficient_conditional_followup_support"],
+                "ate_warnings": [], "cate_feasible": False, "cate_abstained": True,
+                "cate_abstention_reason": "ate_abstained", "cate_warnings": [],
+                "metrics": {
+                    "n_ctx": n_c, "n0": n0, "n1": n1, "d_manual_varying": 1,
+                    "effective_rank": 1.0, "p_eff_over_n_min": 1.0 / float(max(min(n0, n1), 1)),
+                    "wide_screen_reduced": False, "global_treat_p": 0.5, "global_shared_conf_p": 0.5,
+                    "ess_arm0": float(n0), "ess_arm1": float(n1),
+                    "ess_ratio_arm0": 1.0, "ess_ratio_arm1": 1.0,
+                    "ess_raw_loo1_arm0": float(n_loo0), "ess_raw_loo1_arm1": float(n_loo1),
+                    "ess_raw_loo1_ratio_arm0": 1.0, "ess_raw_loo1_ratio_arm1": 1.0,
+                    "ess_rmst_arm0": float(n0), "ess_rmst_arm1": float(n1),
+                    "max_weight_share_arm0": 1.0 / float(n0), "max_weight_share_arm1": 1.0 / float(n1),
+                    "n_eff_cate_overlap": 0.25 * float(n_c), "cate_mdes_oracle_1dof_lb": 0.25,
+                    "cate_oof_dr_blp_slope": 0.0, "cate_oof_dr_blp_se": 0.1,
+                    "cate_oof_rob_blp_slope": 0.0, "cate_oof_rob_blp_se": 0.1,
+                },
+            },
+        }
+
+    def _mk_s1_e(ex_map):
+        return CausalPrediction(
+            mu0=np.full(2, np.nan), mu1=np.full(2, np.nan), cate=np.full(2, np.nan),
+            ate=float("nan"), ate_se=float("nan"), ate_ci_low=float("nan"), ate_ci_high=float("nan"),
+            propensity_q=np.array([0.5, 0.5]), extra=ex_map,
+        )
+
+    # --- 1. P1-01E (Binary boundary AIPW clipping > 1.0 AND small-horizon RMST H=1e-30..1000) ---
+    rng_b = np.random.default_rng(0)
+    n_b = 160
+    a_b = (np.arange(n_b) % 2).astype(np.int64)
+    folds_b = _swap_symmetric_folds_local(a_b, 2, seed=17)
+    X_b = rng_b.standard_normal((n_b, 8))
+    X_b[a_b == 1, 0] = np.minimum(X_b[a_b == 1, 0], 0.0)
+    y_b = np.where(a_b == 0, 1.0, (X_b[:, 1] > 0.0).astype(np.float64))
+    u1_mask_b = X_b[:, 0] > 0.0
+    fp0_b = {kv: (np.zeros(int(np.sum(folds_b != kv)), dtype=bool), np.zeros(int(np.sum(folds_b == kv)), dtype=bool)) for kv in (0, 1)}
+    fp1_b = {kv: (u1_mask_b[folds_b != kv], u1_mask_b[folds_b == kv]) for kv in (0, 1)}
+    ib_bin = compute_stratified_identification_bounds(
+        outcome_type="binary", a_int=a_b, y_raw=y_b, t_norm_ctx=None, ev_ctx=None,
+        horizon=None, X_ctx=X_b, fold_partitions_arm0=fp0_b, fold_partitions_arm1=fp1_b,
+        abstention_reasons=["treatment_positivity_violation"], positivity_failed=True,
+        seed=0, folds=folds_b, fold_split_seed_effective=17, require_explicit_fold_partitions=True,
+    )
+    assert float(np.mean(ib_bin["ctx_arm0_score_hi"])) > 1.0
+    assert ib_bin["pre_fallback_arm0_bound"] == [1.0, 1.0]
+    ex_bin = {
+        **_base_diag_e(n_b, 80, 80),
+        "abstained": True, "point_estimate_withheld": True,
+        "abstention_reason": "treatment_positivity_violation",
+        "cate_abstained": True, "cate_abstention_reason": "ate_abstained", "selected_alpha": 0.0,
+        "ctx_mu0_proj": None, "ctx_mu1_proj": None, "ctx_cate_proj": None, "ctx_ate_coherence_err": None,
+        "query_structural_supported": [False, False], "warnings": [],
+        "ate_bound_low": ib_bin["ate_bound_low"], "ate_bound_high": ib_bin["ate_bound_high"],
+        "manski_ate_bound": ib_bin["manski_ate_bound"], "identification_bounds": ib_bin,
+    }
+    ex_bin["feasibility"].update({
+        "empirical_support_status": "empirical_overlap_violation",
+        "ate_abstention_reasons": ["treatment_positivity_violation"],
+    })
+    ex_bin["feasibility"]["metrics"].update({"ess_rmst_arm0": None, "ess_rmst_arm1": None, "d_manual_varying": 8, "effective_rank": 8.0, "p_eff_over_n_min": 0.1})
+    p_bin = _mk_s1_e(ex_bin)
+    p_bin.validate(2, "binary", n_ctx=n_b, a_ctx=a_b, y_lo_ctx=y_b, y_hi_ctx=y_b, seed=0, n_folds=2)
+    assert len(p_bin.digest("p101e_bin", "r9_unified", version="v3", strict=True)) == 64
+
+    # RMST horizon scale invariance across H in {1e-30, 1e-14, 1e-10, 1.0, 1000.0}
+    n_r = 160
+    a_r = (np.arange(n_r) % 2).astype(np.int64)
+    folds_r = _swap_symmetric_folds_local(a_r, 2, seed=17)
+    t_norm_r = np.zeros(n_r, dtype=np.float64)
+    ev_r = np.zeros(n_r, dtype=np.int8)
+    for kv in (0, 1):
+        for av in (0, 1):
+            idx_ka = np.flatnonzero((folds_r == kv) & (a_r == av))
+            t_norm_r[idx_ka[:36]] = 0.3
+            ev_r[idx_ka[:36]] = 1
+            t_norm_r[idx_ka[36]] = 0.6
+            ev_r[idx_ka[36]] = 0
+            t_norm_r[idx_ka[37:]] = 1.0
+            ev_r[idx_ka[37:]] = 0
+    fp_r = {kv: (np.zeros(int(np.sum(folds_r != kv)), dtype=bool), np.zeros(int(np.sum(folds_r == kv)), dtype=bool)) for kv in (0, 1)}
+    ex_rmst_unit = None
+    for h_val in (1e-30, 1e-14, 1e-10, 1.0, 1000.0):
+        ib_h = compute_stratified_identification_bounds(
+            outcome_type="rmst", a_int=a_r, y_raw=t_norm_r * h_val, t_norm_ctx=t_norm_r, ev_ctx=ev_r,
+            horizon=h_val, X_ctx=np.zeros((n_r, 1)), fold_partitions_arm0=fp_r, fold_partitions_arm1=fp_r,
+            abstention_reasons=["insufficient_conditional_followup_support"], positivity_failed=False,
+            seed=0, folds=folds_r, fold_split_seed_effective=17, require_explicit_fold_partitions=True,
+        )
+        y_lo_h = t_norm_r * h_val
+        y_hi_h = np.where((ev_r == 1) | (t_norm_r >= 1.0 - 1e-12), t_norm_r, 1.0) * h_val
+        ex_h = {
+            **_base_diag_e(n_r, 80, 80),
+            "abstained": True, "point_estimate_withheld": True,
+            "abstention_reason": "insufficient_conditional_followup_support",
+            "cate_abstained": True, "cate_abstention_reason": "ate_abstained", "selected_alpha": 0.0,
+            "ctx_mu0_proj": None, "ctx_mu1_proj": None, "ctx_cate_proj": None, "ctx_ate_coherence_err": None,
+            "query_structural_supported": [False, False], "warnings": [],
+            "ate_bound_low": ib_h["ate_bound_low"], "ate_bound_high": ib_h["ate_bound_high"],
+            "manski_ate_bound": ib_h["manski_ate_bound"], "identification_bounds": ib_h,
+        }
+        p_h = _mk_s1_e(ex_h)
+        p_h.validate(2, "rmst", horizon=h_val, n_ctx=n_r, a_ctx=a_r, y_lo_ctx=y_lo_h, y_hi_ctx=y_hi_h, seed=0, n_folds=2)
+        d_h = p_h.digest(f"p101e_h_{h_val}", "r9_unified", version="v3", strict=True)
+        assert len(d_h) == 64
+        if h_val == 1.0:
+            ex_rmst_unit = (ex_h, y_lo_h, y_hi_h, d_h)
+    assert ex_rmst_unit is not None
+    ex_u, yl_u, yh_u, d_u_v3 = ex_rmst_unit
+
+    # --- 2. P1-01D (4 RMST arm bounds in v3 digest + authenticated; 999 counts/overlap/f_ext; full validate <-> v3 parity) ---
+    for arm_bk in ("rmst0_bound", "rmst1_bound", "manski_rmst0_bound", "manski_rmst1_bound"):
+        ex_ab = copy.deepcopy(ex_u)
+        ex_ab["identification_bounds"][arm_bk] = [0.0, 0.01]
+        p_ab = _mk_s1_e(ex_ab)
+        assert p_ab.digest("p101e_h_1.0", "r9_unified", version="v3", strict=False) != d_u_v3, f"v3 digest missed {arm_bk}"
+        with pytest.raises(ValueError):
+            p_ab.validate(2, "rmst", horizon=1.0, n_ctx=n_r, a_ctx=a_r, y_lo_ctx=yl_u, y_hi_ctx=yh_u, seed=0, n_folds=2)
+        with pytest.raises(ValueError):
+            p_ab.digest("p101e_h_1.0", "r9_unified", version="v3", strict=True)
+        # Deletion & None of any RMST arm-bound field rejected in BOTH
+        for mode_rm in ("none", "del"):
+            ex_rm = copy.deepcopy(ex_u)
+            if mode_rm == "none":
+                ex_rm["identification_bounds"][arm_bk] = None
+            else:
+                del ex_rm["identification_bounds"][arm_bk]
+            p_rm = _mk_s1_e(ex_rm)
+            with pytest.raises(ValueError):
+                p_rm.validate(2, "rmst", horizon=1.0, n_ctx=n_r, a_ctx=a_r, y_lo_ctx=yl_u, y_hi_ctx=yh_u, seed=0, n_folds=2)
+            with pytest.raises(ValueError):
+                p_rm.digest("p101e_h_1.0", "r9_unified", version="v3", strict=True)
+
+    p101d_parity_attacks = [
+        ("n_sup_tr_999", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].__setitem__("n_sup_tr", 999)),
+        ("ess_rb_tr_999", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].__setitem__("ess_rb_tr", 999.0)),
+        ("f_ext_tr_999", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].__setitem__("f_ext_tr", 999.0)),
+        ("n_unsup_arm_tr_999", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].__setitem__("n_unsup_arm_tr", 999)),
+        ("n_sup_0_ess_rb_5", lambda e: e["identification_bounds"]["fold_arm_tr_support_metrics"][0][0].update({"n_sup_tr": 0, "n_at_risk_h_tr": 0, "ess_rb_tr": 5.0})),
+        ("inconsistent_fold_demoted", lambda e: e["identification_bounds"].__setitem__("fold_demoted_arms", [[False, True], [True, True]])),
+        ("negative_targ_weight", lambda e: e["identification_bounds"]["ctx_targ_weights_arm0"].__setitem__(0, -1.0)),
+        ("inconsistent_horizon_class", lambda e: e["identification_bounds"]["ctx_row_horizon_class_arm0"].__setitem__(0, 2)),
+        ("non_nesting_id_set_ci", lambda e: e["identification_bounds"].__setitem__("identified_set_ci_bound", [-0.01, 0.01])),
+        ("removed_ib_none_narrow_top", lambda e: e.update({"identification_bounds": None, "ate_bound_low": -0.01, "ate_bound_high": 0.01})),
+        ("removed_ib_del_narrow_top", lambda e: (e.pop("identification_bounds", None), e.update({"ate_bound_low": -0.01, "ate_bound_high": 0.01}))),
+    ]
+    for lbl_p1, fn_p1 in p101d_parity_attacks:
+        ex_p1 = copy.deepcopy(ex_u)
+        fn_p1(ex_p1)
+        p_p1 = _mk_s1_e(ex_p1)
+        with pytest.raises(ValueError):
+            p_p1.validate(2, "rmst", horizon=1.0, n_ctx=n_r, a_ctx=a_r, y_lo_ctx=yl_u, y_hi_ctx=yh_u, seed=0, n_folds=2)
+        with pytest.raises(ValueError):
+            p_p1.digest(f"p101d_{lbl_p1}", "r9_unified", version="v3", strict=True)
+
+    # --- 3. P1-02D (1e-10 ESS, effective_rank=0.5, IPW ESS=0 / ESS=1 & m=1 on n=80 rejected; ess_rmst=0/1 allowed) ---
+    ex_s3_e = copy.deepcopy(ex_u)
+    ex_s3_e.update({
+        "abstained": False, "point_estimate_withheld": False, "abstention_reason": None,
+        "cate_abstained": False, "cate_abstention_reason": None, "selected_alpha": 0.5,
+        "ctx_mu0_proj": [0.2, 0.4] * 80, "ctx_mu1_proj": [0.3, 0.7] * 80,
+        "ctx_cate_proj": [0.1, 0.3] * 80, "ctx_ate_coherence_err": 0.0,
+        "query_structural_supported": [True, True],
+        "ate_bound_low": None, "ate_bound_high": None, "manski_ate_bound": None,
+        "identification_bounds": None,
+        "riesz_ess_arm0": 75.0, "riesz_ess_arm1": 75.0, "nu_ipw": 150.0, "ess_ate_harmonic_diag": 150.0,
+    })
+    ex_s3_e["feasibility"].update({
+        "empirical_support_status": "supported_point_identified",
+        "ate_feasible": True, "ate_abstained": False, "ate_abstention_reasons": [],
+        "cate_feasible": True, "cate_abstained": False, "cate_abstention_reason": None,
+    })
+
+    def _mk_s3_e(ex_map):
+        return CausalPrediction(
+            mu0=np.array([0.2, 0.4]), mu1=np.array([0.3, 0.7]), cate=np.array([0.1, 0.3]),
+            ate=0.2, ate_se=0.05, ate_ci_low=0.1, ate_ci_high=0.3,
+            propensity_q=np.array([0.5, 0.5]), extra=ex_map,
+        )
+
+    # Legitimate RMST edge cases (ess_rmst == 0.0 or 1.0) and exact Kantorovich-boundary clipped IPW (w=[1e4]+[1]*79) PASS!
+    ess_k_exact = (10079.0 * 10079.0) / (1e8 + 79.0)
+    m_k_exact = 10000.0 / 10079.0
+    for ok_mut in (
+        lambda e: e["feasibility"]["metrics"].__setitem__("ess_rmst_arm0", 0.0),
+        lambda e: e["feasibility"]["metrics"].__setitem__("ess_rmst_arm0", 1.0),
+        lambda e: e["feasibility"]["metrics"].update({"ess_arm0": ess_k_exact, "ess_ratio_arm0": ess_k_exact / 80.0, "max_weight_share_arm0": m_k_exact}),
+    ):
+        ex_ok_e = copy.deepcopy(ex_s3_e)
+        ok_mut(ex_ok_e)
+        p_ok_e = _mk_s3_e(ex_ok_e)
+        p_ok_e.validate(2, "rmst", horizon=1.0, n_ctx=n_r, a_ctx=a_r)
+        assert len(p_ok_e.digest("p102d_ok_e", "r9_unified", version="v3", strict=True)) == 64
+
+    p102d_2e_attacks = [
+        ("loo1_ess_1e_10", lambda e: e["feasibility"]["metrics"].update({"ess_raw_loo1_arm0": 1e-10, "ess_raw_loo1_ratio_arm0": 1e-10 / 79.0})),
+        ("rmst_ess_1e_10", lambda e: e["feasibility"]["metrics"].__setitem__("ess_rmst_arm0", 1e-10)),
+        ("riesz_ess_1e_10", lambda e: e.__setitem__("riesz_ess_arm0", 1e-10)),
+        ("effective_rank_0p5", lambda e: e["feasibility"]["metrics"].update({"effective_rank": 0.5, "p_eff_over_n_min": 0.5 / 80.0})),
+        ("ipw_ess_0_pos_n", lambda e: e["feasibility"]["metrics"].update({"ess_arm0": 0.0, "ess_ratio_arm0": 0.0, "max_weight_share_arm0": 1.0})),
+        ("ipw_ess_1_m_1_n80", lambda e: e["feasibility"]["metrics"].update({"ess_arm0": 1.0, "ess_ratio_arm0": 1.0 / 80.0, "max_weight_share_arm0": 1.0})),
+        ("loo1_ess_1_n79", lambda e: e["feasibility"]["metrics"].update({"ess_raw_loo1_arm0": 1.0, "ess_raw_loo1_ratio_arm0": 1.0 / 79.0})),
+    ]
+    for lbl_2e, fn_2e in p102d_2e_attacks:
+        ex_2e = copy.deepcopy(ex_s3_e)
+        fn_2e(ex_2e)
+        p_2e = _mk_s3_e(ex_2e)
+        with pytest.raises(ValueError):
+            p_2e.validate(2, "rmst", horizon=1.0, n_ctx=n_r, a_ctx=a_r)
+        with pytest.raises(ValueError):
+            p_2e.digest(f"p102d_{lbl_2e}", "r9_unified", version="v3", strict=True)
+
+    # --- 4. P1-04D (Astra balanced 70-noisy-binary fixture + 3-level [0,1,1e7] coding + null control) ---
+    n_4e = 600
+    folds_4e = (np.arange(n_4e) % 5).astype(np.int64)
+    x_half_e = np.concatenate([np.zeros(300, dtype=np.float64), np.ones(300, dtype=np.float64)])
+    x_split_e = np.tile(np.concatenate([np.zeros(180, dtype=np.float64), np.ones(120, dtype=np.float64)]), 2)
+    a_4e = (x_half_e.astype(np.int64) ^ x_split_e.astype(np.int64)).astype(np.int64)
+    rng_4e = np.random.default_rng(0)
+    z_bal_half = np.zeros((300, 70), dtype=np.float64)
+    for j_c in range(70):
+        col_c = x_split_e[:300].copy()
+        for fk_c in range(5):
+            z_idx = np.flatnonzero((np.arange(300) % 5 == fk_c) & (x_split_e[:300] == 0))
+            col_c[rng_4e.choice(z_idx, size=6, replace=False)] = 1.0
+        z_bal_half[:, j_c] = col_c
+    z_bal_70 = np.vstack([z_bal_half, z_bal_half])
+    X_bal = np.column_stack([x_half_e, z_bal_70])
+
+    def _run_4e(X_m, a_v):
+        st_e = FactualStudy("p104d_2e", "binary", "tabular_only", a_v, np.zeros(n_4e), 4, X_m, X_m[:4])
+        fp0_e, fp1_e = fit_fold_local_positivity_partitions_full(st_e, None, folds_4e)
+        return (
+            [int(np.sum(fp0_e[k][1])) for k in range(5)],
+            [int(np.sum(fp1_e[k][1])) for k in range(5)],
+            [fp0_e[k][1] for k in range(5)],
+            [fp1_e[k][1] for k in range(5)],
+        )
+
+    c0_b, c1_b, m0_b, m1_b = _run_4e(X_bal, a_4e)
+    assert c0_b == [60, 60, 60, 60, 60] and c1_b == [60, 60, 60, 60, 60]
+    # Exact zero FP and zero FN on balanced 70-predictor fixture!
+    for k in range(5):
+        assert int(np.sum(m0_b[k] & (a_4e[folds_4e == k] == 0))) == 0
+        assert int(np.sum(m1_b[k] & (a_4e[folds_4e == k] == 1))) == 0
+    z_bal_hf = z_bal_70.copy()
+    z_bal_hf[:, :35] = 1.0 - z_bal_hf[:, :35]
+    for X_alt in (
+        X_bal[:, ::-1].copy(),
+        np.hstack([X_bal, z_bal_70]),
+        np.hstack([X_bal, 1.0 - z_bal_70]),
+        np.column_stack([1.0 - x_half_e, z_bal_hf]),
+    ):
+        c0_a, c1_a, m0_a, m1_a = _run_4e(X_alt, a_4e)
+        assert c0_a == c0_b and c1_a == c1_b
+        for k in range(5):
+            assert np.array_equal(m0_a[k], m0_b[k]) and np.array_equal(m1_a[k], m1_b[k])
+    c0_bsw, c1_bsw, _, _ = _run_4e(X_bal, 1 - a_4e)
+    assert c0_bsw == c1_b and c1_bsw == c0_b
+
+    # 3-level injective relabeling [0,1,2] <-> [0,1,1e7] <-> [0,1e7,1]
+    x3_raw = np.tile(np.array([0, 1, 2], dtype=np.float64), 200)
+    a3_e = ((x3_raw == 2).astype(np.int64) ^ (x_half_e == 1).astype(np.int64)).astype(np.int64)
+    ref_m3 = None
+    for code_map in ({0: 0.0, 1: 1.0, 2: 2.0}, {0: 0.0, 1: 1.0, 2: 1e7}, {0: 0.0, 1: 1e7, 2: 1.0}):
+        x3_enc = np.vectorize(code_map.get)(x3_raw)
+        c0_3, c1_3, m0_3, m1_3 = _run_4e(np.column_stack([x3_enc, x_half_e]), a3_e)
+        assert c0_3 == [60, 60, 60, 60, 60] and c1_3 == [60, 60, 60, 60, 60]
+        if ref_m3 is None:
+            ref_m3 = (m0_3, m1_3)
+        else:
+            for k in range(5):
+                assert np.array_equal(m0_3[k], ref_m3[0][k]) and np.array_equal(m1_3[k], ref_m3[1][k])
+
+    # Pure null balanced 70-predictor randomized trial: 0% false positives!
+    a_null_e = np.random.default_rng(123).binomial(1, 0.5, size=n_4e).astype(np.int64)
+    c0_ne, c1_ne, _, _ = _run_4e(X_bal, a_null_e)
+    assert c0_ne == [0, 0, 0, 0, 0] and c1_ne == [0, 0, 0, 0, 0]
 
 
 
