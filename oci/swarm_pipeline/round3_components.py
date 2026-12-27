@@ -1393,10 +1393,32 @@ def _fit_tan_anchored_bal(
         b0 = float(x_pol[0])
         b = x_pol[1:]
     else:
+        v0 = float(obj(x0)[0])
         if not (res.success and np.all(np.isfinite(res.x))):
             return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
-        b0 = float(res.x[0])
-        b = res.x[1:]
+        lo_v = np.array([-4.0] + [-8.0] * p, dtype=np.float64)
+        hi_v = np.array([4.0] + [8.0] * p, dtype=np.float64)
+        x_sol = np.clip(np.asarray(res.x, dtype=np.float64), lo_v, hi_v)
+        cur_loss, cur_grad = obj(x_sol)
+        # Explicit scale-relative box-projected KKT + monotone descent check on non-tight path
+        # (P2-03B; matches default L-BFGS-B ftol=2.22e-9 stopping tolerance while preserving exact
+        # bare V35_BASE M1j c8370880 parity).
+        pg = np.where(
+            x_sol <= lo_v + 1e-12,
+            np.minimum(0.0, cur_grad),
+            np.where(x_sol >= hi_v - 1e-12, np.maximum(0.0, cur_grad), cur_grad),
+        )
+        pg_scale = max(1.0, abs(v0), abs(cur_loss))
+        kkt_ok = bool(
+            math.isfinite(cur_loss)
+            and cur_loss <= v0 + 1e-12
+            and np.all(np.isfinite(pg))
+            and float(np.max(np.abs(pg))) <= 1e-2 * pg_scale
+        )
+        if not kkt_ok:
+            return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
+        b0 = float(x_sol[0])
+        b = x_sol[1:]
     # Row-independent linear evaluation on ev
     n_e = int(Z_ev.shape[0])
     zb_e = np.zeros(n_e, dtype=np.float64)
@@ -3646,9 +3668,14 @@ def _strict_xa_loo_propensity(
     """
     n_s = int(len(t_fit))
     t_arr = np.asarray(t_fit, dtype=np.float64).reshape(-1)
-    p_bar = float(np.clip(np.mean(t_arr), eta_clip, 1.0 - eta_clip)) if n_s > 0 else 0.5
+    # Exact leave-one-out marginal intercept (sum(t) - t_i) / (n - 1): zero self-dependence (P2-02C)
+    p_loo = (
+        np.clip((float(np.sum(t_arr)) - t_arr) / float(n_s - 1), eta_clip, 1.0 - eta_clip)
+        if n_s >= 2
+        else np.full(n_s, 0.5, dtype=np.float64)
+    )
     if n_s < 12 or float(np.std(t_arr)) <= 1e-12:
-        return np.full(n_s, p_bar, dtype=np.float64)
+        return p_loo
     G = np.zeros((n_s, n_s), dtype=np.float64)
     n_active = 0
     raw_blocks: list[np.ndarray] = []
@@ -3675,30 +3702,33 @@ def _strict_xa_loo_propensity(
         G += (Bc @ Bc.T) / tr_g
         n_active += 1
     if n_active == 0:
-        return np.full(n_s, p_bar, dtype=np.float64)
+        return p_loo
     G = 0.5 * (G + G.T) / float(n_active)
     try:
         evals, evecs = np.linalg.eigh(G)
     except np.linalg.LinAlgError:
-        return np.full(n_s, p_bar, dtype=np.float64)
+        return p_loo
     evals = np.maximum(evals, 0.0)
     if float(np.max(evals)) <= 1e-12:
-        return np.full(n_s, p_bar, dtype=np.float64)
+        return p_loo
     tc = t_arr - float(np.mean(t_arr))
     vtc = evecs.T @ tc
     v2 = evecs * evecs
+    inv_n = 1.0 / float(n_s)
     best_mse = float("inf")
-    best_pred = np.zeros(n_s, dtype=np.float64)
+    best_pred = p_loo.copy()
+    # Exact full hat diagonal h_ii = 1/n + sum_k v_ik^2 * mu_k/(mu_k + lam*n) removes both
+    # intercept and covariate self-influence (reducing identically to p_loo when G -> 0; P2-02C).
     for lam_g in (0.1, 1.0, 10.0, 100.0):
         shrink = evals / (evals + lam_g * float(n_s))
-        h_diag = np.clip(v2 @ shrink, 0.0, 0.90)
+        h_diag = np.clip(inv_n + (v2 @ shrink), 0.0, 0.90)
         y_hat_in = evecs @ (shrink * vtc)
         loo_res = (tc - y_hat_in) / np.maximum(1.0 - h_diag, 0.10)
         mse = float(np.mean(loo_res * loo_res))
         if math.isfinite(mse) and mse < best_mse:
             best_mse = mse
-            best_pred = tc - loo_res
-    return np.clip(p_bar + best_pred, eta_clip, 1.0 - eta_clip)
+            best_pred = t_arr - loo_res
+    return np.clip(best_pred, eta_clip, 1.0 - eta_clip)
 
 
 def fit_calibrated_riesz_sl_arm(
