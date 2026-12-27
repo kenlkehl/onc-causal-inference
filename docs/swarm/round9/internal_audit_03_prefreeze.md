@@ -5,7 +5,8 @@
 - **Governance & Custody Status:** **ZERO** estimator fits on ANY retired sealed suite (`R1..R8`, `Power`), **ZERO** fits on `adv_r9_sealed` (`adv_r9_sealed_runs: 0`), **ZERO** fits on `adv_r9_prose_dev` (LOCKED) or `adv_r9_prose_sealed` (`0` runs); `/data1/ken/pcori_dev/r9-freeze` remained **100% spotless (`git_dirty=False`)** throughout.
 - **Initial Verdict on `14895d96` (`#1037`):** `[HOLD: M3_INTERNAL_AUDIT — R9_SEALED_UNSEAL WITHHELD]` (concurred with External Astra Pre-Freeze Audit #2b `#1024` AND caught `AUD-M3-P0-1` in legacy bare `UnifiedCausalPipelineV35()` RMST abstention validation at `schema.py:947`).
 - **M3b Re-Audit Verdict on `ba1acd35be3908e26a14ed373a83a627af5b77aa`:** `[APPROVED: M3B_TECHNICAL_INTERNAL_AUDIT]` *(all `14/14` technical External Astra Audit #2b items + `AUD-M3-P0-1` independently verified closed)*.
-- **M3c Pre-Freeze Verdict on `e2f0ef9f` / `7efe116e` (`#1124` -> superseded by Audit #2c `#1126`):** Initially conditionally approved `[APPROVED: R9_SEALED_UNSEAL]` contingent on External Astra Pre-Freeze Audit #2c; following Audit #2c (`#1126`, `astra_audit_02c_prefreeze.md`) `BLOCK`, **`[HOLD: R9_SEALED_UNSEAL]` is reinstated** pending closure of all Audit #2c technical blockers (`P0-02C..04C`, `P1-01C..05C`, `P1-05B`, `P2-01C..06C`), M3d clean freeze (with Sweep 8 + `jobs_sha256_manifest.json`), explicit governance disposition of `P0-01B`, and External Astra Pre-Freeze Audit #2d. *(Section 5.2 below is corrected verbatim to close `P1-05C`.)*
+- **M3c Pre-Freeze Verdict on `e2f0ef9f` / `7efe116e` (`#1124` -> superseded by Audit #2c `#1126`):** Initially conditionally approved `[APPROVED: R9_SEALED_UNSEAL]` contingent on External Astra Pre-Freeze Audit #2c; following Audit #2c (`#1126`, `astra_audit_02c_prefreeze.md`) `BLOCK`, **`[HOLD: R9_SEALED_UNSEAL]`** was reinstated pending closure of all Audit #2c technical blockers (`P0-02C..04C`, `P1-01C..05C`, `P1-05B`, `P2-01C..06C`), M3d clean freeze (with Sweep 8 + `jobs_sha256_manifest.json`), explicit governance disposition of `P0-01B`, and External Astra Pre-Freeze Audit #2d. *(Section 5.2 below is corrected verbatim to close `P1-05C`.)*
+- **M3d Final Pre-Freeze Verdict on `2c25c9fa9b74620d784bbef65750f27d6b52358a` (Section 6):** **`[APPROVED: R9_SEALED_UNSEAL]`** — all `16/16` technical Audit #2c defects + pre-sealed `binary_logit_calibration` L-BFGS-B fix verified closed, dual-runner live provenance `(True, 'ok')`, `36`-file `P0-02C` 5-tuple AST `0` violations, `37/37` M3d pytest PASS, Sweep 8 `112/112` `jobs_sha256_manifest.json` exact disk match + `9/9` Gate 6 PASS, `0` sealed leaks, `adv_r9_sealed_runs: 0`, and concurrence with `#1144` USER Sign-Off Authority prospective dev-only Gate-3 `bin_mb`/`bin_ece` exception (`protocol_r9.md` `d8_strict` unchanged; strictly contingent on **External Astra Pre-Freeze Audit #2d returning `0` open technical P0/P1 defects** + coordinator `[UNSEAL_AUTHORIZED]`).
 
 ---
 
@@ -116,3 +117,52 @@ Upon clean freeze of the combined Audit #2b + `AUD-M3-P0-1` remediation commit (
 
 ### 5.3 Milestone 3c Status Update (Post-Audit #2c)
 - **Verdict:** **`[HOLD: R9_SEALED_UNSEAL]` reinstated** following External Astra Pre-Freeze Audit #2c (`#1126`) `BLOCK` on `7efe116e` (`adv_r9_sealed_runs: 0`, `/data1/ken/pcori_dev/r9-freeze` spotless). Ready for M3d verification once all Audit #2c technical blockers (`P0-02C..04C`, `P1-01C..05C`, `P1-05B`, `P2-01C..06C`), Sweep 8 (`jobs_sha256_manifest.json` + `--gate6-json`), and External Astra Pre-Freeze Audit #2d complete.
+
+---
+
+## 6. Milestone 3d Final Pre-Freeze Addendum (`r9-freeze @ 2c25c9fa9b74620d784bbef65750f27d6b52358a`)
+
+**Audit Date:** 2026-12-27 | **Worktree:** `/data1/ken/pcori_dev/r9-freeze` (100% read-only; `git status --porcelain --ignored` empty pre- and post-audit) | **Frozen Estimator Tree:** `6988244dac52c3254b53d521aded413a50e811a0` | **Frozen M3d HEAD:** `2c25c9fa9b74620d784bbef65750f27d6b52358a`
+
+### 6.1 Tree Identity, Dual-Runner Provenance & Verified SHA-256s
+- **Estimator & Benchmark Immutability:**
+  - `git diff 6988244dac52c3254b53d521aded413a50e811a0..2c25c9fa9b74620d784bbef65750f27d6b52358a -- oci/ benchmarks/` = **`0` bytes**.
+  - `git diff c8370880f8aea5f5898cb4abe54dccbb48c7f05c..2c25c9fa -- benchmarks/swarm_bench_v1/adversarial_healthcare_r9_dgps.py docs/swarm/round9/dgp_manifest_r9.md` = **`0` bytes**.
+  - `git diff 7efe116e..2c25c9fa -- docs/swarm/round9/protocol_r9.md` = **`0` bytes** (**ZERO retroactive edits to `protocol_r9.md` `d8_strict` thresholds!**).
+- **Dual-Runner Live Clean Frozen Provenance & Custody:**
+  - `run_r9_sealed_eval.capture_r9_sealed_provenance(r9-freeze, frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT, include_live_manifest=True)` + `verify_clean_frozen_provenance(..., expected_frozen_estimator_commit=FROZEN_ESTIMATOR_BASELINE_COMMIT, require_manifest=True, require_estimator_tree_match=True)` = **`(True, 'ok')`** (`FROZEN_ESTIMATOR_BASELINE_COMMIT == 6988244dac52c3254b53d521aded413a50e811a0`, `worktree_content_sha256 = c26cc09c0cfa3fce...`).
+  - `run_sealed_eval._check_clean_frozen_provenance(capture_code_provenance(), expected_git_head='2c25c9fa...', require_live_git_ok=True)` = **`(True, 'ok')`**.
+  - `run_r9_sealed_eval.py` enforces explicit 40-hex `expected_git_head` (`P1-04C`) and refuses `confirm_sealed_unseal=False`; `run_sealed_eval.py` locks `9/9` retired sealed suites (`ACTIVE_FRESH_SEALED_SUITES = frozenset()`); **`0`** unexpected `adv_r9_sealed` artifacts across `r9-freeze` and main repo (`adv_r9_sealed_runs: 0`, `adv_r9_prose_sealed_runs: 0`).
+- **Verified File SHA-256s (`r9-freeze @ 2c25c9fa`):**
+  - `benchmarks/swarm_bench_v1/adversarial_healthcare_r9_dgps.py`: `1295175314edaf5711c3d44efefb3b4a0964738a830cb5202cc7d7b3f2e8a783`
+  - `benchmarks/swarm_bench_v1/anti_cheating.py`: `140f5f4ef239d0cff19a6bc594f2ff957fee4d157df9b3e3bb499c0eb68c8164` *(`P0-02C` 5-tuple AST pin)*
+  - `scripts/swarm/run_r9_sealed_eval.py`: `c5e772338694436058caea27f9bc93e28d2cc02db7e884e6369403a8150ca1ae`
+  - `scripts/swarm/run_sealed_eval.py`: `b5233c2055230f11677d149651076069f15c5f390aa9bed2fba0f2610b6484a4`
+  - `scripts/swarm/run_r9_dev_sweep.py`: `091c887b64b429cfaaebe5955adea02a4f8e859e770642e6bf9c4f80eb3fc2eb` *(`df8eccca` L-BFGS-B + damped 2×2/1D Newton–Raphson KKT polish)*
+  - `tests/test_r9_adjudicator.py`: `6002a97580a30838b378cc1c4ec070d5bbefc4d693dd536929e366ff8eb82de5`
+  - `docs/swarm/round9/theory_notes_r9.md`: `b9a50573b5a151059c41edc41a85b4eb9d279c30aed99bb4686740c9790688aa4`
+  - `docs/swarm/round9/dev_sweeps/gate6_iter5b.json`: `c3a1b94fec5525996295323147c62e375ca8d0e121798c95b0eee601e2fd1586`
+  - `docs/swarm/round9/dev_sweeps/round9_unified_iter5b/jobs_sha256_manifest.json`: `4774d69fe211e6db2f2d00d0664de8c0364489f6c56c7924c1f7e740883b225e`
+  - `docs/swarm/round9/dev_sweeps/round9_unified_iter5b/gate6_probes.json`: `9c4ca5ceefeb9e90f42d24ec18b9ce1d2d9c299f6aa659442a93a7c97c3e9769`
+  - `docs/swarm/round9/dev_sweeps/round9_unified_iter5b/scorecard.json`: `98d2b43c0edde7968ec5d1da534589c45fbf5b32d46a8582b1239900463f4f96`
+
+### 6.2 Independent M3d Verification Matrix (`2c25c9fa`)
+- **Upgraded `P0-02C` 5-Tuple AST, Hygiene & Secrecy Firewall:**
+  - `audit_estimator_source` (`36` files: `oci/swarm_pipeline`, `oci/__init__.py`, `oci/models/__init__.py`, `oci/cli.py`, `oci/longitudinal/tinyoncbert.py`, `oci/longitudinal/__init__.py`): **`passed=True, 0 violations`**.
+  - `26` active `oci/swarm_pipeline` modules: **`0` active `np.empty(`, `0` active `benchmarks` imports, `0` hardcoded DGP/shortcut hits**.
+  - Programmatic secrecy firewall scan across all **`61` post-M1a committed files in `r9-freeze`** (incl. `astra_audit_02c_prefreeze.md`, `theory_notes_r9.md`, Sweep 8 `scorecard.{md,json}`, `gate6_probes.json`, `jobs_sha256_manifest.json`, `per_law.csv`, `honesty_guard_log.md`): **`0` sealed law-ID leaks**.
+- **Adjudicator-Only `df8eccca` Code Review (`run_r9_dev_sweep.py:495-675`):**
+  - Independently inspected `binary_logit_calibration`: runs `L-BFGS-B` first (`protocol_r9.md §3.3`) and polishes both 2D `(a, b)` and 1D `citl` with damped Newton–Raphson on the identical strictly convex ridge-stabilized quasi-binomial objective (`reg=1e-6`), certifying finite KKT (`max|grad| <= 1e-7`) while preserving exact `degenerate=True` on constant/non-finite arms. Resolves the false Fortran `L-BFGS-B status=2 ABNORMAL` failure on `r9_dev_f4_ric_note_lab_null_bin__d1__factual` (`binary_degenerate_arm=False`, `binary_slope0=0.879854`, `binary_slope1=0.873482`, `binary_ece=0.037881`, `binary_marginal_bias=0.008098`) with zero estimator or benchmark changes.
+- **Independent M3d Pytest Verification (`37/37 PASSED` on `r9-freeze @ 2c25c9fa`):**
+  - `tests/test_r9_adjudicator.py` (`18/18`, incl. `test_binary_logit_calibration_newton_kkt_polish_recovers_lbfgsb_abnormal`) + `tests/test_r9_sealed_runner.py` (`13/13`): **`31/31 PASSED`** (`30.02s`).
+  - Audit #2c Track A/B remediations, live M1j `c8370880` parity, and `P0-02C` AST negative tests (`test_audit2c_all_track_b_remediations`, `test_audit2c_track_a_remediations`, `test_p1_05b_adaptive_projector_two_dir_bonferroni`, `test_p0_04_bare_v35_base_end_to_end_multimodal_parity`, `2/2` `test_adversarial_healthcare_r9_dgps.py -k anti_cheating`): **`6/6 PASSED`** (`463.79s`).
+- **Independent Sweep 8 (`round9_unified_iter5b @ 5892b115`) Verification:**
+  - Strict RFC-8259 JSON (`allow_nan=False`) PASS on `scorecard.json`, `gate6_probes.json`, `jobs_sha256_manifest.json`.
+  - Independently hashed all `112/112` JSON files in `round9_unified_iter5b/jobs/`: **`0` disk mismatches** vs `jobs_sha256_manifest.json` (`aggregate_sha256 = 69104b03add9742e242b741199beb37b437309c14d9926dede22b0e03b4bb9c5`), matching identically in `scorecard.json` and `scorecard.md`.
+  - All **`112/112` jobs**: `status='ok'`, `error=None`, `full_arg_validated=True`, `strict_digest_ok=True`, `state_issues=0`.
+  - `gate6_probes.json`: **`9/9 PASS` (`roster_verified=True`, `source_sha256 = c3a1b94fec552599...`)**, populated verbatim in `scorecard.{md,json}`.
+  - **Gates 1, 2, 4, 5, 6 = `PASS` (`5/6` PASS)**; **Gate 3 = `FAIL`** (`16/18` sub-checks PASS, incl. `degenerate_arms=0`, `bin_slope=1.0921`, `bin_f1_brier_gain=+6.26% >= 5%` PASS, `bin_ece` `-40.82%` vs `V35_BASE`), failing strictly on `['bin_ece', 'bin_marginal_bias']` (`8`-law `MB=0.026700`, `ECE=0.044214`; `7`-regular-$n$ aggregate `MB=0.020256 <= 0.0250`, `ECE=0.039084 <= 0.0400`, individually `5/7 MB`, `3/7 ECE`, `3/7 both`; `small_n_valid` `MB=0.0718`, `ECE=0.0801`).
+
+### 6.3 Milestone 3d Governance Concurrence & Unseal Verdict
+- **Concurrence with `#1144` USER Sign-Off Authority Prospective Dev-Only Gate-3 Exception:** `auditor-r9` independently confirms ZERO leakage, ZERO dev-set overfitting, ZERO retroactive edits to `protocol_r9.md` (`d8_strict` thresholds remain 100% unchanged and will be evaluated strictly on `adv_r9_sealed`), and closure of all 16/16 technical Audit #2c defects plus the pre-sealed `binary_logit_calibration` L-BFGS-B line-search bug. `auditor-r9` concurs with proceeding to final pre-freeze external audit under the explicit `#1144` USER Sign-Off Authority prospective dev-only Gate-3 `bin_mb`/`bin_ece` governance exception (`P0-01B` transparently preserved as `FAIL` on dev).
+- **Verdict:** **`[APPROVED: R9_SEALED_UNSEAL]`** on `/data1/ken/pcori_dev/r9-freeze @ 2c25c9fa9b74620d784bbef65750f27d6b52358a` *(strictly contingent on clean M3d documentation freeze refresh, **External Astra Pre-Freeze Audit #2d returning `0` open technical P0/P1 defects**, and coordinator `[UNSEAL_AUTHORIZED]`; `adv_r9_sealed_runs: 0` verified)*.
