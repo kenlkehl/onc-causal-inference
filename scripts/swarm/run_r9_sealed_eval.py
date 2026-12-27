@@ -87,7 +87,7 @@ EXPECTED_ENCODER_WEIGHTS_SHA256 = (
 EXPECTED_ENCODER_TOKENIZER_SHA256 = (
     "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f"
 )
-FROZEN_ESTIMATOR_BASELINE_COMMIT = "14895d96cde5c476dfd78b3c26144c9d86c2bea2"
+FROZEN_ESTIMATOR_BASELINE_COMMIT = "ba1acd35be3908e26a14ed373a83a627af5b77aa"
 
 EXPECTED_N_LAWS = 26
 EXPECTED_N_DRAWS = 8
@@ -311,7 +311,13 @@ def capture_r9_sealed_provenance(
 
         m_obj = compute_r9_sealed_eval_manifest()
         manifest_sha = str(m_obj.get("manifest_sha256") or "")
-        generator_sha = str(m_obj.get("generator_source_sha256") or "")
+        gen_path = (
+            repo_root
+            / "benchmarks"
+            / "swarm_bench_v1"
+            / "adversarial_healthcare_r9_dgps.py"
+        )
+        generator_sha = _sha256_file(gen_path) if gen_path.is_file() else ""
 
     return {
         "suite": SUITE_NAME,

@@ -2,8 +2,8 @@
 
 STRICT GOVERNANCE:
   - Uses ONLY tiny synthetic studies and mocked predictions.
-  - NEVER imports or calls `get_adversarial_healthcare_r9_sealed_eval_laws()`,
-    `compute_r9_sealed_eval_manifest()`, or `adv_r9_sealed` data!
+  - NEVER calls `get_adversarial_healthcare_r9_sealed_eval_laws()` or samples
+    any `adv_r9_sealed` study/draw (metadata-only manifest SHA-256 hash check only)!
 """
 from __future__ import annotations
 
@@ -1357,3 +1357,35 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
         rse.ACTIVE_SUITE_SPECS.update(orig_specs)
         rse._validate_and_sig_provenance = orig_vsig
         rse._validate_record_payload = orig_vpay
+
+
+def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
+    """HG9-M4-4: capture_r9_sealed_provenance(..., include_live_manifest=True) hashes
+    adversarial_healthcare_r9_dgps.py directly and passes verify_clean_frozen_provenance
+    on clean frozen r9-freeze (strictly read-only metadata check; ZERO adv_r9_sealed fits)."""
+    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "ba1acd35be3908e26a14ed373a83a627af5b77aa"
+    prov_repo = mod.capture_r9_sealed_provenance(
+        REPO_ROOT,
+        include_live_manifest=True,
+        frozen_estimator_commit=mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+    )
+    assert prov_repo["adv_r9_sealed_manifest_sha256"] == mod.EXPECTED_MANIFEST_SHA256
+    assert prov_repo["adv_r9_sealed_generator_sha256"] == mod.EXPECTED_GENERATOR_SHA256
+    assert prov_repo["estimator_tree_matches_frozen"] is True
+
+    r9_freeze = Path("/data1/ken/pcori_dev/r9-freeze")
+    if (r9_freeze / ".git").exists():
+        prov_frz = mod.capture_r9_sealed_provenance(
+            r9_freeze,
+            include_live_manifest=True,
+            frozen_estimator_commit=mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+        )
+        ok_f, msg_f = mod.verify_clean_frozen_provenance(
+            prov_frz,
+            expected_manifest_sha256=mod.EXPECTED_MANIFEST_SHA256,
+            expected_generator_sha256=mod.EXPECTED_GENERATOR_SHA256,
+            require_manifest=True,
+            require_estimator_tree_match=True,
+        )
+        assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
+        assert msg_f == "ok"
