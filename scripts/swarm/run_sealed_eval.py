@@ -26,6 +26,7 @@ import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -391,6 +392,176 @@ def _validate_simplex_weight_dict(
             raise ValueError(f"ACTIVE {field_name} weights must sum to 1.0 for {rk_art}, got sum={w_sum!r}")
 
 
+_OOF_SELECTION_ALLOWED_KEYS = frozenset(
+    {
+        "z_margin",
+        "require_orthogonal_rloss",
+        "selected_alpha_pre_collapse",
+        "selected_alpha",
+        "collapsed_to_s2",
+        "alpha_scores",
+        "alpha_grid",
+        "oof_loss_by_alpha",
+        "oof_r_loss_gain_by_alpha",
+        "opened",
+        "bag_amb_unit",
+        "krogh_vedelsby_bag_amb_unit",
+    }
+)
+_OOF_ALPHA_SCORE_ALLOWED_KEYS = frozenset(
+    {
+        "mean_diff",
+        "se_diff",
+        "z_improv",
+        "arms_ok",
+        "accepted",
+        "skip_reason",
+        "orth_rloss_mean_diff",
+        "orth_rloss_se_diff",
+        "orth_rloss_z_improv",
+        "orth_rloss_ok",
+    }
+)
+_RMST_LRT_EXACT_KEYS = frozenset(
+    {
+        "active",
+        "calibration_note",
+        "n_arms",
+        "n_streams",
+        "streams",
+        "q_grid",
+        "checkpoints",
+        "m_tot",
+        "m_b1",
+        "m_b2_lrt",
+        "m_b2_comp",
+        "n_hits",
+        "best_observed",
+    }
+)
+_R9_SCHEMA_MARKERS = (
+    "feasibility",
+    "query_structural_supported",
+    "cate_abstained",
+    "capture_state_shift",
+    "ctx_ate_coherence_err",
+    "ctx_mu0_proj",
+)
+
+
+def _is_r9_extra(ex: Any) -> bool:
+    return bool(isinstance(ex, Mapping) and any(rk in ex for rk in _R9_SCHEMA_MARKERS))
+
+
+def _validate_oof_selection_schema(oof_sel: Any, *, rk_art: Any) -> None:
+    """Strictly validate nested oof_selection semantic schema (P0-03B Part B)."""
+    if not isinstance(oof_sel, Mapping) or not _is_valid_json_nested_value(oof_sel):
+        raise ValueError(
+            f"ACTIVE oof_selection must be valid JSON mapping or None for {rk_art}, got={type(oof_sel).__name__}"
+        )
+    extra_keys = set(oof_sel.keys()) - _OOF_SELECTION_ALLOWED_KEYS
+    if extra_keys:
+        raise ValueError(
+            f"ACTIVE oof_selection contains unexpected keys {sorted(extra_keys)} for {rk_art}"
+        )
+    if "z_margin" in oof_sel:
+        zm = oof_sel["z_margin"]
+        if isinstance(zm, bool) or not isinstance(zm, (int, float)) or not math.isfinite(float(zm)) or float(zm) < 0.0:
+            raise ValueError(f"ACTIVE oof_selection.z_margin invalid for {rk_art}: {zm!r}")
+    for bk in ("require_orthogonal_rloss", "collapsed_to_s2", "opened"):
+        if bk in oof_sel and type(oof_sel[bk]) is not bool:
+            raise ValueError(f"ACTIVE oof_selection.{bk} must be strict bool for {rk_art}, got={oof_sel[bk]!r}")
+    for ak in ("selected_alpha", "selected_alpha_pre_collapse"):
+        if ak in oof_sel and oof_sel[ak] is not None:
+            av = oof_sel[ak]
+            if isinstance(av, bool) or not isinstance(av, (int, float)) or not math.isfinite(float(av)) or not (0.0 <= float(av) <= 1.0):
+                raise ValueError(f"ACTIVE oof_selection.{ak} must be finite float in [0, 1] for {rk_art}, got={av!r}")
+    for bak in ("bag_amb_unit", "krogh_vedelsby_bag_amb_unit"):
+        if bak in oof_sel and oof_sel[bak] is not None:
+            bv = oof_sel[bak]
+            if isinstance(bv, bool) or not isinstance(bv, (int, float)) or not math.isfinite(float(bv)) or float(bv) < 0.0:
+                raise ValueError(f"ACTIVE oof_selection.{bak} invalid for {rk_art}: {bv!r}")
+    for lk in ("alpha_grid", "oof_loss_by_alpha", "oof_r_loss_gain_by_alpha"):
+        if lk in oof_sel and oof_sel[lk] is not None:
+            lv = oof_sel[lk]
+            if type(lv) is not list or any(
+                isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x))
+                for x in lv
+            ):
+                raise ValueError(f"ACTIVE oof_selection.{lk} must be list[finite float] for {rk_art}")
+    if "alpha_scores" in oof_sel:
+        asc = oof_sel["alpha_scores"]
+        if not isinstance(asc, Mapping):
+            raise ValueError(
+                f"ACTIVE oof_selection.alpha_scores must be mapping for {rk_art}, got={type(asc).__name__}"
+            )
+        for alpha_k, entry in asc.items():
+            if not isinstance(alpha_k, str) or not isinstance(entry, Mapping):
+                raise ValueError(
+                    f"ACTIVE oof_selection.alpha_scores[{alpha_k!r}] must be str->mapping for {rk_art}"
+                )
+            bad_e = set(entry.keys()) - _OOF_ALPHA_SCORE_ALLOWED_KEYS
+            if bad_e:
+                raise ValueError(
+                    f"ACTIVE oof_selection.alpha_scores[{alpha_k!r}] unexpected keys {sorted(bad_e)} for {rk_art}"
+                )
+            for nb_k in ("mean_diff", "se_diff", "z_improv", "orth_rloss_mean_diff", "orth_rloss_se_diff", "orth_rloss_z_improv"):
+                if nb_k in entry and entry[nb_k] is not None:
+                    nv = entry[nb_k]
+                    if isinstance(nv, bool) or not isinstance(nv, (int, float)) or not math.isfinite(float(nv)):
+                        raise ValueError(
+                            f"ACTIVE oof_selection.alpha_scores[{alpha_k!r}].{nb_k} invalid for {rk_art}: {nv!r}"
+                        )
+            for bb_k in ("arms_ok", "accepted", "orth_rloss_ok"):
+                if bb_k in entry and entry[bb_k] is not None and type(entry[bb_k]) is not bool:
+                    raise ValueError(
+                        f"ACTIVE oof_selection.alpha_scores[{alpha_k!r}].{bb_k} must be bool/None for {rk_art}"
+                    )
+            if "skip_reason" in entry and entry["skip_reason"] is not None and not isinstance(entry["skip_reason"], str):
+                raise ValueError(
+                    f"ACTIVE oof_selection.alpha_scores[{alpha_k!r}].skip_reason must be str/None for {rk_art}"
+                )
+
+
+def _validate_rmst_support_lrt_diag_schema(rmst_lrt: Any, *, rk_art: Any) -> None:
+    """Strictly validate exact 13-key rmst_support_lrt_diag semantic schema (P0-03B Part B)."""
+    if not isinstance(rmst_lrt, Mapping) or not _is_valid_json_nested_value(rmst_lrt):
+        raise ValueError(
+            f"ACTIVE rmst_support_lrt_diag must be valid JSON mapping or None for {rk_art}, got={type(rmst_lrt).__name__}"
+        )
+    got_k = set(rmst_lrt.keys())
+    if got_k != _RMST_LRT_EXACT_KEYS:
+        raise ValueError(
+            f"ACTIVE rmst_support_lrt_diag schema mismatch for {rk_art}: "
+            f"missing={sorted(_RMST_LRT_EXACT_KEYS - got_k)}, extra={sorted(got_k - _RMST_LRT_EXACT_KEYS)}"
+        )
+    if type(rmst_lrt["active"]) is not bool:
+        raise ValueError(f"ACTIVE rmst_support_lrt_diag.active must be bool for {rk_art}")
+    if not isinstance(rmst_lrt["calibration_note"], str):
+        raise ValueError(f"ACTIVE rmst_support_lrt_diag.calibration_note must be str for {rk_art}")
+    for ik in ("n_arms", "n_streams", "m_tot", "m_b1", "m_b2_lrt", "m_b2_comp", "n_hits"):
+        iv = rmst_lrt[ik]
+        if not _is_strict_int(iv) or iv < 0:
+            raise ValueError(f"ACTIVE rmst_support_lrt_diag.{ik} must be non-negative int for {rk_art}, got={iv!r}")
+    for flk in ("q_grid", "checkpoints"):
+        lv = rmst_lrt[flk]
+        if type(lv) is not list or any(
+            isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x))
+            for x in lv
+        ):
+            raise ValueError(f"ACTIVE rmst_support_lrt_diag.{flk} must be list[finite float] for {rk_art}")
+    st_v = rmst_lrt["streams"]
+    if st_v is not None and not isinstance(st_v, (list, Mapping)):
+        raise ValueError(f"ACTIVE rmst_support_lrt_diag.streams must be list/mapping/None for {rk_art}")
+    bo_v = rmst_lrt["best_observed"]
+    if bo_v is not None:
+        if not isinstance(bo_v, Mapping) or any(
+            not isinstance(bk, str) or isinstance(bv, (list, Mapping))
+            for bk, bv in bo_v.items()
+        ):
+            raise ValueError(f"ACTIVE rmst_support_lrt_diag.best_observed must be str->scalar mapping/None for {rk_art}")
+
+
 def _compute_audit_diagnostics_sha256(audit_diag: Mapping[str, Any]) -> str:
     """Canonical SHA-256 over the versioned inference-relevant audit_diagnostics_json payload (M1h P0-D04)."""
     blob = json.dumps(_sanitize_json(dict(audit_diag)), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -475,10 +646,32 @@ def save_prediction_artifact(
             "sentence_nystrom_active": ex.get("sentence_nystrom_active"),
         }
     )
-    pred_sha = pred.digest(study_id, method)
+    is_r9 = _is_r9_extra(ex)
+    pred_digest_v2: str | None = None
+    if is_r9:
+        dig_params = inspect.signature(pred.digest).parameters
+        if "version" not in dig_params or "strict" not in dig_params:
+            raise ValueError(
+                f"R9 prediction artifact for {study_id}:{method} requires CausalPrediction.digest(..., strict=True)"
+            )
+        pred_digest_v2 = str(pred.digest(study_id, method, strict=True))
+        pred_sha = pred_digest_v2
+        r9_extra_str = json.dumps(dict(ex), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    else:
+        pred_sha = pred.digest(study_id, method)
+        r9_extra_str = None
     audit_diag_sha = _compute_audit_diagnostics_sha256(audit_diag)
     bundle_sha = _compute_prediction_bundle_sha256(pred_sha, audit_diag_sha)
     oof_raw = ex.get("_oof_audit_arrays") if isinstance(ex.get("_oof_audit_arrays"), Mapping) else {}
+    digest_meta_payload: dict[str, Any] = {
+        "study_id": study_id,
+        "method": method,
+        "extra": digest_extra,
+        "audit_diagnostics_sha256": audit_diag_sha,
+        "prediction_bundle_sha256": bundle_sha,
+    }
+    if pred_digest_v2 is not None:
+        digest_meta_payload["prediction_digest_v2"] = pred_digest_v2
     save_kw: dict[str, Any] = {
         "mu0": np.asarray(pred.mu0, dtype=np.float64),
         "mu1": np.asarray(pred.mu1, dtype=np.float64),
@@ -491,27 +684,21 @@ def save_prediction_artifact(
         ),
         "digest_meta_json": np.asarray(
             json.dumps(
-                _sanitize_json(
-                    {
-                        "study_id": study_id,
-                        "method": method,
-                        "extra": digest_extra,
-                        "audit_diagnostics_sha256": audit_diag_sha,
-                        "prediction_bundle_sha256": bundle_sha,
-                    }
-                ),
+                _sanitize_json(digest_meta_payload),
                 sort_keys=True,
                 allow_nan=False,
             )
         ),
         "audit_diagnostics_json": np.asarray(json.dumps(audit_diag, sort_keys=True, allow_nan=False)),
     }
+    if r9_extra_str is not None:
+        save_kw["r9_extra_json"] = np.asarray(r9_extra_str)
     for arr_k in ("e_oof", "alpha0_oof", "alpha1_oof", "mu0_oof", "mu1_oof"):
         if arr_k in oof_raw and oof_raw[arr_k] is not None:
             save_kw[arr_k] = np.asarray(oof_raw[arr_k], dtype=np.float64)
     np.savez_compressed(npz_path, **save_kw)
     npz_file_sha = hashlib.sha256(npz_path.read_bytes()).hexdigest()
-    return {
+    art_out: dict[str, Any] = {
         "file": npz_path.name,
         "study_id": study_id,
         "method": method,
@@ -523,6 +710,9 @@ def save_prediction_artifact(
         "abstained": bool(digest_extra["abstained"]),
         "n_q": int(len(pred.cate)),
     }
+    if pred_digest_v2 is not None:
+        art_out["prediction_digest_v2"] = pred_digest_v2
+    return art_out
 
 
 def _load_prediction_from_npz(npz_path: Path) -> tuple[CausalPrediction, dict[str, Any]]:
@@ -530,6 +720,10 @@ def _load_prediction_from_npz(npz_path: Path) -> tuple[CausalPrediction, dict[st
         sc = np.asarray(z["scalars"], dtype=np.float64).reshape(-1)
         has_prop = bool(int(np.asarray(z["has_propensity_q"]).reshape(-1)[0]))
         meta = json.loads(str(z["digest_meta_json"].item()))
+        if "r9_extra_json" in z:
+            loaded_extra = json.loads(str(z["r9_extra_json"].item()))
+        else:
+            loaded_extra = meta["extra"]
         pred = CausalPrediction(
             mu0=np.asarray(z["mu0"], dtype=np.float64),
             mu1=np.asarray(z["mu1"], dtype=np.float64),
@@ -539,7 +733,7 @@ def _load_prediction_from_npz(npz_path: Path) -> tuple[CausalPrediction, dict[st
             ate_se=float(sc[1]),
             ate_ci_low=float(sc[2]),
             ate_ci_high=float(sc[3]),
-            extra=meta["extra"],
+            extra=loaded_extra,
         )
     return pred, meta
 
@@ -1296,6 +1490,8 @@ def run_laws_shard(
                     )
                     rec["audit_diagnostics_sha256"] = art["audit_diagnostics_sha256"]
                     rec["prediction_bundle_sha256"] = art["prediction_bundle_sha256"]
+                    if "prediction_digest_v2" in art:
+                        rec["prediction_digest_v2"] = art["prediction_digest_v2"]
                     pred_artifacts.append(art)
                     # M1i P0-D04: Immediately record independent emission-time commitment ledger line!
                     comm_path = (
@@ -1618,10 +1814,27 @@ def merge_sealed_shards(
                     raise ValueError(f"Duplicate prediction artifact key {ak} in {sp.name}")
                 all_artifacts_by_key[ak] = dict(art)
 
-        if d.get("start_utc"):
-            starts.append(datetime.fromisoformat(d["start_utc"]))
-        if d.get("end_utc"):
-            ends.append(datetime.fromisoformat(d["end_utc"]))
+        raw_wt_sh = d.get("wall_time_sec")
+        if raw_wt_sh is not None:
+            if (
+                isinstance(raw_wt_sh, bool)
+                or not isinstance(raw_wt_sh, (int, float))
+                or not math.isfinite(float(raw_wt_sh))
+                or float(raw_wt_sh) < 0.0
+            ):
+                raise ValueError(
+                    f"Invalid negative or non-finite shard wall_time_sec={raw_wt_sh!r} in {sp.name}"
+                )
+        elif is_active_shard:
+            raise ValueError(f"ACTIVE shard {sp.name} missing required wall_time_sec")
+        st_dt = datetime.fromisoformat(d["start_utc"]) if d.get("start_utc") else None
+        en_dt = datetime.fromisoformat(d["end_utc"]) if d.get("end_utc") else None
+        if st_dt is not None and en_dt is not None and en_dt < st_dt:
+            raise ValueError(f"Shard {sp.name} end_utc ({en_dt.isoformat()}) precedes start_utc ({st_dt.isoformat()})")
+        if st_dt is not None:
+            starts.append(st_dt)
+        if en_dt is not None:
+            ends.append(en_dt)
         shards_meta.append(
             {
                 "file": sp.name,
@@ -1741,6 +1954,15 @@ def merge_sealed_shards(
                 "expected_encoder_tokenizer_sha256": str(act_spec_pre["expected_encoder_tokenizer_sha256"]).strip() if isinstance(act_spec_pre, Mapping) and isinstance(act_spec_pre.get("expected_encoder_tokenizer_sha256"), str) else None,
             }
             if reg_comm_src is not None:
+                # P0-03B Part A: Mutable pathname in ACTIVE_SUITE_SPECS MUST carry an independently
+                # pinned 64-hex emission_commitments_sha256; never self-authenticate a bare Path!
+                if isinstance(reg_comm_src, (Path, str)):
+                    if not isinstance(reg_comm_sha, str) or not _HEX64_RE.match(reg_comm_sha.strip()):
+                        raise ValueError(
+                            "ACTIVE_SUITE_SPECS pathname emission_commitments requires an independent "
+                            "64-hex emission_commitments_sha256 (P0-03B)"
+                        )
+                    reg_comm_src = Path(reg_comm_src)
                 reg_map, reg_fsha = _validate_and_normalize_emission_commitments(reg_comm_src, **comm_prov_kw)
                 if emission_commitments is not None:
                     caller_map, _ = _validate_and_normalize_emission_commitments(emission_commitments, **comm_prov_kw)
@@ -1931,7 +2153,12 @@ def merge_sealed_shards(
             # method-specific activation/MIL constraints, AND fail-closed mandatory `prediction_digest_v2`!
             if merged_blind_status_pre == "ACTIVE":
                 req_v2_pre = bool(act_spec_loop.get("require_pred_digest_v2", False)) if act_spec_loop else False
-                has_v2_key = bool(req_v2_pre or ("prediction_digest_v2" in r) or ("prediction_digest_v2" in art))
+                has_v2_key = bool(
+                    req_v2_pre
+                    or _is_r9_extra(pred_npz.extra)
+                    or ("prediction_digest_v2" in r)
+                    or ("prediction_digest_v2" in art)
+                )
                 allowed_rec_keys = _ACTIVE_RECORD_EXACT_KEYS | ({"prediction_digest_v2"} if has_v2_key else set())
                 if set(r.keys()) != allowed_rec_keys:
                     raise ValueError(
@@ -1940,7 +2167,7 @@ def merge_sealed_shards(
                         f"missing={sorted(allowed_rec_keys - set(r.keys()))}"
                     )
                 allowed_art_keys = _STANDARD_ARTIFACT_INVENTORY_KEYS | (
-                    {"prediction_digest_v2"} if "prediction_digest_v2" in art else set()
+                    {"prediction_digest_v2"} if has_v2_key else set()
                 )
                 if set(art.keys()) != allowed_art_keys:
                     raise ValueError(
@@ -2042,18 +2269,13 @@ def merge_sealed_shards(
                 is_mil_m = bool(exp_cfg_m.get("use_neural_mil", False))
                 has_notes_rec = bool(r.get("has_notes", False))
 
-                # Nested schema validation for `oof_selection`, `rmst_support_lrt_diag`, & `riesz_weights_arm{0,1}`
-                # (closes Astra #1i §3.3 D malformed `oof_selection=123`, `rmst_support_lrt_diag=True`, `riesz_weights="str"`!)
+                # Strict nested semantic schema validation for `oof_selection`, `rmst_support_lrt_diag`, & `riesz_weights_arm{0,1}` (P0-03B Part B!)
                 oof_sel = audit_diag_npz["oof_selection"]
                 if oof_sel is not None:
-                    if not isinstance(oof_sel, Mapping) or not _is_valid_json_nested_value(oof_sel):
-                        raise ValueError(f"ACTIVE oof_selection must be valid JSON mapping or None for {rk_art}, got={type(oof_sel).__name__}")
+                    _validate_oof_selection_schema(oof_sel, rk_art=rk_art)
                 rmst_lrt = audit_diag_npz["rmst_support_lrt_diag"]
                 if rmst_lrt is not None:
-                    if not isinstance(rmst_lrt, Mapping) or not _is_valid_json_nested_value(rmst_lrt):
-                        raise ValueError(
-                            f"ACTIVE rmst_support_lrt_diag must be valid JSON mapping or None for {rk_art}, got={type(rmst_lrt).__name__}"
-                        )
+                    _validate_rmst_support_lrt_diag_schema(rmst_lrt, rk_art=rk_art)
                 for rwk in ("riesz_weights_arm0", "riesz_weights_arm1"):
                     _validate_simplex_weight_dict(audit_diag_npz[rwk], field_name=rwk, rk_art=rk_art, allow_mil_keys=is_mil_m)
                 for wk in ("prop_weights", "outcome_arm0_weights", "outcome_arm1_weights", "cate_weights"):
@@ -2288,19 +2510,25 @@ def merge_sealed_shards(
                 if not ms_ok:
                     raise ValueError(f"ACTIVE mil_weight_summary mismatch for {rk_art}: {ms_msg}")
 
-                # Fail-closed R9 prediction_digest_v2 verification (M1i P0-D04: NEVER accept unverified placeholder!)
+                # Fail-closed R9 prediction_digest_v2 verification (P0-03B Part C: real digest(..., version="v2", strict=True)!)
                 req_v2 = bool(act_spec_loop.get("require_pred_digest_v2", False)) if act_spec_loop else False
-                if req_v2 or ("prediction_digest_v2" in r) or ("prediction_digest_v2" in art):
+                is_r9_pred = _is_r9_extra(pred_npz.extra)
+                if req_v2 or is_r9_pred or ("prediction_digest_v2" in r) or ("prediction_digest_v2" in art):
                     v2_rec = r.get("prediction_digest_v2")
                     v2_art = art.get("prediction_digest_v2")
                     if not isinstance(v2_rec, str) or not _HEX64_RE.match(v2_rec) or v2_rec != v2_art:
                         raise ValueError(f"ACTIVE prediction_digest_v2 missing or mismatched for {rk_art}")
-                    if not (hasattr(pred_npz, "digest_v2") and callable(getattr(pred_npz, "digest_v2"))):
+                    if is_r9_pred and str(meta_npz.get("prediction_digest_v2") or "") != v2_rec:
+                        raise ValueError(f"ACTIVE NPZ digest_meta_json.prediction_digest_v2 mismatch for {rk_art}")
+                    dig_params = inspect.signature(pred_npz.digest).parameters
+                    if "version" not in dig_params or "strict" not in dig_params:
                         raise ValueError(
                             f"ACTIVE prediction_digest_v2 verification required for {rk_art} but "
-                            "CausalPrediction.digest_v2 is unavailable — refusing unverified digest_v2"
+                            "CausalPrediction.digest(..., strict=True) is unavailable"
                         )
-                    recomputed_v2 = pred_npz.digest_v2(meta_npz["study_id"], meta_npz["method"])
+                    recomputed_v2 = pred_npz.digest(
+                        meta_npz["study_id"], meta_npz["method"], strict=True
+                    )
                     if not isinstance(recomputed_v2, str) or not _HEX64_RE.match(recomputed_v2) or recomputed_v2 != v2_rec:
                         raise ValueError(f"ACTIVE prediction_digest_v2 verification failed for {rk_art}")
             # Read-only oracle rescore cross-check when suite laws are available (authenticates ALL deterministic fields!)

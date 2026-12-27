@@ -933,9 +933,9 @@ def _count_bindings_in_node(node: ast.AST, var_nm: str) -> int:
     return cnt
 
 
-def _strip_leading_docstring_dump(fn_node: ast.FunctionDef) -> str:
-    """Return canonical normalized AST dump of `fn_node` with leading docstring stripped."""
-    body = fn_node.body
+def _strip_leading_docstring_dump(node: ast.FunctionDef | ast.ClassDef) -> str:
+    """Return canonical normalized AST dump of `node` with leading docstring stripped."""
+    body = node.body
     if (
         body
         and isinstance(body[0], ast.Expr)
@@ -943,16 +943,179 @@ def _strip_leading_docstring_dump(fn_node: ast.FunctionDef) -> str:
         and isinstance(body[0].value.value, str)
     ):
         body = body[1:]
-    clone = ast.FunctionDef(
-        name=fn_node.name,
-        args=fn_node.args,
-        body=list(body),
-        decorator_list=list(fn_node.decorator_list),
-        returns=fn_node.returns,
-        type_comment=fn_node.type_comment,
-        type_params=getattr(fn_node, "type_params", []),
-    )
+    if isinstance(node, ast.ClassDef):
+        clone: ast.AST = ast.ClassDef(
+            name=node.name,
+            bases=list(node.bases),
+            keywords=list(node.keywords),
+            body=list(body),
+            decorator_list=list(node.decorator_list),
+            type_params=getattr(node, "type_params", []),
+        )
+    else:
+        clone = ast.FunctionDef(
+            name=node.name,
+            args=node.args,
+            body=list(body),
+            decorator_list=list(node.decorator_list),
+            returns=node.returns,
+            type_comment=node.type_comment,
+            type_params=getattr(node, "type_params", []),
+        )
     return ast.dump(clone, include_attributes=False)
+
+
+def _ast_sha256(node: ast.AST, *, strip_docstring: bool = False) -> str:
+    """Return SHA-256 hex digest of the canonical normalized AST dump of `node`."""
+    if strip_docstring and isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        dumped = _strip_leading_docstring_dump(node)
+    else:
+        dumped = ast.dump(node, include_attributes=False)
+    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+
+
+def _dotted_callee_name(node: ast.AST) -> str | None:
+    """Return dotted name for simple `Name` / `Attribute` call targets (else None)."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+_NUMPY_VIEW_CALLEES: frozenset[str] = frozenset(
+    {
+        "np.asarray",
+        "np.asanyarray",
+        "np.ascontiguousarray",
+        "np.asfortranarray",
+        "np.reshape",
+        "np.ravel",
+        "np.squeeze",
+        "np.broadcast_to",
+        "np.transpose",
+        "np.swapaxes",
+        "np.moveaxis",
+        "memoryview",
+    }
+)
+_ARRAY_VIEW_METHODS: frozenset[str] = frozenset(
+    {"view", "reshape", "ravel", "transpose", "squeeze", "swapaxes"}
+)
+
+
+def _expr_aliases_names(expr: ast.AST, aliases: set[str]) -> bool:
+    """True iff `expr` may directly reference, view, slice, or package any name in `aliases`."""
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases
+    if isinstance(expr, ast.Subscript):
+        return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.Attribute):
+        return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.IfExp):
+        return _expr_aliases_names(expr.body, aliases) or _expr_aliases_names(expr.orelse, aliases)
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(_expr_aliases_names(el, aliases) for el in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(_expr_aliases_names(v, aliases) for v in expr.values if v is not None)
+    if isinstance(expr, ast.Starred):
+        return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.NamedExpr):
+        return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.Call):
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr in _ARRAY_VIEW_METHODS
+            and _expr_aliases_names(expr.func.value, aliases)
+        ):
+            return True
+        callee = _dotted_callee_name(expr.func)
+        if callee in _NUMPY_VIEW_CALLEES:
+            return any(_expr_aliases_names(a, aliases) for a in expr.args) or any(
+                _expr_aliases_names(kw.value, aliases) for kw in expr.keywords
+            )
+    return False
+
+
+def _stmts_mutate_or_escape_aliases(
+    stmts: Sequence[ast.stmt],
+    seed_names: frozenset[str],
+    *,
+    allowed_readonly_callees: frozenset[str],
+    allowed_readonly_methods: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True iff `stmts` alias-and-mutate, directly mutate, or pass to unapproved callees
+    any variable in `seed_names` (including transitive aliases, views, slices, containers, and `out=`)."""
+    aliases: set[str] = set(seed_names)
+    changed = True
+    while changed:
+        changed = False
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assign) and _expr_aliases_names(sub.value, aliases):
+                    for tgt in sub.targets:
+                        for nm in _iter_bound_names(tgt):
+                            if nm not in aliases:
+                                aliases.add(nm)
+                                changed = True
+                elif (
+                    isinstance(sub, ast.AnnAssign)
+                    and sub.value is not None
+                    and _expr_aliases_names(sub.value, aliases)
+                ):
+                    for nm in _iter_bound_names(sub.target):
+                        if nm not in aliases:
+                            aliases.add(nm)
+                            changed = True
+                elif isinstance(sub, ast.NamedExpr) and _expr_aliases_names(sub.value, aliases):
+                    if sub.target.id not in aliases:
+                        aliases.add(sub.target.id)
+                        changed = True
+                elif isinstance(sub, (ast.For, ast.AsyncFor)) and _expr_aliases_names(sub.iter, aliases):
+                    for nm in _iter_bound_names(sub.target):
+                        if nm not in aliases:
+                            aliases.add(nm)
+                            changed = True
+                elif isinstance(sub, ast.comprehension) and _expr_aliases_names(sub.iter, aliases):
+                    for nm in _iter_bound_names(sub.target):
+                        if nm not in aliases:
+                            aliases.add(nm)
+                            changed = True
+                elif isinstance(sub, ast.With):
+                    for item in sub.items:
+                        if item.optional_vars is not None and _expr_aliases_names(item.context_expr, aliases):
+                            for nm in _iter_bound_names(item.optional_vars):
+                                if nm not in aliases:
+                                    aliases.add(nm)
+                                    changed = True
+
+    for stmt in stmts:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                if _expr_aliases_names(sub.value, aliases):
+                    return True
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                if _expr_aliases_names(sub.value, aliases):
+                    return True
+            elif isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Attribute) and _expr_aliases_names(sub.func.value, aliases):
+                    if sub.func.attr not in allowed_readonly_methods:
+                        return True
+                for kw in sub.keywords:
+                    if kw.arg == "out" and _expr_aliases_names(kw.value, aliases):
+                        return True
+                direct_alias_arg = any(_expr_aliases_names(a, aliases) for a in sub.args) or any(
+                    _expr_aliases_names(kw.value, aliases) for kw in sub.keywords
+                )
+                if direct_alias_arg:
+                    callee = _dotted_callee_name(sub.func)
+                    if callee not in allowed_readonly_callees:
+                        return True
+    return False
 
 
 def _is_safe_attr_name(name: str) -> bool:
@@ -1206,6 +1369,104 @@ _FROZEN_CONSUMER_PREFIXES: tuple[tuple[str, ...], ...] = (
         _FROZEN_MU1_ASSIGN_AST,
     ),
 )
+# P0-02B: Atomic normalized AST SHA-256 commitments per reviewed `unified_v3.py` revision:
+#   (ofr_cls_sha, fit_outer_fold_universe_sha, prep_for_sha, consumer_for_sha)
+# Authenticates the COMPLETE reviewed producer, argument-construction loop, dispatch, and
+# consumer loop atomically (prevents cross-revision splicing AND blocks ANY mutation inside
+# `_fit_outer_fold_universe`, `prep_for` / `fold_kwargs_list.append`, or the consumer loop!).
+_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES: frozenset[tuple[str, str, str, str]] = frozenset(
+    {
+        # V35_BASE @ f6421215 / c8370880
+        (
+            "b4e63266c68976582ca9cc5cd41c957f2597a6ba8765f7b6ec00cee802e2d069",
+            "b9e02b2a53ad02cb0565de71076ef0f27ab959036d3fa9f8ba791b1ea40eded9",
+            "ee2b0bf282444091913d74efa43569f1f442856ff129a7f7009cfc27795548d5",
+            "f1456b994a854f0894437136266a9f783a6b709a3862eaef18536ed0be855665",
+        ),
+        # R9 M3 @ 14895d96
+        (
+            "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
+            "03e12745aca5b8a0b2ddc50038b7d2e4c8c1546d360d69c49f33eed241419259",
+            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
+            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+        ),
+        # R9 Track A Audit #2b Remediation @ c3a5630d (reviewed P1-02B/P1-03B/P2-03B producer diff)
+        (
+            "c119ef29e0d1d75729f894c3cd8e67826fc733268b4b0a06e962cf943fe50233",
+            "51aebc70a2b29a9315ce6f8e7abaca18d9581f8b6fda4baa7a9da4b4175f7b67",
+            "b989a85e68fd05c961559f72487822b3d7b0a6ff6a9b20ec392e8f19562a3744",
+            "b5a10889999f903cccf20e80ac2a219a82553389b8fc862910b3d448c18cf1bb",
+        ),
+    }
+)
+_FROZEN_POST_LOOP_WRITES_CHECK_SHA256: str = (
+    "7268e6b9c5911d7eb1603f187bf9c4607cf0f4d721011b89f718ef2a802b80bb"
+)
+_FROZEN_POST_LOOP_COMPLETENESS_FOR_SHA256: str = (
+    "47c6b4850a389072b8c978a27b34390f6b46ed21f54ef93ad458df838ee4e532"
+)
+_FROZEN_ARM_INIT_ASTS: dict[str, str] = {
+    "mu0_oof": ast.dump(ast.parse("mu0_oof = np.full(n, np.nan, dtype=np.float64)").body[0], include_attributes=False),
+    "mu1_oof": ast.dump(ast.parse("mu1_oof = np.full(n, np.nan, dtype=np.float64)").body[0], include_attributes=False),
+    "mu0_qf": ast.dump(ast.parse("mu0_qf = np.full((K, n_q), np.nan, dtype=np.float64)").body[0], include_attributes=False),
+    "mu1_qf": ast.dump(ast.parse("mu1_qf = np.full((K, n_q), np.nan, dtype=np.float64)").body[0], include_attributes=False),
+}
+_FROZEN_OFR_RETURN_CORE_KWARG_ASTS: dict[str, str] = {
+    "e_va": ast.dump(ast.parse("e_va", mode="eval").body, include_attributes=False),
+    "e_q": ast.dump(ast.parse("e_q", mode="eval").body, include_attributes=False),
+    "mu0_va": ast.dump(ast.parse("mu0_va_s * y_scale_k + y_loc_k", mode="eval").body, include_attributes=False),
+    "mu1_va": ast.dump(ast.parse("mu1_va_s * y_scale_k + y_loc_k", mode="eval").body, include_attributes=False),
+    "mu0_q": ast.dump(ast.parse("mu0_q_s * y_scale_k + y_loc_k", mode="eval").body, include_attributes=False),
+    "mu1_q": ast.dump(ast.parse("mu1_q_s * y_scale_k + y_loc_k", mode="eval").body, include_attributes=False),
+    "delta_va": ast.dump(ast.parse("delta_va_s * y_scale_k", mode="eval").body, include_attributes=False),
+    "delta_q": ast.dump(ast.parse("delta_q_s * y_scale_k", mode="eval").body, include_attributes=False),
+}
+_FROZEN_DISPATCH_DICT_CORE_ASTS: dict[str, str] = {
+    "fold_k": ast.dump(ast.parse("k", mode="eval").body, include_attributes=False),
+    "bf_tr": ast.dump(ast.parse("bf_tr", mode="eval").body, include_attributes=False),
+    "bf_va": ast.dump(ast.parse("bf_va", mode="eval").body, include_attributes=False),
+    "bf_q": ast.dump(ast.parse("bf_q", mode="eval").body, include_attributes=False),
+    "A_tr_int": ast.dump(ast.parse("a_int[tr]", mode="eval").body, include_attributes=False),
+    "Y_tr_raw": ast.dump(ast.parse("y_raw[tr]", mode="eval").body, include_attributes=False),
+    "t_tr_norm": ast.dump(
+        ast.parse("t_norm_ctx[tr] if t_norm_ctx is not None else None", mode="eval").body,
+        include_attributes=False,
+    ),
+    "ev_tr": ast.dump(
+        ast.parse("ev_ctx[tr] if ev_ctx is not None else None", mode="eval").body,
+        include_attributes=False,
+    ),
+    "outcome_type": ast.dump(ast.parse("ot", mode="eval").body, include_attributes=False),
+    "mode": ast.dump(ast.parse("self._mode", mode="eval").body, include_attributes=False),
+    "seed": ast.dump(ast.parse("seed", mode="eval").body, include_attributes=False),
+}
+_POST_LOOP_ARM_READONLY_CALLEES: frozenset[str] = frozenset(
+    {
+        "np.asarray",
+        "np.all",
+        "np.isfinite",
+        "np.mean",
+        "np.std",
+        "np.var",
+        "np.min",
+        "np.max",
+        "np.clip",
+        "len",
+        "_honest_tmle_ate_and_ci",
+    }
+)
+_TMLE_HELPER_READONLY_CALLEES: frozenset[str] = frozenset(
+    {
+        "_tmle_arm_exact",
+        "np.clip",
+        "np.mean",
+        "np.sum",
+        "np.asarray",
+        "np.all",
+        "np.isfinite",
+        "len",
+    }
+)
 _FROZEN_DATACLASS_DEC_AST: str = ast.dump(ast.parse("@dataclass\nclass _X: pass").body[0].decorator_list[0], include_attributes=False)  # type: ignore[attr-defined]
 _FROZEN_FROZEN_DATACLASS_DEC_AST: str = ast.dump(ast.parse("@dataclass(frozen=True)\nclass _X: pass").body[0].decorator_list[0], include_attributes=False)  # type: ignore[attr-defined]
 
@@ -1273,7 +1534,7 @@ def _allowed_fold_result_attr_nodes(
     ):
         return set()
 
-    # Every producer, dispatch, worker, dataclass, & pool symbol MUST be bound EXACTLY ONCE across the ENTIRE module AST!
+    # Every producer, dispatch, worker, dataclass, TMLE helper, & pool symbol MUST be bound EXACTLY ONCE across the ENTIRE module AST!
     for sym in (
         "_OuterFoldResult",
         "_fit_outer_fold_universe",
@@ -1281,6 +1542,8 @@ def _allowed_fold_result_attr_nodes(
         "_run_outer_fold_worker",
         "_execute_outer_fold_universes",
         "_OutsideInCausalPipelineBase",
+        "_honest_tmle_ate_and_ci",
+        "_tmle_arm_exact",
         "ProcessPoolExecutor",
         "dataclass",
         "mp",
@@ -1311,6 +1574,8 @@ def _allowed_fold_result_attr_nodes(
     fit_fn = top_funcs.get("_fit_outer_fold_universe")
     worker_fn = top_funcs.get("_run_outer_fold_worker")
     exec_fn = top_funcs.get("_execute_outer_fold_universes")
+    tmle_fn = top_funcs.get("_honest_tmle_ate_and_ci")
+    tmle_arm_fn = top_funcs.get("_tmle_arm_exact")
     if (
         ofr_cls is None
         or pipe_cls is None
@@ -1318,11 +1583,34 @@ def _allowed_fold_result_attr_nodes(
         or fit_fn is None
         or worker_fn is None
         or exec_fn is None
+        or tmle_fn is None
+        or tmle_arm_fn is None
         or not orig_fit_bound
     ):
         return set()
-    # Zero decorators on producer/worker/executor/base-class (closes Astra #1i (vii)!) & exact @dataclass on _OuterFoldResult
-    if fit_fn.decorator_list or worker_fn.decorator_list or exec_fn.decorator_list or pipe_cls.decorator_list:
+    # Zero decorators on producer/worker/executor/base-class/TMLE helpers & exact @dataclass on _OuterFoldResult
+    if (
+        fit_fn.decorator_list
+        or worker_fn.decorator_list
+        or exec_fn.decorator_list
+        or pipe_cls.decorator_list
+        or tmle_fn.decorator_list
+        or tmle_arm_fn.decorator_list
+    ):
+        return set()
+    # Verify `_honest_tmle_ate_and_ci` and `_tmle_arm_exact` never mutate/alias-write their arm prediction arrays
+    if _stmts_mutate_or_escape_aliases(
+        tmle_fn.body,
+        frozenset({"mu0_oof", "mu1_oof"}),
+        allowed_readonly_callees=_TMLE_HELPER_READONLY_CALLEES,
+    ):
+        return set()
+    if _stmts_mutate_or_escape_aliases(
+        tmle_arm_fn.body,
+        frozenset({"mu_init"}),
+        allowed_readonly_callees=_TMLE_HELPER_READONLY_CALLEES,
+        allowed_readonly_methods=frozenset({"copy"}),
+    ):
         return set()
     if len(ofr_cls.decorator_list) != 1 or ast.dump(ofr_cls.decorator_list[0], include_attributes=False) != _FROZEN_DATACLASS_DEC_AST:
         return set()
@@ -1348,9 +1636,23 @@ def _allowed_fold_result_attr_nodes(
         isinstance(r.value, ast.Call)
         and isinstance(r.value.func, ast.Name)
         and r.value.func.id == "_OuterFoldResult"
+        and not r.value.args
+        and all(kw.arg is not None for kw in r.value.keywords)
         for r in fit_rets
     ):
         return set()
+    # Defense-in-depth structural check on EVERY `_OuterFoldResult(...)` return (blocks U:15156 arm swap!)
+    for r in fit_rets:
+        assert isinstance(r.value, ast.Call)
+        ret_kw_map: dict[str, ast.AST] = {}
+        for kw in r.value.keywords:
+            assert kw.arg is not None
+            if kw.arg in ret_kw_map:
+                return set()
+            ret_kw_map[kw.arg] = kw.value
+        for req_k, req_ast in _FROZEN_OFR_RETURN_CORE_KWARG_ASTS.items():
+            if req_k not in ret_kw_map or ast.dump(ret_kw_map[req_k], include_attributes=False) != req_ast:
+                return set()
 
     # Exact frozen normalized AST authentication of BOTH `_run_outer_fold_worker` AND `_execute_outer_fold_universes`!
     if _strip_leading_docstring_dump(worker_fn) != _FROZEN_RUN_OUTER_FOLD_WORKER_AST:
@@ -1426,6 +1728,18 @@ def _allowed_fold_result_attr_nodes(
         and not kw_app_stmt.value.keywords
     ):
         return set()
+    # Defense-in-depth structural check on `fold_kwargs_list.append({...})` (blocks U:16806 bf_va reversal!)
+    kw_dict = kw_app_stmt.value.args[0]
+    assert isinstance(kw_dict, ast.Dict)
+    disp_map: dict[str, ast.AST] = {}
+    for dk, dv in zip(kw_dict.keys, kw_dict.values, strict=True):
+        if dk is None or not (isinstance(dk, ast.Constant) and isinstance(dk.value, str)) or dk.value in disp_map:
+            return set()
+        disp_map[dk.value] = dv
+    for req_k, req_ast in _FROZEN_DISPATCH_DICT_CORE_ASTS.items():
+        if req_k not in disp_map or ast.dump(disp_map[req_k], include_attributes=False) != req_ast:
+            return set()
+
     meta_init_stmts = [s for s in fn_node.body[: assign_idx - 1] if ast.dump(s, include_attributes=False) == _FROZEN_FOLD_META_INIT_AST]
     kw_init_stmts = [s for s in fn_node.body[: assign_idx - 1] if ast.dump(s, include_attributes=False) == _FROZEN_FOLD_KWARGS_INIT_AST]
     if len(meta_init_stmts) != 1 or len(kw_init_stmts) != 1:
@@ -1447,6 +1761,24 @@ def _allowed_fold_result_attr_nodes(
     if for_stmt.orelse:
         return set()
 
+    # P0-02B: Atomic normalized AST SHA-256 authentication of the COMPLETE reviewed producer
+    # (`_OuterFoldResult` + `_fit_outer_fold_universe`), argument-construction loop (`prep_for`),
+    # consumer loop (`for_stmt`), and immediate post-loop completeness verification!
+    region_tuple = (
+        _ast_sha256(ofr_cls, strip_docstring=True),
+        _ast_sha256(fit_fn, strip_docstring=True),
+        _ast_sha256(prep_for, strip_docstring=False),
+        _ast_sha256(for_stmt, strip_docstring=False),
+    )
+    if region_tuple not in _FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES:
+        return set()
+    if len(fn_node.body) <= for_idx + 2:
+        return set()
+    if _ast_sha256(fn_node.body[for_idx + 1]) != _FROZEN_POST_LOOP_WRITES_CHECK_SHA256:
+        return set()
+    if _ast_sha256(fn_node.body[for_idx + 2]) != _FROZEN_POST_LOOP_COMPLETENESS_FOR_SHA256:
+        return set()
+
     # Authenticate the EXACT frozen consumer statement prefix up through `mu1_oof[va], mu1_qf[k] = fk.mu1_va, fk.mu1_q`
     # (closes Astra #1i (ii) reversing `va`, (iii) fixing `k`, (iv) overwriting `fk.mu0_va`, (v) zeroing arrays!)
     matched_prefix_len: int | None = None
@@ -1464,8 +1796,23 @@ def _allowed_fold_result_attr_nodes(
     assert isinstance(mu0_stmt, ast.Assign) and isinstance(mu1_stmt, ast.Assign)
     protected_arm_assign_ids = {id(mu0_stmt), id(mu1_stmt)}
 
+    # P0-02B: Whole-`_fit_valid_study` single-binding, pre-loop, in-loop, and post-loop alias/immutability
+    # enforcement for `mu0_oof`, `mu1_oof`, `mu0_qf`, `mu1_qf` (closes U:16897 in-loop alias overwrite AND
+    # pre-loop / post-loop alias, slice-view, `np.copyto`, or direct overwrite attacks!).
+    arm_array_names = frozenset(_FROZEN_ARM_INIT_ASTS.keys())
+    for arm_nm, init_ast in _FROZEN_ARM_INIT_ASTS.items():
+        if _count_bindings_in_node(fn_node, arm_nm) != 1:
+            return set()
+        init_hits = [s for s in fn_node.body[: assign_idx - 1] if ast.dump(s, include_attributes=False) == init_ast]
+        if len(init_hits) != 1:
+            return set()
+        pre_refs = [n for s in fn_node.body[:for_idx] for n in ast.walk(s) if isinstance(n, ast.Name) and n.id == arm_nm]
+        if len(pre_refs) != 1:
+            return set()
+
     # Check the ENTIRE loop body (including statements AFTER `mu1_oof`!) against ANY rebinding/mutation of
-    # `fold_results`, `k`, `va`, `bf_va`, `fk`, `fk.*`, `mu0_oof`, `mu1_oof`, `mu0_qf`, `mu1_qf`!
+    # `fold_results`, `k`, `va`, `bf_va`, `fk`, `fk.*`, OR ANY reference (Load/Store/Del) to `mu0_oof`/
+    # `mu1_oof`/`mu0_qf`/`mu1_qf` outside the two exact frozen arm assignments!
     for loop_st in for_stmt.body:
         if any(isinstance(n, ast.Name) and n.id == "fold_results" for n in ast.walk(loop_st)):
             return set()
@@ -1501,15 +1848,18 @@ def _allowed_fold_result_attr_nodes(
                 )
             ):
                 return set()
-        # Outside the two frozen mu0/mu1 assignments, disallow ANY write to mu0_oof/mu1_oof/mu0_qf/mu1_qf
+        # Outside the two frozen mu0/mu1 assignments, disallow ANY reference (including alias reads!) to arm arrays
         if id(loop_st) not in protected_arm_assign_ids:
-            for sub in ast.walk(loop_st):
-                if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-                    if isinstance(sub.value, ast.Name) and sub.value.id in ("mu0_oof", "mu1_oof", "mu0_qf", "mu1_qf"):
-                        return set()
-                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
-                    if sub.func.value.id in ("mu0_oof", "mu1_oof", "mu0_qf", "mu1_qf"):
-                        return set()
+            if any(isinstance(sub, ast.Name) and sub.id in arm_array_names for sub in ast.walk(loop_st)):
+                return set()
+
+    # Post-loop transitive alias & immutability check across ALL statements after `comp_for`!
+    if _stmts_mutate_or_escape_aliases(
+        fn_node.body[for_idx + 3 :],
+        arm_array_names,
+        allowed_readonly_callees=_POST_LOOP_ARM_READONLY_CALLEES,
+    ):
+        return set()
 
     # Exempt ONLY the exact frozen `fk.mu0_q` and `fk.mu1_q` AST nodes inside the exact two frozen assignments!
     allowed_attr_ids: set[int] = set()
@@ -1799,6 +2149,9 @@ _FROZEN_TINYONCBERT_MAIN_AST: str = _strip_leading_docstring_dump(
         "    train_tinyoncbert(cfg, stage=stage)\n"
     ).body[0]  # type: ignore[arg-type]
 )
+_FROZEN_TINYONCBERT_BUILD_ARG_PARSER_SHA256: str = (
+    "d6e9c8969cc94f240f1e1691bc8e1e5ac9c8b57ffdb4be609d58c9353af793d8"
+)
 
 
 def _allowed_oci_lazy_init_nodes(
@@ -1930,7 +2283,7 @@ def _allowed_safe_vars_call_nodes(
             allowed_ids.add(id(node.args[0]))
             allowed_ids.add(id(node.args[0].func))
 
-    # Strict exact frozen AST exemption ONLY for genuine reviewed `tinyoncbert.py::main`!
+    # Strict exact frozen AST exemption ONLY for genuine reviewed `tinyoncbert.py::main` + `build_arg_parser`!
     if fpath.name == "tinyoncbert.py" and isinstance(tree, ast.Module):
         has_valid_builder = (
             _has_exact_bare_import(tree, "argparse", None)
@@ -1941,14 +2294,7 @@ def _allowed_safe_vars_call_nodes(
                 isinstance(s, ast.FunctionDef)
                 and s.name == "build_arg_parser"
                 and not s.decorator_list
-                and any(
-                    isinstance(c, ast.Call)
-                    and isinstance(c.func, ast.Attribute)
-                    and c.func.attr == "ArgumentParser"
-                    and isinstance(c.func.value, ast.Name)
-                    and c.func.value.id == "argparse"
-                    for c in ast.walk(s)
-                )
+                and _ast_sha256(s, strip_docstring=True) == _FROZEN_TINYONCBERT_BUILD_ARG_PARSER_SHA256
                 for s in tree.body
             )
             and any(isinstance(s, ast.ClassDef) and s.name == "TinyOncBertConfig" for s in tree.body)

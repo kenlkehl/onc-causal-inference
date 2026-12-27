@@ -783,8 +783,8 @@ def _evaluate_single_prediction(
 
     has_r9_schema = ("cate_abstained" in extra) and ("feasibility" in extra)
 
-    # M2-ADJ-1: Invoke full-arg CausalPrediction.validate(...) + strict r9_pred_digest_v2
-    # whenever supported (preserving 3-arg fallback strictly for legacy v35_base).
+    # M2-ADJ-1 / P0-06B: Invoke full-arg CausalPrediction.validate(..., seed=0) + strict
+    # r9_pred_digest_v2 whenever supported (preserving 3-arg fallback strictly for legacy v35_base).
     validate_ok = True
     validate_error: str | None = None
     full_arg_validated = False
@@ -792,16 +792,19 @@ def _evaluate_single_prediction(
         val_params = inspect.signature(pred.validate).parameters
         if "y_lo_ctx" in val_params:
             y_lo_ctx, y_hi_ctx = _ctx_bounds_for_validate(study)
-            pred.validate(
-                study.n_q,
-                study.outcome_type,
-                horizon=horizon,
-                n_ctx=study.n_ctx,
-                ctx_outcome_scale=ctx_outcome_scale,
-                a_ctx=study.A_ctx,
-                y_lo_ctx=y_lo_ctx,
-                y_hi_ctx=y_hi_ctx,
-            )
+            val_kw: dict[str, Any] = {
+                "horizon": horizon,
+                "n_ctx": study.n_ctx,
+                "ctx_outcome_scale": ctx_outcome_scale,
+                "a_ctx": study.A_ctx,
+                "y_lo_ctx": y_lo_ctx,
+                "y_hi_ctx": y_hi_ctx,
+            }
+            if "seed" in val_params:
+                val_kw["seed"] = 0
+            if "n_folds" in val_params:
+                val_kw["n_folds"] = 5
+            pred.validate(study.n_q, study.outcome_type, **val_kw)
             full_arg_validated = True
         else:
             pred.validate(study.n_q, study.outcome_type, horizon=horizon)

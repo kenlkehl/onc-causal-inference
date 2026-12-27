@@ -835,6 +835,7 @@ def test_m2_adj_1_full_arg_validate_and_strict_digest_invoked() -> None:
             a_ctx: Any = None,
             y_lo_ctx: Any = None,
             y_hi_ctx: Any = None,
+            seed: int | None = None,
         ) -> None:
             calls["validate_kwargs"] = {
                 "n_q": n_q,
@@ -843,6 +844,7 @@ def test_m2_adj_1_full_arg_validate_and_strict_digest_invoked() -> None:
                 "has_a_ctx": a_ctx is not None,
                 "has_y_lo": y_lo_ctx is not None,
                 "has_y_hi": y_hi_ctx is not None,
+                "seed": seed,
             }
 
         def digest(self, study_id: str, method_name: str, *, strict: bool = False) -> str:
@@ -894,6 +896,7 @@ def test_m2_adj_1_full_arg_validate_and_strict_digest_invoked() -> None:
     assert calls["digest_strict"] is True
     assert calls["validate_kwargs"]["has_y_lo"] is True
     assert calls["validate_kwargs"]["has_y_hi"] is True
+    assert calls["validate_kwargs"]["seed"] == 0
 
     # Strict digest failure MUST flip validate_ok to False!
     rec_bad = adj._evaluate_single_prediction(

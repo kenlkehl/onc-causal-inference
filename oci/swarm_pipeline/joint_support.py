@@ -962,7 +962,45 @@ def fit_fold_local_positivity_partitions_full(
                         u1_tr |= mt
                         u1_va |= mv
                 if len(disc_cols) >= 2:
-                    dc_top = disc_cols[:16]
+                    # Audit #2b P0-05B: Permutation-invariant, treatment-swap-symmetric,
+                    # tied-class-safe candidate budget (zero positional [:16] truncation!).
+                    _MAX_2D_DISC_COLS = 48
+                    if len(disc_cols) <= _MAX_2D_DISC_COLS:
+                        dc_top = disc_cols
+                    else:
+                        p_tr_global = float(np.mean(a_tr == 1))
+                        scored_dc: list[tuple[float, int, tuple[int, np.ndarray, np.ndarray]]] = []
+                        for idx_dc, item_dc in enumerate(disc_cols):
+                            _, nt_sc, _ = item_dc
+                            best_sc = 0.0
+                            for lv_sc in np.unique(nt_sc[np.isfinite(nt_sc)]):
+                                m_sc = np.isfinite(nt_sc) & (nt_sc == lv_sc)
+                                cnt_sc = int(np.sum(m_sc))
+                                if cnt_sc < min_cell:
+                                    continue
+                                dev_sc = abs(float(np.mean(a_tr[m_sc] == 1)) - p_tr_global) * math.sqrt(float(cnt_sc))
+                                if dev_sc > best_sc:
+                                    best_sc = dev_sc
+                            scored_dc.append((round(best_sc, 10), idx_dc, item_dc))
+                        scored_dc.sort(key=lambda t: (-t[0], t[1]))
+                        # Partition into tied equivalence classes; never split a tied class by column index.
+                        dc_top = []
+                        pos_sc = 0
+                        n_sc_all = len(scored_dc)
+                        while pos_sc < n_sc_all:
+                            val_grp = scored_dc[pos_sc][0]
+                            end_grp = pos_sc + 1
+                            while end_grp < n_sc_all and abs(scored_dc[end_grp][0] - val_grp) <= 1e-10:
+                                end_grp += 1
+                            grp_items = [scored_dc[r][2] for r in range(pos_sc, end_grp)]
+                            if len(dc_top) + len(grp_items) <= _MAX_2D_DISC_COLS:
+                                dc_top.extend(grp_items)
+                            elif len(dc_top) == 0 and len(grp_items) <= 64:
+                                dc_top.extend(grp_items)
+                                break
+                            else:
+                                break
+                            pos_sc = end_grp
                     cands_2d: list[tuple[np.ndarray, np.ndarray]] = []
                     for i1 in range(len(dc_top)):
                         _, nt1, nv1 = dc_top[i1]

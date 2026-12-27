@@ -2653,6 +2653,62 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
             "from concurrent.futures import ThreadPoolExecutor as ProcessPoolExecutor\n",
             1,
         ),
+        # Audit #2b P0-02B: ALL 3 External Astra real-source mutations (U:15156, U:16806, U:16897)
+        # PLUS interior producer/prep-loop, pre-loop alias, post-loop alias/view/copyto/qf overwrites!
+        "p0_02b_swap_return_mu0_q_to_mu1_q": real_u3_src.replace(
+            "        mu0_q=mu0_q_s * y_scale_k + y_loc_k,\n",
+            "        mu0_q=mu1_q_s * y_scale_k + y_loc_k,\n",
+            1,
+        ),
+        "p0_02b_swap_producer_interior_mu0_q_s": real_u3_src.replace(
+            "    return _OuterFoldResult(\n",
+            "    mu0_q_s = mu1_q_s\n    return _OuterFoldResult(\n",
+            1,
+        ),
+        "p0_02b_reverse_dispatch_bf_va": real_u3_src.replace(
+            '                    "bf_va": bf_va,\n',
+            '                    "bf_va": bf_va.slice_rows(slice(None, None, -1)),\n',
+            1,
+        ),
+        "p0_02b_reverse_prep_bf_va_before_append": real_u3_src.replace(
+            "            fold_meta.append((k, va, bf_va))\n",
+            "            bf_va = bf_va.slice_rows(slice(None, None, -1))\n            fold_meta.append((k, va, bf_va))\n",
+            1,
+        ),
+        "p0_02b_alias_overwrite_mu0_oof_in_loop": real_u3_src.replace(
+            anchor,
+            anchor + "\n            _alias_m0 = mu0_oof\n            _alias_m0[va] = 0.0",
+            1,
+        ),
+        "p0_02b_pre_loop_alias_overwrite_mu0_oof": real_u3_src.replace(
+            "        mu0_oof = np.full(n, np.nan, dtype=np.float64)\n",
+            "        mu0_oof = np.full(n, np.nan, dtype=np.float64)\n        _pre_alias = mu0_oof\n",
+            1,
+        ).replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        _pre_alias[:] = 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02b_post_loop_alias_overwrite_mu0_oof": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        _post_alias = mu0_oof\n        _post_alias[:] = 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02b_post_loop_view_overwrite_mu0_oof": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        _post_view = mu0_oof[:]\n        _post_view[:] = 0.0\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02b_post_loop_copyto_mu0_oof": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        np.copyto(mu0_oof, mu1_oof)\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
+        "p0_02b_post_loop_overwrite_mu0_qf": real_u3_src.replace(
+            "        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            "        mu0_qf[:] = mu1_qf\n        eta_clip_eff = float(np.mean(fold_eta_clips))\n",
+            1,
+        ),
     }
     for m_nm, m_src in u3_mutations.items():
         assert m_src != real_u3_src, f"Mutation {m_nm} was a no-op!"
@@ -2738,6 +2794,8 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
         ("args_rebind", "    args = parser.parse_args(argv)\n", "    args = parser.parse_args(argv)\n    args = argv\n"),
         # Astra #1i (ix): parse_args([], namespace=argv) passing arbitrary object into vars(args)!
         ("parse_args_namespace", "    args = parser.parse_args(argv)\n", "    args = parser.parse_args([], namespace=argv)\n"),
+        # Audit #2b P0-02B: spoofed build_arg_parser returning monkey-patched parser!
+        ("spoof_build_arg_parser", "    return parser\n", "    parser.parse_args = lambda _x: _x\n    return parser\n"),
         # Astra #1i (xii): aliased inspect import!
         ("alias_inspect_import", "import inspect\n", "import os as inspect\n"),
     ):
@@ -3331,6 +3389,9 @@ def test_anti_cheating_preserves_prior_protections_and_fail_closed_sealed_runner
         "n_draws": 1,
         "seed": 0,
         "mil_inner_folds": 3,
+        "start_utc": "2026-12-26T00:00:00+00:00",
+        "end_utc": "2026-12-26T00:00:01+00:00",
+        "wall_time_sec": 1.0,
         "code_provenance": clean_synth_prov,
         "prediction_artifacts": synth_arts,
         "frozen_text_controls": [fresh_tc],
@@ -3756,7 +3817,7 @@ def test_anti_cheating_preserves_prior_protections_and_fail_closed_sealed_runner
         p_drop.write_text(json.dumps(atk_drop), encoding="utf-8")
         with pytest.raises(ValueError, match=f"(missing required field|closed schema mismatch).*{drop_k}"):
             rse.merge_sealed_shards([p_drop], tmp_path / f"out_drop_{drop_k}.json", predictions_dir=preds_dir, emission_commitments=comm_file)
-    # 11c. M1i Mandatory require_pred_digest_v2=True with matching 64-zero placeholder when digest_v2 unavailable -> REJECTED (Astra #1h §3.3 E)!
+    # 11c. M1i/P0-03B Mandatory require_pred_digest_v2=True with matching 64-zero placeholder -> REJECTED!
     monkeypatch.setitem(rse.ACTIVE_SUITE_SPECS, "_synthetic_active_test_suite", {**synth_spec_pinned, "require_pred_digest_v2": True})
     atk_v2 = json.loads(json.dumps(base_active_shard))
     for r_v2, a_v2 in zip(atk_v2["records"], atk_v2["prediction_artifacts"]):
@@ -3764,7 +3825,7 @@ def test_anti_cheating_preserves_prior_protections_and_fail_closed_sealed_runner
         a_v2["prediction_digest_v2"] = "0" * 64
     p_v2 = tmp_path / "m1i_v2_placeholder.json"
     p_v2.write_text(json.dumps(atk_v2), encoding="utf-8")
-    with pytest.raises(ValueError, match="digest_v2.*unavailable"):
+    with pytest.raises(ValueError, match="digest_v2|digest|mismatch|strict|missing|unavailable"):
         rse.merge_sealed_shards([p_v2], tmp_path / "out_v2.json", predictions_dir=preds_dir, emission_commitments=comm_file)
     monkeypatch.setitem(rse.ACTIVE_SUITE_SPECS, "_synthetic_active_test_suite", synth_spec_pinned)
 

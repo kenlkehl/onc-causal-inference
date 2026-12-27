@@ -36,7 +36,47 @@ from scipy.special import expit
 from scipy.stats import hypergeom, norm
 
 from .feasibility import GLOBAL_ATE_ABSTENTION_REASONS, _within_arm_ess_and_leverage
-from .round3_components import effective_supported_horizon, km_censor_survival_at
+
+
+def _exact_km_censor_curve(t_norm: np.ndarray, ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact-jump-time reverse Kaplan-Meier censoring survival on [0, 1) (Audit #2b P0-04B).
+
+    Zero tolerance-based tie merging: distinct representable float64 times remain strictly
+    ordered, with failures preceding withdrawals ONLY at exact equal times T_i == C_i.
+    """
+    t = np.clip(np.asarray(t_norm, dtype=np.float64), 0.0, 1.0)
+    ev_i = np.asarray(ev, dtype=np.int8)
+    is_c = (ev_i == 0) & (t < 1.0)
+    if not np.any(is_c):
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    times, counts = np.unique(t[is_c], return_counts=True)
+    later = int(t.size) - np.searchsorted(np.sort(t), times, side="right")
+    g = np.cumprod(1.0 - counts.astype(np.float64) / np.maximum((later + counts).astype(np.float64), 1.0))
+    return times, g
+
+
+def _exact_km_censor_survival_at(t_norm: np.ndarray, ev: np.ndarray, t_eval: float) -> float:
+    """Exact-jump-time reverse-KM censoring survival G_KM(t_eval) without 1e-12 tie merging."""
+    times, g = _exact_km_censor_curve(t_norm, ev)
+    if times.size == 0:
+        return 1.0
+    end = int(np.searchsorted(times, float(t_eval), side="right"))
+    return float(g[end - 1]) if end > 0 else 1.0
+
+
+def _exact_effective_supported_horizon(
+    t_norm: np.ndarray,
+    ev: np.ndarray,
+    *,
+    horizon: float = 1.0,
+    g_thr: float = 0.05,
+) -> float:
+    """First exact censoring jump dropping G_KM below g_thr, or horizon if floor holds."""
+    if len(t_norm) == 0:
+        return 0.0
+    times, g = _exact_km_censor_curve(t_norm, ev)
+    low = np.flatnonzero(g < float(g_thr))
+    return float(times[low[0]]) * float(horizon) if low.size else float(horizon)
 
 
 def _swap_symmetric_folds_local(a_int: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
@@ -319,13 +359,13 @@ def _fit_ridge_cox_cloglog_hazards(
     n_risk = np.zeros(m_jumps, dtype=np.int64)
     risk_masks: list[np.ndarray] = []
     for m_i, tj in enumerate(jumps):
-        at_t = np.abs(t_obs - tj) <= 1e-12
+        at_t = t_obs == tj
         d_counts[m_i] = float(np.sum(at_t & ind))
         if is_censoring and ev_raw_for_ties is not None:
-            # Events strictly precede censoring at exact ties T == C
-            rm = (t_obs > tj + 1e-12) | (at_t & (ev_raw_for_ties == 0))
+            # Events strictly precede censoring ONLY at exact equal times T == C (Audit #2b P0-04B)
+            rm = (t_obs > tj) | (at_t & (ev_raw_for_ties == 0))
         else:
-            rm = t_obs >= tj - 1e-12
+            rm = t_obs >= tj
         risk_masks.append(rm)
         n_risk[m_i] = int(np.sum(rm))
 
@@ -348,12 +388,12 @@ def _fit_ridge_cox_cloglog_hazards(
         r_starts = np.zeros(m_jumps, dtype=np.int64)
         for m_i, tj in enumerate(jumps):
             if is_censoring and ev_s is not None:
-                lo_i = int(np.searchsorted(t_s, tj - 1e-12, side="left"))
-                while lo_i < n_tr and abs(float(t_s[lo_i]) - float(tj)) <= 1e-12 and int(ev_s[lo_i]) == 1:
+                lo_i = int(np.searchsorted(t_s, tj, side="left"))
+                while lo_i < n_tr and float(t_s[lo_i]) == float(tj) and int(ev_s[lo_i]) == 1:
                     lo_i += 1
                 r_starts[m_i] = lo_i
             else:
-                r_starts[m_i] = int(np.searchsorted(t_s, tj - 1e-12, side="left"))
+                r_starts[m_i] = int(np.searchsorted(t_s, tj, side="left"))
         valid_j = (d_counts > 0.0) & (r_starts < n_tr)
         r_starts_v = r_starts[valid_j]
         d_counts_v = d_counts[valid_j]
@@ -448,11 +488,11 @@ def _eval_exact_rr_rmst_and_surv(
     if n_va == 0:
         return mu_rmst, phi_rmst, mu_surv, phi_surv
 
-    # Left-continuous censoring survival G(u^- | X) on exact censoring jump times c_times
+    # Left-continuous censoring survival G(u^- | X) on exact censoring jump times c_times (Audit #2b P0-04B)
     if l_ce > 0:
         lc_c = np.clip(lc_ev, 0.0, 1.0)
         g_after = np.cumprod(1.0 - lc_c, axis=1)
-        tau_c_idx = np.searchsorted(c_times, tau - 1e-12, side="left") if k_ev > 0 else np.zeros(0, dtype=np.int64)
+        tau_c_idx = np.searchsorted(c_times, tau, side="left") if k_ev > 0 else np.zeros(0, dtype=np.int64)
     else:
         g_after = np.zeros((n_va, 0), dtype=np.float64)
         tau_c_idx = np.zeros(k_ev, dtype=np.int64)
@@ -460,7 +500,7 @@ def _eval_exact_rr_rmst_and_surv(
     def _g_left_safe(row_i: int, u_val: float) -> float:
         if l_ce == 0:
             return 1.0
-        idx_c = int(np.searchsorted(c_times, u_val - 1e-12, side="left"))
+        idx_c = int(np.searchsorted(c_times, u_val, side="left"))
         if idx_c <= 0:
             return 1.0
         return max(float(g_after[row_i, idx_c - 1]), float(eta_g))
@@ -469,7 +509,7 @@ def _eval_exact_rr_rmst_and_surv(
 
     for i in range(n_va):
         t_st = float(t_star_va[i])
-        if t_st <= 1e-12:
+        if t_st <= 0.0:
             mu_rmst[i] = 0.0
             phi_rmst[i] = 0.0
             mu_surv[i] = 1.0
@@ -478,12 +518,12 @@ def _eval_exact_rr_rmst_and_surv(
 
         t_o = float(t_va_c[i])
         ev_o = int(ev_va_c[i])
-        b_cnt = int(np.searchsorted(tau, t_st + 1e-12, side="right")) if k_ev > 0 else 0
+        b_cnt = int(np.searchsorted(tau, t_st, side="right")) if k_ev > 0 else 0
 
         if b_cnt == 0:
             mu_rmst[i] = t_st
             mu_surv[i] = 1.0
-            if ev_o == 1 and t_o <= t_st + 1e-12:
+            if ev_o == 1 and t_o <= t_st:
                 g_j = _g_left_safe(i, t_o)
                 phi_rmst[i] = t_st - (t_st - t_o) / g_j
                 phi_surv[i] = 1.0 - 1.0 / g_j
@@ -509,8 +549,8 @@ def _eval_exact_rr_rmst_and_surv(
         mu_rmst[i] = float(np.clip(rmst_plug, 0.0, t_st))
         mu_surv[i] = s_end
 
-        # Subject i is at risk for an event at tau_b[0 .. m_risk - 1] where tau_b <= t_o
-        m_risk = int(np.searchsorted(tau_b, t_o + 1e-12, side="right"))
+        # Subject i is at risk for an event at tau_b[0 .. m_risk - 1] where tau_b <= t_o (exact!)
+        m_risk = int(np.searchsorted(tau_b, t_o, side="right"))
         if m_risk > 0:
             if l_ce > 0:
                 ci_r = tau_c_idx[:m_risk]
@@ -532,8 +572,8 @@ def _eval_exact_rr_rmst_and_surv(
         # Exact continuous-time event jump dN_i(t_o) for ev_o == 1 and t_o <= t_st
         jump_rmst = 0.0
         jump_surv = 0.0
-        if ev_o == 1 and t_o <= t_st + 1e-12:
-            if m_risk > 0 and abs(t_o - float(tau_b[m_risk - 1])) <= 1e-12:
+        if ev_o == 1 and t_o <= t_st:
+            if m_risk > 0 and t_o == float(tau_b[m_risk - 1]):
                 # Exact tie with training jump tau_b[m_risk - 1]
                 m_hit = m_risk - 1
                 g_j = float(g_at_tau[m_hit])
@@ -573,23 +613,23 @@ def _fit_predict_rmst_fold_dr(
     _ = max_bins
     n_va = int(Zv_all.shape[0])
     t_tr = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
-    ev_tr = np.where(t_tr >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
+    ev_tr = np.where(t_tr >= 1.0, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
     if t_tr.size < 2 or n_va == 0:
         return np.zeros(n_va, dtype=np.float64), np.zeros(n_va, dtype=np.float64)
     tau, _, h_va, _ = _fit_ridge_cox_cloglog_hazards(
-        Zt_arm, t_tr, (ev_tr == 1) & (t_tr < 1.0 - 1e-12), is_censoring=False, Z_eval=Zv_all, l2=6.0
+        Zt_arm, t_tr, (ev_tr == 1) & (t_tr < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0
     )
     c_times, _, lc_va, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
         t_tr,
-        (ev_tr == 0) & (t_tr < 1.0 - 1e-12),
+        (ev_tr == 0) & (t_tr < 1.0),
         is_censoring=True,
         ev_raw_for_ties=ev_tr,
         Z_eval=Zv_all,
         l2=6.0,
     )
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
-    ev_va_c = np.where(t_va_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
+    ev_va_c = np.where(t_va_c >= 1.0, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
     mu_va, phi_va, _, _ = _eval_exact_rr_rmst_and_surv(
         tau, h_va, c_times, lc_va, t_va_c, ev_va_c, np.ones(n_va, dtype=np.float64), eta_g=eta_g
     )
@@ -605,20 +645,20 @@ def _raw_km_supported_horizon(
 ) -> float:
     """Training-only raw KM horizon t in [0, 1] with G_KM(t^-) >= g_thr AND n_risk(t) >= min_at_risk (M1f P1-D06)."""
     t = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
-    ev = np.where(t >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
+    ev = np.where(t >= 1.0, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
     n_a = int(t.size)
     if n_a < int(min_at_risk):
         return 0.0
-    t_km = float(effective_supported_horizon(t, ev, horizon=1.0, g_thr=g_thr))
-    if t_km <= 1e-12:
+    t_km = float(_exact_effective_supported_horizon(t, ev, horizon=1.0, g_thr=g_thr))
+    if t_km <= 0.0:
         return 0.0
     # Enforce min_at_risk >= 5: largest time <= t_km with at least min_at_risk rows at risk (t >= u)
     t_sorted = np.sort(t)
     t_risk_cap = float(t_sorted[n_a - int(min_at_risk)])
     t_eff = min(t_km, t_risk_cap)
-    if t_eff <= 1e-12:
+    if t_eff <= 0.0:
         return 0.0
-    if t_eff >= 1.0 - 1e-12:
+    if t_eff >= 1.0:
         return 1.0
     return float(t_eff)
 
@@ -651,7 +691,7 @@ def _fit_predict_rmst_cond_horizon_dr(
     n_u_tr = int(Zt_u_all.shape[0]) if Zt_u_all is not None else 0
     t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
     ev_tr_c = np.where(
-        t_tr_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)
+        t_tr_c >= 1.0, np.int8(0), np.asarray(ev_arm, dtype=np.int8)
     ).astype(np.int8)
     if t_tr_c.size < 5:
         z0 = np.zeros(n_va, dtype=np.float64)
@@ -666,7 +706,7 @@ def _fit_predict_rmst_cond_horizon_dr(
     tau, _, h_va, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
         t_tr_c,
-        (ev_tr_c == 1) & (t_tr_c < 1.0 - 1e-12),
+        (ev_tr_c == 1) & (t_tr_c < 1.0),
         is_censoring=False,
         Z_eval=Zv_all,
         l2=6.0,
@@ -674,7 +714,7 @@ def _fit_predict_rmst_cond_horizon_dr(
     c_times, lc_marg, lc_both, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
         t_tr_c,
-        (ev_tr_c == 0) & (t_tr_c < 1.0 - 1e-12),
+        (ev_tr_c == 0) & (t_tr_c < 1.0),
         is_censoring=True,
         ev_raw_for_ties=ev_tr_c,
         Z_eval=Z_eval_both,
@@ -712,7 +752,7 @@ def _fit_predict_rmst_cond_horizon_dr(
             first_fail = np.argmax(fail_mat, axis=1)
             t_g = np.where(any_fail, c_times[first_fail], 1.0)
             t_out = np.minimum(base_cap, t_g)
-        t_out = np.where(t_out <= 1e-12, 0.0, np.where(t_out >= 1.0 - 1e-12, 1.0, t_out))
+        t_out = np.where(t_out <= 0.0, 0.0, np.where(t_out >= 1.0, 1.0, t_out))
         return t_out.astype(np.float64)
 
     t_max_va = _compute_row_horizons(lc_va, cap_va)
@@ -724,7 +764,7 @@ def _fit_predict_rmst_cond_horizon_dr(
 
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
     ev_va_c = np.where(
-        t_va_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)
+        t_va_c >= 1.0, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)
     ).astype(np.int8)
     mu_rmst, phi_rmst_all, mu_surv, phi_surv_all = _eval_exact_rr_rmst_and_surv(
         tau, h_va, c_times, lc_va, t_va_c, ev_va_c, t_max_va, eta_g=eta_g
@@ -751,26 +791,26 @@ def _fit_predict_rmst_landmark_dr(
     _ = max_bins
     n_va = int(Zv_all.shape[0])
     tm = float(np.clip(t_max, 0.0, 1.0))
-    if tm <= 1e-6 or n_va == 0 or t_arm.size < 2:
+    if tm <= 0.0 or n_va == 0 or t_arm.size < 2:
         z0 = np.zeros(n_va, dtype=np.float64)
         z1 = np.ones(n_va, dtype=np.float64)
         return z0, z0, z1, np.where(arm_mask_va, 1.0, 0.0)
     t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
-    ev_tr_c = np.where(t_tr_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
+    ev_tr_c = np.where(t_tr_c >= 1.0, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
     tau, _, h_va, _ = _fit_ridge_cox_cloglog_hazards(
-        Zt_arm, t_tr_c, (ev_tr_c == 1) & (t_tr_c < 1.0 - 1e-12), is_censoring=False, Z_eval=Zv_all, l2=6.0
+        Zt_arm, t_tr_c, (ev_tr_c == 1) & (t_tr_c < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0
     )
     c_times, _, lc_va, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
         t_tr_c,
-        (ev_tr_c == 0) & (t_tr_c < 1.0 - 1e-12),
+        (ev_tr_c == 0) & (t_tr_c < 1.0),
         is_censoring=True,
         ev_raw_for_ties=ev_tr_c,
         Z_eval=Zv_all,
         l2=6.0,
     )
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
-    ev_va_c = np.where(t_va_c >= 1.0 - 1e-12, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
+    ev_va_c = np.where(t_va_c >= 1.0, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
     mu_rmst, phi_rmst_all, mu_surv, phi_surv_all = _eval_exact_rr_rmst_and_surv(
         tau, h_va, c_times, lc_va, t_va_c, ev_va_c, np.full(n_va, tm, dtype=np.float64), eta_g=eta_g
     )
@@ -983,17 +1023,21 @@ def imbens_manski_critical_value(
     alpha: float = 0.05,
     scale_h: float = 1.0,
 ) -> float:
-    """Exact Imbens-Manski (2004) / Stoye (2009) critical value (P0-08 exact bracket & scale guard)."""
+    """Exact Imbens-Manski (2004) / Stoye (2009) critical value (Audit #2b P2-01B dimensionless normalization)."""
     z_one = float(norm.ppf(1.0 - float(alpha)))
     z_two = float(norm.ppf(1.0 - 0.5 * float(alpha)))
-    sc = max(float(scale_h), 1e-12)
+    sc = float(scale_h) if (math.isfinite(scale_h) and float(scale_h) > 0.0) else 1.0
     se_max = max(float(se_lo), float(se_hi))
     d_val = max(float(delta), 0.0) if math.isfinite(delta) else 0.0
-    if not math.isfinite(se_max) or se_max <= 1e-12 * sc:
+    if not math.isfinite(se_max) or se_max <= 0.0:
         return z_two if d_val <= 1e-12 * sc else z_one
-    if d_val <= 1e-12 * sc:
+    se_norm = se_max / sc
+    d_norm = d_val / sc
+    if se_norm <= 1e-12:
+        return z_two if d_norm <= 1e-12 else z_one
+    if d_norm <= 1e-12:
         return z_two
-    ratio = d_val / se_max
+    ratio = d_norm / se_norm
     if ratio >= 35.0:
         return z_one
     target = 1.0 - float(alpha)
@@ -1024,7 +1068,7 @@ def _manski_per_row_scores(
         h = float(horizon)
         t_c = np.clip(np.asarray(t_norm_ctx, dtype=np.float64), 0.0, 1.0)
         ev = np.asarray(ev_ctx, dtype=np.int8)
-        known = (ev == 1) | (t_c >= 1.0 - 1e-12)
+        known = (ev == 1) | (t_c >= 1.0)
         y_lo = t_c
         y_hi = np.where(known, t_c, 1.0)
     else:
@@ -1197,9 +1241,9 @@ def _fold_local_arm_scores(
             assert t_norm_ctx is not None and ev_ctx is not None
             t_all_a = np.clip(t_norm_ctx[tr_idx[is_arm_tr_all]], 0.0, 1.0)
             ev_all_a = ev_ctx[tr_idx[is_arm_tr_all]]
-            has_c_all = bool(np.any((ev_all_a == 0) & (t_all_a < 1.0 - 1e-12)))
-            g_all_a = float(km_censor_survival_at(t_all_a, ev_all_a, 1.0))
-            n_rk_all = int(np.sum(t_all_a >= 1.0 - 1e-12))
+            has_c_all = bool(np.any((ev_all_a == 0) & (t_all_a < 1.0)))
+            g_all_a = float(_exact_km_censor_survival_at(t_all_a, ev_all_a, 1.0))
+            n_rk_all = int(np.sum(t_all_a >= 1.0))
             if has_c_all and (g_all_a < 0.05 or n_rk_all < 5):
                 global_arm_fail_k = True
 
@@ -1221,7 +1265,22 @@ def _fold_local_arm_scores(
         m_ess_rb_tr = 0.0
         m_f_ext_tr = 1.0
         m_km_g_h_tr: float | None = 0.0 if outcome_type == "rmst" else None
+        m_has_censoring_tr: bool | None = False if outcome_type == "rmst" else None
+        m_n_at_risk_h_tr: int | None = 0 if outcome_type == "rmst" else None
         m_has_res_wall_tr = True
+        if outcome_type == "rmst" and m_n_sup_tr > 0:
+            assert t_norm_ctx is not None and ev_ctx is not None
+            _is_arm_s0 = a_int[s_tr_idx] == arm_val
+            _t_a_s0 = np.clip(t_norm_ctx[s_tr_idx[_is_arm_s0]], 0.0, 1.0)
+            _ev_a_s0 = ev_ctx[s_tr_idx[_is_arm_s0]]
+            _has_c0 = bool(np.any((_ev_a_s0 == 0) & (_t_a_s0 < 1.0)))
+            _g_s0 = float(_exact_km_censor_survival_at(_t_a_s0, _ev_a_s0, 1.0))
+            _n_rk0 = int(np.sum(_t_a_s0 >= 1.0))
+            m_has_censoring_tr = _has_c0
+            m_n_at_risk_h_tr = _n_rk0
+            m_km_g_h_tr = _g_s0 if _has_c0 else 1.0
+        elif outcome_type == "rmst":
+            m_km_g_h_tr = 1.0
         if (not is_global_fail) and s_tr_idx.size >= 16:
             a_s_tr = a_int[s_tr_idx]
             is_arm_s = a_s_tr == arm_val
@@ -1231,14 +1290,8 @@ def _fold_local_arm_scores(
             if n_arm_s >= 10 and n_oth_s >= 5:
                 rmst_s_ok = True
                 if outcome_type == "rmst":
-                    assert t_norm_ctx is not None and ev_ctx is not None
-                    t_a_s = np.clip(t_norm_ctx[s_tr_idx[is_arm_s]], 0.0, 1.0)
-                    ev_a_s = ev_ctx[s_tr_idx[is_arm_s]]
-                    has_c = bool(np.any((ev_a_s == 0) & (t_a_s < 1.0 - 1e-12)))
-                    g_s = float(km_censor_survival_at(t_a_s, ev_a_s, 1.0))
-                    n_rk = int(np.sum(t_a_s >= 1.0 - 1e-12))
-                    m_km_g_h_tr = g_s if has_c else 1.0
-                    if has_c and (g_s < 0.05 or n_rk < 5):
+                    assert m_has_censoring_tr is not None and m_n_at_risk_h_tr is not None and m_km_g_h_tr is not None
+                    if m_has_censoring_tr and (m_km_g_h_tr < 0.05 or m_n_at_risk_h_tr < 5):
                         rmst_s_ok = False
                 # Always compute genuine D_{-k} overlap & residual-wall measurements (never clobbered!)
                 Zt_s, Zv_s = _prep_sub(s_tr_m, s_va_m)
@@ -1320,6 +1373,8 @@ def _fold_local_arm_scores(
             "ess_rb_tr": float(m_ess_rb_tr),
             "f_ext_tr": float(m_f_ext_tr),
             "km_g_h_tr": None if m_km_g_h_tr is None else float(m_km_g_h_tr),
+            "has_censoring_tr": m_has_censoring_tr,
+            "n_at_risk_h_tr": m_n_at_risk_h_tr,
             "has_residual_wall_tr": bool(m_has_res_wall_tr),
             "global_arm_failed_tr": bool(global_arm_fail_k),
             "n_unsup_arm_tr": int(m_n_unsup_arm_tr),
@@ -1416,7 +1471,7 @@ def _fold_local_arm_scores(
                     m_min_t_max_tr = float(np.min(t_max_tr) * h_sc) if t_max_tr.size > 0 else 0.0
                     fold_tr_metrics[ki]["min_t_max_tr"] = m_min_t_max_tr
                     # Step 2c (M1f P1-D06): Training-only fold-level all-full demotion checked ONCE AFTER fallback
-                    all_full_tr = bool(t_max_tr.size > 0 and float(np.min(t_max_tr)) >= 1.0 - 1e-12)
+                    all_full_tr = bool(t_max_tr.size > 0 and float(np.min(t_max_tr)) >= 1.0)
                     fold_tr_metrics[ki]["all_full_demoted_tr"] = all_full_tr
                     if u_va_idx.size == 0:
                         if all_full_tr:
@@ -1455,8 +1510,8 @@ def _fold_local_arm_scores(
                             #   class 1: interior -> DR-RMST(t_i*) + (1 - t_i*) * right-continuous DR-Surv^+(t_i*)
                             dr_lo_v = mu_rmst_va + w_inv * (phi_rmst_va - mu_rmst_va)
                             dr_gap_v = (1.0 - t_max_va) * (mu_surv_va + w_inv * (phi_surv_va - mu_surv_va))
-                            is_zero_h = t_max_va <= 1e-12
-                            is_full_h = t_max_va >= 1.0 - 1e-12
+                            is_zero_h = t_max_va <= 0.0
+                            is_full_h = t_max_va >= 1.0
                             lo_v = np.where(is_zero_h, ub_lo_v, dr_lo_v)
                             gap_v = np.where(
                                 is_zero_h,

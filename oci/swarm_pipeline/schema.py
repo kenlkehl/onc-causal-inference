@@ -452,6 +452,7 @@ class CausalPrediction:
         y_lo_ctx: np.ndarray | Sequence[float] | None = None,
         y_hi_ctx: np.ndarray | Sequence[float] | None = None,
         seed: int | None = None,
+        n_folds: int | None = None,
     ) -> None:
         abstained = bool(isinstance(self.extra, Mapping) and self.extra.get("abstained"))
         withheld = bool(
@@ -523,16 +524,43 @@ class CausalPrediction:
                 f_tr_metrics = ib.get("fold_arm_tr_support_metrics")
                 n_f_eff = ib.get("n_folds_effective")
                 f_seed_eff = ib.get("fold_split_seed_effective")
+                # Audit #2b P0-06B: Bounded R9 abstentions MUST provide complete fold provenance
+                if is_r9_contract and abstained and outcome_type != "continuous":
+                    if n_f_eff is None or f_seed_eff is None:
+                        raise ValueError(
+                            "Abstained R9 bounded prediction requires non-None "
+                            "identification_bounds.n_folds_effective and fold_split_seed_effective"
+                        )
+                    if f_counts is None or f_demoted is None:
+                        raise ValueError(
+                            "Abstained R9 bounded prediction requires non-None "
+                            "identification_bounds.fold_arm_supported_counts and fold_demoted_arms"
+                        )
                 if n_f_eff is not None and (isinstance(n_f_eff, bool) or not isinstance(n_f_eff, int) or n_f_eff < 1):
                     raise ValueError(f"identification_bounds.n_folds_effective must be positive int, got {n_f_eff!r}")
                 if f_seed_eff is not None and (isinstance(f_seed_eff, bool) or not isinstance(f_seed_eff, int)):
                     raise ValueError(f"identification_bounds.fold_split_seed_effective must be int, got {f_seed_eff!r}")
-                # Audit #2a P0-06: Independent fold-provenance reconstruction from (a_ctx, seed)
+                # Audit #2a P0-06 / #2b P0-06B: Independent fold-provenance reconstruction from (a_ctx, seed, n_folds)
                 if is_r9_contract and abstained and seed is not None and f_seed_eff is not None:
                     exp_seed_eff = int(seed) + 17
                     if int(f_seed_eff) != exp_seed_eff:
                         raise ValueError(
                             f"identification_bounds.fold_split_seed_effective={f_seed_eff} != seed+17={exp_seed_eff}"
+                        )
+                if a_ctx is not None and n_folds is not None and n_f_eff is not None:
+                    a_nf_r = np.asarray(a_ctx, dtype=np.int64).reshape(-1)
+                    n_nf_r = int(a_nf_r.size)
+                    n0_nf = int(np.sum(a_nf_r == 0))
+                    n1_nf = int(np.sum(a_nf_r == 1))
+                    n_min_nf = min(n0_nf, n1_nf)
+                    if int(n_folds) <= 1 or n_min_nf < 2 or n_nf_r < 2:
+                        exp_n_f = 1
+                    else:
+                        k_base = int(n_folds) if n_min_nf >= 20 else (min(int(n_folds), 3) if n_min_nf >= 10 else 2)
+                        exp_n_f = max(2, min(k_base, n_nf_r))
+                    if int(n_f_eff) != exp_n_f:
+                        raise ValueError(
+                            f"identification_bounds.n_folds_effective={n_f_eff} != reconstructed {exp_n_f} from (a_ctx, n_folds={n_folds})"
                         )
                 if cfolds is not None and n_f_eff is not None:
                     if len(set(cfolds)) != int(n_f_eff):
@@ -621,10 +649,14 @@ class CausalPrediction:
                                     raise ValueError(
                                         f"fold_demoted_arms[{idx_f}][{arm_i}]=True requires supported count == 0"
                                     )
+                if is_r9_contract and abstained and ib.get("regime") in ("B", "C") and f_tr_metrics is None:
+                    raise ValueError(
+                        f"Regime {ib.get('regime')} requires non-None identification_bounds.fold_arm_tr_support_metrics"
+                    )
                 if f_tr_metrics is not None and f_demoted is not None:
                     if not isinstance(f_tr_metrics, (list, tuple)) or len(f_tr_metrics) != len(f_demoted):
                         raise ValueError("fold_arm_tr_support_metrics length mismatch with fold_demoted_arms")
-                    req_tr_k = {
+                    req_tr_k_v2 = {
                         "n_sup_tr",
                         "ess_rb_tr",
                         "f_ext_tr",
@@ -640,6 +672,7 @@ class CausalPrediction:
                         "all_full_demoted_tr",
                         "case_ua_eligible_tr",
                     }
+                    req_tr_k_v3 = req_tr_k_v2 | {"has_censoring_tr", "n_at_risk_h_tr"}
                     uniq_f_tr = sorted(set(cfolds)) if cfolds is not None else list(range(len(f_demoted)))
                     regime_tr = ib.get("regime")
                     for idx_f, pair_m in enumerate(f_tr_metrics):
@@ -652,25 +685,57 @@ class CausalPrediction:
                         )
                         for arm_i in (0, 1):
                             md = pair_m[arm_i]
-                            if not isinstance(md, Mapping) or set(md.keys()) != req_tr_k:
+                            if not isinstance(md, Mapping):
                                 raise ValueError(
-                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 14 keys"
+                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must be mapping"
+                                )
+                            md_keys = set(md.keys())
+                            if outcome_type == "rmst" and is_r9_contract:
+                                if md_keys != req_tr_k_v3:
+                                    raise ValueError(
+                                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 16 keys "
+                                        f"(including has_censoring_tr and n_at_risk_h_tr)"
+                                    )
+                            elif md_keys not in (req_tr_k_v2, req_tr_k_v3):
+                                raise ValueError(
+                                    f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] must have exact 14 (v2) or 16 (v3) keys"
                                 )
                             km_v = md["km_g_h_tr"]
                             n_sup_v = int(md["n_sup_tr"])
                             ess_rb_v = float(md["ess_rb_tr"])
                             f_ext_v = float(md["f_ext_tr"])
+                            # Audit #2b P1-04B: Exact RMST at-risk count & censoring reconstruction
+                            rmst_ok_v = True
+                            if outcome_type == "rmst":
+                                if km_v is None or (not math.isfinite(float(km_v))) or float(km_v) < -1e-12 or float(km_v) > 1.0 + 1e-12:
+                                    raise ValueError(
+                                        f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].km_g_h_tr invalid: {km_v!r}"
+                                    )
+                                if md_keys == req_tr_k_v3:
+                                    has_c_v = md["has_censoring_tr"]
+                                    n_rk_v = md["n_at_risk_h_tr"]
+                                    if not isinstance(has_c_v, bool):
+                                        raise ValueError(
+                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].has_censoring_tr must be bool"
+                                        )
+                                    if isinstance(n_rk_v, bool) or not isinstance(n_rk_v, int) or n_rk_v < 0 or n_rk_v > max(n_sup_v, 0):
+                                        raise ValueError(
+                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_at_risk_h_tr invalid: {n_rk_v!r} (n_sup_tr={n_sup_v})"
+                                        )
+                                    if (not has_c_v) and abs(float(km_v) - 1.0) > 1e-12:
+                                        raise ValueError(
+                                            f"RMST fold_arm_tr_support_metrics[{idx_f}][{arm_i}] has_censoring_tr=False requires km_g_h_tr == 1.0"
+                                        )
+                                    rmst_ok_v = bool((not has_c_v) or (float(km_v) >= 0.05 and int(n_rk_v) >= 5))
+                                else:
+                                    rmst_ok_v = bool(float(km_v) >= 0.05)
                             local_ok = bool(
                                 n_sup_v >= 10
                                 and ess_rb_v >= 0.35
                                 and (float(n_sup_v) * ess_rb_v) >= 8.0
                                 and f_ext_v < 0.05
                                 and (not bool(md["has_residual_wall_tr"]))
-                                and (
-                                    True
-                                    if outcome_type != "rmst"
-                                    else (km_v is not None and float(km_v) >= 0.05)
-                                )
+                                and rmst_ok_v
                             )
                             exp_dem = bool(not local_ok)
                             if bool(f_demoted[idx_f][arm_i]) != exp_dem:
@@ -708,7 +773,7 @@ class CausalPrediction:
                             exp_all_full = bool(
                                 exp_ua
                                 and min_t_v is not None
-                                and float(min_t_v) >= h_ref - 1e-12 * h_ref
+                                and float(min_t_v) >= h_ref
                             )
                             if bool(md["all_full_demoted_tr"]) != exp_all_full:
                                 raise ValueError(
@@ -941,6 +1006,14 @@ class CausalPrediction:
                                 raise ValueError(
                                     "identification_bounds.ate_bound_low/high inconsistent with stratified_ate_bound"
                                 )
+                        elif regime_v is None and ib.get("exact_cell_standardized_sensitivity_bound") is not None:
+                            # AUD-M3-P0-1: Legacy bare UnifiedCausalPipelineV35() RMST abstention (regime_v is None)
+                            ec_b = ib["exact_cell_standardized_sensitivity_bound"]
+                            ec_lo, ec_hi = float(ec_b[0]), float(ec_b[1])
+                            if abs(float(ib_lo) - ec_lo) > 1e-9 or abs(float(ib_hi) - ec_hi) > 1e-9:
+                                raise ValueError(
+                                    "identification_bounds.ate_bound_low/high inconsistent with exact_cell_standardized_sensitivity_bound"
+                                )
                         elif ib.get("manski_ate_bound") is not None:
                             m_lo, m_hi = float(ib["manski_ate_bound"][0]), float(ib["manski_ate_bound"][1])
                             if abs(float(ib_lo) - m_lo) > 1e-9 or abs(float(ib_hi) - m_hi) > 1e-9:
@@ -1070,7 +1143,7 @@ class CausalPrediction:
                             elif cb_flag and (not db_flag):
                                 if abs(s_lo - float(t1_ub[0])) > 1e-12 or abs(s_hi - float(t1_ub[1])) > 1e-12:
                                     raise ValueError("Tier-1 fallback stratified_ate_bound != tier1_ub_ate_bound")
-                            # Primary pre-clamping score vector reconstruction (M1h P1-D09)
+                            # Primary pre-clamping score vector reconstruction (M1h P1-D09 / Audit #2b P0-06B)
                             sc_keys = (
                                 "ctx_arm0_score_lo",
                                 "ctx_arm0_score_hi",
@@ -1078,6 +1151,10 @@ class CausalPrediction:
                                 "ctx_arm1_score_hi",
                             )
                             sc_present = [ib.get(k) is not None for k in sc_keys]
+                            if is_r9_contract and abstained and regime_v in ("B", "C") and not all(sc_present):
+                                raise ValueError(
+                                    f"Regime {regime_v} requires all 4 primary score vectors ctx_arm*_score_* non-None"
+                                )
                             if any(sc_present) and not all(sc_present):
                                 raise ValueError("ctx_arm*_score_* vectors must be all present or all None")
                             s0l = s0h = s1l = s1h = None
@@ -1106,7 +1183,7 @@ class CausalPrediction:
                                     m1_b = np.asarray(cm1, dtype=bool)
                                     if np.any(m1_b) and float(np.max(np.abs(s1l[m1_b] - s1h[m1_b]))) > 1e-12:
                                         raise ValueError("Supported arm-1 rows must satisfy ctx_arm1_score_lo == ctx_arm1_score_hi")
-                                # M1j P1-D09: Regime B vs Regime C per-row horizon & Case U-B raw-data authentication
+                                # M1j P1-D09 / Audit #2b P0-06B: Regime B vs Regime C per-row horizon & Case U-B raw-data authentication
                                 h_keys = (
                                     "ctx_row_t_max_arm0",
                                     "ctx_row_t_max_arm1",
@@ -1116,9 +1193,11 @@ class CausalPrediction:
                                 if regime_v == "B" and any(ib.get(hk) is not None for hk in h_keys):
                                     raise ValueError("Regime B requires ctx_row_t_max_arm* and ctx_row_horizon_class_arm* all None")
                                 hc_arrs: dict[int, np.ndarray] = {}
-                                if regime_v == "C" and any(ib.get(hk) is not None for hk in h_keys):
+                                if regime_v == "C":
                                     if not all(ib.get(hk) is not None for hk in h_keys):
-                                        raise ValueError("Regime C ctx_row_t_max/horizon_class vectors must all be present")
+                                        raise ValueError(
+                                            "Regime C unconditionally requires all 4 ctx_row_t_max/horizon_class vectors non-None"
+                                        )
                                     uniq_f_h = sorted(set(cfolds)) if cfolds is not None else []
                                     f_to_idx = {fv: fi for fi, fv in enumerate(uniq_f_h)}
                                     for arm_h, tk_h, ck_h, sl_h, sh_h, cm_h in (
@@ -1140,9 +1219,9 @@ class CausalPrediction:
                                                 k_idx = f_to_idx[cfolds[i_r]]
                                                 elig_i = bool(f_tr_metrics[k_idx][arm_h]["case_ua_eligible_tr"])
                                                 t_i = float(tm_v[i_r])
-                                                if sup_i or (elig_i and t_i >= h_ref - 1e-12 * h_ref):
+                                                if sup_i or (elig_i and t_i >= h_ref):
                                                     exp_c = 2
-                                                elif (not elig_i) or t_i <= 1e-12 * h_ref:
+                                                elif (not elig_i) or t_i <= 0.0:
                                                     exp_c = 0
                                                 else:
                                                     exp_c = 1
@@ -1200,6 +1279,8 @@ class CausalPrediction:
                             t1_present = [ib.get(k) is not None for k in t1_keys]
                             if (not cb_flag) and any(t1_present):
                                 raise ValueError("crossover_fallback=False requires ctx_tier1_ub_arm*_score_* all None")
+                            if cb_flag and is_r9_contract and not all(t1_present):
+                                raise ValueError("crossover_fallback=True requires all 4 ctx_tier1_ub_arm*_score_* non-None")
                             if cb_flag and any(t1_present) and not all(t1_present):
                                 raise ValueError("ctx_tier1_ub_arm*_score_* vectors must be all present or all None")
                             u0l = u0h = u1l = u1h = None
@@ -1256,9 +1337,13 @@ class CausalPrediction:
                                                         raise ValueError(
                                                             f"Regime C Tier-1 Case U-B unsupported scores mismatch raw context on arm {arm_u}"
                                                         )
-                            # M1i P1-D09: Targeting-weight validation & exact released-branch CI reconstruction!
+                            # M1i P1-D09 / Audit #2b P0-06B: Targeting-weight validation & exact released-branch CI reconstruction!
                             tw0_raw = ib.get("ctx_targ_weights_arm0")
                             tw1_raw = ib.get("ctx_targ_weights_arm1")
+                            if is_r9_contract and abstained and regime_v in ("B", "C") and (tw0_raw is None or tw1_raw is None):
+                                raise ValueError(
+                                    f"Regime {regime_v} requires both ctx_targ_weights_arm0 and ctx_targ_weights_arm1 non-None"
+                                )
                             if (tw0_raw is None) != (tw1_raw is None):
                                 raise ValueError("ctx_targ_weights_arm0 and ctx_targ_weights_arm1 must both be present or both None")
                             if tw0_raw is not None and tw1_raw is not None:
@@ -1435,25 +1520,10 @@ class CausalPrediction:
                             )
                         if isinstance(uq_c, bool) or not isinstance(uq_c, int) or uq_c < 0 or uq_c > n_q:
                             raise ValueError(f"capture_state_shift.per_stream[{s_nm!r}].unseen_q_count invalid: {uq_c!r}")
-            # Audit #2a P1-09: All stacking weight maps must contain strictly finite floats
+            # Audit #2a P1-09 / Audit #2b P1-06B: Enforce strict semantic domains on stacking weights,
+            # feasibility metrics, diagnostic scalars, and closed parent OOF schemas.
             if is_r9_contract:
-                for wk in (
-                    "prop_weights",
-                    "outcome_arm0_weights",
-                    "outcome_arm1_weights",
-                    "cate_weights",
-                    "riesz_weights_arm0",
-                    "riesz_weights_arm1",
-                ):
-                    wm = self.extra.get(wk)
-                    if wm is not None:
-                        if not isinstance(wm, Mapping):
-                            raise ValueError(f"extra.{wk} must be mapping or None")
-                        for k_w, v_w in wm.items():
-                            if isinstance(v_w, bool) or not isinstance(v_w, (int, float, np.integer, np.floating)):
-                                raise ValueError(f"extra.{wk}[{k_w!r}] must be finite float, got {v_w!r}")
-                            if not math.isfinite(float(v_w)):
-                                raise ValueError(f"extra.{wk}[{k_w!r}] must be finite, got {v_w!r}")
+                _validate_r9_semantic_domains(self.extra, n_ctx=n_ctx)
             # Context-only exhaustive 3-state {S1, S2, S3} truth table (M1g P0-F01 / P1-D09)
             if isinstance(feas, Mapping):
                 if "point_estimate_withheld" in self.extra:
@@ -1734,11 +1804,15 @@ class CausalPrediction:
                 raise ValueError(f"Missing required identification_bounds key: {key!r}")
             return default
 
-        # Extract strictly canonical M1j oof_selection (U:8820-8909, 15667) when present
+        # Extract strictly canonical M1j/Audit-#2b oof_selection when present
         oof_raw = _req(ex, "oof_selection", None)
         if oof_raw is None:
             oof_payload = None
         elif isinstance(oof_raw, Mapping):
+            if strict:
+                extra_oof_keys = set(oof_raw.keys()) - _R9_OOF_ALLOWED_PARENT_KEYS
+                if extra_oof_keys:
+                    raise ValueError(f"Unexpected parent keys in oof_selection: {sorted(extra_oof_keys)}")
             as_raw = _req(oof_raw, "alpha_scores", {})
             if not isinstance(as_raw, Mapping):
                 raise ValueError("r9_pred_digest_v2 oof_selection.alpha_scores must be mapping")
@@ -1840,19 +1914,7 @@ class CausalPrediction:
         else:
             raise ValueError(f"r9_pred_digest_v2 rmst_support_lrt_diag expected mapping or None, got {type(lrt_raw).__name__}")
         if strict:
-            for wk in (
-                "prop_weights",
-                "outcome_arm0_weights",
-                "outcome_arm1_weights",
-                "cate_weights",
-                "riesz_weights_arm0",
-                "riesz_weights_arm1",
-            ):
-                wm = ex.get(wk)
-                if isinstance(wm, Mapping):
-                    for k_w, v_w in wm.items():
-                        if isinstance(v_w, bool) or not isinstance(v_w, (int, float, np.integer, np.floating)) or not math.isfinite(float(v_w)):
-                            raise ValueError(f"r9_pred_digest_v2 strict mode forbids non-finite {wk}[{k_w!r}]={v_w!r}")
+            _validate_r9_semantic_domains(ex, n_ctx=None)
 
         if "balance_max_smd" in ex:
             bal_smd_raw = ex["balance_max_smd"]
@@ -2011,7 +2073,7 @@ class CausalPrediction:
                 "ctx_fold_ids": _ib_req("ctx_fold_ids", None),
                 "fold_arm_supported_counts": _ib_req("fold_arm_supported_counts", None),
                 "fold_demoted_arms": _ib_req("fold_demoted_arms", None),
-                "fold_arm_tr_support_metrics": _ib_req("fold_arm_tr_support_metrics", None),
+                "fold_arm_tr_support_metrics": _project_tr_metrics_v2(_ib_req("fold_arm_tr_support_metrics", None)),
                 "crossover_fallback": _ib_req("crossover_fallback", False),
                 "degenerate_fallback": _ib_req("degenerate_fallback", False),
                 "stratified_assumptions": _ib_req("stratified_assumptions", None),
@@ -2028,6 +2090,39 @@ class CausalPrediction:
             },
         }
 
+    def build_r9_digest_payload_v3(
+        self,
+        study_id: str,
+        method_name: str,
+        *,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        """Build the explicit versioned 7-section r9_pred_digest_v3 payload (Audit #2b P1-04B & P1-06B).
+
+        Extends frozen r9_pred_digest_v2 strictly with:
+          - oof_selection.krogh_vedelsby_bag_amb_unit (F|N),
+          - fold_arm_tr_support_metrics[*][*].{has_censoring_tr (B|N), n_at_risk_h_tr (I|N)}.
+        """
+        pl = self.build_r9_digest_payload_v2(study_id, method_name, strict=strict)
+        ex = self.extra if isinstance(self.extra, Mapping) else {}
+        pl["schema_version"] = "r9_pred_digest_v3"
+
+        oof_pl = pl["diagnostics"]["oof_selection"]
+        if oof_pl is not None:
+            oof_raw = ex.get("oof_selection")
+            bag_amb_v = None
+            if isinstance(oof_raw, Mapping) and "krogh_vedelsby_bag_amb_unit" in oof_raw:
+                bag_amb_v = oof_raw["krogh_vedelsby_bag_amb_unit"]
+            oof_pl["krogh_vedelsby_bag_amb_unit"] = bag_amb_v
+
+        ib_raw = ex.get("identification_bounds")
+        raw_tr_m = ib_raw.get("fold_arm_tr_support_metrics") if isinstance(ib_raw, Mapping) else None
+        if raw_tr_m is not None:
+            pl["identification_bounds"]["fold_arm_tr_support_metrics"] = _normalize_tr_metrics_v3(raw_tr_m)
+        else:
+            pl["identification_bounds"]["fold_arm_tr_support_metrics"] = None
+        return pl
+
     def digest(
         self,
         study_id: str,
@@ -2036,9 +2131,9 @@ class CausalPrediction:
         version: str | None = None,
         strict: bool = False,
     ) -> str:
-        """Deterministic SHA-256 over frozen predictions (legacy v1 + byte-level r9_pred_digest_v2)."""
-        if version not in (None, "v1", "v2"):
-            raise ValueError(f"Unsupported prediction digest version: {version!r} (expected None, 'v1', or 'v2')")
+        """Deterministic SHA-256 over frozen predictions (legacy v1, frozen v2, and versioned r9_pred_digest_v3)."""
+        if version not in (None, "v1", "v2", "v3"):
+            raise ValueError(f"Unsupported prediction digest version: {version!r} (expected None, 'v1', 'v2', or 'v3')")
         is_r9 = bool(
             isinstance(self.extra, Mapping)
             and any(
@@ -2053,9 +2148,9 @@ class CausalPrediction:
                 )
             )
         )
-        use_v2 = (version == "v2") or (version is None and is_r9)
+        eff_ver = version if version is not None else ("v3" if is_r9 else "v1")
 
-        if not use_v2:
+        if eff_ver == "v1":
             h = hashlib.sha256()
             h.update(f"{method_name}\x00{study_id}\x00".encode())
             for name in ("mu0", "mu1", "cate", "propensity_q"):
@@ -2079,8 +2174,12 @@ class CausalPrediction:
                     h.update(_json.dumps(ib, sort_keys=True, default=str).encode())
             return h.hexdigest()
 
-        payload = self.build_r9_digest_payload_v2(study_id, method_name, strict=strict)
-        return hashlib.sha256(encode_r9_digest_payload_v2(payload)).hexdigest()
+        if eff_ver == "v2":
+            payload_v2 = self.build_r9_digest_payload_v2(study_id, method_name, strict=strict)
+            return hashlib.sha256(encode_r9_digest_payload_v2(payload_v2)).hexdigest()
+
+        payload_v3 = self.build_r9_digest_payload_v3(study_id, method_name, strict=strict)
+        return hashlib.sha256(encode_r9_digest_payload_v3(payload_v3)).hexdigest()
 
 
 def _r9_enc_bool(v: Any) -> bytes:
@@ -2526,6 +2625,433 @@ def encode_r9_digest_payload_v2(payload: Mapping[str, Any]) -> bytes:
     return _R9_DIGEST_V2_ENCODER(payload)
 
 
+_R9_OOF_ALLOWED_PARENT_KEYS = frozenset(
+    {
+        "z_margin",
+        "require_orthogonal_rloss",
+        "selected_alpha_pre_collapse",
+        "selected_alpha",
+        "collapsed_to_s2",
+        "alpha_scores",
+        "alpha_grid",
+        "oof_loss_by_alpha",
+        "oof_r_loss_gain_by_alpha",
+        "opened",
+        "skipped_by_cate_feasibility",
+        "krogh_vedelsby_bag_amb_unit",
+    }
+)
+
+_R9_TR_METRICS_V2_KEYS = (
+    "n_sup_tr",
+    "ess_rb_tr",
+    "f_ext_tr",
+    "km_g_h_tr",
+    "has_residual_wall_tr",
+    "global_arm_failed_tr",
+    "n_unsup_arm_tr",
+    "ess_unsup_tr",
+    "t_pool_tr",
+    "min_elig_t_raw_tr",
+    "t_fb_tr",
+    "min_t_max_tr",
+    "all_full_demoted_tr",
+    "case_ua_eligible_tr",
+)
+
+
+def _project_tr_metrics_v2(raw_tr: Any) -> Any:
+    """Project 16-key v3 fold_arm_tr_support_metrics down to frozen 14-key v2 schema while rejecting unknown keys."""
+    if raw_tr is None:
+        return None
+    if not isinstance(raw_tr, (list, tuple)):
+        return raw_tr
+    allowed_v3 = set(_R9_TR_METRICS_V2_KEYS) | {"has_censoring_tr", "n_at_risk_h_tr"}
+    out = []
+    for pair in raw_tr:
+        if not isinstance(pair, (list, tuple)):
+            return raw_tr
+        p_out = []
+        for md in pair:
+            if not isinstance(md, Mapping):
+                return raw_tr
+            extra_k = set(md.keys()) - allowed_v3
+            if extra_k:
+                raise ValueError(f"Unexpected keys in fold_arm_tr_support_metrics: {sorted(extra_k)}")
+            p_out.append({k: md[k] for k in _R9_TR_METRICS_V2_KEYS if k in md})
+        out.append(p_out)
+    return out
+
+
+def _normalize_tr_metrics_v3(raw_tr: Any) -> Any:
+    """Normalize fold_arm_tr_support_metrics to exact 16-key r9_pred_digest_v3 schema."""
+    if raw_tr is None:
+        return None
+    if not isinstance(raw_tr, (list, tuple)):
+        return raw_tr
+    allowed_v3 = set(_R9_TR_METRICS_V2_KEYS) | {"has_censoring_tr", "n_at_risk_h_tr"}
+    out = []
+    for pair in raw_tr:
+        if not isinstance(pair, (list, tuple)):
+            return raw_tr
+        p_out = []
+        for md in pair:
+            if not isinstance(md, Mapping):
+                return raw_tr
+            extra_k = set(md.keys()) - allowed_v3
+            if extra_k:
+                raise ValueError(f"Unexpected keys in fold_arm_tr_support_metrics: {sorted(extra_k)}")
+            d_v3 = {k: md[k] for k in _R9_TR_METRICS_V2_KEYS if k in md}
+            d_v3["has_censoring_tr"] = md.get("has_censoring_tr", None)
+            d_v3["n_at_risk_h_tr"] = md.get("n_at_risk_h_tr", None)
+            p_out.append(d_v3)
+        out.append(p_out)
+    return out
+
+
+def _validate_r9_semantic_domains(ex: Mapping[str, Any], *, n_ctx: int | None = None) -> None:
+    """Enforce Audit #2b P1-06B semantic domains on stacking weights, feasibility metrics, and OOF schemas."""
+    # 1. Stacking weight maps: nonnegative finite simplex weights in [0, 1]
+    for wk in (
+        "prop_weights",
+        "outcome_arm0_weights",
+        "outcome_arm1_weights",
+        "cate_weights",
+        "riesz_weights_arm0",
+        "riesz_weights_arm1",
+    ):
+        wm = ex.get(wk)
+        if wm is None:
+            continue
+        if not isinstance(wm, Mapping):
+            raise ValueError(f"extra.{wk} must be mapping or None")
+        w_sum = 0.0
+        for k_w, v_w in wm.items():
+            if isinstance(v_w, (bool, np.bool_)) or not isinstance(v_w, (int, float, np.integer, np.floating)):
+                raise ValueError(f"extra.{wk}[{k_w!r}] must be finite float, got {v_w!r}")
+            fv = float(v_w)
+            if (not math.isfinite(fv)) or fv < -1e-9 or fv > 1.0 + 1e-9:
+                raise ValueError(f"extra.{wk}[{k_w!r}] must be in [0, 1], got {fv!r}")
+            w_sum += fv
+        if len(wm) > 0:
+            if wk in ("riesz_weights_arm0", "riesz_weights_arm1"):
+                if w_sum > 1.0 + 1e-4:
+                    raise ValueError(f"extra.{wk} weight sum {w_sum} exceeds 1.0")
+            else:
+                if abs(w_sum - 1.0) > 1e-4:
+                    raise ValueError(f"extra.{wk} simplex weight sum {w_sum} != 1.0")
+
+    # 2. Feasibility metrics admissible domains (nonnegative counts/ESS, bounded [0, 1] ratios/p-values)
+    feas = ex.get("feasibility")
+    if isinstance(feas, Mapping):
+        fm = feas.get("metrics")
+        if isinstance(fm, Mapping):
+            for ik in ("n_ctx", "n0", "n1", "d_manual_varying"):
+                iv = fm.get(ik)
+                if iv is not None:
+                    if isinstance(iv, (bool, np.bool_)) or not isinstance(iv, (int, np.integer)) or int(iv) < 0:
+                        raise ValueError(f"feasibility.metrics.{ik} must be non-negative int, got {iv!r}")
+            if fm.get("n_ctx") is not None and fm.get("n0") is not None and fm.get("n1") is not None:
+                if int(fm["n0"]) + int(fm["n1"]) != int(fm["n_ctx"]):
+                    raise ValueError(
+                        f"feasibility.metrics n0+n1 ({int(fm['n0']) + int(fm['n1'])}) != n_ctx ({int(fm['n_ctx'])})"
+                    )
+                if n_ctx is not None and int(fm["n_ctx"]) != int(n_ctx):
+                    raise ValueError(f"feasibility.metrics.n_ctx={fm['n_ctx']} != n_ctx={n_ctx}")
+            for nn_k in (
+                "effective_rank",
+                "p_eff_over_n_min",
+                "ess_arm0",
+                "ess_arm1",
+                "ess_raw_loo1_arm0",
+                "ess_raw_loo1_arm1",
+                "ess_rmst_arm0",
+                "ess_rmst_arm1",
+                "n_eff_cate_overlap",
+                "cate_mdes_oracle_1dof_lb",
+                "cate_oof_dr_blp_se",
+                "cate_oof_rob_blp_se",
+            ):
+                vv = fm.get(nn_k)
+                if vv is not None:
+                    if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)):
+                        raise ValueError(f"feasibility.metrics.{nn_k} must be finite float >= 0, got {vv!r}")
+                    fv = float(vv)
+                    if (not math.isfinite(fv)) or fv < 0.0:
+                        raise ValueError(f"feasibility.metrics.{nn_k} must be finite >= 0, got {fv!r}")
+            for u01_k in (
+                "global_treat_p",
+                "global_shared_conf_p",
+                "ess_ratio_arm0",
+                "ess_ratio_arm1",
+                "ess_raw_loo1_ratio_arm0",
+                "ess_raw_loo1_ratio_arm1",
+                "max_weight_share_arm0",
+                "max_weight_share_arm1",
+            ):
+                vv = fm.get(u01_k)
+                if vv is not None:
+                    if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)):
+                        raise ValueError(f"feasibility.metrics.{u01_k} must be finite float in [0, 1], got {vv!r}")
+                    fv = float(vv)
+                    if (not math.isfinite(fv)) or fv < -1e-9 or fv > 1.0 + 1e-9:
+                        raise ValueError(f"feasibility.metrics.{u01_k} must be in [0, 1], got {fv!r}")
+            for fin_k in ("cate_oof_dr_blp_slope", "cate_oof_rob_blp_slope"):
+                vv = fm.get(fin_k)
+                if vv is not None:
+                    if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)) or not math.isfinite(float(vv)):
+                        raise ValueError(f"feasibility.metrics.{fin_k} must be finite float, got {vv!r}")
+
+    # 3. Top-level nonnegative / finite / bounded diagnostic scalars
+    for d_nn in (
+        "balance_max_smd",
+        "riesz_ess_arm0",
+        "riesz_ess_arm1",
+        "nu_ipw",
+        "ess_ate_harmonic_diag",
+        "n_text_num_neural_cols_mean",
+    ):
+        vv = ex.get(d_nn)
+        if vv is not None:
+            if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)):
+                raise ValueError(f"extra.{d_nn} must be finite float >= 0, got {vv!r}")
+            fv = float(vv)
+            if (not math.isfinite(fv)) or fv < 0.0:
+                raise ValueError(f"extra.{d_nn} must be finite >= 0, got {fv!r}")
+    for d_fin in (
+        "riesz_balance_residual_arm0",
+        "riesz_balance_residual_arm1",
+        "riesz_sum_inv_median_dev",
+        "riesz_sum_inv_max_dev",
+    ):
+        vv = ex.get(d_fin)
+        if vv is not None:
+            if isinstance(vv, (bool, np.bool_)) or not isinstance(vv, (int, float, np.integer, np.floating)):
+                raise ValueError(f"extra.{d_fin} must be finite float, got {vv!r}")
+            if not math.isfinite(float(vv)):
+                raise ValueError(f"extra.{d_fin} must be finite, got {vv!r}")
+    pcr = ex.get("propensity_clip_rate")
+    if pcr is not None:
+        if isinstance(pcr, (bool, np.bool_)) or not isinstance(pcr, (int, float, np.integer, np.floating)):
+            raise ValueError(f"extra.propensity_clip_rate must be finite float in [0, 1], got {pcr!r}")
+        if (not math.isfinite(float(pcr))) or float(pcr) < -1e-9 or float(pcr) > 1.0 + 1e-9:
+            raise ValueError(f"extra.propensity_clip_rate out of [0, 1]: {pcr!r}")
+
+    # 4. Closed parent OOF schema + finite non-negative krogh_vedelsby_bag_amb_unit
+    oof_raw = ex.get("oof_selection")
+    if isinstance(oof_raw, Mapping):
+        extra_oof_keys = set(oof_raw.keys()) - _R9_OOF_ALLOWED_PARENT_KEYS
+        if extra_oof_keys:
+            raise ValueError(f"Unexpected parent keys in oof_selection: {sorted(extra_oof_keys)}")
+        if "krogh_vedelsby_bag_amb_unit" in oof_raw and oof_raw["krogh_vedelsby_bag_amb_unit"] is not None:
+            bv = oof_raw["krogh_vedelsby_bag_amb_unit"]
+            if isinstance(bv, (bool, np.bool_)) or not isinstance(bv, (int, float, np.integer, np.floating)):
+                raise ValueError(f"oof_selection.krogh_vedelsby_bag_amb_unit must be finite float >= 0, got {bv!r}")
+            if (not math.isfinite(float(bv))) or float(bv) < 0.0:
+                raise ValueError(f"oof_selection.krogh_vedelsby_bag_amb_unit must be finite >= 0, got {bv!r}")
+
+
+_R9_TR_METRICS_V3_ENCODER = _r9_map(
+    {
+        "n_sup_tr": _r9_enc_int,
+        "ess_rb_tr": _r9_enc_float,
+        "f_ext_tr": _r9_enc_float,
+        "km_g_h_tr": _r9_opt(_r9_enc_float),
+        "has_censoring_tr": _r9_opt(_r9_enc_bool),
+        "n_at_risk_h_tr": _r9_opt(_r9_enc_int),
+        "has_residual_wall_tr": _r9_enc_bool,
+        "global_arm_failed_tr": _r9_enc_bool,
+        "n_unsup_arm_tr": _r9_enc_int,
+        "ess_unsup_tr": _r9_opt(_r9_enc_float),
+        "t_pool_tr": _r9_opt(_r9_enc_float),
+        "min_elig_t_raw_tr": _r9_opt(_r9_enc_float),
+        "t_fb_tr": _r9_opt(_r9_enc_float),
+        "min_t_max_tr": _r9_opt(_r9_enc_float),
+        "all_full_demoted_tr": _r9_enc_bool,
+        "case_ua_eligible_tr": _r9_enc_bool,
+    }
+)
+
+_R9_OOF_SELECTION_V3_ENCODER = _r9_map(
+    {
+        "z_margin": _r9_enc_float,
+        "require_orthogonal_rloss": _r9_enc_bool,
+        "selected_alpha_pre_collapse": _r9_enc_float,
+        "selected_alpha": _r9_enc_float,
+        "collapsed_to_s2": _r9_enc_bool,
+        "alpha_scores": _r9_str_map(_R9_ALPHA_SCORE_ENTRY_ENCODER),
+        "krogh_vedelsby_bag_amb_unit": _r9_opt(_r9_enc_float),
+    }
+)
+
+_R9_DIGEST_V3_ENCODER = _r9_map(
+    {
+        "schema_version": _r9_enc_str,
+        "core": _r9_map(
+            {
+                "method_name": _r9_enc_str,
+                "study_id": _r9_enc_str,
+                "mu0": _r9_enc_array,
+                "mu1": _r9_enc_array,
+                "cate": _r9_enc_array,
+                "propensity_q": _r9_opt(_r9_enc_array),
+                "ate": _r9_enc_float,
+                "ate_se": _r9_enc_float,
+                "ate_ci_low": _r9_enc_float,
+                "ate_ci_high": _r9_enc_float,
+            }
+        ),
+        "extra_top": _r9_map(
+            {
+                "abstained": _r9_enc_bool,
+                "point_estimate_withheld": _r9_enc_bool,
+                "abstention_reason": _r9_opt(_r9_enc_str),
+                "cate_abstained": _r9_enc_bool,
+                "cate_abstention_reason": _r9_opt(_r9_enc_str),
+                "selected_alpha": _r9_enc_float,
+                "ctx_mu0_proj": _r9_opt(_r9_enc_array),
+                "ctx_mu1_proj": _r9_opt(_r9_enc_array),
+                "ctx_cate_proj": _r9_opt(_r9_enc_array),
+                "ctx_ate_coherence_err": _r9_opt(_r9_enc_float),
+                "query_structural_supported": _r9_enc_mask,
+                "warnings": _r9_list(_r9_enc_str),
+                "ate_bound_low_alias": _r9_opt(_r9_enc_float),
+                "ate_bound_high_alias": _r9_opt(_r9_enc_float),
+                "manski_ate_bound_alias": _r9_opt(_r9_list(_r9_enc_float)),
+            }
+        ),
+        "diagnostics": _r9_map(
+            {
+                "oof_selection": _r9_opt(_R9_OOF_SELECTION_V3_ENCODER),
+                "prop_weights": _r9_opt(_r9_enc_str_float_map),
+                "outcome_arm0_weights": _r9_opt(_r9_enc_str_float_map),
+                "outcome_arm1_weights": _r9_opt(_r9_enc_str_float_map),
+                "cate_weights": _r9_opt(_r9_enc_str_float_map),
+                "riesz_weights_arm0": _r9_opt(_r9_enc_str_float_map),
+                "riesz_weights_arm1": _r9_opt(_r9_enc_str_float_map),
+                "neural_text_active": _r9_enc_bool,
+                "neural_numeric_active": _r9_enc_bool,
+                "n_text_num_neural_cols_mean": _r9_enc_float,
+                "sentence_nystrom_active": _r9_enc_bool,
+                "balance_max_smd": _r9_opt(_r9_enc_float),
+                "propensity_clip_rate": _r9_opt(_r9_enc_float),
+                "riesz_ess_arm0": _r9_opt(_r9_enc_float),
+                "riesz_ess_arm1": _r9_opt(_r9_enc_float),
+                "riesz_balance_residual_arm0": _r9_opt(_r9_enc_float),
+                "riesz_balance_residual_arm1": _r9_opt(_r9_enc_float),
+                "riesz_sum_inv_median_dev": _r9_opt(_r9_enc_float),
+                "riesz_sum_inv_max_dev": _r9_opt(_r9_enc_float),
+                "nu_ipw": _r9_opt(_r9_enc_float),
+                "ess_ate_harmonic_diag": _r9_opt(_r9_enc_float),
+                "query_positivity_supported": _r9_opt(_r9_enc_mask),
+                "followup_unsupported_query_mask": _r9_opt(_r9_enc_mask),
+                "rmst_support_lrt_diag": _r9_opt(_R9_RMST_LRT_DIAG_ENCODER),
+                "unassessed_small_cell_warning": _r9_opt(_r9_enc_bool),
+                "neural_mil_active": _r9_enc_bool,
+                "neural_mil_requested_mode": _r9_opt(_r9_enc_str),
+                "neural_mil_mode": _r9_opt(_r9_enc_str),
+                "neural_mil_integration_mode": _r9_opt(_r9_enc_str),
+                "neural_mil_inner_folds": _r9_opt(_r9_enc_int),
+                "neural_mil_sl_active_folds": _r9_opt(_r9_enc_int),
+                "neural_mil_effective_unfreeze_layers": _r9_opt(_r9_enc_int),
+                "neural_mil_n_features": _r9_opt(_r9_enc_int),
+                "neural_mil_dina_accepted_folds": _r9_opt(_r9_enc_int),
+                "neural_mil_dina_accepted_fits": _r9_opt(_r9_enc_int),
+                "neural_mil_dina_total_fits": _r9_opt(_r9_enc_int),
+                "neural_mil_weights_sha256": _r9_opt(_r9_enc_str),
+                "neural_mil_tokenizer_sha256": _r9_opt(_r9_enc_str),
+                "mil_weight_summary": _R9_MIL_WEIGHT_SUMMARY_ENCODER,
+                "n_num_km_clusters_mean": _r9_opt(_r9_enc_float),
+                "num_km_anisotropy_centering_applied": _r9_opt(_r9_enc_bool),
+                "num_km_eff_sim_threshold": _r9_opt(_r9_enc_float),
+                "num_km_eff_seed_stop_sim": _r9_opt(_r9_enc_float),
+                "num_km_eff_merge_sim": _r9_opt(_r9_enc_float),
+            }
+        ),
+        "feasibility": _r9_map(
+            {
+                "empirical_support_status": _r9_enc_str,
+                "ate_feasible": _r9_enc_bool,
+                "ate_abstained": _r9_enc_bool,
+                "ate_abstention_reasons": _r9_list(_r9_enc_str),
+                "ate_warnings": _r9_list(_r9_enc_str),
+                "cate_feasible": _r9_enc_bool,
+                "cate_abstained": _r9_enc_bool,
+                "cate_abstention_reason": _r9_opt(_r9_enc_str),
+                "cate_warnings": _r9_list(_r9_enc_str),
+                "metrics": _R9_FEAS_METRICS_ENCODER,
+            }
+        ),
+        "identification_bounds": _r9_map(
+            {
+                "regime": _r9_opt(_r9_enc_str),
+                "n_folds_effective": _r9_opt(_r9_enc_int),
+                "fold_split_seed_effective": _r9_opt(_r9_enc_int),
+                "manski_ate_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "manski_ate_ci_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "stratified_ate_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "stratified_ate_ci_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "identified_set_ci_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "ate_bound_low": _r9_opt(_r9_enc_float),
+                "ate_bound_high": _r9_opt(_r9_enc_float),
+                "bound_width_manski": _r9_opt(_r9_enc_float),
+                "bound_width_stratified": _r9_opt(_r9_enc_float),
+                "bound_width_ci": _r9_opt(_r9_enc_float),
+                "width_reduction_vs_manski": _r9_opt(_r9_enc_float),
+                "pre_fallback_ate_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "pre_fallback_arm0_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "pre_fallback_arm1_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "tier1_ub_ate_bound": _r9_opt(_r9_list(_r9_enc_float)),
+                "ctx_arm0_score_lo": _r9_opt(_r9_enc_array),
+                "ctx_arm0_score_hi": _r9_opt(_r9_enc_array),
+                "ctx_arm1_score_lo": _r9_opt(_r9_enc_array),
+                "ctx_arm1_score_hi": _r9_opt(_r9_enc_array),
+                "ctx_tier1_ub_arm0_score_lo": _r9_opt(_r9_enc_array),
+                "ctx_tier1_ub_arm0_score_hi": _r9_opt(_r9_enc_array),
+                "ctx_tier1_ub_arm1_score_lo": _r9_opt(_r9_enc_array),
+                "ctx_tier1_ub_arm1_score_hi": _r9_opt(_r9_enc_array),
+                "ctx_targ_weights_arm0": _r9_opt(_r9_enc_array),
+                "ctx_targ_weights_arm1": _r9_opt(_r9_enc_array),
+                "ctx_row_t_max_arm0": _r9_opt(_r9_enc_array),
+                "ctx_row_t_max_arm1": _r9_opt(_r9_enc_array),
+                "ctx_row_horizon_class_arm0": _r9_opt(_r9_list(_r9_enc_int)),
+                "ctx_row_horizon_class_arm1": _r9_opt(_r9_list(_r9_enc_int)),
+                "supported_mass_arm0": _r9_enc_float,
+                "supported_mass_arm1": _r9_enc_float,
+                "ctx_supported_mask_arm0": _r9_opt(_r9_enc_mask),
+                "ctx_supported_mask_arm1": _r9_opt(_r9_enc_mask),
+                "ctx_fold_ids": _r9_opt(_r9_list(_r9_enc_int)),
+                "fold_arm_supported_counts": _r9_opt(_r9_list(_r9_list(_r9_enc_int))),
+                "fold_demoted_arms": _r9_opt(_r9_list(_r9_list(_r9_enc_bool))),
+                "fold_arm_tr_support_metrics": _r9_opt(_r9_list(_r9_list(_R9_TR_METRICS_V3_ENCODER))),
+                "crossover_fallback": _r9_enc_bool,
+                "degenerate_fallback": _r9_enc_bool,
+                "stratified_assumptions": _r9_opt(_r9_enc_str),
+                "overlap_ate_estimate": _r9_opt(_r9_enc_float),
+                "overlap_ate_se": _r9_opt(_r9_enc_float),
+                "overlap_population_mass": _r9_opt(_r9_enc_float),
+            }
+        ),
+        "capture_state_shift": _r9_map(
+            {
+                "per_stream": _R9_PER_STREAM_ENCODER,
+                "unseen_modality_capture_query_mask": _r9_enc_mask,
+                "unseen_joint_pattern_query_mask": _r9_enc_mask,
+                "any_unseen_query_capture_state": _r9_enc_bool,
+                "cohort_shift_warning": _r9_enc_bool,
+            }
+        ),
+    }
+)
+
+
+def encode_r9_digest_payload_v3(payload: Mapping[str, Any]) -> bytes:
+    """Encode the fixed 7-section r9_pred_digest_v3 payload into unambiguous canonical bytes."""
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != "r9_pred_digest_v3":
+        raise ValueError("r9_pred_digest_v3 payload requires schema_version == 'r9_pred_digest_v3'")
+    return _R9_DIGEST_V3_ENCODER(payload)
+
+
 class CausalEstimator(Protocol):
     """Protocol implemented by all candidate causal pipelines."""
 
@@ -2549,4 +3075,5 @@ __all__ = [
     "ENCOUNTER_HASH_VERSION",
     "STUDY_HASH_VERSION",
     "encode_r9_digest_payload_v2",
+    "encode_r9_digest_payload_v3",
 ]
