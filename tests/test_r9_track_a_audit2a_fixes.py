@@ -51,11 +51,13 @@ from oci.swarm_pipeline.unified_v3 import (
     UnifiedCausalPipelineV35,
     _BlockBundle,
     _CanonicalFeatureAdapter,
+    _PooledRMSTCensorModel,
     _R9_CANON_GRAM_TIEBREAK,
     _calibrate_binary_midpoint_r9,
     _fast_wide_2way_chi2_boost,
     _fit_additive_multiscale_1d_rkhs_model,
     _fit_outer_fold_universe,
+    _fit_wide_view_balanced_gibbs,
     _harmonic_1d_cate_rao_scores,
     _marginal_relevance_scores,
     _modality_balanced_screen_cols,
@@ -845,3 +847,63 @@ def test_p2_03b_strict_kkt_projection_verification() -> None:
     y = (p > 0.3).astype(np.float64)
     a_b, b1_b, b2_b = _fit_beta_calibration_binary(p, y, np.ones(120), slope_bounds=(0.35, 2.5))
     assert np.isfinite(a_b) and 0.35 <= b1_b <= 2.5 and 0.35 <= b2_b <= 2.5
+
+
+def test_iter5_shrunk_proper_gibbs_pooled_rmst_and_const_midpoint() -> None:
+    """Iter-5: zero-magic-constant shrunk-proper Gibbs, pooled RMST swap/horizon, and const-tau midpoint."""
+    rng = np.random.default_rng(505)
+    n = 180
+    W = rng.choice([-0.5, 0.5], size=n)
+    true_d = rng.normal(size=n)
+    rc = W * true_d + 0.5 * rng.normal(size=n)
+    wp = np.ones(n, dtype=np.float64)
+    # 1. Exact zero-magic-constant bagging shrinkage b_dep = 2*b_o/(1+b_o^2) & affine/sign/perm invariance
+    C = np.column_stack([true_d, 3.0 * true_d + 1.5 * rng.normal(size=n)])
+    P = C * W[:, None]
+    w1 = _fit_wide_view_balanced_gibbs(P, C, rc, wp, ["cal", "overdisp"], non_wide_temp_mult=4.0, shrunk_proper=True)
+    w_neg = _fit_wide_view_balanced_gibbs(-P, -C, -rc, wp, ["cal", "overdisp"], non_wide_temp_mult=4.0, shrunk_proper=True)
+    w_sc = _fit_wide_view_balanced_gibbs(2.7 * P, 2.7 * C, 2.7 * rc, wp, ["cal", "overdisp"], non_wide_temp_mult=4.0, shrunk_proper=True)
+    perm = rng.permutation(n)
+    w_perm = _fit_wide_view_balanced_gibbs(P[perm], C[perm], rc[perm], wp[perm], ["cal", "overdisp"], non_wide_temp_mult=4.0, shrunk_proper=True)
+    assert abs(float(np.sum(w1)) - 1.0) <= 1e-12 and np.all(w1 >= -1e-12)
+    assert float(np.max(np.abs(w1 - w_neg))) <= 1e-12
+    assert float(np.max(np.abs(w1 - w_sc))) <= 1e-12
+    assert float(np.max(np.abs(w1 - w_perm))) <= 1e-12
+    # Over-dispersed expert must receive strictly lower weight than calibrated expert
+    assert float(w1[1]) > float(w1[2])
+
+    # 2. Pooled RMST event survival (is_censor=False): exact A <-> 1 - A swap & post-horizon invariance
+    X_r = rng.normal(size=(160, 6))
+    A_r = rng.binomial(1, expit(0.5 * X_r[:, 0])).astype(np.float64)
+    T_r = np.clip(rng.exponential(scale=0.65, size=160), 0.01, 2.0)
+    ev_r = (rng.uniform(size=160) < 0.7).astype(np.int8)
+    bf_r = _BlockBundle({"manual": X_r}, {"manual": [f"x{j}" for j in range(6)]}, ("manual",))
+    pm_f = _PooledRMSTCensorModel(max_times=1000, seed=11, v35_enhanced=True, is_censor=False, use_r9_nonlinear_screen=True).fit(bf_r, A_r, T_r, ev_r)
+    pm_s = _PooledRMSTCensorModel(max_times=1000, seed=11, v35_enhanced=True, is_censor=False, use_r9_nonlinear_screen=True).fit(bf_r, 1.0 - A_r, T_r, ev_r)
+    T_post = np.where(T_r >= 1.0, T_r * 3.5 + 1.0, T_r)
+    ev_post = np.where(T_r >= 1.0, 1 - ev_r, ev_r).astype(np.int8)
+    pm_h = _PooledRMSTCensorModel(max_times=1000, seed=11, v35_enhanced=True, is_censor=False, use_r9_nonlinear_screen=True).fit(bf_r, A_r, T_post, ev_post)
+    Z_f = pm_f.transform_z(bf_r)
+    Z_s = pm_s.transform_z(bf_r)
+    Z_h = pm_h.transform_z(bf_r)
+    assert Z_f is not None and Z_s is not None and Z_h is not None
+    c_f0, l_f0 = pm_f.predict_surv_and_tail_int_from_z(Z_f, np.array([0.25, 0.75]), arm_sign=-1.0)
+    c_s1, l_s1 = pm_s.predict_surv_and_tail_int_from_z(Z_s, np.array([0.25, 0.75]), arm_sign=1.0)
+    c_h0, l_h0 = pm_h.predict_surv_and_tail_int_from_z(Z_h, np.array([0.25, 0.75]), arm_sign=-1.0)
+    assert c_f0 is not None and c_s1 is not None and c_h0 is not None
+    assert float(np.max(np.abs(c_f0[0] - c_s1[0]))) <= 1e-11
+    assert float(np.max(np.abs(c_f0[0] - c_h0[0]))) == 0.0
+    if l_f0 is not None and l_s1 is not None and l_h0 is not None:
+        assert float(np.max(np.abs(l_f0[0] - l_s1[0]))) <= 1e-11
+        assert float(np.max(np.abs(l_f0[0] - l_h0[0]))) == 0.0
+
+    # 3. _calibrate_binary_midpoint_r9(constant_contrast=True): only ("identity", "intercept_only"), zero slope attenuation
+    b_m = expit(rng.normal(scale=1.1, size=180))
+    tau_c = np.full(180, 0.08, dtype=np.float64)
+    A_m = rng.binomial(1, 0.5, size=180).astype(np.float64)
+    Y_m = rng.binomial(1, np.clip(b_m + (A_m - 0.5) * 0.25 * np.sign(b_m - 0.5), 0.02, 0.98)).astype(np.float64)
+    _, _, _, d_m = _calibrate_binary_midpoint_r9(
+        b_m, b_m[:10], b_m[:10], tau_c, A_m, Y_m, np.full(180, 0.5), np.arange(180) % 3, constant_contrast=True
+    )
+    assert d_m["chosen"] in ("identity", "intercept_only")
+    assert set((d_m.get("cv_nll") or {}).keys()) <= {"identity", "intercept_only"}
