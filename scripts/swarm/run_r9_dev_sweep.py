@@ -35,6 +35,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 import datetime as dt
+import hashlib
 import inspect
 import json
 import math
@@ -3065,6 +3066,18 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
             f"failed={failed if failed else '[]'}"
             + (f", n/a(no-baseline)={na}" if na else "")
         )
+    if g6 is not None:
+        g6_probes = g6.get("probes") if isinstance(g6.get("probes"), Sequence) else []
+        g6_failed = [
+            str(p.get("name", "<unnamed>"))
+            for p in g6_probes
+            if isinstance(p, Mapping) and not bool(p.get("passed"))
+        ]
+        lines.append(
+            f"- **Gate 6 (`{'PASS' if g6.get('passed') else 'FAIL'}`):** "
+            f"failed={g6_failed if g6_failed else '[]'} "
+            f"({g6.get('n_passed')}/{g6.get('n_total')} probes)"
+        )
     lines.append("")
 
     lines.append("## Gate 4 Traps & Structural Walls")
@@ -3086,6 +3099,22 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
             f"{_fmt(ws['mean_w_ratio_manski'], 3)} | {_fmt(ws['mean_w_ratio_star'], 3)} | {_fmt(ws['mean_jaccard'], 3)} |"
         )
     lines.append("")
+
+    if g6 is not None and isinstance(g6.get("probes"), Sequence) and g6["probes"]:
+        lines.append("## Gate 6 Strict Invariance & Probe 6")
+        lines.append("")
+        if g6.get("source_sha256"):
+            lines.append(f"- **Gate 6 Source SHA-256:** `{g6['source_sha256']}`")
+            lines.append("")
+        lines.append("| Probe | Mandatory | Status |")
+        lines.append("|---|---|---|")
+        for pr in g6["probes"]:
+            if isinstance(pr, Mapping):
+                lines.append(
+                    f"| `{pr.get('name', '')}` | `{bool(pr.get('mandatory', True))}` | "
+                    f"`{'PASS' if pr.get('passed') else 'FAIL'}` |"
+                )
+        lines.append("")
 
     lines.append(f"## Per-Law `{sc['suite']}` Summary")
     lines.append("")
@@ -3127,6 +3156,112 @@ def _write_scorecard_artifacts(out_dir: Path, sc: dict[str, Any]) -> None:
             w.writeheader()
             for r in rows:
                 w.writerow(r)
+
+
+def _normalize_gate6_report(
+    raw: Mapping[str, Any],
+    *,
+    source_path: str | None = None,
+    source_sha256: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("Gate 6 report JSON must decode to a JSON object")
+    raw_passed = raw.get("passed")
+    if not isinstance(raw_passed, bool):
+        raise ValueError("Gate 6 report JSON missing boolean 'passed'")
+    raw_probes = raw.get("probes")
+    probes_out: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    if isinstance(raw_probes, list):
+        for item in raw_probes:
+            if not isinstance(item, Mapping):
+                raise ValueError("Gate 6 probe entry must be a JSON object")
+            name = item.get("name")
+            passed = item.get("passed")
+            mandatory = item.get("mandatory", True)
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Gate 6 probe entry missing non-empty string 'name'")
+            if name in seen_names:
+                raise ValueError(f"Duplicate Gate 6 probe name: {name!r}")
+            if not isinstance(passed, bool) or not isinstance(mandatory, bool):
+                raise ValueError(f"Gate 6 probe {name!r} has non-boolean passed/mandatory")
+            seen_names.add(name)
+            probes_out.append(
+                {
+                    "name": name,
+                    "passed": passed,
+                    "mandatory": mandatory,
+                    "details": _json_safe(item.get("details", {})),
+                }
+            )
+    elif isinstance(raw_probes, Mapping):
+        for name, item in raw_probes.items():
+            if not isinstance(name, str) or not name.strip() or not isinstance(item, Mapping):
+                raise ValueError(f"Invalid Gate 6 probe map entry for {name!r}")
+            passed = item.get("passed")
+            mandatory = item.get("mandatory", True)
+            if not isinstance(passed, bool) or not isinstance(mandatory, bool):
+                raise ValueError(f"Gate 6 probe {name!r} has non-boolean passed/mandatory")
+            seen_names.add(name)
+            probes_out.append(
+                {
+                    "name": name,
+                    "passed": passed,
+                    "mandatory": mandatory,
+                    "details": _json_safe(item.get("details", {})),
+                }
+            )
+    else:
+        raise ValueError("Gate 6 report JSON 'probes' must be a list or mapping")
+
+    if not probes_out:
+        raise ValueError("Gate 6 report JSON contains zero probes")
+
+    n_total = len(probes_out)
+    n_passed = sum(1 for p in probes_out if p["passed"])
+    expected_passed = all(p["passed"] for p in probes_out if p["mandatory"])
+    if raw_passed is not expected_passed:
+        raise ValueError(
+            f"Gate 6 report 'passed'={raw_passed} disagrees with mandatory probes ({expected_passed})"
+        )
+    if "n_total" in raw and (isinstance(raw["n_total"], bool) or int(raw["n_total"]) != n_total):
+        raise ValueError(f"Gate 6 report 'n_total'={raw['n_total']!r} != {n_total}")
+    if "n_passed" in raw and (isinstance(raw["n_passed"], bool) or int(raw["n_passed"]) != n_passed):
+        raise ValueError(f"Gate 6 report 'n_passed'={raw['n_passed']!r} != {n_passed}")
+
+    out: dict[str, Any] = {
+        "passed": bool(expected_passed),
+        "n_passed": int(n_passed),
+        "n_total": int(n_total),
+        "probes": probes_out,
+        "summary": {
+            "passed": bool(expected_passed),
+            "probes": {
+                p["name"]: {
+                    "passed": p["passed"],
+                    "mandatory": p["mandatory"],
+                    "details": p["details"],
+                }
+                for p in probes_out
+            },
+        },
+    }
+    if source_path is not None:
+        out["source_path"] = source_path
+    elif isinstance(raw.get("source_path"), str):
+        out["source_path"] = str(raw["source_path"])
+    if source_sha256 is not None:
+        out["source_sha256"] = source_sha256
+    elif isinstance(raw.get("source_sha256"), str):
+        out["source_sha256"] = str(raw["source_sha256"])
+    return out
+
+
+def _load_gate6_json(path: Path) -> dict[str, Any]:
+    raw_bytes = path.read_bytes()
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    return _normalize_gate6_report(raw, source_path=str(path), source_sha256=sha)
 
 
 def _run_gate6_probes(variant: str, overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -3225,6 +3360,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Also run frozen Gate-6 strict invariance probes + Probe 6.",
     )
     parser.add_argument(
+        "--gate6-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to a pre-computed Gate-6 strict invariance probe JSON "
+            "(ProbeSuiteReport.summary_dict() or gate6_probes.json format) to "
+            "populate Gate 6 inside scorecard.json and scorecard.md."
+        ),
+    )
+    parser.add_argument(
         "--commit-sha",
         type=str,
         default="",
@@ -3240,6 +3385,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     overrides = json.loads(args.overrides_json)
     if not isinstance(overrides, dict):
         raise ValueError("--overrides-json must decode to a JSON object")
+
+    if args.gate6_json is not None and args.run_gate6_probes and not args.score_only:
+        raise ValueError("Pass at most one of --run-gate6-probes or --gate6-json")
 
     out_dir: Path = args.output_dir.resolve()
     base_dir: Path | None = args.baseline_dir.resolve() if args.baseline_dir is not None else None
@@ -3346,12 +3494,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     gate6_rep: dict[str, Any] | None = None
-    if args.run_gate6_probes and not args.score_only:
+    if args.gate6_json is not None:
+        g6_src = args.gate6_json.resolve()
+        gate6_rep = _load_gate6_json(g6_src)
+        dest_g6 = (out_dir / "gate6_probes.json").resolve()
+        if g6_src != dest_g6:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(out_dir / "gate6_probes.json", gate6_rep)
+    elif args.run_gate6_probes and not args.score_only:
         print("[r9-dev-sweep] Running Gate-6 strict invariance probes + Probe 6...", flush=True)
         gate6_rep = _run_gate6_probes(args.variant, overrides)
         _atomic_write_json(out_dir / "gate6_probes.json", gate6_rep)
     elif (out_dir / "gate6_probes.json").exists():
-        gate6_rep = json.loads((out_dir / "gate6_probes.json").read_text(encoding="utf-8"))
+        gate6_rep = _load_gate6_json(out_dir / "gate6_probes.json")
 
     sc = compute_dev_scorecard(
         out_dir,

@@ -915,6 +915,107 @@ def test_m2_adj_1_full_arg_validate_and_strict_digest_invoked() -> None:
     assert rec_bad["validation"]["validate_ok"] is False
 
 
+def test_gate6_json_cli_populates_scorecard_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    laws, cand, base = _build_all_passing_suite(n_draws=4)
+
+    # 1. Both ProbeSuiteReport.summary_dict() map format AND list format normalize identically.
+    rep = ProbeSuiteReport(
+        passed=True,
+        probes=[
+            ProbeResult(name="probe_1_row_perm", passed=True, mandatory=True, details={"max_diff": 0.0}),
+            ProbeResult(name="probe_6_honest_null", passed=True, mandatory=True, details={"fpr": 0.0}),
+        ],
+    )
+    g6_summary_path = tmp_path / "gate6_summary.json"
+    g6_summary_path.write_text(json.dumps(rep.summary_dict()), encoding="utf-8")
+
+    out_dir = tmp_path / "sweep_out"
+    out_dir.mkdir()
+
+    def _fake_compute_dev_scorecard(
+        cand_dir: Path,
+        base_dir: Path | None = None,
+        *,
+        threshold_profile: str = "dev",
+        gate6_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return adj.score_records(
+            cand,
+            base,
+            laws=laws,
+            threshold_profile=threshold_profile,
+            gate6_report=gate6_report,
+            cand_dir_str=str(cand_dir),
+            base_dir_str=str(base_dir) if base_dir is not None else None,
+        )
+
+    monkeypatch.setattr(adj, "compute_dev_scorecard", _fake_compute_dev_scorecard)
+
+    rc = adj.main(
+        [
+            "--score-only",
+            "--output-dir",
+            str(out_dir),
+            "--gate6-json",
+            str(g6_summary_path),
+        ]
+    )
+    assert rc == 0
+
+    sc_json = json.loads((out_dir / "scorecard.json").read_text(encoding="utf-8"))
+    sc_md = (out_dir / "scorecard.md").read_text(encoding="utf-8")
+    g6 = sc_json["gates"]["gate6"]
+    assert g6["passed"] is True
+    assert g6["n_passed"] == 2
+    assert g6["n_total"] == 2
+    assert len(g6["source_sha256"]) == 64
+    assert [p["name"] for p in g6["probes"]] == ["probe_1_row_perm", "probe_6_honest_null"]
+    assert (out_dir / "gate6_probes.json").exists()
+    assert "| **Gate 6 (Invariance + Probe 6)** | `PASS` | 2/2 probes |" in sc_md
+    assert "- **Gate 6 (`PASS`):** failed=[] (2/2 probes)" in sc_md
+    assert "## Gate 6 Strict Invariance & Probe 6" in sc_md
+    assert "| `probe_1_row_perm` | `True` | `PASS` |" in sc_md
+    assert "| `probe_6_honest_null` | `True` | `PASS` |" in sc_md
+
+    # List format (the written gate6_probes.json itself) also round-trips cleanly.
+    reloaded = adj._load_gate6_json(out_dir / "gate6_probes.json")
+    assert reloaded["passed"] is True
+    assert reloaded["n_passed"] == 2
+    assert reloaded["n_total"] == 2
+
+    # 2. Fail closed when top-level 'passed' contradicts a failed mandatory probe.
+    bad_g6_path = tmp_path / "gate6_tampered.json"
+    bad_g6_path.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "probes": {
+                    "probe_1_row_perm": {"passed": False, "mandatory": True, "details": {}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disagrees with mandatory probes"):
+        adj._load_gate6_json(bad_g6_path)
+
+    # 3. Reject conflicting --run-gate6-probes and --gate6-json flags.
+    with pytest.raises(ValueError, match="Pass at most one"):
+        adj.main(
+            [
+                "--output-dir",
+                str(out_dir),
+                "--run-gate6-probes",
+                "--gate6-json",
+                str(g6_summary_path),
+            ]
+        )
+
+
 def test_dev_sweep_script_zero_forbidden_references() -> None:
     src = Path(adj.__file__).read_text(encoding="utf-8")
     forbidden_pat = re.compile(
