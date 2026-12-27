@@ -825,29 +825,29 @@ def _build_frozen_9_gate6_probes(*, all_pass: bool = True) -> list[ProbeResult]:
         "confounded_null_and_prognostic_pair_falsification": {
             "rct_null": {
                 "ate": 0.01,
-                "eif_se_n": 0.03,
-                "ate_limit": max(3.2 * 0.03, 0.065),
+                "eif_se_n": adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["rct_null"],
+                "ate_limit": max(3.2 * adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["rct_null"], 0.065),
                 "false_het_sd": 0.0,
                 "passed": True,
             },
             "conf_null_pos": {
                 "ate": -0.01,
-                "eif_se_n": 0.03,
-                "ate_limit": max(3.2 * 0.03, 0.065),
+                "eif_se_n": adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["conf_null_pos"],
+                "ate_limit": max(3.2 * adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["conf_null_pos"], 0.065),
                 "false_het_sd": 0.0,
                 "passed": True,
             },
             "conf_null_rev": {
                 "ate": -0.01,
-                "eif_se_n": 0.03,
-                "ate_limit": max(3.2 * 0.03, 0.065),
+                "eif_se_n": adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["conf_null_rev"],
+                "ate_limit": max(3.2 * adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["conf_null_rev"], 0.065),
                 "false_het_sd": 0.0,
                 "passed": True,
             },
             "prog_pair_null": {
                 "ate": 0.0,
-                "eif_se_n": 0.03,
-                "ate_limit": max(3.2 * 0.03, 0.065),
+                "eif_se_n": adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["prog_pair_null"],
+                "ate_limit": max(3.2 * adj.FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE["prog_pair_null"], 0.065),
                 "false_het_sd": 0.0,
                 "passed": True,
             },
@@ -859,8 +859,18 @@ def _build_frozen_9_gate6_probes(*, all_pass: bool = True) -> list[ProbeResult]:
             "tol": 0.05,
         },
         "small_n_stability": {
-            "binary": {"ate_err": 0.02, "eif_se_n": 0.07, "coh": 0.0, "passed": True},
-            "continuous": {"ate_err": 0.10, "eif_se_n": 0.17, "coh": 0.0, "passed": True},
+            "binary": {
+                "ate_err": 0.02,
+                "eif_se_n": adj.FROZEN_R9_GATE6_SMALL_N_EIF_SE["binary"],
+                "coh": 0.0,
+                "passed": True,
+            },
+            "continuous": {
+                "ate_err": 0.10,
+                "eif_se_n": adj.FROZEN_R9_GATE6_SMALL_N_EIF_SE["continuous"],
+                "coh": 0.0,
+                "passed": True,
+            },
         },
         "rmst_swap_and_horizon_equivariance": {
             "horizon_scale_norm_err": 0.0,
@@ -1054,6 +1064,8 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
     import json
 
     laws, cand, base = _build_all_passing_suite(n_draws=4)
+    for rec_c in cand.values():
+        rec_c["commit_sha"] = _TEST_G6_COMMIT
 
     # 1. Both ProbeSuiteReport.summary_dict() map format AND list format normalize identically
     #    for the exact frozen 9-probe mandatory Gate 6 roster with raw provenance!
@@ -1261,6 +1273,67 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
                 str(g6_summary_path),
             ]
         )
+
+    # 7. Audit #2e P1-03D Counterexamples:
+    # (a) Jointly altering small_n binary ate_err=999 & eif_se_n=999 -> REJECT!
+    bad_sm_ref = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_sm_ref[6]["details"]["binary"]["ate_err"] = 999.0
+    bad_sm_ref[6]["details"]["binary"]["eif_se_n"] = 999.0
+    with pytest.raises(ValueError, match="frozen public reference"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_sm_ref, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+    # Also confounded_null reference SE tamper -> REJECT!
+    bad_cn_ref = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_cn_ref[4]["details"]["rct_null"]["eif_se_n"] = 999.0
+    bad_cn_ref[4]["details"]["rct_null"]["ate_limit"] = 3.2 * 999.0
+    bad_cn_ref[4]["details"]["rct_null"]["ate"] = 999.0
+    with pytest.raises(ValueError, match="frozen public reference"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_cn_ref, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # (b) Query-batch nonzero component 5e-13 with max_err=0.0 -> REJECT!
+    bad_qb = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_qb[3]["details"]["components"]["mu0"] = 5e-13
+    bad_qb[3]["details"]["max_err"] = 0.0
+    with pytest.raises(ValueError, match="inconsistent with exact components max"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_qb, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # (c) Treatment-swap component tol + 5e-10 with max_norm_err == tol -> REJECT!
+    bad_sw = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_sw[0]["details"]["by_outcome"]["binary"] = 1e-3 + 5e-10
+    bad_sw[0]["details"]["max_norm_err"] = 1e-3
+    with pytest.raises(ValueError, match="inconsistent with by_outcome max"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_sw, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # (d) Fractional probe counts 9.9 / 9.8 -> REJECT!
+    with pytest.raises(ValueError, match="strict int"):
+        adj._normalize_gate6_report(
+            {
+                "passed": True,
+                "n_total": 9.9,
+                "n_passed": 9.8,
+                "probes": full_list,
+                "commit_sha": _TEST_G6_COMMIT,
+                "variant": "round9_unified",
+            }
+        )
+
+    # (e) Mixed candidate commits across jobs (and Gate 6 vs jobs commit mismatch) -> REJECT!
+    cand_mixed = {k: dict(v) for k, v in cand.items()}
+    first_k = next(iter(cand_mixed))
+    cand_mixed[first_k]["commit_sha"] = "a" * 40
+    with pytest.raises(ValueError, match="Mixed or missing candidate commit_sha"):
+        adj.score_records(cand_mixed, base, laws=laws, threshold_profile="dev", gate6_report=reloaded)
+
+    cand_other = {k: dict(v, commit_sha="a" * 40) for k, v in cand.items()}
+    with pytest.raises(ValueError, match="Gate 6 commit_sha mismatch vs candidate jobs"):
+        adj.score_records(cand_other, base, laws=laws, threshold_profile="dev", gate6_report=reloaded)
 
 
 def test_binary_logit_calibration_newton_kkt_polish_recovers_lbfgsb_abnormal(

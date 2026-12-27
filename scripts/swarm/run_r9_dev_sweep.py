@@ -2916,7 +2916,31 @@ def score_records(
             ),
         }
 
-    cand_sample = next(iter(cand_all.values()), {})
+    cand_commits = sorted({str(r.get("commit_sha") or "").strip() for r in cand_all.values()})
+    cand_variants = sorted({str(r.get("variant") or "").strip() for r in cand_all.values()})
+    if cand_all:
+        if len(cand_commits) != 1 or not cand_commits[0]:
+            raise ValueError(
+                f"Mixed or missing candidate commit_sha across {len(cand_all)} jobs: {cand_commits}"
+            )
+        if len(cand_variants) != 1 or not cand_variants[0]:
+            raise ValueError(
+                f"Mixed or missing candidate variant across {len(cand_all)} jobs: {cand_variants}"
+            )
+    cand_commit_single = cand_commits[0] if cand_commits else None
+    cand_variant_single = cand_variants[0] if cand_variants else None
+    if gate6_report is not None and cand_all:
+        g6_commit = str(gate6_report.get("commit_sha") or "").strip()
+        g6_variant = str(gate6_report.get("variant") or "").strip()
+        if g6_commit != cand_commit_single:
+            raise ValueError(
+                f"Gate 6 commit_sha mismatch vs candidate jobs: gate6={g6_commit!r} vs jobs={cand_commit_single!r}"
+            )
+        if g6_variant != cand_variant_single:
+            raise ValueError(
+                f"Gate 6 variant mismatch vs candidate jobs: gate6={g6_variant!r} vs jobs={cand_variant_single!r}"
+            )
+
     base_sample = next(iter(base_all.values()), {}) if base_all else {}
     return {
         "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -2925,8 +2949,8 @@ def score_records(
         "dev_manifest_sha256": manifest_sha256,
         "candidate": {
             "dir": cand_dir_str,
-            "variant": cand_sample.get("variant"),
-            "commit_sha": cand_sample.get("commit_sha"),
+            "variant": cand_variant_single,
+            "commit_sha": cand_commit_single,
             "n_factual_done": len(factual_keys) - len(missing_factual),
             "n_factual_expected": len(factual_keys),
             "n_errors": len(error_factual),
@@ -3306,6 +3330,18 @@ FROZEN_R9_PROBE6_REFERENCE_PER_SEED: tuple[dict[str, Any], ...] = (
     {"seed": 3, "study_seed": 64, "flat_pehe": 0.5147535226337141, "eif_se_n": 0.09423281083287575},
     {"seed": 4, "study_seed": 65, "flat_pehe": 0.5074935867801003, "eif_se_n": 0.09417834250070573},
 )
+# P1-03D: Exact deterministic public probe reference SEs from anti_cheating._make_probe_study
+# (prevents jointly inflating ate_err & eif_se_n on public probes!).
+FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE: dict[str, float] = {
+    "rct_null": 0.025588838149042233,
+    "conf_null_pos": 0.029512132939657106,
+    "conf_null_rev": 0.029856291016534944,
+    "prog_pair_null": 0.029565284523620946,
+}
+FROZEN_R9_GATE6_SMALL_N_EIF_SE: dict[str, float] = {
+    "binary": 0.0720208870352128,
+    "continuous": 0.17286896826158213,
+}
 _GATE6_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _GATE6_ALLOWED_VARIANTS: frozenset[str] = frozenset({"round9_unified", "v35_base"})
 
@@ -3352,9 +3388,9 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
             raise ValueError(f"Gate 6 {pname}.by_outcome must have exact keys {{'binary', 'continuous'}}")
         errs = [_g6_req_num(by_out[k], ctx=f"{pname}.by_outcome.{k}") for k in ("binary", "continuous")]
         max_err = _g6_req_num(det.get("max_norm_err"), ctx=f"{pname}.max_norm_err")
-        if not math.isclose(max_err, max(errs), rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(max_err, max(errs), rel_tol=1e-12, abs_tol=1e-15):
             raise ValueError(f"Gate 6 {pname}.max_norm_err={max_err} inconsistent with by_outcome max={max(errs)}")
-        return bool(max_err <= tol)
+        return bool(max(errs) <= tol and max_err <= tol)
 
     if pname == "continuous_affine_equivariance":
         tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
@@ -3382,12 +3418,12 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
             raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
         for ck in req_c:
             cv = _g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}")
-            if not math.isclose(cv, pos_map[ck], rel_tol=1e-9, abs_tol=1e-9):
+            if not math.isclose(cv, pos_map[ck], rel_tol=1e-12, abs_tol=1e-15):
                 raise ValueError(f"Gate 6 {pname}.components.{ck}={cv} inconsistent with by_transform.pos={pos_map[ck]}")
         max_err = _g6_req_num(det.get("max_norm_err"), ctx=f"{pname}.max_norm_err")
-        if not math.isclose(max_err, max(all_errs), rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(max_err, max(all_errs), rel_tol=1e-12, abs_tol=1e-15):
             raise ValueError(f"Gate 6 {pname}.max_norm_err={max_err} inconsistent with by_transform max={max(all_errs)}")
-        return bool(max_err <= tol)
+        return bool(max(all_errs) <= tol and max_err <= tol)
 
     if pname == "column_permutation_and_coding_invariance":
         tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
@@ -3399,9 +3435,9 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
             raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
         errs = [_g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}") for ck in req_c]
         max_err = _g6_req_num(det.get("max_err"), ctx=f"{pname}.max_err")
-        if not math.isclose(max_err, max(errs), rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(max_err, max(errs), rel_tol=1e-12, abs_tol=1e-15):
             raise ValueError(f"Gate 6 {pname}.max_err={max_err} inconsistent with components max={max(errs)}")
-        return bool(max_err <= tol)
+        return bool(max(errs) <= tol and max_err <= tol)
 
     if pname == "query_batch_independence":
         tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
@@ -3413,9 +3449,9 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
             raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
         errs = [_g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}") for ck in req_c]
         max_err = _g6_req_num(det.get("max_err"), ctx=f"{pname}.max_err")
-        if not math.isclose(max_err, max(errs), rel_tol=1e-12, abs_tol=1e-12):
-            raise ValueError(f"Gate 6 {pname}.max_err={max_err} inconsistent with components max={max(errs)}")
-        return bool(max_err <= tol)
+        if max_err != max(errs):
+            raise ValueError(f"Gate 6 {pname}.max_err={max_err} inconsistent with exact components max={max(errs)}")
+        return bool(all(e == 0.0 for e in errs) and max_err == 0.0)
 
     if pname == "confounded_null_and_prognostic_pair_falsification":
         all_sub_ok = True
@@ -3426,8 +3462,13 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
                 raise ValueError(f"Gate 6 {pname}.{sub_k} must be a mapping")
             ate_v = _g6_req_num(sub.get("ate"), ctx=f"{pname}.{sub_k}.ate", allow_neg=True)
             eif_v = _g6_req_num(sub.get("eif_se_n"), ctx=f"{pname}.{sub_k}.eif_se_n", strictly_pos=True)
+            exp_eif = FROZEN_R9_GATE6_CONFOUNDED_NULL_EIF_SE[sub_k]
+            if not math.isclose(eif_v, exp_eif, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"Gate 6 {pname}.{sub_k}.eif_se_n={eif_v} != frozen public reference {exp_eif}"
+                )
             lim_v = _g6_req_num(sub.get("ate_limit"), ctx=f"{pname}.{sub_k}.ate_limit", strictly_pos=True)
-            exp_lim = max(3.2 * eif_v, 0.065)
+            exp_lim = max(3.2 * exp_eif, 0.065)
             if not math.isclose(lim_v, exp_lim, rel_tol=1e-9, abs_tol=1e-9):
                 raise ValueError(f"Gate 6 {pname}.{sub_k}.ate_limit={lim_v} inconsistent with max(3.2*eif_se_n, 0.065)={exp_lim}")
             het_v = _g6_req_num(sub.get("false_het_sd"), ctx=f"{pname}.{sub_k}.false_het_sd")
@@ -3463,9 +3504,14 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
                 raise ValueError(f"Gate 6 {pname}.{ot} must be a mapping")
             ate_err = _g6_req_num(sub.get("ate_err"), ctx=f"{pname}.{ot}.ate_err")
             eif_se = _g6_req_num(sub.get("eif_se_n"), ctx=f"{pname}.{ot}.eif_se_n", strictly_pos=True)
+            exp_eif = FROZEN_R9_GATE6_SMALL_N_EIF_SE[ot]
+            if not math.isclose(eif_se, exp_eif, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"Gate 6 {pname}.{ot}.eif_se_n={eif_se} != frozen public reference {exp_eif}"
+                )
             coh = _g6_req_num(sub.get("coh"), ctx=f"{pname}.{ot}.coh")
             sub_pass = _g6_req_bool(sub.get("passed"), ctx=f"{pname}.{ot}.passed")
-            recomp = bool(coh < 1e-8 and ate_err <= max(4.5 * eif_se, floor_lim))
+            recomp = bool(coh < 1e-8 and ate_err <= max(4.5 * exp_eif, floor_lim))
             if sub_pass is not recomp:
                 raise ValueError(
                     f"Gate 6 {pname}.{ot}.passed={sub_pass} contradicts numerical evidence ({recomp})"
@@ -3796,9 +3842,9 @@ def _normalize_gate6_report(
         raise ValueError(
             f"Gate 6 report 'passed'={raw_passed} disagrees with mandatory probes ({expected_passed})"
         )
-    if "n_total" in raw and (isinstance(raw["n_total"], bool) or int(raw["n_total"]) != n_total):
+    if "n_total" in raw and _g6_req_int(raw["n_total"], ctx="n_total") != n_total:
         raise ValueError(f"Gate 6 report 'n_total'={raw['n_total']!r} != {n_total}")
-    if "n_passed" in raw and (isinstance(raw["n_passed"], bool) or int(raw["n_passed"]) != n_passed):
+    if "n_passed" in raw and _g6_req_int(raw["n_passed"], ctx="n_passed") != n_passed:
         raise ValueError(f"Gate 6 report 'n_passed'={raw['n_passed']!r} != {n_passed}")
 
     summary_probes_out = {
@@ -4105,16 +4151,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     exp_commit_g6: str | None = args.commit_sha.strip() or None
     exp_variant_g6: str | None = args.variant if not args.score_only else None
+    rm_commit: str | None = None
+    rm_variant: str | None = None
     if (out_dir / "run_meta.json").is_file():
-        try:
-            rm_g6 = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
-            if isinstance(rm_g6, Mapping):
-                if exp_commit_g6 is None and isinstance(rm_g6.get("commit_sha"), str):
-                    exp_commit_g6 = rm_g6["commit_sha"].strip() or None
-                if exp_variant_g6 is None and isinstance(rm_g6.get("variant"), str):
-                    exp_variant_g6 = rm_g6["variant"].strip() or None
-        except Exception:
-            pass
+        rm_g6 = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+        if not isinstance(rm_g6, Mapping):
+            raise ValueError(f"Malformed run_meta.json at {out_dir / 'run_meta.json'}")
+        if isinstance(rm_g6.get("commit_sha"), str) and rm_g6["commit_sha"].strip():
+            rm_commit = rm_g6["commit_sha"].strip()
+        if isinstance(rm_g6.get("variant"), str) and rm_g6["variant"].strip():
+            rm_variant = rm_g6["variant"].strip()
+        if exp_commit_g6 is None:
+            exp_commit_g6 = rm_commit
+        elif rm_commit is not None and exp_commit_g6 != rm_commit:
+            raise ValueError(
+                f"CLI commit_sha {exp_commit_g6!r} disagrees with run_meta.json {rm_commit!r}"
+            )
+        if exp_variant_g6 is None:
+            exp_variant_g6 = rm_variant
+        elif rm_variant is not None and exp_variant_g6 != rm_variant:
+            raise ValueError(
+                f"CLI variant {exp_variant_g6!r} disagrees with run_meta.json {rm_variant!r}"
+            )
     gate6_rep: dict[str, Any] | None = None
     if args.gate6_json is not None:
         g6_src = args.gate6_json.resolve()
@@ -4144,6 +4202,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         threshold_profile=args.threshold_profile,
         gate6_report=gate6_rep,
     )
+    cand_sc = sc.get("candidate") if isinstance(sc.get("candidate"), Mapping) else {}
+    sc_commit = cand_sc.get("commit_sha")
+    sc_variant = cand_sc.get("variant")
+    if exp_commit_g6 is not None and sc_commit is not None and str(sc_commit) != exp_commit_g6:
+        raise ValueError(
+            f"Candidate job commit_sha {sc_commit!r} disagrees with expected/run_meta commit_sha {exp_commit_g6!r}"
+        )
+    if exp_variant_g6 is not None and sc_variant is not None and str(sc_variant) != exp_variant_g6:
+        raise ValueError(
+            f"Candidate job variant {sc_variant!r} disagrees with expected/run_meta variant {exp_variant_g6!r}"
+        )
     _write_scorecard_artifacts(out_dir, sc)
     print(f"[r9-dev-sweep] Scorecard written to {out_dir / 'scorecard.md'}", flush=True)
     return 0

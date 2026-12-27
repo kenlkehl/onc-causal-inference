@@ -62,13 +62,17 @@ def _mock_clean_provenance() -> dict[str, Any]:
 
 
 def _mock_r9_extra(
-    *, state: str, n_ctx: int = 8, n_q: int = 4, outcome_type: str = "binary"
+    *, state: str, n_ctx: int | None = None, n_q: int = 4, outcome_type: str = "binary"
 ) -> dict[str, Any]:
-    """Build a schema-complete, JSON-clean R9 pred.extra passing strict r9_pred_digest_v3 & P1-02C bounds."""
+    """Build a schema-complete, JSON-clean R9 pred.extra passing strict r9_pred_digest_v3 & P1-02D bounds."""
+    n_ctx_eff = (40 if state == "S1" else 8) if n_ctx is None else int(n_ctx)
+    n_ctx = n_ctx_eff
     n0 = n_ctx // 2
     n1 = n_ctx - n0
     n_loo0 = n0 if n0 <= 2 else n0 - 1
     n_loo1 = n1 if n1 <= 2 else n1 - 1
+    m_share0 = min(0.95, 1.5 / max(n0, 1))
+    m_share1 = min(0.95, 1.5 / max(n1, 1))
     diag_base: dict[str, Any] = {
         "oof_selection": None,
         "prop_weights": None,
@@ -89,7 +93,7 @@ def _mock_r9_extra(
         "riesz_balance_residual_arm1": 0.01,
         "riesz_sum_inv_median_dev": 0.0,
         "riesz_sum_inv_max_dev": 0.0,
-        "nu_ipw": 0.0,
+        "nu_ipw": float(n_ctx) * 0.8,
         "ess_ate_harmonic_diag": float(min(n0, n1)) * 0.8,
         "query_positivity_supported": None,
         "followup_unsupported_query_mask": None,
@@ -144,8 +148,8 @@ def _mock_r9_extra(
         "ess_raw_loo1_ratio_arm1": 0.8,
         "ess_rmst_arm0": None,
         "ess_rmst_arm1": None,
-        "max_weight_share_arm0": 0.35,
-        "max_weight_share_arm1": 0.35,
+        "max_weight_share_arm0": m_share0,
+        "max_weight_share_arm1": m_share1,
         "n_eff_cate_overlap": float(n_ctx) * 0.2,
         "cate_mdes_oracle_1dof_lb": 0.1,
         "cate_oof_dr_blp_slope": 1.0,
@@ -157,14 +161,18 @@ def _mock_r9_extra(
         s: {"ctx_rate": 1.0, "q_rate": 1.0, "abs_shift": 0.0, "unseen_q_count": 0}
         for s in ("manual", "notes", "encounters", "labs", "vitals", "pros")
     }
+    n_sup_rows = (3 * n_ctx) // 4
+    n_unsup_rows = n_ctx - n_sup_rows
+    n_tr_k = n_ctx - (n_ctx // 5)
+    n_sup_tr_k = min(n_tr_k, max(16, (3 * n_tr_k) // 4))
     tr_metric_ok: dict[str, Any] = {
-        "n_sup_tr": 20,
-        "ess_rb_tr": 18.0,
+        "n_sup_tr": n_sup_tr_k,
+        "ess_rb_tr": 0.85,
         "f_ext_tr": 0.0,
         "km_g_h_tr": None,
         "has_residual_wall_tr": False,
         "global_arm_failed_tr": False,
-        "n_unsup_arm_tr": 0,
+        "n_unsup_arm_tr": max(0, n_tr_k - n_sup_tr_k),
         "ess_unsup_tr": None,
         "t_pool_tr": None,
         "min_elig_t_raw_tr": None,
@@ -176,6 +184,24 @@ def _mock_r9_extra(
         "n_at_risk_h_tr": None,
     }
     if state == "S1":
+        from oci.swarm_pipeline.stratified_bounds import _sparse_boundary_valid_ci
+
+        sup_mask = [True] * n_sup_rows + [False] * n_unsup_rows
+        fold_ids = [i % 5 for i in range(n_ctx)]
+        fold_sup_cnts = [
+            [
+                sum(1 for i in range(n_ctx) if fold_ids[i] == fk and sup_mask[i]),
+                sum(1 for i in range(n_ctx) if fold_ids[i] == fk and sup_mask[i]),
+            ]
+            for fk in range(5)
+        ]
+        a0_lo_v = np.array([0.4] * n_sup_rows + [0.0] * n_unsup_rows, dtype=np.float64)
+        a0_hi_v = np.array([0.4] * n_sup_rows + [1.0] * n_unsup_rows, dtype=np.float64)
+        a1_lo_v = np.array([0.2] * n_sup_rows + [0.0] * n_unsup_rows, dtype=np.float64)
+        a1_hi_v = np.array([0.2] * n_sup_rows + [1.0] * n_unsup_rows, dtype=np.float64)
+        s_cl, s_ch, s_sl, s_sh = _sparse_boundary_valid_ci(
+            a1_lo_v - a0_hi_v, a1_hi_v - a0_lo_v, n_eff=float(n_sup_rows), h_scale=1.0, alpha=0.05
+        )
         return {
             **diag_base,
             "abstained": True,
@@ -210,22 +236,22 @@ def _mock_r9_extra(
                 "manski_ate_bound": [-0.6, 0.4],
                 "manski_ate_ci_bound": [-1.0, 1.0],
                 "stratified_ate_bound": [-0.4, 0.1],
-                "stratified_ate_ci_bound": [-0.9474162797496046, 0.8419894574829963],
-                "identified_set_ci_bound": [-0.9649577065775845, 0.8808314964147754],
+                "stratified_ate_ci_bound": [float(s_cl), float(s_ch)],
+                "identified_set_ci_bound": [float(s_sl), float(s_sh)],
                 "ate_bound_low": -0.4,
                 "ate_bound_high": 0.1,
                 "bound_width_manski": 1.0,
                 "bound_width_stratified": 0.5,
-                "bound_width_ci": 0.8419894574829963 - (-0.9474162797496046),
+                "bound_width_ci": float(s_ch) - float(s_cl),
                 "width_reduction_vs_manski": 0.5,
                 "pre_fallback_ate_bound": [-0.4, 0.1],
                 "pre_fallback_arm0_bound": [0.3, 0.55],
                 "pre_fallback_arm1_bound": [0.15, 0.4],
                 "tier1_ub_ate_bound": None,
-                "ctx_arm0_score_lo": ([0.4] * 6 + [0.0] * 2)[:n_ctx],
-                "ctx_arm0_score_hi": ([0.4] * 6 + [1.0] * 2)[:n_ctx],
-                "ctx_arm1_score_lo": ([0.2] * 6 + [0.0] * 2)[:n_ctx],
-                "ctx_arm1_score_hi": ([0.2] * 6 + [1.0] * 2)[:n_ctx],
+                "ctx_arm0_score_lo": [0.4] * n_sup_rows + [0.0] * n_unsup_rows,
+                "ctx_arm0_score_hi": [0.4] * n_sup_rows + [1.0] * n_unsup_rows,
+                "ctx_arm1_score_lo": [0.2] * n_sup_rows + [0.0] * n_unsup_rows,
+                "ctx_arm1_score_hi": [0.2] * n_sup_rows + [1.0] * n_unsup_rows,
                 "ctx_tier1_ub_arm0_score_lo": None,
                 "ctx_tier1_ub_arm0_score_hi": None,
                 "ctx_tier1_ub_arm1_score_lo": None,
@@ -236,12 +262,12 @@ def _mock_r9_extra(
                 "ctx_row_t_max_arm1": None,
                 "ctx_row_horizon_class_arm0": None,
                 "ctx_row_horizon_class_arm1": None,
-                "supported_mass_arm0": 0.75,
-                "supported_mass_arm1": 0.75,
-                "ctx_supported_mask_arm0": [True, True, True, True, True, True, False, False][:n_ctx],
-                "ctx_supported_mask_arm1": [True, True, True, True, True, True, False, False][:n_ctx],
-                "ctx_fold_ids": [i % 5 for i in range(n_ctx)],
-                "fold_arm_supported_counts": [[2, 2], [1, 1], [1, 1], [1, 1], [1, 1]],
+                "supported_mass_arm0": float(n_sup_rows) / float(n_ctx),
+                "supported_mass_arm1": float(n_sup_rows) / float(n_ctx),
+                "ctx_supported_mask_arm0": list(sup_mask),
+                "ctx_supported_mask_arm1": list(sup_mask),
+                "ctx_fold_ids": fold_ids,
+                "fold_arm_supported_counts": fold_sup_cnts,
                 "fold_demoted_arms": [[False, False] for _ in range(5)],
                 "fold_arm_tr_support_metrics": [[dict(tr_metric_ok), dict(tr_metric_ok)] for _ in range(5)],
                 "crossover_fallback": False,
@@ -413,6 +439,10 @@ def _populate_mock_sealed_run(
     pred_dir = root / "predictions"
     jobs_root = root / "jobs"
     reg_dir = claim_reg if claim_reg is not None else (root.parent / f"_claim_reg_{root.name}")
+    # P0-02D: Acquire fresh one-shot claim on clean empty root BEFORE populating files!
+    handle = mod._acquire_one_shot_execution_claim(
+        root, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
+    )
     expected_keys: set[tuple[str, str, int, str]] = set()
     commitments: list[dict[str, Any]] = []
     tc_entries: list[dict[str, Any]] = []
@@ -463,6 +493,8 @@ def _populate_mock_sealed_run(
                 "job_key": f"{law_id}__d{d}__{ctrl}",
                 "suite": mod.SUITE_NAME,
                 "status": "ok",
+                "error": None,
+                "traceback": None,
                 "variant": variant,
                 "seed": 0,
                 "law_id": law_id,
@@ -551,12 +583,11 @@ def _populate_mock_sealed_run(
             "calendar_wall_time_sec": 3.0,
             "sum_job_wall_time_sec": round(1.5 * len(commitments), 2),
             "emission_commitments_sha256": comm_sha,
+            "gate6_probes_sha256": None,
             "code_provenance": prov,
         },
     )
-    handle = mod._acquire_one_shot_execution_claim(
-        root, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
-    )
+    mod._lock_one_shot_claim_for_scoring(handle, emission_commitments_sha256=comm_sha)
     mod._complete_one_shot_execution_claim(handle, emission_commitments_sha256=comm_sha)
     return expected_keys, comm_sha, reg_dir
 
@@ -952,6 +983,8 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
             "job_key": f"{law}__d{draw_idx}__{control_kind}",
             "suite": mod.SUITE_NAME,
             "status": "ok",
+            "error": None,
+            "traceback": None,
             "variant": variant,
             "seed": 0,
             "law_id": str(law),
@@ -1012,6 +1045,10 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
     ) -> dict[str, Any]:
         return _mock_text_control(study.study_id, law_id, draw_idx)
 
+    # P0-02D: Acquire claim on clean empty run_dir BEFORE writing artifacts!
+    claim_h = mod._acquire_one_shot_execution_claim(
+        run_dir, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
+    )
     commitments: list[dict[str, Any]] = []
     exp_keys: set[tuple[str, str, int, str]] = set()
     cand_recs_disk: dict[str, Any] = {}
@@ -1099,13 +1136,14 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
             "calendar_wall_time_sec": 2.0,
             "sum_job_wall_time_sec": 2.0,
             "emission_commitments_sha256": comm_sha,
+            "gate6_probes_sha256": None,
             "code_provenance": prov,
         },
     )
-    claim_h = mod._acquire_one_shot_execution_claim(
-        run_dir, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
+    mod._lock_one_shot_claim_for_scoring(claim_h, emission_commitments_sha256=comm_sha)
+    claim_sha = mod._complete_one_shot_execution_claim(
+        claim_h, emission_commitments_sha256=comm_sha
     )
-    mod._complete_one_shot_execution_claim(claim_h, emission_commitments_sha256=comm_sha)
 
     def _provider(lid: str, di: int, ck: str) -> tuple[Any, FactualStudy, Any]:
         return lid, st_s3, None
@@ -1489,11 +1527,11 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
     s1_a.extra["identification_bounds"]["ctx_arm0_score_hi"] = None
     s1_a.extra["identification_bounds"]["ctx_arm1_score_lo"] = None
     s1_a.extra["identification_bounds"]["ctx_arm1_score_hi"] = None
-    s1_a.extra["identification_bounds"]["ctx_supported_mask_arm0"] = [False] * 8
-    s1_a.extra["identification_bounds"]["ctx_supported_mask_arm1"] = [False] * 8
+    s1_a.extra["identification_bounds"]["ctx_supported_mask_arm0"] = [False] * 40
+    s1_a.extra["identification_bounds"]["ctx_supported_mask_arm1"] = [False] * 40
     s1_a.extra["identification_bounds"]["ctx_targ_weights_arm0"] = None
     s1_a.extra["identification_bounds"]["ctx_targ_weights_arm1"] = None
-    s1_a.extra["identification_bounds"]["ctx_fold_ids"] = [i % 5 for i in range(8)]
+    s1_a.extra["identification_bounds"]["ctx_fold_ids"] = [i % 5 for i in range(40)]
     s1_a.extra["identification_bounds"]["fold_arm_supported_counts"] = [[0, 0] for _ in range(5)]
     s1_a.extra["identification_bounds"]["fold_demoted_arms"] = [[True, True] for _ in range(5)]
     s1_a.extra["identification_bounds"]["fold_arm_tr_support_metrics"] = None
@@ -1505,10 +1543,19 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
     s1_c = _mock_pred("S1")
     s1_c.extra["identification_bounds"]["regime"] = "C"
     s1_c.extra["identification_bounds"]["stratified_assumptions"] = "rmst_followup_wall"
-    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm0"] = [1.0] * 6 + [0.5] * 2
-    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm1"] = [1.0] * 6 + [0.5] * 2
-    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm0"] = [1] * 6 + [0] * 2
-    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm1"] = [1] * 6 + [0] * 2
+    s1_c.extra["identification_bounds"]["rmst0_bound"] = [0.3, 0.55]
+    s1_c.extra["identification_bounds"]["rmst1_bound"] = [0.15, 0.4]
+    s1_c.extra["identification_bounds"]["manski_rmst0_bound"] = [0.3, 0.8]
+    s1_c.extra["identification_bounds"]["manski_rmst1_bound"] = [0.2, 0.7]
+    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm0"] = [1.0] * 30 + [0.5] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm1"] = [1.0] * 30 + [0.5] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm0"] = [1] * 30 + [0] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm1"] = [1] * 30 + [0] * 10
+    for fold_pair in s1_c.extra["identification_bounds"]["fold_arm_tr_support_metrics"]:
+        for arm_m in fold_pair:
+            arm_m["km_g_h_tr"] = 0.9
+            arm_m["has_censoring_tr"] = True
+            arm_m["n_at_risk_h_tr"] = 10
 
     s2 = _mock_pred("S2")
     s3 = _mock_pred("S3")
@@ -1890,7 +1937,7 @@ def test_p1_04c_hardcoded_baseline_and_durable_one_shot_claim(tmp_path: Path) ->
             dir_c, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
         )
     # Resume in directory A AFTER completion -> REJECTED!
-    with pytest.raises(RuntimeError, match="completed runs can NEVER be re-executed"):
+    with pytest.raises(RuntimeError, match="terminal/scoring-locked runs can NEVER be re-executed"):
         mod._acquire_one_shot_execution_claim(
             dir_a, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_dir
         )
@@ -1922,11 +1969,11 @@ def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> No
             "ctx_arm0_score_hi": None,
             "ctx_arm1_score_lo": None,
             "ctx_arm1_score_hi": None,
-            "ctx_supported_mask_arm0": [False] * 8,
-            "ctx_supported_mask_arm1": [False] * 8,
+            "ctx_supported_mask_arm0": [False] * 40,
+            "ctx_supported_mask_arm1": [False] * 40,
             "ctx_targ_weights_arm0": None,
             "ctx_targ_weights_arm1": None,
-            "ctx_fold_ids": [i % 5 for i in range(8)],
+            "ctx_fold_ids": [i % 5 for i in range(40)],
             "fold_arm_supported_counts": [[0, 0] for _ in range(5)],
             "fold_demoted_arms": [[True, True] for _ in range(5)],
             "fold_arm_tr_support_metrics": None,
@@ -1941,12 +1988,21 @@ def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> No
         {
             "regime": "C",
             "stratified_assumptions": "rmst_followup_wall",
-            "ctx_row_t_max_arm0": [1.0] * 6 + [0.5] * 2,
-            "ctx_row_t_max_arm1": [1.0] * 6 + [0.5] * 2,
-            "ctx_row_horizon_class_arm0": [1] * 6 + [0] * 2,
-            "ctx_row_horizon_class_arm1": [1] * 6 + [0] * 2,
+            "rmst0_bound": [0.3, 0.55],
+            "rmst1_bound": [0.15, 0.4],
+            "manski_rmst0_bound": [0.3, 0.8],
+            "manski_rmst1_bound": [0.2, 0.7],
+            "ctx_row_t_max_arm0": [1.0] * 30 + [0.5] * 10,
+            "ctx_row_t_max_arm1": [1.0] * 30 + [0.5] * 10,
+            "ctx_row_horizon_class_arm0": [1] * 30 + [0] * 10,
+            "ctx_row_horizon_class_arm1": [1] * 30 + [0] * 10,
         }
     )
+    for fold_pair in s1_c.extra["identification_bounds"]["fold_arm_tr_support_metrics"]:
+        for arm_m in fold_pair:
+            arm_m["km_g_h_tr"] = 0.9
+            arm_m["has_censoring_tr"] = True
+            arm_m["n_at_risk_h_tr"] = 10
     states = (("S1_A", s1_a), ("S1_B", s1_b), ("S1_C", s1_c), ("S2", _mock_pred("S2")), ("S3", _mock_pred("S3")))
 
     # Build both genuine v3 (from save_prediction_artifact) and genuine v2-only .npz artifacts
@@ -2080,7 +2136,7 @@ def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> No
                     "modality": "tabular_only",
                     "outcome_type": "binary",
                     "identification_stratum": "identified",
-                    "n_ctx": 8,
+                    "n_ctx": int(pred_rt.extra["feasibility"]["metrics"]["n_ctx"]),
                     "n_q": 4,
                     "abstained": ab_case,
                     "ate_pred": None if ab_case else float(pred_rt.ate),
@@ -2178,3 +2234,306 @@ def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> No
         rse.ACTIVE_SUITE_SPECS.update(orig_specs)
         rse._validate_and_sig_provenance = orig_vsig
         rse._validate_record_payload = orig_vpay
+
+
+def test_audit2e_p0_01d_and_p0_02d_closures(tmp_path: Path) -> None:
+    """Audit #2e P0-01D & P0-02D: Kill EVERY residual offline verification and recovery counterexample."""
+    import shutil
+    import types
+
+    # --- PART A: P0-01D (unanchored receipt, unchecked job fields, timing/metadata, Gate 6 anchoring) ---
+    run_dir = tmp_path / "run_p01d"
+    exp_keys, comm_sha, reg_dir = _populate_mock_sealed_run(run_dir)
+    rcpt_path = run_dir / mod.ONE_SHOT_CLAIM_FILENAME
+    rcpt_orig = rcpt_path.read_text(encoding="utf-8")
+    rcpt_sha = mod._sha256_file(rcpt_path)
+    meta_path = run_dir / "run_meta.json"
+    meta_orig = meta_path.read_text(encoding="utf-8")
+    job_path = run_dir / "jobs" / "round9_unified" / "mock_law_s3__d0__factual.json"
+    job_orig = job_path.read_text(encoding="utf-8")
+
+    # 1. With accessible registry -> independently anchored!
+    rep_anc = mod.verify_sealed_run(
+        run_dir,
+        expected_git_head=_MOCK_HEAD,
+        expected_commitments_sha256=comm_sha,
+        expected_job_keys=exp_keys,
+        require_text_controls=True,
+        recompute_scorecard=False,
+        _claim_root_override=reg_dir,
+    )
+    assert rep_anc["one_shot_claim_verified"] is True
+    assert rep_anc["one_shot_claim_independently_anchored"] is True
+    assert rep_anc["one_shot_claim_sha256"] == rcpt_sha
+
+    # 2. Remove registry access + modify receipt nonce/hostname/PID/paths WITHOUT pinned expected_claim_sha256:
+    #    MUST NEVER be independently anchored (authoritative_sealed_verified MUST be False)!
+    empty_reg = tmp_path / "absent_registry"
+    rcpt_tampered = json.loads(rcpt_orig)
+    rcpt_tampered["run_nonce"] = "f" * 32
+    rcpt_tampered["hostname"] = "forged-host"
+    rcpt_tampered["pid"] = 999999
+    fake_reg_file = tmp_path / "forged_reg" / "fake.claim.json"
+    fake_reg_file.parent.mkdir(parents=True, exist_ok=True)
+    rcpt_tampered["claim_registry_path"] = str(fake_reg_file)
+    rcpt_path.write_text(json.dumps(rcpt_tampered), encoding="utf-8")
+    fake_reg_file.write_text(json.dumps(rcpt_tampered), encoding="utf-8")
+    rep_unanc = mod.verify_sealed_run(
+        run_dir,
+        expected_git_head=_MOCK_HEAD,
+        expected_commitments_sha256=comm_sha,
+        expected_job_keys=exp_keys,
+        require_text_controls=True,
+        recompute_scorecard=False,
+        _claim_root_override=empty_reg,
+    )
+    assert rep_unanc["one_shot_claim_independently_anchored"] is False
+    assert rep_unanc["authoritative_sealed_verified"] is False
+    assert "one_shot_claim_not_independently_anchored" in rep_unanc["authoritative_missing_requirements"]
+    # With pinned expected_claim_sha256, tampered receipt IMMEDIATELY raises ValueError!
+    with pytest.raises(ValueError, match="Pinned one-shot claim SHA-256 mismatch"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_claim_sha256=rcpt_sha,
+            expected_job_keys=exp_keys,
+            require_text_controls=True,
+            recompute_scorecard=False,
+            _claim_root_override=empty_reg,
+        )
+    # Restore genuine receipt: pinned expected_claim_sha256 anchors cleanly offline even without registry!
+    rcpt_path.write_text(rcpt_orig, encoding="utf-8")
+    rep_pin = mod.verify_sealed_run(
+        run_dir,
+        expected_git_head=_MOCK_HEAD,
+        expected_commitments_sha256=comm_sha,
+        expected_claim_sha256=rcpt_sha,
+        expected_job_keys=exp_keys,
+        require_text_controls=True,
+        recompute_scorecard=False,
+        _claim_root_override=empty_reg,
+    )
+    assert rep_pin["one_shot_claim_independently_anchored"] is True
+
+    # 3. Contradictory run timing (1s timestamps vs 1e12s duration) and omitted workers/n_resumed -> REJECT!
+    m_time = json.loads(meta_orig)
+    m_time["calendar_wall_time_sec"] = 1e12
+    meta_path.write_text(json.dumps(m_time), encoding="utf-8")
+    with pytest.raises(ValueError, match="Contradictory run_meta timing"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            require_text_controls=True,
+            recompute_scorecard=False,
+            _claim_root_override=reg_dir,
+        )
+    for req_mk in ("workers", "n_resumed"):
+        m_miss = json.loads(meta_orig)
+        m_miss.pop(req_mk, None)
+        meta_path.write_text(json.dumps(m_miss), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"Missing or invalid required run_meta.{req_mk}"):
+            mod.verify_sealed_run(
+                run_dir,
+                expected_git_head=_MOCK_HEAD,
+                expected_commitments_sha256=comm_sha,
+                expected_job_keys=exp_keys,
+                require_text_controls=True,
+                recompute_scorecard=False,
+                _claim_root_override=reg_dir,
+            )
+    meta_path.write_text(meta_orig, encoding="utf-8")
+
+    # 4. False job suite, false study_id, non-empty error/traceback, missing prediction_artifact -> ALL REJECT!
+    for j_mut, err_pat in (
+        ({"suite": "wrong_suite"}, "Job suite mismatch"),
+        ({"study_id": "wrong_study"}, "Job study_id mismatch"),
+        ({"error": "RuntimeError: boom"}, "Non-null job error field"),
+        ({"traceback": "Traceback ..."}, "Non-null job traceback field"),
+        ({"prediction_artifact": None}, "Missing required job prediction_artifact"),
+    ):
+        jb = json.loads(job_orig)
+        jb.update(j_mut)
+        job_path.write_text(json.dumps(jb), encoding="utf-8")
+        with pytest.raises(ValueError, match=err_pat):
+            mod.verify_sealed_run(
+                run_dir,
+                expected_git_head=_MOCK_HEAD,
+                expected_commitments_sha256=comm_sha,
+                expected_job_keys=exp_keys,
+                require_text_controls=True,
+                recompute_scorecard=False,
+                _claim_root_override=reg_dir,
+            )
+    job_path.write_text(job_orig, encoding="utf-8")
+
+    # 5. Unanchored / mismatched Gate 6 file -> REJECT!
+    g6_p = run_dir / "gate6_probes.json"
+    g6_p.write_text('{"passed": true}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="run_meta.gate6_probes_sha256 mismatch"):
+        mod.verify_sealed_run(
+            run_dir,
+            expected_git_head=_MOCK_HEAD,
+            expected_commitments_sha256=comm_sha,
+            expected_job_keys=exp_keys,
+            require_text_controls=True,
+            recompute_scorecard=False,
+            _claim_root_override=reg_dir,
+        )
+    g6_p.unlink()
+
+    # --- PART B: P0-02D (recovery cannot recreate absent dir, lose checkpoints, adopt fresh files,
+    #             accept invalid interrupted_utc, or resume after scoring_locked) ---
+    prov = _mock_clean_provenance()
+
+    # 6. Fresh acquisition against a prepopulated output_dir -> REJECT!
+    reg_pre = tmp_path / "reg_prepop"
+    prepop_dir = tmp_path / "prepop_out"
+    prepop_dir.mkdir(parents=True)
+    (prepop_dir / "stray_preexisting.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="non-empty / contains pre-existing artifacts"):
+        mod._acquire_one_shot_execution_claim(
+            prepop_dir, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_pre
+        )
+
+    # 7. Exact Astra Audit #2e recovery counterexample:
+    #    Acquire claim -> persist completed job + record in external ledger -> mark interrupted ->
+    #    move output dir away -> resume MUST fail WITHOUT recreating empty output_dir!
+    reg_rec = tmp_path / "reg_rec"
+    out_rec = tmp_path / "out_rec"
+    h1 = mod._acquire_one_shot_execution_claim(
+        out_rec, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_rec
+    )
+    try:
+        j_dir = out_rec / "jobs" / "round9_unified"
+        c_dir = out_rec / "commitments"
+        p_dir = out_rec / "predictions"
+        j_dir.mkdir(parents=True, exist_ok=True)
+        c_dir.mkdir(parents=True, exist_ok=True)
+        p_dir.mkdir(parents=True, exist_ok=True)
+        pred_ok = _mock_pred("S3")
+        sdig_ok = "c" * 64
+        art_ok = mod.save_r9_prediction_npz(
+            pred_ok, p_dir, suite=mod.SUITE_NAME, variant="round9_unified",
+            law_id="law_rec", draw_idx=0, control_kind="factual",
+            study_id="sid_rec", seed=0, study_input_digest=sdig_ok, require_v2_strict=True,
+        )
+        comm_ok = mod.make_emission_commitment(art_ok, suite=mod.SUITE_NAME, provenance=prov, runtime_sec=1.0)
+        comm_ok["claim_id"] = h1.claim_id
+        j_p = j_dir / "law_rec__d0__factual.json"
+        c_p = c_dir / "round9_unified__law_rec__d0__factual.json"
+        mod._durable_atomic_write_json(j_p, {"status": "ok", "claim_id": h1.claim_id, "variant": "round9_unified"})
+        mod._durable_atomic_write_json(c_p, comm_ok, sanitize=False)
+        led_ent = mod._record_completed_job_in_ledger(
+            h1, job_path=j_p, commit_path=c_p, predictions_dir=p_dir, comm=comm_ok
+        )
+        mod._mark_one_shot_claim_interrupted(h1, reason="Spot preemption")
+    finally:
+        h1.release()
+
+    # 7a. Invalid interrupted_utc="invalid" -> REJECT!
+    claim_doc_p = reg_rec / f"{mod.SUITE_NAME}.claim.json"
+    claim_valid_txt = claim_doc_p.read_text(encoding="utf-8")
+    claim_bad_ts = json.loads(claim_valid_txt)
+    claim_bad_ts["interrupted_utc"] = "invalid"
+    claim_doc_p.write_text(json.dumps(claim_bad_ts), encoding="utf-8")
+    with pytest.raises(ValueError, match="claim.interrupted_utc"):
+        mod._acquire_one_shot_execution_claim(
+            out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
+        )
+    claim_doc_p.write_text(claim_valid_txt, encoding="utf-8")
+
+    # 7b. Move out_rec away -> resume MUST fail and MUST NOT recreate out_rec!
+    moved_dir = tmp_path / "out_rec_preserved"
+    shutil.move(str(out_rec), str(moved_dir))
+    assert not out_rec.exists()
+    with pytest.raises(RuntimeError, match="does not exist or was moved"):
+        mod._acquire_one_shot_execution_claim(
+            out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
+        )
+    assert not out_rec.exists()
+
+    # 7c. Even if an empty out_rec is manually recreated -> external ledger blocks resume!
+    out_rec.mkdir()
+    with pytest.raises(RuntimeError, match="missing checkpoint artifact"):
+        mod._acquire_one_shot_execution_claim(
+            out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
+        )
+    out_rec.rmdir()
+    shutil.move(str(moved_dir), str(out_rec))
+
+    # 7d. Worker guard: missing ledger checkpoint fails BEFORE reaching _build_r9_estimator;
+    #     fresh worker (allow_resume=False) refuses pre-existing checkpoint!
+    orig_dgps_m = sys.modules.get("benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps")
+    fake_dgps_m = types.ModuleType("benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps")
+    st_stub = FactualStudy(
+        study_id="sid_rec", outcome_type="binary", modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8), Y_ctx=np.array([0, 1] * 4, dtype=np.float64),
+        n_q=4, X_manual_ctx=np.zeros((8, 2)), X_manual_q=np.zeros((4, 2)),
+    )
+
+    class _FakeLawW:
+        law_id = "law_rec"
+        def sample_draw(self, di: int) -> tuple[FactualStudy, Any]:
+            return st_stub, types.SimpleNamespace(tier=mod.SUITE_NAME)
+
+    fake_dgps_m.get_adversarial_healthcare_r9_sealed_eval_laws = lambda: (_FakeLawW(),)  # type: ignore[attr-defined]
+    fake_dgps_m.R9_SEALED_NUMERIC_TEMPLATES = {}  # type: ignore[attr-defined]
+    orig_build_est = mod._build_r9_estimator
+    est_called = {"count": 0}
+
+    def _sentinel_est(variant: str) -> Any:
+        est_called["count"] += 1
+        raise AssertionError("Estimator MUST NOT be constructed when checkpoint is invalid/fresh-existing!")
+
+    sys.modules["benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps"] = fake_dgps_m
+    mod._build_r9_estimator = _sentinel_est  # type: ignore[assignment]
+    try:
+        # Fresh worker with allow_resume=False refuses pre-existing job_path!
+        with pytest.raises(RuntimeError, match="pre-existing job/commitment file"):
+            mod._worker_run_sealed_estimator_job(
+                {
+                    "variant": "round9_unified", "law_id": "law_rec", "draw_idx": 0,
+                    "control_kind": "factual", "seed": 0, "provenance": prov,
+                    "job_path": str(j_p), "commit_path": str(c_p), "predictions_dir": str(p_dir),
+                    "allow_resume": False, "claim_id": h1.claim_id,
+                }
+            )
+        # Recovery worker with missing expected ledger checkpoint fails BEFORE estimator!
+        with pytest.raises(RuntimeError, match="externally recorded completed checkpoint missing"):
+            mod._worker_run_sealed_estimator_job(
+                {
+                    "variant": "round9_unified", "law_id": "law_rec", "draw_idx": 0,
+                    "control_kind": "factual", "seed": 0, "provenance": prov,
+                    "job_path": str(out_rec / "jobs" / "round9_unified" / "missing.json"),
+                    "commit_path": str(c_p), "predictions_dir": str(p_dir),
+                    "allow_resume": True, "claim_id": h1.claim_id,
+                    "expected_ledger_entry": led_ent,
+                }
+            )
+        assert est_called["count"] == 0
+    finally:
+        mod._build_r9_estimator = orig_build_est  # type: ignore[assignment]
+        if orig_dgps_m is None:
+            sys.modules.pop("benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps", None)
+        else:
+            sys.modules["benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps"] = orig_dgps_m
+
+    # 7e. Valid recovery -> scoring_locked is PERMANENTLY non-resumable & immune to interrupt downgrade!
+    h2 = mod._acquire_one_shot_execution_claim(
+        out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
+    )
+    try:
+        mod._lock_one_shot_claim_for_scoring(h2, emission_commitments_sha256="b" * 64)
+        # Interrupt handler MUST NOT downgrade scoring_locked back to interrupted!
+        mod._mark_one_shot_claim_interrupted(h2, reason="crash during scorecard write")
+        c_locked = json.loads(h2.claim_path.read_text(encoding="utf-8"))
+        assert c_locked["status"] == "scoring_locked"
+    finally:
+        h2.release()
+    with pytest.raises(RuntimeError, match="terminal/scoring-locked runs can NEVER be re-executed"):
+        mod._acquire_one_shot_execution_claim(
+            out_rec, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_rec
+        )

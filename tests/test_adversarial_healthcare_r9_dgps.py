@@ -2768,6 +2768,10 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
         ("p2_01d_nested_def_returned_alias", "def _g():\n    return mu0_oof\n_g()[:] = 0.0\n"),
         ("p2_01d_stored_bound_mutator_fill", "m = mu0_oof.fill\nm(0.0)\n"),
         ("p2_01d_stored_bound_mutator_setitem", "m = mu0_oof.__setitem__\nm(slice(None), 0.0)\n"),
+        # Audit #2e P2-01D: nested generator yield / yield-from / generator-expression alias escape!
+        ("p2_01d_generator_yield_alias", "def _gen():\n    yield mu0_oof\nfor leak in _gen():\n    leak[:] = 0.0\n"),
+        ("p2_01d_generator_yield_from_alias", "def _gen2():\n    yield from [mu0_oof]\nfor leak in _gen2():\n    leak *= 0.0\n"),
+        ("p2_01d_genexpr_alias", "g = (x for x in [mu0_oof])\nfor leak in g:\n    leak[:] = 0.0\n"),
     ):
         assert _stmts_mutate_or_escape_aliases(
             _ast.parse(snippet).body,

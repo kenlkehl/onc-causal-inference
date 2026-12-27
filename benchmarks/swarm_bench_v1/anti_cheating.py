@@ -1026,6 +1026,20 @@ def _expr_aliases_names(expr: ast.AST, aliases: set[str]) -> bool:
         return _expr_aliases_names(expr.value, aliases)
     if isinstance(expr, ast.NamedExpr):
         return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.Await):
+        return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, (ast.Yield, ast.YieldFrom)):
+        return expr.value is not None and _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+        return _expr_aliases_names(expr.elt, aliases) or any(
+            _expr_aliases_names(g.iter, aliases) for g in expr.generators
+        )
+    if isinstance(expr, ast.DictComp):
+        return (
+            _expr_aliases_names(expr.key, aliases)
+            or _expr_aliases_names(expr.value, aliases)
+            or any(_expr_aliases_names(g.iter, aliases) for g in expr.generators)
+        )
     if isinstance(expr, ast.Lambda):
         return _expr_aliases_names(expr.body, aliases)
     if isinstance(expr, ast.Call):
@@ -1147,10 +1161,11 @@ def _stmts_mutate_or_escape_aliases(
                         if kw_def is not None and _expr_aliases_names(kw_def, aliases) and kw_arg.arg not in aliases:
                             aliases.add(kw_arg.arg)
                             changed = True
-                    # Propagate nested helper function names that return an alias (`def f(): return mu0_oof`, P2-01D)
+                    # Propagate nested helper/generator names that return or yield an alias
+                    # (`def f(): return mu0_oof`, `def g(): yield mu0_oof`, `yield from [mu0_oof]`, P2-01D)
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         if any(
-                            isinstance(ret, ast.Return)
+                            isinstance(ret, (ast.Return, ast.Yield, ast.YieldFrom))
                             and ret.value is not None
                             and _expr_aliases_names(ret.value, aliases)
                             for ret in ast.walk(sub)
