@@ -1700,7 +1700,7 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
     """HG9-M4-4: capture_r9_sealed_provenance(..., include_live_manifest=True) hashes
     adversarial_healthcare_r9_dgps.py directly and passes verify_clean_frozen_provenance
     on clean frozen r9-freeze (strictly read-only metadata check; ZERO adv_r9_sealed fits)."""
-    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "6988244dac52c3254b53d521aded413a50e811a0"
+    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "147df08238716801f06d75069a187ffcf817fdd0"
     prov_repo = mod.capture_r9_sealed_provenance(
         REPO_ROOT,
         include_live_manifest=True,
