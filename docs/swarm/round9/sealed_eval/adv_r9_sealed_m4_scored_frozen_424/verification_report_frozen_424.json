@@ -1,0 +1,87 @@
+{
+  "authoritative_missing_requirements": [
+    "n_errors_8_serialization_streams_r9_sealed_f5_negctrl_small_n_valid",
+    "one_shot_claim_status_interrupted"
+  ],
+  "authoritative_sealed_verified": false,
+  "emitted_file_sha256s": {
+    "per_law_d8_strict_frozen_424.csv": "9c96b4f7c26dea36d99115587420eba6e9c6124590aef02c69da392a40952053",
+    "scorecard_d8_strict_frozen_424.json": "d46843b62da25ce6b90dc8a00deecb585d37c19bbd71e94ce5fa26d7f2529ce4",
+    "scorecard_d8_strict_frozen_424.md": "e8a9b090a69828c72c4cfba795bf741c2e00e634ea2a142c5285c71e5e0c7c4a"
+  },
+  "estimator_tree_matches_frozen": true,
+  "frozen_estimator_commit": "de812e63c16080665e4b991f292b1c42bdcb970b",
+  "gate6_n_passed": 9,
+  "gate6_n_total": 9,
+  "gate6_passed": true,
+  "gate6_passed_flag": true,
+  "gate_summary": {
+    "gate1": {
+      "failed_checks": [
+        "f4_per_law_bias",
+        "f4_pooled_rms",
+        "f4_ci_coverage"
+      ],
+      "passed": false
+    },
+    "gate2": {
+      "failed_checks": [
+        "pehe_rel_gain",
+        "cate_cond_slope"
+      ],
+      "passed": false
+    },
+    "gate3": {
+      "failed_checks": [
+        "hard_coherence_and_domain_100pct",
+        "bin_ece",
+        "bin_marginal_bias",
+        "cont_bias"
+      ],
+      "passed": false
+    },
+    "gate4": {
+      "failed_checks": [
+        "exact_zero_false_ate_abstention",
+        "overall_trap_reason_recall",
+        "per_trap_reason_recall_all_pass",
+        "regime_a_no_stratified_bound",
+        "wall_hard_per_draw_100pct",
+        "wall_mean_sharpness_pass",
+        "query_support_wall_unsup_recall"
+      ],
+      "passed": false
+    },
+    "gate5": {
+      "failed_checks": [
+        "f3_ate_gain",
+        "f3_numeric_digit_blind_arm",
+        "f3_numeric_digit_blind_pehe",
+        "f3_numeric_value_rand_arm",
+        "f3_numeric_value_rand_pehe"
+      ],
+      "passed": false
+    }
+  },
+  "git_head": "26c2d8437231af92ce5bf84ca20bee6c65cbed05",
+  "immutable_source_sha256s": {
+    "emission_commitments.jsonl": "2e38303c3840f8b3f148280fc897a1e9072ec5e5f52130034785961fa11d4983",
+    "frozen_text_controls.json": "51ce6d3b88e6ea509bdde0f770bc2d3e58261370d460adef656033de32e0daa6",
+    "gate6_probes.json": "4d9e56deef08d4672ae96c15ebe3fbad748ae2b52691ffc55cc9896e035ac143",
+    "one_shot_execution_claim.json": "2e00f4343b0b58e85953689ad38c2919738455d14468dd85872da8b17284c258",
+    "run_meta.json": "b99f88b34f654efb5d1000398a1ab68049f258cc192bc357509485c3de7bf113"
+  },
+  "n_errors": 8,
+  "n_jobs_committed": 424,
+  "n_jobs_expected": 432,
+  "oracle_rescore_verified_424": true,
+  "r9_full_arg_validated": 216,
+  "r9_strict_v3_verified": 216,
+  "schema_version": "r9_sealed_verification_frozen_424_v1",
+  "source_immutable_archive": "/data1/ken/pcori_dev/onc-causal-inference-swarm-lab/docs/swarm/round9/sealed_eval/adv_r9_sealed_m4",
+  "suite": "adv_r9_sealed",
+  "text_controls_count": 192,
+  "text_controls_oracle_authenticated": true,
+  "v35_base_verified": 208,
+  "verified_utc": "2026-12-27T23:07:35.014471+00:00"
+}

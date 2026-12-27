@@ -1,0 +1,818 @@
+[r9-sealed] Starting adv_r9_sealed head=26c2d843 manifest=0d15c20691e0 jobs=432 text_ctrl_checks=208 workers=160
+  [  1/432] round9_unified__r9_sealed_f5_trap_tiny_n__d4__factual state=S1 1.6s (wall 6.6s)
+  [  2/432] round9_unified__r9_sealed_f5_trap_tiny_n__d2__factual state=S1 1.7s (wall 6.7s)
+  [  3/432] round9_unified__r9_sealed_f5_trap_tiny_n__d7__factual state=S1 1.8s (wall 7.1s)
+  [  4/432] round9_unified__r9_sealed_f5_trap_tiny_n__d3__factual state=S1 1.8s (wall 7.1s)
+  [  5/432] round9_unified__r9_sealed_f5_trap_tiny_n__d5__factual state=S1 1.5s (wall 7.1s)
+  [  6/432] round9_unified__r9_sealed_f5_trap_tiny_n__d1__factual state=S1 2.0s (wall 7.4s)
+  [  7/432] round9_unified__r9_sealed_f5_trap_tiny_n__d6__factual state=S1 1.9s (wall 7.4s)
+  [  8/432] round9_unified__r9_sealed_f5_trap_tiny_n__d0__factual state=S1 1.9s (wall 7.5s)
+  [  9/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d3__factual state=S1 144.6s (wall 150.6s)
+  [ 10/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d5__factual state=S1 145.4s (wall 152.0s)
+  [ 11/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d0__factual state=S2 297.7s (wall 304.7s)
+  [ 12/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d3__factual state=S2 297.9s (wall 305.3s)
+  [ 13/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d6__factual state=S2 300.4s (wall 308.1s)
+  [ 14/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d1__factual state=S2 301.3s (wall 309.0s)
+  [ 15/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d7__factual state=S2 306.6s (wall 314.6s)
+  [ 16/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d5__factual state=S1 318.7s (wall 325.2s)
+  [ 17/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d4__factual state=S2 319.5s (wall 327.5s)
+  [ 18/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d2__factual state=S2 320.4s (wall 328.3s)
+  [ 19/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d1__factual state=S1 325.1s (wall 332.3s)
+  [ 20/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d2__factual state=S1 328.8s (wall 335.8s)
+  [ 21/432] round9_unified__r9_sealed_f5_negctrl_highdim_rct__d5__factual state=S2 328.5s (wall 336.3s)
+  [ 22/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d4__factual state=S1 338.6s (wall 344.9s)
+  [ 23/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d7__factual state=S1 337.6s (wall 344.9s)
+  [ 24/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d6__factual state=S1 349.1s (wall 355.9s)
+  [ 25/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d3__factual state=S1 359.2s (wall 365.6s)
+  [ 26/432] round9_unified__r9_sealed_f5_trap_dense_p_gt_n__d0__factual state=S1 368.2s (wall 375.2s)
+  [ 27/432] round9_unified__r9_sealed_f6_wide_corr_bin__d4__factual state=S3 329.8s (wall 666.7s)
+  [ 28/432] round9_unified__r9_sealed_f6_wide_corr_bin__d1__factual state=S3 362.1s (wall 690.9s)
+  [ 29/432] round9_unified__r9_sealed_f6_wide_corr_bin__d6__factual state=S3 372.2s (wall 717.9s)
+  [ 30/432] round9_unified__r9_sealed_f6_wide_corr_bin__d0__factual state=S3 390.8s (wall 718.9s)
+  [ 31/432] round9_unified__r9_sealed_f6_wide_corr_bin__d5__factual state=S3 385.9s (wall 731.5s)
+  [ 32/432] round9_unified__r9_sealed_f6_wide_corr_bin__d3__factual state=S3 397.3s (wall 733.8s)
+  [ 33/432] round9_unified__r9_sealed_f6_wide_corr_bin__d7__factual state=S3 409.1s (wall 765.6s)
+  [ 34/432] round9_unified__r9_sealed_f6_wide_corr_bin__d2__factual state=S3 433.8s (wall 766.7s)
+  [ 35/432] round9_unified__r9_sealed_f6_wide_corr_cont__d0__factual state=S3 638.4s (wall 789.7s)
+  [ 36/432] round9_unified__r9_sealed_f6_wide_corr_cont__d1__factual state=S3 698.1s (wall 850.6s)
+  [ 37/432] round9_unified__r9_sealed_f6_wide_corr_cont__d3__factual state=S3 607.9s (wall 913.6s)
+  [ 38/432] round9_unified__r9_sealed_f6_wide_corr_cont__d7__factual state=S3 619.5s (wall 945.3s)
+  [ 39/432] round9_unified__r9_sealed_f6_wide_corr_cont__d4__factual state=S3 657.4s (wall 965.8s)
+  [ 40/432] round9_unified__r9_sealed_f6_wide_corr_cont__d6__factual state=S3 673.9s (wall 989.0s)
+  [ 41/432] round9_unified__r9_sealed_f6_wide_corr_cont__d5__factual state=S3 719.8s (wall 1029.4s)
+  [ 42/432] round9_unified__r9_sealed_f6_wide_corr_cont__d2__factual state=S3 732.8s (wall 1038.0s)
+  [ 43/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d7__factual state=S1 1072.6s (wall 1078.2s)
+  [ 44/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d0__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+  [ 45/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d3__factual state=S2 1081.2s (wall 1088.2s)
+  [ 46/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d1__factual state=S2 320.6s (wall 1091.4s)
+  [ 47/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d2__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+  [ 48/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d1__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+  [ 49/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d6__factual state=S3 1092.4s (wall 1097.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 50/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d6__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 51/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d5__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 52/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d0__factual state=S2 342.8s (wall 1112.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 53/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d3__factual state=S1 1113.0s (wall 1118.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 54/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d3__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 55/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d2__factual state=S2 355.4s (wall 1149.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 56/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d1__factual state=S1 1145.5s (wall 1151.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 57/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d4__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 58/432] round9_unified__r9_sealed_f5_negctrl_small_n_valid__d7__factual ERROR: ValueError: Missing required r9_pred_digest_v2 key: 'streams'
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 59/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d3__factual state=S1 344.1s (wall 1198.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 60/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d6__factual state=S1 1218.7s (wall 1224.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 61/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d3__factual state=S3 1228.3s (wall 1233.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 62/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d2__factual state=S3 1258.4s (wall 1263.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 63/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d4__factual state=S2 360.9s (wall 1278.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 64/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d6__factual state=S2 319.7s (wall 1289.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 65/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d5__factual state=S2 346.9s (wall 1296.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 66/432] round9_unified__r9_sealed_f5_negctrl_highdim_strong_iv__d7__factual state=S2 312.8s (wall 1306.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 67/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d1__factual state=S2 1338.3s (wall 1345.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 68/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d4__factual state=S2 1344.9s (wall 1351.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 69/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d5__factual state=S2 1353.0s (wall 1361.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 70/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d5__factual state=S2 1367.4s (wall 1374.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 71/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d5__factual state=S3 1374.9s (wall 1380.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 72/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d7__factual state=S3 1376.4s (wall 1382.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 73/432] round9_unified__r9_sealed_f5_pair_hte_powered__d7__factual state=S3 1386.1s (wall 1394.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 74/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d6__factual state=S2 1401.1s (wall 1408.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 75/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d2__factual state=S2 1407.4s (wall 1412.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 76/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d3__factual state=S2 1409.4s (wall 1414.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 77/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d5__factual state=S1 1413.0s (wall 1418.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 78/432] v35_base__r9_sealed_f1_skewed_bin__d0__factual state=S3 321.4s (wall 1419.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 79/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d4__factual state=S3 1415.3s (wall 1420.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 80/432] v35_base__r9_sealed_f1_skewed_bin__d1__factual state=S3 320.5s (wall 1426.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 81/432] round9_unified__r9_sealed_f1_skewed_bin__d4__factual state=S3 1425.0s (wall 1430.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 82/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d0__factual state=S2 1451.1s (wall 1457.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 83/432] round9_unified__r9_sealed_f1_skewed_bin__d5__factual state=S3 1454.4s (wall 1459.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 84/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d0__factual state=S2 1458.4s (wall 1464.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 85/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d1__factual state=S3 1461.5s (wall 1466.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 86/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d2__factual state=S3 1484.2s (wall 1489.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 87/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d1__factual state=S2 1494.7s (wall 1500.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 88/432] v35_base__r9_sealed_f1_skewed_bin__d4__factual state=S3 390.8s (wall 1509.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 89/432] v35_base__r9_sealed_f1_skewed_bin__d7__factual state=S3 361.0s (wall 1512.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 90/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d4__factual state=S1 1511.6s (wall 1517.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 91/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d5__factual state=S2 1514.7s (wall 1520.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 92/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d4__factual state=S2 1516.6s (wall 1522.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 93/432] round9_unified__r9_sealed_f1_skewed_bin__d3__factual state=S3 1521.6s (wall 1526.9s)
+  [ 94/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d3__factual state=S3 1522.1s (wall 1527.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 95/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d0__factual state=S1 1523.5s (wall 1529.1s)
+  [ 96/432] round9_unified__r9_sealed_f1_skewed_bin__d0__factual state=S3 1524.9s (wall 1530.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 97/432] round9_unified__r9_sealed_f1_skewed_bin__d7__factual state=S3 1534.0s (wall 1540.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 98/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d2__factual state=S2 1544.7s (wall 1551.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [ 99/432] round9_unified__r9_sealed_f5_trap_ess_collapse__d2__factual state=S1 1552.0s (wall 1557.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [100/432] v35_base__r9_sealed_f1_skewed_bin__d2__factual state=S3 454.9s (wall 1563.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [101/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d4__factual state=S3 333.5s (wall 1567.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [102/432] round9_unified__r9_sealed_f4_ric_note_lab_null_bin__d6__factual state=S2 1566.8s (wall 1572.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [103/432] round9_unified__r9_sealed_f5_pair_hte_powered__d4__factual state=S3 1600.1s (wall 1607.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [104/432] round9_unified__r9_sealed_f5_pair_hte_powered__d6__factual state=S3 1601.9s (wall 1609.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [105/432] round9_unified__r9_sealed_f1_skewed_bin__d1__factual state=S3 1606.9s (wall 1612.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [106/432] v35_base__r9_sealed_f1_skewed_bin__d3__factual state=S3 506.3s (wall 1619.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [107/432] v35_base__r9_sealed_f1_skewed_bin__d5__factual state=S3 493.7s (wall 1631.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [108/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d2__factual state=S3 1633.5s (wall 1641.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [109/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d6__factual state=S2 1643.8s (wall 1650.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [110/432] round9_unified__r9_sealed_f5_negctrl_supported_overlap__d7__factual state=S2 1643.8s (wall 1651.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [111/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d1__factual state=S2 1652.2s (wall 1658.7s)
+  [112/432] round9_unified__r9_sealed_f1_skewed_bin__d6__factual state=S3 1654.0s (wall 1659.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [113/432] round9_unified__r9_sealed_f5_pair_hte_powered__d0__factual state=S3 1657.0s (wall 1664.3s)
+  [114/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d5__factual state=S3 1658.8s (wall 1664.3s)
+  [115/432] round9_unified__r9_sealed_f1_skewed_bin__d2__factual state=S3 1658.7s (wall 1664.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [116/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d7__factual state=S2 1668.6s (wall 1677.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [117/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d0__factual state=S3 528.2s (wall 1683.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [118/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d6__factual state=S1 1678.0s (wall 1684.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [119/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d3__factual state=S2 1682.7s (wall 1689.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [120/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d7__factual state=S3 1690.5s (wall 1696.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [121/432] round9_unified__r9_sealed_f5_pair_hte_powered__d5__factual state=S3 1699.5s (wall 1707.4s)
+  [122/432] v35_base__r9_sealed_f1_skewed_bin__d6__factual state=S3 557.8s (wall 1707.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [123/432] v35_base__r9_sealed_f2_whole_mod_mnar__d7__factual state=S3 285.8s (wall 1712.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [124/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d7__factual state=S3 1720.8s (wall 1726.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [125/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d6__factual state=S3 1725.3s (wall 1730.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [126/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d1__factual state=S2 1725.7s (wall 1733.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [127/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d1__factual state=S3 564.2s (wall 1734.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [128/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d1__factual state=S3 1734.3s (wall 1739.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [129/432] round9_unified__r9_sealed_f5_pair_hte_powered__d1__factual state=S3 1734.6s (wall 1743.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [130/432] v35_base__r9_sealed_f5_trap_tiny_n__d0__factual state=S2 5.7s (wall 1749.6s)
+  [131/432] v35_base__r9_sealed_f5_trap_tiny_n__d1__factual state=S2 4.8s (wall 1754.5s)
+  [132/432] v35_base__r9_sealed_f5_trap_tiny_n__d2__factual state=S1 0.8s (wall 1755.5s)
+  [133/432] v35_base__r9_sealed_f5_trap_tiny_n__d3__factual state=S2 3.6s (wall 1759.2s)
+  [134/432] v35_base__r9_sealed_f5_trap_tiny_n__d4__factual state=S1 0.6s (wall 1759.9s)
+  [135/432] v35_base__r9_sealed_f5_trap_tiny_n__d5__factual state=S1 0.6s (wall 1760.6s)
+  [136/432] v35_base__r9_sealed_f5_trap_tiny_n__d6__factual state=S2 3.6s (wall 1764.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [137/432] v35_base__r9_sealed_f5_trap_tiny_n__d7__factual state=S1 0.5s (wall 1764.9s)
+  [138/432] round9_unified__r9_sealed_f2_whole_mod_mnar__d0__factual state=S3 1759.8s (wall 1765.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [139/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d6__factual state=S2 1760.8s (wall 1767.8s)
+  [140/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d0__factual state=S3 1762.2s (wall 1767.9s)
+  [141/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d4__factual state=S2 1760.6s (wall 1768.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [142/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d3__factual state=S3 550.9s (wall 1775.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [143/432] v35_base__r9_sealed_f2_whole_mod_mnar__d1__factual state=S3 376.5s (wall 1784.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [144/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d2__factual state=S3 592.7s (wall 1792.0s)
+  [145/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d3__factual state=S2 1788.4s (wall 1793.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [146/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d0__factual state=S2 1801.8s (wall 1809.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [147/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d5__factual state=S2 1805.9s (wall 1812.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [148/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d5__factual state=S3 558.4s (wall 1822.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [149/432] v35_base__r9_sealed_f2_whole_mod_mnar__d3__factual state=S3 414.8s (wall 1830.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [150/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d6__factual state=S3 561.3s (wall 1840.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [151/432] v35_base__r9_sealed_f1_hetero_heavy_cont__d7__factual state=S3 554.1s (wall 1844.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [152/432] v35_base__r9_sealed_f2_whole_mod_mnar__d6__factual state=S3 425.0s (wall 1846.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [153/432] v35_base__r9_sealed_f2_whole_mod_mnar__d0__factual state=S3 454.7s (wall 1849.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [154/432] v35_base__r9_sealed_f2_whole_mod_mnar__d5__factual state=S3 434.9s (wall 1854.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [155/432] round9_unified__r9_sealed_f5_pair_hte_powered__d3__factual state=S3 1848.9s (wall 1856.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [156/432] round9_unified__r9_sealed_f5_pair_hte_underpowered__d3__factual state=S3 1850.1s (wall 1858.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [157/432] v35_base__r9_sealed_f2_whole_mod_mnar__d2__factual state=S3 446.9s (wall 1860.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [158/432] v35_base__r9_sealed_f2_whole_mod_mnar__d4__factual state=S3 443.6s (wall 1862.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [159/432] v35_base__r9_sealed_f1_crossing_rmst__d0__factual state=S3 582.5s (wall 1879.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [160/432] v35_base__r9_sealed_f1_crossing_rmst__d1__factual state=S3 574.8s (wall 1881.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [161/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d2__factual state=S2 118.3s (wall 1888.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [162/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d2__factual state=S3 1894.4s (wall 1900.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [163/432] v35_base__r9_sealed_f1_crossing_rmst__d3__factual state=S3 553.8s (wall 1906.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [164/432] v35_base__r9_sealed_f1_crossing_rmst__d6__factual state=S3 526.2s (wall 1906.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [165/432] round9_unified__r9_sealed_f3_numeric_notes__d2__factual state=S3 1913.6s (wall 1919.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [166/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d4__factual state=S2 153.7s (wall 1924.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [167/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d5__factual state=S2 1923.8s (wall 1930.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [168/432] v35_base__r9_sealed_f1_crossing_rmst__d2__factual state=S3 586.4s (wall 1932.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [169/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d1__factual state=S2 166.0s (wall 1933.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [170/432] v35_base__r9_sealed_f2_capture_shift_unseen__d1__factual state=S3 476.4s (wall 1934.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [171/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d5__factual state=S2 160.4s (wall 1938.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [172/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d7__factual state=S2 1932.7s (wall 1940.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [173/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d7__factual state=S1 1938.6s (wall 1945.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [174/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d3__factual state=S2 180.6s (wall 1950.6s)
+  [175/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d5__factual state=S2 299.5s (wall 1951.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [176/432] round9_unified__r9_sealed_f5_pair_hte_powered__d2__factual state=S3 1944.4s (wall 1952.1s)
+  [177/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d0__factual state=S2 185.2s (wall 1952.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [178/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d7__factual state=S2 159.3s (wall 1953.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [179/432] v35_base__r9_sealed_f2_capture_shift_unseen__d0__factual state=S2 523.9s (wall 1954.7s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [180/432] v35_base__r9_sealed_f5_trap_dense_p_gt_n__d6__factual state=S2 170.9s (wall 1958.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [181/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d1__factual state=S2 440.9s (wall 1959.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [182/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d5__factual state=S1 1965.0s (wall 1970.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [183/432] v35_base__r9_sealed_f1_crossing_rmst__d7__factual state=S3 589.4s (wall 1972.0s)
+  [184/432] v35_base__r9_sealed_f1_crossing_rmst__d5__factual state=S3 598.2s (wall 1972.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [185/432] v35_base__r9_sealed_f2_capture_shift_unseen__d6__factual state=S3 473.5s (wall 1974.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [186/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d2__factual state=S2 459.0s (wall 1980.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [187/432] v35_base__r9_sealed_f1_crossing_rmst__d4__factual state=S3 625.0s (wall 1987.0s)
+  [188/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d2__factual state=S2 355.6s (wall 1988.0s)
+  [189/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d0__factual state=S2 1982.5s (wall 1988.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [190/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d1__factual state=S1 1984.2s (wall 1990.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [191/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d3__factual state=S2 357.2s (wall 1999.2s)
+  [192/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d1__factual state=S2 381.2s (wall 2001.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [193/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d3__factual state=S1 2000.6s (wall 2006.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [194/432] round9_unified__r9_sealed_f1_hetero_heavy_cont__d4__factual state=S3 2002.3s (wall 2007.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [195/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d0__factual state=S2 495.9s (wall 2009.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [196/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d3__factual state=S2 490.0s (wall 2013.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [197/432] v35_base__r9_sealed_f2_capture_shift_unseen__d2__factual state=S3 557.8s (wall 2018.1s)
+  [198/432] v35_base__r9_sealed_f2_capture_shift_unseen__d3__factual state=S2 553.9s (wall 2018.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [199/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d4__factual state=S2 2015.0s (wall 2022.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [200/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d0__factual state=S2 410.2s (wall 2023.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [201/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d4__factual state=S2 498.7s (wall 2026.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [202/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d6__factual state=S2 368.1s (wall 2027.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [203/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d4__factual state=S2 377.1s (wall 2028.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [204/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d7__factual state=S3 498.8s (wall 2029.9s)
+  [205/432] v35_base__r9_sealed_f4_ric_note_lab_null_bin__d7__factual state=S2 370.7s (wall 2030.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [206/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d6__factual state=S2 504.4s (wall 2034.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [207/432] v35_base__r9_sealed_f2_capture_shift_unseen__d4__factual state=S3 573.7s (wall 2040.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [208/432] v35_base__r9_sealed_f2_capture_shift_unseen__d7__factual state=S3 535.0s (wall 2045.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [209/432] v35_base__r9_sealed_f2_capture_shift_unseen__d5__factual state=S3 557.7s (wall 2047.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [210/432] v35_base__r9_sealed_f3_rare_enc_partial_sys__d5__factual state=S2 531.0s (wall 2059.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [211/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d0__factual state=S1 2061.8s (wall 2067.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [212/432] round9_unified__r9_sealed_f5_negctrl_sparse_positivity__d0__factual state=S3 2077.8s (wall 2084.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [213/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d7__factual state=S2 2084.2s (wall 2089.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [214/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d4__factual state=S2 2087.4s (wall 2092.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [215/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d0__factual state=S2 2096.0s (wall 2102.1s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [216/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d4__factual state=S1 2096.9s (wall 2103.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [217/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d1__factual state=S2 123.4s (wall 2106.0s)
+  [218/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d0__factual state=S3 446.0s (wall 2110.8s)
+  [219/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d6__factual state=S2 2105.6s (wall 2111.0s)
+  [220/432] round9_unified__r9_sealed_f3_numeric_notes__d4__factual state=S3 2106.1s (wall 2112.4s)
+  [221/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d2__factual state=S2 400.9s (wall 2113.8s)
+  [222/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d3__factual state=S3 447.5s (wall 2125.2s)
+  [223/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d0__factual state=S2 151.0s (wall 2127.3s)
+  [224/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d1__factual state=S3 469.0s (wall 2133.9s)
+  [225/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d4__factual state=S3 451.7s (wall 2135.6s)
+  [226/432] v35_base__r9_sealed_f5_trap_ess_collapse__d3__factual state=S1 313.5s (wall 2136.8s)
+  [227/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d4__factual state=S2 155.6s (wall 2145.9s)
+  [228/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d5__factual state=S3 461.4s (wall 2146.1s)
+  [229/432] v35_base__r9_sealed_f5_trap_ess_collapse__d4__factual state=S1 316.7s (wall 2147.1s)
+  [230/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d1__factual state=S2 2142.1s (wall 2147.9s)
+  [231/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d3__factual state=S2 161.6s (wall 2149.8s)
+  [232/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d5__factual state=S2 157.5s (wall 2150.2s)
+  [233/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d2__factual state=S2 161.3s (wall 2150.5s)
+  [234/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d6__factual state=S2 149.8s (wall 2151.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [235/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d6__factual state=S3 478.1s (wall 2168.3s)
+  [236/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d2__factual state=S3 503.3s (wall 2168.3s)
+  [237/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d5__factual state=S2 305.6s (wall 2169.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [238/432] v35_base__r9_sealed_f5_negctrl_highdim_rct__d7__factual state=S2 168.0s (wall 2171.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [239/432] round9_unified__r9_sealed_f5_trap_multiwin_positivity__d2__factual state=S1 2166.5s (wall 2173.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [240/432] v35_base__r9_sealed_f5_trap_ess_collapse__d6__factual state=S1 334.3s (wall 2179.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [241/432] v35_base__r9_sealed_f4_ric_enc_text_null_cont__d7__factual state=S3 483.3s (wall 2179.9s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [242/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d1__factual state=S3 328.4s (wall 2184.2s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [243/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d4__factual state=S2 335.7s (wall 2196.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [244/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d4__factual state=S2 478.1s (wall 2209.0s)
+  [245/432] v35_base__r9_sealed_f5_trap_ess_collapse__d1__factual state=S1 399.4s (wall 2209.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [246/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d6__factual state=S2 337.3s (wall 2217.3s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [247/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d3__factual state=S2 374.8s (wall 2234.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [248/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d0__factual state=S2 526.9s (wall 2234.8s)
+  [249/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d7__factual state=S2 354.6s (wall 2236.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [250/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d2__factual state=S2 380.4s (wall 2237.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [251/432] v35_base__r9_sealed_f5_trap_ess_collapse__d0__factual state=S1 447.7s (wall 2241.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [252/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d2__factual state=S2 14.3s (wall 2256.0s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [253/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d0__factual state=S2 23.1s (wall 2259.8s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [254/432] v35_base__r9_sealed_f5_trap_multiwin_positivity__d0__factual state=S2 412.3s (wall 2262.5s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [255/432] v35_base__r9_sealed_f5_trap_ess_collapse__d2__factual state=S1 451.6s (wall 2264.4s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [256/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d1__factual state=S2 28.7s (wall 2266.6s)
+/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py:1373: UserWarning: Encounter data supplied with the default encounter_mode. Set encounter_mode='sequence' to use the visits, or 'off' to ignore them explicitly.
+  pred = est.fit_predict(study, seed=seed)
+  [257/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d7__factual state=S2 527.0s (wall 2266.9s)
+  [258/432] v35_base__r9_sealed_f5_trap_ess_collapse__d5__factual state=S1 428.0s (wall 2269.2s)
+  [259/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d1__factual state=S2 315.0s (wall 2269.4s)
+  [260/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d5__factual state=S2 16.7s (wall 2279.3s)
+  [261/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d6__factual state=S2 15.2s (wall 2279.7s)
+  [262/432] v35_base__r9_sealed_f5_trap_ess_collapse__d7__factual state=S1 434.8s (wall 2281.2s)
+  [263/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d3__factual state=S2 25.5s (wall 2281.6s)
+  [264/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d4__factual state=S2 29.4s (wall 2289.3s)
+  [265/432] round9_unified__r9_sealed_f4_ric_enc_text_null_cont__d2__factual state=S2 2286.3s (wall 2292.4s)
+  [266/432] v35_base__r9_sealed_f5_negctrl_small_n_valid__d7__factual state=S2 34.2s (wall 2300.9s)
+  [267/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d4__factual state=S2 350.3s (wall 2310.6s)
+  [268/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d0__factual state=S2 361.3s (wall 2314.7s)
+  [269/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d1__factual state=S2 417.1s (wall 2318.5s)
+  [270/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d2__factual state=S2 119.0s (wall 2319.3s)
+  [271/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d3__factual state=S2 605.0s (wall 2331.5s)
+  [272/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d3__factual state=S2 120.8s (wall 2333.4s)
+  [273/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d3__factual state=S2 375.0s (wall 2334.0s)
+  [274/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d2__factual state=S3 381.4s (wall 2337.0s)
+  [275/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d7__factual state=S2 371.1s (wall 2344.9s)
+  [276/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d1__factual state=S2 636.9s (wall 2345.0s)
+  [277/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d5__factual state=S3 613.1s (wall 2347.3s)
+  [278/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d5__factual state=S2 378.0s (wall 2349.8s)
+  [279/432] v35_base__r9_sealed_f6_wide_corr_bin__d1__factual state=S3 214.4s (wall 2351.6s)
+  [280/432] v35_base__r9_sealed_f6_wide_corr_bin__d3__factual state=S3 205.3s (wall 2351.9s)
+  [281/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d1__factual state=S2 164.0s (wall 2352.4s)
+  [282/432] v35_base__r9_sealed_f5_negctrl_sparse_positivity__d6__factual state=S2 383.5s (wall 2356.6s)
+  [283/432] v35_base__r9_sealed_f4_ric_multimodal_null_rmst__d6__factual state=S2 632.3s (wall 2367.4s)
+  [284/432] v35_base__r9_sealed_f6_wide_corr_cont__d1__factual state=S3 256.4s (wall 2367.7s)
+  [285/432] v35_base__r9_sealed_f6_wide_corr_cont__d2__factual state=S3 256.4s (wall 2367.9s)
+  [286/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d0__factual state=S2 187.0s (wall 2370.9s)
+  [287/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d5__factual state=S2 168.2s (wall 2385.6s)
+  [288/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d4__factual state=S2 187.1s (wall 2396.9s)
+  [289/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d6__factual state=S2 175.0s (wall 2409.1s)
+  [290/432] v35_base__r9_sealed_f6_wide_corr_bin__d0__factual state=S3 275.5s (wall 2411.7s)
+  [291/432] v35_base__r9_sealed_f5_negctrl_highdim_strong_iv__d7__factual state=S2 176.5s (wall 2414.9s)
+  [292/432] v35_base__r9_sealed_f5_pair_hte_powered__d7__factual state=S3 315.7s (wall 2419.0s)
+  [293/432] v35_base__r9_sealed_f6_wide_corr_bin__d7__factual state=S3 273.8s (wall 2424.5s)
+  [294/432] v35_base__r9_sealed_f6_wide_corr_bin__d2__factual state=S3 278.4s (wall 2424.9s)
+  [295/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d7__factual state=S2 2420.1s (wall 2425.7s)
+  [296/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d4__factual state=S2 407.5s (wall 2426.1s)
+  [297/432] v35_base__r9_sealed_f6_wide_corr_bin__d5__factual state=S3 277.8s (wall 2426.2s)
+  [298/432] v35_base__r9_sealed_f6_wide_corr_cont__d3__factual state=S3 314.8s (wall 2427.7s)
+  [299/432] v35_base__r9_sealed_f5_pair_hte_powered__d6__factual state=S3 327.0s (wall 2429.5s)
+  [300/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d0__factual state=S2 541.8s (wall 2430.7s)
+  [301/432] v35_base__r9_sealed_f6_wide_corr_bin__d6__factual state=S3 281.1s (wall 2431.5s)
+  [302/432] v35_base__r9_sealed_f6_wide_corr_bin__d4__factual state=S3 284.4s (wall 2432.0s)
+  [303/432] v35_base__r9_sealed_f6_wide_corr_cont__d4__factual state=S3 318.7s (wall 2433.0s)
+  [304/432] v35_base__r9_sealed_f6_wide_corr_cont__d0__factual state=S3 328.5s (wall 2435.0s)
+  [305/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d5__factual state=S2 418.8s (wall 2437.6s)
+  [306/432] v35_base__r9_sealed_f6_wide_corr_cont__d7__factual state=S3 304.0s (wall 2438.3s)
+  [307/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d3__factual state=S2 424.3s (wall 2438.4s)
+  [308/432] v35_base__r9_sealed_f6_wide_corr_cont__d6__factual state=S3 310.5s (wall 2438.4s)
+  [309/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d7__factual state=S2 507.8s (wall 2441.0s)
+  [310/432] v35_base__r9_sealed_f6_wide_corr_cont__d5__factual state=S3 315.9s (wall 2441.5s)
+  [311/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d6__factual state=S2 419.2s (wall 2441.8s)
+  [312/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d2__factual state=S2 537.0s (wall 2443.8s)
+  [313/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d0__factual state=S2 439.7s (wall 2447.0s)
+  [314/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d1__factual state=S2 439.5s (wall 2447.5s)
+  [315/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d6__factual state=S2 516.8s (wall 2448.1s)
+  [316/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d5__factual state=S2 524.9s (wall 2450.0s)
+  [317/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d3__factual state=S2 544.5s (wall 2452.0s)
+  [318/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d5__factual state=S2 421.4s (wall 2456.5s)
+  [319/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d3__factual state=S2 429.0s (wall 2459.4s)
+  [320/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d4__factual state=S2 515.6s (wall 2461.3s)
+  [321/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d7__factual state=S2 441.0s (wall 2464.6s)
+  [322/432] v35_base__r9_sealed_f5_negctrl_supported_overlap__d2__factual state=S2 456.4s (wall 2466.4s)
+  [323/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d7__factual state=S2 514.6s (wall 2467.4s)
+  [324/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d2__factual state=S2 530.0s (wall 2469.2s)
+  [325/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d3__factual state=S2 530.5s (wall 2471.3s)
+  [326/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d1__factual state=S2 444.3s (wall 2472.1s)
+  [327/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d0__factual state=S2 448.3s (wall 2475.4s)
+  [328/432] v35_base__r9_sealed_f5_trap_rmst_followup_wall__d4__factual state=S2 560.2s (wall 2480.7s)
+  [329/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d6__factual state=S2 533.2s (wall 2484.9s)
+  [330/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d1__factual state=S2 550.5s (wall 2485.8s)
+  [331/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d2__factual state=S2 457.1s (wall 2485.8s)
+  [332/432] v35_base__r9_sealed_f5_pair_hte_powered__d1__factual state=S3 440.8s (wall 2500.8s)
+  [333/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d5__factual state=S2 551.7s (wall 2503.1s)
+  [334/432] round9_unified__r9_sealed_f3_numeric_notes__d5__factual state=S3 2498.7s (wall 2505.0s)
+  [335/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d6__factual state=S2 464.1s (wall 2505.5s)
+  [336/432] v35_base__r9_sealed_f5_negctrl_sparse_rmst__d0__factual state=S2 571.7s (wall 2505.9s)
+  [337/432] v35_base__r9_sealed_f5_pair_hte_powered__d0__factual state=S3 459.7s (wall 2507.8s)
+  [338/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d7__factual state=S2 464.5s (wall 2510.1s)
+  [339/432] v35_base__r9_sealed_f5_pair_hte_powered__d3__factual state=S3 443.3s (wall 2528.7s)
+  [340/432] v35_base__r9_sealed_f5_pair_hte_powered__d4__factual state=S3 445.0s (wall 2535.1s)
+  [341/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d5__factual state=S3 2532.6s (wall 2538.3s)
+  [342/432] v35_base__r9_sealed_f5_pair_hte_powered__d2__factual state=S3 470.7s (wall 2538.7s)
+  [343/432] v35_base__r9_sealed_f5_pair_hte_underpowered__d4__factual state=S2 508.5s (wall 2539.0s)
+  [344/432] round9_unified__r9_sealed_f3_numeric_notes__d7__factual state=S3 2533.1s (wall 2539.0s)
+  [345/432] v35_base__r9_sealed_f5_pair_hte_powered__d5__factual state=S3 474.0s (wall 2567.3s)
+  [346/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d4__factual state=S3 2564.6s (wall 2569.9s)
+  [347/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d1__factual state=S3 2578.3s (wall 2583.5s)
+  [348/432] round9_unified__r9_sealed_f1_crossing_rmst__d7__factual state=S3 2581.2s (wall 2586.3s)
+  [349/432] round9_unified__r9_sealed_f3_numeric_notes__d0__factual state=S3 2580.9s (wall 2586.9s)
+  [350/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d2__factual state=S3 2591.9s (wall 2597.5s)
+  [351/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d1__factual state=S2 2595.4s (wall 2601.1s)
+  [352/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d4__factual state=S2 2606.3s (wall 2611.6s)
+  [353/432] v35_base__r9_sealed_f3_numeric_notes__d1__factual state=S2 1066.2s (wall 2619.0s)
+  [354/432] round9_unified__r9_sealed_f3_numeric_notes__d3__factual state=S3 2619.9s (wall 2626.3s)
+  [355/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d6__factual state=S3 2621.3s (wall 2626.6s)
+  [356/432] v35_base__r9_sealed_f3_numeric_notes__d6__factual state=S2 1019.0s (wall 2628.1s)
+  [357/432] v35_base__r9_sealed_f3_numeric_notes__d3__factual state=S2 1065.4s (wall 2629.9s)
+  [358/432] v35_base__r9_sealed_f3_numeric_notes__d0__factual state=S2 1091.1s (wall 2632.9s)
+  [359/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d2__factual state=S3 2629.6s (wall 2635.1s)
+  [360/432] round9_unified__r9_sealed_f1_crossing_rmst__d4__factual state=S3 2632.3s (wall 2637.7s)
+  [361/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d0__factual state=S2 2634.3s (wall 2641.0s)
+  [362/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d7__factual state=S2 2636.9s (wall 2642.2s)
+  [363/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d5__factual state=S3 2641.6s (wall 2646.6s)
+  [364/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d6__factual state=S2 2643.8s (wall 2649.3s)
+  [365/432] v35_base__r9_sealed_f3_numeric_notes__d5__factual state=S2 1077.1s (wall 2651.1s)
+  [366/432] round9_unified__r9_sealed_f2_capture_shift_unseen__d3__factual state=S3 2654.4s (wall 2660.0s)
+  [367/432] round9_unified__r9_sealed_f4_ric_multimodal_null_rmst__d3__factual state=S2 2661.9s (wall 2667.7s)
+  [368/432] round9_unified__r9_sealed_f3_numeric_notes__d1__factual state=S3 2661.8s (wall 2667.9s)
+  [369/432] v35_base__r9_sealed_f3_numeric_notes__d4__factual state=S2 1100.1s (wall 2668.2s)
+  [370/432] v35_base__r9_sealed_f3_numeric_notes__d2__factual state=S2 1113.7s (wall 2672.5s)
+  [371/432] round9_unified__r9_sealed_f1_crossing_rmst__d6__factual state=S3 2669.7s (wall 2674.8s)
+  [372/432] round9_unified__r9_sealed_f1_crossing_rmst__d2__factual state=S3 2687.2s (wall 2692.9s)
+  [373/432] round9_unified__r9_sealed_f1_crossing_rmst__d1__factual state=S3 2693.2s (wall 2698.4s)
+  [374/432] round9_unified__r9_sealed_f3_numeric_notes__d6__factual state=S3 2711.9s (wall 2718.0s)
+  [375/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d1__factual state=S2 2735.4s (wall 2741.5s)
+  [376/432] v35_base__r9_sealed_f3_numeric_notes__d7__factual state=S2 1148.7s (wall 2759.3s)
+  [377/432] round9_unified__r9_sealed_f1_crossing_rmst__d0__factual state=S3 2776.1s (wall 2781.2s)
+  [378/432] round9_unified__r9_sealed_f1_crossing_rmst__d5__factual state=S3 2783.5s (wall 2788.4s)
+  [379/432] round9_unified__r9_sealed_f1_crossing_rmst__d3__factual state=S3 2796.8s (wall 2802.2s)
+  [380/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d4__factual state=S2 2810.3s (wall 2816.5s)
+  [381/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d2__factual state=S2 2853.6s (wall 2859.4s)
+  [382/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d6__factual state=S2 2874.8s (wall 2881.4s)
+  [383/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d6__factual state=S2 2927.1s (wall 2933.6s)
+  [384/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d7__factual state=S2 2940.8s (wall 2947.1s)
+  [385/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d1__factual state=S2 2960.3s (wall 2966.5s)
+  [386/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d4__factual state=S2 2977.3s (wall 2983.4s)
+  [387/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d0__factual state=S2 2995.4s (wall 3001.5s)
+  [388/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d3__factual state=S2 2998.8s (wall 3005.2s)
+  [389/432] round9_unified__r9_sealed_f5_trap_rmst_followup_wall__d0__factual state=S2 3024.5s (wall 3029.7s)
+  [390/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d7__factual state=S2 3055.5s (wall 3062.0s)
+  [391/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d5__factual state=S2 3068.3s (wall 3074.4s)
+  [392/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d1__factual state=S3 2717.3s (wall 3094.0s)
+  [393/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d2__factual state=S3 3088.7s (wall 3094.8s)
+  [394/432] round9_unified__r9_sealed_f5_negctrl_sparse_rmst__d2__factual state=S2 3111.0s (wall 3116.6s)
+  [395/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d4__factual state=S3 2441.3s (wall 3160.6s)
+  [396/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d1__factual state=S3 3163.7s (wall 3170.0s)
+  [397/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d0__factual state=S3 2820.8s (wall 3187.8s)
+  [398/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d6__factual state=S3 2465.8s (wall 3198.9s)
+  [399/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d2__factual state=S3 2537.8s (wall 3205.7s)
+  [400/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d0__factual state=S3 3213.2s (wall 3219.4s)
+  [401/432] round9_unified__r9_sealed_f3_numeric_notes__d2__numeric_digit_blind state=S2 993.0s (wall 3274.7s)
+  [402/432] round9_unified__r9_sealed_f3_numeric_notes__d5__numeric_digit_blind state=S2 962.6s (wall 3274.9s)
+  [403/432] round9_unified__r9_sealed_f3_numeric_notes__d0__numeric_digit_blind state=S2 1009.2s (wall 3277.2s)
+  [404/432] round9_unified__r9_sealed_f3_numeric_notes__d3__numeric_digit_blind state=S2 1007.7s (wall 3291.2s)
+  [405/432] round9_unified__r9_sealed_f3_numeric_notes__d4__numeric_digit_blind state=S2 999.3s (wall 3293.5s)
+  [406/432] round9_unified__r9_sealed_f3_numeric_notes__d1__numeric_digit_blind state=S2 1034.3s (wall 3305.5s)
+  [407/432] round9_unified__r9_sealed_f3_numeric_notes__d7__numeric_digit_blind state=S2 974.6s (wall 3308.0s)
+  [408/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d3__factual state=S3 2634.6s (wall 3326.7s)
+  [409/432] round9_unified__r9_sealed_f3_numeric_notes__d6__numeric_digit_blind state=S2 1011.4s (wall 3330.9s)
+  [410/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d6__factual state=S3 3347.1s (wall 3353.1s)
+  [411/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d5__factual state=S3 3360.6s (wall 3366.7s)
+  [412/432] v35_base__r9_sealed_f6_wide_corr_rmst__d5__factual state=S3 1198.2s (wall 3371.0s)
+  [413/432] v35_base__r9_sealed_f6_wide_corr_rmst__d4__factual state=S3 1217.4s (wall 3387.9s)
+  [414/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d4__factual state=S3 3392.3s (wall 3397.8s)
+  [415/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d3__factual state=S3 3392.8s (wall 3398.4s)
+  [416/432] v35_base__r9_sealed_f6_wide_corr_rmst__d6__factual state=S3 1227.1s (wall 3401.7s)
+  [417/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d5__factual state=S3 2691.3s (wall 3411.7s)
+  [418/432] v35_base__r9_sealed_f6_wide_corr_rmst__d2__factual state=S3 1243.1s (wall 3412.8s)
+  [419/432] v35_base__r9_sealed_f6_wide_corr_rmst__d3__factual state=S3 1254.3s (wall 3424.0s)
+  [420/432] v35_base__r9_sealed_f6_wide_corr_rmst__d0__factual state=S3 1275.0s (wall 3427.0s)
+  [421/432] round9_unified__r9_sealed_f3_rare_enc_partial_sys__d7__factual state=S3 3441.9s (wall 3447.2s)
+  [422/432] v35_base__r9_sealed_f6_wide_corr_rmst__d1__factual state=S3 1306.5s (wall 3459.2s)
+  [423/432] v35_base__r9_sealed_f6_wide_corr_rmst__d7__factual state=S3 1281.2s (wall 3460.8s)
+  [424/432] round9_unified__r9_sealed_f6_wide_corr_rmst__d7__factual state=S3 2850.3s (wall 3585.5s)
+  [425/432] round9_unified__r9_sealed_f3_numeric_notes__d0__numeric_value_rand state=S2 1402.5s (wall 3672.6s)
+  [426/432] round9_unified__r9_sealed_f3_numeric_notes__d2__numeric_value_rand state=S2 1417.4s (wall 3700.4s)
+  [427/432] round9_unified__r9_sealed_f3_numeric_notes__d5__numeric_value_rand state=S2 1396.8s (wall 3712.7s)
+  [428/432] round9_unified__r9_sealed_f3_numeric_notes__d3__numeric_value_rand state=S2 1424.6s (wall 3716.0s)
+  [429/432] round9_unified__r9_sealed_f3_numeric_notes__d1__numeric_value_rand state=S2 1455.9s (wall 3737.2s)
+  [430/432] round9_unified__r9_sealed_f3_numeric_notes__d4__numeric_value_rand state=S2 1453.4s (wall 3756.3s)
+  [431/432] round9_unified__r9_sealed_f3_numeric_notes__d7__numeric_value_rand state=S3 1429.9s (wall 3764.4s)
+  [432/432] round9_unified__r9_sealed_f3_numeric_notes__d6__numeric_value_rand state=S2 1478.8s (wall 3799.2s)
+Traceback (most recent call last):
+  File "/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py", line 3976, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py", line 3963, in main
+    rep = run_r9_sealed_evaluation(
+        args.output_dir,
+    ...<4 lines>...
+        run_gate6_probes=bool(args.run_gate6_probes),
+    )
+  File "/home/klkehl/r9_sealed_repo/scripts/swarm/run_r9_sealed_eval.py", line 3764, in run_r9_sealed_evaluation
+    raise RuntimeError(
+        f"adv_r9_sealed finished with {n_errors} job error(s); refusing authoritative verification"
+    )
+RuntimeError: adv_r9_sealed finished with 8 job error(s); refusing authoritative verification

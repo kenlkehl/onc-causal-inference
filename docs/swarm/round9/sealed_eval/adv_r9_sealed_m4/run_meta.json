@@ -1,0 +1,39 @@
+{
+  "blind_sealed_status": "ACTIVE",
+  "calendar_wall_time_sec": 5952.13,
+  "code_provenance": {
+    "adv_r9_sealed_generator_sha256": "1295175314edaf5711c3d44efefb3b4a0964738a830cb5202cc7d7b3f2e8a783",
+    "adv_r9_sealed_manifest_sha256": "0d15c20691e0d56e4a416db00718beb5f859f2798d28c98b64e2cd3bec56d4e6",
+    "clinical_encoder_provenance": {
+      "model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "tokenizer_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+      "weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
+    },
+    "estimator_tree_matches_frozen": true,
+    "frozen_estimator_commit": "de812e63c16080665e4b991f292b1c42bdcb970b",
+    "git_diff_sha256": "clean",
+    "git_dirty": false,
+    "git_head": "26c2d8437231af92ce5bf84ca20bee6c65cbed05",
+    "git_modified_count": 0,
+    "suite": "adv_r9_sealed",
+    "untracked_files": [],
+    "untracked_files_count": 0,
+    "untracked_files_sha256": "none",
+    "worktree_content_sha256": "73cb88c3f065bbd080093324f8c684619a222ca8e0ca724d42ff3850377671c4"
+  },
+  "emission_commitments_sha256": "2e38303c3840f8b3f148280fc897a1e9072ec5e5f52130034785961fa11d4983",
+  "gate6_probes_sha256": "4d9e56deef08d4672ae96c15ebe3fbad748ae2b52691ffc55cc9896e035ac143",
+  "n_draws": 8,
+  "n_errors": 8,
+  "n_jobs_committed": 424,
+  "n_jobs_expected": 432,
+  "n_laws": 26,
+  "n_resumed": 0,
+  "run_end_utc": "2026-12-27T21:44:32.342760+00:00",
+  "run_start_utc": "2026-12-27T20:05:20.212741+00:00",
+  "schema_version": "r9_sealed_eval_v1",
+  "seed": 0,
+  "suite": "adv_r9_sealed",
+  "sum_job_wall_time_sec": 442246.63,
+  "workers": 160
+}

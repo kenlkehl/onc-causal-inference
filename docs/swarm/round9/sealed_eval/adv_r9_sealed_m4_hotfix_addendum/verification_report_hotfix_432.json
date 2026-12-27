@@ -1,0 +1,94 @@
+{
+  "canonical_production_roster_verified": true,
+  "commit_counts": {
+    "26c2d8437231af92ce5bf84ca20bee6c65cbed05": 424,
+    "a60fe84f71a66e5581fe03088a47fbcee301eba6": 8
+  },
+  "exact_roster_verified": true,
+  "frozen_estimator_commit": "de812e63c16080665e4b991f292b1c42bdcb970b",
+  "full_scorecard_verified": true,
+  "gate6_n_passed": 9,
+  "gate6_n_total": 9,
+  "gate6_passed": true,
+  "gate6_passed_flag": true,
+  "gate_summary": {
+    "gate1": {
+      "failed_checks": [
+        "f4_per_law_bias",
+        "f4_pooled_rms",
+        "f4_ci_coverage"
+      ],
+      "passed": false
+    },
+    "gate2": {
+      "failed_checks": [
+        "pehe_rel_gain",
+        "cate_cond_slope"
+      ],
+      "passed": false
+    },
+    "gate3": {
+      "failed_checks": [
+        "hard_coherence_and_domain_100pct",
+        "bin_ece",
+        "bin_marginal_bias",
+        "cont_bias",
+        "rmst_slope_and_0_degen"
+      ],
+      "passed": false
+    },
+    "gate4": {
+      "failed_checks": [
+        "exact_zero_false_ate_abstention",
+        "overall_trap_reason_recall",
+        "per_trap_reason_recall_all_pass",
+        "regime_a_no_stratified_bound",
+        "wall_hard_per_draw_100pct",
+        "wall_mean_sharpness_pass",
+        "query_support_wall_unsup_recall"
+      ],
+      "passed": false
+    },
+    "gate5": {
+      "failed_checks": [
+        "f3_ate_gain",
+        "f3_numeric_digit_blind_arm",
+        "f3_numeric_digit_blind_pehe",
+        "f3_numeric_value_rand_arm",
+        "f3_numeric_value_rand_pehe"
+      ],
+      "passed": false
+    }
+  },
+  "hotfix_commit": "a60fe84f71a66e5581fe03088a47fbcee301eba6",
+  "hotfix_diff_scope": "+1/-0 line write-only metadata key 'streams' in oci/swarm_pipeline/round3_components.py:4648",
+  "n_errors": 0,
+  "npz_artifacts_verified": 432,
+  "oracle_rescore_verified": true,
+  "original_frozen_commit": "26c2d8437231af92ce5bf84ca20bee6c65cbed05",
+  "pinned_sha256s": {
+    "emission_commitments_432_two_commit_jsonl": "27c72c7981a0f8da54f829c064098bbc7d57fb9f1c5bc3a144e2e107e9dd0a88",
+    "frozen_text_controls_json": "51ce6d3b88e6ea509bdde0f770bc2d3e58261370d460adef656033de32e0daa6",
+    "gate6_probes_json": "4d9e56deef08d4672ae96c15ebe3fbad748ae2b52691ffc55cc9896e035ac143",
+    "hotfix_8draws_emission_commitments_jsonl": "d93bb8a96a4c2cf7e8a80d78aabd437518fe85dac75764f2b3434b6b92951a38",
+    "hotfix_8draws_run_meta_json": "ef5605f29a19786d4b8e51eecc8834815aaca9831a00c4940559f05c3ad596e5",
+    "immutable_frozen_424_emission_commitments_jsonl": "2e38303c3840f8b3f148280fc897a1e9072ec5e5f52130034785961fa11d4983",
+    "immutable_frozen_one_shot_execution_claim_json": "2e00f4343b0b58e85953689ad38c2919738455d14468dd85872da8b17284c258",
+    "immutable_frozen_run_meta_json": "b99f88b34f654efb5d1000398a1ab68049f258cc192bc357509485c3de7bf113",
+    "per_law_d8_strict.csv": "1a20176e85635fa5dc0fe78e5360ed4fea24e739ca5fc69372efaa2ed2f2b41f",
+    "scorecard_d8_strict.json": "b3b82aa92b746ff9e301259069aa70823b4aa56b903b84b1d10a4754fee9d8f2",
+    "scorecard_d8_strict.md": "5f4d0417af345228b770129391296cd678a3218c0d378a3be701d394312ed6d2"
+  },
+  "r9_full_arg_validated": 224,
+  "r9_strict_v3_verified": 224,
+  "schema_version": "r9_sealed_verification_hotfix_432_v1",
+  "single_commit_authoritative_sealed_verified": false,
+  "suite": "adv_r9_sealed",
+  "text_controls_count": 192,
+  "text_controls_oracle_authenticated": true,
+  "text_controls_tokenizer_json_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+  "two_commit_hotfix_addendum": true,
+  "user_option_b_authorized_ref": "board #1210 (2026-12-27 17:45 EST) + honesty-r9 #1213/#1215",
+  "v35_base_verified": 208,
+  "verified_utc": "2026-12-27T23:10:11.191336+00:00"
+}

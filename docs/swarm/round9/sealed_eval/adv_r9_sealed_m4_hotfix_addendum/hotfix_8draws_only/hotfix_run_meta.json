@@ -1,0 +1,39 @@
+{
+  "calendar_wall_time_sec": 39.21,
+  "claim_id": "a153299238284bb8b8b803412ca9f911_hotfix_8draws_a60fe84f",
+  "code_provenance": {
+    "adv_r9_sealed_generator_sha256": "1295175314edaf5711c3d44efefb3b4a0964738a830cb5202cc7d7b3f2e8a783",
+    "adv_r9_sealed_manifest_sha256": "0d15c20691e0d56e4a416db00718beb5f859f2798d28c98b64e2cd3bec56d4e6",
+    "clinical_encoder_provenance": {
+      "model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "tokenizer_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+      "weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
+    },
+    "estimator_tree_matches_frozen": false,
+    "frozen_estimator_commit": "de812e63c16080665e4b991f292b1c42bdcb970b",
+    "git_diff_sha256": "clean",
+    "git_dirty": false,
+    "git_head": "a60fe84f71a66e5581fe03088a47fbcee301eba6",
+    "git_modified_count": 0,
+    "suite": "adv_r9_sealed",
+    "untracked_files": [],
+    "untracked_files_count": 0,
+    "untracked_files_sha256": "none",
+    "worktree_content_sha256": "dc0b7e03fc65f8813323adcd7b4e0df60a17e10cb8f8b5e17714d417f4213469"
+  },
+  "frozen_estimator_baseline_commit": "de812e63c16080665e4b991f292b1c42bdcb970b",
+  "hotfix_commit": "a60fe84f71a66e5581fe03088a47fbcee301eba6",
+  "hotfix_emission_commitments_sha256": "d93bb8a96a4c2cf7e8a80d78aabd437518fe85dac75764f2b3434b6b92951a38",
+  "hotfix_scope": "1-line write-only metadata key 'streams' in round3_components.py:4648 (USER Option B #1210)",
+  "n_errors": 0,
+  "n_jobs_committed": 8,
+  "n_jobs_expected": 8,
+  "original_frozen_commit": "26c2d8437231af92ce5bf84ca20bee6c65cbed05",
+  "run_end_utc": "2026-12-27T22:55:10.570185+00:00",
+  "run_start_utc": "2026-12-27T22:54:31.358943+00:00",
+  "schema_version": "r9_sealed_hotfix_addendum_v1",
+  "single_commit_authoritative_sealed_verified": false,
+  "suite": "adv_r9_sealed",
+  "sum_job_wall_time_sec": 208.75,
+  "two_commit_hotfix_addendum": true
+}
