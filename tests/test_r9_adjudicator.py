@@ -775,44 +775,129 @@ def test_dev_vs_d8_strict_threshold_boundaries() -> None:
 # ---------------------------------------------------------------------------
 
 
+_TEST_G6_COMMIT = "5892b115" + "0" * 32
+
+
 def _build_frozen_9_gate6_probes(*, all_pass: bool = True) -> list[ProbeResult]:
-    """Build a schema-complete 9-probe frozen Gate 6 roster matching run_r9_strict_invariance_probes."""
+    """Build a schema-complete, numerically valid 9-probe frozen Gate 6 roster matching run_r9_strict_invariance_probes."""
+    per_seed = [
+        {
+            "seed": ref["seed"],
+            "study_seed": ref["study_seed"],
+            "pehe_clean": 0.27,
+            "pehe_noisy": 0.33,
+            "flat_pehe": ref["flat_pehe"],
+            "eif_se_n": ref["eif_se_n"],
+            "ate_err_clean": 0.05,
+            "ate_err_noisy": 0.06,
+        }
+        for ref in adj.FROZEN_R9_PROBE6_REFERENCE_PER_SEED
+    ]
+    mean_flat = float(np.mean([r["flat_pehe"] for r in per_seed]))
+    mean_eif = float(np.mean([r["eif_se_n"] for r in per_seed]))
+    swap_err = 0.0 if all_pass else 0.05  # > tol=1e-3 when all_pass=False
     details_by_name: dict[str, dict[str, Any]] = {
-        "treatment_swap_equivariance": {"by_outcome": {"binary": 0.0}, "max_norm_err": 0.0, "tol": 1e-6},
+        "treatment_swap_equivariance": {
+            "by_outcome": {"binary": swap_err, "continuous": 0.0},
+            "max_norm_err": swap_err,
+            "tol": 1e-3,
+        },
         "continuous_affine_equivariance": {
-            "by_transform": {"neg": 0.0},
-            "components": {"ate": 0.0},
+            "by_transform": {
+                "pos": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+                "neg": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+            },
+            "components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
             "include_negative": True,
             "max_norm_err": 0.0,
-            "tol": 1e-6,
+            "tol": 2e-3,
         },
-        "column_permutation_and_coding_invariance": {"components": {"ate": 0.0}, "max_err": 0.0, "tol": 1e-4},
-        "query_batch_independence": {"components": {"ate": 0.0}, "max_err": 0.0, "tol": 0.0},
+        "column_permutation_and_coding_invariance": {
+            "components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0},
+            "max_err": 0.0,
+            "tol": 2e-3,
+        },
+        "query_batch_independence": {
+            "components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0},
+            "max_err": 0.0,
+            "tol": 0.0,
+        },
         "confounded_null_and_prognostic_pair_falsification": {
-            "conf_null_pos": {"ate": 0.0},
-            "conf_null_rev": {"ate": 0.0},
-            "prog_pair_null": {"opened": False},
-            "rct_null": {"opened": False},
+            "rct_null": {
+                "ate": 0.01,
+                "eif_se_n": 0.03,
+                "ate_limit": max(3.2 * 0.03, 0.065),
+                "false_het_sd": 0.0,
+                "passed": True,
+            },
+            "conf_null_pos": {
+                "ate": -0.01,
+                "eif_se_n": 0.03,
+                "ate_limit": max(3.2 * 0.03, 0.065),
+                "false_het_sd": 0.0,
+                "passed": True,
+            },
+            "conf_null_rev": {
+                "ate": -0.01,
+                "eif_se_n": 0.03,
+                "ate_limit": max(3.2 * 0.03, 0.065),
+                "false_het_sd": 0.0,
+                "passed": True,
+            },
+            "prog_pair_null": {
+                "ate": 0.0,
+                "eif_se_n": 0.03,
+                "ate_limit": max(3.2 * 0.03, 0.065),
+                "false_het_sd": 0.0,
+                "passed": True,
+            },
+            "conf_reversal_gap": 0.0,
         },
         "text_note_order_and_boilerplate_invariance": {
-            "boilerplate_shift": 0.0,
+            "boilerplate_shift": 0.001,
             "note_order_max_err": 0.0,
-            "tol": 1e-6,
+            "tol": 0.05,
         },
-        "small_n_stability": {"binary": {"abstained": True}, "continuous": {"abstained": True}},
+        "small_n_stability": {
+            "binary": {"ate_err": 0.02, "eif_se_n": 0.07, "coh": 0.0, "passed": True},
+            "continuous": {"ate_err": 0.10, "eif_se_n": 0.17, "coh": 0.0, "passed": True},
+        },
         "rmst_swap_and_horizon_equivariance": {
             "horizon_scale_norm_err": 0.0,
             "swap_norm_err": 0.0,
-            "tol": 1e-6,
+            "tol": 2e-3,
         },
         "high_dim_noise_do_no_harm_multiseed": {
+            "strict_probe_seed": 0,
+            "baseline_id": adj.FROZEN_R9_PROBE6_BASELINE_ID,
             "baseline_git_head": adj.FROZEN_R9_PROBE6_BASELINE_GIT_HEAD,
             "baseline_sha256": adj.FROZEN_R9_PROBE6_BASELINE_SHA256,
-            "mean_pehe_clean": 0.28,
-            "mean_pehe_noisy": 0.33,
-            "mean_flat_pehe": 0.54,
+            "baseline_mean_pehe_clean": adj.FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_CLEAN,
+            "baseline_mean_pehe_noisy": adj.FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_NOISY,
+            "p_noise_added": 200,
+            "vary_study_seed": True,
+            "seeds": [0, 1, 2, 3, 4],
             "n_seeds": 5,
-            "per_seed": [{"seed": s, "pehe_clean": 0.28, "pehe_noisy": 0.33} for s in range(5)],
+            "per_seed": per_seed,
+            "mean_pehe_clean": 0.27,
+            "mean_pehe_noisy": 0.33,
+            "mean_flat_pehe": mean_flat,
+            "mean_ate_err_clean": 0.05,
+            "mean_ate_err_noisy": 0.06,
+            "mean_eif_se_n": mean_eif,
+            "all_ate_clean_ok": True,
+            "all_ate_noisy_ok": True,
+            "mean_ate_clean_ok": True,
+            "mean_ate_noisy_ok": True,
+            "all_ate_ok": True,
+            "all_clean_nonflat_080": True,
+            "mean_clean_nonflat_054_passed": True,
+            "mean_clean_beats_base_passed": True,
+            "all_noisy_nonflat_078": True,
+            "mean_noisy_nonflat_068_passed": True,
+            "mean_noisy_beats_base_078_passed": True,
+            "n_seeds_noisy_le_068_flat": 5,
+            "seeds_noisy_068_ge3_passed": True,
         },
     }
     probes: list[ProbeResult] = []
@@ -833,11 +918,14 @@ def test_m2_adj_2_run_gate6_probes_uses_report_passed(monkeypatch: pytest.Monkey
     monkeypatch.setattr(ac, "get_frozen_v35_base_probe6_baseline", lambda: {"baseline_id": "mock"})
     monkeypatch.setattr(ac, "run_r9_strict_invariance_probes", lambda est, *, baseline_probe6: fake_report)
 
-    out = adj._run_gate6_probes("round9_unified", {})
+    out = adj._run_gate6_probes("round9_unified", {}, commit_sha=_TEST_G6_COMMIT)
     assert out["passed"] is True
     assert out["n_passed"] == 9
     assert out["n_total"] == 9
     assert out["roster_verified"] is True
+    assert out["evidence_verified"] is True
+    assert out["commit_sha"] == _TEST_G6_COMMIT
+    assert out["variant"] == "round9_unified"
     assert out["summary"]["passed"] is True
 
 
@@ -968,13 +1056,14 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
     laws, cand, base = _build_all_passing_suite(n_draws=4)
 
     # 1. Both ProbeSuiteReport.summary_dict() map format AND list format normalize identically
-    #    for the exact frozen 9-probe mandatory Gate 6 roster!
+    #    for the exact frozen 9-probe mandatory Gate 6 roster with raw provenance!
     rep = ProbeSuiteReport(
         passed=True,
         probes=_build_frozen_9_gate6_probes(all_pass=True),
     )
+    g6_raw = dict(rep.summary_dict(), commit_sha=_TEST_G6_COMMIT, variant="round9_unified")
     g6_summary_path = tmp_path / "gate6_summary.json"
-    g6_summary_path.write_text(json.dumps(rep.summary_dict()), encoding="utf-8")
+    g6_summary_path.write_text(json.dumps(g6_raw), encoding="utf-8")
 
     out_dir = tmp_path / "sweep_out"
     (out_dir / "jobs").mkdir(parents=True)
@@ -1071,28 +1160,93 @@ def test_gate6_json_cli_populates_scorecard_and_fails_closed(
     with pytest.raises(ValueError, match="must have mandatory=True"):
         adj._normalize_gate6_report({"passed": True, "probes": bad_mand})
 
-    # 4. P1-03C: Reject tampered Probe 6 baseline SHA-256, missing detail keys, and mismatched commit_sha!
+    # 4. P1-03C + P1-03D: Reject tampered Probe 6 baseline SHA-256, missing detail keys,
+    #    mismatched commit_sha, error 999, Probe 6 baseline 999 / null rows / false accuracy,
+    #    and missing raw commit_sha/variant (ZERO silent backfill)!
     bad_p6 = [dict(p, details=dict(p["details"])) for p in full_list]
     bad_p6[-1]["details"]["baseline_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="baseline_sha256 mismatch"):
-        adj._normalize_gate6_report({"passed": True, "probes": bad_p6})
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_p6, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
 
     bad_det = [dict(p, details=dict(p["details"])) for p in full_list]
     bad_det[0]["details"] = {"only_bogus": 1}
     with pytest.raises(ValueError, match="missing required evidence keys"):
-        adj._normalize_gate6_report({"passed": True, "probes": bad_det})
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_det, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
 
     with pytest.raises(ValueError, match="commit_sha mismatch"):
         adj._normalize_gate6_report(
-            {"passed": True, "probes": full_list, "commit_sha": "a" * 40},
+            {"passed": True, "probes": full_list, "commit_sha": "a" * 40, "variant": "round9_unified"},
             expected_commit_sha="b" * 40,
         )
 
+    # P1-03D Counterexample 1: Probe error 999 with unchanged passing Boolean -> REJECT!
+    bad_err999 = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_err999[0]["details"]["by_outcome"]["binary"] = 999.0
+    bad_err999[0]["details"]["max_norm_err"] = 999.0
+    with pytest.raises(ValueError, match="contradicts recomputed numerical evidence"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_err999, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # P1-03D Counterexample 2a: Probe 6 baseline numerical value 999 -> REJECT!
+    bad_b999 = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_b999[-1]["details"]["baseline_mean_pehe_noisy"] = 999.0
+    with pytest.raises(ValueError, match="baseline_mean_pehe_noisy"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_b999, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # P1-03D Counterexample 2b: Probe 6 five null evidence rows -> REJECT!
+    bad_null5 = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_null5[-1]["details"]["per_seed"] = [None] * 5
+    with pytest.raises(ValueError, match="must be a mapping"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_null5, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # P1-03D Counterexample 2c: Probe 6 false aggregate accuracy condition -> REJECT!
+    bad_acc = [dict(p, details=json.loads(json.dumps(p["details"]))) for p in full_list]
+    bad_acc[-1]["details"]["mean_noisy_beats_base_078_passed"] = False
+    with pytest.raises(ValueError, match="contradicts recomputed evidence"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": bad_acc, "commit_sha": _TEST_G6_COMMIT, "variant": "round9_unified"}
+        )
+
+    # P1-03D Counterexample 3: Missing raw commit_sha or variant even with expected identity supplied -> REJECT!
+    with pytest.raises(ValueError, match="missing valid raw 40-hex 'commit_sha'"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": full_list, "variant": "round9_unified"},
+            expected_commit_sha=_TEST_G6_COMMIT,
+            expected_variant="round9_unified",
+        )
+    with pytest.raises(ValueError, match="missing valid raw 'variant'"):
+        adj._normalize_gate6_report(
+            {"passed": True, "probes": full_list, "commit_sha": _TEST_G6_COMMIT},
+            expected_commit_sha=_TEST_G6_COMMIT,
+            expected_variant="round9_unified",
+        )
+
     # 5. Fail closed when top-level 'passed' contradicts a failed mandatory probe.
-    bad_pass = [dict(p) for p in full_list]
-    bad_pass[0]["passed"] = False
+    bad_pass = [
+        {"name": p.name, "passed": p.passed, "mandatory": True, "details": dict(p.details)}
+        for p in _build_frozen_9_gate6_probes(all_pass=False)
+    ]
     bad_g6_path = tmp_path / "gate6_tampered.json"
-    bad_g6_path.write_text(json.dumps({"passed": True, "probes": bad_pass}), encoding="utf-8")
+    bad_g6_path.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "probes": bad_pass,
+                "commit_sha": _TEST_G6_COMMIT,
+                "variant": "round9_unified",
+            }
+        ),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="disagrees with mandatory probes"):
         adj._load_gate6_json(bad_g6_path)
 
@@ -1147,6 +1301,34 @@ def test_binary_logit_calibration_newton_kkt_polish_recovers_lbfgsb_abnormal(
     cal_nan = adj.binary_logit_calibration(bad, mu_star)
     assert cal_nan["degenerate"] is True
     assert math.isnan(cal_nan["slope"])
+
+    # P1-05D: Failed CITL KKT check (citl_ok=False -> NaN CITL) MUST also set degenerate=True!
+    real_min = adj.minimize
+    call_state = {"idx": 0}
+    orig_isfinite = math.isfinite
+
+    def _citl_break_minimize(fn, x0, **kw):
+        call_state["idx"] += 1
+        if call_state["idx"] == 1:
+            return real_min(fn, x0, **kw)
+
+        class _Bad1D:
+            success = False
+            x = np.array([50.0], dtype=np.float64)
+
+        return _Bad1D()
+
+    def _block_1d_newton(val: float) -> bool:
+        if call_state["idx"] >= 2:
+            return False
+        return orig_isfinite(val)
+
+    monkeypatch.setattr(adj, "minimize", _citl_break_minimize)
+    monkeypatch.setattr(adj.math, "isfinite", _block_1d_newton)
+    cal_bad_citl = adj.binary_logit_calibration(mu_hat, mu_star)
+    assert orig_isfinite(cal_bad_citl["slope"])
+    assert math.isnan(cal_bad_citl["citl"])
+    assert cal_bad_citl["degenerate"] is True
 
 
 def test_dev_sweep_script_zero_forbidden_references() -> None:

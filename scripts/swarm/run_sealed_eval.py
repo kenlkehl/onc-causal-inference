@@ -2123,22 +2123,45 @@ def merge_sealed_shards(
                 )
             is_r9_npz = _is_r9_extra(pred_npz.extra)
             if is_r9_npz:
-                has_v3_hint = bool(
-                    ("prediction_digest_v3" in r)
-                    or ("prediction_digest_v3" in art)
-                    or ("prediction_digest_v3" in meta_npz)
-                    or (meta_npz.get("prediction_digest_version") == "v3")
+                # P2-03D: Require explicit, valid, non-contradictory prediction_digest_version in NPZ metadata!
+                declared_dver = meta_npz.get("prediction_digest_version")
+                if not isinstance(declared_dver, str) or declared_dver not in ("v2", "v3"):
+                    raise ValueError(
+                        f"Missing or invalid NPZ digest_meta_json.prediction_digest_version={declared_dver!r} "
+                        f"for R9 artifact {rk_art} (must be exact 'v2' or 'v3')"
+                    )
+                has_v3_present = any(
+                    ("prediction_digest_v3" in d and d["prediction_digest_v3"] is not None)
+                    for d in (r, art, meta_npz)
                 )
-                has_v2_only_hint = (not has_v3_hint) and bool(
-                    ("prediction_digest_v2" in r)
-                    or ("prediction_digest_v2" in art)
-                    or ("prediction_digest_v2" in meta_npz)
-                    or (meta_npz.get("prediction_digest_version") == "v2")
-                )
-                sha_ver = "v2" if has_v2_only_hint else "v3"
+                if declared_dver == "v2":
+                    if has_v3_present:
+                        raise ValueError(
+                            f"Contradictory NPZ prediction_digest_version='v2' while prediction_digest_v3 "
+                            f"is present for {rk_art}"
+                        )
+                    v2_meta = meta_npz.get("prediction_digest_v2")
+                    if not isinstance(v2_meta, str) or not _HEX64_RE.match(v2_meta):
+                        raise ValueError(
+                            f"NPZ prediction_digest_version='v2' missing valid prediction_digest_v2 for {rk_art}"
+                        )
+                else:
+                    v3_meta = meta_npz.get("prediction_digest_v3")
+                    if not isinstance(v3_meta, str) or not _HEX64_RE.match(v3_meta):
+                        raise ValueError(
+                            f"NPZ prediction_digest_version='v3' missing valid prediction_digest_v3 for {rk_art}"
+                        )
                 recomputed_pred_sha = pred_npz.digest(
-                    meta_npz["study_id"], meta_npz["method"], version=sha_ver, strict=True
+                    meta_npz["study_id"], meta_npz["method"], version=declared_dver, strict=True
                 )
+                if declared_dver == "v3" and meta_npz["prediction_digest_v3"] != recomputed_pred_sha:
+                    raise ValueError(
+                        f"NPZ digest_meta_json.prediction_digest_v3 mismatch for {rk_art}"
+                    )
+                if declared_dver == "v2" and meta_npz["prediction_digest_v2"] != recomputed_pred_sha:
+                    raise ValueError(
+                        f"NPZ digest_meta_json.prediction_digest_v2 mismatch for {rk_art}"
+                    )
             else:
                 recomputed_pred_sha = pred_npz.digest(meta_npz["study_id"], meta_npz["method"])
             if recomputed_pred_sha != rec_sha:
@@ -2552,17 +2575,37 @@ def merge_sealed_shards(
                 if not ms_ok:
                     raise ValueError(f"ACTIVE mil_weight_summary mismatch for {rk_art}: {ms_msg}")
 
-                # P0-04C: Fail-closed version-separated R9 digest verification (strict v2 vs strict v3; ZERO cross-version confusion!)
+                # P0-04C + P2-03D: Fail-closed version-separated R9 digest verification strictly consistent with NPZ declaration!
                 req_v2 = bool(act_spec_loop.get("require_pred_digest_v2", False)) if act_spec_loop else False
                 req_v3 = bool(act_spec_loop.get("require_pred_digest_v3", False)) if act_spec_loop else False
                 is_r9_pred = _is_r9_extra(pred_npz.extra)
-                check_v3 = bool(req_v3 or ("prediction_digest_v3" in r) or ("prediction_digest_v3" in art))
+                declared_dver_act = meta_npz.get("prediction_digest_version") if is_r9_pred else None
+                if is_r9_pred:
+                    if not isinstance(declared_dver_act, str) or declared_dver_act not in ("v2", "v3"):
+                        raise ValueError(
+                            f"ACTIVE R9 artifact has missing or invalid prediction_digest_version={declared_dver_act!r} for {rk_art}"
+                        )
+                    if req_v3 and declared_dver_act != "v3":
+                        raise ValueError(
+                            f"ACTIVE suite requires prediction_digest_version='v3' for {rk_art}, got {declared_dver_act!r}"
+                        )
+                check_v3 = bool(
+                    req_v3
+                    or (declared_dver_act == "v3")
+                    or ("prediction_digest_v3" in r)
+                    or ("prediction_digest_v3" in art)
+                )
                 check_v2 = bool(
                     req_v2
+                    or (declared_dver_act == "v2")
                     or ("prediction_digest_v2" in r)
                     or ("prediction_digest_v2" in art)
                     or (is_r9_pred and not check_v3)
                 )
+                if is_r9_pred and declared_dver_act == "v2" and check_v3:
+                    raise ValueError(
+                        f"ACTIVE R9 artifact has contradictory prediction_digest_version='v2' with v3 digest present for {rk_art}"
+                    )
                 if check_v2 or check_v3:
                     dig_params = inspect.signature(pred_npz.digest).parameters
                     if "version" not in dig_params or "strict" not in dig_params:

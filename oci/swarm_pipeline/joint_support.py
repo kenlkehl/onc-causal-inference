@@ -925,11 +925,14 @@ def fit_fold_local_positivity_partitions_full(
         if X_man is not None and X_man.ndim == 2 and X_man.shape[1] > 0:
             X_tr_m = X_man[tr_idx]
             X_va_m = X_man[va_idx]
-            # Audit #2c P2-05C: Canonical training-partition deduplication (strictly D_{-k}-only!)
-            # collapses exact, affine-rescaled, and sign-flipped duplicate discrete predictors
-            # before 1D/2D cell screening & candidate budgeting so redundant representation
-            # neither blows the tied-class budget nor dilutes Bonferroni multiplicity.
-            dedup_groups: dict[bytes, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+            # Audit #2c P2-05C / Audit #2d P1-04D: Canonical training-partition deduplication
+            # (strictly D_{-k}-only!) collapses exact, affine-rescaled, sign-flipped, and
+            # arbitrarily relabeled duplicate discrete predictors before 1D/2D screening &
+            # budgeting. Each distinct partition gets a strictly coding-invariant (relabeling-
+            # and complement-invariant) training rarity profile computed solely from ct0/cv0 so
+            # adding complementary copies or complementing any subset of predictors NEVER cancels
+            # or alters the over-budget tied-class cluster summary.
+            dedup_groups: dict[bytes, list[tuple[np.ndarray, np.ndarray]]] = {}
             for j in range(X_tr_m.shape[1]):
                 col_t = X_tr_m[:, j]
                 fin_t = np.isfinite(col_t)
@@ -961,7 +964,7 @@ def fit_fold_local_positivity_partitions_full(
                         cid = lvl_map.get(float(norm_v[r_i]))
                         if cid is not None:
                             canon_v[r_i] = cid
-                    dedup_groups.setdefault(canon_t.tobytes(), []).append((canon_t, canon_v, norm_t, norm_v))
+                    dedup_groups.setdefault(canon_t.tobytes(), []).append((canon_t, canon_v))
 
             disc_cols: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
             for k_idx, k_bytes in enumerate(sorted(dedup_groups.keys())):
@@ -969,13 +972,37 @@ def fit_fold_local_positivity_partitions_full(
                 ct0 = grp_d[0][0]
                 cv0 = grp_d[0][1].copy()
                 if len(grp_d) > 1:
-                    # Permutation-invariant consensus on validation rows (identical for all exact/affine copies)
-                    for _, cv_other, _, _ in grp_d[1:]:
+                    # Permutation-invariant consensus on validation rows (identical for all exact/affine/complement copies)
+                    for _, cv_other in grp_d[1:]:
                         cv0 = np.where(cv0 == cv_other, cv0, np.int8(-1))
-                # Row-order-invariant normalized values averaged across identical-partition members
-                nt_mean = np.mean(np.stack([g[2] for g in grp_d], axis=0), axis=0)
-                nv_mean = np.mean(np.stack([g[3] for g in grp_d], axis=0), axis=0)
-                disc_cols.append((k_idx, ct0.astype(np.float64), cv0.astype(np.float64), nt_mean, nv_mean))
+                # Coding-, complement-, relabeling-, row-, and column-permutation-invariant training score
+                # derived strictly from ct0 frequencies on D_{-k} (Audit #2d P1-04D):
+                #   - Binary (L==2) with c_0 != c_1: minority indicator (1.0 rare level, 0.0 majority level)
+                #   - Binary tie (c_0 == c_1): neutral 0.5
+                #   - Multi-level (L>=3): training rarity 1.0 - freq(level)
+                fin_ct0 = ct0 >= 0
+                u_cids, cnt_cids = np.unique(ct0[fin_ct0], return_counts=True)
+                n_fin_c = float(np.sum(cnt_cids))
+                score_by_cid: dict[int, float] = {}
+                if u_cids.size == 2:
+                    if int(cnt_cids[0]) < int(cnt_cids[1]):
+                        score_by_cid[int(u_cids[0])] = 1.0
+                        score_by_cid[int(u_cids[1])] = 0.0
+                    elif int(cnt_cids[1]) < int(cnt_cids[0]):
+                        score_by_cid[int(u_cids[0])] = 0.0
+                        score_by_cid[int(u_cids[1])] = 1.0
+                    else:
+                        score_by_cid[int(u_cids[0])] = 0.5
+                        score_by_cid[int(u_cids[1])] = 0.5
+                else:
+                    for cid_u, cnt_u in zip(u_cids.tolist(), cnt_cids.tolist()):
+                        score_by_cid[int(cid_u)] = 1.0 - float(cnt_u) / max(n_fin_c, 1.0)
+                inv_t = np.full(ct0.shape[0], np.nan, dtype=np.float64)
+                inv_v = np.full(cv0.shape[0], np.nan, dtype=np.float64)
+                for cid_u, sc_u in score_by_cid.items():
+                    inv_t[ct0 == cid_u] = sc_u
+                    inv_v[cv0 == cid_u] = sc_u
+                disc_cols.append((k_idx, ct0.astype(np.float64), cv0.astype(np.float64), inv_t, inv_v))
 
             if disc_cols:
                 cands_1d: list[tuple[np.ndarray, np.ndarray]] = []

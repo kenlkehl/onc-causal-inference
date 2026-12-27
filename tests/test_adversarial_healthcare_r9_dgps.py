@@ -2760,12 +2760,20 @@ def test_anti_cheating_blocks_all_r9_law_ids_case_variants_and_all_sensitive_ora
         ("container_list_append", "tmp = []\ntmp.append(mu0_oof)\ntmp[0][:] = 0.0\n"),
         ("container_attr_alias", "box.x = mu0_oof\nbox.x[:] = 0.0\n"),
         ("starred_clip_out", "np.clip(mu0_oof, *(0.0, 0.0, mu0_oof))\n"),
+        # Audit #2d P2-01D: structural pattern capture, lambda/def-returned alias, stored bound mutator!
+        ("p2_01d_match_case_capture", "match mu0_oof:\n    case leak:\n        leak[:] = 0.0\n"),
+        ("p2_01d_match_tuple_capture", "match (mu0_oof,):\n    case (leak,):\n        leak *= 0.0\n"),
+        ("p2_01d_lambda_returned_alias", "f = lambda: mu0_oof\nf()[:] = 0.0\n"),
+        ("p2_01d_inline_lambda_alias", "(lambda: mu0_oof)()[:] = 0.0\n"),
+        ("p2_01d_nested_def_returned_alias", "def _g():\n    return mu0_oof\n_g()[:] = 0.0\n"),
+        ("p2_01d_stored_bound_mutator_fill", "m = mu0_oof.fill\nm(0.0)\n"),
+        ("p2_01d_stored_bound_mutator_setitem", "m = mu0_oof.__setitem__\nm(slice(None), 0.0)\n"),
     ):
         assert _stmts_mutate_or_escape_aliases(
             _ast.parse(snippet).body,
             frozenset({"mu0_oof", "mu1_oof", "mu0_qf", "mu1_qf"}),
             allowed_readonly_callees=_POST_LOOP_ARM_READONLY_CALLEES,
-        ), f"Standalone Layer-2 alias checker failed to catch P0-02C mutation {tag}!"
+        ), f"Standalone Layer-2 alias checker failed to catch P0-02C/P2-01D mutation {tag}!"
 
     # M1i/M1j P0-D02 (#857 M1h-AST-1/3, #860 M1h-AST-4..6, Astra #1h & #1i (ix)-(xii)): Real-source mutations on ALL
     # remaining scoped-exemption modules (`oci/__init__.py`, `featurizer.py`, `neural_text.py`, `round8_factual.py`, `tinyoncbert.py`)!

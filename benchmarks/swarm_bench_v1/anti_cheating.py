@@ -1026,12 +1026,16 @@ def _expr_aliases_names(expr: ast.AST, aliases: set[str]) -> bool:
         return _expr_aliases_names(expr.value, aliases)
     if isinstance(expr, ast.NamedExpr):
         return _expr_aliases_names(expr.value, aliases)
+    if isinstance(expr, ast.Lambda):
+        return _expr_aliases_names(expr.body, aliases)
     if isinstance(expr, ast.Call):
         if (
             isinstance(expr.func, ast.Attribute)
             and expr.func.attr in _ARRAY_VIEW_METHODS
             and _expr_aliases_names(expr.func.value, aliases)
         ):
+            return True
+        if not isinstance(expr.func, ast.Attribute) and _expr_aliases_names(expr.func, aliases):
             return True
         callee = _dotted_callee_name(expr.func)
         if callee in _NUMPY_VIEW_CALLEES:
@@ -1123,6 +1127,13 @@ def _stmts_mutate_or_escape_aliases(
                         if rnm is not None and rnm not in aliases:
                             aliases.add(rnm)
                             changed = True
+                elif isinstance(sub, ast.Match) and _expr_aliases_names(sub.subject, aliases):
+                    # Propagate structural pattern captures (`match mu0_oof: case leak: ...`, P2-01D)
+                    for mc in sub.cases:
+                        for nm in _collect_all_bound_names(mc.pattern):
+                            if nm not in aliases:
+                                aliases.add(nm)
+                                changed = True
                 elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                     # Propagate default-arg parameters bound from an alias (`def f(x=mu0_oof): ...`)
                     pos_args = list(sub.args.posonlyargs) + list(sub.args.args)
@@ -1136,6 +1147,17 @@ def _stmts_mutate_or_escape_aliases(
                         if kw_def is not None and _expr_aliases_names(kw_def, aliases) and kw_arg.arg not in aliases:
                             aliases.add(kw_arg.arg)
                             changed = True
+                    # Propagate nested helper function names that return an alias (`def f(): return mu0_oof`, P2-01D)
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if any(
+                            isinstance(ret, ast.Return)
+                            and ret.value is not None
+                            and _expr_aliases_names(ret.value, aliases)
+                            for ret in ast.walk(sub)
+                        ):
+                            if sub.name not in aliases:
+                                aliases.add(sub.name)
+                                changed = True
 
     for stmt in stmts:
         for sub in ast.walk(stmt):
@@ -1154,6 +1176,10 @@ def _stmts_mutate_or_escape_aliases(
                 if isinstance(sub.func, ast.Attribute) and _expr_aliases_names(sub.func.value, aliases):
                     if sub.func.attr not in allowed_readonly_methods:
                         return True
+                elif _expr_aliases_names(sub.func, aliases):
+                    # Reject calls to stored bound mutators (`m = mu0_oof.fill; m(0.0)`) or
+                    # lambdas/nested defs returning aliases (`f = lambda: mu0_oof; f()[:] = 0.0`, P2-01D)!
+                    return True
                 for kw in sub.keywords:
                     if kw.arg == "out" and _expr_aliases_names(kw.value, aliases):
                         return True

@@ -43,7 +43,9 @@ for _env_k, _env_v in (
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
+from dataclasses import dataclass
 import datetime as dt
+import fcntl
 import hashlib
 import inspect
 import json
@@ -105,9 +107,15 @@ EXPECTED_TOTAL_JOBS = 2 * EXPECTED_FACTUAL_PER_VARIANT + EXPECTED_NUMERIC_ABLATI
 
 EMISSION_COMMITMENT_SCHEMA_VERSION = "r9_emission_commitment_v1"
 SEALED_RUN_SCHEMA_VERSION = "r9_sealed_eval_v1"
-ONE_SHOT_CLAIM_SCHEMA_VERSION = "r9_sealed_one_shot_claim_v1"
+ONE_SHOT_CLAIM_SCHEMA_VERSION = "r9_sealed_one_shot_claim_v2"
 ONE_SHOT_CLAIM_FILENAME = "one_shot_execution_claim.json"
+# P0-02D: Fixed suite-specific durable claim registry OUTSIDE both caller-selected output_dir
+# and REPO_ROOT (so creating/updating the claim never dirties git status during recovery!).
+_ONE_SHOT_CLAIM_REGISTRY_DIR: Path = (
+    REPO_ROOT.resolve().parent / ".r9_sealed_one_shot_claims"
+)
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -185,6 +193,34 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    """Fsync a directory entry so atomic create/replace transitions are crash-durable."""
+    dir_fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _durable_atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> None:
+    """Crash-durable atomic JSON write: O_CREAT|O_EXCL temp + fsync(file) + os.replace + fsync(dir)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}"
+    body = _json_safe(payload) if sanitize else payload
+    raw = (json.dumps(body, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
+
+
 def _atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}"
@@ -193,6 +229,41 @@ def _atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> No
         json.dump(body, fh, indent=2, sort_keys=True, allow_nan=False)
         fh.write("\n")
     os.replace(tmp, path)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if not _is_strict_int(pid) or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_kernel_boot_id() -> str | None:
+    boot_p = Path("/proc/sys/kernel/random/boot_id")
+    try:
+        if boot_p.is_file():
+            val = boot_p.read_text(encoding="utf-8").strip()
+            return val or None
+    except OSError:
+        pass
+    return None
+
+
+def _parse_iso_utc(val: Any, *, label: str) -> dt.datetime:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Missing or non-string ISO timestamp {label}={val!r}")
+    try:
+        parsed = dt.datetime.fromisoformat(val.strip())
+    except ValueError as exc:
+        raise ValueError(f"Malformed ISO timestamp {label}={val!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp {label}={val!r} must include timezone offset")
+    return parsed
 
 
 def _utc_now_iso() -> str:
@@ -837,9 +908,19 @@ def make_emission_commitment(
     *,
     suite: str,
     provenance: Mapping[str, Any],
+    runtime_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Create one canonical emission-time cryptographic commitment entry."""
+    """Create one canonical emission-time cryptographic commitment entry (including runtime_sec)."""
     enc = provenance.get("clinical_encoder_provenance") or {}
+    rt_raw = art.get("runtime_sec") if runtime_sec is None else runtime_sec
+    if (
+        rt_raw is None
+        or isinstance(rt_raw, bool)
+        or not isinstance(rt_raw, (int, float))
+        or not math.isfinite(float(rt_raw))
+        or float(rt_raw) < 0.0
+    ):
+        raise ValueError(f"Invalid or missing commitment runtime_sec={rt_raw!r}")
     return {
         "schema_version": EMISSION_COMMITMENT_SCHEMA_VERSION,
         "suite": str(suite),
@@ -858,6 +939,7 @@ def make_emission_commitment(
         "bundle_sha256": str(art["bundle_sha256"]),
         "abstained": bool(art["abstained"]),
         "n_q": int(art["n_q"]),
+        "runtime_sec": float(rt_raw),
         "git_head": str(provenance["git_head"]),
         "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
         "manifest_sha256": str(provenance.get("adv_r9_sealed_manifest_sha256") or ""),
@@ -1154,6 +1236,16 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 and existing_comm.get("git_head") == provenance["git_head"]
                 and existing_comm.get("worktree_content_sha256")
                 == provenance["worktree_content_sha256"]
+                and isinstance(existing_comm.get("runtime_sec"), (int, float))
+                and not isinstance(existing_comm.get("runtime_sec"), bool)
+                and isinstance(existing_job.get("runtime_sec"), (int, float))
+                and not isinstance(existing_job.get("runtime_sec"), bool)
+                and math.isclose(
+                    float(existing_comm["runtime_sec"]),
+                    float(existing_job["runtime_sec"]),
+                    rel_tol=1e-9,
+                    abs_tol=1e-9,
+                )
                 and npz_p.is_file()
                 and _sha256_file(npz_p) == existing_comm["npz_file_sha256"]
             ):
@@ -1163,7 +1255,7 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                     "variant": variant,
                     "resumed": True,
                     "status": "ok",
-                    "runtime_sec": float(existing_job.get("runtime_sec", 0.0)),
+                    "runtime_sec": float(existing_comm["runtime_sec"]),
                     "state": existing_job.get("validation", {}).get("state"),
                     "abstained": existing_job.get("decision", {}).get("abstained"),
                     "commitment": existing_comm,
@@ -1209,7 +1301,9 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         record["prediction_artifact"] = art
         record["worktree_content_sha256"] = str(provenance["worktree_content_sha256"])
 
-        comm = make_emission_commitment(art, suite=SUITE_NAME, provenance=provenance)
+        comm = make_emission_commitment(
+            art, suite=SUITE_NAME, provenance=provenance, runtime_sec=float(elapsed)
+        )
         _atomic_write_json(job_path, record)
         _atomic_write_json(commit_path, comm, sanitize=False)
         return {
@@ -1340,6 +1434,8 @@ _ALL_DETERMINISTIC_JOB_KEYS: tuple[str, ...] = (
     "control_kind",
     "n_ctx",
     "n_q",
+    "has_ctx_notes",
+    "runtime_sec",
     "study_input_digest",
     "oracle",
     "validation",
@@ -1353,16 +1449,84 @@ _ALL_DETERMINISTIC_JOB_KEYS: tuple[str, ...] = (
 
 
 def _strip_nondeterministic_scorecard_fields(sc: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a deep copy of a scorecard excluding only timestamps & filesystem path strings."""
+    """Return a deep copy of a scorecard excluding ONLY timestamps & local filesystem path strings.
+
+    P0-01D: Preserves `gates.gate6` intact (never drops Gate 6 from authenticated reconciliation)!
+    """
     out = json.loads(json.dumps(sc, allow_nan=False))
     out.pop("generated_utc", None)
     if isinstance(out.get("candidate"), dict):
         out["candidate"].pop("dir", None)
     if isinstance(out.get("baseline"), dict):
         out["baseline"].pop("dir", None)
-    if isinstance(out.get("gates"), dict):
-        out["gates"].pop("gate6", None)
+    if isinstance(out.get("gates"), dict) and isinstance(out["gates"].get("gate6"), dict):
+        out["gates"]["gate6"].pop("source_path", None)
     return out
+
+
+def _strip_text_control_paths(tc: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip only local filesystem `tokenizer_source` path before comparing controls (preserving tokenizer_sha256!)."""
+    out = json.loads(json.dumps(tc, allow_nan=False))
+    ts = out.get("tokenizer_surface_controls")
+    if isinstance(ts, dict):
+        tp = ts.get("tokenizer_provenance")
+        if isinstance(tp, dict):
+            tp.pop("tokenizer_source", None)
+    return out
+
+
+def _suite_claim_paths(claim_root_override: Path | None = None) -> tuple[Path, Path]:
+    """Return fixed suite-specific `(claim_path, lock_path)` outside caller-selected output dirs & REPO_ROOT."""
+    root = (
+        Path(claim_root_override).resolve()
+        if claim_root_override is not None
+        else _ONE_SHOT_CLAIM_REGISTRY_DIR.resolve()
+    )
+    return root / f"{SUITE_NAME}.claim.json", root / f"{SUITE_NAME}.claim.lock"
+
+
+@dataclass
+class _OneShotClaimHandle:
+    """Exclusive OS-locked handle (`fcntl.flock`) to the suite-global one-shot execution claim."""
+
+    claim_path: Path
+    lock_path: Path
+    output_dir: Path
+    run_nonce: str
+    _lock_fd: int | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._lock_fd is not None
+
+    def release(self) -> None:
+        fd = self._lock_fd
+        self._lock_fd = None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def __enter__(self) -> _OneShotClaimHandle:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+def _is_path_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _acquire_one_shot_execution_claim(
@@ -1370,106 +1534,278 @@ def _acquire_one_shot_execution_claim(
     *,
     provenance: Mapping[str, Any],
     resume_interrupted_run: bool,
-) -> Path:
-    """P1-04C: Atomically claim exclusive one-shot execution before running any sealed job."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    claim_path = output_dir / ONE_SHOT_CLAIM_FILENAME
+    _claim_root_override: Path | None = None,
+) -> _OneShotClaimHandle:
+    """P0-02D: Acquire exclusive suite-global durable one-shot execution claim outside output_dir.
+
+    Guarantees:
+      1. Bound to a single fixed suite-specific path outside caller-selected `output_dir` and
+         outside `REPO_ROOT` (never exposed on CLI; `_claim_root_override` is Python-test-only).
+      2. Protected by non-blocking exclusive `fcntl.flock(LOCK_EX | LOCK_NB)` held across the
+         entire run, immediately rejecting concurrent execution or recovery while an owner is active.
+      3. Initial creation uses atomic `O_CREAT | O_EXCL` + `fsync(file)` + `fsync(parent_dir)`.
+      4. `--resume-interrupted-run` requires BOTH exclusive `flock`, exact `output_dir` + provenance
+         match, AND positive evidence of interruption (`status == 'interrupted'` OR dead prior PID
+         on same host OR changed kernel `boot_id`), and updates via crash-durable temp+fsync+replace+dir-fsync.
+    """
+    output_dir_res = Path(output_dir).resolve()
+    claim_path, lock_path = _suite_claim_paths(_claim_root_override)
+    claim_root = claim_path.parent
+    if _is_path_inside(claim_path, output_dir_res) or _is_path_inside(output_dir_res, claim_root):
+        raise RuntimeError(
+            f"Refusing execution: output_dir {output_dir_res} overlaps suite claim registry {claim_root}"
+        )
+
+    claim_root.mkdir(parents=True, exist_ok=True)
+    output_dir_res.mkdir(parents=True, exist_ok=True)
+
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(lock_fd)
+        raise RuntimeError(
+            f"Refusing execution: exclusive suite one-shot lock {lock_path} is currently held "
+            "by an active owner (concurrent acquisition or recovery is prohibited)."
+        ) from exc
+
     enc = provenance["clinical_encoder_provenance"]
     now_iso = _utc_now_iso()
+    cur_host = socket.gethostname()
+    cur_boot = _read_kernel_boot_id()
+    cur_pid = int(os.getpid())
 
-    if not resume_interrupted_run:
-        payload = {
-            "schema_version": ONE_SHOT_CLAIM_SCHEMA_VERSION,
-            "suite": SUITE_NAME,
-            "status": "in_progress",
-            "claimed_utc": now_iso,
-            "completed_utc": None,
-            "run_nonce": uuid.uuid4().hex,
-            "pid": int(os.getpid()),
-            "hostname": socket.gethostname(),
-            "recovery_count": 0,
-            "git_head": str(provenance["git_head"]),
-            "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
-            "frozen_estimator_commit": str(provenance["frozen_estimator_commit"]),
-            "manifest_sha256": str(provenance["adv_r9_sealed_manifest_sha256"]),
-            "generator_sha256": str(provenance["adv_r9_sealed_generator_sha256"]),
-            "encoder_weights_sha256": str(enc["weights_sha256"]),
-            "encoder_tokenizer_sha256": str(enc["tokenizer_sha256"]),
-            "emission_commitments_sha256": None,
-        }
-        raw_bytes = (
-            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        ).encode("utf-8")
-        try:
-            fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError as exc:
-            existing_status = "unknown"
+    try:
+        if not resume_interrupted_run:
+            run_nonce = uuid.uuid4().hex
+            payload = {
+                "schema_version": ONE_SHOT_CLAIM_SCHEMA_VERSION,
+                "suite": SUITE_NAME,
+                "status": "in_progress",
+                "output_dir": str(output_dir_res),
+                "claim_registry_path": str(claim_path),
+                "claimed_utc": now_iso,
+                "completed_utc": None,
+                "last_resumed_utc": None,
+                "interrupted_utc": None,
+                "interrupted_reason": None,
+                "run_nonce": run_nonce,
+                "pid": cur_pid,
+                "hostname": cur_host,
+                "boot_id": cur_boot,
+                "recovery_count": 0,
+                "recovery_history": [],
+                "git_head": str(provenance["git_head"]),
+                "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
+                "frozen_estimator_commit": str(provenance["frozen_estimator_commit"]),
+                "manifest_sha256": str(provenance["adv_r9_sealed_manifest_sha256"]),
+                "generator_sha256": str(provenance["adv_r9_sealed_generator_sha256"]),
+                "encoder_weights_sha256": str(enc["weights_sha256"]),
+                "encoder_tokenizer_sha256": str(enc["tokenizer_sha256"]),
+                "emission_commitments_sha256": None,
+            }
+            raw_bytes = (
+                json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            ).encode("utf-8")
             try:
-                existing_status = str(
-                    json.loads(claim_path.read_text(encoding="utf-8")).get("status")
-                )
-            except Exception:
-                pass
-            raise RuntimeError(
-                f"Refusing execution: durable one-shot claim already exists at {claim_path} "
-                f"(status={existing_status!r}). Use --resume-interrupted-run ONLY to recover "
-                "an interrupted in_progress run with bit-identical provenance."
-            ) from exc
-        try:
-            os.write(fd, raw_bytes)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return claim_path
-
-    # Delimited recovery path for interrupted runs ONLY
-    if not claim_path.is_file():
-        raise RuntimeError(
-            f"Refusing --resume-interrupted-run: no existing claim found at {claim_path}"
-        )
-    existing = json.loads(claim_path.read_text(encoding="utf-8"))
-    if not isinstance(existing, Mapping) or existing.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION:
-        raise RuntimeError(f"Corrupt one-shot claim at {claim_path}")
-    if existing.get("status") != "in_progress":
-        raise RuntimeError(
-            f"Refusing --resume-interrupted-run: one-shot claim status is {existing.get('status')!r} "
-            "(completed runs can NEVER be re-executed!)"
-        )
-    for k_chk, exp_v in (
-        ("suite", SUITE_NAME),
-        ("git_head", str(provenance["git_head"])),
-        ("worktree_content_sha256", str(provenance["worktree_content_sha256"])),
-        ("frozen_estimator_commit", str(provenance["frozen_estimator_commit"])),
-        ("manifest_sha256", str(provenance["adv_r9_sealed_manifest_sha256"])),
-        ("generator_sha256", str(provenance["adv_r9_sealed_generator_sha256"])),
-        ("encoder_weights_sha256", str(enc["weights_sha256"])),
-        ("encoder_tokenizer_sha256", str(enc["tokenizer_sha256"])),
-    ):
-        if str(existing.get(k_chk) or "") != exp_v:
-            raise RuntimeError(
-                f"Refusing --resume-interrupted-run: claim provenance mismatch on {k_chk}: "
-                f"claim={existing.get(k_chk)!r} vs current={exp_v!r}"
+                fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError as exc:
+                existing_status = "unknown"
+                existing_out = "unknown"
+                try:
+                    ex_doc = json.loads(claim_path.read_text(encoding="utf-8"))
+                    existing_status = str(ex_doc.get("status"))
+                    existing_out = str(ex_doc.get("output_dir"))
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"Refusing execution: durable one-shot claim already exists at {claim_path} "
+                    f"(status={existing_status!r}, output_dir={existing_out!r}). Use "
+                    "--resume-interrupted-run ONLY to recover an interrupted run in the original "
+                    "output directory with bit-identical provenance."
+                ) from exc
+            try:
+                view = memoryview(raw_bytes)
+                written = 0
+                while written < len(raw_bytes):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _fsync_directory(claim_path.parent)
+            _durable_atomic_write_json(
+                output_dir_res / ONE_SHOT_CLAIM_FILENAME, payload, sanitize=False
             )
+            return _OneShotClaimHandle(
+                claim_path=claim_path,
+                lock_path=lock_path,
+                output_dir=output_dir_res,
+                run_nonce=run_nonce,
+                _lock_fd=lock_fd,
+            )
+
+        # Delimited recovery path for genuinely interrupted runs ONLY
+        if not claim_path.is_file():
+            raise RuntimeError(
+                f"Refusing --resume-interrupted-run: no existing suite claim found at {claim_path}"
+            )
+        existing = json.loads(claim_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(existing, Mapping)
+            or existing.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION
+        ):
+            raise RuntimeError(f"Corrupt one-shot claim at {claim_path}")
+        prior_status = existing.get("status")
+        if prior_status == "completed":
+            raise RuntimeError(
+                "Refusing --resume-interrupted-run: one-shot claim status is 'completed' "
+                "(completed runs can NEVER be re-executed!)"
+            )
+        if prior_status not in ("in_progress", "interrupted"):
+            raise RuntimeError(
+                f"Refusing --resume-interrupted-run: invalid claim status {prior_status!r}"
+            )
+        if str(existing.get("output_dir") or "") != str(output_dir_res):
+            raise RuntimeError(
+                f"Refusing --resume-interrupted-run: output_dir mismatch "
+                f"(claim bound to {existing.get('output_dir')!r}, got {str(output_dir_res)!r})"
+            )
+        for k_chk, exp_v in (
+            ("suite", SUITE_NAME),
+            ("git_head", str(provenance["git_head"])),
+            ("worktree_content_sha256", str(provenance["worktree_content_sha256"])),
+            ("frozen_estimator_commit", str(provenance["frozen_estimator_commit"])),
+            ("manifest_sha256", str(provenance["adv_r9_sealed_manifest_sha256"])),
+            ("generator_sha256", str(provenance["adv_r9_sealed_generator_sha256"])),
+            ("encoder_weights_sha256", str(enc["weights_sha256"])),
+            ("encoder_tokenizer_sha256", str(enc["tokenizer_sha256"])),
+        ):
+            if str(existing.get(k_chk) or "") != exp_v:
+                raise RuntimeError(
+                    f"Refusing --resume-interrupted-run: claim provenance mismatch on {k_chk}: "
+                    f"claim={existing.get(k_chk)!r} vs current={exp_v!r}"
+                )
+
+        # Require positive evidence that prior owner was interrupted / abandoned!
+        prior_pid = existing.get("pid")
+        prior_host = str(existing.get("hostname") or "")
+        prior_boot = existing.get("boot_id")
+        prior_nonce = str(existing.get("run_nonce") or "")
+        if not _HEX32_RE.match(prior_nonce) or not _is_strict_int(prior_pid) or int(prior_pid) <= 0:
+            raise RuntimeError(f"Corrupt prior owner metadata in one-shot claim at {claim_path}")
+        if (
+            prior_status == "interrupted"
+            and isinstance(existing.get("interrupted_utc"), str)
+            and existing["interrupted_utc"].strip()
+        ):
+            evidence = "explicit_interrupted"
+        elif prior_host == cur_host:
+            if prior_boot is not None and cur_boot is not None and str(prior_boot) != str(cur_boot):
+                evidence = "host_rebooted"
+            elif not _pid_is_alive(int(prior_pid)):
+                evidence = "prior_pid_dead"
+            else:
+                raise RuntimeError(
+                    f"Refusing --resume-interrupted-run: no evidence of interruption for prior "
+                    f"owner pid={prior_pid} on {prior_host!r} (process still alive)"
+                )
+        else:
+            raise RuntimeError(
+                f"Refusing --resume-interrupted-run: prior in_progress owner on different host "
+                f"{prior_host!r} has no explicit interrupted record"
+            )
+
+        hist = list(existing.get("recovery_history") or [])
+        hist.append(
+            {
+                "recovered_utc": now_iso,
+                "prior_run_nonce": prior_nonce,
+                "prior_pid": int(prior_pid),
+                "prior_hostname": prior_host,
+                "evidence": evidence,
+            }
+        )
+        new_nonce = uuid.uuid4().hex
+        updated = dict(existing)
+        updated["status"] = "in_progress"
+        updated["recovery_history"] = hist
+        updated["recovery_count"] = len(hist)
+        updated["last_resumed_utc"] = now_iso
+        updated["interrupted_utc"] = None
+        updated["interrupted_reason"] = None
+        updated["run_nonce"] = new_nonce
+        updated["pid"] = cur_pid
+        updated["hostname"] = cur_host
+        updated["boot_id"] = cur_boot
+        _durable_atomic_write_json(claim_path, updated, sanitize=False)
+        _durable_atomic_write_json(
+            output_dir_res / ONE_SHOT_CLAIM_FILENAME, updated, sanitize=False
+        )
+        return _OneShotClaimHandle(
+            claim_path=claim_path,
+            lock_path=lock_path,
+            output_dir=output_dir_res,
+            run_nonce=new_nonce,
+            _lock_fd=lock_fd,
+        )
+    except BaseException:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+        raise
+
+
+def _mark_one_shot_claim_interrupted(
+    handle: _OneShotClaimHandle, *, reason: str
+) -> None:
+    """Durably record explicit interruption evidence while holding the exclusive lock."""
+    if not handle.active or not handle.claim_path.is_file():
+        return
+    existing = json.loads(handle.claim_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(existing, Mapping)
+        or existing.get("status") != "in_progress"
+        or existing.get("run_nonce") != handle.run_nonce
+    ):
+        return
     updated = dict(existing)
-    updated["recovery_count"] = int(existing.get("recovery_count", 0)) + 1
-    updated["last_resumed_utc"] = now_iso
-    updated["pid"] = int(os.getpid())
-    updated["hostname"] = socket.gethostname()
-    _atomic_write_json(claim_path, updated, sanitize=False)
-    return claim_path
+    updated["status"] = "interrupted"
+    updated["interrupted_utc"] = _utc_now_iso()
+    updated["interrupted_reason"] = str(reason)[:500]
+    _durable_atomic_write_json(handle.claim_path, updated, sanitize=False)
+    _durable_atomic_write_json(
+        handle.output_dir / ONE_SHOT_CLAIM_FILENAME, updated, sanitize=False
+    )
 
 
 def _complete_one_shot_execution_claim(
-    claim_path: Path, *, emission_commitments_sha256: str
+    handle: _OneShotClaimHandle, *, emission_commitments_sha256: str
 ) -> None:
-    existing = json.loads(claim_path.read_text(encoding="utf-8"))
+    if not isinstance(handle, _OneShotClaimHandle) or not handle.active:
+        raise RuntimeError("Cannot complete one-shot claim without an active exclusive lock handle")
+    if not isinstance(emission_commitments_sha256, str) or not _HEX64_RE.match(
+        emission_commitments_sha256.strip()
+    ):
+        raise ValueError(
+            f"Invalid emission_commitments_sha256={emission_commitments_sha256!r} for claim completion"
+        )
+    existing = json.loads(handle.claim_path.read_text(encoding="utf-8"))
     if existing.get("status") != "in_progress":
         raise RuntimeError(f"Cannot complete claim in status {existing.get('status')!r}")
+    if existing.get("run_nonce") != handle.run_nonce:
+        raise RuntimeError("Cannot complete claim: run_nonce does not match active lock handle")
     updated = dict(existing)
     updated["status"] = "completed"
     updated["completed_utc"] = _utc_now_iso()
-    updated["emission_commitments_sha256"] = str(emission_commitments_sha256)
-    _atomic_write_json(claim_path, updated, sanitize=False)
+    updated["emission_commitments_sha256"] = emission_commitments_sha256.strip()
+    try:
+        _durable_atomic_write_json(handle.claim_path, updated, sanitize=False)
+        _durable_atomic_write_json(
+            handle.output_dir / ONE_SHOT_CLAIM_FILENAME, updated, sanitize=False
+        )
+    finally:
+        handle.release()
 
 
 def _verify_one_shot_execution_claim(
@@ -1482,19 +1818,84 @@ def _verify_one_shot_execution_claim(
     exp_enc_w: str,
     exp_enc_t: str,
     comm_file_sha: str,
+    _claim_root_override: Path | None = None,
 ) -> bool:
-    claim_path = output_dir / ONE_SHOT_CLAIM_FILENAME
-    if not claim_path.is_file():
+    receipt_path = Path(output_dir) / ONE_SHOT_CLAIM_FILENAME
+    if not receipt_path.is_file():
         return False
-    claim = json.loads(claim_path.read_text(encoding="utf-8"))
+    claim = json.loads(receipt_path.read_text(encoding="utf-8"))
     if not isinstance(claim, Mapping):
-        raise ValueError(f"Invalid one-shot claim JSON at {claim_path}")
+        raise ValueError(f"Invalid one-shot claim JSON at {receipt_path}")
     if claim.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION:
-        raise ValueError(f"Invalid one-shot claim schema_version={claim.get('schema_version')!r}")
+        raise ValueError(
+            f"Invalid one-shot claim schema_version={claim.get('schema_version')!r}"
+        )
     if claim.get("status") != "completed":
         raise ValueError(
-            f"One-shot execution claim at {claim_path} is not completed: status={claim.get('status')!r}"
+            f"One-shot execution claim at {receipt_path} is not completed: status={claim.get('status')!r}"
         )
+    # P0-01D: Strictly authenticate EVERY required lifecycle & ownership field!
+    run_nonce = claim.get("run_nonce")
+    if not isinstance(run_nonce, str) or not _HEX32_RE.match(run_nonce):
+        raise ValueError(f"One-shot claim missing or invalid 32-hex run_nonce={run_nonce!r}")
+    pid_val = claim.get("pid")
+    if not _is_strict_int(pid_val) or int(pid_val) <= 0:
+        raise ValueError(f"One-shot claim missing or invalid positive int pid={pid_val!r}")
+    host_val = claim.get("hostname")
+    if not isinstance(host_val, str) or not host_val.strip():
+        raise ValueError(f"One-shot claim missing or invalid hostname={host_val!r}")
+    claim_out_dir = claim.get("output_dir")
+    if not isinstance(claim_out_dir, str) or not claim_out_dir.strip():
+        raise ValueError(f"One-shot claim missing or invalid output_dir={claim_out_dir!r}")
+    claim_reg_path = claim.get("claim_registry_path")
+    if not isinstance(claim_reg_path, str) or not claim_reg_path.strip():
+        raise ValueError(
+            f"One-shot claim missing or invalid claim_registry_path={claim_reg_path!r}"
+        )
+    if _is_path_inside(Path(claim_reg_path), Path(claim_out_dir)):
+        raise ValueError(
+            f"One-shot claim registry path {claim_reg_path!r} must lie outside output_dir {claim_out_dir!r}"
+        )
+    t_claimed = _parse_iso_utc(claim.get("claimed_utc"), label="claim.claimed_utc")
+    t_completed = _parse_iso_utc(claim.get("completed_utc"), label="claim.completed_utc")
+    if t_completed < t_claimed:
+        raise ValueError(
+            f"One-shot claim completed_utc {claim.get('completed_utc')!r} < claimed_utc {claim.get('claimed_utc')!r}"
+        )
+    rec_cnt = claim.get("recovery_count")
+    if not _is_strict_int(rec_cnt) or int(rec_cnt) < 0:
+        raise ValueError(f"One-shot claim missing or invalid recovery_count={rec_cnt!r}")
+    rec_hist = claim.get("recovery_history")
+    if not isinstance(rec_hist, list) or len(rec_hist) != int(rec_cnt):
+        raise ValueError(
+            f"One-shot claim recovery_history length mismatch vs recovery_count={rec_cnt}"
+        )
+    allowed_ev = {"explicit_interrupted", "prior_pid_dead", "host_rebooted"}
+    for idx_r, rent in enumerate(rec_hist):
+        if not isinstance(rent, Mapping):
+            raise ValueError(f"One-shot claim recovery_history[{idx_r}] must be mapping")
+        t_rec = _parse_iso_utc(
+            rent.get("recovered_utc"), label=f"claim.recovery_history[{idx_r}].recovered_utc"
+        )
+        if t_rec < t_claimed or t_rec > t_completed:
+            raise ValueError(
+                f"One-shot claim recovery_history[{idx_r}].recovered_utc out of [claimed_utc, completed_utc]"
+            )
+        if not isinstance(rent.get("prior_run_nonce"), str) or not _HEX32_RE.match(
+            str(rent["prior_run_nonce"])
+        ):
+            raise ValueError(f"One-shot claim recovery_history[{idx_r}] invalid prior_run_nonce")
+        if not _is_strict_int(rent.get("prior_pid")) or int(rent["prior_pid"]) <= 0:
+            raise ValueError(f"One-shot claim recovery_history[{idx_r}] invalid prior_pid")
+        if rent.get("evidence") not in allowed_ev:
+            raise ValueError(
+                f"One-shot claim recovery_history[{idx_r}] invalid evidence={rent.get('evidence')!r}"
+            )
+    if int(rec_cnt) > 0:
+        t_res = _parse_iso_utc(claim.get("last_resumed_utc"), label="claim.last_resumed_utc")
+        if t_res < t_claimed or t_res > t_completed:
+            raise ValueError("One-shot claim last_resumed_utc out of [claimed_utc, completed_utc]")
+
     checks = [
         ("suite", SUITE_NAME),
         ("git_head", exp_head),
@@ -1512,6 +1913,17 @@ def _verify_one_shot_execution_claim(
             raise ValueError(
                 f"One-shot execution claim mismatch on {k_chk}: claim={claim.get(k_chk)!r} vs expected={exp_v!r}"
             )
+
+    # Cross-check against suite-global registry record whenever accessible on this host!
+    reg_path, _ = _suite_claim_paths(_claim_root_override)
+    for candidate_reg in (reg_path, Path(claim_reg_path)):
+        if candidate_reg.is_file():
+            reg_doc = json.loads(candidate_reg.read_text(encoding="utf-8"))
+            if reg_doc != dict(claim):
+                raise ValueError(
+                    f"One-shot execution receipt {receipt_path} disagrees with suite-global "
+                    f"claim registry {candidate_reg}"
+                )
     return True
 
 
@@ -1532,18 +1944,21 @@ def verify_sealed_run(
     evaluator_fn: Callable[..., dict[str, Any]] | None = None,
     scorer_fn: Callable[[Mapping[str, dict[str, Any]], Mapping[str, dict[str, Any]]], dict[str, Any]]
     | None = None,
+    text_control_fn: Callable[..., dict[str, Any]] | None = None,
+    _claim_root_override: Path | None = None,
     write_report: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed offline verification of all pulled shards, `.npz` digests, commitments, and provenance.
 
     Clearly distinguishes `structural_integrity_verified` from `authoritative_sealed_verified`:
       - Raises `ValueError` on ANY tampered/corrupt artifact, provenance mismatch, digest failure,
-        runtime inconsistency, array mismatch, or oracle/scorecard mismatch.
-      - Sets `authoritative_sealed_verified=True` ONLY when independently anchored provenance
-        (`expected_git_head`, `expected_commitments_sha256`, `estimator_tree_matches_frozen=True`,
-        pinned `FROZEN_ESTIMATOR_BASELINE_COMMIT`), exact job roster, text controls, durable
-        completed one-shot claim, full-arg oracle rescore of all candidate jobs, and complete
-        deep scorecard reconciliation ALL succeed!
+        runtime inconsistency, array mismatch, text-control mismatch, Gate 6 mismatch, run_meta
+        inconsistency, claim tamper, or oracle/scorecard mismatch.
+      - Sets `authoritative_sealed_verified=True` ONLY for canonical production verification
+        (ZERO injected test hooks, exact canonical 432-job `adv_r9_sealed` roster, independently
+        pinned `expected_git_head` & `expected_commitments_sha256`, clean frozen estimator tree,
+        independently recomputed frozen text controls from regenerated FactualStudy, full-arg
+        oracle rescore, complete deep scorecard incl. Gate 6, and verified completed one-shot claim)!
     """
     output_dir = Path(output_dir)
     meta_path = output_dir / "run_meta.json"
@@ -1559,6 +1974,24 @@ def verify_sealed_run(
         raise ValueError(f"Missing required predictions directory at {predictions_dir}")
 
     run_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(run_meta, Mapping):
+        raise ValueError(f"Malformed run_meta.json at {meta_path}")
+    # P0-01D: Independently authenticate ALL consequential top-level run_meta.json fields!
+    if run_meta.get("schema_version") != SEALED_RUN_SCHEMA_VERSION:
+        raise ValueError(f"Invalid run_meta.schema_version={run_meta.get('schema_version')!r}")
+    if run_meta.get("suite") != SUITE_NAME:
+        raise ValueError(f"Invalid run_meta.suite={run_meta.get('suite')!r} != {SUITE_NAME!r}")
+    if run_meta.get("blind_sealed_status") != "ACTIVE":
+        raise ValueError(
+            f"Invalid run_meta.blind_sealed_status={run_meta.get('blind_sealed_status')!r}"
+        )
+    if not _is_strict_int(run_meta.get("seed")) or int(run_meta["seed"]) != EXPECTED_SEED:
+        raise ValueError(f"Invalid run_meta.seed={run_meta.get('seed')!r}")
+    if not _is_strict_int(run_meta.get("n_errors")) or int(run_meta["n_errors"]) != 0:
+        raise ValueError(
+            f"Invalid or non-zero run_meta.n_errors={run_meta.get('n_errors')!r}"
+        )
+
     prov = run_meta.get("code_provenance")
     prov_ok, prov_reason = verify_clean_frozen_provenance(
         prov,
@@ -1574,19 +2007,24 @@ def verify_sealed_run(
     if not prov_ok:
         raise ValueError(f"Provenance verification failed: {prov_reason}")
 
-    # Validate run_meta wall-time fields when present (reject negative/non-finite/inverted timestamps)
+    # P0-01D: Require valid wall-time fields & non-inverted ISO timestamps (NEVER optional!)
     for wk in ("calendar_wall_time_sec", "sum_job_wall_time_sec"):
-        if wk in run_meta and run_meta[wk] is not None:
-            wv = run_meta[wk]
-            if isinstance(wv, bool) or not isinstance(wv, (int, float)) or not math.isfinite(float(wv)) or float(wv) < 0.0:
-                raise ValueError(f"Invalid run_meta.{wk}={wv!r}")
-    if run_meta.get("run_start_utc") and run_meta.get("run_end_utc"):
-        t_st = dt.datetime.fromisoformat(str(run_meta["run_start_utc"]))
-        t_en = dt.datetime.fromisoformat(str(run_meta["run_end_utc"]))
-        if t_en < t_st:
-            raise ValueError(
-                f"Invalid run_meta timestamps: run_end_utc {run_meta['run_end_utc']!r} < run_start_utc {run_meta['run_start_utc']!r}"
-            )
+        if wk not in run_meta or run_meta[wk] is None:
+            raise ValueError(f"Missing required run_meta.{wk}")
+        wv = run_meta[wk]
+        if (
+            isinstance(wv, bool)
+            or not isinstance(wv, (int, float))
+            or not math.isfinite(float(wv))
+            or float(wv) < 0.0
+        ):
+            raise ValueError(f"Invalid run_meta.{wk}={wv!r}")
+    t_st = _parse_iso_utc(run_meta.get("run_start_utc"), label="run_meta.run_start_utc")
+    t_en = _parse_iso_utc(run_meta.get("run_end_utc"), label="run_meta.run_end_utc")
+    if t_en < t_st:
+        raise ValueError(
+            f"Invalid run_meta timestamps: run_end_utc {run_meta['run_end_utc']!r} < run_start_utc {run_meta['run_start_utc']!r}"
+        )
 
     assert isinstance(prov, Mapping)
     exp_head = str(prov["git_head"])
@@ -1608,7 +2046,7 @@ def verify_sealed_run(
                 f"Pinned emission_commitments_sha256 mismatch: got {comm_file_sha!r}, expected {expected_commitments_sha256!r}"
             )
 
-    # Parse emission_commitments.jsonl strictly (no duplicates, valid schema & provenance)
+    # Parse emission_commitments.jsonl strictly (no duplicates, valid schema, provenance, AND runtime_sec)
     commitments: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     seen_npz_files: set[str] = set()
     raw_lines = [
@@ -1630,6 +2068,17 @@ def verify_sealed_run(
             raise ValueError(f"Commitment line {idx_ln} invalid seed={ent.get('seed')!r}")
         if not _is_strict_int(ent.get("draw_idx")) or int(ent["draw_idx"]) < 0:
             raise ValueError(f"Commitment line {idx_ln} invalid draw_idx={ent.get('draw_idx')!r}")
+        rt_comm = ent.get("runtime_sec")
+        if (
+            rt_comm is None
+            or isinstance(rt_comm, bool)
+            or not isinstance(rt_comm, (int, float))
+            or not math.isfinite(float(rt_comm))
+            or float(rt_comm) < 0.0
+        ):
+            raise ValueError(
+                f"Commitment line {idx_ln} missing or invalid runtime_sec={rt_comm!r}"
+            )
         for pk, pv in (
             ("git_head", exp_head),
             ("worktree_content_sha256", exp_wt),
@@ -1665,8 +2114,51 @@ def verify_sealed_run(
         seen_npz_files.add(npz_name)
         commitments[ck] = dict(ent)
 
+    # P0-01D: Authenticate run_meta job/law/draw counts against actual commitments!
+    distinct_laws = {ck[1] for ck in commitments}
+    distinct_draws = {ck[2] for ck in commitments}
+    if (
+        not _is_strict_int(run_meta.get("n_jobs_committed"))
+        or int(run_meta["n_jobs_committed"]) != len(commitments)
+    ):
+        raise ValueError(
+            f"run_meta.n_jobs_committed={run_meta.get('n_jobs_committed')!r} != {len(commitments)}"
+        )
+    if (
+        not _is_strict_int(run_meta.get("n_jobs_expected"))
+        or int(run_meta["n_jobs_expected"]) != len(commitments)
+    ):
+        raise ValueError(
+            f"run_meta.n_jobs_expected={run_meta.get('n_jobs_expected')!r} != {len(commitments)}"
+        )
+    if (
+        not _is_strict_int(run_meta.get("n_laws"))
+        or int(run_meta["n_laws"]) != len(distinct_laws)
+    ):
+        raise ValueError(
+            f"run_meta.n_laws={run_meta.get('n_laws')!r} != {len(distinct_laws)}"
+        )
+    if (
+        not _is_strict_int(run_meta.get("n_draws"))
+        or int(run_meta["n_draws"]) != len(distinct_draws)
+    ):
+        raise ValueError(
+            f"run_meta.n_draws={run_meta.get('n_draws')!r} != {len(distinct_draws)}"
+        )
+    if "n_resumed" in run_meta and (
+        not _is_strict_int(run_meta["n_resumed"])
+        or int(run_meta["n_resumed"]) < 0
+        or int(run_meta["n_resumed"]) > len(commitments)
+    ):
+        raise ValueError(f"Invalid run_meta.n_resumed={run_meta.get('n_resumed')!r}")
+    if "workers" in run_meta and (
+        not _is_strict_int(run_meta["workers"]) or int(run_meta["workers"]) < 1
+    ):
+        raise ValueError(f"Invalid run_meta.workers={run_meta.get('workers')!r}")
+
     # Roster completeness check
     exact_roster_verified = False
+    canonical_production_roster_verified = False
     if expected_job_keys is not None:
         if set(commitments.keys()) != set(expected_job_keys):
             miss = sorted(set(expected_job_keys) - set(commitments.keys()))
@@ -1706,12 +2198,12 @@ def verify_sealed_run(
     base_records: dict[str, dict[str, Any]] = {}
     preds_by_key: dict[tuple[str, str, int, str], CausalPrediction] = {}
     recs_by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
-    note_bearing_factual_studies: dict[str, tuple[str, int]] = {}
+    submitted_note_bearing_factual_studies: dict[str, tuple[str, int]] = {}
     verified_npz_count = 0
     r9_full_arg_validated = 0
     r9_strict_v2_verified = 0
     r9_job_count = 0
-    sum_job_runtimes = 0.0
+    sum_comm_runtimes = 0.0
 
     for ck, comm in sorted(commitments.items()):
         variant, law_id, draw_idx, control_kind = ck
@@ -1734,11 +2226,27 @@ def verify_sealed_run(
             raise ValueError(f"Job worktree_content_sha256 mismatch for {ck}")
         if str(rec.get("study_input_digest") or "") != str(comm["study_input_digest"]):
             raise ValueError(f"Job study_input_digest mismatch for {ck}")
+        if type(rec.get("has_ctx_notes")) is not bool:
+            raise ValueError(
+                f"Job JSON missing strict boolean has_ctx_notes for {ck}: got {rec.get('has_ctx_notes')!r}"
+            )
+        # P0-01D: Require job runtime_sec present AND bit-consistent with cryptographic commitment!
         rt_val = rec.get("runtime_sec")
-        if rt_val is not None:
-            if isinstance(rt_val, bool) or not isinstance(rt_val, (int, float)) or not math.isfinite(float(rt_val)) or float(rt_val) < 0.0:
-                raise ValueError(f"Invalid negative/non-finite job runtime_sec={rt_val!r} for {ck}")
-            sum_job_runtimes += float(rt_val)
+        if (
+            rt_val is None
+            or isinstance(rt_val, bool)
+            or not isinstance(rt_val, (int, float))
+            or not math.isfinite(float(rt_val))
+            or float(rt_val) < 0.0
+        ):
+            raise ValueError(f"Missing or invalid job runtime_sec={rt_val!r} for {ck}")
+        rt_comm_f = float(comm["runtime_sec"])
+        if not math.isclose(float(rt_val), rt_comm_f, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Job runtime_sec mismatch vs emission commitment for {ck}: "
+                f"job={float(rt_val)} vs comm={rt_comm_f}"
+            )
+        sum_comm_runtimes += rt_comm_f
 
         # Verify .npz byte hash + reload + recompute digest & scalars from disk!
         npz_path = predictions_dir / str(comm["npz_file"])
@@ -1837,7 +2345,6 @@ def verify_sealed_run(
                     raise ValueError(
                         f"Scalar tamper/mismatch for {ck} field {rec_k}: record={rv!r} vs npz={npz_v!r}"
                     )
-            # P0-04C: Cross-check submitted prediction arrays directly against .npz even in structural mode!
             arr_blk = rec.get("arrays")
             if isinstance(arr_blk, Mapping):
                 for arr_k, npz_arr in (
@@ -1855,8 +2362,8 @@ def verify_sealed_run(
                         if not ok_a:
                             raise ValueError(f"Prediction array tamper/mismatch against .npz: {msg_a}")
 
-        if control_kind == "factual" and bool(rec.get("has_ctx_notes")):
-            note_bearing_factual_studies[str(comm["study_id"])] = (law_id, draw_idx)
+        if control_kind == "factual" and rec["has_ctx_notes"] is True:
+            submitted_note_bearing_factual_studies[str(comm["study_id"])] = (law_id, draw_idx)
 
         if variant == "round9_unified":
             cand_records[job_key] = rec
@@ -1866,27 +2373,38 @@ def verify_sealed_run(
         recs_by_key[ck] = rec
         verified_npz_count += 1
 
-    # P0-04C: Cross-check sum_job_wall_time_sec in run_meta against sum of individual job runtime_sec
-    if "sum_job_wall_time_sec" in run_meta and run_meta["sum_job_wall_time_sec"] is not None:
-        meta_sum_wt = float(run_meta["sum_job_wall_time_sec"])
-        if not math.isclose(meta_sum_wt, round(sum_job_runtimes, 2), rel_tol=1e-6, abs_tol=0.15):
-            raise ValueError(
-                f"Job runtime sum mismatch/tamper: run_meta.sum_job_wall_time_sec={meta_sum_wt} vs "
-                f"sum(job runtime_sec)={round(sum_job_runtimes, 2)}"
-            )
+    # P0-01D: Cross-check run_meta.sum_job_wall_time_sec strictly against committed runtimes!
+    meta_sum_wt = float(run_meta["sum_job_wall_time_sec"])
+    if not math.isclose(meta_sum_wt, round(sum_comm_runtimes, 2), rel_tol=1e-6, abs_tol=0.02):
+        raise ValueError(
+            f"Job runtime sum mismatch/tamper: run_meta.sum_job_wall_time_sec={meta_sum_wt} vs "
+            f"sum(committed runtime_sec)={round(sum_comm_runtimes, 2)}"
+        )
 
-    # Verify frozen_text_controls.json coverage & bounded R^2
+    # Verify frozen_text_controls.json schema, exact inventory (no missing, no extra!), and bounded R^2
     tc_verified = False
+    tc_oracle_authenticated = False
     tc_count = 0
+    tc_by_sid: dict[str, Mapping[str, Any]] = {}
+    tc_doc: Mapping[str, Any] | None = None
     if require_text_controls:
         tc_path = output_dir / "frozen_text_controls.json"
         if not tc_path.is_file():
             raise ValueError(f"Missing required frozen_text_controls.json at {tc_path}")
-        tc_doc = json.loads(tc_path.read_text(encoding="utf-8"))
-        entries = tc_doc.get("entries")
+        tc_doc_raw = json.loads(tc_path.read_text(encoding="utf-8"))
+        if not isinstance(tc_doc_raw, Mapping):
+            raise ValueError("frozen_text_controls.json must decode to a JSON object")
+        if tc_doc_raw.get("schema_version") != "r9_frozen_text_controls_v1":
+            raise ValueError(
+                f"Invalid frozen_text_controls schema_version={tc_doc_raw.get('schema_version')!r}"
+            )
+        if tc_doc_raw.get("suite") != SUITE_NAME:
+            raise ValueError(
+                f"Invalid frozen_text_controls suite={tc_doc_raw.get('suite')!r}"
+            )
+        entries = tc_doc_raw.get("entries")
         if not isinstance(entries, list):
             raise ValueError("frozen_text_controls.json missing list 'entries'")
-        tc_by_sid: dict[str, Mapping[str, Any]] = {}
         for ent in entries:
             ok_tc, msg_tc = validate_frozen_text_control_entry(ent)
             if not ok_tc:
@@ -1895,17 +2413,40 @@ def verify_sealed_run(
             if sid_tc in tc_by_sid:
                 raise ValueError(f"Duplicate frozen_text_controls entry for {sid_tc!r}")
             tc_by_sid[sid_tc] = ent
-        missing_tc = sorted(set(note_bearing_factual_studies) - set(tc_by_sid))
+        if "n_note_bearing_studies" in tc_doc_raw and (
+            not _is_strict_int(tc_doc_raw["n_note_bearing_studies"])
+            or int(tc_doc_raw["n_note_bearing_studies"]) != len(tc_by_sid)
+        ):
+            raise ValueError(
+                f"frozen_text_controls.n_note_bearing_studies={tc_doc_raw.get('n_note_bearing_studies')!r} != {len(tc_by_sid)}"
+            )
+        if "summary" in tc_doc_raw:
+            ok_sum, msg_sum = _json_values_match(
+                tc_doc_raw["summary"],
+                _json_safe(summarize_frozen_text_controls(entries)),
+                path="frozen_text_controls.summary",
+                tol=1e-9,
+            )
+            if not ok_sum:
+                raise ValueError(f"frozen_text_controls summary mismatch: {msg_sum}")
+        # Structural exact set equality against submitted note-bearing factual studies (oracle check re-verifies!)
+        missing_tc = sorted(set(submitted_note_bearing_factual_studies) - set(tc_by_sid))
+        extra_tc = sorted(set(tc_by_sid) - set(submitted_note_bearing_factual_studies))
         if missing_tc:
             raise ValueError(
                 f"Missing frozen_text_controls for {len(missing_tc)} note-bearing study(ies), e.g. {missing_tc[:4]}"
             )
-        for sid_nb, (exp_lid, exp_di) in note_bearing_factual_studies.items():
+        if extra_tc:
+            raise ValueError(
+                f"Unexpected extra frozen_text_controls for {len(extra_tc)} study(ies), e.g. {extra_tc[:4]}"
+            )
+        for sid_nb, (exp_lid, exp_di) in submitted_note_bearing_factual_studies.items():
             ent_nb = tc_by_sid[sid_nb]
             if str(ent_nb["law_id"]) != exp_lid or int(ent_nb["draw_idx"]) != exp_di:
                 raise ValueError(
                     f"frozen_text_controls (law_id, draw_idx) mismatch for {sid_nb}"
                 )
+        tc_doc = tc_doc_raw
         tc_count = len(tc_by_sid)
         tc_verified = True
     else:
@@ -1917,8 +2458,9 @@ def verify_sealed_run(
     oracle_rescore_full_arg_count = 0
     scorecard_summary: dict[str, Any] | None = None
     if recompute_scorecard:
-        # HG9-M4-1 + P0-04C: Independent oracle rescore + canonical exact roster + study_input_digest
-        # + full-arg validate + COMPLETE deterministic job & scorecard reconciliation from `.npz`!
+        # P0-01D: Independent oracle rescore + UNCONDITIONAL canonical 432-job roster check (when
+        # oracle_provider is None) + study_input_digest + full-arg validate + oracle text-control
+        # reconstruction & exact matching + COMPLETE deep scorecard incl. Gate 6!
         sealed_laws_for_score: tuple[Any, ...] | None = None
         eval_fn_eff = evaluator_fn
         prov_fn_eff = oracle_provider
@@ -1929,26 +2471,43 @@ def verify_sealed_run(
             )
 
             sealed_laws_for_score = tuple(get_adversarial_healthcare_r9_sealed_eval_laws())
-            # Enforce exact canonical 432-job roster when caller omitted expected_job_keys
-            if not exact_roster_verified:
-                canonical_keys: set[tuple[str, str, int, str]] = set()
-                for v_c in EXPECTED_VARIANTS:
-                    for lw_c in sealed_laws_for_score:
-                        for d_c in lw_c.draws:
-                            canonical_keys.add((v_c, lw_c.law_id, int(d_c), "factual"))
+            # P0-01D: NEVER let caller-provided expected_job_keys suppress canonical 432-job roster check!
+            canonical_keys: set[tuple[str, str, int, str]] = set()
+            for v_c in EXPECTED_VARIANTS:
                 for lw_c in sealed_laws_for_score:
-                    if lw_c.family_id == "f3_numeric_notes":
-                        for d_c in lw_c.draws:
-                            for ctrl_c in EXPECTED_NUMERIC_ABLATION_CONTROLS:
-                                canonical_keys.add(("round9_unified", lw_c.law_id, int(d_c), ctrl_c))
-                if set(commitments.keys()) != canonical_keys:
-                    miss_c = sorted(canonical_keys - set(commitments.keys()))
-                    extra_c = sorted(set(commitments.keys()) - canonical_keys)
-                    raise ValueError(
-                        f"Canonical adv_r9_sealed roster mismatch: missing={miss_c[:5]} (n={len(miss_c)}), "
-                        f"extra={extra_c[:5]} (n={len(extra_c)})"
-                    )
-                exact_roster_verified = True
+                    for d_c in lw_c.draws:
+                        canonical_keys.add((v_c, lw_c.law_id, int(d_c), "factual"))
+            for lw_c in sealed_laws_for_score:
+                if lw_c.family_id == "f3_numeric_notes":
+                    for d_c in lw_c.draws:
+                        for ctrl_c in EXPECTED_NUMERIC_ABLATION_CONTROLS:
+                            canonical_keys.add(("round9_unified", lw_c.law_id, int(d_c), ctrl_c))
+            if len(canonical_keys) != EXPECTED_TOTAL_JOBS:
+                raise ValueError(
+                    f"Canonical roster size {len(canonical_keys)} != EXPECTED_TOTAL_JOBS {EXPECTED_TOTAL_JOBS}"
+                )
+            if expected_job_keys is not None and set(expected_job_keys) != canonical_keys:
+                raise ValueError(
+                    "Caller-supplied expected_job_keys does not match canonical 432-job adv_r9_sealed roster"
+                )
+            if set(commitments.keys()) != canonical_keys:
+                miss_c = sorted(canonical_keys - set(commitments.keys()))
+                extra_c = sorted(set(commitments.keys()) - canonical_keys)
+                raise ValueError(
+                    f"Canonical adv_r9_sealed roster mismatch: missing={miss_c[:5]} (n={len(miss_c)}), "
+                    f"extra={extra_c[:5]} (n={len(extra_c)})"
+                )
+            if (
+                int(run_meta["n_laws"]) != EXPECTED_N_LAWS
+                or int(run_meta["n_draws"]) != EXPECTED_N_DRAWS
+                or int(run_meta["n_jobs_expected"]) != EXPECTED_TOTAL_JOBS
+            ):
+                raise ValueError(
+                    f"run_meta canonical dimensions mismatch: n_laws={run_meta['n_laws']}, "
+                    f"n_draws={run_meta['n_draws']}, n_jobs_expected={run_meta['n_jobs_expected']}"
+                )
+            exact_roster_verified = True
+            canonical_production_roster_verified = True
 
             laws_by_id_v = {lw.law_id: lw for lw in sealed_laws_for_score}
             raw_cache: dict[tuple[str, int], tuple[Any, FactualStudy, Any]] = {}
@@ -1978,6 +2537,7 @@ def verify_sealed_run(
 
         fresh_cand_records: dict[str, dict[str, Any]] = {}
         fresh_base_records: dict[str, dict[str, Any]] = {}
+        oracle_note_bearing_studies: dict[str, tuple[str, int, FactualStudy, Any]] = {}
         for ck, comm in sorted(commitments.items()):
             variant, law_id, draw_idx, control_kind = ck
             job_key = f"{law_id}__d{draw_idx}__{control_kind}"
@@ -1994,11 +2554,15 @@ def verify_sealed_run(
                 raise ValueError(
                     f"Oracle study_id mismatch for {ck}: fresh={st_o.study_id!r} vs comm={comm['study_id']!r}"
                 )
+            # P0-01D: Derive has_ctx_notes STRICTLY from regenerated FactualStudy (never trust disk!)
             fresh_has_notes = bool(_study_has_ctx_notes(st_o))
-            if "has_ctx_notes" in rec_disk and rec_disk["has_ctx_notes"] is not fresh_has_notes:
+            if rec_disk.get("has_ctx_notes") is not fresh_has_notes:
                 raise ValueError(
-                    f"Oracle has_ctx_notes mismatch for {ck}: disk={rec_disk['has_ctx_notes']!r} vs fresh={fresh_has_notes!r}"
+                    f"Oracle has_ctx_notes mismatch for {ck}: disk={rec_disk.get('has_ctx_notes')!r} vs fresh={fresh_has_notes!r}"
                 )
+            if control_kind == "factual" and fresh_has_notes:
+                oracle_note_bearing_studies[str(st_o.study_id)] = (law_id, draw_idx, st_o, tr_o)
+
             if variant == "round9_unified":
                 used_full = validate_prediction_full_args(pred_npz, st_o)
                 if not used_full:
@@ -2014,12 +2578,13 @@ def verify_sealed_run(
                     truth=tr_o,
                     pred=pred_npz,
                     variant=variant,
-                    runtime_sec=float(rec_disk.get("runtime_sec", 0.0)),
+                    runtime_sec=float(comm["runtime_sec"]),
                     commit_sha=exp_head,
                     study_digest=fresh_sdig,
                 )
             )
-            # P0-04C: Compare ALL consequential deterministic job sections (incl. arrays, diagnostics, oracle!)
+            fresh_rec["has_ctx_notes"] = fresh_has_notes
+            fresh_rec["runtime_sec"] = float(comm["runtime_sec"])
             for sec_k in _ALL_DETERMINISTIC_JOB_KEYS:
                 if sec_k in fresh_rec or sec_k in rec_disk:
                     ok_sec, msg_sec = _json_values_match(
@@ -2037,17 +2602,80 @@ def verify_sealed_run(
             elif variant == "v35_base":
                 fresh_base_records[job_key] = fresh_rec
 
+        # P0-01D: Independently authenticate frozen_text_controls coverage & values from regenerated studies!
+        if require_text_controls:
+            miss_otc = sorted(set(oracle_note_bearing_studies) - set(tc_by_sid))
+            extra_otc = sorted(set(tc_by_sid) - set(oracle_note_bearing_studies))
+            if miss_otc or extra_otc:
+                raise ValueError(
+                    f"Oracle frozen_text_controls inventory mismatch: missing={miss_otc[:4]}, extra={extra_otc[:4]}"
+                )
+            tc_eval_fn = text_control_fn if text_control_fn is not None else _evaluate_frozen_text_controls
+            fresh_tc_entries: list[dict[str, Any]] = []
+            for sid_nb in sorted(oracle_note_bearing_studies):
+                lid_nb, di_nb, st_nb, tr_nb = oracle_note_bearing_studies[sid_nb]
+                if text_control_fn is None and tr_nb is None:
+                    raise ValueError(
+                        f"Cannot authenticate frozen_text_controls for note-bearing study {sid_nb!r} "
+                        "without OracleTruth"
+                    )
+                fresh_tc = _json_safe(
+                    tc_eval_fn(st_nb, tr_nb, law_id=lid_nb, draw_idx=di_nb)
+                )
+                ts_blk = tc_by_sid[sid_nb].get("tokenizer_surface_controls")
+                if isinstance(ts_blk, Mapping) and isinstance(ts_blk.get("tokenizer_provenance"), Mapping):
+                    tok_sha_sub = ts_blk["tokenizer_provenance"].get("tokenizer_sha256")
+                    if tok_sha_sub is not None and str(tok_sha_sub) != exp_enc_t:
+                        raise ValueError(
+                            f"frozen_text_controls[{sid_nb}] tokenizer_sha256 mismatch: "
+                            f"{tok_sha_sub!r} != {exp_enc_t!r}"
+                        )
+                ok_ftc, msg_ftc = _json_values_match(
+                    _strip_text_control_paths(tc_by_sid[sid_nb]),
+                    _strip_text_control_paths(fresh_tc),
+                    path=f"frozen_text_controls[{sid_nb}]",
+                    tol=1e-9,
+                )
+                if not ok_ftc:
+                    raise ValueError(
+                        f"Oracle frozen_text_controls value tamper/mismatch: {msg_ftc}"
+                    )
+                fresh_tc_entries.append(fresh_tc)
+            if tc_doc is not None and "summary" in tc_doc:
+                ok_fsum, msg_fsum = _json_values_match(
+                    tc_doc["summary"],
+                    _json_safe(summarize_frozen_text_controls(fresh_tc_entries)),
+                    path="frozen_text_controls.oracle_summary",
+                    tol=1e-9,
+                )
+                if not ok_fsum:
+                    raise ValueError(f"Oracle frozen_text_controls summary mismatch: {msg_fsum}")
+            tc_oracle_authenticated = True
+
+        # P0-01D: Authenticate Gate 6 artifact (if present) and include Gate 6 in scorecard comparison!
+        from scripts.swarm import run_r9_dev_sweep as dev_adj
+
+        g6_path = output_dir / "gate6_probes.json"
+        g6_fresh: dict[str, Any] | None = None
+        if g6_path.is_file():
+            g6_fresh = dev_adj._load_gate6_json(
+                g6_path,
+                expected_commit_sha=exp_head,
+                expected_variant="round9_unified",
+            )
+
         if scorer_fn is not None:
             sc = scorer_fn(fresh_cand_records, fresh_base_records)
+            if g6_fresh is not None and isinstance(sc.get("gates"), dict) and "gate6" not in sc["gates"]:
+                sc["gates"]["gate6"] = g6_fresh
         else:
-            from scripts.swarm import run_r9_dev_sweep as dev_adj
-
             assert sealed_laws_for_score is not None
             sc = dev_adj.score_records(
                 fresh_cand_records,
                 fresh_base_records,
                 laws=sealed_laws_for_score,
                 threshold_profile="d8_strict",
+                gate6_report=g6_fresh,
                 suite_label=SUITE_NAME,
                 manifest_sha256=exp_man,
                 cand_dir_str=str(jobs_root / "round9_unified"),
@@ -2059,13 +2687,23 @@ def verify_sealed_run(
                 f"Missing required scorecard_d8_strict.json at {sc_disk_path} during oracle verification"
             )
         sc_disk = json.loads(sc_disk_path.read_text(encoding="utf-8"))
-        # Authenticate Gate 6 report inside scorecard_d8_strict.json if present
         g6_disk = (sc_disk.get("gates") or {}).get("gate6")
         if g6_disk is not None:
-            from scripts.swarm import run_r9_dev_sweep as dev_adj
+            if g6_fresh is None:
+                raise ValueError(
+                    "scorecard_d8_strict.json contains gates.gate6 without authenticated gate6_probes.json on disk"
+                )
+            dev_adj._normalize_gate6_report(
+                g6_disk,
+                expected_commit_sha=exp_head,
+                expected_variant="round9_unified",
+            )
+        elif g6_fresh is not None:
+            raise ValueError(
+                "gate6_probes.json exists on disk but scorecard_d8_strict.json omitted gates.gate6"
+            )
 
-            dev_adj._normalize_gate6_report(g6_disk, expected_commit_sha=exp_head)
-        # P0-04C: Full deep numerical & structural scorecard reconciliation (not just booleans/checks!)
+        # P0-01D: Full deep numerical & structural scorecard reconciliation INCLUDING Gate 6!
         sc_disk_cmp = _strip_nondeterministic_scorecard_fields(sc_disk)
         sc_fresh_cmp = _strip_nondeterministic_scorecard_fields(sc)
         sc_ok, sc_msg = _json_values_match(
@@ -2100,18 +2738,34 @@ def verify_sealed_run(
         exp_enc_w=exp_enc_w,
         exp_enc_t=exp_enc_t,
         comm_file_sha=comm_file_sha,
+        _claim_root_override=_claim_root_override,
     )
 
-    # P0-04C: Strictly separate structural_integrity_verified from authoritative_sealed_verified!
+    used_test_hooks = any(
+        hook is not None
+        for hook in (
+            oracle_provider,
+            evaluator_fn,
+            scorer_fn,
+            text_control_fn,
+            _claim_root_override,
+        )
+    )
+
+    # P0-01D: Authoritative sealed verification requires canonical production verification (ZERO test hooks)!
     authoritative_missing: list[str] = []
+    if used_test_hooks:
+        authoritative_missing.append("injected_test_hooks_used")
     if expected_git_head is None:
         authoritative_missing.append("unpinned_expected_git_head")
     if expected_commitments_sha256 is None:
         authoritative_missing.append("unpinned_expected_commitments_sha256")
     if not exact_roster_verified:
         authoritative_missing.append("unverified_exact_job_roster")
-    if not require_text_controls or not tc_verified:
-        authoritative_missing.append("text_controls_not_verified")
+    if not canonical_production_roster_verified:
+        authoritative_missing.append("canonical_432_roster_not_independently_verified")
+    if not require_text_controls or not tc_verified or not tc_oracle_authenticated:
+        authoritative_missing.append("text_controls_not_oracle_authenticated")
     if not recompute_scorecard or not oracle_rescore_verified:
         authoritative_missing.append("oracle_rescore_not_performed")
     if oracle_rescore_full_arg_count != r9_job_count:
@@ -2123,13 +2777,15 @@ def verify_sealed_run(
     authoritative_sealed_verified = len(authoritative_missing) == 0
 
     report = {
-        "schema_version": "r9_sealed_verification_v2",
+        "schema_version": "r9_sealed_verification_v3",
         "verified_utc": _utc_now_iso(),
         "suite": SUITE_NAME,
         "output_dir": str(output_dir),
         "structural_integrity_verified": True,
         "authoritative_sealed_verified": authoritative_sealed_verified,
         "authoritative_missing_requirements": authoritative_missing,
+        "used_test_hooks": used_test_hooks,
+        "canonical_production_roster_verified": canonical_production_roster_verified,
         "provenance_verified": True,
         "estimator_tree_matches_frozen": True,
         "frozen_estimator_commit": FROZEN_ESTIMATOR_BASELINE_COMMIT,
@@ -2142,6 +2798,7 @@ def verify_sealed_run(
         "emission_commitments_sha256": comm_file_sha,
         "emission_commitments_count": len(commitments),
         "text_controls_verified": tc_verified,
+        "text_controls_oracle_authenticated": tc_oracle_authenticated,
         "text_controls_count": tc_count,
         "scorecard_recomputed": scorecard_recomputed,
         "full_scorecard_verified": full_scorecard_verified,
@@ -2287,222 +2944,239 @@ def run_r9_sealed_evaluation(
         raise RuntimeError(f"Refusing adv_r9_sealed execution: {msg_prov}")
 
     output_dir = Path(output_dir)
-    # P1-04C: Acquire durable single-use execution claim atomically BEFORE loading/running any job!
-    claim_path = _acquire_one_shot_execution_claim(
+    # P0-02D: Acquire exclusive suite-global durable one-shot execution claim BEFORE any job runs!
+    claim_handle = _acquire_one_shot_execution_claim(
         output_dir,
         provenance=prov,
         resume_interrupted_run=bool(resume_interrupted_run),
     )
 
-    from benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps import (
-        get_adversarial_healthcare_r9_sealed_eval_laws,
-    )
-    from scripts.swarm import run_r9_dev_sweep as dev_adj
-
-    sealed_laws = tuple(get_adversarial_healthcare_r9_sealed_eval_laws())
-    if len(sealed_laws) != EXPECTED_N_LAWS:
-        raise RuntimeError(
-            f"Unexpected sealed law count {len(sealed_laws)}, expected {EXPECTED_N_LAWS}"
+    try:
+        from benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps import (
+            get_adversarial_healthcare_r9_sealed_eval_laws,
         )
-    if any(len(lw.draws) != EXPECTED_N_DRAWS for lw in sealed_laws):
-        raise RuntimeError(f"All sealed laws must have exactly {EXPECTED_N_DRAWS} draws")
+        from scripts.swarm import run_r9_dev_sweep as dev_adj
 
-    predictions_dir = output_dir / "predictions"
-    jobs_root = output_dir / "jobs"
-    commits_dir = output_dir / "commitments"
-    for d in (output_dir, predictions_dir, jobs_root / "round9_unified", jobs_root / "v35_base", commits_dir):
-        d.mkdir(parents=True, exist_ok=True)
+        sealed_laws = tuple(get_adversarial_healthcare_r9_sealed_eval_laws())
+        if len(sealed_laws) != EXPECTED_N_LAWS:
+            raise RuntimeError(
+                f"Unexpected sealed law count {len(sealed_laws)}, expected {EXPECTED_N_LAWS}"
+            )
+        if any(len(lw.draws) != EXPECTED_N_DRAWS for lw in sealed_laws):
+            raise RuntimeError(f"All sealed laws must have exactly {EXPECTED_N_DRAWS} draws")
 
-    # Build canonical 432-job schedule (round9_unified factual + numeric ablations + v35_base factual)
-    tasks: list[dict[str, Any]] = []
-    expected_keys: set[tuple[str, str, int, str]] = set()
-    for variant in EXPECTED_VARIANTS:
-        for lw in sealed_laws:
-            for d in lw.draws:
-                ck = (variant, lw.law_id, int(d), "factual")
-                expected_keys.add(ck)
-                job_key = f"{lw.law_id}__d{int(d)}__factual"
-                tasks.append(
-                    {
-                        "variant": variant,
-                        "law_id": lw.law_id,
-                        "draw_idx": int(d),
-                        "control_kind": "factual",
-                        "seed": EXPECTED_SEED,
-                        "provenance": prov,
-                        "job_path": str(jobs_root / variant / f"{job_key}.json"),
-                        "commit_path": str(commits_dir / f"{variant}__{job_key}.json"),
-                        "predictions_dir": str(predictions_dir),
-                    }
-                )
-    for lw in sealed_laws:
-        if lw.family_id == "f3_numeric_notes":
-            for d in lw.draws:
-                for ctrl_k in EXPECTED_NUMERIC_ABLATION_CONTROLS:
-                    ck = ("round9_unified", lw.law_id, int(d), ctrl_k)
-                    expected_keys.add(ck)
-                    job_key = f"{lw.law_id}__d{int(d)}__{ctrl_k}"
+        predictions_dir = output_dir / "predictions"
+        jobs_root = output_dir / "jobs"
+        commits_dir = output_dir / "commitments"
+        for d in (
+            output_dir,
+            predictions_dir,
+            jobs_root / "round9_unified",
+            jobs_root / "v35_base",
+            commits_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Build canonical 432-job schedule (round9_unified factual + numeric ablations + v35_base factual)
+        tasks: list[dict[str, Any]] = []
+        for variant in EXPECTED_VARIANTS:
+            for lw in sealed_laws:
+                for d in lw.draws:
+                    job_key = f"{lw.law_id}__d{int(d)}__factual"
                     tasks.append(
                         {
-                            "variant": "round9_unified",
+                            "variant": variant,
                             "law_id": lw.law_id,
                             "draw_idx": int(d),
-                            "control_kind": ctrl_k,
+                            "control_kind": "factual",
                             "seed": EXPECTED_SEED,
                             "provenance": prov,
-                            "job_path": str(jobs_root / "round9_unified" / f"{job_key}.json"),
-                            "commit_path": str(commits_dir / f"round9_unified__{job_key}.json"),
+                            "job_path": str(jobs_root / variant / f"{job_key}.json"),
+                            "commit_path": str(commits_dir / f"{variant}__{job_key}.json"),
                             "predictions_dir": str(predictions_dir),
                         }
                     )
+        for lw in sealed_laws:
+            if lw.family_id == "f3_numeric_notes":
+                for d in lw.draws:
+                    for ctrl_k in EXPECTED_NUMERIC_ABLATION_CONTROLS:
+                        job_key = f"{lw.law_id}__d{int(d)}__{ctrl_k}"
+                        tasks.append(
+                            {
+                                "variant": "round9_unified",
+                                "law_id": lw.law_id,
+                                "draw_idx": int(d),
+                                "control_kind": ctrl_k,
+                                "seed": EXPECTED_SEED,
+                                "provenance": prov,
+                                "job_path": str(jobs_root / "round9_unified" / f"{job_key}.json"),
+                                "commit_path": str(commits_dir / f"round9_unified__{job_key}.json"),
+                                "predictions_dir": str(predictions_dir),
+                            }
+                        )
 
-    if len(tasks) != EXPECTED_TOTAL_JOBS:
-        raise RuntimeError(
-            f"Unexpected total sealed job count {len(tasks)}, expected {EXPECTED_TOTAL_JOBS}"
-        )
-
-    tc_tasks = [
-        {"law_id": lw.law_id, "draw_idx": int(d)}
-        for lw in sealed_laws
-        for d in lw.draws
-    ]
-
-    run_start_utc = _utc_now_iso()
-    t_wall0 = time.perf_counter()
-    print(
-        f"[r9-sealed] Starting {SUITE_NAME} head={prov['git_head'][:8]} "
-        f"manifest={prov['adv_r9_sealed_manifest_sha256'][:12]} "
-        f"jobs={len(tasks)} text_ctrl_checks={len(tc_tasks)} workers={n_workers}",
-        flush=True,
-    )
-
-    ctx = mp.get_context("spawn")
-    comm_by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
-    n_errors = 0
-    n_resumed = 0
-    sum_job_wall = 0.0
-    tc_entries: list[dict[str, Any]] = []
-
-    with ProcessPoolExecutor(max_workers=int(n_workers), mp_context=ctx) as pool:
-        tc_futs = [pool.submit(_worker_run_text_control_job, t) for t in tc_tasks]
-        est_futs = [pool.submit(_worker_run_sealed_estimator_job, t) for t in tasks]
-
-        done_cnt = 0
-        for fut in as_completed(est_futs):
-            res = fut.result()
-            done_cnt += 1
-            sum_job_wall += float(res.get("runtime_sec", 0.0))
-            if res.get("resumed"):
-                n_resumed += 1
-            if res.get("status") != "ok":
-                n_errors += 1
-                print(
-                    f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} ERROR: {res.get('error')}",
-                    flush=True,
-                )
-            else:
-                comm = res["commitment"]
-                ck = (
-                    str(comm["variant"]),
-                    str(comm["law_id"]),
-                    int(comm["draw_idx"]),
-                    str(comm["control_kind"]),
-                )
-                comm_by_key[ck] = comm
-                elapsed_wall = time.perf_counter() - t_wall0
-                print(
-                    f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} "
-                    f"state={res.get('state')} {res.get('runtime_sec', 0.0):.1f}s "
-                    f"{'(resumed) ' if res.get('resumed') else ''}(wall {elapsed_wall:.1f}s)",
-                    flush=True,
-                )
-
-        for fut in as_completed(tc_futs):
-            tc_res = fut.result()
-            if tc_res is not None:
-                tc_entries.append(tc_res)
-
-    tc_entries.sort(key=lambda e: (str(e["law_id"]), int(e["draw_idx"]), str(e["study_id"])))
-    tc_payload = {
-        "schema_version": "r9_frozen_text_controls_v1",
-        "suite": SUITE_NAME,
-        "n_note_bearing_studies": len(tc_entries),
-        "summary": summarize_frozen_text_controls(tc_entries),
-        "entries": tc_entries,
-    }
-    _atomic_write_json(output_dir / "frozen_text_controls.json", tc_payload)
-
-    # Single-writer deterministic emission_commitments.jsonl (sorted by key for reproducibility)
-    comm_jsonl_path = output_dir / "emission_commitments.jsonl"
-    tmp_comm = output_dir / f".emission_commitments.jsonl.tmp.{os.getpid()}"
-    with tmp_comm.open("w", encoding="utf-8") as cfh:
-        for ck in sorted(comm_by_key):
-            cfh.write(
-                json.dumps(
-                    comm_by_key[ck], sort_keys=True, separators=(",", ":"), allow_nan=False
-                )
-                + "\n"
+        if len(tasks) != EXPECTED_TOTAL_JOBS:
+            raise RuntimeError(
+                f"Unexpected total sealed job count {len(tasks)}, expected {EXPECTED_TOTAL_JOBS}"
             )
-    os.replace(tmp_comm, comm_jsonl_path)
-    comm_file_sha = _sha256_file(comm_jsonl_path)
 
-    calendar_wall_sec = round(time.perf_counter() - t_wall0, 2)
-    run_end_utc = _utc_now_iso()
+        tc_tasks = [
+            {"law_id": lw.law_id, "draw_idx": int(d)}
+            for lw in sealed_laws
+            for d in lw.draws
+        ]
 
-    run_meta = {
-        "schema_version": SEALED_RUN_SCHEMA_VERSION,
-        "suite": SUITE_NAME,
-        "blind_sealed_status": "ACTIVE",
-        "seed": EXPECTED_SEED,
-        "n_laws": EXPECTED_N_LAWS,
-        "n_draws": EXPECTED_N_DRAWS,
-        "n_jobs_expected": EXPECTED_TOTAL_JOBS,
-        "n_jobs_committed": len(comm_by_key),
-        "n_errors": n_errors,
-        "n_resumed": n_resumed,
-        "workers": int(n_workers),
-        "run_start_utc": run_start_utc,
-        "run_end_utc": run_end_utc,
-        "calendar_wall_time_sec": calendar_wall_sec,
-        "sum_job_wall_time_sec": round(sum_job_wall, 2),
-        "emission_commitments_sha256": comm_file_sha,
-        "code_provenance": prov,
-    }
-    _atomic_write_json(output_dir / "run_meta.json", run_meta)
-
-    gate6_report = None
-    if run_gate6_probes:
-        gate6_report = dev_adj._run_gate6_probes("round9_unified", {})
-        _atomic_write_json(output_dir / "gate6_probes.json", gate6_report)
-
-    # Compute complete protocol_r9.md Gates 1-5 (`d8_strict`) scorecard
-    cand_all = _load_variant_jobs(jobs_root / "round9_unified")
-    base_all = _load_variant_jobs(jobs_root / "v35_base")
-    sc = dev_adj.score_records(
-        cand_all,
-        base_all,
-        laws=sealed_laws,
-        threshold_profile="d8_strict",
-        gate6_report=gate6_report,
-        suite_label=SUITE_NAME,
-        manifest_sha256=EXPECTED_MANIFEST_SHA256,
-        cand_dir_str=str(jobs_root / "round9_unified"),
-        base_dir_str=str(jobs_root / "v35_base"),
-    )
-    _write_d8_scorecard_files(output_dir, sc)
-
-    if n_errors > 0:
-        raise RuntimeError(
-            f"adv_r9_sealed finished with {n_errors} job error(s); refusing authoritative verification"
+        run_start_utc = _utc_now_iso()
+        t_wall0 = time.perf_counter()
+        print(
+            f"[r9-sealed] Starting {SUITE_NAME} head={prov['git_head'][:8]} "
+            f"manifest={prov['adv_r9_sealed_manifest_sha256'][:12]} "
+            f"jobs={len(tasks)} text_ctrl_checks={len(tc_tasks)} workers={n_workers}",
+            flush=True,
         )
 
-    _complete_one_shot_execution_claim(claim_path, emission_commitments_sha256=comm_file_sha)
+        ctx = mp.get_context("spawn")
+        comm_by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+        n_errors = 0
+        n_resumed = 0
+        sum_job_wall = 0.0
+        tc_entries: list[dict[str, Any]] = []
+
+        with ProcessPoolExecutor(max_workers=int(n_workers), mp_context=ctx) as pool:
+            tc_futs = [pool.submit(_worker_run_text_control_job, t) for t in tc_tasks]
+            est_futs = [pool.submit(_worker_run_sealed_estimator_job, t) for t in tasks]
+
+            done_cnt = 0
+            for fut in as_completed(est_futs):
+                res = fut.result()
+                done_cnt += 1
+                sum_job_wall += float(res.get("runtime_sec", 0.0))
+                if res.get("resumed"):
+                    n_resumed += 1
+                if res.get("status") != "ok":
+                    n_errors += 1
+                    print(
+                        f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} ERROR: {res.get('error')}",
+                        flush=True,
+                    )
+                else:
+                    comm = res["commitment"]
+                    ck = (
+                        str(comm["variant"]),
+                        str(comm["law_id"]),
+                        int(comm["draw_idx"]),
+                        str(comm["control_kind"]),
+                    )
+                    comm_by_key[ck] = comm
+                    elapsed_wall = time.perf_counter() - t_wall0
+                    print(
+                        f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} "
+                        f"state={res.get('state')} {res.get('runtime_sec', 0.0):.1f}s "
+                        f"{'(resumed) ' if res.get('resumed') else ''}(wall {elapsed_wall:.1f}s)",
+                        flush=True,
+                    )
+
+            for fut in as_completed(tc_futs):
+                tc_res = fut.result()
+                if tc_res is not None:
+                    tc_entries.append(tc_res)
+
+        tc_entries.sort(key=lambda e: (str(e["law_id"]), int(e["draw_idx"]), str(e["study_id"])))
+        tc_payload = {
+            "schema_version": "r9_frozen_text_controls_v1",
+            "suite": SUITE_NAME,
+            "n_note_bearing_studies": len(tc_entries),
+            "summary": summarize_frozen_text_controls(tc_entries),
+            "entries": tc_entries,
+        }
+        _atomic_write_json(output_dir / "frozen_text_controls.json", tc_payload)
+
+        # Single-writer deterministic emission_commitments.jsonl (sorted by key for reproducibility)
+        comm_jsonl_path = output_dir / "emission_commitments.jsonl"
+        tmp_comm = output_dir / f".emission_commitments.jsonl.tmp.{os.getpid()}"
+        with tmp_comm.open("w", encoding="utf-8") as cfh:
+            for ck in sorted(comm_by_key):
+                cfh.write(
+                    json.dumps(
+                        comm_by_key[ck], sort_keys=True, separators=(",", ":"), allow_nan=False
+                    )
+                    + "\n"
+                )
+        os.replace(tmp_comm, comm_jsonl_path)
+        comm_file_sha = _sha256_file(comm_jsonl_path)
+
+        calendar_wall_sec = round(time.perf_counter() - t_wall0, 2)
+        run_end_utc = _utc_now_iso()
+
+        run_meta = {
+            "schema_version": SEALED_RUN_SCHEMA_VERSION,
+            "suite": SUITE_NAME,
+            "blind_sealed_status": "ACTIVE",
+            "seed": EXPECTED_SEED,
+            "n_laws": EXPECTED_N_LAWS,
+            "n_draws": EXPECTED_N_DRAWS,
+            "n_jobs_expected": EXPECTED_TOTAL_JOBS,
+            "n_jobs_committed": len(comm_by_key),
+            "n_errors": n_errors,
+            "n_resumed": n_resumed,
+            "workers": int(n_workers),
+            "run_start_utc": run_start_utc,
+            "run_end_utc": run_end_utc,
+            "calendar_wall_time_sec": calendar_wall_sec,
+            "sum_job_wall_time_sec": round(sum_job_wall, 2),
+            "emission_commitments_sha256": comm_file_sha,
+            "code_provenance": prov,
+        }
+        _atomic_write_json(output_dir / "run_meta.json", run_meta)
+
+        gate6_report = None
+        if run_gate6_probes:
+            g6_raw = dev_adj._run_gate6_probes(
+                "round9_unified", {}, commit_sha=str(prov["git_head"])
+            )
+            _atomic_write_json(output_dir / "gate6_probes.json", g6_raw)
+            gate6_report = dev_adj._load_gate6_json(
+                output_dir / "gate6_probes.json",
+                expected_commit_sha=str(prov["git_head"]),
+                expected_variant="round9_unified",
+            )
+
+        # Compute complete protocol_r9.md Gates 1-5 (`d8_strict`) scorecard
+        cand_all = _load_variant_jobs(jobs_root / "round9_unified")
+        base_all = _load_variant_jobs(jobs_root / "v35_base")
+        sc = dev_adj.score_records(
+            cand_all,
+            base_all,
+            laws=sealed_laws,
+            threshold_profile="d8_strict",
+            gate6_report=gate6_report,
+            suite_label=SUITE_NAME,
+            manifest_sha256=EXPECTED_MANIFEST_SHA256,
+            cand_dir_str=str(jobs_root / "round9_unified"),
+            base_dir_str=str(jobs_root / "v35_base"),
+        )
+        _write_d8_scorecard_files(output_dir, sc)
+
+        if n_errors > 0:
+            raise RuntimeError(
+                f"adv_r9_sealed finished with {n_errors} job error(s); refusing authoritative verification"
+            )
+
+        _complete_one_shot_execution_claim(
+            claim_handle, emission_commitments_sha256=comm_file_sha
+        )
+    except BaseException as exc:
+        _mark_one_shot_claim_interrupted(
+            claim_handle, reason=f"{type(exc).__name__}: {exc}"
+        )
+        raise
+    finally:
+        claim_handle.release()
 
     ver_report = verify_sealed_run(
         output_dir,
         expected_git_head=expected_git_head,
         expected_commitments_sha256=comm_file_sha,
-        expected_job_keys=expected_keys,
         require_text_controls=True,
         recompute_scorecard=True,
         write_report=True,

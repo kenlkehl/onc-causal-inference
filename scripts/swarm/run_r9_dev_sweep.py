@@ -665,7 +665,7 @@ def binary_logit_calibration(
         and float(abs(cg_c[0])) <= 1e-7
     )
 
-    degenerate = bool((not kkt_ok) or (std_eta <= 1e-6 and std_y > 0.02))
+    degenerate = bool((not kkt_ok) or (not citl_ok) or (std_eta <= 1e-6 and std_y > 0.02))
     slope = float(th[1]) if kkt_ok else float("nan")
     intercept = float(th[0]) if kkt_ok else float("nan")
     citl = float(th_c[0]) if citl_ok else float("nan")
@@ -3292,10 +3292,329 @@ FROZEN_R9_GATE6_REQUIRED_DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+FROZEN_R9_PROBE6_BASELINE_ID = "V35_BASE@f6421215"
 FROZEN_R9_PROBE6_BASELINE_GIT_HEAD = "f6421215abbd3c6510b3519de9b94210a2b91da3"
 FROZEN_R9_PROBE6_BASELINE_SHA256 = (
     "8111175c784a61b5a9a6ac79a5783625b834daa2c68727e9e8f5ae237eb2f963"
 )
+FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_CLEAN = 0.31310005287978326
+FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_NOISY = 0.49620132089455904
+FROZEN_R9_PROBE6_REFERENCE_PER_SEED: tuple[dict[str, Any], ...] = (
+    {"seed": 0, "study_seed": 61, "flat_pehe": 0.5483200956692013, "eif_se_n": 0.09418010101134103},
+    {"seed": 1, "study_seed": 62, "flat_pehe": 0.5675402758776209, "eif_se_n": 0.09417390088927607},
+    {"seed": 2, "study_seed": 63, "flat_pehe": 0.5553505205293705, "eif_se_n": 0.09416932608409742},
+    {"seed": 3, "study_seed": 64, "flat_pehe": 0.5147535226337141, "eif_se_n": 0.09423281083287575},
+    {"seed": 4, "study_seed": 65, "flat_pehe": 0.5074935867801003, "eif_se_n": 0.09417834250070573},
+)
+_GATE6_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GATE6_ALLOWED_VARIANTS: frozenset[str] = frozenset({"round9_unified", "v35_base"})
+
+
+def _g6_req_num(
+    val: Any,
+    *,
+    ctx: str,
+    allow_neg: bool = False,
+    strictly_pos: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Gate 6 {ctx} must be finite numeric, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"Gate 6 {ctx} must be finite, got {val!r}")
+    if strictly_pos and fv <= 0.0:
+        raise ValueError(f"Gate 6 {ctx} must be > 0, got {fv}")
+    if (not allow_neg) and fv < 0.0:
+        raise ValueError(f"Gate 6 {ctx} must be >= 0, got {fv}")
+    return fv
+
+
+def _g6_req_bool(val: Any, *, ctx: str) -> bool:
+    if type(val) is not bool:
+        raise ValueError(f"Gate 6 {ctx} must be strict bool, got {val!r}")
+    return val
+
+
+def _g6_req_int(val: Any, *, ctx: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Gate 6 {ctx} must be strict int, got {val!r}")
+    return int(val)
+
+
+def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bool:
+    """Independently authenticate numerical details & recompute strict verdict for one frozen Gate 6 probe (P1-03D)."""
+    if pname == "treatment_swap_equivariance":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if not math.isclose(tol, 1e-3, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen 1e-3")
+        by_out = det.get("by_outcome")
+        if not isinstance(by_out, Mapping) or set(by_out.keys()) != {"binary", "continuous"}:
+            raise ValueError(f"Gate 6 {pname}.by_outcome must have exact keys {{'binary', 'continuous'}}")
+        errs = [_g6_req_num(by_out[k], ctx=f"{pname}.by_outcome.{k}") for k in ("binary", "continuous")]
+        max_err = _g6_req_num(det.get("max_norm_err"), ctx=f"{pname}.max_norm_err")
+        if not math.isclose(max_err, max(errs), rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"Gate 6 {pname}.max_norm_err={max_err} inconsistent with by_outcome max={max(errs)}")
+        return bool(max_err <= tol)
+
+    if pname == "continuous_affine_equivariance":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if not math.isclose(tol, 2e-3, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen 2e-3")
+        if det.get("include_negative") is not True:
+            raise ValueError(f"Gate 6 {pname}.include_negative must be exact True, got {det.get('include_negative')!r}")
+        by_tr = det.get("by_transform")
+        if not isinstance(by_tr, Mapping) or set(by_tr.keys()) != {"pos", "neg"}:
+            raise ValueError(f"Gate 6 {pname}.by_transform must have exact keys {{'pos', 'neg'}}")
+        req_c = ("mu0", "mu1", "cate", "ate", "ate_se")
+        all_errs: list[float] = []
+        pos_map: dict[str, float] = {}
+        for trk in ("pos", "neg"):
+            sub = by_tr[trk]
+            if not isinstance(sub, Mapping) or set(sub.keys()) != set(req_c):
+                raise ValueError(f"Gate 6 {pname}.by_transform.{trk} must have exact keys {req_c}")
+            for ck in req_c:
+                v = _g6_req_num(sub[ck], ctx=f"{pname}.by_transform.{trk}.{ck}")
+                all_errs.append(v)
+                if trk == "pos":
+                    pos_map[ck] = v
+        comps = det.get("components")
+        if not isinstance(comps, Mapping) or set(comps.keys()) != set(req_c):
+            raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
+        for ck in req_c:
+            cv = _g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}")
+            if not math.isclose(cv, pos_map[ck], rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f"Gate 6 {pname}.components.{ck}={cv} inconsistent with by_transform.pos={pos_map[ck]}")
+        max_err = _g6_req_num(det.get("max_norm_err"), ctx=f"{pname}.max_norm_err")
+        if not math.isclose(max_err, max(all_errs), rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"Gate 6 {pname}.max_norm_err={max_err} inconsistent with by_transform max={max(all_errs)}")
+        return bool(max_err <= tol)
+
+    if pname == "column_permutation_and_coding_invariance":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if not math.isclose(tol, 2e-3, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen 2e-3")
+        comps = det.get("components")
+        req_c = ("mu0", "mu1", "cate", "ate")
+        if not isinstance(comps, Mapping) or set(comps.keys()) != set(req_c):
+            raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
+        errs = [_g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}") for ck in req_c]
+        max_err = _g6_req_num(det.get("max_err"), ctx=f"{pname}.max_err")
+        if not math.isclose(max_err, max(errs), rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"Gate 6 {pname}.max_err={max_err} inconsistent with components max={max(errs)}")
+        return bool(max_err <= tol)
+
+    if pname == "query_batch_independence":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if tol != 0.0:
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen exact 0.0")
+        comps = det.get("components")
+        req_c = ("mu0", "mu1", "cate")
+        if not isinstance(comps, Mapping) or set(comps.keys()) != set(req_c):
+            raise ValueError(f"Gate 6 {pname}.components must have exact keys {req_c}")
+        errs = [_g6_req_num(comps[ck], ctx=f"{pname}.components.{ck}") for ck in req_c]
+        max_err = _g6_req_num(det.get("max_err"), ctx=f"{pname}.max_err")
+        if not math.isclose(max_err, max(errs), rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.max_err={max_err} inconsistent with components max={max(errs)}")
+        return bool(max_err <= tol)
+
+    if pname == "confounded_null_and_prognostic_pair_falsification":
+        all_sub_ok = True
+        ates: dict[str, float] = {}
+        for sub_k in ("rct_null", "conf_null_pos", "conf_null_rev", "prog_pair_null"):
+            sub = det.get(sub_k)
+            if not isinstance(sub, Mapping):
+                raise ValueError(f"Gate 6 {pname}.{sub_k} must be a mapping")
+            ate_v = _g6_req_num(sub.get("ate"), ctx=f"{pname}.{sub_k}.ate", allow_neg=True)
+            eif_v = _g6_req_num(sub.get("eif_se_n"), ctx=f"{pname}.{sub_k}.eif_se_n", strictly_pos=True)
+            lim_v = _g6_req_num(sub.get("ate_limit"), ctx=f"{pname}.{sub_k}.ate_limit", strictly_pos=True)
+            exp_lim = max(3.2 * eif_v, 0.065)
+            if not math.isclose(lim_v, exp_lim, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f"Gate 6 {pname}.{sub_k}.ate_limit={lim_v} inconsistent with max(3.2*eif_se_n, 0.065)={exp_lim}")
+            het_v = _g6_req_num(sub.get("false_het_sd"), ctx=f"{pname}.{sub_k}.false_het_sd")
+            sub_pass = _g6_req_bool(sub.get("passed"), ctx=f"{pname}.{sub_k}.passed")
+            recomp_sub = bool(abs(ate_v) <= lim_v and het_v <= 0.06)
+            if sub_pass is not recomp_sub:
+                raise ValueError(
+                    f"Gate 6 {pname}.{sub_k}.passed={sub_pass} contradicts numerical evidence ({recomp_sub})"
+                )
+            ates[sub_k] = ate_v
+            all_sub_ok = all_sub_ok and recomp_sub
+        rev_gap = _g6_req_num(det.get("conf_reversal_gap"), ctx=f"{pname}.conf_reversal_gap")
+        exp_gap = abs(ates["conf_null_pos"] - ates["conf_null_rev"])
+        if not math.isclose(rev_gap, exp_gap, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Gate 6 {pname}.conf_reversal_gap={rev_gap} inconsistent with |pos-rev|={exp_gap}"
+            )
+        return bool(all_sub_ok and rev_gap <= 0.075)
+
+    if pname == "text_note_order_and_boilerplate_invariance":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if not math.isclose(tol, 0.05, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen 0.05")
+        rev_err = _g6_req_num(det.get("note_order_max_err"), ctx=f"{pname}.note_order_max_err")
+        bp_err = _g6_req_num(det.get("boilerplate_shift"), ctx=f"{pname}.boilerplate_shift")
+        return bool(rev_err <= 1e-4 and bp_err <= tol)
+
+    if pname == "small_n_stability":
+        all_ok = True
+        for ot, floor_lim in (("binary", 0.25), ("continuous", 1.2)):
+            sub = det.get(ot)
+            if not isinstance(sub, Mapping):
+                raise ValueError(f"Gate 6 {pname}.{ot} must be a mapping")
+            ate_err = _g6_req_num(sub.get("ate_err"), ctx=f"{pname}.{ot}.ate_err")
+            eif_se = _g6_req_num(sub.get("eif_se_n"), ctx=f"{pname}.{ot}.eif_se_n", strictly_pos=True)
+            coh = _g6_req_num(sub.get("coh"), ctx=f"{pname}.{ot}.coh")
+            sub_pass = _g6_req_bool(sub.get("passed"), ctx=f"{pname}.{ot}.passed")
+            recomp = bool(coh < 1e-8 and ate_err <= max(4.5 * eif_se, floor_lim))
+            if sub_pass is not recomp:
+                raise ValueError(
+                    f"Gate 6 {pname}.{ot}.passed={sub_pass} contradicts numerical evidence ({recomp})"
+                )
+            all_ok = all_ok and recomp
+        return bool(all_ok)
+
+    if pname == "rmst_swap_and_horizon_equivariance":
+        tol = _g6_req_num(det.get("tol"), ctx=f"{pname}.tol")
+        if not math.isclose(tol, 2e-3, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Gate 6 {pname}.tol={tol} does not match frozen 2e-3")
+        sw = _g6_req_num(det.get("swap_norm_err"), ctx=f"{pname}.swap_norm_err")
+        sc = _g6_req_num(det.get("horizon_scale_norm_err"), ctx=f"{pname}.horizon_scale_norm_err")
+        return bool(max(sw, sc) <= tol)
+
+    if pname == "high_dim_noise_do_no_harm_multiseed":
+        if det.get("baseline_id") != FROZEN_R9_PROBE6_BASELINE_ID:
+            raise ValueError(f"Gate 6 Probe 6 baseline_id mismatch: got {det.get('baseline_id')!r}")
+        if det.get("baseline_git_head") != FROZEN_R9_PROBE6_BASELINE_GIT_HEAD:
+            raise ValueError(
+                f"Gate 6 Probe 6 baseline_git_head mismatch: got {det.get('baseline_git_head')!r}"
+            )
+        if det.get("baseline_sha256") != FROZEN_R9_PROBE6_BASELINE_SHA256:
+            raise ValueError(
+                f"Gate 6 Probe 6 baseline_sha256 mismatch: got {det.get('baseline_sha256')!r}"
+            )
+        base_clean = _g6_req_num(det.get("baseline_mean_pehe_clean"), ctx="Probe6.baseline_mean_pehe_clean", strictly_pos=True)
+        base_noisy = _g6_req_num(det.get("baseline_mean_pehe_noisy"), ctx="Probe6.baseline_mean_pehe_noisy", strictly_pos=True)
+        if not math.isclose(base_clean, FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_CLEAN, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Gate 6 Probe 6 baseline_mean_pehe_clean={base_clean} != frozen {FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_CLEAN}"
+            )
+        if not math.isclose(base_noisy, FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_NOISY, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Gate 6 Probe 6 baseline_mean_pehe_noisy={base_noisy} != frozen {FROZEN_R9_PROBE6_BASELINE_MEAN_PEHE_NOISY}"
+            )
+        if _g6_req_int(det.get("n_seeds"), ctx="Probe6.n_seeds") != 5:
+            raise ValueError(f"Gate 6 Probe 6 n_seeds must be 5, got {det.get('n_seeds')!r}")
+        if _g6_req_int(det.get("p_noise_added"), ctx="Probe6.p_noise_added") != 200:
+            raise ValueError(f"Gate 6 Probe 6 p_noise_added must be 200, got {det.get('p_noise_added')!r}")
+        if det.get("vary_study_seed") is not True:
+            raise ValueError(f"Gate 6 Probe 6 vary_study_seed must be True, got {det.get('vary_study_seed')!r}")
+        if "strict_probe_seed" in det and _g6_req_int(det.get("strict_probe_seed"), ctx="Probe6.strict_probe_seed") != 0:
+            raise ValueError(f"Gate 6 Probe 6 strict_probe_seed must be 0, got {det.get('strict_probe_seed')!r}")
+        if "seeds" in det:
+            seeds_v = det.get("seeds")
+            if not isinstance(seeds_v, list) or len(seeds_v) != 5 or any(
+                isinstance(s, bool) or not isinstance(s, int) for s in seeds_v
+            ) or seeds_v != [0, 1, 2, 3, 4]:
+                raise ValueError(f"Gate 6 Probe 6 seeds must be [0, 1, 2, 3, 4], got {seeds_v!r}")
+        per_seed = det.get("per_seed")
+        if not isinstance(per_seed, list) or len(per_seed) != 5:
+            raise ValueError(
+                f"Gate 6 Probe 6 'per_seed' must be a 5-seed list, got {type(per_seed).__name__}"
+            )
+        pehe_c_list: list[float] = []
+        pehe_n_list: list[float] = []
+        flat_list: list[float] = []
+        ate_c_list: list[float] = []
+        ate_n_list: list[float] = []
+        eif_list: list[float] = []
+        for idx, ref_row in enumerate(FROZEN_R9_PROBE6_REFERENCE_PER_SEED):
+            row = per_seed[idx]
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}] must be a mapping, got {row!r}")
+            if _g6_req_int(row.get("seed"), ctx=f"Probe6.per_seed[{idx}].seed") != ref_row["seed"]:
+                raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].seed mismatch: {row.get('seed')!r}")
+            if _g6_req_int(row.get("study_seed"), ctx=f"Probe6.per_seed[{idx}].study_seed") != ref_row["study_seed"]:
+                raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].study_seed mismatch: {row.get('study_seed')!r}")
+            pc = _g6_req_num(row.get("pehe_clean"), ctx=f"Probe6.per_seed[{idx}].pehe_clean", strictly_pos=True)
+            pn = _g6_req_num(row.get("pehe_noisy"), ctx=f"Probe6.per_seed[{idx}].pehe_noisy", strictly_pos=True)
+            fp = _g6_req_num(row.get("flat_pehe"), ctx=f"Probe6.per_seed[{idx}].flat_pehe", strictly_pos=True)
+            es = _g6_req_num(row.get("eif_se_n"), ctx=f"Probe6.per_seed[{idx}].eif_se_n", strictly_pos=True)
+            ac = _g6_req_num(row.get("ate_err_clean"), ctx=f"Probe6.per_seed[{idx}].ate_err_clean")
+            an = _g6_req_num(row.get("ate_err_noisy"), ctx=f"Probe6.per_seed[{idx}].ate_err_noisy")
+            if not math.isclose(fp, ref_row["flat_pehe"], rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].flat_pehe={fp} != frozen {ref_row['flat_pehe']}")
+            if not math.isclose(es, ref_row["eif_se_n"], rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].eif_se_n={es} != frozen {ref_row['eif_se_n']}")
+            pehe_c_list.append(pc)
+            pehe_n_list.append(pn)
+            flat_list.append(fp)
+            ate_c_list.append(ac)
+            ate_n_list.append(an)
+            eif_list.append(es)
+
+        mean_clean = float(np.mean(pehe_c_list))
+        mean_noisy = float(np.mean(pehe_n_list))
+        mean_flat = float(np.mean(flat_list))
+        mean_ate_clean = float(np.mean(ate_c_list))
+        mean_ate_noisy = float(np.mean(ate_n_list))
+        mean_eif_se = float(np.mean(eif_list))
+        for mk, mv in (
+            ("mean_pehe_clean", mean_clean),
+            ("mean_pehe_noisy", mean_noisy),
+            ("mean_flat_pehe", mean_flat),
+            ("mean_ate_err_clean", mean_ate_clean),
+            ("mean_ate_err_noisy", mean_ate_noisy),
+            ("mean_eif_se_n", mean_eif_se),
+        ):
+            got_m = _g6_req_num(det.get(mk), ctx=f"Probe6.{mk}")
+            if not math.isclose(got_m, mv, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f"Gate 6 Probe 6 {mk}={got_m} inconsistent with per_seed mean={mv}")
+
+        all_ate_clean_ok = all(ac <= 3.5 * es for ac, es in zip(ate_c_list, eif_list))
+        all_ate_noisy_ok = all(an <= 3.5 * es for an, es in zip(ate_n_list, eif_list))
+        mean_ate_clean_ok = mean_ate_clean <= 2.0 * mean_eif_se
+        mean_ate_noisy_ok = mean_ate_noisy <= 2.0 * mean_eif_se
+        all_ate_ok = bool(all_ate_clean_ok and all_ate_noisy_ok and mean_ate_clean_ok and mean_ate_noisy_ok)
+
+        all_clean_080 = all(pc <= 0.80 * fp for pc, fp in zip(pehe_c_list, flat_list))
+        mean_clean_054 = mean_clean <= 0.54 * mean_flat
+        mean_clean_beats_base = mean_clean <= base_clean
+        clean_ok = bool(all_clean_080 and mean_clean_054 and mean_clean_beats_base)
+
+        all_noisy_078 = all(pn <= 0.78 * fp for pn, fp in zip(pehe_n_list, flat_list))
+        mean_noisy_068 = mean_noisy <= 0.68 * mean_flat
+        mean_noisy_beats_base = mean_noisy <= 0.78 * base_noisy
+        n_noisy_le_068 = sum(1 for pn, fp in zip(pehe_n_list, flat_list) if pn <= 0.68 * fp)
+        seeds_noisy_068_ok = n_noisy_le_068 >= 3
+        noisy_ok = bool(all_noisy_078 and mean_noisy_068 and mean_noisy_beats_base and seeds_noisy_068_ok)
+
+        for bk, bv in (
+            ("all_ate_clean_ok", all_ate_clean_ok),
+            ("all_ate_noisy_ok", all_ate_noisy_ok),
+            ("mean_ate_clean_ok", mean_ate_clean_ok),
+            ("mean_ate_noisy_ok", mean_ate_noisy_ok),
+            ("all_ate_ok", all_ate_ok),
+            ("all_clean_nonflat_080", all_clean_080),
+            ("mean_clean_nonflat_054_passed", mean_clean_054),
+            ("mean_clean_beats_base_passed", mean_clean_beats_base),
+            ("all_noisy_nonflat_078", all_noisy_078),
+            ("mean_noisy_nonflat_068_passed", mean_noisy_068),
+            ("mean_noisy_beats_base_078_passed", mean_noisy_beats_base),
+            ("seeds_noisy_068_ge3_passed", seeds_noisy_068_ok),
+        ):
+            got_b = _g6_req_bool(det.get(bk), ctx=f"Probe6.{bk}")
+            if got_b is not bv:
+                raise ValueError(
+                    f"Gate 6 Probe 6 {bk}={got_b} contradicts recomputed evidence ({bv})"
+                )
+        got_n68 = _g6_req_int(det.get("n_seeds_noisy_le_068_flat"), ctx="Probe6.n_seeds_noisy_le_068_flat")
+        if got_n68 != n_noisy_le_068:
+            raise ValueError(
+                f"Gate 6 Probe 6 n_seeds_noisy_le_068_flat={got_n68} != recomputed {n_noisy_le_068}"
+            )
+        return bool(all_ate_ok and clean_ok and noisy_ok)
+
+    raise ValueError(f"Unknown frozen Gate 6 probe {pname!r}")
 
 
 def _write_jobs_sha256_manifest(
@@ -3439,34 +3758,36 @@ def _normalize_gate6_report(
             raise ValueError(
                 f"Gate 6 probe {pname!r} details missing required evidence keys: {miss_dk}"
             )
-        if pname == "high_dim_noise_do_no_harm_multiseed":
-            per_seed = det.get("per_seed")
-            if not isinstance(per_seed, list) or len(per_seed) != 5:
-                raise ValueError(
-                    f"Gate 6 Probe 6 'per_seed' must be a 5-seed list, got {type(per_seed).__name__} len={len(per_seed) if isinstance(per_seed, list) else 'n/a'}"
-                )
-            if det.get("baseline_git_head") != FROZEN_R9_PROBE6_BASELINE_GIT_HEAD:
-                raise ValueError(
-                    f"Gate 6 Probe 6 baseline_git_head mismatch: got {det.get('baseline_git_head')!r}"
-                )
-            if det.get("baseline_sha256") != FROZEN_R9_PROBE6_BASELINE_SHA256:
-                raise ValueError(
-                    f"Gate 6 Probe 6 baseline_sha256 mismatch: got {det.get('baseline_sha256')!r}"
-                )
+        # P1-03D: Independently authenticate numerical probe details & recompute verdict!
+        recomputed_probe_passed = _authenticate_gate6_probe_evidence(pname, det)
+        if pr["passed"] is not recomputed_probe_passed:
+            raise ValueError(
+                f"Gate 6 probe {pname!r} reported passed={pr['passed']} contradicts "
+                f"recomputed numerical evidence ({recomputed_probe_passed})"
+            )
         probes_out.append(pr)
 
+    # P1-03D: Require explicit raw candidate provenance (commit_sha + variant) — NEVER backfill from expected!
     raw_commit = raw.get("commit_sha")
-    if expected_commit_sha and isinstance(raw_commit, str) and raw_commit.strip():
-        if raw_commit.strip() != expected_commit_sha.strip():
-            raise ValueError(
-                f"Gate 6 report commit_sha mismatch: got {raw_commit!r}, expected {expected_commit_sha!r}"
-            )
+    if not isinstance(raw_commit, str) or not _GATE6_HEX40_RE.match(raw_commit.strip()):
+        raise ValueError(
+            f"Gate 6 report missing valid raw 40-hex 'commit_sha', got {raw_commit!r}"
+        )
+    commit_sha_clean = raw_commit.strip()
+    if expected_commit_sha and commit_sha_clean != expected_commit_sha.strip():
+        raise ValueError(
+            f"Gate 6 report commit_sha mismatch: got {commit_sha_clean!r}, expected {expected_commit_sha!r}"
+        )
     raw_var = raw.get("variant")
-    if expected_variant and isinstance(raw_var, str) and raw_var.strip():
-        if raw_var.strip() != expected_variant.strip():
-            raise ValueError(
-                f"Gate 6 report variant mismatch: got {raw_var!r}, expected {expected_variant!r}"
-            )
+    if not isinstance(raw_var, str) or raw_var.strip() not in _GATE6_ALLOWED_VARIANTS:
+        raise ValueError(
+            f"Gate 6 report missing valid raw 'variant' in {sorted(_GATE6_ALLOWED_VARIANTS)}, got {raw_var!r}"
+        )
+    variant_clean = raw_var.strip()
+    if expected_variant and variant_clean != expected_variant.strip():
+        raise ValueError(
+            f"Gate 6 report variant mismatch: got {variant_clean!r}, expected {expected_variant!r}"
+        )
 
     n_total = len(probes_out)
     n_passed = sum(1 for p in probes_out if p["passed"])
@@ -3480,32 +3801,39 @@ def _normalize_gate6_report(
     if "n_passed" in raw and (isinstance(raw["n_passed"], bool) or int(raw["n_passed"]) != n_passed):
         raise ValueError(f"Gate 6 report 'n_passed'={raw['n_passed']!r} != {n_passed}")
 
+    summary_probes_out = {
+        p["name"]: {
+            "passed": p["passed"],
+            "mandatory": p["mandatory"],
+            "details": p["details"],
+        }
+        for p in probes_out
+    }
+    raw_summary = raw.get("summary")
+    if raw_summary is not None:
+        if not isinstance(raw_summary, Mapping):
+            raise ValueError("Gate 6 report 'summary' must be a mapping when present")
+        if raw_summary.get("passed") is not expected_passed:
+            raise ValueError(
+                f"Gate 6 report summary.passed={raw_summary.get('passed')!r} disagrees with {expected_passed}"
+            )
+        if "probes" in raw_summary and _json_safe(raw_summary["probes"]) != summary_probes_out:
+            raise ValueError("Gate 6 report summary.probes disagrees with top-level probes")
+
     out: dict[str, Any] = {
         "passed": bool(expected_passed),
         "n_passed": int(n_passed),
         "n_total": int(n_total),
         "roster_verified": True,
+        "evidence_verified": True,
+        "commit_sha": commit_sha_clean,
+        "variant": variant_clean,
         "probes": probes_out,
         "summary": {
             "passed": bool(expected_passed),
-            "probes": {
-                p["name"]: {
-                    "passed": p["passed"],
-                    "mandatory": p["mandatory"],
-                    "details": p["details"],
-                }
-                for p in probes_out
-            },
+            "probes": summary_probes_out,
         },
     }
-    if isinstance(raw_commit, str) and raw_commit.strip():
-        out["commit_sha"] = raw_commit.strip()
-    elif expected_commit_sha:
-        out["commit_sha"] = expected_commit_sha.strip()
-    if isinstance(raw_var, str) and raw_var.strip():
-        out["variant"] = raw_var.strip()
-    elif expected_variant:
-        out["variant"] = expected_variant.strip()
     if source_path is not None:
         out["source_path"] = source_path
     elif isinstance(raw.get("source_path"), str):
@@ -3535,12 +3863,18 @@ def _load_gate6_json(
     )
 
 
-def _run_gate6_probes(variant: str, overrides: Mapping[str, Any]) -> dict[str, Any]:
+def _run_gate6_probes(
+    variant: str,
+    overrides: Mapping[str, Any],
+    *,
+    commit_sha: str | None = None,
+) -> dict[str, Any]:
     from benchmarks.swarm_bench_v1.anti_cheating import (
         get_frozen_v35_base_probe6_baseline,
         run_r9_strict_invariance_probes,
     )
 
+    eff_commit = (commit_sha.strip() if isinstance(commit_sha, str) and commit_sha.strip() else _git_head_sha())
     est = _build_estimator(variant, overrides)
     rep = run_r9_strict_invariance_probes(
         est, baseline_probe6=get_frozen_v35_base_probe6_baseline()
@@ -3560,8 +3894,10 @@ def _run_gate6_probes(variant: str, overrides: Mapping[str, Any]) -> dict[str, A
             "n_passed": sum(1 for p in rep.probes if p.passed),
             "n_total": len(rep.probes),
             "probes": probes_out,
+            "commit_sha": eff_commit,
             "variant": variant,
         },
+        expected_commit_sha=eff_commit,
         expected_variant=variant,
     )
 
@@ -3768,11 +4104,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     exp_commit_g6: str | None = args.commit_sha.strip() or None
-    if exp_commit_g6 is None and (out_dir / "run_meta.json").is_file():
+    exp_variant_g6: str | None = args.variant if not args.score_only else None
+    if (out_dir / "run_meta.json").is_file():
         try:
             rm_g6 = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
-            if isinstance(rm_g6, Mapping) and isinstance(rm_g6.get("commit_sha"), str):
-                exp_commit_g6 = rm_g6["commit_sha"].strip() or None
+            if isinstance(rm_g6, Mapping):
+                if exp_commit_g6 is None and isinstance(rm_g6.get("commit_sha"), str):
+                    exp_commit_g6 = rm_g6["commit_sha"].strip() or None
+                if exp_variant_g6 is None and isinstance(rm_g6.get("variant"), str):
+                    exp_variant_g6 = rm_g6["variant"].strip() or None
         except Exception:
             pass
     gate6_rep: dict[str, Any] | None = None
@@ -3781,7 +4121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gate6_rep = _load_gate6_json(
             g6_src,
             expected_commit_sha=exp_commit_g6,
-            expected_variant=args.variant if not args.score_only else None,
+            expected_variant=exp_variant_g6,
         )
         dest_g6 = (out_dir / "gate6_probes.json").resolve()
         if g6_src != dest_g6:
@@ -3789,14 +4129,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             _atomic_write_json(out_dir / "gate6_probes.json", gate6_rep)
     elif args.run_gate6_probes and not args.score_only:
         print("[r9-dev-sweep] Running Gate-6 strict invariance probes + Probe 6...", flush=True)
-        gate6_rep = _run_gate6_probes(args.variant, overrides)
-        if exp_commit_g6:
-            gate6_rep["commit_sha"] = exp_commit_g6
+        gate6_rep = _run_gate6_probes(args.variant, overrides, commit_sha=exp_commit_g6)
         _atomic_write_json(out_dir / "gate6_probes.json", gate6_rep)
     elif (out_dir / "gate6_probes.json").exists():
         gate6_rep = _load_gate6_json(
             out_dir / "gate6_probes.json",
             expected_commit_sha=exp_commit_g6,
+            expected_variant=exp_variant_g6,
         )
 
     sc = compute_dev_scorecard(
