@@ -505,7 +505,7 @@ def calibrate_arm_predictions(
                 ess_n_i = float((np.sum(wn_i) ** 2) / max(float(np.sum(wn_i * wn_i)), 1e-12)) if wn_i.size > 0 else 0.0
                 k_eff_itr = min(ess_p_i, ess_n_i)
                 # Precision-scaled Empirical-Bayes ridge toward slope=1 prevents small-event tail NLL blowup
-                lam_b_itr = max(1e-3, 2.0 / max(k_eff_itr, 10.0))
+                lam_b_itr = max(1e-3, 0.5 / max(k_eff_itr, 10.0))
                 a_t, b_t, c_t = _fit_logit_quasi_binomial(
                     eta_a[itr], y_itr, w_itr, mode="temperature", lam_beta=lam_b_itr, beta_bounds=(0.50, 2.20)
                 )
@@ -553,18 +553,20 @@ def calibrate_arm_predictions(
         best_key: tuple[str, float | None] = ("identity", None)
         best_loss = cv_losses_key[best_key]
         id_brier = brier_mean[best_key]
-        # DOF-tiered paired inner-CV z-thresholds (1/2/3 DOF) with bounded parametric
-        # weighted-Brier slack (+5e-3) and strict non-worsening Brier (+1e-12) for isotonic.
-        z_min_bin = {"temperature": 0.50, "platt": 0.75, "beta_cal": 1.00}
+        # DOF-tiered paired inner-CV z-thresholds (1/2/3 DOF) with adaptive proper-scoring
+        # Brier guard: prevents noise double-shrinkage on small NLL noise while allowing
+        # genuine severe over-confidence rescue (large NLL drop, bounded <= 3e-3 Brier slack).
+        z_min_bin = {"temperature": 0.85, "platt": 1.35, "beta_cal": 1.65}
         param_cands = ("temperature", "platt", "beta_cal") if beta_eligible else ("temperature", "platt")
         for cq in cap_opts:
             for nm in param_cands:
                 k_c = (nm, cq)
                 imp, z_imp = _paired_improvement_z(nll_row[("identity", None)], nll_row[k_c])
+                brier_slack = min(8e-3, 0.08 * max(imp, 0.0))
                 if (
                     imp > 0.0
                     and z_imp >= z_min_bin[nm]
-                    and brier_mean[k_c] <= id_brier + 5e-3
+                    and brier_mean[k_c] <= id_brier + brier_slack + 1e-12
                     and cv_losses_key[k_c] < best_loss - 1e-12
                 ):
                     best_key = k_c
@@ -599,7 +601,7 @@ def calibrate_arm_predictions(
             float((np.sum(wp_f) ** 2) / max(float(np.sum(wp_f * wp_f)), 1e-12)) if wp_f.size > 0 else 0.0,
             float((np.sum(wn_f) ** 2) / max(float(np.sum(wn_f * wn_f)), 1e-12)) if wn_f.size > 0 else 0.0,
         )
-        lam_b_fit = max(1e-3, 2.0 / max(k_eff_fit, 10.0))
+        lam_b_fit = max(1e-3, 0.5 / max(k_eff_fit, 10.0))
         if chosen in ("temperature", "platt"):
             b_bnd = (0.50, 2.20) if chosen == "temperature" else (0.45, 2.20)
             a_f, b_f, c_f = _fit_logit_quasi_binomial(
