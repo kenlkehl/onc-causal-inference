@@ -1395,52 +1395,72 @@ def test_hg9_m4_1_oracle_rescore_full_arg_and_non_ate_tamper(tmp_path: Path) -> 
 
 
 def test_hg9_m4_2_retirement_guard_blocks_run_but_allows_verify(tmp_path: Path) -> None:
-    """HG9-M4-2: Adding adv_r9_sealed to run_sealed_eval.RETIRED_CONSUMED_SEALED_SUITES
-    permanently blocks execution while verify_sealed_run stays operational."""
-    import types
-
+    """HG9-M4-2 (Post-M4 Retirement): adv_r9_sealed is permanently in
+    run_sealed_eval.RETIRED_CONSUMED_SEALED_SUITES; BOTH run_r9_sealed_eval.py and
+    run_sealed_eval.py unconditionally refuse execution while verify_sealed_run stays operational."""
     run_dir = tmp_path / "retired_run"
     exp_keys, comm_sha, reg_dir = _populate_mock_sealed_run(run_dir)
-    # Verify real registry currently contains R1..R8 and NOT adv_r9_sealed
+
+    # 1. Live registry (and AST parser) MUST contain R1..R9 including adv_r9_sealed, and NOT active!
     live_retired = mod._get_retired_sealed_suites(REPO_ROOT)
-    assert "adv_r8_sealed" in live_retired and mod.SUITE_NAME not in live_retired
+    assert "adv_r8_sealed" in live_retired
+    assert mod.SUITE_NAME in live_retired
+    rse = _import_run_sealed_eval_for_test()
+    assert mod.SUITE_NAME in rse.RETIRED_CONSUMED_SEALED_SUITES
+    assert mod.SUITE_NAME not in rse.ACTIVE_FRESH_SEALED_SUITES
 
-    mod_key = "scripts.swarm.run_sealed_eval"
-    had_mod = mod_key in sys.modules
-    orig_mod = sys.modules.get(mod_key)
-    try:
-        try:
-            from scripts.swarm import run_sealed_eval as shared_sealed
-
-            orig_retired = shared_sealed.RETIRED_CONSUMED_SEALED_SUITES
-            shared_sealed.RETIRED_CONSUMED_SEALED_SUITES = orig_retired | {mod.SUITE_NAME}
-            restore_attr = (shared_sealed, orig_retired)
-        except ImportError:
-            fake_mod = types.ModuleType(mod_key)
-            fake_mod.RETIRED_CONSUMED_SEALED_SUITES = live_retired | {mod.SUITE_NAME}  # type: ignore[attr-defined]
-            sys.modules[mod_key] = fake_mod
-            restore_attr = None
-
-        with pytest.raises(RuntimeError, match="permanently retired"):
-            mod.run_r9_sealed_evaluation(
-                run_dir, confirm_sealed_unseal=True, expected_git_head=_MOCK_HEAD
-            )
-        rep = mod.verify_sealed_run(
-            run_dir,
-            expected_git_head=_MOCK_HEAD,
-            expected_commitments_sha256=comm_sha,
-            expected_job_keys=exp_keys,
-            recompute_scorecard=False,
-            _claim_root_override=reg_dir,
+    # 2. Dedicated R9 runner MUST unconditionally refuse fresh, resumed, and CLI execution!
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        mod.run_r9_sealed_evaluation(
+            run_dir, confirm_sealed_unseal=True, expected_git_head=_MOCK_HEAD
         )
-        assert rep["structural_integrity_verified"] is True
-    finally:
-        if restore_attr is not None:
-            restore_attr[0].RETIRED_CONSUMED_SEALED_SUITES = restore_attr[1]
-        elif not had_mod:
-            sys.modules.pop(mod_key, None)
-        else:
-            sys.modules[mod_key] = orig_mod  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        mod.run_r9_sealed_evaluation(
+            run_dir,
+            confirm_sealed_unseal=True,
+            expected_git_head=_MOCK_HEAD,
+            resume_interrupted_run=True,
+        )
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        mod.main(
+            [
+                "--confirm-sealed-unseal",
+                "--expected-git-head",
+                _MOCK_HEAD,
+                "--output-dir",
+                str(run_dir),
+            ]
+        )
+
+    # 3. Shared runner MUST unconditionally refuse CLI, shard execution (even regression), and merger!
+    with pytest.raises(SystemExit, match="permanently retired"):
+        rse.main(["--suite", mod.SUITE_NAME, "--confirm-frozen-clean-head"])
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        rse.run_laws_shard(mod.SUITE_NAME, [])
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        rse.run_laws_shard(mod.SUITE_NAME, [], allow_retired_regression_only=True)
+    forged_shard = tmp_path / "forged_r9_shard.json"
+    forged_shard.write_text(
+        json.dumps({"suite": mod.SUITE_NAME, "blind_sealed_status": "ACTIVE"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="permanently retired"):
+        rse.merge_sealed_shards([forged_shard], tmp_path / "merged.json")
+    with pytest.raises(ValueError, match="permanently retired"):
+        rse.merge_sealed_shards(
+            [forged_shard], tmp_path / "merged.json", allow_retired_regression_only=True
+        )
+
+    # 4. Read-only offline verification of archived outputs MUST remain operational!
+    rep = mod.verify_sealed_run(
+        run_dir,
+        expected_git_head=_MOCK_HEAD,
+        expected_commitments_sha256=comm_sha,
+        expected_job_keys=exp_keys,
+        recompute_scorecard=False,
+        _claim_root_override=reg_dir,
+    )
+    assert rep["structural_integrity_verified"] is True
 
 
 def test_hg9_m4_3_repo_wide_cleanliness_catches_root_untracked(tmp_path: Path) -> None:
@@ -1745,8 +1765,9 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
 
 def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
     """HG9-M4-4: capture_r9_sealed_provenance(..., include_live_manifest=True) hashes
-    adversarial_healthcare_r9_dgps.py directly and passes verify_clean_frozen_provenance
-    on clean frozen r9-freeze (strictly read-only metadata check; ZERO adv_r9_sealed fits)."""
+    adversarial_healthcare_r9_dgps.py directly and accurately reports estimator-tree match
+    against the pre-unseal frozen baseline de812e63 (True on unmodified r9-freeze @ 26c2d843;
+    False after the post-M4 Option-B a60fe84f 1-line round3_components.py hotfix)."""
     assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "de812e63c16080665e4b991f292b1c42bdcb970b"
     prov_repo = mod.capture_r9_sealed_provenance(
         REPO_ROOT,
@@ -1755,12 +1776,25 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
     )
     assert prov_repo["adv_r9_sealed_manifest_sha256"] == mod.EXPECTED_MANIFEST_SHA256
     assert prov_repo["adv_r9_sealed_generator_sha256"] == mod.EXPECTED_GENERATOR_SHA256
-    assert prov_repo["estimator_tree_matches_frozen"] is True
+    diff_repo = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(REPO_ROOT),
+            "diff",
+            "--quiet",
+            mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+            "--",
+            "oci",
+            "benchmarks",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert prov_repo["estimator_tree_matches_frozen"] is (diff_repo.returncode == 0)
 
     r9_freeze = Path("/data1/ken/pcori_dev/r9-freeze")
     if (r9_freeze / ".git").exists():
-        import subprocess
-
         is_desc = subprocess.run(
             [
                 "git",
@@ -1775,6 +1809,21 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
             check=False,
         )
         if is_desc.returncode == 0:
+            diff_frz = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(r9_freeze),
+                    "diff",
+                    "--quiet",
+                    mod.FROZEN_ESTIMATOR_BASELINE_COMMIT,
+                    "--",
+                    "oci",
+                    "benchmarks",
+                ],
+                capture_output=True,
+                check=False,
+            )
             prov_frz = mod.capture_r9_sealed_provenance(
                 r9_freeze,
                 include_live_manifest=True,
@@ -1787,8 +1836,11 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
                 require_manifest=True,
                 require_estimator_tree_match=True,
             )
-            assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
-            assert msg_f == "ok"
+            if diff_frz.returncode == 0:
+                assert ok_f is True, f"Expected clean frozen r9-freeze provenance, got: {msg_f}"
+                assert msg_f == "ok"
+            else:
+                assert ok_f is False and "estimator_tree_matches_frozen" in msg_f
 
 
 def test_p1_04c_hardcoded_baseline_and_durable_one_shot_claim(tmp_path: Path) -> None:

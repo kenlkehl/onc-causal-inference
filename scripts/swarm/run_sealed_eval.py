@@ -72,6 +72,9 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_r7_sealed",
         # Round 8 has a separate worker, authorization and evidence format.
         "adv_r8_sealed",
+        # Round 9 sealed evaluation consumed on 2026-12-27 (26c2d843 + USER Option-B a60fe84f
+        # 8-draw serialization hotfix addendum); permanently retired from blind evaluation.
+        "adv_r9_sealed",
     }
 )
 
@@ -1617,8 +1620,8 @@ def merge_sealed_shards(
             raise ValueError(f"Missing suite identifier in shard {sp.name}")
         if "adv_r8_sealed" in all_shard_suites:
             raise ValueError("Round 8 is permanently retired in the shared merger")
-        if "adv_r9_sealed" in all_shard_suites and "adv_r9_sealed" not in ACTIVE_FRESH_SEALED_SUITES:
-            raise ValueError("Round 9 sealed suite is locked and unauthorized in the shared merger")
+        if "adv_r9_sealed" in all_shard_suites:
+            raise ValueError("Round 9 is permanently retired in the shared merger")
         known_dev_replay = frozenset({"adv_r5_dev"})
         authorized_merger_suites = ACTIVE_FRESH_SEALED_SUITES | RETIRED_CONSUMED_SEALED_SUITES | known_dev_replay
         unknown_suites = all_shard_suites - authorized_merger_suites
