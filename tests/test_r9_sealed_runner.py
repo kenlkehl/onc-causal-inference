@@ -1547,10 +1547,10 @@ def test_p0_03b_run_sealed_eval_r9_5state_roundtrip_and_nested_validators(tmp_pa
     s1_c.extra["identification_bounds"]["rmst1_bound"] = [0.15, 0.4]
     s1_c.extra["identification_bounds"]["manski_rmst0_bound"] = [0.3, 0.8]
     s1_c.extra["identification_bounds"]["manski_rmst1_bound"] = [0.2, 0.7]
-    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm0"] = [1.0] * 30 + [0.5] * 10
-    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm1"] = [1.0] * 30 + [0.5] * 10
-    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm0"] = [1] * 30 + [0] * 10
-    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm1"] = [1] * 30 + [0] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm0"] = [1.0] * 30 + [0.0] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_t_max_arm1"] = [1.0] * 30 + [0.0] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm0"] = [2] * 30 + [0] * 10
+    s1_c.extra["identification_bounds"]["ctx_row_horizon_class_arm1"] = [2] * 30 + [0] * 10
     for fold_pair in s1_c.extra["identification_bounds"]["fold_arm_tr_support_metrics"]:
         for arm_m in fold_pair:
             arm_m["km_g_h_tr"] = 0.9
@@ -1747,7 +1747,7 @@ def test_hg9_m4_4_generator_sha_and_live_manifest_provenance() -> None:
     """HG9-M4-4: capture_r9_sealed_provenance(..., include_live_manifest=True) hashes
     adversarial_healthcare_r9_dgps.py directly and passes verify_clean_frozen_provenance
     on clean frozen r9-freeze (strictly read-only metadata check; ZERO adv_r9_sealed fits)."""
-    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "147df08238716801f06d75069a187ffcf817fdd0"
+    assert mod.FROZEN_ESTIMATOR_BASELINE_COMMIT == "de812e63c16080665e4b991f292b1c42bdcb970b"
     prov_repo = mod.capture_r9_sealed_provenance(
         REPO_ROOT,
         include_live_manifest=True,
@@ -1992,10 +1992,10 @@ def test_p0_04c_run_sealed_eval_v2_and_v3_merge_separation(tmp_path: Path) -> No
             "rmst1_bound": [0.15, 0.4],
             "manski_rmst0_bound": [0.3, 0.8],
             "manski_rmst1_bound": [0.2, 0.7],
-            "ctx_row_t_max_arm0": [1.0] * 30 + [0.5] * 10,
-            "ctx_row_t_max_arm1": [1.0] * 30 + [0.5] * 10,
-            "ctx_row_horizon_class_arm0": [1] * 30 + [0] * 10,
-            "ctx_row_horizon_class_arm1": [1] * 30 + [0] * 10,
+            "ctx_row_t_max_arm0": [1.0] * 30 + [0.0] * 10,
+            "ctx_row_t_max_arm1": [1.0] * 30 + [0.0] * 10,
+            "ctx_row_horizon_class_arm0": [2] * 30 + [0] * 10,
+            "ctx_row_horizon_class_arm1": [2] * 30 + [0] * 10,
         }
     )
     for fold_pair in s1_c.extra["identification_bounds"]["fold_arm_tr_support_metrics"]:
