@@ -1342,29 +1342,18 @@ def _fit_tan_anchored_bal(
     )
     res = minimize(obj, x0, jac=True, method="L-BFGS-B", bounds=bnds, options=opts)
     if tight_tol:
-        kkt_ok = bool(
-            np.all(np.isfinite(res.x))
-            and (
-                res.success
-                or (
-                    math.isfinite(float(res.fun))
-                    and float(res.fun) <= float(obj(x0)[0]) + 1e-12
-                    and np.all(np.isfinite(res.jac))
-                    and float(np.max(np.abs(res.jac))) <= 1e-7
-                )
-            )
-        )
-        if not kkt_ok:
+        v0 = float(obj(x0)[0])
+        if not np.all(np.isfinite(res.x)):
             return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
-        x_pol = np.asarray(res.x, dtype=np.float64).copy()
-        if p <= 24:
+        lo_v = np.array([-4.0] + [-8.0] * p, dtype=np.float64)
+        hi_v = np.array([4.0] + [8.0] * p, dtype=np.float64)
+        x_pol = np.clip(np.asarray(res.x, dtype=np.float64), lo_v, hi_v)
+        cur_loss, cur_grad = obj(x_pol)
+        if p <= 24 and math.isfinite(cur_loss) and np.all(np.isfinite(cur_grad)):
             Z_aug = np.column_stack([np.ones(n, dtype=np.float64), Z_tr])
             reg_diag = np.full(p + 1, lam, dtype=np.float64)
             reg_diag[0] = lam_b0
-            lo_v = np.array([-4.0] + [-8.0] * p, dtype=np.float64)
-            hi_v = np.array([4.0] + [8.0] * p, dtype=np.float64)
             eu_max = math.exp(u_max)
-            cur_loss, cur_grad = obj(x_pol)
             for _ in range(5):
                 if float(np.max(np.abs(cur_grad))) <= 1e-14:
                     break
@@ -1387,6 +1376,20 @@ def _fit_tan_anchored_bal(
                     x_pol, cur_loss, cur_grad = cand, c_loss, c_grad
                 else:
                     break
+        # Explicit box-constrained projected-gradient KKT verification (P2-03B)
+        pg = np.where(
+            x_pol <= lo_v + 1e-12,
+            np.minimum(0.0, cur_grad),
+            np.where(x_pol >= hi_v - 1e-12, np.maximum(0.0, cur_grad), cur_grad),
+        )
+        kkt_ok = bool(
+            math.isfinite(cur_loss)
+            and cur_loss <= v0 + 1e-12
+            and np.all(np.isfinite(pg))
+            and float(np.max(np.abs(pg))) <= 1e-6
+        )
+        if not kkt_ok:
+            return np.clip(1.0 + np.exp(-np.clip(eta0_ev, -(u_max + 2.0), 60.0)), 1.0 + eta_clip, alpha_max)
         b0 = float(x_pol[0])
         b = x_pol[1:]
     else:
@@ -2295,7 +2298,10 @@ def _build_multipool_cross_modal_riesz_blocks(
         sgn_cf = _canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn_cf * q_cf_tr, -6.0, 6.0)[:, None]
         q_cf_ev = np.clip(sgn_cf * q_cf_ev, -6.0, 6.0)[:, None]
-        p_val = float(sp_stats.chi2.sf(best_q, df=1))
+        two_dir_cf = bool(res_arr is not None and r_u is not None and abs(float(np.dot(t_u, r_u))) < 1.0 - 1e-6)
+        p_raw = float(sp_stats.chi2.sf(best_q, df=1))
+        # Exact 2-direction Bonferroni correction matching fixed-block screening (P1-05B)
+        p_val = min(1.0, 2.0 * p_raw) if two_dir_cf else p_raw
         if not math.isfinite(p_val):
             return None
         return best_q, p_val, 1, ("premat", q_cf_tr, q_cf_ev)
@@ -2553,7 +2559,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                             np.ones((n_t, 1), dtype=np.float64),
                             np.ones((n_e, 1), dtype=np.float64),
                         )
-                        if cf_lin is not None and cf_lin[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                        if cf_lin is not None and cf_lin[1] < 0.01:
                             _try_add_scalar_pc(cf_lin[3][1][:, 0], cf_lin[3][2][:, 0])
                         _try_add_scalar_pc(pt_rad, pe_rad)
 
@@ -3048,7 +3054,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                 cf_f = _crossfit_adaptive_1d_projector(
                     "lin", Bt_f, Be_f, None, None, ones_t_grp, ones_e_grp
                 )
-                if cf_f is not None and cf_f[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                if cf_f is not None and cf_f[1] < 0.01:
                     res_1d = (cf_f[3][1], cf_f[3][2], key_1d)
                     fb_1d_cache[ck] = res_1d
                     return res_1d
@@ -3062,7 +3068,7 @@ def _build_multipool_cross_modal_riesz_blocks(
                 cf_f = _crossfit_adaptive_1d_projector(
                     "lin", Ba_lf_t, Ba_lf_e, None, None, ones_t_grp, ones_e_grp
                 )
-                if cf_f is not None and cf_f[0] > float(sp_stats.chi2.isf(0.01, df=1)):
+                if cf_f is not None and cf_f[1] < 0.01:
                     res_1d = (cf_f[3][1], cf_f[3][2], key_1d)
                     fb_1d_cache[ck] = res_1d
                     return res_1d
@@ -3624,6 +3630,77 @@ def _build_multipool_cross_modal_riesz_blocks(
     return Z_foc_t, Z_foc_e, n_foc, Zbc_t, Zbc_e, n_brd
 
 
+def _strict_xa_loo_propensity(
+    X_fit: np.ndarray,
+    pool_slices: Sequence[tuple[str, int, int]] | None,
+    st_fit: np.ndarray | None,
+    t_fit: np.ndarray,
+    *,
+    eta_clip: float = 0.05,
+) -> np.ndarray:
+    """Strictly (X, A)-only O(d_p)-rotation- & permutation-invariant LOO ridge propensity for direct screening.
+
+    Zero contact with training outcomes Y_tr or outcome-adaptive propensity anchors (P1-01B).
+    Preserves exact treatment-swap equivariance (t -> 1 - t maps e_hat -> 1 - e_hat) and exact
+    O(d_p) orthogonal invariance per pool via trace-normalized centered per-pool Gram matrices.
+    """
+    n_s = int(len(t_fit))
+    t_arr = np.asarray(t_fit, dtype=np.float64).reshape(-1)
+    p_bar = float(np.clip(np.mean(t_arr), eta_clip, 1.0 - eta_clip)) if n_s > 0 else 0.5
+    if n_s < 12 or float(np.std(t_arr)) <= 1e-12:
+        return np.full(n_s, p_bar, dtype=np.float64)
+    G = np.zeros((n_s, n_s), dtype=np.float64)
+    n_active = 0
+    raw_blocks: list[np.ndarray] = []
+    if pool_slices:
+        by_name: dict[str, list[np.ndarray]] = {}
+        for p_nm, s0, s1 in pool_slices:
+            if int(s1) > int(s0):
+                by_name.setdefault(str(p_nm), []).append(X_fit[:, int(s0) : int(s1)])
+        for p_nm in sorted(by_name):
+            raw_blocks.append(np.hstack(by_name[p_nm]))
+    elif X_fit.shape[1] > 0:
+        raw_blocks.append(X_fit)
+    if st_fit is not None and st_fit.shape[1] > 0:
+        raw_blocks.append(st_fit)
+    for blk in raw_blocks:
+        B = np.asarray(blk, dtype=np.float64)
+        if B.shape[0] != n_s or B.shape[1] == 0:
+            continue
+        B = np.where(np.isfinite(B), B, 0.0)
+        Bc = B - np.mean(B, axis=0, keepdims=True)
+        tr_g = float(np.sum(Bc * Bc)) / float(n_s)
+        if not math.isfinite(tr_g) or tr_g <= 1e-12:
+            continue
+        G += (Bc @ Bc.T) / tr_g
+        n_active += 1
+    if n_active == 0:
+        return np.full(n_s, p_bar, dtype=np.float64)
+    G = 0.5 * (G + G.T) / float(n_active)
+    try:
+        evals, evecs = np.linalg.eigh(G)
+    except np.linalg.LinAlgError:
+        return np.full(n_s, p_bar, dtype=np.float64)
+    evals = np.maximum(evals, 0.0)
+    if float(np.max(evals)) <= 1e-12:
+        return np.full(n_s, p_bar, dtype=np.float64)
+    tc = t_arr - float(np.mean(t_arr))
+    vtc = evecs.T @ tc
+    v2 = evecs * evecs
+    best_mse = float("inf")
+    best_pred = np.zeros(n_s, dtype=np.float64)
+    for lam_g in (0.1, 1.0, 10.0, 100.0):
+        shrink = evals / (evals + lam_g * float(n_s))
+        h_diag = np.clip(v2 @ shrink, 0.0, 0.90)
+        y_hat_in = evecs @ (shrink * vtc)
+        loo_res = (tc - y_hat_in) / np.maximum(1.0 - h_diag, 0.10)
+        mse = float(np.mean(loo_res * loo_res))
+        if math.isfinite(mse) and mse < best_mse:
+            best_mse = mse
+            best_pred = tc - loo_res
+    return np.clip(p_bar + best_pred, eta_clip, 1.0 - eta_clip)
+
+
 def fit_calibrated_riesz_sl_arm(
     X_tr_xa: np.ndarray,
     X_va_xa: np.ndarray,
@@ -3849,16 +3926,20 @@ def fit_calibrated_riesz_sl_arm(
                     len({str(p_nm) for p_nm, s0, s1 in sub_pools if int(s1) > int(s0)}) >= 2
                     or (st_t is not None and st_t.shape[1] > 0 and len(sub_pools) >= 1)
                 )
+                # Strictly (X, A)-only LOO ridge propensity for direct cross-modal screening (P1-01B):
+                # guarantees exact 0.0 Y_tr dependence in direct-basis screening while preserving
+                # O(d_p) pool rotation invariance and A <-> 1 - A swap equivariance.
                 t_phys_itr = t_phys_s[s_itr] if t_phys_s is not None else None
-                e_phys_itr_c: np.ndarray | None = None
-                if t_phys_itr is not None and e_phys_s is not None:
-                    if inner_phys is not None:
-                        e_phys_itr_raw = inner_phys.training[int(sm)]
-                    else:
-                        e_phys_itr_raw = _align_e_mj_to_indices(
-                            e_phys_sub_mj, int(sm), s_itr, e_phys_s[s_itr]
-                        )
-                    e_phys_itr_c = np.clip(np.asarray(e_phys_itr_raw, dtype=np.float64), eta_loss, 1.0 - eta_loss)
+                e_xa_itr_c = _strict_xa_loo_propensity(
+                    x_fit, sub_pools, st_t, t_s[s_itr], eta_clip=eta_loss
+                )
+                e_phys_xa_itr_c: np.ndarray | None = (
+                    _strict_xa_loo_propensity(
+                        x_fit, sub_pools, st_t, t_phys_itr, eta_clip=eta_loss
+                    )
+                    if t_phys_itr is not None
+                    else None
+                )
                 cross_diag_sub: dict[str, int] = {}
                 if use_multi_sub and sub_pools is not None:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = _build_multipool_cross_modal_riesz_blocks(
@@ -3868,9 +3949,9 @@ def fit_calibrated_riesz_sl_arm(
                         st_t,
                         st_v,
                         t_s[s_itr],
-                        e_tr=e_s_itr_c,
+                        e_tr=e_xa_itr_c,
                         t_phys_tr=t_phys_itr,
-                        e_phys_tr=e_phys_itr_c,
+                        e_phys_tr=e_phys_xa_itr_c,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                         diag_out=cross_diag_sub,
@@ -3882,9 +3963,9 @@ def fit_calibrated_riesz_sl_arm(
                         st_t,
                         st_v,
                         t_s[s_itr],
-                        e_tr=e_s_itr_c,
+                        e_tr=e_xa_itr_c,
                         t_phys_tr=t_phys_itr,
-                        e_phys_tr=e_phys_itr_c,
+                        e_phys_tr=e_phys_xa_itr_c,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
@@ -4061,9 +4142,15 @@ def fit_calibrated_riesz_sl_arm(
                     len({str(p_nm) for p_nm, s0, s1 in s_pool_slices if int(s1) > int(s0)}) >= 2
                     or (st_tf is not None and st_tf.shape[1] > 0 and len(s_pool_slices) >= 1)
                 )
-                e_phys_sc = (
-                    np.clip(np.asarray(e_phys_s, dtype=np.float64), eta_loss, 1.0 - eta_loss)
-                    if (t_phys_s is not None and e_phys_s is not None)
+                # Strictly (X, A)-only LOO ridge propensity for direct cross-modal screening (P1-01B)
+                e_xa_sc = _strict_xa_loo_propensity(
+                    X_s, s_pool_slices, st_tf, t_s, eta_clip=eta_loss
+                )
+                e_phys_xa_sc = (
+                    _strict_xa_loo_propensity(
+                        X_s, s_pool_slices, st_tf, t_phys_s, eta_clip=eta_loss
+                    )
+                    if t_phys_s is not None
                     else None
                 )
                 cross_diag_f: dict[str, int] = {}
@@ -4075,9 +4162,9 @@ def fit_calibrated_riesz_sl_arm(
                         st_tf,
                         st_vf,
                         t_s,
-                        e_tr=e_sc,
+                        e_tr=e_xa_sc,
                         t_phys_tr=t_phys_s,
-                        e_phys_tr=e_phys_sc,
+                        e_phys_tr=e_phys_xa_sc,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                         diag_out=cross_diag_f,
@@ -4089,9 +4176,9 @@ def fit_calibrated_riesz_sl_arm(
                         st_tf,
                         st_vf,
                         t_s,
-                        e_tr=e_sc,
+                        e_tr=e_xa_sc,
                         t_phys_tr=t_phys_s,
-                        e_phys_tr=e_phys_sc,
+                        e_phys_tr=e_phys_xa_sc,
                         marg_scores_fn=marg_scores_fn,
                         canonical_keys_fn=canonical_keys_fn,
                     )
