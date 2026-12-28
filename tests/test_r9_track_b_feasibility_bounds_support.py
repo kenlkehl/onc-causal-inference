@@ -2076,8 +2076,8 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
     ).validate(1, "binary", n_ctx=n_ctx)
 
     # 2. Mask-authenticated Regime B prediction with supported lo==hi, targeting weights, & exact CI reconstruction!
-    # Use n_ctx_s1=48 (24 rows/fold -> n_tr_k=24) so fold_arm_tr_support_metrics satisfies exact Audit #2e bounds!
-    n_rep_s1 = 8
+    # Use n_ctx_s1=96 (48 rows/fold -> n_tr_k=48, n_tr_arm_k=24) so fold_arm_tr_support_metrics satisfies exact Audit #2e/P2-04F bounds!
+    n_rep_s1 = 16
     n_ctx_s1 = 6 * n_rep_s1
     s0l_b = [0.3, 0.3, 0.3, 0.0, 0.0, 0.3] * n_rep_s1
     s0h_b = [0.3, 0.3, 0.3, 1.0, 1.0, 0.3] * n_rep_s1
@@ -2184,8 +2184,8 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
             "fold_arm_supported_counts": [[2 * n_rep_s1, 3 * n_rep_s1], [1 * n_rep_s1, 3 * n_rep_s1]],
             "fold_demoted_arms": [[False, False], [False, False]],
             "fold_arm_tr_support_metrics": [
-                [_tr_m_ok(12, 0.8), _tr_m_ok(14, 0.85)],
-                [_tr_m_ok(11, 0.75, 0.01), _tr_m_ok(13, 0.82)],
+                [_tr_m_ok(20, 0.8, n_u=4), _tr_m_ok(20, 0.85, n_u=4)],
+                [_tr_m_ok(19, 0.75, 0.01, n_u=5), _tr_m_ok(20, 0.82, n_u=4)],
             ],
             "crossover_fallback": False,
             "degenerate_fallback": False,
@@ -2517,6 +2517,7 @@ def test_m1f_p1_d09_three_state_truth_table_mask_masses_and_exhaustive_v2_digest
         "ib.ctx_supported_mask_arm1",
         "ib.fold_arm_supported_counts",
         "ib.fold_demoted_arms",
+        "ib.fold_arm_tr_support_metrics",
         "ib.crossover_fallback",
         "ib.degenerate_fallback",
     }
@@ -3215,7 +3216,7 @@ def test_m1g_p1_d09_four_golden_byte_exact_sha256_vectors():
             ib_v3["bound_width_ci"] = v3_ch - v3_cl
             ib_v3["fold_arm_tr_support_metrics"] = [
                 [_g_tr(10, 0.85, 0.0, False, False), _g_tr(10, 0.875, 0.0, False, False)],
-                [_g_tr(0, 0.0, 1.0, True, True), _g_tr(10, 0.875, 0.0, False, False)],
+                [{**_g_tr(0, 0.0, 1.0, True, True), "n_unsup_arm_tr": 10}, _g_tr(10, 0.875, 0.0, False, False)],
             ]
         else:
             ex_v3["feasibility"]["metrics"]["n_eff_cate_overlap"] = 1.0
