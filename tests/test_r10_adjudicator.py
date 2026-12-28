@@ -4132,3 +4132,85 @@ def test_astra_m1f_p2_01_03_04_exact_s2_ulp_run_meta_manifest_and_gate6_config(
         adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
 
 
+def test_astra_m1g_p2_02_missing_unavailable_eif_key_rejected_memory_disk_and_rescore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUD10-M1F-P2-02 (M1g): Removing canonical `oracle['eif_se_n']` key on an unavailable structural-wall
+    record (even with `structurally_identified=False` and `eif_se_available=False` intact) MUST fail
+    across standalone `_validate_released_metrics_finite`, in-memory `score_records` (both profiles & all
+    3 roles), disk `compute_dev_scorecard`, AND fresh mapping comparison!"""
+    from scripts.swarm import run_r10_sealed_eval as sealed_mod
+
+    g6_full = _build_complete_synth_gate6_report()
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        wall_lw = next(lw for lw in laws if not lw.structurally_identified)
+        wall_k = f"{wall_lw.law_id}__d{wall_lw.draws[0]}__factual"
+
+        # (1) Standalone released-metric check on historical v35_base wall release with missing eif_se_n key!
+        v35_wall_rel = _make_released_rec(
+            wall_lw,
+            int(wall_lw.draws[0]),
+            variant="v35_base",
+            commit_sha=adj.FROZEN_R9_BASELINE_COMMIT,
+            state="S2",
+        )
+        assert v35_wall_rel["oracle"]["eif_se_n"] is None and v35_wall_rel["oracle"]["eif_se_available"] is False
+        assert adj._validate_released_metrics_finite(v35_wall_rel) == []
+        v35_wall_missing = json.loads(json.dumps(v35_wall_rel))
+        del v35_wall_missing["oracle"]["eif_se_n"]
+        assert "oracle.eif_se_n" in adj._validate_released_metrics_finite(v35_wall_missing)
+
+        # (2) In-memory score_records rejects missing `eif_se_n` key on ALL 3 roles (`cand`, `v35`, `r9`)!
+        for role_name in ("candidate", "v35", "r9"):
+            cm = json.loads(json.dumps(cand))
+            bm = json.loads(json.dumps(base))
+            rm = json.loads(json.dumps(r9))
+            tgt = cm if role_name == "candidate" else (bm if role_name == "v35" else rm)
+            assert "eif_se_n" in tgt[wall_k]["oracle"] and tgt[wall_k]["oracle"]["eif_se_n"] is None
+            del tgt[wall_k]["oracle"]["eif_se_n"]
+            sc_m = adj.score_records(cm, bm, r9_base_all=rm, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_m) == "00000" and sc_m["promotion_eligible"] is False, (
+                f"AUD10-M1F-P2-02 failed in-memory for {prof}/{role_name}"
+            )
+
+    # (3) Disk-based compute_dev_scorecard with rebuilt manifest & matching run_meta rejects missing `eif_se_n` key!
+    laws4, cand4, base4, r9_4 = _make_passing_profile_suite("dev")
+    wall_k4 = next(f"{lw.law_id}__d{lw.draws[0]}__factual" for lw in laws4 if not lw.structurally_identified)
+    monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
+    monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+    for role_name in ("candidate", "v35", "r9"):
+        c_d = tmp_path / f"p202_{role_name}_c"
+        b_d = tmp_path / f"p202_{role_name}_b"
+        r_d = tmp_path / f"p202_{role_name}_r9"
+        maps = {
+            "candidate": json.loads(json.dumps(cand4)),
+            "v35": json.loads(json.dumps(base4)),
+            "r9": json.loads(json.dumps(r9_4)),
+        }
+        del maps[role_name][wall_k4]["oracle"]["eif_se_n"]
+        for d_p, rmap in ((c_d, maps["candidate"]), (b_d, maps["v35"]), (r_d, maps["r9"])):
+            (d_p / "jobs").mkdir(parents=True)
+            for jk, rv in rmap.items():
+                (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
+            jman = adj._write_jobs_sha256_manifest(d_p)
+            assert jman is not None
+            (d_p / "run_meta.json").write_text(
+                json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+                encoding="utf-8",
+            )
+        sc_d = adj.compute_dev_scorecard(c_d, b_d, r9_base_dir=r_d, threshold_profile="dev", gate6_report=g6_full)
+        assert _gates_bits(sc_d) == "00000" and sc_d["promotion_eligible"] is False, (
+            f"AUD10-M1F-P2-02 failed on disk for {role_name}"
+        )
+
+    # (4) Fresh recursive mapping comparison also rejects omitted `eif_se_n` key!
+    ora_canon = dict(cand4[wall_k4]["oracle"])
+    ora_omit = dict(ora_canon)
+    del ora_omit["eif_se_n"]
+    ok_cmp, msg_cmp = sealed_mod._json_values_match(ora_omit, ora_canon, path="wall.oracle", tol=1e-9)
+    assert ok_cmp is False and "eif_se_n" in msg_cmp
+
+
+

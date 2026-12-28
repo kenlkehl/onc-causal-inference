@@ -2855,6 +2855,7 @@ def _validate_released_metrics_finite(
     # Validate oracle scalars required for exact derived-metric & degeneracy recomputation (incl. explicit EIF availability!)
     ate_pop_v = ora.get("ate_pop")
     scale_v = ora.get("outcome_scale")
+    eif_key_present = "eif_se_n" in ora
     eif_se_v = ora.get("eif_se_n")
     si_decl = ora.get("structurally_identified")
     eif_avail_decl = ora.get("eif_se_available")
@@ -2876,16 +2877,16 @@ def _validate_released_metrics_finite(
         else (si_decl if type(si_decl) is bool else True)
     )
     if eif_avail_decl is False:
-        # P0-03 + P1-03: Canonical unavailable EIF (`None`) is valid ONLY on structural walls
-        # (`structurally_identified=False`) where EIF availability is genuinely False!
+        # P0-03 + P1-03 + AUD10-M1F-P2-02: Canonical unavailable EIF requires EXPLICIT `eif_se_n: None`
+        # key presence and is valid ONLY on structural walls (`structurally_identified=False`)!
         if eff_si is not False or eif_se_available_expected is True:
             if "oracle.eif_se_available" not in bad:
                 bad.append("oracle.eif_se_available")
             bad.append("oracle.eif_se_n")
-        elif eif_se_v is not None:
+        elif (not eif_key_present) or eif_se_v is not None:
             bad.append("oracle.eif_se_n")
     else:
-        if not _is_finite_number(eif_se_v) or float(eif_se_v) <= 0.0:
+        if (not eif_key_present) or not _is_finite_number(eif_se_v) or float(eif_se_v) <= 0.0:
             bad.append("oracle.eif_se_n")
     hor_v = ora.get("horizon")
     if ot == "rmst" and (not _is_finite_number(hor_v) or float(hor_v) <= 0.0):
@@ -4390,7 +4391,10 @@ def score_records(
                 if "eif_se_available" in auth
                 else (auth["eif_se_n"] is not None)
             )
-            got_eif_v = ora_r.get("eif_se_n")
+            # AUD10-M1F-P2-02: Require explicit canonical `"eif_se_n"` key presence even when None!
+            if "eif_se_n" not in ora_r:
+                return False
+            got_eif_v = ora_r["eif_se_n"]
             got_eif_avail = ora_r.get("eif_se_available")
             if type(got_eif_avail) is not bool or got_eif_avail is not exp_eif_avail:
                 return False
@@ -4442,8 +4446,11 @@ def score_records(
         for ok_s in ("ate_pop", "outcome_scale", "horizon"):
             if not _pair_close(ora_a.get(ok_s), ora_b.get(ok_s), tol=1e-10):
                 return False
+        # AUD10-M1F-P2-02: Require explicit canonical `"eif_se_n"` key presence on BOTH roles!
+        if "eif_se_n" not in ora_a or "eif_se_n" not in ora_b:
+            return False
         if ea_a:
-            eif_a, eif_b = ora_a.get("eif_se_n"), ora_b.get("eif_se_n")
+            eif_a, eif_b = ora_a["eif_se_n"], ora_b["eif_se_n"]
             if (
                 not _is_finite_number(eif_a)
                 or float(eif_a) <= 0.0
@@ -4453,7 +4460,7 @@ def score_records(
             ):
                 return False
         else:
-            if si_a is not False or ora_a.get("eif_se_n") is not None or ora_b.get("eif_se_n") is not None:
+            if si_a is not False or ora_a["eif_se_n"] is not None or ora_b["eif_se_n"] is not None:
                 return False
         for ok_b in ("sharp_stratified_ate_bound", "unstratified_manski_ate_bound"):
             if ora_a.get(ok_b) is not None and ora_b.get(ok_b) is not None:
