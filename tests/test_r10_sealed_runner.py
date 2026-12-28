@@ -44,13 +44,56 @@ from scripts.swarm import run_r10_sealed_eval as mod
 # Synthetic Fixtures (100% Mocked — ZERO adv_r10_sealed Contact)
 # ---------------------------------------------------------------------------
 
-_MOCK_HEAD = "1" * 40
-_MOCK_FROZEN_COMMIT = "2" * 40
+_MOCK_HEAD = mod.FROZEN_R9_BASELINE_COMMIT
+_MOCK_FROZEN_COMMIT = mod.FROZEN_R9_BASELINE_COMMIT
 _MOCK_MANIFEST = "a" * 64
 _MOCK_GENERATOR = "b" * 64
 _MOCK_ENC_W = mod.EXPECTED_ENCODER_WEIGHTS_SHA256
 _MOCK_ENC_TOK_BUNDLE = mod.EXPECTED_ENCODER_TOKENIZER_BUNDLE_SHA256
 _MOCK_ENC_TOK_JSON = mod.EXPECTED_ENCODER_TOKENIZER_JSON_SHA256
+
+
+def _stamp_mock_sealed_job_prov(
+    rec: dict[str, Any],
+    *,
+    prov: dict[str, Any],
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    study_digest: str,
+    prefix_digest: str = "",
+) -> dict[str, Any]:
+    """Attach canonical M1e deterministic provenance fields + rebuilt checkpoint_config_sha256."""
+    est_cfg = (
+        mod.FROZEN_V35_DEFAULT_CONFIG_SHA256
+        if variant == "v35_base"
+        else (
+            mod.FROZEN_R9_DEFAULT_CONFIG_SHA256
+            if variant == "round9_unified"
+            else hashlib.sha256(f"mock|{variant}|{prov['git_head']}".encode("utf-8")).hexdigest()
+        )
+    )
+    rec["overrides"] = {}
+    rec["manifest_sha256"] = str(prov["adv_r10_sealed_manifest_sha256"])
+    rec["oci_tree_sha1"] = str(prov["oci_tree_sha1"])
+    rec["estimator_config_sha256"] = est_cfg
+    rec["checkpoint_config_sha256"] = dev_adj._compute_checkpoint_config_sha256(
+        suite=mod.SUITE_NAME,
+        variant=variant,
+        overrides={},
+        law_id=law_id,
+        draw_idx=draw_idx,
+        control_kind=control_kind,
+        seed=mod.EXPECTED_SEED,
+        commit_sha=str(prov["git_head"]),
+        study_input_digest=study_digest,
+        manifest_sha256=rec["manifest_sha256"],
+        estimator_config_sha256=est_cfg,
+        oci_tree_sha1=rec["oci_tree_sha1"],
+        prefix_study_input_digest=prefix_digest,
+    )
+    return rec
 
 
 def _mock_clean_provenance() -> dict[str, Any]:
@@ -587,6 +630,9 @@ def _populate_mock_sealed_run(
                 "diagnostics": {"abstained": ab},
                 "prediction_artifact": art,
             }
+            _stamp_mock_sealed_job_prov(
+                rec, prov=prov, variant=variant, law_id=law_id, draw_idx=d, control_kind=ctrl, study_digest=sdig
+            )
             j_path = jobs_root / variant / f"{job_key}.json"
             c_path = commits_dir / f"{variant}__{job_key}.json"
             mod._durable_atomic_write_json(j_path, rec)
@@ -1349,6 +1395,9 @@ def test_full_3variant_oracle_rescore_and_canonical_768_roster_check(tmp_path: P
         rec["prediction_artifact"] = art
         rec["claim_id"] = claim_h.claim_id
         rec["claim_nonce"] = claim_h.run_nonce
+        _stamp_mock_sealed_job_prov(
+            rec, prov=prov, variant=variant, law_id="mock_s3", draw_idx=0, control_kind="factual", study_digest=sdig
+        )
         j_p = jobs_root / variant / "mock_s3__d0__factual.json"
         c_p = commits_dir / f"{variant}__mock_s3__d0__factual.json"
         mod._durable_atomic_write_json(j_p, rec)
@@ -1958,12 +2007,13 @@ def test_astra_m1c_p1_06_structural_prefix_verification_and_p1_07_exception_acco
     assert isinstance(exc_info.value, ValueError)
     acct = exc_info.value.accounting
     assert acct["verification_failed"] is True
-    assert acct["n_errors"] == 2
-    assert acct["n_jobs_failed"] >= 2
+    assert acct["submitted_run_meta_n_errors"] == 2
+    assert acct["n_errors"] == 0
+    assert acct["metadata_invalid"] is True
     assert acct["n_jobs_expected"] == len(exp_keys_e)
     assert out_rep_p.is_file()
     disk_fail = json.loads(out_rep_p.read_text(encoding="utf-8"))
-    assert disk_fail["n_errors"] == 2 and disk_fail["verification_failed"] is True
+    assert disk_fail["submitted_run_meta_n_errors"] == 2 and disk_fail["n_errors"] == 0 and disk_fail["verification_failed"] is True
 
     # (2) P1-06: Structural mode (recompute_scorecard=False) verifies capture-shift prefix .npz files!
     run_cs = tmp_path / "run_cap_shift_struct"
@@ -2192,6 +2242,9 @@ def _complete_synthetic_three_variant_from_handle(
             "diagnostics": {"abstained": False},
             "prediction_artifact": art,
         }
+        _stamp_mock_sealed_job_prov(
+            rec, prov=prov, variant=variant, law_id=law_id, draw_idx=draw_idx, control_kind=ctrl, study_digest=sdig
+        )
         j_path = jobs_root / variant / f"{job_key}.json"
         c_path = commits_dir / f"{variant}__{job_key}.json"
         mod._durable_atomic_write_json(j_path, rec)
@@ -2513,7 +2566,7 @@ def test_astra_m1d_p0_03_mandatory_baseline_prov_and_p1_07_exclusive_verificatio
     assert ac_m9["n_jobs_expected"] == 9
     assert ac_m9["n_jobs_attempted"] <= 9
     assert ac_m9["n_jobs_scored"] + ac_m9["n_jobs_failed"] + ac_m9["n_jobs_missing"] == 9
-    assert ac_m9["n_errors"] == 2 and ac_m9["metadata_invalid"] is True
+    assert ac_m9["submitted_run_meta_n_errors"] == 2 and ac_m9["n_errors"] == 0 and ac_m9["metadata_invalid"] is True
 
     # (5) P1-07 #2b: 9-job fixture with run_meta.n_jobs_expected=999 -> preserves authoritative expected=9 (NEVER 999!)
     m9_exp = json.loads(mp9.read_text(encoding="utf-8"))
@@ -2527,3 +2580,398 @@ def test_astra_m1d_p0_03_mandatory_baseline_prov_and_p1_07_exclusive_verificatio
     assert ac_999["submitted_run_meta_n_jobs_expected"] == 999
     assert ac_999["n_jobs_attempted"] <= 9
     assert ac_999["metadata_invalid"] is True
+
+
+# ---------------------------------------------------------------------------
+# 16. External Astra M1d Re-Audit #1d Regressions (M1e Closure: 16/16 M1b-03 + P0-03 + P1-07)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_m1e_m1b_03_all_16_combined_progress_and_turnover_crash_sequences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1b-03 (M1e): Exercise ALL 16 combined {progress crash} x {resume turnover crash} sequences
+    PLUS mid-Phase-1 progress-reconciliation crashes, reusing the committed job #1 through full
+    3-variant archive completion AND BOTH structural & full `verify_sealed_run`!"""
+    prov = _mock_clean_provenance()
+    orig_write = mod._durable_atomic_write_json
+
+    law_id, draw_idx, ctrl = "mock_law_rec", 0, "factual"
+    sid = f"r10_mock_{law_id}_{draw_idx}"
+    study = FactualStudy(
+        study_id=sid,
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.zeros((8, 2), dtype=np.float64),
+        X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    sdig = study.input_digest()
+
+    def _emit_single_variant_job(
+        root: Path, handle: mod._OneShotClaimHandle, variant: str
+    ) -> tuple[dict[str, Any], Path, Path]:
+        pred_dir = root / "predictions"
+        jobs_root = root / "jobs"
+        commits_dir = root / "commitments"
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        pred = _mock_pred("S3") if is_strict else CausalPrediction(
+            mu0=np.full(4, 0.35),
+            mu1=np.full(4, 0.45),
+            cate=np.full(4, 0.10),
+            propensity_q=np.full(4, 0.5),
+            ate=0.10,
+            ate_se=0.06,
+            ate_ci_low=-0.02,
+            ate_ci_high=0.22,
+            extra={"abstained": False},
+        )
+        art = mod.save_r10_prediction_npz(
+            pred,
+            pred_dir,
+            suite=mod.SUITE_NAME,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind=ctrl,
+            study_id=sid,
+            seed=0,
+            study_input_digest=sdig,
+            require_v3_strict=is_strict,
+        )
+        comm = mod.make_emission_commitment(
+            art,
+            suite=mod.SUITE_NAME,
+            provenance=prov,
+            claim_id=handle.claim_id,
+            claim_nonce=handle.run_nonce,
+            runtime_sec=1.0,
+        )
+        job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+        rec: dict[str, Any] = {
+            "job_key": job_key,
+            "suite": mod.SUITE_NAME,
+            "status": "ok",
+            "error": None,
+            "traceback": None,
+            "variant": variant,
+            "seed": 0,
+            "law_id": law_id,
+            "draw_idx": draw_idx,
+            "control_kind": ctrl,
+            "study_id": sid,
+            "study_input_digest": sdig,
+            "commit_sha": prov["git_head"],
+            "worktree_content_sha256": prov["worktree_content_sha256"],
+            "claim_id": handle.claim_id,
+            "claim_nonce": handle.run_nonce,
+            "outcome_type": "binary",
+            "has_ctx_notes": False,
+            "runtime_sec": 1.0,
+            "oracle": {"horizon": None},
+            "validation": {
+                "validate_ok": True,
+                "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": art["prediction_digest"],
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": float(pred.ate),
+                "ate_se": float(pred.ate_se),
+                "ate_ci_low": float(pred.ate_ci_low),
+                "ate_ci_high": float(pred.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred.mu0.tolist(),
+                "mu1_pred": pred.mu1.tolist(),
+                "cate_pred": pred.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+            "prediction_artifact": art,
+        }
+        _stamp_mock_sealed_job_prov(
+            rec, prov=prov, variant=variant, law_id=law_id, draw_idx=draw_idx, control_kind=ctrl, study_digest=sdig
+        )
+        j_p = jobs_root / variant / f"{job_key}.json"
+        c_p = commits_dir / f"{variant}__{job_key}.json"
+        orig_write(j_p, rec)
+        orig_write(c_p, comm, sanitize=False)
+        return comm, j_p, c_p
+
+    # Matrix: 4 first-interruption boundaries during job #1 recording x 4 resume-turnover boundaries
+    # PLUS 2 extra mid-Phase-1 interruption boundaries!
+    prog_stops = ("after_ledger_append", "after_prog_head", "after_prog_claim", "after_prog_mirror")
+    resume_stops = ("none", "after_turnover_head", "after_turnover_claim", "after_turnover_mirror")
+    cases_to_run: list[tuple[str, str]] = [(p, r) for p in prog_stops for r in resume_stops]
+    cases_to_run.extend([("after_ledger_append", "after_phase1_head"), ("after_ledger_append", "after_phase1_claim")])
+
+    for prog_pt, res_pt in cases_to_run:
+        run_d = tmp_path / f"comb_{prog_pt}__{res_pt}"
+        reg_d = tmp_path / f"reg_{prog_pt}__{res_pt}"
+        claim_p, _ = mod._suite_claim_paths(reg_d)
+        _, head_p = mod._suite_ledger_paths(reg_d)
+        mirror_p = run_d / mod.ONE_SHOT_CLAIM_FILENAME
+
+        # Step 1: Acquire initial claim & commit job #1 (`round10_unified`) crashing at `prog_pt`!
+        h0 = mod._acquire_one_shot_execution_claim(
+            run_d, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_d
+        )
+        comm0, jp0, cp0 = _emit_single_variant_job(run_d, h0, "round10_unified")
+
+        if prog_pt == "after_prog_mirror":
+            mod._record_completed_job_in_ledger(
+                h0, job_path=jp0, commit_path=cp0, predictions_dir=run_d / "predictions", comm=comm0
+            )
+            h0.release()
+        else:
+            def _crash_on_prog(path: Path, payload: Any, *, sanitize: bool = True) -> None:
+                p_res = Path(path).resolve()
+                if prog_pt == "after_ledger_append" and p_res == head_p.resolve():
+                    raise RuntimeError("injected_prog_crash_before_head")
+                orig_write(path, payload, sanitize=sanitize)
+                if prog_pt == "after_prog_head" and p_res == head_p.resolve():
+                    raise RuntimeError("injected_prog_crash_after_head")
+                if prog_pt == "after_prog_claim" and p_res == claim_p.resolve():
+                    raise RuntimeError("injected_prog_crash_after_claim")
+
+            monkeypatch.setattr(mod, "_durable_atomic_write_json", _crash_on_prog)
+            try:
+                with pytest.raises(RuntimeError, match="injected_prog_crash"):
+                    mod._record_completed_job_in_ledger(
+                        h0, job_path=jp0, commit_path=cp0, predictions_dir=run_d / "predictions", comm=comm0
+                    )
+            finally:
+                monkeypatch.setattr(mod, "_durable_atomic_write_json", orig_write)
+                h0.release()
+
+        # Simulate genuine dead prior owner PID on claim/mirror without losing progress lag!
+        c_dead = json.loads(claim_p.read_text(encoding="utf-8"))
+        c_dead["pid"] = 999999999
+        orig_write(claim_p, c_dead, sanitize=False)
+        m_dead = json.loads(mirror_p.read_text(encoding="utf-8"))
+        m_dead["pid"] = 999999999
+        orig_write(mirror_p, m_dead, sanitize=False)
+
+        # Step 2: Optional second interruption during Resume #1 (either Phase 1 or Phase 2 turnover)!
+        if res_pt != "none":
+            pre_len = len(c_dead["known_run_nonces"])
+
+            def _crash_on_resume(path: Path, payload: Any, *, sanitize: bool = True) -> None:
+                orig_write(path, payload, sanitize=sanitize)
+                p_res = Path(path).resolve()
+                is_turnover = isinstance(payload, dict) and len(payload.get("known_run_nonces") or []) > pre_len
+                if res_pt == "after_phase1_head" and p_res == head_p.resolve() and not is_turnover:
+                    raise RuntimeError("injected_res_crash")
+                if res_pt == "after_phase1_claim" and p_res == claim_p.resolve() and not is_turnover:
+                    raise RuntimeError("injected_res_crash")
+                if res_pt == "after_turnover_head" and p_res == head_p.resolve() and is_turnover:
+                    raise RuntimeError("injected_res_crash")
+                if res_pt == "after_turnover_claim" and p_res == claim_p.resolve() and is_turnover:
+                    raise RuntimeError("injected_res_crash")
+                if res_pt == "after_turnover_mirror" and p_res == mirror_p.resolve() and is_turnover:
+                    raise RuntimeError("injected_res_crash")
+
+            monkeypatch.setattr(mod, "_durable_atomic_write_json", _crash_on_resume)
+            try:
+                with pytest.raises(RuntimeError, match="injected_res_crash"):
+                    mod._acquire_one_shot_execution_claim(
+                        run_d, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_d
+                    )
+            finally:
+                monkeypatch.setattr(mod, "_durable_atomic_write_json", orig_write)
+
+            c_dead2 = json.loads(claim_p.read_text(encoding="utf-8"))
+            if c_dead2.get("status") == "in_progress":
+                c_dead2["pid"] = 999999999
+                orig_write(claim_p, c_dead2, sanitize=False)
+                if res_pt == "after_turnover_mirror":
+                    orig_write(mirror_p, c_dead2, sanitize=False)
+
+        # Step 3: Final recovery MUST succeed, retain job #1 (count==1), finish remaining 2 jobs, & pass BOTH verifiers!
+        h_ok = mod._acquire_one_shot_execution_claim(
+            run_d, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_d
+        )
+        assert h_ok.completed_jobs_count == 1, f"{prog_pt}__{res_pt}: lost committed job #1"
+
+        commitments = [comm0]
+        for rem_var in ("v35_base", "round9_unified"):
+            c_rem, jp_rem, cp_rem = _emit_single_variant_job(run_d, h_ok, rem_var)
+            mod._record_completed_job_in_ledger(
+                h_ok, job_path=jp_rem, commit_path=cp_rem, predictions_dir=run_d / "predictions", comm=c_rem
+            )
+            commitments.append(c_rem)
+        assert h_ok.completed_jobs_count == 3
+
+        comm_path = run_d / "emission_commitments.jsonl"
+        comm_lines = [
+            json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            for c in sorted(commitments, key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]))
+        ]
+        comm_path.write_text("\n".join(comm_lines) + "\n", encoding="utf-8")
+        comm_sha = mod._sha256_file(comm_path)
+        now_iso = mod._utc_now_iso()
+        meta_p = run_d / "run_meta.json"
+        orig_write(
+            meta_p,
+            {
+                "schema_version": mod.SEALED_RUN_SCHEMA_VERSION,
+                "suite": mod.SUITE_NAME,
+                "blind_sealed_status": "ACTIVE",
+                "seed": 0,
+                "n_laws": 1,
+                "n_draws": 1,
+                "n_jobs_expected": 3,
+                "n_jobs_committed": 3,
+                "n_resumed": 1,
+                "n_errors": 0,
+                "workers": 1,
+                "run_start_utc": now_iso,
+                "run_end_utc": now_iso,
+                "calendar_wall_time_sec": 0.1,
+                "sum_job_wall_time_sec": 3.0,
+                "emission_commitments_sha256": comm_sha,
+                "code_provenance": prov,
+            },
+        )
+        meta_sha = mod._sha256_file(meta_p)
+        mod._lock_one_shot_claim_for_scoring(
+            h_ok, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha, text_controls_sha256=None, gate6_probes_sha256=None
+        )
+        sc_p = run_d / "scorecard_d8_strict.json"
+        orig_write(sc_p, {"suite": mod.SUITE_NAME, "generated_utc": now_iso, "gates": {f"gate{i}": {"passed": True, "checks": {}} for i in range(1, 6)}})
+        sc_sha = mod._sha256_file(sc_p)
+        claim_sha = mod._complete_one_shot_execution_claim(
+            h_ok, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha, text_controls_sha256=None, gate6_probes_sha256=None, scorecard_sha256=sc_sha
+        )
+        h_ok.release()
+
+        exp_keys = {(v, law_id, draw_idx, ctrl) for v in ("round10_unified", "v35_base", "round9_unified")}
+        hooks = _make_mock_rescore_hooks({(law_id, draw_idx, ctrl): (types.SimpleNamespace(law_id=law_id), study, None)})
+        kw_v = dict(
+            expected_git_head=_MOCK_HEAD,
+            expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR,
+            expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+            expected_commitments_sha256=comm_sha,
+            expected_claim_sha256=claim_sha,
+            expected_job_keys=exp_keys,
+            expected_total_jobs=3,
+            require_text_controls=False,
+            _claim_root_override=reg_d,
+        )
+        rep_s = mod.verify_sealed_run(run_d, recompute_scorecard=False, **kw_v)
+        assert rep_s["structural_integrity_verified"] is True and rep_s["n_jobs_validated"] == 3
+        rep_f = mod.verify_sealed_run(run_d, recompute_scorecard=True, **hooks, **kw_v)
+        assert rep_f["oracle_rescore_verified"] is True and rep_f["n_jobs_scored"] == 3
+
+
+def test_astra_m1e_p0_03_provenance_tree_and_p1_07_untrusted_meta_and_list_json(
+    tmp_path: Path,
+) -> None:
+    """P0-03 & P1-07 (M1e): Reject unrelated oci_tree_sha1 & Git tree objects in provenance;
+    enforce new provenance keys in deterministic rescore; keep run_meta.n_errors=999 & n_jobs_expected=999
+    out of authoritative accounting; handle top-level list JSON with structured SealedVerificationError!"""
+    # (1) P0-03: Replacing oci_tree_sha1 with an unrelated 40-hex string MUST fail verify_clean_frozen_provenance!
+    p_bad_tree = _mock_clean_provenance()
+    p_bad_tree["oci_tree_sha1"] = "f" * 40
+    ok_t, msg_t = mod.verify_clean_frozen_provenance(
+        p_bad_tree,
+        expected_git_head=_MOCK_HEAD,
+        expected_manifest_sha256=_MOCK_MANIFEST,
+        expected_generator_sha256=_MOCK_GENERATOR,
+        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+    )
+    assert ok_t is False and "oci_tree_sha1 mismatch" in msg_t
+
+    # (2) P0-03: Passing a Git root tree object as git_head MUST fail verify_clean_frozen_provenance!
+    root_tree_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=str(REPO_ROOT), text=True
+    ).strip()
+    p_tree_head = _mock_clean_provenance()
+    p_tree_head["git_head"] = root_tree_sha
+    p_tree_head["worktree_content_sha256"] = mod.compute_worktree_content_sha256(root_tree_sha, "clean", "none")
+    ok_th, msg_th = mod.verify_clean_frozen_provenance(
+        p_tree_head,
+        expected_git_head=root_tree_sha,
+        expected_manifest_sha256=_MOCK_MANIFEST,
+        expected_generator_sha256=_MOCK_GENERATOR,
+        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+    )
+    assert ok_th is False and "git commit object" in msg_th
+
+    # (3) P0-03: Tampering deterministic provenance fields (e.g. manifest_sha256/oci_tree_sha1) caught during full rescore!
+    prov = _mock_clean_provenance()
+    run_p = tmp_path / "run_det_prov"
+    reg_p = tmp_path / "reg_det_prov"
+    hp = mod._acquire_one_shot_execution_claim(run_p, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_p)
+    exp_kp, comm_shap, claim_shap, omap_p = _complete_synthetic_three_variant_from_handle(run_p, hp, prov)
+    hooks_p = _make_mock_rescore_hooks(omap_p)
+    # Tamper oci_tree_sha1 in job JSON (without touching ledger to test unanchored rescore check via _claim_root_override=None)
+    jp_t = run_p / "jobs" / "v35_base" / "mock_law_rec__d0__factual.json"
+    jdoc_t = json.loads(jp_t.read_text(encoding="utf-8"))
+    jdoc_t["oci_tree_sha1"] = "e" * 40
+    jp_t.write_text(json.dumps(jdoc_t, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="oci_tree_sha1"):
+        mod.verify_sealed_run(
+            run_p,
+            recompute_scorecard=True,
+            expected_git_head=_MOCK_HEAD,
+            expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR,
+            expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+            expected_commitments_sha256=comm_shap,
+            expected_job_keys=exp_kp,
+            expected_total_jobs=3,
+            require_text_controls=False,
+            _claim_root_override=tmp_path / "unused_reg",
+            **hooks_p,
+        )
+
+    # (4) P1-07: run_meta.n_errors=999 MUST NOT populate authoritative acct['n_errors']!
+    run_9 = tmp_path / "run_m1e_999"
+    reg_9 = tmp_path / "reg_m1e_999"
+    exp_k9, comm_s9, reg_o9, _ = _populate_mock_sealed_run(run_9, claim_reg=reg_9)
+    mp9 = run_9 / "run_meta.json"
+    m9 = json.loads(mp9.read_text(encoding="utf-8"))
+    m9["n_errors"] = 999
+    mp9.write_text(json.dumps(m9, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="n_errors") as exc_999:
+        mod.verify_sealed_run(run_9, **_verify_mock_kw(comm_sha=comm_s9, exp_keys=exp_k9, reg_dir=reg_o9))
+    ac_999 = exc_999.value.accounting
+    assert ac_999["submitted_run_meta_n_errors"] == 999
+    assert ac_999["n_errors"] == 0
+    assert ac_999["metadata_invalid"] is True
+
+    # (5) P1-07: Even with expected_total_jobs=None & expected_job_keys=None, untrusted run_meta.n_jobs_expected=999 MUST NOT become authoritative!
+    m9["n_errors"] = 0
+    m9["n_jobs_expected"] = 999
+    mp9.write_text(json.dumps(m9, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="n_jobs_expected") as exc_noexp:
+        mod.verify_sealed_run(
+            run_9,
+            **_verify_mock_kw(comm_sha=comm_s9, exp_keys=exp_k9, reg_dir=reg_o9, expected_job_keys=None, expected_total_jobs=None),
+        )
+    ac_noexp = exc_noexp.value.accounting
+    assert ac_noexp["submitted_run_meta_n_jobs_expected"] == 999
+    assert ac_noexp["n_jobs_expected"] is None
+    assert ac_noexp["metadata_invalid"] is True
+
+    # (6) P1-07: Malformed top-level JSON list in job file raises structured SealedVerificationError (NEVER AttributeError)!
+    run_lst = tmp_path / "run_m1e_list_json"
+    reg_lst = tmp_path / "reg_m1e_list_json"
+    exp_kl, comm_sl, _, _ = _populate_mock_sealed_run(run_lst, claim_reg=reg_lst)
+    first_jp = sorted((run_lst / "jobs").glob("*/*.json"))[0]
+    first_jp.write_text("[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="expected JSON object") as exc_lst:
+        mod.verify_sealed_run(
+            run_lst,
+            **_verify_mock_kw(comm_sha=comm_sl, exp_keys=exp_kl, reg_dir=tmp_path / "unused_reg_lst"),
+        )
+    assert exc_lst.value.accounting["verification_failed"] is True
+    assert exc_lst.value.accounting["n_jobs_expected"] == len(exp_kl)
+
