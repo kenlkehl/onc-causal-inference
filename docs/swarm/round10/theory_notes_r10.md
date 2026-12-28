@@ -282,13 +282,14 @@ Root cause verified at `unified_v3.py:8989` (`bf_fit.n_rows >= 48 and len(loc0) 
 
 **First-Principles Remedy (Preserving Exact `rmst_swap = 0.0` & `rmst_horizon = 0.0`):**
 1. **Lower Swap-Symmetric Pooled Cox Event-Survival Eligibility (`_fit_rmst_arm_pair_v34`, `unified_v3.py:8989`):**
-   - For **`is_censor=False` (event survival)** under `use_r9_nonlinear_screen` / `round10_unified`: enable `_PooledRMSTCensorModel(is_censor=False)` whenever **`bf_fit.n_rows >= 20` AND `min(len(loc0), len(loc1)) >= 8` AND `n_events_total >= 8`** (using `len(itr_p) >= 14` inside its 2-fold inner CV!).
+   - For **`is_censor=False` (event survival)** under `use_r10_small_n_rmst`: enable `_PooledRMSTCensorModel(is_censor=False)` whenever **`bf_fit.n_rows >= 20` AND `min(len(loc0), len(loc1)) >= 8` AND `n_events_total >= 4`** (using `len(itr_p) >= 12` inside its 2-fold inner CV, and falling back cleanly to a single strongly-regularized refit with $\lambda = 80.0$ if `4 <= n_events_total < 8` where one 2-fold split may have $<2$ events!).
    - Inside `_PooledRMSTCensorModel.fit` when `bf_fit.n_rows < 48`:
      - Disable LightGBM (`has_lgb = False`, avoiding tree overfitting on small $n$).
-     - Cap the strictly $A$-independent PCA/screened design dimension to $d_{\text{small}} = \min(6, \max(2, n_{\text{events,tot}} // 4))$ (keeping complete tied singular-value blocks for exact column-permutation invariance!).
-     - Fit **strongly ridge-regularized swap-symmetrized Breslow Cox** across $\lambda \in \{80.0, 24.0, 8.0\}$ selected by inner 2-fold interval-density NLL CV!
+     - Cap the strictly $A$-independent PCA/screened design dimension to $d_{\text{small}} = \min(6, \max(2, n_{\text{events,tot}} // 4))$ when `n_events_total >= 8`, or $d_{\text{small}} = \min(3, \max(1, n_{\text{events,tot}} // 2))$ when `4 <= n_events_total < 8` (keeping complete tied singular-value blocks for exact column-permutation invariance!).
+     - Fit **strongly ridge-regularized swap-symmetrized Breslow Cox** across $\lambda \in \{80.0, 24.0, 8.0\}$ selected by inner 2-fold interval-density NLL CV (or fixed $\lambda = 80.0$ when `4 <= n_events_total < 8`)!
 2. **Replace Hard Constant-KM Cutoff in `_ExactTimeRMSTArmModel._fit_hazard_cv` (`unified_v3.py:7789`):**
-   - Change the hard KM-only guard to `if n_events < 4 or bf_a.n_rows < 8: return {"mode": "km", "km": km_all}`.
+   - When `is_censor=False` and `pooled_ev_ctx` is available with a valid pooled Cox model, allow competing `{km, pool_cox}` even if arm-local `n_events < 4` (e.g., valid small-$n$ draw with `ev_tot = 6`, `min_arm_ev = 2`), so arm predictions inherit the heavily ridge-regularized swap-symmetric pooled prognostic curve rather than collapsing to constant zero-dispersion KM (`ctx_mu_ptp == 0`)!
+   - Keep hard KM-only guard `if n_events < 4 or bf_a.n_rows < 8` for arm-local `ph_small` (and when `pooled_ev_ctx` is absent).
    - In the small-$n$ arm regime (`8 <= bf_a.n_rows < 24` or `4 <= n_events < 6`):
      - Skip high-DOF candidates (`nph`, `lgb_poisson`, `cox_inter`, `pool_lgb`), and compete **ONLY** `{km, ph_small, pool_cox}` via inner 2-fold interval-density NLL CV, where `ph_small` uses at most $d_a = \min(3, \max(1, n_{\text{events}} // 3))$ features with heavy ridge $\lambda \in \{80.0, 24.0\}$.
      - Solve the **proper interval-density NLL convex simplex** over `{km, ph_small, pool_cox}` (adding an Empirical-Bayes minimum-dispersion safeguard: if covariates vary AND `pool_cox` or `ph_small` has finite non-constant hazard with inner-CV NLL within $0.005$ of `km` [i.e. virtually tied in small-$n$ noise], blend with $\ge 0.15$ weight on the highest-ridge `pool_cox`/`ph_small` so genuine prognostic gradients are preserved without inflating variance!).

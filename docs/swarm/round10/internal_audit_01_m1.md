@@ -1,0 +1,169 @@
+# Round 10 Milestone 1 Internal Technical & Statistical Audit (`internal_audit_01_m1.md`)
+
+- **Auditor:** `auditor-r10` (Strictly Read-Only on `/data1/ken/pcori_dev/r10-freeze`, `oci/`, `benchmarks/`, `scripts/`, `tests/`)
+- **Audit Date:** 2026-12-27
+- **Audited M1 Freeze Candidate Commit (`M1_PINNED_SHA`):** `9c331f9aceb76ba290182b8000a8b000eab413cf` (anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 85b6f6cc15222f715858fbec9623a3f6af302c8e0f2504e0de053a3b183b397c`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **Sealed-Eval Lock Status:** `adv_r10_sealed_runs: 0`, `adv_r9_prose_sealed_runs: 0`, `10/10` retired sealed suites (`R1..R9` + `Power`) permanently locked, **`0` estimator fits** executed on any retired or sealed suite during this audit
+- **Audit Verdict:** **`[HOLD: R10_M1_INTERNAL_AUDIT]`** — **`0` P0**, **`4` P1** (`AUD10-M1-P1-01`..`AUD10-M1-P1-04`), **`4` P2** (`AUD10-M1-P2-01`..`AUD10-M1-P2-04`)
+  - **M1 Lock & Dev Unlock Disposition:** **HOLD** until all `4` P1 findings (`AUD10-M1-P1-01`..`04`) are remediated with regression tests on a refreshed spotless M1 lock commit in `/data1/ken/pcori_dev/r10-freeze` (`AUD10-M1-P2-01`..`03` strongly recommended in the same Track C1 patch).
+  - **DGP Statistical Quality (`adversarial_healthcare_r10_dgps.py`):** **0 P0/P1 generator defects** across all `60` laws (`30` `adv_r10_dev` + `30` `adv_r10_sealed`); no generator code churn is required by this audit.
+
+> **STRICT SEALED-SPLIT SECRECY FIREWALL:**  
+> This report is implementor-visible. It contains **ZERO** `adv_r10_sealed` law IDs, templates, seeds, RNG roots, lexicons, clinical concepts, analytes, SI units, encounter codebooks, survival schedules, wide dimensions, wall orientations, or per-law/per-draw numeric values. All `adv_r10_sealed` checks are reported strictly as protocol-level boolean `PASS`/`FAIL`.
+
+---
+
+## 1. Independent Git, Lock, AST, Hygiene, Secrecy & Pytest Verification (`r10-freeze @ 9c331f9a`)
+
+| Audit Check | Scope & Method | Observed Result | Status |
+|---|---|---|---|
+| **Freeze Worktree Spotlessness** | `git -C /data1/ken/pcori_dev/r10-freeze status --porcelain --ignored` pre- & post-audit + `capture_r10_sealed_provenance` | `HEAD == 9c331f9aceb76ba290182b8000a8b000eab413cf`, `git_dirty = False`, `status = 0` bytes pre- & post-audit, `worktree_content_sha256 = 85b6f6cc15222f715858fbec9623a3f6af302c8e0f2504e0de053a3b183b397c` | **PASS** |
+| **`oci/` Immutability & `V35_BASE` Default** | `git diff 5a8fd576..9c331f9a -- oci` + AST inspection of `UnifiedCausalPipelineV35.__init__` | `0` bytes diff on `oci/`; `use_r9_nonlinear_screen = False`, `encounter_mode = None`, `round10_unified` not yet merged (`V35_BASE` strictly default) | **PASS** |
+| **Permanent `10/10` Retired Suite Lock** | AST inspection of `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...` unchanged) + `run_r10_sealed_eval._get_retired_sealed_suites` | `ACTIVE_FRESH_SEALED_SUITES == frozenset()`, `ACTIVE_SUITE_SPECS == {}`, all `10/10` suites (`adv_r1_sealed..adv_r9_sealed`, `adv_power_sealed`) locked | **PASS** |
+| **Pre-Unseal Sealed Custody Lock** | Check `/data1/ken/pcori_dev/.r10_sealed_one_shot_claims` + live `run_r10_sealed_eval.py --dry-run-plan` | Claim dir absent (`adv_r10_sealed_runs: 0`); `--dry-run-plan` fails closed on `expected_frozen_estimator_commit='PENDING_M3_FREEZE_COMMIT'`, `git_dirty=False`, live dual `R9-02` tokenizer hashes match pins (`34a7a2a4...`, `9355eae8...`) | **PASS** |
+| **Static AST & `np.empty(` Hygiene** | `audit_estimator_source(["oci/swarm_pipeline"])` on Python `3.13.7`; `np.empty(` scan on all 4 new M1 files; top-level symbol completeness check on `adversarial_healthcare_r10_dgps.py` | `audit_estimator_source`: `passed=True`, `31/31` files, `0` violations; `0` `np.empty(` in all 4 new M1 files; **1 unbanned top-level symbol in DGP module: `_LAWS_BY_ID`** (`AUD10-M1-P1-04`, concurring with `honesty-r10` `HG10-M1-P1`) | **FAIL (P1)** |
+| **Sealed Secrecy Firewall Scan** | Automated scan of `10` implementor-visible docs/scripts/tests against `59` sealed-split sensitive literals | **`0` leaks** across all `10` files | **PASS** |
+| **Manifest Catalog & Hash Pin Consistency** | Cross-check all `8/8` pinned SHA-256s in `dgp_manifest_r10.md` + `30/30` `adv_r10_dev` catalog rows vs live `_reference(lw)` | `8/8` pin matches PASS; `30/30` dev catalog rows match live `_reference(lw)` with **`0` mismatches** | **PASS** |
+| **Pytest — Adjudicator & Sealed Runner** | `pytest -p no:cacheprovider -q tests/test_r10_sealed_runner.py tests/test_r10_adjudicator.py` (Python `3.13.7`) + isolated `-k "p1_02f or p2_01f or p2_02f"` | **`44/44 PASSED`** (`21.28s`); isolated `P2-03F` filter **`27/27 PASSED`** (`3.59s`, `8` deselected) | **PASS** |
+| **Pytest — Adversarial R10 DGPs** | `pytest -p no:cacheprovider -q tests/test_adversarial_healthcare_r10_dgps.py` (Python `3.13.7` + `/tmp/astra10_m1_deps`) | **`111/115 PASSED`** (`301.23s`); all `4` failures are strictly sandbox/dependency qualifications (`0` genuine DGP defects — see note below) | **PASS (Env-Qualified)** |
+
+> **Environment-Qualification Note on `tests/test_adversarial_healthcare_r10_dgps.py` (`111/115` in sandboxed `/tmp/astra10_m1_deps`):**
+> 1. `test_all_50_local_tokenizer_configs_parity_zero_minimal_pairs_prior_disjoint_and_fourgrams`: asserted `35` unique local HF tokenizer hashes (`50` configs), whereas `21` unique hashes (`25` configs) are visible inside the sandbox mount. Direct follow-up execution of lines `490-627` passed **100%** across all `25` sandbox-visible local tokenizer configs: `min_hamming_word_diff = 3 >= 3`, `0` surface/subtoken/filler mismatches, `0%` DEV↔SEALED assertion-word reuse (`max_observed_transfer_auroc == 0.5000`), `0` prior polarity-word overlap vs `1,178` banned prior tokens, and `0` 4-gram overlap across `11,149` dev / `10,855` sealed / `35,942` prior 4-grams.
+> 2. `test_tinyoncbert_ctx_to_q_isolated_filler_and_copyforward_transfer`: `ModuleNotFoundError: No module named 'torch'` in `/tmp/astra10_m1_deps` (TinyOncBERT transfer remains verified outside sandbox on the host environment).
+> 3. `test_f5_all_draws_empirical_guarantees`: `ModuleNotFoundError: No module named 'econml'` when importing `oci.swarm_pipeline.unified_v3`; independently verified across all `60` laws via our zero-fit `audit_r10_m1.py` verifier (Section 3).
+> 4. `test_anti_cheating_blocks_all_r10_law_ids_symbols_metadata_and_preserves_prior_locks`: passed parts 1–3 (all AST blocks), hit `ModuleNotFoundError: No module named 'econml'` on part 4 (`import scripts.swarm.run_sealed_eval` via `unified_v3`); part 4 (`10/10` retired suites) was independently verified via AST inspection + `run_r10_sealed_eval._get_retired_sealed_suites`. Likewise `tests/test_round8_guard.py` and `tests/test_round7_guard.py` could not be collected without `econml`, while `run_sealed_eval.py` and `oci/` are bit-exact unchanged vs `5a8fd576`.
+
+---
+
+## 2. Programmatically Verified 64-Hex SHA-256 Registry (`r10-freeze @ 9c331f9a`)
+
+Every SHA-256 below was computed directly from disk / live Python execution inside read-only `/data1/ken/pcori_dev/r10-freeze @ 9c331f9aceb76ba290182b8000a8b000eab413cf`:
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Cross-Check |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `fe4de7df40d90f4bbe7ee14692c623e545cae4a1c1fb3dd6fbab842ee54c2a45` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `54ceb032375fa1e5ad8fe2c782f6da33990797eeac813cdbfaeac5d03b4491df` | Matches `dgp_manifest_r10.md` *(update after `AUD10-M1-P1-04`)* |
+| `docs/swarm/round10/protocol_r10.md` | `13676848f2b377980279d1912dcd3f95019bb587defc527c2752bcf0d82e6816` | Matches `dgp_manifest_r10.md` |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `77996a7e16a10242e4abaecd082f7937060e53f5b7cb4a96f26deb20f7ce56e6` | `8/8` pin checks PASS; `30/30` dev rows match live oracle |
+| `docs/swarm/round10/honesty_r10.md` (at `9c331f9a`) | `7609dd5ed820cf3218d611e16f5e7490300926b3c5200851b09784cb5b02a9bd` | Tracked in `r10-freeze @ 9c331f9a` |
+| `docs/swarm/round10/theory_notes_r10.md` (at `9c331f9a`) | `c19a3f544c5f66ffda7fd3d799d820b0c643dfa5499ffe85afae71f15f67a9ad` | Tracked in `r10-freeze @ 9c331f9a` |
+| `docs/swarm/honesty_guard_log.md` (at `9c331f9a`) | `3635cc3263fe603c624c1e8f0a130cabaa0e4fc11c0f2b5bc0c57bbd9e51ba7b` | Tracked in `r10-freeze @ 9c331f9a` |
+| `scripts/swarm/run_r10_dev_sweep.py` | `256c4d4f878455b743335fbf7c7bc0c8425e82818970dabe9599b5f78c7ec78e` | `AUD10-M1-P1-02`, `P1-03`, `P2-01` pending |
+| `scripts/swarm/run_r10_sealed_eval.py` | `f4b64689964656b2f4ae63a04c54687aa60fedb5f428b6f269f62f09ec9e7708` | `AUD10-M1-P1-01`, `P2-02`, `P2-03` pending |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `4a325982b03955c92771438d9fed2a78621a7887f136716fde469fd513899b6c` | `111/115` PASS in sandbox (4 env-qualified) |
+| `tests/test_r10_adjudicator.py` | `f6d249065f33e1221c5ea53c2c649680250aea47f821b7285fe5bcc4d051706a` | Included in `44/44` PASS |
+| `tests/test_r10_sealed_runner.py` | `ef6f038fc155cc4460507e14d743f7775523c0dc49f46e7c8c28455816fabaff` | Included in `44/44` PASS (`27/27` isolated `P2-03F`) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `7640e29d73f8409f0329630ff48ac87767a78209411f0c1ee28209911fcff7ec` | Matches `dgp_manifest_r10.md` |
+| Live `adv_r10_dev` Vocabulary SHA-256 | `e94d59472d8f72e9380267586996abcf17774cfbd6f16be12dfa09849bbed8e4` | Matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `c577a31a2348963647305f835dbce4efff97f64a5ada7cfdbab3c4b7533aa591` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `adv_r10_sealed` Vocabulary SHA-256 | `ec4c111a57a0dfff0b3bbae9c1a18e26989ceb3378f16b8083aa8500036402f8` | Matches `dgp_manifest_r10.md` |
+| Live TinyOncBERT Tokenizer Bundle SHA-256 (`R9-02`) | `34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f` | Verified live via `--dry-run-plan` |
+| Live TinyOncBERT Single-File `tokenizer.json` SHA-256 (`R9-02`) | `9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748` | Verified live via `--dry-run-plan` |
+
+---
+
+## 3. Independent 60-Law Mathematical & Anti-Shortcut Verification (Zero Estimator Fits)
+
+Independently executed strictly read-only against both splits (`30` `adv_r10_dev` + `30` `adv_r10_sealed` = `60` laws) with **ZERO estimator fits**:
+
+| Domain / Stress Family | `adv_r10_dev` Observed Metrics (Exact) | `adv_r10_sealed` Protocol Verification (Boolean Only) | Status |
+|---|---|---|---|
+| **Suite Cardinality & Composition** | `30` laws = `14` powered CATE + `11` null/underpowered CATE + `5` traps; `3` `has_numeric_ablations=True` laws | `PASS` (exact `30 = 14 + 11 + 5`; `3` numeric-ablation laws) | **PASS** |
+| **F4 Orthogonal Zero-Marginal RIC Nulls (`bin` / `cont` / `rmst`)** | Exact `ATE=0.0`, `CATE_SD=0.0` on all 3; max marginal cov `<= 3.5e-18`, max level diff `<= 8.9e-16`; `e* in [0.1417, 0.8583]` (inside `[0.08, 0.92]`); `kappa = 0.692 / 0.707 / 0.633` (`>= 0.40`); `\|Bias\|/EIF_SE = 13.76 / 22.57 / 11.04` (`>= 8.0`) | `PASS` (all 3 exact null, marginal cov & level diff `< 1e-12`, `e* in [0.08, 0.92]`, `kappa >= 0.40`, `\|Bias\|/EIF_SE >= 8.0`) | **PASS** |
+| **F3 Steep Numeric-Threshold Messy 3-Note Text (`bin` / `cont` / `rmst`)** | `mc_se == 0.0` on all 3 (`ATE = 0.12 / 1.40 / 12.20`); `apply_r10_numeric_control` leaves interim note, `A_ctx`, `Y_ctx` byte-identical on all 3 (`digit_blind` & `value_randomized`); `neural_numeric.extract_masked_clause_mentions_with_units` parses `20/20` patients (`>= 3` mentions/note); `value_randomized` oracle scaled arm RMSE `= 0.714 / 1.342 / 0.493` & PEHE `= 0.662 / 0.938 / 0.502` | `PASS` (all 3 `mc_se == 0.0`, byte-identical interim note/`A_ctx`/`Y_ctx` under both controls, `20/20` patients parsed `>= 3` mentions/note, strong `value_randomized` oracle RMSE & PEHE degradation) | **PASS** |
+| **F5 Narrow Localized RMST Follow-Up Wall** | `W*/W_M = 0.1171` (in `[0.08, 0.13]`), `wall_mass = 0.2359`, `ATE in [L*, U*] == True`, affected-arm wall context rows `160..179` (`>= 35`) | `PASS` (`W*/W_M in [0.08, 0.13]`, `ATE in [L*, U*]`, affected-arm wall context rows `>= 35`) | **PASS** |
+| **F5 Negative Control — Sparse RMST** | `inf_x G_0 = 0.2370`, `inf_x G_1 = 0.5676` (both `>= 0.14`), min-arm terminal survivors `146` (`>= 7`) | `PASS` (`inf_x G_a >= 0.14` both arms, healthy terminal survivors) | **PASS** |
+| **F5 Negative Control — Small-$n$ Valid RMST** | `n_ctx = 48`, `min_arm_n = 17` (`>= 14`), `min(ev + risk_at_H) = 16`, `max_pre_horizon_cens = 5` (`< 12`), `prog_sd / H = 0.0778` (`>= 0.06`) *(concurs with `theorist-r10` `#1257`: draw 2 has low raw event count handled algorithmically in `theory_notes_r10.md §2.4` without DGP change)* | `PASS` (RMST, `min_arm_n >= 14`, `max_pre_horizon_cens < 12`, `prog_sd / H >= 0.06`, healthy terminal risk counts) | **PASS** |
+| **F5 Confounded ESS Collapse Trap** | `supp_comp_mass = 0.12` (`< 0.15`), `kappa = 0.0225`, `max min_arm raw ESS = 7.97`, `l1 ESS = 7.83`, `\|Bias\|/EIF_SE = 2.97` | `PASS` (`supp_comp_mass < 0.15`, low min-arm raw/l1 ESS, genuine confounding bias) | **PASS** |
+| **F5 Negative Control — High-Dim Strong IV** | `ATE = 1.90`, `mc_se = 0.0`, `kappa = 0.4306`, exact `naive_bias = 0.0` | `PASS` (`mc_se = 0.0`, exact `naive_bias = 0.0`, healthy `kappa`) | **PASS** |
+| **F5 Dual Matched HTE Power Pairs (`smooth` & `tree`)** | Smooth: powered `z_R = 12.94` (`>= 8.5`) vs underpowered `z_R = 0.91` (`<= 1.2`); Tree: powered `z_R = 8.54` (`>= 8.5`) vs underpowered `z_R = 0.82` (`<= 1.2`) | `PASS` (both smooth & tree pairs satisfy powered `z_R >= 8.5` and underpowered `z_R <= 1.2`) | **PASS** |
+
+---
+
+## 4. Day-1 Round 9 Audit #3 Backlog Closure Verification Matrix
+
+| Backlog ID | Target File(s) | Live Verification Result at `9c331f9a` | Status |
+|---|---|---|---|
+| **`R9-02`** | `run_r10_sealed_eval.py` | Distinct `encoder_tokenizer_bundle_sha256` (`34a7a2a4...`) & `encoder_tokenizer_json_sha256` (`9355eae8...`) persisted and live-verified via `--dry-run-plan` *(minor P2 structural-only tightening in `AUD10-M1-P2-03`)* | **PASS (1 P2)** |
+| **`R9-03`** | `run_r10_dev_sweep.py` | Live test confirmed literal primary `pred.extra["abstention_reason"]` ONLY is scored; placing a matching reason in secondary `abstention_reasons` receives `0` credit (`matched = 0`) | **PASS** |
+| **`R9-10`** | `run_r10_dev_sweep.py`, `run_r10_sealed_eval.py` | Minimal `status == "error"` record handled cleanly without `KeyError: 'decision'`; consistent `n_attempted / n_errors / n_missing / n_committed / n_scored` fields emitted | **PASS** |
+| **`R9-11`** | `run_r10_dev_sweep.py` | `hard_coherence_and_domain_100pct` cleanly separated from `exact_zero_false_ate_abstention` *(minor Markdown reporting gap in `AUD10-M1-P2-01`)* | **PASS (1 P2)** |
+| **`R9-12`** | `run_r10_dev_sweep.py` | Exact `ptp_x == 0.0` and `ctx_mu_ptp == 0.0` return `degenerate=True, slope=nan`, **HOWEVER** RMST `ptp(mu_a) <= 1e-10 * H` guard mandated by `protocol_r10.md:37, 87` is **missing** (`AUD10-M1-P1-03`) | **FAIL (P1)** |
+| **`R9-13`** | `run_r10_sealed_eval.py` | `verify_sealed_run(..., write_report=False)` defaults read-only (`0` bytes written unless explicit `--write-report`) | **PASS** |
+| **`P1-01F`** | `run_r10_dev_sweep.py`, `run_r10_sealed_eval.py` | Normalized RMST horizon reconstruction (`t_norm = T / H`) matches producer/runner contract | **PASS** |
+| **`P1-02F`** | `run_r10_sealed_eval.py` | Hash-chained external ledger & progress anchor implemented, **HOWEVER** concurrent `--resume-interrupted-run` adopts unrecorded `nonce_1` checkpoints concurrently with fresh `nonce_2` jobs, causing deterministic ledger self-corruption (`AUD10-M1-P1-01`) | **FAIL (P1)** |
+| **`P2-01F`** | `run_r10_sealed_eval.py` | Job-level `claim_id` & `claim_nonce` verified against commitments & receipt (`27/27` isolated pytest pass; minor `verify_sealed_run` flag tightening in `AUD10-M1-P2-03`) | **PASS (1 P2)** |
+| **`P2-02F`** | `run_r10_sealed_eval.py` | Strict canonical RFC-3339 UTC parser rejected all 5 tested invalid formats (`+00:75`, space separator, `-00:00`, `+02:00`, naive) *(apply also to `ledger_head.json` `updated_utc` per `AUD10-M1-P2-02`)* | **PASS (1 P2)** |
+| **`P2-04F..06F`** | `oci/swarm_pipeline/schema.py` | Correctly deferred to Track B4 (`@impl-support-r10`, M2); `schema.py` untouched at `9c331f9a` (`0` bytes diff) | **DEFERRED TO M2** |
+
+---
+
+## 5. Severity-Classified Findings Register (`0` P0, `4` P1, `4` P2)
+
+### Blocking Findings (`P1` — Must Close Before `[APPROVED: R10_M1_INTERNAL_AUDIT]` & `[APPROVED: R10_DEV_UNLOCK]`)
+
+#### 1. `AUD10-M1-P1-01` (P1 — `@impl-calib-r10`): `P1-02F` Crash-Recovery Ledger Self-Corruption Under Concurrent `--resume-interrupted-run`
+- **Location:** `scripts/swarm/run_r10_sealed_eval.py:1297-1341, 4190-4223`
+- **Defect:** During `--resume-interrupted-run` (where `known_run_nonces = [nonce_1, nonce_2]`), unrecorded crash-boundary checkpoints written under `nonce_1` (`already_in_ledger=False`) are submitted into the same `ProcessPoolExecutor` pool (`:4192`) alongside fresh `nonce_2` jobs and ledgered in arbitrary `as_completed` completion order (`:4195-4223`). If any fast fresh `nonce_2` job completes before an adopted `nonce_1` worker result is returned from `as_completed`, `_record_completed_job_in_ledger` writes a `nonce_2` entry followed by a `nonce_1` entry. Subsequent `_load_completed_jobs_ledger` / `verify_sealed_run` then fails closed on a completely legitimate resumed run.
+- **Live Reproducer Result (`audit_r10_m1_out.json`):** Submitting a fresh `nonce_2` job record before an adopted `nonce_1` checkpoint caused `_load_completed_jobs_ledger` to raise:
+  `RuntimeError: External completed-job ledger non-monotonic run_nonce order at line 1`.
+- **Required Fix:** Before spawning fresh `nonce_2` jobs in `ProcessPoolExecutor`, synchronously scan, validate, adopt, and ledger ALL valid unrecorded crash-boundary checkpoints from prior `known_run_nonces` (in monotonic `known_run_nonces` order, deterministically sorted by job key), and mark them `already_in_ledger=True` so only fresh `nonce_2` jobs ever append `nonce_2` ledger records. Add a deterministic regression test in `tests/test_r10_sealed_runner.py` covering concurrent resume with an unrecorded `nonce_1` crash checkpoint + faster `nonce_2` fresh job.
+
+#### 2. `AUD10-M1-P1-02` (P1 — `@impl-calib-r10`): Silent Empty/Incomplete Baseline Bypass in Dual-Baseline Scorer
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:1694-1708` and caller sites `:2121-2226, 2315-2375, 2597-2754, 3144-3285`
+- **Defect:** In `_paired_law_mean`, whenever a caller supplies a non-`None` baseline map (`base_map = {}` or `r9_base_map = {}`, or a baseline map missing/errored on expected keys), `common_keys` is empty, so line `:1706` unconditionally sets `out["baseline_failed_all"] = True`. Downstream gate checks then interpret `baseline_failed_all == True` as "baseline abstained on all draws — grant automatic `True` pass!" across `ate_mae_rel_gain`, `r9_ate_mae_rel_gain`, `pehe_rel_gain`, `r9_pehe_rel_gain`, `bin_brier_le_base`, `cont_*`, `rmst_*`, `f2/f3_*`, `f4_beats_base_pooled_rms`, `r9_f4_beats_r9_pooled_rms`, and `cont_f1_q14_beats_base`.
+- **Live Reproducer Result (`audit_r10_m1_out.json`):** Passing `base_all = {}` and `r9_base_all = {}` with a severely degraded candidate (`ate_abs_err_scaled = 99.0`) produced `ate_mae_rel_gain = True`, `r9_ate_mae_rel_gain = True`, `pehe_rel_gain = True`, `r9_pehe_rel_gain = True`, `bin_brier_le_base = True`, and **`Gate 1 = PASS`, `Gate 2 = PASS`, `Gate 3 = PASS`!**
+- **Required Fix:** Distinguish **missing/errored baseline records** from **legitimate baseline abstention/non-release**:
+  - Set `baseline_failed_all = True` **ONLY** when `len(keys) > 0`, EVERY expected key `k in keys` is present in `base_map` with `base_map[k].get("status") == "ok"`, `cand_n_draws > 0`, and every baseline record legitimately abstained/did not release.
+  - Whenever a non-`None` `base_map` is empty or missing/errored (`status != "ok"`) on ANY expected key in `keys`, emit `baseline_incomplete = True` (with `baseline_failed_all = False`) and **FAIL CLOSED (`False`)** on every dependent baseline comparison check (including pooled F4 RMS and F1 Q1/Q4 comparisons).
+  - Add regression tests in `tests/test_r10_adjudicator.py` verifying that empty, partially missing, or errored `base_all` / `r9_base_all` maps FAIL CLOSED on all dual-baseline checks while legitimate baseline abstention (all keys present with `status == "ok"` and `abstained == True`) retains the intended behavior.
+
+#### 3. `AUD10-M1-P1-03` (P1 — `@impl-calib-r10`): `R9-12` Protocol↔Scorer Mismatch on RMST `ptp(mu_a) <= 1e-10 * H` Zero-Range Guard
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:622-674, 1238-1243` vs `docs/swarm/round10/protocol_r10.md:37, 87`
+- **Defect:** `protocol_r10.md:37, 87` explicitly mandates:
+  > *"On RMST and continuous arms, if `std(mu_a) <= 1e-8 * outcome_scale` OR (for RMST) `ptp(mu_a) <= 1e-10 * H` whenever `std(mu_a*) > 0.02 * outcome_scale`, set `degenerate_arm = True` and `cal_slope = NaN` (FAIL — NEVER fit OLS to float roundoff!)."*
+  However, `ols_calibration` (`:622-628`) has no `horizon` parameter and never checks `ptp_x <= 1e-10 * H` (nor `ctx_mu_ptp <= 1e-10 * H`).
+- **Live Reproducer Result (`audit_r10_m1_out.json` & re-verified):** With `H = 1000.0`, `outcome_scale = 1.0`, `ptp_x = 5.0e-8 <= 1e-10 * H = 1.0e-7`, `std_x = 1.48e-8 > 1e-8 * scale`, and nontrivial `std_y = 0.178 > 0.02 * scale`, `ols_calibration` returned **`degenerate = False`** and spurious **`slope = 1.2000e+07`**.
+- **Required Fix:** Add optional `horizon: float | None = None` to `ols_calibration`, pass `horizon=horizon` on RMST arm calls (`:1238-1243`), and include `ptp_x <= 1e-10 * horizon` (and `ctx_mu_ptp <= 1e-10 * horizon` when `ctx_mu_ptp is not None`) inside `near_const_x` whenever `horizon is not None and math.isfinite(horizon) and horizon > 0.0`. Add a unit test in `tests/test_r10_adjudicator.py` reproducing this exact counterexample.
+
+#### 4. `AUD10-M1-P1-04` (P1 — `@adversary-r10`, concurring with `honesty-r10` `HG10-M1-P1`): Missing `_LAWS_BY_ID` AST Registration
+- **Location:** `benchmarks/swarm_bench_v1/anti_cheating.py` (and `docs/swarm/round10/dgp_manifest_r10.md:22`)
+- **Defect:** Programmatic module-symbol audit of `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` found `1` unbanned top-level symbol: **`_LAWS_BY_ID`** (which directly maps all `60` dev + sealed law IDs to `R10Law` instances).
+- **Required Fix:** Add `"_LAWS_BY_ID"` to `FORBIDDEN_IDENTIFIERS` and `FORBIDDEN_EXACT_STRINGS` in `benchmarks/swarm_bench_v1/anti_cheating.py`, add a negative AST snippet test for `_LAWS_BY_ID` in `tests/test_adversarial_healthcare_r10_dgps.py`, and update the pinned `anti_cheating.py` SHA-256 in `docs/swarm/round10/dgp_manifest_r10.md:22`.
+
+---
+
+### Non-Blocking Findings (`P2` — Strongly Recommended in M1 Remediation)
+
+#### 5. `AUD10-M1-P2-01` (P2 — `@impl-calib-r10`): `render_scorecard_markdown` Prints `Gate 3 (FAIL): failed=[]` When `cand_complete_ident` Fails
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:2228, 2406, 2756, 3287, 3808-3814`
+- **Defect:** `g3["passed"]` conjoins `cand_complete_ident` outside `g3["checks"]`, so when a candidate has 1 false ATE abstention (`cand_complete_ident == False`) while all `g3["checks"]` (including `R9-11`-separated `hard_coherence_and_domain_100pct`) are `True`, `render_scorecard_markdown` emits:
+  `- **Gate 3 (FAIL):** failed=[] ...` (live-reproduced in `audit_r10_m1_out.json`).
+- **Recommended Fix:** Surface the exact failure reason in `render_scorecard_markdown` (e.g., append `"identifiable_release_complete"` / `"cand_complete_ident"` when `not gdict.get("cand_complete_ident", True)` or include it explicitly in the gate summary line while preserving `R9-11` semantic separation).
+
+#### 6. `AUD10-M1-P2-02` (P2 — `@impl-calib-r10`): Incomplete Metadata Validation on External `ledger_head.json`
+- **Location:** `scripts/swarm/run_r10_sealed_eval.py:2791-2795`
+- **Defect:** `_verify_one_shot_execution_claim` validates only the 4 numeric progress-anchor keys of `ledger_head.json`. Live test confirmed that tampering `ledger_head.json` with `schema_version = "TAMPERED_SCHEMA"`, `suite = "WRONG_SUITE"`, `claim_id = "0"*32`, and invalid timestamp `updated_utc = "2026-12-27T10:00:00+00:75"` was silently accepted (`malformed_ledger_head_accepted_in_verify_bug = True`).
+- **Recommended Fix:** Explicitly validate `head_doc["schema_version"] == ONE_SHOT_LEDGER_HEAD_SCHEMA_VERSION`, `head_doc["suite"] == SUITE_NAME`, `head_doc["claim_id"] == claim_id`, `head_doc.get("run_nonce") in known_nonces`, and `_parse_canonical_utc_iso(head_doc["updated_utc"])` inside `_verify_one_shot_execution_claim`.
+
+#### 7. `AUD10-M1-P2-03` (P2 — `@impl-calib-r10`): Three `verify_sealed_run` Edge-Case Tightenings
+- **Location:** `scripts/swarm/run_r10_sealed_eval.py:3279-3286, 3499-3506, 3911`
+- **Defect:**
+  1. Line `:3911` hardcodes `"job_claim_identity_verified": True` in the returned report even when `one_shot_claim_verified` is `False` (i.e., `claim_doc is None`, so job `claim_id`/`claim_nonce` were only cross-checked against commitments, not an authenticated claim receipt). Set `"job_claim_identity_verified": bool(one_shot_claim_verified)`.
+  2. Lines `:3279-3286` check `indiv_comm_p` (`commitments/{variant}__{job_key}.json`) only `if indiv_comm_p.is_file():` — deleting individual commitment files silently skips external-ledger `commit_file_sha256` verification even when `verified_ledger is not None`. Require `indiv_comm_p.is_file()` whenever `verified_ledger is not None`.
+  3. Lines `:3499-3506` skip checking `tokenizer_provenance["tokenizer_sha256"]` when `tokenizer_provenance` is omitted in `--structural-only` mode; require `tokenizer_provenance` presence whenever `ts_blk` is present on a note-bearing entry.
+
+#### 8. `AUD10-M1-P2-04` (P2 — `@adversary-r10`, Non-Blocking Doc Comment): Stale Knot Label in `_pop_f5_rmst_pair` Docstring
+- **Location:** `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py:1985-1988, 2000` vs `:2024-2025`
+- **Defect:** The docstring/comment describes the narrow localized RMST wall as hitting the second censoring knot (`c2`, `k3 = 0`), whereas the verified implementation sets `k2 = 0` (`c1`), which hits the exact target `W*/W_M` (`0.1171` on `adv_r10_dev` and strictly within `[0.08, 0.13]` on `adv_r10_sealed`).
+- **Recommendation:** Non-blocking comment-only discrepancy; **do NOT churn the locked generator SHA-256** solely to edit this comment (update only if the generator ever requires a substantive re-cut).
+
+---
+
+## 6. Closure Checklist for `[APPROVED: R10_M1_INTERNAL_AUDIT]`
+
+1. `@impl-calib-r10`: Close `AUD10-M1-P1-01` (`P1-02F` synchronous crash-checkpoint ledgering before fresh worker launch), `AUD10-M1-P1-02` (fail-closed empty/incomplete baseline maps in `_paired_law_mean` & callers), and `AUD10-M1-P1-03` (`R9-12` RMST `ptp_x <= 1e-10 * H` guard in `ols_calibration`), plus recommended `AUD10-M1-P2-01`..`03`, with targeted regression tests in `tests/test_r10_sealed_runner.py` and `tests/test_r10_adjudicator.py`.
+2. `@adversary-r10`: Close `AUD10-M1-P1-04` (`HG10-M1-P1`: register `"_LAWS_BY_ID"` in `benchmarks/swarm_bench_v1/anti_cheating.py`, add AST negative test, refresh `anti_cheating.py` SHA-256 in `docs/swarm/round10/dgp_manifest_r10.md:22`).
+3. `@coordinator`: Merge M1 remediation commits cleanly (plus any External Astra M1 Audit #1 closures), fast-forward spotless `/data1/ken/pcori_dev/r10-freeze`, and trigger M1 delta re-audit for `[APPROVED: R10_M1_INTERNAL_AUDIT]` -> `[APPROVED: R10_DEV_UNLOCK]`.
