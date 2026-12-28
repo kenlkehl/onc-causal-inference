@@ -640,8 +640,23 @@ def _cleanup_abandoned_install_temp_files(output_dir: Path) -> int:
 
 
 def _is_temp_like_filename(name: str) -> bool:
-    """Return True for any hidden or visible temporary-file naming form (`*.tmp`, `*.tmp.*`)."""
-    return bool(name.endswith(".tmp") or ".tmp." in name)
+    """Return True for any hidden or visible temporary-file naming form (`*.tmp*`)."""
+    return bool(".tmp" in name.lower())
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """AUD10-M1G-P2-01: Exact type-preserving JSON equality (rejects bool/int conflation like 0 == False)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return math.isfinite(a) and math.isfinite(b) and a == b
+    return bool(a == b)
 
 
 def _verify_archive_cleanliness(
@@ -1737,61 +1752,51 @@ def _ordered_cleanup_committed_stage_dir(
     _fsync_directory(job_stage_dir.parent)
 
 
-def _is_recognized_uncommitted_stage_filename(
-    name: str,
+def _verify_uncommitted_npz_entry(
+    entry: Path,
     *,
     variant: str,
     law_id: str,
     draw_idx: int,
     control_kind: str,
-    study_id: str | None = None,
-    prefix_study_id: str | None = None,
-    allow_prefix: bool | None = None,
-) -> bool:
-    """Return True ONLY for exact Phase-1 filenames `publish_sealed_job_artifacts` can create pre-commit."""
-    if name == "publication_bundle.json":
-        return False
-    if name in ("job.json", "commitment.json"):
-        return True
-    if re.match(r"\A\.(?:job|commitment|publication_bundle)\.json\.tmp\.\d+\.\d+\Z", name):
-        return True
-    safe_base = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}".replace("/", "_")
-    if study_id is not None:
-        exact_npz = f"{safe_base}__{study_id}__s{EXPECTED_SEED}.npz".replace("/", "_")
-        if name == exact_npz:
-            return True
-        if re.match(rf"\A\.{re.escape(exact_npz)}\.tmp\.\d+\.\d+\.npz\Z", name):
-            return True
-    else:
-        if re.match(rf"\A{re.escape(safe_base)}__[^/\\.\s][^/\\]*__s{EXPECTED_SEED}\.npz\Z", name):
-            return True
-        if re.match(
-            rf"\A\.{re.escape(safe_base)}__[^/\\.\s][^/\\]*__s{EXPECTED_SEED}\.npz\.tmp\.\d+\.\d+\.npz\Z",
-            name,
-        ):
-            return True
-    eff_allow_pref = (
-        bool(allow_prefix)
-        if allow_prefix is not None
-        else bool(variant == "round10_unified" and control_kind == "factual")
-    )
-    if eff_allow_pref:
-        pref_base = f"{variant}__{law_id}__d{int(draw_idx)}__capture_shift_prefix".replace("/", "_")
-        if prefix_study_id is not None:
-            exact_pref = f"{pref_base}__{prefix_study_id}__s{EXPECTED_SEED}.npz".replace("/", "_")
-            if name == exact_pref:
-                return True
-            if re.match(rf"\A\.{re.escape(exact_pref)}\.tmp\.\d+\.\d+\.npz\Z", name):
-                return True
-        else:
-            if re.match(rf"\A{re.escape(pref_base)}__[^/\\.\s][^/\\]*__s{EXPECTED_SEED}\.npz\Z", name):
-                return True
-            if re.match(
-                rf"\A\.{re.escape(pref_base)}__[^/\\.\s][^/\\]*__s{EXPECTED_SEED}\.npz\.tmp\.\d+\.\d+\.npz\Z",
-                name,
-            ):
-                return True
-    return False
+    expected_study_id: str | None,
+    expected_study_digest: str | None,
+    embedded_sid: str,
+    is_temp: bool,
+    stage_dir: Path,
+) -> Mapping[str, Any] | None:
+    """Authenticate an uncommitted staged `.npz` (or readable `.tmp.*.npz`) against exact job/study identity."""
+    try:
+        _, meta_npz, _ = load_r10_prediction_npz(entry)
+    except Exception as exc:
+        if is_temp and expected_study_id is not None:
+            # Truncated partial write of an exact-study temp file before fsync/replace
+            return None
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: unreadable or invalid prediction entry {entry.name!r} ({exc})"
+        ) from exc
+    meta_sid = str(meta_npz.get("study_id") or "")
+    if (
+        meta_npz.get("suite") != SUITE_NAME
+        or meta_npz.get("variant") != variant
+        or meta_npz.get("law_id") != law_id
+        or not _is_strict_int(meta_npz.get("draw_idx"))
+        or int(meta_npz["draw_idx"]) != int(draw_idx)
+        or meta_npz.get("control_kind") != control_kind
+        or not _is_strict_int(meta_npz.get("seed"))
+        or int(meta_npz["seed"]) != EXPECTED_SEED
+        or not meta_sid
+        or meta_sid.replace("/", "_") != embedded_sid
+        or (expected_study_id is not None and meta_sid != expected_study_id)
+        or (
+            expected_study_digest is not None
+            and str(meta_npz.get("study_input_digest") or "") != expected_study_digest
+        )
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: foreign/wrong-study prediction entry {entry.name!r}"
+        )
+    return meta_npz
 
 
 def _cleanup_uncommitted_stage_dir(
@@ -1804,13 +1809,15 @@ def _cleanup_uncommitted_stage_dir(
     study_id: str | None = None,
     prefix_study_id: str | None = None,
     allow_prefix: bool | None = None,
+    expected_study_digest: str | None = None,
+    expected_prefix_study_digest: str | None = None,
 ) -> None:
-    """AUD10-M1E-P1-01: Bounded authenticated cleanup of an uncommitted Phase-1 staging directory.
+    """AUD10-M1E-P1-01: Bounded study-authenticated cleanup of an uncommitted Phase-1 staging directory.
 
     Bounded non-recursive cleanup. Validates EVERY entry read-only FIRST: refuses immediately
     (preserving ALL files untouched on disk!) if `publication_bundle.json` exists or ANY entry is
-    a symlink, subdirectory, or unrecognized foreign filename. Unlinks ONLY recognized Phase-1
-    files and removes ONLY the empty per-job `job_stage_dir` via `os.rmdir`.
+    a symlink, subdirectory, unrecognized filename, or wrong-study / incompatible prediction file.
+    Unlinks ONLY authenticated Phase-1 files for this exact job & study, then `os.rmdir(job_stage_dir)`.
     """
     if not job_stage_dir.exists():
         return
@@ -1818,26 +1825,258 @@ def _cleanup_uncommitted_stage_dir(
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {job_stage_dir}: expected directory"
         )
+    eff_allow_pref = (
+        bool(allow_prefix)
+        if allow_prefix is not None
+        else bool(variant == "round10_unified" and control_kind == "factual")
+    )
+    eff_pref_sid = prefix_study_id if prefix_study_id is not None else (study_id if eff_allow_pref else None)
+    safe_base = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}".replace("/", "_")
+    pref_base = f"{variant}__{law_id}__d{int(draw_idx)}__capture_shift_prefix".replace("/", "_")
+    json_tmp_re = re.compile(r"\A\.(?:job|commitment|publication_bundle)\.json\.tmp\.\d+\.\d+\Z")
+
+    full_exact_name = (
+        f"{safe_base}__{study_id}__s{EXPECTED_SEED}.npz".replace("/", "_")
+        if study_id is not None
+        else None
+    )
+    full_exact_tmp_re = (
+        re.compile(rf"\A\.{re.escape(full_exact_name)}\.tmp\.\d+\.\d+\.npz\Z")
+        if full_exact_name is not None
+        else None
+    )
+    full_digest_re = re.compile(
+        rf"\A(?P<dot>\.)?{re.escape(safe_base)}__(?P<sid>[^/\\.\s][^/\\]*)__s{EXPECTED_SEED}\.npz(?P<tmp>\.tmp\.\d+\.\d+\.npz)?\Z"
+    )
+
+    pref_exact_name = (
+        f"{pref_base}__{eff_pref_sid}__s{EXPECTED_SEED}.npz".replace("/", "_")
+        if (eff_allow_pref and eff_pref_sid is not None)
+        else None
+    )
+    pref_exact_tmp_re = (
+        re.compile(rf"\A\.{re.escape(pref_exact_name)}\.tmp\.\d+\.\d+\.npz\Z")
+        if pref_exact_name is not None
+        else None
+    )
+    pref_digest_re = re.compile(
+        rf"\A(?P<dot>\.)?{re.escape(pref_base)}__(?P<psid>[^/\\.\s][^/\\]*)__s{EXPECTED_SEED}\.npz(?P<tmp>\.tmp\.\d+\.\d+\.npz)?\Z"
+    )
+
     to_unlink: list[Path] = []
-    for entry in sorted(job_stage_dir.iterdir()):
+    seen_full_sids: set[str] = set()
+    seen_full_metas: list[Mapping[str, Any]] = []
+    seen_pref_sids: set[str] = set()
+    seen_pref_metas: list[Mapping[str, Any]] = []
+    seen_json_sids: set[str] = set()
+
+    entries_sorted = sorted(job_stage_dir.iterdir())
+    pref_candidates: list[Path] = []
+
+    for entry in entries_sorted:
         if entry.is_symlink() or not entry.is_file():
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry {entry.name!r}"
             )
-        if not _is_recognized_uncommitted_stage_filename(
-            entry.name,
-            variant=variant,
-            law_id=law_id,
-            draw_idx=draw_idx,
-            control_kind=control_kind,
-            study_id=study_id,
-            prefix_study_id=prefix_study_id,
-            allow_prefix=allow_prefix,
-        ):
+        nm = entry.name
+        if nm == "publication_bundle.json":
             raise RuntimeError(
-                f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry {entry.name!r}"
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry 'publication_bundle.json'"
             )
+        if nm in ("job.json", "commitment.json"):
+            try:
+                jdoc = json.loads(entry.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: malformed staged {nm!r} ({exc})"
+                ) from exc
+            if isinstance(jdoc, Mapping):
+                j_check_blocks: list[Mapping[str, Any]] = [jdoc]
+                if isinstance(jdoc.get("prediction_artifact"), Mapping):
+                    j_check_blocks.append(jdoc["prediction_artifact"])
+                for blk in j_check_blocks:
+                    if (
+                        "study_input_digest" in blk
+                        and expected_study_digest is not None
+                        and str(blk.get("study_input_digest") or "") != expected_study_digest
+                    ):
+                        raise RuntimeError(
+                            f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study {nm!r}"
+                        )
+                    if "study_id" in blk and blk.get("study_id") is not None:
+                        jsid = str(blk["study_id"])
+                        if study_id is not None and jsid != study_id:
+                            raise RuntimeError(
+                                f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study {nm!r}"
+                            )
+                        seen_json_sids.add(jsid)
+                bi_blk = jdoc.get("capture_shift_batch_indep")
+                if isinstance(bi_blk, Mapping) and isinstance(bi_blk.get("prefix_artifact"), Mapping):
+                    pa_blk = bi_blk["prefix_artifact"]
+                    if not eff_allow_pref:
+                        raise RuntimeError(
+                            f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected prefix metadata in {nm!r}"
+                        )
+                    if (
+                        "study_input_digest" in pa_blk
+                        and expected_prefix_study_digest is not None
+                        and str(pa_blk.get("study_input_digest") or "") != expected_prefix_study_digest
+                    ):
+                        raise RuntimeError(
+                            f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study prefix in {nm!r}"
+                        )
+                    if "study_id" in pa_blk and pa_blk.get("study_id") is not None:
+                        pjsid = str(pa_blk["study_id"])
+                        if eff_pref_sid is not None and pjsid != eff_pref_sid:
+                            raise RuntimeError(
+                                f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study prefix in {nm!r}"
+                            )
+            to_unlink.append(entry)
+            continue
+        if json_tmp_re.match(nm):
+            to_unlink.append(entry)
+            continue
+
+        # Full prediction NPZ (or its atomic temp)
+        matched_full = False
+        if full_exact_name is not None:
+            if nm == full_exact_name or (full_exact_tmp_re is not None and full_exact_tmp_re.match(nm)):
+                matched_full = True
+                is_t = nm != full_exact_name
+                meta_f = _verify_uncommitted_npz_entry(
+                    entry,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    expected_study_id=study_id,
+                    expected_study_digest=expected_study_digest,
+                    embedded_sid=str(study_id).replace("/", "_"),
+                    is_temp=is_t,
+                    stage_dir=job_stage_dir,
+                )
+                seen_full_sids.add(str(study_id))
+                if meta_f is not None:
+                    seen_full_metas.append(meta_f)
+        elif expected_study_digest is not None:
+            m_f = full_digest_re.match(nm)
+            if m_f is not None and bool(m_f.group("dot")) == bool(m_f.group("tmp")):
+                matched_full = True
+                is_t = bool(m_f.group("tmp"))
+                meta_f = _verify_uncommitted_npz_entry(
+                    entry,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    expected_study_id=None,
+                    expected_study_digest=expected_study_digest,
+                    embedded_sid=str(m_f.group("sid")),
+                    is_temp=is_t,
+                    stage_dir=job_stage_dir,
+                )
+                assert meta_f is not None
+                seen_full_sids.add(str(meta_f["study_id"]))
+                seen_full_metas.append(meta_f)
+        if matched_full:
+            to_unlink.append(entry)
+            continue
+
+        # Defer capture-shift prefix prediction entries until all full entries are authenticated
+        if eff_allow_pref:
+            if pref_exact_name is not None:
+                if nm == pref_exact_name or (pref_exact_tmp_re is not None and pref_exact_tmp_re.match(nm)):
+                    pref_candidates.append(entry)
+                    continue
+            elif expected_study_digest is not None:
+                m_p = pref_digest_re.match(nm)
+                if m_p is not None and bool(m_p.group("dot")) == bool(m_p.group("tmp")):
+                    pref_candidates.append(entry)
+                    continue
+
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry {nm!r}"
+        )
+
+    if len(seen_full_sids) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: multiple incompatible study IDs present"
+        )
+    inferred_full_sid = next(iter(seen_full_sids)) if len(seen_full_sids) == 1 else None
+
+    for entry in pref_candidates:
+        nm = entry.name
+        if pref_exact_name is not None:
+            is_tp = nm != pref_exact_name
+            meta_p = _verify_uncommitted_npz_entry(
+                entry,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+                expected_study_id=eff_pref_sid,
+                expected_study_digest=expected_prefix_study_digest,
+                embedded_sid=str(eff_pref_sid).replace("/", "_"),
+                is_temp=is_tp,
+                stage_dir=job_stage_dir,
+            )
+            seen_pref_sids.add(str(eff_pref_sid))
+            if meta_p is not None:
+                seen_pref_metas.append(meta_p)
+        else:
+            m_p = pref_digest_re.match(nm)
+            assert m_p is not None
+            is_tp = bool(m_p.group("tmp"))
+            emb_psid = str(m_p.group("psid"))
+            # Full prediction is always written before prefix prediction and shares study_id identically.
+            if inferred_full_sid is None or emb_psid != inferred_full_sid.replace("/", "_"):
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study or orphan prefix prediction {nm!r}"
+                )
+            meta_p = _verify_uncommitted_npz_entry(
+                entry,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+                expected_study_id=inferred_full_sid,
+                expected_study_digest=expected_prefix_study_digest,
+                embedded_sid=emb_psid,
+                is_temp=is_tp,
+                stage_dir=job_stage_dir,
+            )
+            seen_pref_sids.add(inferred_full_sid)
+            if meta_p is not None:
+                seen_pref_metas.append(meta_p)
         to_unlink.append(entry)
+
+    # Cross-role study identity invariants (read-only BEFORE any unlink!)
+    if len(seen_full_sids) > 1 or len(seen_pref_sids) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: multiple incompatible study IDs present"
+        )
+    if seen_pref_sids and eff_pref_sid is None:
+        if not seen_full_sids or seen_pref_sids != seen_full_sids:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: wrong-study or orphan prefix prediction"
+            )
+        if seen_full_metas and seen_pref_metas:
+            full_nq = int(seen_full_metas[0].get("n_q", -1))
+            full_dig = str(seen_full_metas[0].get("study_input_digest") or "")
+            exp_pref_nq = max(1, full_nq // 2)
+            for pm in seen_pref_metas:
+                if (
+                    int(pm.get("n_q", -1)) != exp_pref_nq
+                    or str(pm.get("study_input_digest") or "") == full_dig
+                ):
+                    raise RuntimeError(
+                        f"Refusing uncommitted staging cleanup at {job_stage_dir}: incompatible prefix prediction metadata"
+                    )
+    if seen_json_sids and seen_full_sids and not seen_json_sids.issubset(seen_full_sids):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: staged JSON study_id disagrees with prediction"
+        )
+
     for p in to_unlink:
         os.unlink(p)
         _fsync_directory(job_stage_dir)
@@ -2163,6 +2402,10 @@ def publish_sealed_job_artifacts(
                 study_id=study_id,
                 prefix_study_id=prefix_study_id,
                 allow_prefix=(pred_pref is not None),
+                expected_study_digest=study_input_digest,
+                expected_prefix_study_digest=(
+                    str(prefix_study_input_digest) if pred_pref is not None and prefix_study_input_digest else None
+                ),
             )
         job_stage_dir.mkdir(parents=False, exist_ok=True)
 
@@ -3125,6 +3368,18 @@ def _worker_run_sealed_estimator_job_locked(task: dict[str, Any]) -> dict[str, A
         draw_idx=draw_idx,
     )
     study_digest = study.input_digest()
+    expects_prefix_w = bool(
+        variant == "round10_unified"
+        and bool(getattr(law, "has_unseen_capture_shift", False))
+        and control_kind == "factual"
+        and study.n_q >= 2
+    )
+    exp_prefix_study_id_w: str | None = None
+    exp_prefix_digest_w: str | None = None
+    if expects_prefix_w:
+        _st_pref_w = dev_adj._slice_study_query_prefix(study, max(1, int(study.n_q) // 2))
+        exp_prefix_study_id_w = str(_st_pref_w.study_id)
+        exp_prefix_digest_w = _st_pref_w.input_digest()
     job_key = f"{law_id}__d{draw_idx}__{control_kind}"
     full_key = f"{variant}__{job_key}"
     require_v3_strict = variant in STRICT_V3_VARIANTS
@@ -3392,7 +3647,7 @@ def _worker_run_sealed_estimator_job_locked(task: dict[str, Any]) -> dict[str, A
                 "commit_path": str(commit_path),
             }
         elif job_stage_dir.exists():
-            # Uncommitted staging dir with zero published artifacts: bounded authenticated cleanup only!
+            # Uncommitted staging dir with zero published artifacts: bounded study-authenticated cleanup!
             _cleanup_uncommitted_stage_dir(
                 job_stage_dir,
                 variant=variant,
@@ -3400,7 +3655,10 @@ def _worker_run_sealed_estimator_job_locked(task: dict[str, Any]) -> dict[str, A
                 draw_idx=draw_idx,
                 control_kind=control_kind,
                 study_id=str(study.study_id),
-                allow_prefix=(variant == "round10_unified" and control_kind == "factual"),
+                prefix_study_id=exp_prefix_study_id_w,
+                allow_prefix=expects_prefix_w,
+                expected_study_digest=study_digest,
+                expected_prefix_study_digest=exp_prefix_digest_w,
             )
 
     t0 = time.perf_counter()
@@ -3656,7 +3914,10 @@ def _worker_run_sealed_estimator_job_locked(task: dict[str, Any]) -> dict[str, A
                     draw_idx=draw_idx,
                     control_kind=control_kind,
                     study_id=str(study.study_id),
-                    allow_prefix=(variant == "round10_unified" and control_kind == "factual"),
+                    prefix_study_id=exp_prefix_study_id_w,
+                    allow_prefix=expects_prefix_w,
+                    expected_study_digest=study_digest,
+                    expected_prefix_study_digest=exp_prefix_digest_w,
                 )
             except (RuntimeError, OSError):
                 # Preserve any unexpected foreign staging evidence untouched!
@@ -4332,6 +4593,7 @@ def _adopt_unrecorded_prior_checkpoints(
     predictions_dir: Path,
     provenance: Mapping[str, Any],
     study_digest_resolver: Callable[[str, int, str], str],
+    study_identity_resolver: Callable[[str, int, str], tuple[str, str | None, bool, str | None]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
     """AUD10-M1-P1-01 + AUD10-M1E-P1-01 + AUD10-M1G-P1-01: Synchronously recover, finish publishing,
     validate, and ledger ALL unrecorded prior-nonce checkpoints & committed publication bundles under
@@ -4348,6 +4610,7 @@ def _adopt_unrecorded_prior_checkpoints(
             predictions_dir=predictions_dir,
             provenance=provenance,
             study_digest_resolver=study_digest_resolver,
+            study_identity_resolver=study_identity_resolver,
         )
 
 
@@ -4359,6 +4622,7 @@ def _adopt_unrecorded_prior_checkpoints_locked(
     predictions_dir: Path,
     provenance: Mapping[str, Any],
     study_digest_resolver: Callable[[str, int, str], str],
+    study_identity_resolver: Callable[[str, int, str], tuple[str, str | None, bool, str | None]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
     valid_nonces = list(claim_handle.known_run_nonces)
     nonce_rank = {nc: i for i, nc in enumerate(valid_nonces)}
@@ -4665,15 +4929,54 @@ def _adopt_unrecorded_prior_checkpoints_locked(
         else:
             if job_stage_dir.exists():
                 # Crash happened during Phase-1 staging BEFORE publication_bundle.json commit point
-                # and ZERO final artifacts exist anywhere: bounded authenticated cleanup only
-                # (refuses & preserves any unexpected foreign entry!).
+                # and ZERO final artifacts exist anywhere: bounded study-authenticated cleanup only
+                # (refuses & preserves any unexpected or wrong-study entry!).
+                exp_dig_u = study_digest_resolver(law_id, draw_idx, control_kind)
+                exp_sid_u: str | None = None
+                exp_pref_sid_u: str | None = None
+                exp_allow_pref_u: bool | None = (
+                    variant == "round10_unified" and control_kind == "factual"
+                )
+                exp_pref_dig_u: str | None = None
+                if study_identity_resolver is not None:
+                    exp_sid_u, exp_pref_sid_u, exp_allow_pref_u, exp_pref_dig_u = (
+                        study_identity_resolver(law_id, draw_idx, control_kind)
+                    )
+                    if not (variant == "round10_unified" and control_kind == "factual"):
+                        exp_allow_pref_u = False
+                        exp_pref_sid_u = None
+                        exp_pref_dig_u = None
+                elif isinstance(task.get("study_id"), str) and str(task["study_id"]).strip():
+                    exp_sid_u = str(task["study_id"]).strip()
+                    if variant == "round10_unified" and control_kind == "factual":
+                        if "has_unseen_capture_shift" in task:
+                            exp_allow_pref_u = bool(task["has_unseen_capture_shift"])
+                        exp_pref_sid_u = (
+                            str(task["prefix_study_id"]).strip()
+                            if isinstance(task.get("prefix_study_id"), str) and str(task["prefix_study_id"]).strip()
+                            else (exp_sid_u if exp_allow_pref_u else None)
+                        )
+                        exp_pref_dig_u = (
+                            str(task["prefix_study_input_digest"]).strip()
+                            if isinstance(task.get("prefix_study_input_digest"), str)
+                            and str(task["prefix_study_input_digest"]).strip()
+                            else None
+                        )
+                    else:
+                        exp_allow_pref_u = False
+                        exp_pref_sid_u = None
+                        exp_pref_dig_u = None
                 _cleanup_uncommitted_stage_dir(
                     job_stage_dir,
                     variant=variant,
                     law_id=law_id,
                     draw_idx=draw_idx,
                     control_kind=control_kind,
-                    allow_prefix=(variant == "round10_unified" and control_kind == "factual"),
+                    study_id=exp_sid_u,
+                    prefix_study_id=exp_pref_sid_u,
+                    allow_prefix=exp_allow_pref_u,
+                    expected_study_digest=exp_dig_u,
+                    expected_prefix_study_digest=exp_pref_dig_u,
                 )
             remaining_tasks.append(dict(task))
 
@@ -6400,7 +6703,7 @@ def _verify_sealed_run_impl(
                 f"Missing required individual commitment JSON {indiv_comm_p} for {ck}"
             )
         indiv_comm = json.loads(indiv_comm_p.read_text(encoding="utf-8"))
-        if indiv_comm != comm:
+        if not _strict_json_equal(indiv_comm, comm):
             raise ValueError(f"Individual commitment JSON disagrees with emission_commitments.jsonl for {ck}")
         if verified_ledger is not None:
             if _sha256_file(indiv_comm_p) != str(verified_ledger[ck]["commit_file_sha256"]):
@@ -6526,6 +6829,8 @@ def _verify_sealed_run_impl(
                 r9_strict_v3_verified += 1
 
         dec_blk = rec.get("decision") or {}
+        if type(comm.get("abstained")) is not bool or comm["abstained"] is not ab_npz:
+            raise ValueError(f"Abstained mismatch or non-boolean type in commitment for {ck}")
         if type(dec_blk.get("abstained")) is not bool or dec_blk["abstained"] is not ab_npz:
             raise ValueError(f"Abstained mismatch between record and .npz for {ck}")
         if len(pred_npz.cate) != int(comm["n_q"]) or len(pred_npz.mu0) != int(comm["n_q"]):
@@ -7510,17 +7815,38 @@ def run_r10_sealed_evaluation(
             # AUD10-M1-P1-01: Synchronously adopt & ledger all valid unrecorded prior-nonce checkpoints
             # BEFORE spawning fresh workers so run_nonce ordering in the external ledger stays strictly monotonic!
             sealed_by_id = {lw.law_id: lw for lw in sealed_laws}
+            study_ctrl_cache: dict[tuple[str, int, str], FactualStudy] = {}
             digest_cache: dict[tuple[str, int, str], str] = {}
+
+            def _resolve_sealed_study_obj(lid: str, di: int, ctrl_k: str) -> FactualStudy:
+                key_d = (lid, int(di), ctrl_k)
+                if key_d not in study_ctrl_cache:
+                    st_raw, _ = sealed_by_id[lid].sample_draw(int(di))
+                    study_ctrl_cache[key_d] = apply_paired_numeric_control(
+                        st_raw, law_id=lid, control_kind=ctrl_k, draw_idx=int(di)
+                    )
+                return study_ctrl_cache[key_d]
 
             def _resolve_sealed_study_digest(lid: str, di: int, ctrl_k: str) -> str:
                 key_d = (lid, int(di), ctrl_k)
                 if key_d not in digest_cache:
-                    st_raw, _ = sealed_by_id[lid].sample_draw(int(di))
-                    st_ctrl = apply_paired_numeric_control(
-                        st_raw, law_id=lid, control_kind=ctrl_k, draw_idx=int(di)
-                    )
-                    digest_cache[key_d] = st_ctrl.input_digest()
+                    digest_cache[key_d] = _resolve_sealed_study_obj(lid, di, ctrl_k).input_digest()
                 return digest_cache[key_d]
+
+            def _resolve_sealed_study_identity(
+                lid: str, di: int, ctrl_k: str
+            ) -> tuple[str, str | None, bool, str | None]:
+                st_c = _resolve_sealed_study_obj(lid, di, ctrl_k)
+                lw_c = sealed_by_id[lid]
+                has_pref_c = bool(
+                    bool(getattr(lw_c, "has_unseen_capture_shift", False))
+                    and ctrl_k == "factual"
+                    and st_c.n_q >= 2
+                )
+                if has_pref_c:
+                    st_p = dev_adj._slice_study_query_prefix(st_c, max(1, int(st_c.n_q) // 2))
+                    return str(st_c.study_id), str(st_p.study_id), True, st_p.input_digest()
+                return str(st_c.study_id), None, False, None
 
             tasks_to_submit, adopted_comms, n_adopted, adopted_wall = (
                 _adopt_unrecorded_prior_checkpoints(
@@ -7530,6 +7856,7 @@ def run_r10_sealed_evaluation(
                     predictions_dir=predictions_dir,
                     provenance=prov,
                     study_digest_resolver=_resolve_sealed_study_digest,
+                    study_identity_resolver=_resolve_sealed_study_identity,
                 )
             )
             comm_by_key.update(adopted_comms)
