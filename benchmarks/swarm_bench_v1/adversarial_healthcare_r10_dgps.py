@@ -2329,11 +2329,15 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
             (`sigma_disp`: `D_e <-> D_r` at fixed `(U_e, U_r)`),
         (5) single-visit canonical-SI oracle (`C_r` alone OR `C_e` alone),
         (6) neutral same-unit baseline (`U_e == U_r`).
-        (Formal 4-component numeric information boundary: every proper subset omitting any of
-        `{digits M, decimal placement B, SI unit direction U_r - U_e, directed cross-visit pairing}`
-        has exact algebraic Bayes R^2 === 0.0, whereas 4-component coarse/full SI proxies such as
-        cyclic mod-3 first-digit transitions or additive-union-same-sign combinations are explicitly
-        permitted and completely annihilated by runtime `digit_blind` and `value_randomized` controls.)
+        (Formal invariant-sigma-algebra boundary: the 6 excluded classes are defined strictly as the
+        fixed-point sigma-algebras F_1..F_6 of exact multi-role discrete-grid involutions negating
+        (r_1, r_2, r_3) -> (-r_1, -r_2, -r_3), giving exact algebraic conditional-mean Bayes R^2 === 0.0.
+        Statistics outside F_1..F_6 — including Q_1 leading-significand truncation proxies such as cyclic
+        mod-3 transitions, many-to-one mixed-feature recoveries, and reduced-column multi-cue proxies such
+        as F_raw = sign(tf_width_raw) * sign(tf_ss_raw_lin) * 1{|tf_ss_raw_lin| < 1} — are explicitly
+        permitted; the tested scalar interaction diagnostics collapse to constant 0.0 under runtime
+        `digit_blind` (while raw `tf_width_raw` stays inside Lock-3 F_3) and to <= 0.001 at N=250k /
+        finite-draw screening limits under runtime `value_randomized`.)
       - High canonical-SI learnability (`R2_SI >= 0.80`) AND strong noisy learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """

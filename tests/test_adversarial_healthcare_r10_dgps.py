@@ -1268,7 +1268,16 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
         mix_no_width_p = np.where(nz_p, gap9_p * sin_dint_p, 0.0)
         mix_no_gap_p = np.where(nz_p, np.sign(tfw_p) * sin_dint_p, 0.0)
         mix_no_dint_p = np.where(nz_p, np.sign(tfw_p) * gap9_p, 0.0)
-        # Within-unit permutation annihilation of BOTH 4-component proxies at N=250,000:
+        # M1e P0-01 (§4.6 & §4.8 #5): Astra #1d 2-column reduced-column multi-cue proxy F_raw + exact F_2 / F_4 symmetry ablations
+        # + systematic pairwise retained-column interactions strictly inside F_1..F_5!
+        f_raw_p = np.sign(tfw_p) * np.sign(ss_raw_p) * (np.abs(ss_raw_p) < 1.0).astype(float)
+        f_raw_no_width_p = np.where(nz_p, np.sign(ss_raw_p) * (np.abs(ss_raw_p) < 1.0).astype(float), 0.0)  # in F_2!
+        f_raw_no_sign_p = np.sign(tfw_p) * (np.abs(ss_raw_p) < 1.0).astype(float)  # in F_4!
+        pair_f2_raw_dint_p = np.sign(ss_raw_p) * sin_dint_p  # in F_2 (all same-sign!)
+        pair_f4_w_raw_p = np.sign(tfw_p) * pop_feats["tf_raw_raw"]  # in F_4 (all additive!)
+        pair_f4_w_dint_p = np.sign(tfw_p) * pop_feats["tf_log_dint_raw"]  # in F_4 (all additive!)
+        pair_f1_ld_dint_p = du_p * (ldr_p - lde_p) * np.abs(ss_dint_p)  # in F_1 (strictly decimal-blind!)
+        # Within-unit permutation annihilation of ALL 3 tested permitted scalar diagnostics at N=250,000:
         rng_vr_pop = np.random.default_rng(20261228 + law.stream * 10 + j)
         de_vr_p = de_p.copy()
         dr_vr_p = dr_p.copy()
@@ -1289,6 +1298,7 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
         ss_raw_vr_p = (se_p * sr_p) * (dr_vr_p - de_vr_p)
         ss_dint_vr_p = (se_p * sr_p) * (np.log(np.rint(mr_vr_p * sc)) - np.log(np.rint(me_vr_p * sc)))
         mix_vr_p = np.where(nz_p, np.sign(tfw_p) * np.where(np.abs(ss_raw_vr_p) > 9.0, -1.0, 1.0) * np.sin(2.0 * math.pi * ss_dint_vr_p), 0.0)
+        f_raw_vr_p = np.sign(tfw_p) * np.sign(ss_raw_vr_p) * (np.abs(ss_raw_vr_p) < 1.0).astype(float)
         bu_state = be_p * 8 + br_p * 4 + ue_p * 2 + ur_p
         for tn, tv in tgts_pop:
             r2_bu = float(np.corrcoef(bu_sign, tv)[0, 1] ** 2)
@@ -1296,9 +1306,10 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
             assert float(np.corrcoef(astra1_p, tv)[0, 1] ** 2) <= 0.001, f"Tier-1 250k Astra1->{tn} leaked on {law.law_id}"
             assert float(np.corrcoef(astra2_p, tv)[0, 1] ** 2) <= 0.001, f"Tier-1 250k Astra2->{tn} leaked on {law.law_id}"
             assert float(np.corrcoef(signed_ld_p, tv)[0, 1] ** 2) <= 0.005, f"Tier-1 250k signed_ld->{tn} leaked on {law.law_id}"
-            # Permitted 1-sig-fig coarse proxy strictly bounded below full canonical SI (<= 0.35 < 0.80):
+            # Permitted coarse proxies strictly bounded below full canonical SI (mod3 <= 0.35, F_raw <= 0.20 < 0.80):
             assert float(np.corrcoef(mod3_4comp_p, tv)[0, 1] ** 2) <= 0.35, f"Tier-1 250k mod3_4comp->{tn} exceeded 0.35 on {law.law_id}"
-            # Every single-component proper-subset ablation AND value-randomized control collapses to <= 0.001!
+            assert float(np.corrcoef(f_raw_p, tv)[0, 1] ** 2) <= 0.20, f"Tier-1 250k f_raw->{tn} exceeded 0.20 on {law.law_id}"
+            # Every F_1..F_5 invariant-sigma-algebra ablation, pairwise retained-column check, & value-randomized control <= 0.001!
             for sname, svec in (
                 ("mod3_no_dot", mod3_no_dot_p),
                 ("mod3_no_udir", mod3_no_udir_p),
@@ -1306,14 +1317,76 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 ("mix_no_width", mix_no_width_p),
                 ("mix_no_gap", mix_no_gap_p),
                 ("mix_no_dint", mix_no_dint_p),
+                ("f_raw_no_width_F2", f_raw_no_width_p),
+                ("f_raw_no_sign_F4", f_raw_no_sign_p),
+                ("pair_F2_raw_dint", pair_f2_raw_dint_p),
+                ("pair_F4_w_raw", pair_f4_w_raw_p),
+                ("pair_F4_w_dint", pair_f4_w_dint_p),
+                ("pair_F1_ld_dint", pair_f1_ld_dint_p),
                 ("mod3_val_rand", mod3_vr_p),
                 ("mix_val_rand", mix_vr_p),
+                ("f_raw_val_rand", f_raw_vr_p),
             ):
                 r2_sub = float(np.corrcoef(svec, tv)[0, 1] ** 2)
-                assert r2_sub <= 0.001, f"Tier-1 250k M1d {sname}->{tn} r^2={r2_sub:.5f} on {law.law_id}"
+                assert r2_sub <= 0.001, f"Tier-1 250k M1e {sname}->{tn} r^2={r2_sub:.5f} on {law.law_id}"
             tv_c = tv - float(np.mean(tv))
             vf_16 = sum(float(np.mean(bu_state == st_i)) * (float(np.mean(tv_c[bu_state == st_i])) ** 2) for st_i in range(16)) / max(float(np.var(tv)), 1e-12)
             assert vf_16 <= 0.001, f"Tier-1 250k Lock-3 16-state vf->{tn}={vf_16:.5f} on {law.law_id}"
+
+    # M1e (§4.8 #1): Exact multi-role simultaneous tilde_tau_4 invariance across ALL 108 additive columns
+    # AND tau_2 (sigma_unit) invariance across ALL 66 same-sign columns (while negating all centered targets)!
+    n_inv = 256
+    disp_i, uf_i = raw_pop[:n_inv], uf_pop[:n_inv]
+    canon_i = dg._canonicalize_numeric_batch(law.split, disp_i, uf_i)
+    e_i, a0_i, a1_i = dg._eval_numeric_law(law, canon_i)
+    e_n_i, a0_n_i, a1_n_i = dg._eval_numeric_law(law, np.ones((1, 6), dtype=np.float64))
+    disp_t4 = disp_i.copy()
+    for j_t in range(3):
+        diff_u = uf_i[:, 2 * j_t] != uf_i[:, 2 * j_t + 1]
+        disp_t4[diff_u, 2 * j_t] = disp_i[diff_u, 2 * j_t + 1]
+        disp_t4[diff_u, 2 * j_t + 1] = disp_i[diff_u, 2 * j_t]
+    canon_t4 = dg._canonicalize_numeric_batch(law.split, disp_t4, uf_i)
+    e_t4, a0_t4, a1_t4 = dg._eval_numeric_law(law, canon_t4)
+    canon_t2 = dg._canonicalize_numeric_batch(law.split, disp_i, 1 - uf_i)
+    e_t2, a0_t2, a1_t2 = dg._eval_numeric_law(law, canon_t2)
+    for orig_v, inv_v, base_v in (
+        (e_i, e_t4, float(e_n_i[0])),
+        (a0_i.mu, a0_t4.mu, float(a0_n_i.mu[0])),
+        (a1_i.mu - a0_i.mu, a1_t4.mu - a0_t4.mu, float(a1_n_i.mu[0] - a0_n_i.mu[0])),
+        (e_i, e_t2, float(e_n_i[0])),
+        (a0_i.mu, a0_t2.mu, float(a0_n_i.mu[0])),
+        (a1_i.mu - a0_i.mu, a1_t2.mu - a0_t2.mu, float(a1_n_i.mu[0] - a0_n_i.mu[0])),
+    ):
+        np.testing.assert_allclose(0.5 * (orig_v + inv_v), base_v, atol=1e-11)
+    for j_t, (_, _, dec_t) in enumerate(bounds):
+        sc_t = float(10**dec_t)
+        rv_ref_t = np.sort(np.concatenate([raw_ref[:5000, 2 * j_t], raw_ref[:5000, 2 * j_t + 1]]))
+        m_ref_t = np.where(rv_ref_t >= 10.0, rv_ref_t / 10.0, rv_ref_t)
+        di_ref_t = np.rint(m_ref_t * sc_t)
+        ld_ref_t = np.floor(di_ref_t / 100.0)
+        def _f58_mat(da, ua):
+            de_a, dr_a = da[:, 2 * j_t], da[:, 2 * j_t + 1]
+            se_a, sr_a = np.where(ua[:, 2 * j_t] == 1, 1.0, -1.0), np.where(ua[:, 2 * j_t + 1] == 1, 1.0, -1.0)
+            me_a, mr_a = np.where(de_a >= 10.0, de_a / 10.0, de_a), np.where(dr_a >= 10.0, dr_a / 10.0, dr_a)
+            die_a, dir_a = np.rint(me_a * sc_t), np.rint(mr_a * sc_t)
+            return _build_58_numeric_family_features(
+                se_a, sr_a, np.floor(die_a / 100.0), np.floor(dir_a / 100.0),
+                np.log(die_a), np.log(dir_a), de_a, dr_a,
+                np.log10(de_a) - np.floor(np.log10(de_a)), np.log10(dr_a) - np.floor(np.log10(dr_a)),
+                np.full_like(de_a, 3.0), np.full_like(dr_a, 3.0),
+                m_ld=float(ld_ref_t.mean()), m_ds=float(np.log(di_ref_t).mean()),
+                m_rv=float(rv_ref_t.mean()), m_fl=float((np.log10(rv_ref_t) - np.floor(np.log10(rv_ref_t))).mean()),
+                m_wd=3.0, pool_rv_sorted=rv_ref_t,
+                ld_priors={dig: float(np.mean(ld_ref_t == dig)) for dig in range(1, 10)},
+            )
+        f_orig = _f58_mat(disp_i, uf_i)
+        f_t4 = _f58_mat(disp_t4, uf_i)
+        f_t2 = _f58_mat(disp_i, 1 - uf_i)
+        for fk in f_orig:
+            if fk.startswith("tf_ss_"):
+                np.testing.assert_allclose(f_t2[fk], f_orig[fk], atol=1e-12)
+            else:
+                np.testing.assert_allclose(f_t4[fk], f_orig[fk], atol=1e-12)
 
     # Exact discrete-grid Lock-3 zero mean AND zero skewness verification (mswap symmetry!)
     for j, ((lo_b, hi_b, dec), (_, f0, _, f1)) in enumerate(zip(bounds, uspecs)):
@@ -1532,6 +1605,8 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     np.where(nz_s, gap9_s * sin_dint_s, 0.0),
                     np.where(nz_s, np.sign(tfw_s) * sin_dint_s, 0.0),
                     np.where(nz_s, np.sign(tfw_s) * gap9_s, 0.0),
+                    np.where(nz_s, np.sign(ss_raw_s) * (np.abs(ss_raw_s) < 1.0).astype(float), 0.0),
+                    np.sign(tfw_s) * (np.abs(ss_raw_s) < 1.0).astype(float),
                 )
                 sub_dst = m1d_sub_q if is_q_atk else m1d_sub_ctx
                 for ty_s in tgts_s:
@@ -1556,8 +1631,16 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
             (False, st_db_d.histories_ctx, st_vr_d.histories_ctx, (tr_d.metadata["true_prop_ctx"], tr_d.metadata["true_y0_ctx"], tr_d.metadata["true_ite_ctx"]), 0.05, m1d_vr_ctx),
             (True, st_db_d.histories_q, st_vr_d.histories_q, (tr_d.prop_q, tr_d.mu0_q, tr_d.cate_q), 0.085, m1d_vr_q),
         ):
-            vdb, _ = _extract_slots(hs_db, is_q_ctrl)
+            vdb, udb = _extract_slots(hs_db, is_q_ctrl)
             assert np.all(vdb == 0.0)
+            # Under runtime digit_blind ("0.00"), scalar K_mod3, 3-col mixed, and 2-col F_raw are identically 0.0!
+            for j_db in range(3):
+                se_db = np.where(udb[:, 2 * j_db] == 1, 1.0, -1.0)
+                sr_db = np.where(udb[:, 2 * j_db + 1] == 1, 1.0, -1.0)
+                tfw_db = 3.0 * (sr_db - se_db)
+                ss_r_db = (se_db * sr_db) * (vdb[:, 2 * j_db + 1] - vdb[:, 2 * j_db])
+                f_raw_db = np.sign(tfw_db) * np.sign(ss_r_db) * (np.abs(ss_r_db) < 1.0).astype(float)
+                assert np.all(f_raw_db == 0.0)
             vvr, uvr = _extract_slots(hs_vr, is_q_ctrl)
             for j_vr in range(3):
                 de_v, dr_v = vvr[:, 2 * j_vr], vvr[:, 2 * j_vr + 1]
@@ -1573,10 +1656,11 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 ss_r_v = (se_v * sr_v) * (dr_v - de_v)
                 ss_d_v = (se_v * sr_v) * (np.log(np.rint(mr_v * 100.0)) - np.log(np.rint(me_v * 100.0)))
                 f_mix_vr = np.where(tfw_v != 0.0, np.sign(tfw_v) * np.where(np.abs(ss_r_v) > 9.0, -1.0, 1.0) * np.sin(2.0 * math.pi * ss_d_v), 0.0)
+                f_raw_vr = np.sign(tfw_v) * np.sign(ss_r_v) * (np.abs(ss_r_v) < 1.0).astype(float)
                 for ty_c in tgts_ctrl:
-                    for fv_ctrl in (f_m3_vr, f_mix_vr):
+                    for fv_ctrl in (f_m3_vr, f_mix_vr, f_raw_vr):
                         r2_c = 0.0 if np.std(fv_ctrl) < 1e-12 else float(np.corrcoef(fv_ctrl, ty_c)[0, 1] ** 2)
-                        assert r2_c <= lim_vr, f"M1d value_rand annihilation failed r^2={r2_c:.4f} on {law.law_id} d={d} q={is_q_ctrl}"
+                        assert r2_c <= lim_vr, f"M1e value_rand annihilation failed r^2={r2_c:.4f} on {law.law_id} d={d} q={is_q_ctrl}"
                         vr_dst.append(r2_c)
 
         # P0-01 + P2 #1: Registered leading-digit + decimal-stripped + ordering + unit-agree checks on BOTH ctx AND q!
