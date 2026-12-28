@@ -5595,19 +5595,21 @@ def _eb_bagged_cate_scale_oof(
     gamma_max: float = 1.25,
     c_up: float = 4.0,
     max_amb_frac: float = 0.25,
+    min_gamma_bag: float = 1.15,
 ) -> tuple[float, float, float]:
     """Round 10 T3a: Full-n outer-OOF Krogh-Vedelsby Bagged Unit-Prior James-Stein EB scale.
 
-    Invoked strictly POST-GATE when ``alpha_star == 1.0`` on continuous outcomes (zero impact on
-    NullFPR when ``alpha_star == 0.0``!). Uses all n untouched outer-OOF rows + strictly
-    ``itr_m``-isolated Krogh-Vedelsby bagging variance ``V_bag`` to invert K-fold bagging &
-    convex-ensemble amplitude attenuation ONLY when both direct 1-fold Robinson BLP slope
-    (``gamma_1f > 1.05``) and bagged slope (``gamma_bag > 1.15``) confirm genuine under-dispersion:
+    Invoked strictly POST-GATE when ``alpha_star > 0.0`` (zero impact on NullFPR when
+    ``alpha_star == 0.0``!). Uses all n untouched outer-OOF rows + strictly ``itr_m``-isolated
+    Krogh-Vedelsby bagging variance ``V_bag`` to invert K-fold bagging & convex-ensemble
+    amplitude attenuation ONLY when both direct 1-fold Robinson BLP slope (``gamma_1f > 1.05``)
+    and bagged slope (``gamma_bag > min_gamma_bag``) confirm genuine under-dispersion:
         den_bag = max(sum(W^2 * d^2) - min(sum(W^2 * V_bag), max_amb_frac * den_1), (1 - max_amb_frac) * den_1)
         gamma_bag = sum(W * R0 * d) / den_bag
         gamma_deploy = clip(1.0 + (gamma_bag - 1)_+ * t_up^2 / (t_up^2 + c_up), 1.0, gamma_max)
     Exact degree-0 signed scale invariant under ``Y -> cY + d, c != 0``, exact ``A <-> 1 - A``
-    swap invariant, and exact 0.0 query-batch independent (context-only scalar).
+    swap invariant, exact ``Y <-> 1 - Y`` binary label-swap invariant, exact RMST horizon-scale
+    invariant, and exact 0.0 query-batch independent (context-only scalar).
     """
     d_arr = np.asarray(d_oof, dtype=np.float64).reshape(-1)
     n_obs = int(d_arr.size)
@@ -5656,7 +5658,7 @@ def _eb_bagged_cate_scale_oof(
 
     den_bag = max(den_1 - amb_sum, (1.0 - float(max_amb_frac)) * den_1)
     gamma_bag = num / den_bag
-    if (not math.isfinite(gamma_bag)) or gamma_1f <= 1.05 or gamma_bag <= 1.15:
+    if (not math.isfinite(gamma_bag)) or gamma_1f <= 1.05 or gamma_bag <= float(min_gamma_bag):
         return 1.0, float(gamma_bag) if math.isfinite(gamma_bag) else 1.0, 0.0
 
     # Exact HC1 SE for the bagged Robinson BLP estimating equation
@@ -19182,7 +19184,9 @@ def _fit_outer_fold_universe(
                     A_tr, Y_in_eff, e_in, psi0_in, psi1_in, outcome_type=outcome_type,
                     force_constant_contrast=False, skip_binary_recal=True,
                     midpoint_preserving_proj=v34_hardened,
-                    use_logit_moment_proj=bool(use_arm_calibration and is_rmst),
+                    use_logit_moment_proj=bool(
+                        use_arm_calibration and (is_rmst or (outcome_type == "binary" and use_r10_bin_logodds_cal))
+                    ),
                     use_deployed_arm_cal=False,
                     arm_cal_in_folds=in_folds if use_arm_calibration else None,
                     arm_cal_weights0=w0_cal_ref_k,
@@ -24251,29 +24255,88 @@ class _OutsideInCausalPipelineBase:
         u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
         u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
 
-        # Round 10 T3a: Full-n post-gate Krogh-Vedelsby bagged Unit-Prior EB amplitude recovery!
-        # Fires ONLY on continuous outcomes AFTER alpha_star == 1.0 passed the unmodified outer-OOF
-        # null gate (zero NullFPR impact, exact degree-0 signed affine & A<->1-A swap equivariance,
-        # exact 0.0 query-batch independence, preserves observational mean & selected_alpha in [0,1]).
+        # Round 10 T3a (Sweep 3): Full-n post-gate Krogh-Vedelsby bagged Unit-Prior EB amplitude recovery!
+        # Fires strictly AFTER alpha_star > 0 passed the unmodified outer-OOF null gate (zero NullFPR
+        # impact!). Continuous keeps exact Sweep-2 settings (alpha_star == 1.0, gamma_max=1.25, c_up=4.0)
+        # while bounded outcomes (binary & RMST) extend across ALL opened draws (including alpha_star=0.7)
+        # with exact (alpha_star^2) bagging variance scaling and non-double-counting Stage-4 coordination.
         gamma_bag_deploy = 1.0
-        if (
+        s4_bin_preview: tuple[dict[str, Any] | None, dict[str, Any]] | None = None
+        use_s4_bin_cal = bool(ot == "binary" and getattr(self, "use_r10_bin_logodds_cal", False))
+        w0_s4_ctx: np.ndarray | None = None
+        w1_s4_ctx: np.ndarray | None = None
+        in_var_s4_mean = 0.0
+        if use_s4_bin_cal:
+            w0_s4_ctx = (
+                np.asarray(alpha0_oof, dtype=np.float64)
+                if has_riesz_oof
+                else (1.0 / np.clip(1.0 - e_oof, eta_clip_eff, 1.0))
+            )
+            w1_s4_ctx = (
+                np.asarray(alpha1_oof, dtype=np.float64)
+                if has_riesz_oof
+                else (1.0 / np.clip(e_oof, eta_clip_eff, 1.0))
+            )
+            in_var_list = [
+                (fk.bin_inner_mid_logit_var if alpha_star <= 0.0 else fk.bin_inner_arm_logit_var)
+                for fk in fold_results
+            ]
+            in_var_s4_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
+
+        can_post_gate_eb = bool(
             bool(getattr(self, "use_r10_cate_family_eb", False))
-            and ot == "continuous"
-            and alpha_star >= 1.0 - 1e-12
             and 0.0 in deployed_oof
-        ):
+            and (
+                (ot == "continuous" and alpha_star >= 1.0 - 1e-12)
+                or (ot in ("binary", "rmst") and alpha_star > 0.0)
+            )
+        )
+        if can_post_gate_eb:
             u0_0_ctx, u1_0_ctx = deployed_oof[0.0]
             tau_0_ctx = u1_0_ctx - u0_0_ctx
-            d_1_ctx = (u1_ctx_sel - u0_ctx_sel) - tau_0_ctx
+            d_sel_ctx = (u1_ctx_sel - u0_ctx_sel) - tau_0_ctx
             m0_marg_ctx = (1.0 - e_oof) * u0_0_ctx + e_oof * u1_0_ctx
             W_orth_ctx = A - e_oof
             R0_orth_ctx = (Y_eval_oof - m0_marg_ctx) - W_orth_ctx * tau_0_ctx
-            gamma_bag_deploy, g_bag_raw, t_bag_up = _eb_bagged_cate_scale_oof(
-                d_1_ctx,
+            bag_v_scaled = (
+                ((float(alpha_star) ** 2) * cate_bag_var_oof)
+                if np.all(np.isfinite(cate_bag_var_oof))
+                else None
+            )
+            if ot == "continuous":
+                eb_gmax, eb_cup, eb_min_gb = 1.25, 4.0, 1.15
+            elif ot == "rmst":
+                eb_gmax, eb_cup, eb_min_gb = 1.85, 1.0, 1.08
+            else:
+                eb_gmax, eb_cup, eb_min_gb = 1.80, 1.0, 1.08
+            gamma_bag_raw, g_bag_raw, t_bag_up = _eb_bagged_cate_scale_oof(
+                d_sel_ctx,
                 W_orth_ctx,
                 R0_orth_ctx,
-                cate_bag_var_oof=(cate_bag_var_oof if np.all(np.isfinite(cate_bag_var_oof)) else None),
+                cate_bag_var_oof=bag_v_scaled,
+                gamma_max=eb_gmax,
+                c_up=eb_cup,
+                min_gamma_bag=eb_min_gb,
             )
+            gamma_bag_deploy = float(gamma_bag_raw)
+            if ot == "binary" and use_s4_bin_cal and gamma_bag_deploy > 1.0 + 1e-9:
+                # Account for Stage-4 shared logit-dispersion multiplier beta_pre so
+                # gamma_bag_deploy * beta_deploy never double-stretches binary CATE!
+                s4_bin_preview = fit_binary_outer_oof_shared_calibrator(
+                    u0_ctx_sel,
+                    u1_ctx_sel,
+                    A,
+                    Y_eval_oof,
+                    w0_s4_ctx,
+                    w1_s4_ctx,
+                    folds,
+                    alpha_star=float(alpha_star),
+                    n_outer_folds=K,
+                    inner_logit_diff_var=in_var_s4_mean,
+                )
+                beta_pre = float(s4_bin_preview[1].get("beta_deploy", 1.0)) if s4_bin_preview[1] else 1.0
+                if math.isfinite(beta_pre) and beta_pre > 1.0:
+                    gamma_bag_deploy = max(1.0, gamma_bag_deploy / beta_pre)
             if gamma_bag_deploy > 1.0 + 1e-9:
                 u0_0_q = np.mean(deployed_qf[0.0][0], axis=0)
                 u1_0_q = np.mean(deployed_qf[0.0][1], axis=0)
@@ -24281,6 +24344,7 @@ class _OutsideInCausalPipelineBase:
                 u1_ctx_sel = u1_0_ctx + gamma_bag_deploy * (u1_ctx_sel - u1_0_ctx)
                 u0_q_sel = u0_0_q + gamma_bag_deploy * (u0_q_sel - u0_0_q)
                 u1_q_sel = u1_0_q + gamma_bag_deploy * (u1_q_sel - u1_0_q)
+                s4_bin_preview = None  # Refit Stage-4 calibrator on exact post-gamma_bag arrays
 
         mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
             u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
@@ -24291,6 +24355,8 @@ class _OutsideInCausalPipelineBase:
         if use_feas_gates and alpha_star > 0.0 and float(np.ptp(tau_ctx_proj * out_scale)) <= 1e-7 * ctx_outcome_scale_ref:
             alpha_pre_col = float(alpha_star)
             alpha_star = 0.0
+            gamma_bag_deploy = 1.0
+            s4_bin_preview = None
             collapsed_flat_cate = True
             if isinstance(select_diag, dict):
                 select_diag["selected_alpha_pre_collapse"] = alpha_pre_col
@@ -24310,34 +24376,25 @@ class _OutsideInCausalPipelineBase:
         # .fit()/.predict()/.save()/.load() parity via stage4_projection.pre_bin_recal!).
         stage4_bin_cal_spec_obj: Any = None
         stage4_bin_cal_diag: dict[str, Any] | None = None
-        if ot == "binary" and bool(getattr(self, "use_r10_bin_logodds_cal", False)):
-            w0_s4 = (
-                np.asarray(alpha0_oof, dtype=np.float64)
-                if has_riesz_oof
-                else (1.0 / np.clip(1.0 - e_oof, eta_clip_eff, 1.0))
-            )
-            w1_s4 = (
-                np.asarray(alpha1_oof, dtype=np.float64)
-                if has_riesz_oof
-                else (1.0 / np.clip(e_oof, eta_clip_eff, 1.0))
-            )
-            in_var_list = [
-                (fk.bin_inner_mid_logit_var if alpha_star <= 0.0 else fk.bin_inner_arm_logit_var)
-                for fk in fold_results
-            ]
-            in_var_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
-            s4_spec_d, stage4_bin_cal_diag = fit_binary_outer_oof_shared_calibrator(
-                u0_ctx_sel,
-                u1_ctx_sel,
-                A,
-                Y_eval_oof,
-                w0_s4,
-                w1_s4,
-                folds,
-                alpha_star=float(alpha_star),
-                n_outer_folds=K,
-                inner_logit_diff_var=in_var_mean,
-            )
+        if use_s4_bin_cal:
+            if s4_bin_preview is not None:
+                s4_spec_d, stage4_bin_cal_diag = s4_bin_preview
+            else:
+                if collapsed_flat_cate:
+                    in_var_list_c = [fk.bin_inner_mid_logit_var for fk in fold_results]
+                    in_var_s4_mean = float(np.mean(in_var_list_c)) if in_var_list_c else 0.0
+                s4_spec_d, stage4_bin_cal_diag = fit_binary_outer_oof_shared_calibrator(
+                    u0_ctx_sel,
+                    u1_ctx_sel,
+                    A,
+                    Y_eval_oof,
+                    w0_s4_ctx,
+                    w1_s4_ctx,
+                    folds,
+                    alpha_star=float(alpha_star),
+                    n_outer_folds=K,
+                    inner_logit_diff_var=in_var_s4_mean,
+                )
             if s4_spec_d is not None:
                 stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_spec_d)
                 if alpha_star <= 0.0:
