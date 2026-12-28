@@ -77,7 +77,9 @@ from oci.swarm_pipeline.arm_calibration import (
     calibrate_continuous_midpoint_once,
     calibrate_deployed_arm_pair,
     calibrate_rmst_midpoint_once,
+    fit_binary_outer_oof_shared_calibrator,
     project_logit_moment_arms,
+    stabilize_riesz_fold_refit_ess,
 )
 from oci.swarm_pipeline.modality_presence import (
     ModalityPresenceView,
@@ -5451,20 +5453,28 @@ def _fit_r10_3family_cate_stack(
     active_names: Sequence[str],
     *,
     shrunk_proper: bool = True,
+    is_bnd: bool = False,
 ) -> np.ndarray:
-    """Round 10 T3a: 2-Family Smooth-vs-Tree Zero-Null-Anchor Leung-Barron Gibbs CATE Stack.
+    """Round 10 T3a: 3-Family Smooth-vs-Tree-vs-Plug Calibrated Proper-R-Loss CATE Stack.
 
-    Eliminates BOTH Red-Bus/Blue-Bus tree/smooth family dilution AND inner-fold ``null_anchor``
-    amplitude double-shrinkage (since full-n outer-OOF ``alpha_grid`` handles ``[0, 1]`` shrinkage):
-      1. Partitions surviving experts (``num > 0.10 * den``) into disjoint ``smooth`` and
-         ``tree`` families.
-      2. Within each non-empty family, scores experts on damped proper R-loss ``l_sc`` (using
-         ``b_dep = 2*b_o / (1 + b_o^2)`` strictly for scoring so over-dispersed noisy experts are
-         downweighted without shrinking calibrated consensus into ``null_anchor``!) and forms ONE
-         unit-sum family consensus via Leung-Barron Gibbs at ``T_in = 4 / n``.
-      3. Compares the <=2 full-amplitude family consensuses ``(p_smooth, p_tree)`` on proper
-         orthogonal R-loss via Leung-Barron Gibbs at ``T_fam = 2 / n`` (crisp 2-family selection
-         with O(1/n) stability and zero 1-DOF OLS overfitting!).
+    Eliminates Red-Bus/Blue-Bus tree/smooth/plug family dilution while preserving exact
+    over-dispersion damping and zero null-anchor double-shrinkage on calibrated HTE:
+      1. Partitions surviving experts (``num > 0.10 * den``) into 3 disjoint families:
+         ``("smooth", "tree", "plug")`` where ``plug = {"t_plug_stack"}``.
+      2. Within each non-empty family, computes per-expert smooth second-order damping
+         ``b_dep = 2*b_o / (1 + b_o^2)`` (exact 1.0 when calibrated/under-dispersed ``b_o >= 1``,
+         smoothly damping over-dispersed noisy experts when ``b_o < 1``), forms within-family
+         Leung-Barron Gibbs weights at ``T_in = 4 / n``, and deploys the calibrated family
+         consensus ``pf = P_s[:, idx] @ (gw_f * b_dep)`` (carrying ``1 - sum(gw_f * b_dep)``
+         naturally into ``null_anchor``).
+      3. Combines the <=3 family consensuses via exact correlation-aware proper-R-loss
+         convex-simplex QP (``_solve_simplex_mse``):
+         - On continuous outcomes (``not is_bnd``), includes explicit ``0_null`` column so
+           over-dispersed families are calibrated to slope ~1.0 while calibrated/under-dispersed
+           families put 0.0 weight on ``0_null`` and pure nulls collapse cleanly.
+         - On bounded binary/RMST outcomes (``is_bnd``), solves un-anchored over the <=3
+           calibrated family consensuses (avoiding noisy binary null-anchor double-shrinkage
+           while retaining per-expert ``b_dep`` damping).
     Exact degree-0 signed scale invariant under ``Y -> cY + d, c != 0`` and exact
     ``A <-> 1 - A`` swap invariant.
     """
@@ -5503,23 +5513,24 @@ def _fit_r10_3family_cate_stack(
         w_out[0] = 1.0
         return w_out
 
-    fam_buckets: dict[str, list[int]] = {"smooth": [], "tree": []}
+    fam_buckets: dict[str, list[int]] = {"smooth": [], "tree": [], "plug": []}
     for j_raw in surv:
         j = int(j_raw)
         nm = str(active_names[j])
         if nm in _R10_CATE_TREE_EXPERTS:
             fam_buckets["tree"].append(j)
+        elif nm in _R10_CATE_PLUG_EXPERTS:
+            fam_buckets["plug"].append(j)
         else:
             fam_buckets["smooth"].append(j)
 
     n_rows = float(max(len(rc_s), 1))
     t_in = max(4.0 / n_rows, 1e-12)
-    t_fam = max(2.0 / n_rows, 1e-12)
 
     fam_indices: list[np.ndarray] = []
     fam_weights: list[np.ndarray] = []
     fam_vecs: list[np.ndarray] = []
-    for fam_key in ("smooth", "tree"):
+    for fam_key in ("smooth", "tree", "plug"):
         idx_l = fam_buckets[fam_key]
         if not idx_l:
             continue
@@ -5529,41 +5540,49 @@ def _fit_r10_3family_cate_stack(
             b_dep = (2.0 * b_o) / (1.0 + b_o * b_o)
             l_sc = l0 - (2.0 * b_dep * num[idx_arr] - (b_dep * b_dep) * den[idx_arr]) / wp_sum
         else:
+            b_dep = np.ones(idx_arr.size, dtype=np.float64)
             l_sc = l_raw[idx_arr]
         dl_f = l_sc - float(np.min(l_sc))
         gw_f = np.exp(-np.clip(dl_f / t_in, 0.0, 50.0))
         gw_f /= max(float(np.sum(gw_f)), 1e-12)
-        # Keep full unit-sum amplitude inside each family (zero inner-fold null_anchor double-shrinkage!)
-        pf = P_s[:, idx_arr] @ gw_f
+        # Apply per-expert b_dep amplitude calibration inside each family consensus!
+        wf_cal = gw_f * b_dep
+        pf = P_s[:, idx_arr] @ wf_cal
         fam_indices.append(idx_arr)
-        fam_weights.append(gw_f)
+        fam_weights.append(wf_cal)
         fam_vecs.append(pf)
 
     if not fam_vecs:
         w_out[0] = 1.0
         return w_out
 
-    if len(fam_vecs) == 1:
-        w_g = np.array([1.0], dtype=np.float64)
+    P_fam = np.column_stack(fam_vecs)
+    if not is_bnd:
+        # Continuous: include explicit 0_null anchor in <=4-var convex-simplex QP to damp
+        # over-dispersed families cleanly without shrinking calibrated/under-dispersed HTE.
+        P_qp = np.column_stack([np.zeros(len(rc_s), dtype=np.float64), P_fam])
+        pen_m = np.ones(P_qp.shape[1], dtype=np.float64)
+        pen_m[0] = 0.0
+        w_qp = _solve_simplex_mse(P_qp, rc_s, sample_weight=wp, l2_reg=1e-4, penalize_mask=pen_m)
+        w_g = w_qp[1:]
     else:
-        P_fam = np.column_stack(fam_vecs)
-        num_g = (wp * rc_s) @ P_fam
-        den_g = wp @ (P_fam * P_fam)
-        l_g = l0 - (2.0 * num_g - den_g) / wp_sum
-        dl_g = l_g - float(np.min(l_g))
-        w_g = np.exp(-np.clip(dl_g / t_fam, 0.0, 50.0))
-        w_g /= max(float(np.sum(w_g)), 1e-12)
+        if len(fam_vecs) == 1:
+            w_g = np.array([1.0], dtype=np.float64)
+        else:
+            w_g = _solve_simplex_mse(P_fam, rc_s, sample_weight=wp, l2_reg=1e-4)
 
     for g_i, (idx_arr, wf) in enumerate(zip(fam_indices, fam_weights, strict=True)):
         w_out[idx_arr + 1] = float(w_g[g_i]) * wf
 
-    w_out[0] = 0.0
-    w_sum_f = float(np.sum(w_out[1:]))
-    if (not math.isfinite(w_sum_f)) or w_sum_f <= 1e-12:
+    w_act = float(np.sum(w_out[1:]))
+    if (not math.isfinite(w_act)) or w_act <= 1e-12:
         w_out[:] = 0.0
         w_out[0] = 1.0
         return w_out
-    w_out[1:] /= w_sum_f
+    w_out[0] = max(0.0, 1.0 - w_act)
+    w_tot = float(np.sum(w_out))
+    if w_tot > 0.0:
+        w_out /= w_tot
     return w_out
 
 
@@ -5573,16 +5592,17 @@ def _eb_bagged_cate_scale_oof(
     R0_orth: np.ndarray,
     *,
     cate_bag_var_oof: np.ndarray | None = None,
-    gamma_max: float = 1.60,
-    c_up: float = 2.0,
-    max_amb_frac: float = 0.40,
+    gamma_max: float = 1.25,
+    c_up: float = 4.0,
+    max_amb_frac: float = 0.25,
 ) -> tuple[float, float, float]:
     """Round 10 T3a: Full-n outer-OOF Krogh-Vedelsby Bagged Unit-Prior James-Stein EB scale.
 
     Invoked strictly POST-GATE when ``alpha_star == 1.0`` on continuous outcomes (zero impact on
     NullFPR when ``alpha_star == 0.0``!). Uses all n untouched outer-OOF rows + strictly
     ``itr_m``-isolated Krogh-Vedelsby bagging variance ``V_bag`` to invert K-fold bagging &
-    convex-ensemble amplitude attenuation:
+    convex-ensemble amplitude attenuation ONLY when both direct 1-fold Robinson BLP slope
+    (``gamma_1f > 1.05``) and bagged slope (``gamma_bag > 1.15``) confirm genuine under-dispersion:
         den_bag = max(sum(W^2 * d^2) - min(sum(W^2 * V_bag), max_amb_frac * den_1), (1 - max_amb_frac) * den_1)
         gamma_bag = sum(W * R0 * d) / den_bag
         gamma_deploy = clip(1.0 + (gamma_bag - 1)_+ * t_up^2 / (t_up^2 + c_up), 1.0, gamma_max)
@@ -5614,6 +5634,7 @@ def _eb_bagged_cate_scale_oof(
     num = float(np.sum(r0_arr * u))
     if (not math.isfinite(num)) or num <= 0.0:
         return 1.0, 1.0, 0.0
+    gamma_1f = num / den_1
 
     v_bag_eff = np.zeros(n_obs, dtype=np.float64)
     amb_sum = 0.0
@@ -5635,7 +5656,7 @@ def _eb_bagged_cate_scale_oof(
 
     den_bag = max(den_1 - amb_sum, (1.0 - float(max_amb_frac)) * den_1)
     gamma_bag = num / den_bag
-    if (not math.isfinite(gamma_bag)) or gamma_bag <= 1.0:
+    if (not math.isfinite(gamma_bag)) or gamma_1f <= 1.05 or gamma_bag <= 1.15:
         return 1.0, float(gamma_bag) if math.isfinite(gamma_bag) else 1.0, 0.0
 
     # Exact HC1 SE for the bagged Robinson BLP estimating equation
@@ -12242,6 +12263,8 @@ class _OuterFoldResult:
     e_va_raw: np.ndarray | None = None
     arm_cal_diag: dict[str, Any] = field(default_factory=dict)
     cate_bag_var_va: np.ndarray | None = None
+    bin_inner_arm_logit_var: float = 0.0
+    bin_inner_mid_logit_var: float = 0.0
     fitted_fold_state: Any = None
 
 
@@ -16896,10 +16919,15 @@ def _fit_outer_fold_universe(
             extra_pools_va=extra_riesz_va,
             **phys_kw,
         )
+        if use_r10_prop_null_cand or use_r10_bin_logodds_cal:
+            alpha1_va_k, _ = stabilize_riesz_fold_refit_ess(alpha1_va_k, e_va, eta_clip_k)
+            alpha0_va_k, _ = stabilize_riesz_fold_refit_ess(alpha0_va_k, e_arm0_va, eta_clip_k)
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
     rmst_models_k: tuple[Any, Any] | None = None
     mu_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    bin_inner_arm_logit_var_k = 0.0
+    bin_inner_mid_logit_var_k = 0.0
     if is_rmst:
         assert t_tr_norm is not None and ev_tr is not None
         mu0_in = np.full(n_tr, np.nan, dtype=np.float64)
@@ -17429,6 +17457,25 @@ def _fit_outer_fold_universe(
                     )
                     mu0_in[idx_j] = _combine_arm_stack(M0_in[idx_j], w0_j, use_logit=u0_j)
                     mu1_in[idx_j] = _combine_arm_stack(M1_in[idx_j], w1_j, use_logit=u1_j)
+                    if is_bin and use_r10_bin_logodds_cal and len(idx_j) > 0:
+                        pj_a = np.searchsorted(oth_a, idx_j)
+                        pj_b = np.searchsorted(oth_b, idx_j)
+                        p0_ja = np.clip(_combine_arm_stack(np.column_stack([m0_a[nm][pj_a] for nm in m_names]), w0_j, use_logit=u0_j), 1e-4, 1.0 - 1e-4)
+                        p0_jb = np.clip(_combine_arm_stack(np.column_stack([m0_b[nm][pj_b] for nm in m_names]), w0_j, use_logit=u0_j), 1e-4, 1.0 - 1e-4)
+                        p1_ja = np.clip(_combine_arm_stack(np.column_stack([m1_a[nm][pj_a] for nm in m_names]), w1_j, use_logit=u1_j), 1e-4, 1.0 - 1e-4)
+                        p1_jb = np.clip(_combine_arm_stack(np.column_stack([m1_b[nm][pj_b] for nm in m_names]), w1_j, use_logit=u1_j), 1e-4, 1.0 - 1e-4)
+                        v_arm_j = 0.5 * (
+                            float(np.mean((logit(p0_ja) - logit(p0_jb)) ** 2))
+                            + float(np.mean((logit(p1_ja) - logit(p1_jb)) ** 2))
+                        )
+                        bm_ja = np.clip(0.5 * (p0_ja + p1_ja), 1e-4, 1.0 - 1e-4)
+                        bm_jb = np.clip(0.5 * (p0_jb + p1_jb), 1e-4, 1.0 - 1e-4)
+                        v_mid_j = float(np.mean((logit(bm_ja) - logit(bm_jb)) ** 2))
+                        w_frac_j = float(len(idx_j)) / float(max(n_tr, 1))
+                        if math.isfinite(v_arm_j):
+                            bin_inner_arm_logit_var_k += w_frac_j * v_arm_j
+                        if math.isfinite(v_mid_j):
+                            bin_inner_mid_logit_var_k += w_frac_j * v_mid_j
                     if (
                         int(j_f) in m0_va_in_base
                         and int(j_f) in m1_va_in_base
@@ -18528,6 +18575,7 @@ def _fit_outer_fold_universe(
                     rc_m_a,
                     wp_m_a,
                     c_names,
+                    is_bnd=is_bnd,
                 )
             elif use_wide_two_tier_cate and (not is_bin) and (not is_rmst):
                 # Smooth zero-magic-constant Shrunk-Proper Leung-Barron Gibbs (T = 4*l0/n,
@@ -18584,7 +18632,7 @@ def _fit_outer_fold_universe(
             if cols_va_ext is not None:
                 C_va_ext_m = np.column_stack(cols_va_ext)
                 d_va_ext_c = (C_va_ext_m @ w_m) - mu_d_m
-                if has_wide_2tier_m or use_r10_cate_family_eb:
+                if has_wide_2tier_m:
                     g_bag_m = (
                         (min(1.0, max_sd_m / max(sd_d_m, 1e-8)) if sd_d_m > 1e-8 else 1.0)
                         if float(np.sum(w_m[1:])) > 1e-6
@@ -18632,6 +18680,7 @@ def _fit_outer_fold_universe(
                 rc_sub,
                 wp_sub,
                 active_c,
+                is_bnd=is_bnd,
             )
         if use_wide_two_tier_cate and (not is_bin) and (not is_rmst):
             return _fit_wide_view_balanced_gibbs(
@@ -19258,6 +19307,8 @@ def _fit_outer_fold_universe(
         phrase_basis=phrase_basis,
         arm_cal_diag=arm_cal_diag_k,
         cate_bag_var_va=cate_bag_var_va_k,
+        bin_inner_arm_logit_var=float(bin_inner_arm_logit_var_k),
+        bin_inner_mid_logit_var=float(bin_inner_mid_logit_var_k),
         fitted_fold_state=fitted_fold_state_k,
     )
 
@@ -24050,6 +24101,60 @@ class _OutsideInCausalPipelineBase:
                 u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, 0.0
             )
 
+        # Round 10 C2a: Stage-4 post-gate binary shared-slope OOF + Krogh-Vedelsby bagging
+        # calibrator (inverts 0.5*(mu0+mu1) / b0+/-0.5*tau reconstruction & K-fold averaging
+        # under-dispersion cleanly while preserving exact swap, label-swap, query-batch, and
+        # .fit()/.predict()/.save()/.load() parity via stage4_projection.pre_bin_recal!).
+        stage4_bin_cal_spec_obj: Any = None
+        stage4_bin_cal_diag: dict[str, Any] | None = None
+        if ot == "binary" and bool(getattr(self, "use_r10_bin_logodds_cal", False)):
+            w0_s4 = (
+                np.asarray(alpha0_oof, dtype=np.float64)
+                if has_riesz_oof
+                else (1.0 / np.clip(1.0 - e_oof, eta_clip_eff, 1.0))
+            )
+            w1_s4 = (
+                np.asarray(alpha1_oof, dtype=np.float64)
+                if has_riesz_oof
+                else (1.0 / np.clip(e_oof, eta_clip_eff, 1.0))
+            )
+            in_var_list = [
+                (fk.bin_inner_mid_logit_var if alpha_star <= 0.0 else fk.bin_inner_arm_logit_var)
+                for fk in fold_results
+            ]
+            in_var_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
+            s4_spec_d, stage4_bin_cal_diag = fit_binary_outer_oof_shared_calibrator(
+                u0_ctx_sel,
+                u1_ctx_sel,
+                A,
+                Y_eval_oof,
+                w0_s4,
+                w1_s4,
+                folds,
+                alpha_star=float(alpha_star),
+                n_outer_folds=K,
+                inner_logit_diff_var=in_var_mean,
+            )
+            if s4_spec_d is not None:
+                stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_spec_d)
+                if alpha_star <= 0.0:
+                    b_ctx_cal = stage4_bin_cal_spec_obj.apply(0.5 * (u0_ctx_sel + u1_ctx_sel))
+                    u0_ctx_sel = b_ctx_cal
+                    u1_ctx_sel = b_ctx_cal
+                    if n_q > 0:
+                        b_q_cal = stage4_bin_cal_spec_obj.apply(0.5 * (u0_q_sel + u1_q_sel))
+                        u0_q_sel = b_q_cal
+                        u1_q_sel = b_q_cal
+                else:
+                    u0_ctx_sel = stage4_bin_cal_spec_obj.apply(u0_ctx_sel)
+                    u1_ctx_sel = stage4_bin_cal_spec_obj.apply(u1_ctx_sel)
+                    if n_q > 0:
+                        u0_q_sel = stage4_bin_cal_spec_obj.apply(u0_q_sel)
+                        u1_q_sel = stage4_bin_cal_spec_obj.apply(u1_q_sel)
+                mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
+                    u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
+                )
+
         if n_q > 0:
             mu0_q_out, mu1_q_out, tau_q_out = _project_pair(
                 u0_ctx_sel, u1_ctx_sel, u0_q_sel, u1_q_sel, alpha_star
@@ -24316,6 +24421,11 @@ class _OutsideInCausalPipelineBase:
                 ),
                 "stage_b_fold_dispersion": _fold_disp,
                 "stage_b_final_targeting_shift": _final_shift,
+                **(
+                    {"stage4_binary_oof_cal": stage4_bin_cal_diag}
+                    if stage4_bin_cal_diag is not None
+                    else {}
+                ),
             }
         if capture_shift_diag is not None:
             v31_extra["capture_state_shift"] = capture_shift_diag
@@ -24489,6 +24599,8 @@ class _OutsideInCausalPipelineBase:
                 hi=p4_hi,
                 relative_continuous=self._v35_enhanced,
             )
+            if stage4_bin_cal_spec_obj is not None:
+                stage4_proj.pre_bin_recal = stage4_bin_cal_spec_obj
             pruned_folds_rel = self._finalize_fitted_folds(
                 fold_results,
                 fold_feat_states,
