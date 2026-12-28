@@ -1670,18 +1670,37 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 sin_dint_s = np.sin(2.0 * math.pi * ss_dint_s)
                 be_s_i = (dot_e == 2).astype(float)
                 br_s_i = (dot_r == 2).astype(float)
+                spec_hit = [sp for sp in uspecs if {sp[0], sp[2]} == {u1_d, u2_d}]
+                assert len(spec_hit) == 1
+                u0_p, f0_p, u1_p, f1_p = spec_hit[0]
+                u_flag1, f_1 = (0.0, f0_p) if u1_d == u0_p else (1.0, f1_p)
+                u_flag2, f_2 = (0.0, f0_p) if u2_d == u0_p else (1.0, f1_p)
+                ue_s = np.where(lbl_e == 0.0, u_flag1, u_flag2)
+                ur_s = np.where(lbl_r == 0.0, u_flag1, u_flag2)
+                du_s = ur_s - ue_s
+                c_e_s = np.where(lbl_e == 0.0, np.round(rv_e * f_1, 6), np.round(rv_e * f_2, 6))
+                c_r_s = np.where(lbl_r == 0.0, np.round(rv_r * f_1, 6), np.round(rv_r * f_2, 6))
+                tf_log_dint_s = sr_s * np.log(np.maximum(dint_r_s, 1.0)) - se_s * np.log(np.maximum(dint_e_s, 1.0))
+                # M1d/M1f/M1g (AUD10-M1F-P2-01): Proper-subset ablations + IDENTICAL 7 population pairwise expressions
+                # (T:1276-1282) + retained displayed-value single-visit checks across ALL 36 draws (both ctx & q)!
                 sub_feats_1d = (
-                    (lbl_r - lbl_e) * k_m3_s,
-                    uag_s * eq_dot_s * k_m3_s,
-                    (lbl_r - lbl_e) * eq_dot_s * np.where(cls_e_s == cls_r_s, 1.0, -1.0),
-                    np.where(nz_s, gap9_s * sin_dint_s, 0.0),
-                    np.where(nz_s, np.sign(tfw_s) * sin_dint_s, 0.0),
-                    np.where(nz_s, np.sign(tfw_s) * gap9_s, 0.0),
-                    np.where(nz_s, np.sign(ss_raw_s) * (np.abs(ss_raw_s) < 1.0).astype(float), 0.0),
-                    np.sign(tfw_s) * (np.abs(ss_raw_s) < 1.0).astype(float),
-                    (be_s_i * br_s_i) * (lbl_r - lbl_e),  # Class 3: G_3^punct < I(tau_dig)
-                    np.log10(np.maximum(rv_r, 1e-12)) * (lbl_r - 0.5),  # Class 5r: G_5^(r) < I(tau_{dec,e})
-                    np.log10(np.maximum(rv_e, 1e-12)) * (lbl_e - 0.5),  # Class 5e: G_5^(e) < I(tau_{dec,r})
+                    ("mod3_no_dot", (lbl_r - lbl_e) * k_m3_s),
+                    ("mod3_no_udir", uag_s * eq_dot_s * k_m3_s),
+                    ("mod3_sym", (lbl_r - lbl_e) * eq_dot_s * np.where(cls_e_s == cls_r_s, 1.0, -1.0)),
+                    ("mix_no_width", np.where(nz_s, gap9_s * sin_dint_s, 0.0)),
+                    ("mix_no_gap", np.where(nz_s, np.sign(tfw_s) * sin_dint_s, 0.0)),
+                    ("mix_no_dint", np.where(nz_s, np.sign(tfw_s) * gap9_s, 0.0)),
+                    ("f_raw_no_width_I_unit", np.where(nz_s, np.sign(ss_raw_s) * (np.abs(ss_raw_s) < 1.0).astype(float), 0.0)),
+                    ("f_raw_no_sign_I_disp", np.sign(tfw_s) * (np.abs(ss_raw_s) < 1.0).astype(float)),
+                    ("pair_G1_ld_dint", du_s * (fc_r - fc_e).astype(float) * np.abs(ss_dint_s)),  # Class 1: G_1 < I(tau_{dec,r})
+                    ("pair_G2_raw_dint", np.sign(ss_raw_s) * sin_dint_s),  # Class 2: G_2 < I(tau_unit)
+                    ("pair_G3_punct_unit", (be_s_i * br_s_i) * du_s),  # Class 3: G_3^punct < I(tau_dig)
+                    ("pair_G4_w_raw", np.sign(tfw_s) * tfr1_s),  # Class 4: G_4^add < I(tilde_tau_disp)
+                    ("pair_G4_w_dint", np.sign(tfw_s) * tf_log_dint_s),  # Class 4: G_4^add < I(tilde_tau_disp)
+                    ("pair_G5r_cr_ur", np.log10(np.maximum(c_r_s, 1e-12)) * (ur_s - 0.5)),  # Class 5r: G_5^(r) < I(tau_{dec,e})
+                    ("pair_G5e_ce_ue", np.log10(np.maximum(c_e_s, 1e-12)) * (ue_s - 0.5)),  # Class 5e: G_5^(e) < I(tau_{dec,r})
+                    ("pair_G5r_disp_rvr_ur", np.log10(np.maximum(rv_r, 1e-12)) * (lbl_r - 0.5)),  # Class 5r displayed-value check
+                    ("pair_G5e_disp_rve_ue", np.log10(np.maximum(rv_e, 1e-12)) * (lbl_e - 0.5)),  # Class 5e displayed-value check
                 )
                 sub_dst = m1d_sub_q if is_q_atk else m1d_sub_ctx
                 for ty_s in tgts_s:
@@ -1694,9 +1713,9 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     a1_acc.append(r2_a1)
                     a2_acc.append(r2_a2)
                     sld_acc.append(r2_sld)
-                    for sf_1d in sub_feats_1d:
+                    for sf_name, sf_1d in sub_feats_1d:
                         r2_sf = 0.0 if np.std(sf_1d) < 1e-12 else float(np.corrcoef(sf_1d, ty_s)[0, 1] ** 2)
-                        assert r2_sf <= (0.05 if not is_q_atk else 0.085), f"M1d proper-subset leak r^2={r2_sf:.4f} on {law.law_id} d={d} q={is_q_atk}"
+                        assert r2_sf <= (0.05 if not is_q_atk else 0.085), f"M1d/M1g {sf_name} leak r^2={r2_sf:.4f} on {law.law_id} d={d} q={is_q_atk}"
                         sub_dst.append(r2_sf)
 
         # M1d: Verify BOTH Astra #1c 4-component proxies are annihilated by runtime digit_blind (0.0!) & value_randomized across ALL 36 draws!
