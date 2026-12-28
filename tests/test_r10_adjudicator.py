@@ -18,6 +18,7 @@ Covers protocol_r10.md and ALL Round 10 Track C1 adjudicator closures:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -304,18 +305,47 @@ def _make_released_rec(
 
     unseen_true = [i < 10 for i in range(n_q)] if lw.has_unseen_capture_shift else None
     unseen_pred = list(unseen_true) if unseen_true is not None else None
+    cate_p = mu1_p - mu0_p
+    study_dig = hashlib.sha256(f"{lw.law_id}|{d}|{control_kind}|full".encode()).hexdigest()
+    pref_dig = hashlib.sha256(f"{lw.law_id}|{d}|{control_kind}|prefix".encode()).hexdigest()
+    k_pref = n_q // 2
+    cap_bi = (
+        {
+            "k_prefix": k_pref,
+            "full_study_input_digest": study_dig,
+            "prefix_study_input_digest": pref_dig,
+            "prefix_abstained": False,
+            "prefix_mu0_pred": mu0_p[:k_pref].tolist(),
+            "prefix_mu1_pred": mu1_p[:k_pref].tolist(),
+            "prefix_cate_pred": cate_p[:k_pref].tolist(),
+            "prefix_ate_pred": float(ate_err_scaled * scale),
+            "prefix_unseen_modality_capture_query_mask": list(unseen_pred[:k_pref]),
+            "max_mu0_diff": 0.0,
+            "max_mu1_diff": 0.0,
+            "max_cate_diff": 0.0,
+            "ate_diff": 0.0,
+            "max_pred_diff": 0.0,
+            "mask_exact_equal": True,
+            "passed": True,
+        }
+        if (lw.has_unseen_capture_shift and unseen_pred is not None)
+        else None
+    )
+    metrics["ate_pred"] = float(ate_err_scaled * scale)
 
-    return {
+    rec_out: dict[str, Any] = {
         "job_key": f"{lw.law_id}__d{d}__{control_kind}",
         "status": "ok",
         "variant": variant,
         "commit_sha": commit_sha,
+        "study_input_digest": study_dig,
         "runtime_sec": 1.0,
         "law_id": lw.law_id,
         "family_id": lw.family_id,
         "stress_family": lw.stress_family,
         "evaluation_group": lw.evaluation_group,
         "outcome_type": lw.outcome_type,
+        "modality": lw.modality,
         "draw_idx": d,
         "control_kind": control_kind,
         "oracle": {
@@ -355,6 +385,7 @@ def _make_released_rec(
         "arrays": {
             "mu0_pred": mu0_p.tolist(),
             "mu1_pred": mu1_p.tolist(),
+            "cate_pred": cate_p.tolist(),
             "mu0_true": mu0_t.tolist(),
             "mu1_true": mu1_t.tolist(),
             "sigma0_sq_q": (sd_vec**2).tolist() if lw.family_id == "f1_hetero_heavy_cont" else None,
@@ -365,6 +396,9 @@ def _make_released_rec(
             "unseen_capture_query_mask": unseen_true,
         },
     }
+    if cap_bi is not None:
+        rec_out["capture_shift_batch_indep"] = cap_bi
+    return rec_out
 
 
 def _make_trap_s1_rec(
@@ -721,7 +755,8 @@ def test_r9_11_coherence_separated_from_false_ate_abstention() -> None:
     assert g3["checks"]["hard_coherence_and_domain_100pct"] is True
     assert g3["ident_complete_release_100pct"] is False
     assert g3["released_ident_count"] == g3["expected_ident_count"] - 1
-    assert g3["released_hard_coherence_ok_count"] == g3["released_ident_count"]
+    assert g3["released_all_count"] > g3["released_ident_count"]
+    assert g3["released_hard_coherence_ok_count"] == g3["released_all_count"]
     assert sc["gates"]["gate4"]["checks"]["exact_zero_false_ate_abstention"] is False
     # Zero threshold relaxation: false abstention STILL fails all Gates 1-5!
     for g in ("gate1", "gate2", "gate3", "gate4", "gate5"):
@@ -1216,3 +1251,268 @@ def test_aud10_m1_p2_01_scorecard_markdown_never_prints_fail_with_empty_failed_l
     md = adj.render_scorecard_markdown(sc)
     assert "**Gate 3 (`FAIL`):** failed=[]" not in md
     assert "ident_complete_release_100pct" in md
+
+
+# ---------------------------------------------------------------------------
+# 8. External Astra M1 Audit #1 Regressions (P0-03, P1-03..08, P2-05)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_p0_03_absent_duplicated_wrong_commit_and_wrong_profile_draws_all_fail() -> None:
+    """P0-03: Absent baselines, duplicated V35-as-R9, wrong R9 commit, and 4-draw fixture on d8_strict MUST FAIL!"""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+
+    # (1) Both baselines absent (None) -> ALL 5 gates FAIL on BOTH dev and d8_strict!
+    for prof in ("dev", "d8_strict"):
+        sc_none = adj.score_records(cand4, None, r9_base_all=None, laws=laws4, threshold_profile=prof)
+        for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+            assert sc_none["gates"][gk]["passed"] is False, f"{prof}/{gk} passed with None baselines"
+
+    # (2) V35 duplicated as R9 -> ALL 5 gates FAIL!
+    sc_dup = adj.score_records(cand4, base4, r9_base_all=base4, laws=laws4, threshold_profile="dev")
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_dup["gates"][gk]["passed"] is False
+        assert sc_dup["gates"][gk]["checks"]["r9_baseline_authenticated"] is False
+
+    # (3) Wrong R9 commit SHA (not FROZEN_R9_BASELINE_COMMIT) -> ALL 5 gates FAIL!
+    r9_bad_commit = json.loads(json.dumps(r9_4))
+    for r in r9_bad_commit.values():
+        r["commit_sha"] = "f" * 40
+    sc_bad_c = adj.score_records(cand4, base4, r9_base_all=r9_bad_commit, laws=laws4, threshold_profile="dev")
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_bad_c["gates"][gk]["passed"] is False
+        assert sc_bad_c["gates"][gk]["checks"]["r9_baseline_authenticated"] is False
+
+    # (4) 4-draw fixture scored under 8-draw d8_strict -> ALL 5 gates FAIL!
+    sc_4_on_8 = adj.score_records(cand4, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="d8_strict")
+    assert sc_4_on_8["profile_draw_count_ok"] is False
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_4_on_8["gates"][gk]["passed"] is False
+        assert sc_4_on_8["gates"][gk]["checks"]["profile_draw_count_ok"] is False
+
+
+def test_astra_p1_03_nonfinite_required_metric_fails_closed() -> None:
+    """P1-03: Setting ate_abs_err_scaled = NaN (or None) on ONE released draw MUST fail closed!"""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    cand_nan = json.loads(json.dumps(cand4))
+    first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws4 if lw.ate_feasible)
+    cand_nan[first_ident]["metrics"]["ate_abs_err_scaled"] = float("nan")
+    sc = adj.score_records(cand_nan, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert first_ident in sc["candidate"]["nonfinite_metric_issues"]
+    assert sc["gates"]["gate1"]["ate_mae_ident"]["cand_full"] is None
+    assert sc["gates"]["gate1"]["ate_mae_ident"]["rel_improvement"] is None
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc["gates"][gk]["passed"] is False
+        assert sc["gates"][gk]["checks"]["zero_nonfinite_required_metrics"] is False
+
+
+def test_astra_p1_04_incoherent_numeric_control_fails_gate3() -> None:
+    """P1-04: An incoherent released numeric control MUST fail Gate 3 hard_coherence_and_domain_100pct!"""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    cand_bad = json.loads(json.dumps(cand4))
+    ctrl_key = next(k for k in cand_bad if k.endswith("__numeric_digit_blind"))
+    cand_bad[ctrl_key]["metrics"]["hard_coherence_ok"] = False
+    sc = adj.score_records(cand_bad, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc["gates"]["gate3"]["checks"]["hard_coherence_and_domain_100pct"] is False
+    assert sc["gates"]["gate3"]["passed"] is False
+
+
+def test_astra_p1_05_manski_ci_denominator_includes_all_bounded_traps() -> None:
+    """P1-05: A bounded trap lacking valid S1 state MUST count as a miss in Manski/stratified CI coverage!"""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    cand_bad = json.loads(json.dumps(cand4))
+    bounded_trap = next(
+        f"{lw.law_id}__d0__factual"
+        for lw in laws4
+        if (not lw.ate_feasible) and lw.outcome_type in ("binary", "rmst")
+    )
+    n_bounded_expected = sum(
+        len(lw.draws)
+        for lw in laws4
+        if (not lw.ate_feasible) and lw.outcome_type in ("binary", "rmst")
+    )
+    cand_bad[bounded_trap]["validation"]["state"] = "S2"
+    sc = adj.score_records(cand_bad, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc["gates"]["gate4"]["n_manski_ci_draws"] == n_bounded_expected
+    assert sc["gates"]["gate4"]["n_manski_ci_covered"] == n_bounded_expected - 1
+    assert sc["gates"]["gate4"]["manski_ci_coverage"] < 1.0
+
+
+def test_astra_p1_06_capture_shift_batch_independence_requires_exact_shared_row_equality() -> None:
+    """P1-06: Gate 5 capture-shift MUST fail on missing paired batch evidence OR any nonzero shared-row diff!"""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    cap_key = next(f"{lw.law_id}__d0__factual" for lw in laws4 if lw.has_unseen_capture_shift)
+
+    # (a) Missing paired batch-independence evidence -> Gate 5 FAIL
+    cand_miss = json.loads(json.dumps(cand4))
+    del cand_miss[cap_key]["capture_shift_batch_indep"]
+    sc_miss = adj.score_records(cand_miss, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc_miss["gates"]["gate5"]["checks"]["f2_capture_shift_batch_indep"] is False
+    assert sc_miss["gates"]["gate5"]["checks"]["f2_capture_shift"] is False
+    assert sc_miss["gates"]["gate5"]["passed"] is False
+
+    # (b) Tiny 1e-6 perturbation on a single shared query row -> Gate 5 FAIL (exact 0.0 required!)
+    cand_drift = json.loads(json.dumps(cand4))
+    cand_drift[cap_key]["capture_shift_batch_indep"]["prefix_mu0_pred"][0] += 1e-6
+    sc_drift = adj.score_records(cand_drift, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc_drift["gates"]["gate5"]["checks"]["f2_capture_shift_batch_indep"] is False
+    assert sc_drift["gates"]["gate5"]["passed"] is False
+
+    # (c) Flipped unseen-capture mask on a single shared query row -> Gate 5 FAIL
+    cand_mask = json.loads(json.dumps(cand4))
+    cand_mask[cap_key]["capture_shift_batch_indep"]["prefix_unseen_modality_capture_query_mask"][0] = (
+        not cand_mask[cap_key]["capture_shift_batch_indep"]["prefix_unseen_modality_capture_query_mask"][0]
+    )
+    sc_mask = adj.score_records(cand_mask, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc_mask["gates"]["gate5"]["checks"]["f2_capture_shift_batch_indep"] is False
+    assert sc_mask["gates"]["gate5"]["passed"] is False
+
+
+def test_astra_p1_08_checkpoint_config_identity_binds_overrides_and_rejects_mixed(
+    tmp_path: Path,
+) -> None:
+    """P1-08: Checkpoint identity hash changes with overrides, and mixed overrides / duplicate job_keys fail."""
+    h1 = adj._compute_checkpoint_config_sha256(
+        suite="adv_r10_dev",
+        variant="round10_unified",
+        overrides={"n_folds": 5},
+        law_id="law_a",
+        draw_idx=0,
+        control_kind="factual",
+        seed=0,
+        commit_sha="a" * 40,
+        study_input_digest="1" * 64,
+    )
+    h2 = adj._compute_checkpoint_config_sha256(
+        suite="adv_r10_dev",
+        variant="round10_unified",
+        overrides={"n_folds": 3},
+        law_id="law_a",
+        draw_idx=0,
+        control_kind="factual",
+        seed=0,
+        commit_sha="a" * 40,
+        study_input_digest="1" * 64,
+    )
+    assert h1 != h2
+
+    # Mixed overrides inside candidate jobs rejected by score_records
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    cand_mix = json.loads(json.dumps(cand4))
+    keys_c = sorted(cand_mix)
+    cand_mix[keys_c[0]]["overrides"] = {"n_folds": 5}
+    cand_mix[keys_c[1]]["overrides"] = {"n_folds": 3}
+    with pytest.raises(ValueError, match="Mixed estimator overrides"):
+        adj.score_records(cand_mix, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+
+    # Duplicate job_key across files in jobs/ rejected by _load_jobs
+    jdir = tmp_path / "dup_jobs" / "jobs"
+    jdir.mkdir(parents=True)
+    (jdir / "a.json").write_text(json.dumps({"job_key": "same_key"}), encoding="utf-8")
+    (jdir / "b.json").write_text(json.dumps({"job_key": "same_key"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate job_key"):
+        adj._load_jobs(tmp_path / "dup_jobs")
+
+
+def test_astra_p2_05_zero_pehe_allowed_and_promotion_evidence_explicit() -> None:
+    """P2-05: Candidate PEHE == 0.0 is allowed, and promotion_eligible requires explicit companion evidence."""
+    commit = "5892b115" + "0" * 32
+    per_seed = [
+        {
+            "seed": ref["seed"],
+            "study_seed": ref["study_seed"],
+            "pehe_clean": 0.0,
+            "pehe_noisy": 0.0,
+            "flat_pehe": ref["flat_pehe"],
+            "eif_se_n": ref["eif_se_n"],
+            "ate_err_clean": 0.0,
+            "ate_err_noisy": 0.0,
+        }
+        for ref in adj.FROZEN_R10_PROBE6_REFERENCE_PER_SEED
+    ]
+    mean_flat = float(np.mean([r["flat_pehe"] for r in per_seed]))
+    mean_eif = float(np.mean([r["eif_se_n"] for r in per_seed]))
+    details_by_name: dict[str, dict[str, Any]] = {
+        "treatment_swap_equivariance": {"by_outcome": {"binary": 0.0, "continuous": 0.0}, "max_norm_err": 0.0, "tol": 1e-3},
+        "continuous_affine_equivariance": {
+            "by_transform": {
+                "pos": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+                "neg": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+            },
+            "components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+            "include_negative": True,
+            "max_norm_err": 0.0,
+            "tol": 2e-3,
+        },
+        "column_permutation_and_coding_invariance": {"components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0}, "max_err": 0.0, "tol": 2e-3},
+        "query_batch_independence": {"components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0}, "max_err": 0.0, "tol": 0.0},
+        "confounded_null_and_prognostic_pair_falsification": {
+            k: {"ate": 0.0, "eif_se_n": v, "ate_limit": max(3.2 * v, 0.065), "false_het_sd": 0.0, "passed": True}
+            for k, v in adj.FROZEN_R10_GATE6_CONFOUNDED_NULL_EIF_SE.items()
+        } | {"conf_reversal_gap": 0.0},
+        "text_note_order_and_boilerplate_invariance": {"boilerplate_shift": 0.0, "note_order_max_err": 0.0, "tol": 0.05},
+        "small_n_stability": {
+            k: {"ate_err": 0.0, "eif_se_n": v, "coh": 0.0, "passed": True}
+            for k, v in adj.FROZEN_R10_GATE6_SMALL_N_EIF_SE.items()
+        },
+        "rmst_swap_and_horizon_equivariance": {"horizon_scale_norm_err": 0.0, "swap_norm_err": 0.0, "tol": 2e-3},
+        "high_dim_noise_do_no_harm_multiseed": {
+            "strict_probe_seed": 0,
+            "baseline_id": adj.FROZEN_R10_PROBE6_BASELINE_ID,
+            "baseline_git_head": adj.FROZEN_R10_PROBE6_BASELINE_GIT_HEAD,
+            "baseline_sha256": adj.FROZEN_R10_PROBE6_BASELINE_SHA256,
+            "baseline_mean_pehe_clean": adj.FROZEN_R10_PROBE6_BASELINE_MEAN_PEHE_CLEAN,
+            "baseline_mean_pehe_noisy": adj.FROZEN_R10_PROBE6_BASELINE_MEAN_PEHE_NOISY,
+            "p_noise_added": 200,
+            "vary_study_seed": True,
+            "seeds": [0, 1, 2, 3, 4],
+            "n_seeds": 5,
+            "per_seed": per_seed,
+            "mean_pehe_clean": 0.0,
+            "mean_pehe_noisy": 0.0,
+            "mean_flat_pehe": mean_flat,
+            "mean_ate_err_clean": 0.0,
+            "mean_ate_err_noisy": 0.0,
+            "mean_eif_se_n": mean_eif,
+            "all_ate_clean_ok": True,
+            "all_ate_noisy_ok": True,
+            "mean_ate_clean_ok": True,
+            "mean_ate_noisy_ok": True,
+            "all_ate_ok": True,
+            "all_clean_nonflat_080": True,
+            "mean_clean_nonflat_054_passed": True,
+            "mean_clean_beats_base_passed": True,
+            "all_noisy_nonflat_078": True,
+            "mean_noisy_nonflat_068_passed": True,
+            "mean_noisy_beats_base_078_passed": True,
+            "n_seeds_noisy_le_068_flat": 5,
+            "seeds_noisy_068_ge3_passed": True,
+        },
+    }
+    probes = [
+        {"name": pname, "passed": True, "mandatory": True, "details": details_by_name[pname]}
+        for pname in adj.FROZEN_R10_GATE6_MANDATORY_PROBES
+    ]
+    norm_no_ev = adj._normalize_gate6_report(
+        {"passed": True, "probes": probes, "commit_sha": commit, "variant": "round10_unified"},
+        expected_commit_sha=commit,
+        expected_variant="round10_unified",
+    )
+    assert norm_no_ev["passed"] is True
+    assert norm_no_ev["promotion_evidence_complete"] is False
+
+    norm_full_ev = adj._normalize_gate6_report(
+        {
+            "passed": True,
+            "probes": probes,
+            "commit_sha": commit,
+            "variant": "round10_unified",
+            "static_source_audit_passed": True,
+            "legacy_regression_passed": True,
+            "golden_v2_digests_passed": True,
+        },
+        expected_commit_sha=commit,
+        expected_variant="round10_unified",
+    )
+    assert norm_full_ev["passed"] is True
+    assert norm_full_ev["promotion_evidence_complete"] is True

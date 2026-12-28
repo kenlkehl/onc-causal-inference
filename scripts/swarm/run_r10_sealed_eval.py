@@ -145,20 +145,19 @@ _ONE_SHOT_CLAIM_REGISTRY_DIR: Path = (
 )
 
 _EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
-_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
-# P2-02F: Strict canonical RFC-3339 / ISO-8601 UTC timestamp grammar.
-# Requires literal uppercase 'T', valid 2-digit fields, optional 1-6 digit fractional seconds,
-# and canonical UTC designator ('Z' or '+00:00') ONLY. Rejects space/'X' separators, naive
-# timestamps, non-UTC offsets, '-00:00', and invalid offsets like '+00:75'.
+# P2-02F + P2-01: Strict full-string ASCII canonical RFC-3339 / ISO-8601 UTC timestamp grammar.
+# Uses \A...\Z + re.ASCII + [0-9] so trailing newlines and non-ASCII Unicode digits are REJECTED!
 _CANONICAL_RFC3339_UTC_RE = re.compile(
-    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"\A(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
     r"T"
-    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
-    r"(?:\.(?P<frac>\d{1,6}))?"
-    r"(?P<tz>Z|\+00:00)$"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,6}))?"
+    r"(?P<tz>Z|\+00:00)\Z",
+    re.ASCII,
 )
 
 _CANONICAL_CF_FAMILIES: frozenset[str] = frozenset(
@@ -1377,6 +1376,40 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         record["worktree_content_sha256"] = str(provenance["worktree_content_sha256"])
         record["claim_id"] = claim_id
         record["claim_nonce"] = claim_nonce
+        if (
+            variant == "round10_unified"
+            and bool(getattr(law, "has_unseen_capture_shift", False))
+            and control_kind == "factual"
+            and study.n_q >= 2
+        ):
+            # P1-06: Persist separately authenticated paired truncated-query .npz for exact 0.0 batch independence!
+            k_pref = max(1, int(study.n_q) // 2)
+            study_pref = dev_adj._slice_study_query_prefix(study, k_pref)
+            pref_digest = study_pref.input_digest()
+            pred_pref = est.fit_predict(study_pref, seed=seed)
+            batch_indep_dir = predictions_dir.parent / "batch_indep_predictions"
+            pref_art = save_r10_prediction_npz(
+                pred_pref,
+                batch_indep_dir,
+                suite=SUITE_NAME,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+                study_id=study_pref.study_id,
+                seed=seed,
+                study_input_digest=pref_digest,
+                require_v3_strict=require_v3_strict,
+            )
+            bi_rec = dev_adj._evaluate_capture_shift_batch_independence(
+                pred,
+                pred_pref,
+                k_prefix=k_pref,
+                full_study_input_digest=study_digest,
+                prefix_study_input_digest=pref_digest,
+            )
+            bi_rec["prefix_artifact"] = pref_art
+            record["capture_shift_batch_indep"] = bi_rec
 
         comm = make_emission_commitment(
             art,
@@ -3721,6 +3754,7 @@ def verify_sealed_run(
     scorecard_recomputed = False
     full_scorecard_verified = False
     oracle_rescore_verified = False
+    oracle_rescored_count = 0
     oracle_rescore_full_arg_count = 0
     scorecard_summary: dict[str, Any] | None = None
     if recompute_scorecard:
@@ -3855,6 +3889,57 @@ def verify_sealed_run(
             fresh_rec["worktree_content_sha256"] = exp_wt
             fresh_rec["claim_id"] = str(comm["claim_id"])
             fresh_rec["claim_nonce"] = str(comm["claim_nonce"])
+            if (
+                variant == "round10_unified"
+                and bool(getattr(lw_o, "has_unseen_capture_shift", False))
+                and control_kind == "factual"
+                and st_o.n_q >= 2
+            ):
+                # P1-06: Independently authenticate paired truncated-query .npz & recompute batch independence!
+                from scripts.swarm import run_r10_dev_sweep as _dev_bi
+
+                bi_disk = rec_disk.get("capture_shift_batch_indep")
+                if not isinstance(bi_disk, Mapping) or not isinstance(bi_disk.get("prefix_artifact"), Mapping):
+                    raise ValueError(
+                        f"Missing required capture_shift_batch_indep.prefix_artifact for capture-shift job {ck}"
+                    )
+                pref_art_d = bi_disk["prefix_artifact"]
+                k_pref_o = max(1, int(st_o.n_q) // 2)
+                st_pref_o = _dev_bi._slice_study_query_prefix(st_o, k_pref_o)
+                exp_pref_dig = st_pref_o.input_digest()
+                if str(pref_art_d.get("study_input_digest") or "") != exp_pref_dig:
+                    raise ValueError(f"Capture-shift prefix study_input_digest mismatch for {ck}")
+                pref_npz_p = output_dir / "batch_indep_predictions" / str(pref_art_d.get("npz_file") or "")
+                if not pref_npz_p.is_file():
+                    raise ValueError(f"Missing capture-shift prefix NPZ artifact {pref_npz_p} for {ck}")
+                if _sha256_file(pref_npz_p) != str(pref_art_d.get("npz_file_sha256") or ""):
+                    raise ValueError(f"Capture-shift prefix NPZ SHA-256 tamper detected for {ck}")
+                pred_pref_npz, _, _ = load_r10_prediction_npz(pref_npz_p)
+                if not validate_prediction_full_args(pred_pref_npz, st_pref_o):
+                    raise ValueError(f"Full-arg validate unavailable for capture-shift prefix {ck}")
+                fresh_pref_dig = str(
+                    pred_pref_npz.digest(str(st_pref_o.study_id), variant, version="v3", strict=True)
+                )
+                if fresh_pref_dig != str(pref_art_d.get("prediction_digest") or ""):
+                    raise ValueError(f"Capture-shift prefix prediction_digest mismatch for {ck}")
+                fresh_bi = _dev_bi._evaluate_capture_shift_batch_independence(
+                    pred_npz,
+                    pred_pref_npz,
+                    k_prefix=k_pref_o,
+                    full_study_input_digest=fresh_sdig,
+                    prefix_study_input_digest=exp_pref_dig,
+                )
+                fresh_bi["prefix_artifact"] = dict(pref_art_d)
+                fresh_rec["capture_shift_batch_indep"] = _json_safe(fresh_bi)
+                ok_bi, msg_bi = _json_values_match(
+                    bi_disk,
+                    fresh_rec["capture_shift_batch_indep"],
+                    path=f"{ck}.capture_shift_batch_indep",
+                    tol=1e-9,
+                )
+                if not ok_bi:
+                    raise ValueError(f"Oracle capture_shift_batch_indep mismatch/tamper: {msg_bi}")
+            oracle_rescored_count += 1
             for sec_k in _ALL_DETERMINISTIC_JOB_KEYS:
                 if sec_k in fresh_rec or sec_k in rec_disk:
                     ok_sec, msg_sec = _json_values_match(
@@ -3975,6 +4060,7 @@ def verify_sealed_run(
                 base_dir_str=str(jobs_root / "v35_base"),
                 r9_base_dir_str=str(jobs_root / "round9_unified") if fresh_r9_base_records else None,
                 execution_n_errors=int(run_meta["n_errors"]),
+                expected_r9_commit_sha=exp_head,
             )
         if not sc_disk_path_top.is_file():
             raise ValueError(
@@ -4089,7 +4175,9 @@ def verify_sealed_run(
         "n_jobs_expected": int(run_meta["n_jobs_expected"]),
         "n_jobs_attempted": len(commitments),
         "n_jobs_committed": len(commitments),
-        "n_jobs_scored": len(commitments),
+        "n_jobs_validated": verified_npz_count,
+        "n_jobs_oracle_rescored": oracle_rescored_count,
+        "n_jobs_scored": oracle_rescored_count,
         "n_jobs_failed": 0,
         "n_jobs_missing": 0,
         "n_errors": 0,
@@ -4551,6 +4639,7 @@ def run_r10_sealed_evaluation(
             base_dir_str=str(jobs_root / "v35_base"),
             r9_base_dir_str=str(jobs_root / "round9_unified"),
             execution_n_errors=n_errors,
+            expected_r9_commit_sha=str(prov["git_head"]),
         )
         _write_d8_scorecard_files(output_dir, sc)
         sc_file_sha = _sha256_file(output_dir / "scorecard_d8_strict.json")

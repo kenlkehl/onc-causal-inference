@@ -784,6 +784,8 @@ def test_p2_02f_canonical_utc_timestamp_accepts_valid(good_ts: str) -> None:
         "2026-12-27T24:00:00Z",       # hour 24
         "2026-12-27T18:50:60Z",       # second 60
         "2026-12-27T18:50:10.1234567Z",  # > 6 fractional digits
+        "2026-12-27T18:50:10Z\n",     # Astra P2-01: terminal newline
+        "\u0662\u0660\u0662\u0666-12-27T18:50:10Z",  # Astra P2-01: non-ASCII Arabic-Indic digits
     ],
 )
 def test_p2_02f_canonical_utc_timestamp_rejects_malformed(bad_ts: Any) -> None:
@@ -1806,3 +1808,8 @@ def test_aud10_m1_p2_02_and_p2_03_ledger_head_commitments_tok_prov_and_claim_fla
     assert rep_nc["one_shot_claim_verified"] is False
     assert rep_nc["job_claim_identity_verified"] is False
     assert rep_nc["authoritative_sealed_verified"] is False
+    # P1-07: Without oracle rescoring (recompute_scorecard=False), n_jobs_scored MUST be 0 (not len(commitments)!)
+    assert rep_nc["n_jobs_committed"] == len(exp_keys_nc)
+    assert rep_nc["n_jobs_validated"] == len(exp_keys_nc)
+    assert rep_nc["n_jobs_oracle_rescored"] == 0
+    assert rep_nc["n_jobs_scored"] == 0
