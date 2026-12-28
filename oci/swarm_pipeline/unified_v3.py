@@ -6991,6 +6991,14 @@ def _check_conditional_rmst_support_and_bounds(
     # their own imputed covariates and block indices. A constant observed zero
     # with missing values may define a stratum even when there is no tree view.
     low_card_cols: list[int] = []
+    manual_col_rule_meta: dict[int, dict[str, Any]] = {}
+    manual_col_end = int(Z_ctx.shape[1]) if (Z_ctx is not None and Z_ctx.ndim == 2) else 0
+    if block_slices:
+        manual_col_end = 0
+        for _b_nm, _s0, _s1 in block_slices:
+            if str(_b_nm) == "manual" and int(_s0) == 0:
+                manual_col_end = int(_s1)
+                break
     if v35_enhanced and Z_ctx is not None and Z_ctx.ndim == 2 and Z_ctx.shape[0] == n:
         if Z_q is not None and Z_q.shape[1] != Z_ctx.shape[1]:
             raise ValueError("Mismatched context and query support columns")
@@ -6999,7 +7007,8 @@ def _check_conditional_rmst_support_and_bounds(
             Z_q_norm_round = np.full(Z_q.shape, -1, dtype=np.int8)
         for j, col in enumerate(Z_ctx.T):
             q_col = Z_q[:, j] if Z_q is not None else None
-            if direct and j in direct:
+            is_direct_overridden = bool(direct and j in direct)
+            if is_direct_overridden:
                 col, q_col = direct[j]
             cell_codes = _direct_support_codes(col, q_col)
             if cell_codes is not None:
@@ -7008,8 +7017,31 @@ def _check_conditional_rmst_support_and_bounds(
                 Z_norm_round[:, j] = cc
                 if Z_q_norm_round is not None and qc is not None:
                     Z_q_norm_round[:, j] = qc
+                if (not is_direct_overridden) and j < manual_col_end:
+                    lvls_j = np.unique(col, equal_nan=True)
+                    fin_lvls = [float(v) for v in lvls_j[np.isfinite(lvls_j)].tolist()]
+                    has_nan_lvl = bool(np.any(np.isnan(lvls_j)))
+                    manual_col_rule_meta[j] = {
+                        "kind": "direct_code",
+                        "col_idx": int(j),
+                        "finite_levels": fin_lvls,
+                        "has_nan_level": has_nan_lvl,
+                    }
     elif Z_norm_round is not None:
         low_card_cols = [j for j in range(Z_norm_round.shape[1]) if 2 <= np.unique(Z_norm_round[:, j]).size <= 4]
+        if Z_ctx is not None and Z_ctx.ndim == 2:
+            kept_orig = np.flatnonzero(keep_cols)
+            for j_new in low_card_cols:
+                orig_j = int(kept_orig[j_new])
+                if orig_j < manual_col_end:
+                    _, cmin_j, span_j = fit_cols[j_new]
+                    manual_col_rule_meta[j_new] = {
+                        "kind": "norm_eq",
+                        "col_idx": orig_j,
+                        "cmin": float(cmin_j),
+                        "span": float(span_j),
+                    }
+    failed_manual_rules_out: list[dict[str, Any]] = []
     if Z_use is not None or low_card_cols or ps_ctx_arr is not None:
         is_cens_before_h = ((ev == 0) & (t_clip < 1.0 - 1e-12)).astype(np.int8)
 
@@ -7028,6 +7060,7 @@ def _check_conditional_rmst_support_and_bounds(
             eva_rest: np.ndarray | None = None,
             q_mask: np.ndarray | None = None,
             min_n_ef: int = 8,
+            manual_rule: dict[str, Any] | None = None,
         ) -> None:
             nonlocal conditional_failed, worst_observed_stratum, worst_observed_key
             n_l = int(len(ta_sub))
@@ -7240,6 +7273,8 @@ def _check_conditional_rmst_support_and_bounds(
             if (stratum_exhausted_ev or admin_wall_evidence) and tail_width_l >= 0.02 * H:
                 if q_mask is not None and len(q_followup_unsup_mask) == len(q_mask):
                     q_followup_unsup_mask[:] = q_followup_unsup_mask | np.asarray(q_mask, dtype=bool)
+                if manual_rule is not None and manual_rule not in failed_manual_rules_out:
+                    failed_manual_rules_out.append(manual_rule)
                 if is_prespec_stratum or pop_unid_impact >= 0.005 * H:
                     union_tail_by_row[arm_v][full_m_bool] = np.maximum(
                         union_tail_by_row[arm_v][full_m_bool], float(tail_width_l)
@@ -7295,6 +7330,8 @@ def _check_conditional_rmst_support_and_bounds(
                 )
                 if q_mask is not None and len(q_followup_unsup_mask) == len(q_mask):
                     q_followup_unsup_mask[:] = q_followup_unsup_mask | np.asarray(q_mask, dtype=bool)
+                if manual_rule is not None and manual_rule not in failed_manual_rules_out:
+                    failed_manual_rules_out.append(manual_rule)
                 trig_nm = (
                     "direct_risk_set_exhaustion"
                     if direct_exhausted
@@ -7596,6 +7633,13 @@ def _check_conditional_rmst_support_and_bounds(
                     sm = vals_j_arm == uv
                     full_m_1d = vals_j_all == uv
                     q_m_1d = (Z_q_norm_round[:, j] == uv) if Z_q_norm_round is not None else None
+                    m_rule_1d: dict[str, Any] | None = None
+                    if j in manual_col_rule_meta:
+                        meta_j = manual_col_rule_meta[j]
+                        if meta_j["kind"] == "direct_code":
+                            m_rule_1d = {**meta_j, "target_code": int(uv)}
+                        else:
+                            m_rule_1d = {**meta_j, "val": float(uv)}
                     _eval_stratum_support(
                         arm_v,
                         t_clip[idx_arm[sm]],
@@ -7610,6 +7654,7 @@ def _check_conditional_rmst_support_and_bounds(
                         eva_rest=ev[idx_arm[~sm]],
                         q_mask=q_m_1d,
                         min_n_ef=6,
+                        manual_rule=m_rule_1d,
                     )
 
             if 2 <= len(low_card_cols) <= 8:
@@ -7643,6 +7688,16 @@ def _check_conditional_rmst_support_and_bounds(
                                 q_ids = q_cell_map.get(ckey)
                                 if q_ids:
                                     q_m_c[np.asarray(q_ids, dtype=np.int64)] = True
+                            m_rule_jnt: dict[str, Any] | None = None
+                            if all(jc in manual_col_rule_meta for jc in low_card_cols):
+                                sub_r: list[dict[str, Any]] = []
+                                for jc, v_k in zip(low_card_cols, ckey, strict=True):
+                                    meta_jc = manual_col_rule_meta[jc]
+                                    if meta_jc["kind"] == "direct_code":
+                                        sub_r.append({**meta_jc, "target_code": int(v_k)})
+                                    else:
+                                        sub_r.append({**meta_jc, "val": float(v_k)})
+                                m_rule_jnt = {"kind": "joint_and", "rules": sub_r}
                             _eval_stratum_support(
                                 arm_v,
                                 t_clip[idx_arm[sm_c]],
@@ -7657,6 +7712,7 @@ def _check_conditional_rmst_support_and_bounds(
                                 eva_rest=ev[idx_arm[~sm_c]],
                                 q_mask=q_m_c,
                                 min_n_ef=min_cell_ef,
+                                manual_rule=m_rule_jnt,
                             )
 
             if Z_use is None:
@@ -7971,6 +8027,8 @@ def _check_conditional_rmst_support_and_bounds(
         "rmst_support_lrt_diag": rmst_lrt_diag,
         "unassessed_small_cell_warning": bool(rmst_unassessed_small_cell_warning),
         "prespecified_rmst_strata": prespecified_rmst_strata_diag,
+        "_seen_prespecified_strata": [str(v) for v in np.unique(ps_ctx_arr)] if ps_ctx_arr is not None else [],
+        "_failed_manual_rules": failed_manual_rules_out,
     }
     if followup_screen is not None:
         out["followup_support"] = followup_screen.diagnostics
@@ -20543,7 +20601,13 @@ class _OutsideInCausalPipelineBase:
         )
 
     @staticmethod
-    def _build_rmst_followup_spec(support_diag: Mapping[str, Any] | None) -> Any:
+    def _build_rmst_followup_spec(
+        support_diag: Mapping[str, Any] | None,
+        *,
+        followup_screen: Any | None = None,
+        seen_prespecified_strata: Sequence[str] | None = None,
+        failed_manual_rules: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Any:
         from .fitted_predict import RMSTFollowupQuerySpec
 
         if support_diag is None:
@@ -20564,12 +20628,19 @@ class _OutsideInCausalPipelineBase:
                 and "stratum" in entry
             ):
                 failed_ps.add(str(entry["stratum"]))
+        fu_q_spec = getattr(followup_screen, "query_spec", None) if followup_screen is not None else None
+        fu_tnum = list(getattr(followup_screen, "query_tnum_specs", ()) or ()) if followup_screen is not None else []
+        seen_ps = sorted(str(s) for s in (seen_prespecified_strata or ()))
+        man_rules = [dict(r) for r in (failed_manual_rules or ())]
         return RMSTFollowupQuerySpec(
             active=True,
             marginal_failed=bool(support_diag.get("marginal_failed", False)),
             conditional_failed=bool(support_diag.get("conditional_failed", False)),
             failed_prespecified_strata=sorted(failed_ps),
-            failed_manual_rules=[],
+            seen_prespecified_strata=seen_ps,
+            failed_manual_rules=man_rules,
+            followup_screen_spec=fu_q_spec,
+            followup_tnum_specs=fu_tnum,
         )
 
     @staticmethod
@@ -21481,6 +21552,9 @@ class _OutsideInCausalPipelineBase:
 
         encounters.prepare_diagnostics()
         support_diag: dict[str, Any] | None = None
+        followup_screen: Any = None
+        seen_ps_rmst: list[str] | None = None
+        failed_man_rmst: list[dict[str, Any]] | None = None
         if self._v34_hardened and is_rmst:
             assert t_norm_ctx is not None and ev_ctx is not None
             bf_sup: _BlockBundle | None = None
@@ -21575,6 +21649,7 @@ class _OutsideInCausalPipelineBase:
                     use_r10_followup_wall=use_r10_fu,
                     num_cache=(num_cache if use_r10_fu else None),
                     num_km_kwargs=fu_num_km_kw,
+                    capture_query_spec=bool(_capture_fitted_state),
                 )
             support_diag = _check_conditional_rmst_support_and_bounds(
                 Z_support_ctx,
@@ -21606,6 +21681,8 @@ class _OutsideInCausalPipelineBase:
             u0_non_fu = support_diag.pop("_non_fu_mask_arm0", None)
             u1_non_fu = support_diag.pop("_non_fu_mask_arm1", None)
             fu_fp_map = support_diag.pop("_fu_fold_partitions", {})
+            seen_ps_rmst = support_diag.pop("_seen_prespecified_strata", None)
+            failed_man_rmst = support_diag.pop("_failed_manual_rules", None)
             if support_diag["support_failed"]:
                 strat_b_rmst = None
                 feas_ex_rmst = None
@@ -21777,7 +21854,12 @@ class _OutsideInCausalPipelineBase:
                         folds=[],
                         capture_shift_spec=cap_fu,
                         encounter_feed_spec=self._build_encounter_feed_spec(encounters),
-                        rmst_followup_spec=self._build_rmst_followup_spec(support_diag),
+                        rmst_followup_spec=self._build_rmst_followup_spec(
+                            support_diag,
+                            followup_screen=followup_screen,
+                            seen_prespecified_strata=seen_ps_rmst,
+                            failed_manual_rules=failed_man_rmst,
+                        ),
                         base_extra_template=res_fu34.extra,
                     )
                 return res_fu34
@@ -24089,7 +24171,12 @@ class _OutsideInCausalPipelineBase:
                         positivity_spec=pos_spec_captured,
                         capture_shift_spec=cap_ab,
                         encounter_feed_spec=self._build_encounter_feed_spec(encounters),
-                        rmst_followup_spec=self._build_rmst_followup_spec(support_diag),
+                        rmst_followup_spec=self._build_rmst_followup_spec(
+                            support_diag,
+                            followup_screen=followup_screen,
+                            seen_prespecified_strata=seen_ps_rmst,
+                            failed_manual_rules=failed_man_rmst,
+                        ),
                         base_extra_template=res_pos_ab.extra,
                     )
                 return res_pos_ab
@@ -24850,7 +24937,12 @@ class _OutsideInCausalPipelineBase:
                 positivity_spec=pos_spec_captured,
                 capture_shift_spec=cap_rel,
                 encounter_feed_spec=self._build_encounter_feed_spec(encounters),
-                rmst_followup_spec=self._build_rmst_followup_spec(support_diag),
+                rmst_followup_spec=self._build_rmst_followup_spec(
+                    support_diag,
+                    followup_screen=followup_screen,
+                    seen_prespecified_strata=seen_ps_rmst,
+                    failed_manual_rules=failed_man_rmst,
+                ),
                 base_extra_template=res_rel.extra,
             )
         return res_rel

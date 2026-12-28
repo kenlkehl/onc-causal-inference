@@ -2219,7 +2219,12 @@ def save_fitted_state(
             "marginal_failed": bool(state.rmst_followup_spec.marginal_failed),
             "conditional_failed": bool(state.rmst_followup_spec.conditional_failed),
             "failed_prespecified_strata": list(state.rmst_followup_spec.failed_prespecified_strata),
+            "seen_prespecified_strata": list(state.rmst_followup_spec.seen_prespecified_strata),
             "failed_manual_rules": _json_safe(state.rmst_followup_spec.failed_manual_rules),
+            "followup_screen_spec": _json_safe(state.rmst_followup_spec.followup_screen_spec),
+            "followup_tnum_specs": [
+                _enc_num_km(nk, aw) for nk in state.rmst_followup_spec.followup_tnum_specs
+            ],
         },
         "note_encoder_prov": _enc_prov(state.note_encoder_prov),
         "numeric_encoder_prov": _enc_prov(state.numeric_encoder_prov),
@@ -2468,7 +2473,12 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
             marginal_failed=bool(rf_d["marginal_failed"]),
             conditional_failed=bool(rf_d["conditional_failed"]),
             failed_prespecified_strata=[str(s) for s in rf_d["failed_prespecified_strata"]],
+            seen_prespecified_strata=[str(s) for s in rf_d.get("seen_prespecified_strata", ())],
             failed_manual_rules=list(rf_d["failed_manual_rules"]),
+            followup_screen_spec=rf_d.get("followup_screen_spec"),
+            followup_tnum_specs=[
+                _dec_num_km(nk_d, arrs) for nk_d in rf_d.get("followup_tnum_specs", ())
+            ],
         ),
         note_encoder_prov=_dec_prov(body["note_encoder_prov"]),
         numeric_encoder_prov=_dec_prov(body["numeric_encoder_prov"]),
