@@ -10,7 +10,10 @@ Archive format (``format_version == "oci_causal_v1"``):
   or ``lgb.Booster(model_str=...)``.
 - Zero ``pickle``, ``copyreg``, ``joblib``, ``dill``, ``vars``, ``asdict``, ``inspect``,
   or ``importlib``.
-- Zero ``n_ctx``-length audit/outcome/raw arrays persisted to disk.
+- Zero ``n_ctx``-length audit/outcome/raw arrays persisted to disk (nonzero-weight MKL /
+  non-Nyström sentence kernels persist strictly standardized fold-training ``n_tr`` support
+  matrices / sentence embeddings with zero raw note text, ``Y_ctx``, ``A_ctx``, or ``n_ctx``
+  audit arrays).
 - Fail-closed offline neural encoder provenance & dual R9-02 SHA-256 checksum verification.
 """
 from __future__ import annotations
@@ -1116,6 +1119,8 @@ def _enc_predictor(m: Any, aw: _ArrayStoreWriter, lw: _LGBStoreWriter) -> dict[s
                 "cox_neg_c": _enc_bc(pe.cox_neg_c),
                 "lgb_pos": _enc_lgbh(pe.lgb_pos),
                 "lgb_neg": _enc_lgbh(pe.lgb_neg),
+                "gam_t": _enc_predictor(pe.gam_t, aw, lw),
+                "gam_ev": _enc_predictor(pe.gam_ev, aw, lw),
             }
 
         return {
@@ -1140,6 +1145,15 @@ def _enc_predictor(m: Any, aw: _ArrayStoreWriter, lw: _LGBStoreWriter) -> dict[s
             "c_inter": _enc_bc(m.c_inter),
             "lgb_spec": _enc_lgbh(m.lgb_spec),
             "pooled_ev": _enc_pev(m.pooled_ev),
+            "gam_t": _enc_predictor(m.gam_t, aw, lw),
+            "gam_ev": _enc_predictor(m.gam_ev, aw, lw),
+            "lowdof_cols": aw.put(m.lowdof_cols),
+            "l0_lowdof": aw.put(m.l0_lowdof),
+            "c_lowdof": _enc_bc(m.c_lowdof),
+            "l0_nph_lowdof": aw.put(m.l0_nph_lowdof),
+            "c_nph_lowdof": _enc_bc(m.c_nph_lowdof),
+            "ipcw_gam": _enc_predictor(m.ipcw_gam, aw, lw),
+            "ipcw_gam_w": float(m.ipcw_gam_w),
             **extra_meta,
         }
     raise ValueError(f"Unsupported predictor kind for serialization: {k!r}")
@@ -1473,6 +1487,8 @@ def _dec_predictor(
                 cox_neg_c=_dec_bc(pd.get("cox_neg_c")),
                 lgb_pos=_dec_lgbh(pd.get("lgb_pos")),
                 lgb_neg=_dec_lgbh(pd.get("lgb_neg")),
+                gam_t=_dec_predictor(pd.get("gam_t"), arrs, lgbs),
+                gam_ev=_dec_predictor(pd.get("gam_ev"), arrs, lgbs),
             )
 
         obj = ExactRMSTArmPredictor(
@@ -1496,6 +1512,15 @@ def _dec_predictor(
             c_inter=_dec_bc(d.get("c_inter")),
             lgb_spec=_dec_lgbh(d.get("lgb_spec")),
             pooled_ev=_dec_pev(d.get("pooled_ev")),
+            gam_t=_dec_predictor(d.get("gam_t"), arrs, lgbs),
+            gam_ev=_dec_predictor(d.get("gam_ev"), arrs, lgbs),
+            lowdof_cols=_get_arr(arrs, d.get("lowdof_cols")),
+            l0_lowdof=_get_arr(arrs, d.get("l0_lowdof")),
+            c_lowdof=_dec_bc(d.get("c_lowdof")),
+            l0_nph_lowdof=_get_arr(arrs, d.get("l0_nph_lowdof")),
+            c_nph_lowdof=_dec_bc(d.get("c_nph_lowdof")),
+            ipcw_gam=_dec_predictor(d.get("ipcw_gam"), arrs, lgbs),
+            ipcw_gam_w=float(d.get("ipcw_gam_w", 0.0)),
         )
     else:
         raise ValueError(f"Unsupported predictor kind in archive: {k!r}")
@@ -2314,6 +2339,18 @@ def _validate_zip_members_strict(zf: zipfile.ZipFile) -> None:
         raise ValueError(f"Archive member whitelist mismatch (extra={extra}, missing={missing})")
 
 
+def _assert_json_finite(obj: Any, label: str) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite JSON float {obj!r} rejected in {label}")
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _assert_json_finite(v, label)
+    elif isinstance(obj, list):
+        for v in obj:
+            _assert_json_finite(v, label)
+
+
 def _strict_json_loads(raw_bytes: bytes, label: str) -> Any:
     def _reject_const(tok: str) -> Any:
         raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
@@ -2326,11 +2363,13 @@ def _strict_json_loads(raw_bytes: bytes, label: str) -> Any:
             out[k] = v
         return out
 
-    return json.loads(
+    parsed = json.loads(
         raw_bytes.decode("utf-8"),
         parse_constant=_reject_const,
         object_pairs_hook=_reject_dup_keys,
     )
+    _assert_json_finite(parsed, label)
+    return parsed
 
 
 def _decode_cohort_scalar(body: Mapping[str, Any], key: str, *, abstained: bool) -> float:
@@ -2352,7 +2391,7 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
         raise FileNotFoundError(f"Saved model path does not exist: {src}")
 
     if src.is_dir():
-        present = {p.name for p in src.iterdir() if not p.name.startswith(".")}
+        present = {p.name for p in src.iterdir()}
         if present != _ALLOWED_ARCHIVE_MEMBERS:
             extra = sorted(present - _ALLOWED_ARCHIVE_MEMBERS)
             missing = sorted(_ALLOWED_ARCHIVE_MEMBERS - present)

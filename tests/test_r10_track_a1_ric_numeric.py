@@ -22,6 +22,7 @@ from oci.swarm_pipeline.schema import (
     PatientEncounter,
     PatientHistory,
     PatientNote,
+    QueryCohort,
 )
 from oci.swarm_pipeline.unified_v3 import (
     UnifiedCausalPipelineV35,
@@ -929,4 +930,112 @@ def test_r10_sweep2_si_compositional_sink_rbf_and_xmodal_sp_tanh(tmp_path: Path)
     )
     Z_v2_rt, _ = xm_dec.transform_bundle(bf_ev2)
     assert float(np.max(np.abs(Z_v2_rt - Z_v2))) == 0.0
+
+
+def test_r10_sweep3_audit_closures_and_rmst_gam_lowdof_riesz_mod(tmp_path: Path) -> None:
+    """Verify Sweep 3 Track A1 upgrades + all #1414 audit closures (P1-01/02/04, P2-01/02)."""
+    import pytest
+    from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
+    from oci.swarm_pipeline.neural_numeric import _parse_trailing_unit
+    from oci.swarm_pipeline.persistence import _strict_json_loads, load_fitted_state
+    from oci.swarm_pipeline.round3_components import fit_calibrated_riesz_sl_arm
+    from oci.swarm_pipeline.unified_v3 import (
+        UnifiedCausalPipelineV35,
+        _canonical_col_keys,
+        _marginal_relevance_scores,
+        _solve_simplex_slsqp,
+    )
+
+    # 1. AUD10-M2-P1-01: reject float overflow literals (1e500 -> inf) in _strict_json_loads
+    with pytest.raises(ValueError, match="Non-finite JSON float"):
+        _strict_json_loads(b'{"eta_clip_eff": 1e500}', "manifest.json")
+    with pytest.raises(ValueError, match="Non-finite JSON float"):
+        _strict_json_loads(b'{"nested": [{"x": -1e400}]}', "manifest.json")
+
+    # 2. AUD10-M2-P2-02: bare clock-time shorthands ("am"/"pm") must NOT parse as SI length
+    for clk in (" pm", " am", " pm.", " am,"):
+        end_p, fam, _, _ = _parse_trailing_unit(clk, 0, extended_units=True)
+        assert end_p == 0 and fam == "unknown", f"Clock shorthand misparsed: {clk!r} -> {fam}"
+    end_pm, fam_pm, mult_pm, _ = _parse_trailing_unit(" pmol/L", 0, extended_units=True)
+    assert end_pm > 0 and fam_pm == "molar_conc" and abs(mult_pm - 1e-9) < 1e-18
+
+    # 3. AUD10-M2-P1-04: 0 AST violations across all of oci/swarm_pipeline
+    repo_oci = Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline"
+    rep_ast = audit_estimator_source([str(repo_oci)])
+    assert len(rep_ast.violations) == 0, f"Expected 0 AST violations, got: {rep_ast.violations}"
+
+    # 4. Direct Riesz low-penalty mod_bilin_anc balances strong modality_presence confounding
+    rng = np.random.default_rng(1107)
+    n_tr_r, n_va_r = 480, 1200
+    n_r = n_tr_r + n_va_r
+    X_noise = rng.normal(size=(n_r, 32))
+    X_mod = (rng.uniform(size=(n_r, 6)) < 0.45).astype(np.float64)
+    p_true = expit(1.4 * (X_mod[:, 0] - 0.5) - 1.2 * (X_mod[:, 1] - 0.5) + 0.9 * (X_mod[:, 2] - 0.5))
+    A_r = (rng.uniform(size=n_r) < p_true).astype(np.float64)
+    # Base propensity anchor misses the modality_presence shift (mimicking MNAR shrinkage on mod)
+    e_anc = np.full(n_r, 0.5, dtype=np.float64)
+    X_all = np.hstack([X_noise, X_mod])
+    p_slices = [("tab", 0, 32), ("mod", 32, 38)]
+    in_f = np.arange(n_tr_r, dtype=np.int64) % 3
+    al1_va, _, w1, _ = fit_calibrated_riesz_sl_arm(
+        X_all[:n_tr_r], X_all[n_tr_r:], e_anc[:n_tr_r], e_anc[n_tr_r:], A_r[:n_tr_r], in_f,
+        eta_clip=0.05, solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        canonical_keys_fn=_canonical_col_keys, include_cross_modal_interactions=True,
+        pool_slices=p_slices, use_r10_xmodal_bilin=True,
+    )
+    al0_va, _, w0, _ = fit_calibrated_riesz_sl_arm(
+        X_all[:n_tr_r], X_all[n_tr_r:], 1.0 - e_anc[:n_tr_r], 1.0 - e_anc[n_tr_r:], 1.0 - A_r[:n_tr_r], in_f,
+        eta_clip=0.05, solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        canonical_keys_fn=_canonical_col_keys, include_cross_modal_interactions=True,
+        pool_slices=p_slices, use_r10_xmodal_bilin=True,
+    )
+    # Mirror symmetry check + mod SMD reduction vs raw 1/e_anc
+    m1_va = A_r[n_tr_r:] > 0.5
+    raw_w1 = 1.0 / e_anc[n_tr_r:]
+    smd_raw = float(np.max(np.abs((raw_w1[m1_va] @ X_mod[n_tr_r:][m1_va]) / np.sum(raw_w1[m1_va]) - np.mean(X_mod[n_tr_r:], axis=0))))
+    smd_cal = float(np.max(np.abs((al1_va[m1_va] @ X_mod[n_tr_r:][m1_va]) / np.sum(al1_va[m1_va]) - np.mean(X_mod[n_tr_r:], axis=0))))
+    assert smd_cal < 0.45 * smd_raw and w1.get("riesz_cal_cross", 0.0) > 0.20, f"Expected mod_bilin_anc Riesz to slash mod SMD: raw={smd_raw:.3f} cal={smd_cal:.3f} w1={w1}"
+    assert np.all(np.isfinite(al0_va)) and w0.get("riesz_cal_cross", 0.0) >= 0.0
+
+    # 5. RMST add_gam + lowdof slots 7/8 fit/predict/save/load parity + AUD10-M2-P2-01 hidden dotfile rejection
+    n_c_rm, n_q_rm = 180, 12
+    X_rm = rng.normal(size=(n_c_rm + n_q_rm, 20))
+    # Steep non-monotonic threshold signal on X_rm[:, 0] (tests RMST add_gam + lowdof!)
+    z_nl = (np.abs(X_rm[:, 0]) > 1.05).astype(np.float64)
+    A_rm = (rng.uniform(size=n_c_rm) < expit(1.0 * (z_nl[:n_c_rm] - 0.3))).astype(np.int8)
+    rate_ev = 0.0025 * np.exp(1.6 * z_nl[:n_c_rm] - 0.4 * A_rm)
+    t_ev = rng.exponential(1.0 / rate_ev)
+    t_ce = rng.exponential(1.0 / 0.0012, size=n_c_rm)
+    H_rm = 365.0
+    t_obs = np.minimum(np.minimum(t_ev, t_ce), H_rm)
+    ev_obs = ((t_ev <= t_ce) & (t_ev < H_rm)).astype(np.int8)
+    st_rm = FactualStudy(
+        "r10_s3_rmst_gam_parity", "rmst", "tabular_only",
+        A_rm, t_obs, n_q_rm, X_rm[:n_c_rm], X_rm[n_c_rm:],
+        event_time_ctx=t_obs, event_indicator_ctx=ev_obs, rmst_horizon=H_rm,
+        manual_feature_names=tuple(f"x{j}" for j in range(20)),
+    )
+    est_rm = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=2, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu", cf_trees=20
+    )
+    p_fp = est_rm.fit_predict(st_rm, seed=0)
+    est_fit = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=2, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu", cf_trees=20
+    ).fit(st_rm, seed=0)
+    q_rm = QueryCohort.from_study(st_rm)
+    p_pr = est_fit.predict(q_rm)
+    assert float(np.max(np.abs(p_pr.mu0 - p_fp.mu0))) < 1e-5 * H_rm
+    assert float(np.max(np.abs(p_pr.mu1 - p_fp.mu1))) < 1e-5 * H_rm
+    assert float(np.max(np.abs(p_pr.cate - p_fp.cate))) < 1e-5 * H_rm
+
+    save_dir = tmp_path / "rmst_model_dir"
+    est_fit.save(save_dir, as_directory=True)
+    loaded = UnifiedCausalPipelineV35.load(save_dir)
+    p_ld = loaded.predict(q_rm)
+    assert float(np.max(np.abs(p_ld.mu0 - p_pr.mu0))) == 0.0
+    assert float(np.max(np.abs(p_ld.mu1 - p_pr.mu1))) == 0.0
+    # AUD10-M2-P2-01: hidden dotfile inside directory archive must be rejected fail-closed!
+    (save_dir / ".hidden_extra").write_text("tamper", encoding="utf-8")
+    with pytest.raises(ValueError, match="Directory member whitelist mismatch"):
+        load_fitted_state(save_dir)
 

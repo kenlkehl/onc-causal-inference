@@ -2282,9 +2282,12 @@ class PooledRMSTEvSpec:
     cox_neg_c: BreslowCoefSpec | None = None
     lgb_pos: ExactLGBHazardSpec | None = None
     lgb_neg: ExactLGBHazardSpec | None = None
+    gam_t: Additive1DRKHSPredictor | None = None
+    gam_ev: Additive1DRKHSPredictor | None = None
 
     def _build_z(self, bf: EvalBlockBundle, sent_split: Any = None) -> np.ndarray:
-        Zc = self.adapter.transform(bf.compact_matrix())
+        Xc = bf.compact_matrix()
+        Zc = self.adapter.transform(Xc)
         s_t = self.jb_t.predict_bundle(bf)[:, None]
         s_e = self.jb_ev.predict_bundle(bf)[:, None]
         parts: list[np.ndarray] = [s_t, s_e]
@@ -2294,6 +2297,10 @@ class PooledRMSTEvSpec:
             z_xb, _ = self.xmodal_spec.transform_bundle(bf, sent_split=sent_split)
             if z_xb.shape[1] > 0:
                 parts.append(z_xb)
+        if self.gam_t is not None:
+            parts.append(self.gam_t.predict_matrix(Xc)[:, None])
+        if self.gam_ev is not None:
+            parts.append(self.gam_ev.predict_matrix(Xc)[:, None])
         Z = np.hstack(parts)
         if self.z_keep_cols is not None:
             Z = Z[:, self.z_keep_cols]
@@ -2432,10 +2439,20 @@ class ExactRMSTArmPredictor:
     c_inter: BreslowCoefSpec | None = None
     lgb_spec: ExactLGBHazardSpec | None = None
     pooled_ev: PooledRMSTEvSpec | None = None
+    gam_t: Additive1DRKHSPredictor | None = None
+    gam_ev: Additive1DRKHSPredictor | None = None
+    lowdof_cols: np.ndarray | None = None
+    l0_lowdof: np.ndarray | None = None
+    c_lowdof: BreslowCoefSpec | None = None
+    l0_nph_lowdof: np.ndarray | None = None
+    c_nph_lowdof: BreslowCoefSpec | None = None
+    ipcw_gam: Additive1DRKHSPredictor | None = None
+    ipcw_gam_w: float = 0.0
     kind: str = "rmst_exact"
 
     def _build_z_ev(self, bf: EvalBlockBundle, sent_split: Any = None) -> np.ndarray:
-        Zc = self.adapter.transform(bf.compact_matrix())
+        Xc = bf.compact_matrix()
+        Zc = self.adapter.transform(Xc)
         s_t = self.jb_t.predict_bundle(bf)[:, None]
         s_e = self.jb_ev.predict_bundle(bf)[:, None]
         parts: list[np.ndarray] = [s_t, s_e]
@@ -2445,6 +2462,10 @@ class ExactRMSTArmPredictor:
             z_xb, _ = self.xmodal_spec.transform_bundle(bf, sent_split=sent_split)
             if z_xb.shape[1] > 0:
                 parts.append(z_xb)
+        if self.gam_t is not None:
+            parts.append(self.gam_t.predict_matrix(Xc)[:, None])
+        if self.gam_ev is not None:
+            parts.append(self.gam_ev.predict_matrix(Xc)[:, None])
         return np.hstack(parts)
 
     def _step_rmst_from_h(self, h_ev: np.ndarray) -> np.ndarray:
@@ -2470,15 +2491,20 @@ class ExactRMSTArmPredictor:
         if (not self.v34_exact_rmst) or (not self.mix_survival) or self.ev_mode == "km":
             H_km = np.broadcast_to(self.km[None, :], (n, K)).copy()
             if self.ev_mode == "km":
-                return self._step_rmst_from_h(H_km)
-            ws = self.ws
-            h_out = float(ws[0]) * H_km
-            if len(ws) > 1 and float(ws[1]) > 1e-6 and self.l0_ph is not None and self.c_ph is not None:
-                Z_ph = Z_ev[:, self.ph_cols] if self.ph_cols is not None else Z_ev
-                h_out = h_out + float(ws[1]) * _pred_breslow_h_eval(Z_ph, self.ev_grid, self.l0_ph, self.c_ph, False)
-            if len(ws) > 2 and float(ws[2]) > 1e-6 and self.l0_nph is not None and self.c_nph is not None:
-                h_out = h_out + float(ws[2]) * _pred_breslow_h_eval(Z_ev, self.ev_grid, self.l0_nph, self.c_nph, True)
-            return self._step_rmst_from_h(np.clip(h_out, 0.0, 1.0 - 1e-6))
+                rmst_out = self._step_rmst_from_h(H_km)
+            else:
+                ws = self.ws
+                h_out = float(ws[0]) * H_km
+                if len(ws) > 1 and float(ws[1]) > 1e-6 and self.l0_ph is not None and self.c_ph is not None:
+                    Z_ph = Z_ev[:, self.ph_cols] if self.ph_cols is not None else Z_ev
+                    h_out = h_out + float(ws[1]) * _pred_breslow_h_eval(Z_ph, self.ev_grid, self.l0_ph, self.c_ph, False)
+                if len(ws) > 2 and float(ws[2]) > 1e-6 and self.l0_nph is not None and self.c_nph is not None:
+                    h_out = h_out + float(ws[2]) * _pred_breslow_h_eval(Z_ev, self.ev_grid, self.l0_nph, self.c_nph, True)
+                rmst_out = self._step_rmst_from_h(np.clip(h_out, 0.0, 1.0 - 1e-6))
+            if self.ipcw_gam is not None and self.ipcw_gam_w > 1e-8:
+                mu_g = np.clip(self.ipcw_gam.predict_matrix(bf.compact_matrix()), 1e-6, 1.0 - 1e-6)
+                rmst_out = np.clip((1.0 - self.ipcw_gam_w) * rmst_out + self.ipcw_gam_w * mu_g, 1e-6, 1.0 - 1e-6)
+            return rmst_out
 
         # Exact V3.4+ linear-mixture component-law RMST(x) (matches _eval_ev_mix_survival_and_m)
         ws = self.ws
@@ -2520,6 +2546,32 @@ class ExactRMSTArmPredictor:
                 Zi = self.inter_spec.apply(Z_ev)
                 h_in = _pred_breslow_h_eval(Zi, self.ev_grid, self.l0_inter, self.c_inter, False)
                 S_step_all[:, 1:] += w4 * np.cumprod(1.0 - h_in, axis=1)
+        if (
+            len(ws) > 7
+            and float(ws[7]) > 1e-6
+            and self.lowdof_cols is not None
+            and self.l0_lowdof is not None
+            and self.c_lowdof is not None
+        ):
+            w7 = float(ws[7])
+            w_step += w7
+            S_step_all[:, 0] += w7
+            if K > 0:
+                h_ld = _pred_breslow_h_eval(Z_ev[:, self.lowdof_cols], self.ev_grid, self.l0_lowdof, self.c_lowdof, False)
+                S_step_all[:, 1:] += w7 * np.cumprod(1.0 - h_ld, axis=1)
+        if (
+            len(ws) > 8
+            and float(ws[8]) > 1e-6
+            and self.lowdof_cols is not None
+            and self.l0_nph_lowdof is not None
+            and self.c_nph_lowdof is not None
+        ):
+            w8 = float(ws[8])
+            w_step += w8
+            S_step_all[:, 0] += w8
+            if K > 0:
+                h_ldn = _pred_breslow_h_eval(Z_ev[:, self.lowdof_cols], self.ev_grid, self.l0_nph_lowdof, self.c_nph_lowdof, True)
+                S_step_all[:, 1:] += w8 * np.cumprod(1.0 - h_ldn, axis=1)
 
         if w_step > 0.0:
             if K == 0:
@@ -2539,7 +2591,11 @@ class ExactRMSTArmPredictor:
             if float(ws[6]) > 1e-6 and pl_r is not None:
                 rmst_mix += float(ws[6]) * pl_r
 
-        return np.clip(rmst_mix, 1e-6, 1.0 - 1e-6)
+        rmst_out = np.clip(rmst_mix, 1e-6, 1.0 - 1e-6)
+        if self.ipcw_gam is not None and self.ipcw_gam_w > 1e-8:
+            mu_g = np.clip(self.ipcw_gam.predict_matrix(bf.compact_matrix()), 1e-6, 1.0 - 1e-6)
+            rmst_out = np.clip((1.0 - self.ipcw_gam_w) * rmst_out + self.ipcw_gam_w * mu_g, 1e-6, 1.0 - 1e-6)
+        return rmst_out
 
 
 # ---------------------------------------------------------------------------
@@ -3498,6 +3554,9 @@ def _eval_candidate_model(
             return model.predict_matrix(Xc)
         return model.predict_matrix(Xc_w)
     if k == "additive_1d_rkhs":
+        src = getattr(model, "_input_mat", "xc")
+        if src == "xc_nl_xb" and Xc_nl_xb is not None:
+            return model.predict_matrix(Xc_nl_xb)
         return model.predict_matrix(Xc)
     if k == "mr_huber":
         return model.predict(bf, Xt)
@@ -3997,6 +4056,10 @@ def predict_from_fitted_state(
         xm = getattr(rm, "xmodal_spec", None)
         if xm is not None and getattr(xm, "sent_pool_spec", None) is not None:
             return True
+        pev = getattr(rm, "pooled_ev", None)
+        pxm = getattr(pev, "xmodal_spec", None) if pev is not None else None
+        if pxm is not None and getattr(pxm, "sent_pool_spec", None) is not None:
+            return True
         return False
 
     sent_split = None
@@ -4009,6 +4072,7 @@ def predict_from_fitted_state(
         or _stack_needs_sent(f.mid_het_stack)
         or _rmst_needs_sent(f.rmst_arm0)
         or _rmst_needs_sent(f.rmst_arm1)
+        or (f.prop_xmodal_spec is not None and f.prop_xmodal_spec.sent_pool_spec is not None)
         or (f.pooled_s_sent_set_spec is not None)
         or bool(f.arm0_pool_models)
         or bool(f.arm1_pool_models)

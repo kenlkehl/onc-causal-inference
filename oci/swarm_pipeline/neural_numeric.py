@@ -434,6 +434,9 @@ def _parse_trailing_unit_si_compositional(tail: str) -> tuple[int, str, float, s
         if fam == "equiv":
             return m.end(), "equiv", float(p_num * 1e3), "mEq"
         if fam == "length":
+            # Exclude bare clock-time shorthands ("am"/"pm", e.g. "at 3 pm" != 3 picometers)
+            if pfx in ("a", "p") and base == "m":
+                continue
             if pfx == "" and base == "m":
                 return m.end(), "length", 100.0, "cm"
             return m.end(), "length", float(p_num * 100.0), "cm"
