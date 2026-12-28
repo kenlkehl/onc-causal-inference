@@ -33,6 +33,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy import stats as sp_stats
+from scipy.optimize import minimize as sp_minimize
+from scipy.special import expit as sp_expit
 
 from .round3_components import km_censor_survival_at
 from .schema import FactualStudy
@@ -734,6 +736,479 @@ def compute_weighted_smd_sandwich_stats(
     )
 
 
+def _swap_sym_folds_diag(a_int: np.ndarray, n_folds: int, seed: int) -> np.ndarray:
+    """Exact treatment-swap-symmetric stratified K-fold split for diagnostic inner CV."""
+    a = np.asarray(a_int, dtype=np.int64).reshape(-1)
+    n = int(a.size)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    n0 = int(np.sum(a == 0))
+    n1 = int(np.sum(a == 1))
+    if int(n_folds) <= 1 or min(n0, n1) < 2 or n < 2:
+        return np.zeros(n, dtype=np.int64)
+    k_eff = max(2, min(int(n_folds), min(n0, n1)))
+    perm = np.random.default_rng(int(seed)).permutation(n)
+    folds = np.zeros(n, dtype=np.int64)
+    p0 = perm[a[perm] == 0]
+    p1 = perm[a[perm] == 1]
+    folds[p0] = np.arange(len(p0), dtype=np.int64) % k_eff
+    folds[p1] = np.arange(len(p1), dtype=np.int64) % k_eff
+    return folds
+
+
+def _fit_swap_sym_l2_logistic_diag(
+    Z_tr: np.ndarray,
+    a_tr: np.ndarray,
+    Z_va: np.ndarray,
+    *,
+    lam: float = 2.0,
+) -> np.ndarray:
+    """Strictly swap-symmetrized L2-penalized logistic regression for diagnostic e_conf_oof."""
+    n_va = int(Z_va.shape[0])
+    p_bar = float(np.clip(np.mean(a_tr), 1e-4, 1.0 - 1e-4))
+    if Z_tr.shape[1] == 0 or len(a_tr) < 4 or float(np.std(a_tr)) < 1e-12:
+        return np.full(n_va, p_bar, dtype=np.float64)
+    lam_f = max(float(lam), 1e-6)
+
+    def _fit_one(y_bin: np.ndarray) -> np.ndarray:
+        pb = float(np.clip(np.mean(y_bin), 1e-4, 1.0 - 1e-4))
+        b0 = np.zeros(Z_tr.shape[1] + 1, dtype=np.float64)
+        b0[0] = math.log(pb / (1.0 - pb))
+
+        def _obj(b: np.ndarray) -> tuple[float, np.ndarray]:
+            eta = np.clip(Z_tr @ b[1:] + b[0], -30.0, 30.0)
+            p = sp_expit(eta)
+            val = float(np.sum(np.logaddexp(0.0, eta) - y_bin * eta)) + 0.5 * lam_f * float(np.dot(b[1:], b[1:]))
+            res = p - y_bin
+            grad = np.zeros_like(b)
+            grad[0] = float(np.sum(res))
+            grad[1:] = Z_tr.T @ res + lam_f * b[1:]
+            return val, grad
+
+        res_opt = sp_minimize(_obj, b0, method="L-BFGS-B", jac=True, options={"maxiter": 200, "ftol": 1e-10})
+        coef = res_opt.x if (res_opt.x is not None and np.all(np.isfinite(res_opt.x))) else b0
+        return sp_expit(np.clip(Z_va @ coef[1:] + coef[0], -30.0, 30.0))
+
+    y_pos = np.asarray(a_tr, dtype=np.float64)
+    p1 = _fit_one(y_pos)
+    p0 = _fit_one(1.0 - y_pos)
+    return np.clip(0.5 * (p1 + (1.0 - p0)), 1e-4, 1.0 - 1e-4)
+
+
+def _fit_ridge_svd_pred(
+    Z_tr: np.ndarray,
+    y_tr: np.ndarray,
+    Z_evals: Sequence[np.ndarray],
+    *,
+    lam_grid: tuple[float, ...] = (0.2, 2.0, 20.0),
+) -> tuple[list[np.ndarray], float]:
+    """O(p)-invariant GCV-selected ridge predictor via thin SVD (strictly training-only)."""
+    n_tr, p = Z_tr.shape
+    if n_tr < 6 or p == 0 or float(np.std(y_tr)) < 1e-12:
+        return [np.zeros(int(Ze.shape[0]), dtype=np.float64) for Ze in Z_evals], 0.0
+    y_mu = float(np.mean(y_tr))
+    yc = y_tr - y_mu
+    U, s, Vt = np.linalg.svd(Z_tr, full_matrices=False)
+    s_max = float(s[0]) if s.size > 0 else 0.0
+    if not math.isfinite(s_max) or s_max <= 1e-12:
+        return [np.zeros(int(Ze.shape[0]), dtype=np.float64) for Ze in Z_evals], 0.0
+    keep = s > float(max(n_tr, p)) * float(np.finfo(np.float64).eps) * s_max
+    if not np.any(keep):
+        return [np.zeros(int(Ze.shape[0]), dtype=np.float64) for Ze in Z_evals], 0.0
+    U_k = U[:, keep]
+    s_k = s[keep]
+    Vt_k = Vt[keep, :]
+    s2 = s_k * s_k
+    uty = U_k.T @ yc
+    ss_tot = float(np.dot(yc, yc))
+    scale_lam = float(max(p, 1)) / float(max(n_tr, 1))
+
+    best_gcv = float("inf")
+    best_lam = float(lam_grid[-1]) * max(scale_lam, 1.0)
+    best_r2 = 0.0
+    for mult in lam_grid:
+        lam = max(float(mult) * max(scale_lam, 1.0), 1e-4)
+        filt = s2 / (s2 + lam)
+        yhat_c = U_k @ (filt * uty)
+        res = yc - yhat_c
+        rss = float(np.dot(res, res))
+        dof = float(np.sum(filt)) + 1.0
+        denom = max(1.0 - dof / float(n_tr), 0.10)
+        gcv = (rss / float(n_tr)) / (denom * denom)
+        r2_gcv = 1.0 - gcv / max(ss_tot / float(n_tr), 1e-12)
+        if gcv < best_gcv:
+            best_gcv = gcv
+            best_lam = lam
+            best_r2 = r2_gcv
+
+    w_coef = Vt_k.T @ ((s_k / (s2 + best_lam)) * uty)
+    preds = [Ze @ w_coef + y_mu for Ze in Z_evals]
+    return preds, float(best_r2)
+
+
+def compute_fold_local_confounder_screened_propensity(
+    *,
+    a_int: np.ndarray,
+    y_raw: np.ndarray | None,
+    folds: np.ndarray,
+    X_ctx: np.ndarray | None = None,
+    fold_X_by_k: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    outcome_type: str = "continuous",
+    t_norm_ctx: np.ndarray | None = None,
+    ev_ctx: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Diagnostic-only strictly D_{-k}-local confounder-screened propensity for Gate I3 (T2a).
+
+    CRITICAL ANTI-LEAKAGE FIREWALL:
+      - Used EXCLUSIVELY inside Gate I3 (evaluate_postfit_ate_feasibility) to distinguish
+        pure instruments (X_I _|_ Y(a) | X_C, X_P) from true confounders causing ESS collapse.
+      - NEVER passed to TMLE, AIPW, Direct Riesz, Gate I4, or Stratified Bounds!
+      - Strictly fold-local (every imputation, scale, outcome screen, ridge index, and
+        swap-symmetrized logistic fit runs strictly inside D_{-k}; ZERO D_k contact!).
+      - Exact treatment-swap (A <-> 1-A), column-permutation, affine-Y (c > 0 & c < 0),
+        and RMST horizon-scale invariance.
+    """
+    a_arr = np.asarray(a_int, dtype=np.int64).reshape(-1)
+    f_arr = np.asarray(folds, dtype=np.int64).reshape(-1)
+    n = int(a_arr.size)
+    p_glob = float(np.clip(np.mean(a_arr), 1e-4, 1.0 - 1e-4)) if n > 0 else 0.5
+    e_conf_oof = np.full(n, p_glob, dtype=np.float64)
+    n_selected_by_fold: list[int] = []
+    used_ridge_by_fold: list[bool] = []
+
+    if n < 8 or f_arr.size != n:
+        return {
+            "e_conf_oof": e_conf_oof,
+            "n_selected_by_fold": n_selected_by_fold,
+            "used_ridge_by_fold": used_ridge_by_fold,
+        }
+
+    y_all = np.asarray(y_raw, dtype=np.float64).reshape(-1) if y_raw is not None else None
+    t_all = np.asarray(t_norm_ctx, dtype=np.float64).reshape(-1) if t_norm_ctx is not None else None
+    ev_all = np.asarray(ev_ctx, dtype=np.int8).reshape(-1) if ev_ctx is not None else None
+
+    for kf in np.unique(f_arr):
+        ki = int(kf)
+        tr = np.flatnonzero(f_arr != kf)
+        va = np.flatnonzero(f_arr == kf)
+        if tr.size < 8 or va.size == 0:
+            continue
+        a_tr = a_arr[tr]
+        p_tr_bar = float(np.clip(np.mean(a_tr), 1e-4, 1.0 - 1e-4))
+        if int(np.sum(a_tr == 0)) < 3 or int(np.sum(a_tr == 1)) < 3:
+            e_conf_oof[va] = p_tr_bar
+            n_selected_by_fold.append(0)
+            used_ridge_by_fold.append(False)
+            continue
+
+        if fold_X_by_k is not None and ki in fold_X_by_k:
+            X_tr_raw = np.asarray(fold_X_by_k[ki][0], dtype=np.float64)
+            X_va_raw = np.asarray(fold_X_by_k[ki][1], dtype=np.float64)
+        elif X_ctx is not None:
+            X_full = np.asarray(X_ctx, dtype=np.float64)
+            X_tr_raw = X_full[tr]
+            X_va_raw = X_full[va]
+        else:
+            e_conf_oof[va] = p_tr_bar
+            n_selected_by_fold.append(0)
+            used_ridge_by_fold.append(False)
+            continue
+
+        if X_tr_raw.ndim != 2 or X_va_raw.ndim != 2 or X_tr_raw.shape[1] == 0 or X_tr_raw.shape[1] != X_va_raw.shape[1]:
+            e_conf_oof[va] = p_tr_bar
+            n_selected_by_fold.append(0)
+            used_ridge_by_fold.append(False)
+            continue
+
+        # 1. Strictly D_{-k}-local standardization + canonical column sorting (col_perm invariant!)
+        n_tr = int(X_tr_raw.shape[0])
+        n_va = int(X_va_raw.shape[0])
+        tr_cols: list[np.ndarray] = []
+        va_cols: list[np.ndarray] = []
+        col_keys: list[bytes] = []
+        for j in range(X_tr_raw.shape[1]):
+            c_tr = X_tr_raw[:, j]
+            fin_tr = np.isfinite(c_tr)
+            if int(np.sum(fin_tr)) < 4:
+                continue
+            med_j = float(np.median(np.sort(c_tr[fin_tr])))
+            x_tr_i = np.where(fin_tr, c_tr, med_j)
+            max_a = float(np.max(np.abs(x_tr_i)))
+            if (not math.isfinite(max_a)) or max_a <= 0.0:
+                continue
+            x_tr_s = x_tr_i / max_a
+            mu_s = float(np.mean(x_tr_s))
+            xc_s = x_tr_s - mu_s
+            sd_s = math.sqrt(float(np.mean(xc_s * xc_s)))
+            if (not math.isfinite(sd_s)) or sd_s <= 1e-12:
+                continue
+            z_tr_j = np.clip(xc_s / sd_s, -8.0, 8.0)
+            c_va = X_va_raw[:, j]
+            x_va_i = np.where(np.isfinite(c_va), c_va, med_j)
+            z_va_j = np.clip(((x_va_i / max_a) - mu_s) / sd_s, -8.0, 8.0)
+            tr_cols.append(z_tr_j)
+            va_cols.append(z_va_j)
+            b_pos = np.round(z_tr_j, 9).tobytes()
+            b_neg = np.round(-z_tr_j, 9).tobytes()
+            col_keys.append(b_pos if b_pos <= b_neg else b_neg)
+
+        if not tr_cols:
+            e_conf_oof[va] = p_tr_bar
+            n_selected_by_fold.append(0)
+            used_ridge_by_fold.append(False)
+            continue
+
+        ord_cols = sorted(range(len(tr_cols)), key=lambda idx: col_keys[idx])
+        Z_tr = np.column_stack([tr_cols[idx] for idx in ord_cols])
+        Z_va = np.column_stack([va_cols[idx] for idx in ord_cols])
+        p_dim = int(Z_tr.shape[1])
+
+        # 2. Fold-local arm-centered outcome surrogate (binary, continuous, or RMST Buckley-James)
+        y_tr_surr = _arm_centered_outcome_vector(
+            a_tr,
+            y_all[tr] if y_all is not None else None,
+            outcome_type=outcome_type,
+            t_norm_ctx=t_all[tr] if t_all is not None else None,
+            ev_ctx=ev_all[tr] if ev_all is not None else None,
+        )
+        if y_tr_surr is None:
+            e_conf_oof[va] = p_tr_bar
+            n_selected_by_fold.append(0)
+            used_ridge_by_fold.append(False)
+            continue
+
+        # 3. Part A: Swap-symmetric within-arm linear + quadratic outcome relevance with BH-FDR (q=0.05)
+        m0_tr = a_tr == 0
+        m1_tr = a_tr == 1
+
+        def _col_chi2_pvals(X_sub: np.ndarray, y_sub: np.ndarray) -> np.ndarray:
+            ns = int(X_sub.shape[0])
+            if ns < 6 or float(np.std(y_sub)) < 1e-12:
+                return np.ones(X_sub.shape[1], dtype=np.float64)
+            yc = y_sub - float(np.mean(y_sub))
+            yn = math.sqrt(float(np.dot(yc, yc)))
+            if yn <= 1e-12:
+                return np.ones(X_sub.shape[1], dtype=np.float64)
+            yu = yc / yn
+            # Linear correlation chi2 (1 DOF)
+            xc = X_sub - np.mean(X_sub, axis=0, keepdims=True)
+            xn = np.sqrt(np.sum(xc * xc, axis=0))
+            r_lin = np.where(xn > 1e-12, (xc.T @ yu) / np.maximum(xn, 1e-12), 0.0)
+            chi2_lin = float(ns) * np.minimum(r_lin * r_lin, 0.999999)
+            p_lin = sp_stats.chi2.sf(chi2_lin, df=1)
+            # Quadratic correlation chi2 (1 DOF, detects symmetric U-shaped/threshold confounders)
+            x2 = xc * xc
+            x2c = x2 - np.mean(x2, axis=0, keepdims=True)
+            x2n = np.sqrt(np.sum(x2c * x2c, axis=0))
+            r_q = np.where(x2n > 1e-12, (x2c.T @ yu) / np.maximum(x2n, 1e-12), 0.0)
+            chi2_q = float(ns) * np.minimum(r_q * r_q, 0.999999)
+            p_q = sp_stats.chi2.sf(chi2_q, df=1)
+            return np.minimum(1.0, 2.0 * np.minimum(p_lin, p_q))
+
+        p_pool = _col_chi2_pvals(Z_tr, y_tr_surr)
+        p_a0 = _col_chi2_pvals(Z_tr[m0_tr], y_tr_surr[m0_tr])
+        p_a1 = _col_chi2_pvals(Z_tr[m1_tr], y_tr_surr[m1_tr])
+        # Exact swap-symmetric per-column combined p-value (Bonferroni across 3 channels)
+        p_col = np.minimum(1.0, 3.0 * np.minimum(p_pool, np.minimum(p_a0, p_a1)))
+
+        # BH-FDR at q=0.05 (capped at p <= 0.01) so pure IVs stay excluded while true confounders enter!
+        ord_p = np.argsort(p_col, kind="mergesort")
+        p_sorted = p_col[ord_p]
+        bh_thresh = 0.05 * np.arange(1, p_dim + 1, dtype=np.float64) / float(p_dim)
+        bh_pass = np.flatnonzero((p_sorted <= bh_thresh) & (p_sorted <= 0.01))
+        d_cap = min(p_dim, max(8, n_tr // 4))
+        sel_idx: list[int] = []
+        if bh_pass.size > 0:
+            k_bh = int(bh_pass[-1]) + 1
+            p_cut = float(p_sorted[k_bh - 1])
+            cand_sel = [j for j in range(p_dim) if float(p_col[j]) <= p_cut + 1e-12]
+            cand_sel.sort(key=lambda j: (round(float(p_col[j]), 10), col_keys[ord_cols[j]]))
+            sel_idx = cand_sel[:d_cap]
+
+        feat_tr_parts: list[np.ndarray] = []
+        feat_va_parts: list[np.ndarray] = []
+        if sel_idx:
+            feat_tr_parts.append(Z_tr[:, sel_idx])
+            feat_va_parts.append(Z_va[:, sel_idx])
+
+        # Part A2: Fast Bonferroni-gated 2-way outcome interaction rescue on top-16 columns
+        # (catches zero-marginal 2-way confounded ESS collapse while staying silent on pure IVs!)
+        n_pair_base = min(p_dim, 16)
+        if n_pair_base >= 2:
+            # Select top-16 by marginal variance / outcome score canonically
+            base_ord = sorted(range(p_dim), key=lambda j: (round(float(p_col[j]), 9), col_keys[ord_cols[j]]))[:n_pair_base]
+            n_pairs = (n_pair_base * (n_pair_base - 1)) // 2
+            p_pair_thr = 0.05 / float(max(n_pairs, 1))
+            y_u_tr = y_tr_surr / max(math.sqrt(float(np.dot(y_tr_surr, y_tr_surr))), 1e-12)
+            pair_hits: list[tuple[float, bytes, np.ndarray, np.ndarray]] = []
+            for ii in range(n_pair_base):
+                ji = base_ord[ii]
+                for jj in range(ii + 1, n_pair_base):
+                    jk = base_ord[jj]
+                    prod_tr = Z_tr[:, ji] * Z_tr[:, jk]
+                    pm = float(np.mean(prod_tr))
+                    pc = prod_tr - pm
+                    ps = math.sqrt(float(np.mean(pc * pc)))
+                    if ps <= 1e-12:
+                        continue
+                    r_p = float(np.dot(pc, y_u_tr)) / (math.sqrt(float(n_tr)) * ps)
+                    chi2_p = float(n_tr) * min(r_p * r_p, 0.999999)
+                    pv_p = float(sp_stats.chi2.sf(chi2_p, df=1))
+                    if pv_p <= p_pair_thr:
+                        z_p_tr = np.clip(pc / ps, -8.0, 8.0)
+                        z_p_va = np.clip((Z_va[:, ji] * Z_va[:, jk] - pm) / ps, -8.0, 8.0)
+                        pair_hits.append((round(pv_p, 12), col_keys[ord_cols[ji]] + col_keys[ord_cols[jk]], z_p_tr, z_p_va))
+            if pair_hits:
+                pair_hits.sort(key=lambda t_it: (t_it[0], t_it[1]))
+                for _, _, ptr, pva in pair_hits[:4]:
+                    feat_tr_parts.append(ptr[:, None])
+                    feat_va_parts.append(pva[:, None])
+
+        # Part B: O(p)-invariant inner-OOF prognostic ridge indices (recovers rotated dense confounders!)
+        in_f = _swap_sym_folds_diag(a_tr, 3, seed=20261011 + ki)
+        m_pool_tr = np.zeros(n_tr, dtype=np.float64)
+        m_a0_tr = np.zeros(n_tr, dtype=np.float64)
+        m_a1_tr = np.zeros(n_tr, dtype=np.float64)
+        for ik in np.unique(in_f):
+            itr_i = np.flatnonzero(in_f != ik)
+            iva_i = np.flatnonzero(in_f == ik)
+            if itr_i.size < 6 or iva_i.size == 0:
+                continue
+            pr_p, _ = _fit_ridge_svd_pred(Z_tr[itr_i], y_tr_surr[itr_i], [Z_tr[iva_i]])
+            m_pool_tr[iva_i] = pr_p[0]
+            itr_0 = itr_i[a_tr[itr_i] == 0]
+            itr_1 = itr_i[a_tr[itr_i] == 1]
+            if itr_0.size >= 6:
+                pr_0, _ = _fit_ridge_svd_pred(Z_tr[itr_0], y_tr_surr[itr_0], [Z_tr[iva_i]])
+                m_a0_tr[iva_i] = pr_0[0]
+            if itr_1.size >= 6:
+                pr_1, _ = _fit_ridge_svd_pred(Z_tr[itr_1], y_tr_surr[itr_1], [Z_tr[iva_i]])
+                m_a1_tr[iva_i] = pr_1[0]
+
+        ss_y = float(np.dot(y_tr_surr, y_tr_surr))
+        r2_pool_in = 1.0 - float(np.dot(y_tr_surr - m_pool_tr, y_tr_surr - m_pool_tr)) / max(ss_y, 1e-12)
+        r2_0_in = (
+            1.0
+            - float(np.dot(y_tr_surr[m0_tr] - m_a0_tr[m0_tr], y_tr_surr[m0_tr] - m_a0_tr[m0_tr]))
+            / max(float(np.dot(y_tr_surr[m0_tr], y_tr_surr[m0_tr])), 1e-12)
+            if int(np.sum(m0_tr)) >= 6
+            else 0.0
+        )
+        r2_1_in = (
+            1.0
+            - float(np.dot(y_tr_surr[m1_tr] - m_a1_tr[m1_tr], y_tr_surr[m1_tr] - m_a1_tr[m1_tr]))
+            / max(float(np.dot(y_tr_surr[m1_tr], y_tr_surr[m1_tr])), 1e-12)
+            if int(np.sum(m1_tr)) >= 6
+            else 0.0
+        )
+        used_ridge_k = False
+        if max(r2_pool_in, r2_0_in, r2_1_in) > 0.02:
+            used_ridge_k = True
+            # Refit strictly on D_{-k} to transform Z_va (while keeping inner-OOF m_*_tr for Z_tr!)
+            [m_pool_va], _ = _fit_ridge_svd_pred(Z_tr, y_tr_surr, [Z_va])
+            [m_a0_va], _ = _fit_ridge_svd_pred(Z_tr[m0_tr], y_tr_surr[m0_tr], [Z_va])
+            [m_a1_va], _ = _fit_ridge_svd_pred(Z_tr[m1_tr], y_tr_surr[m1_tr], [Z_va])
+            # Swap-symmetrized orthogonal combinations: avg (invariant) & diff (sign-flips)
+            m_avg_tr = 0.5 * (m_a0_tr + m_a1_tr)
+            m_avg_va = 0.5 * (m_a0_va + m_a1_va)
+            m_dif_tr = 0.5 * (m_a1_tr - m_a0_tr)
+            m_dif_va = 0.5 * (m_a1_va - m_a0_va)
+            for v_tr, v_va in ((m_pool_tr, m_pool_va), (m_avg_tr, m_avg_va), (m_dif_tr, m_dif_va)):
+                vm = float(np.mean(v_tr))
+                vs = float(np.std(v_tr - vm, ddof=0))
+                if math.isfinite(vs) and vs > 1e-12:
+                    feat_tr_parts.append(np.clip((v_tr - vm) / vs, -8.0, 8.0)[:, None])
+                    feat_va_parts.append(np.clip((v_va - vm) / vs, -8.0, 8.0)[:, None])
+
+        n_selected_by_fold.append(len(sel_idx))
+        used_ridge_by_fold.append(used_ridge_k)
+
+        if not feat_tr_parts:
+            e_conf_oof[va] = p_tr_bar
+            continue
+
+        Z_y_tr = np.hstack(feat_tr_parts)
+        Z_y_va = np.hstack(feat_va_parts)
+
+        # 4. Inner 3-fold log-loss CV over lambda in {0.5, 2.0, 10.0, 50.0} (strictly inside D_{-k})
+        lam_cands = (0.5, 2.0, 10.0, 50.0)
+        best_lam = 2.0
+        best_ll = float("inf")
+        a_tr_f = a_tr.astype(np.float64)
+        uniq_in = np.unique(in_f)
+        if uniq_in.size >= 2:
+            for lam_c in lam_cands:
+                p_cv = np.full(n_tr, p_tr_bar, dtype=np.float64)
+                for ik in uniq_in:
+                    itr_i = np.flatnonzero(in_f != ik)
+                    iva_i = np.flatnonzero(in_f == ik)
+                    if itr_i.size >= 4 and iva_i.size > 0:
+                        p_cv[iva_i] = _fit_swap_sym_l2_logistic_diag(
+                            Z_y_tr[itr_i], a_tr[itr_i], Z_y_tr[iva_i], lam=lam_c
+                        )
+                ll_c = -float(np.mean(a_tr_f * np.log(p_cv) + (1.0 - a_tr_f) * np.log1p(-p_cv)))
+                if ll_c < best_ll:
+                    best_ll = ll_c
+                    best_lam = lam_c
+
+        e_conf_oof[va] = _fit_swap_sym_l2_logistic_diag(Z_y_tr, a_tr, Z_y_va, lam=best_lam)
+
+    return {
+        "e_conf_oof": e_conf_oof,
+        "n_selected_by_fold": n_selected_by_fold,
+        "used_ridge_by_fold": used_ridge_by_fold,
+    }
+
+
+def _propensity_outcome_coupling_z(
+    e_oof_raw: np.ndarray,
+    a_int: np.ndarray,
+    y_raw: np.ndarray | None,
+    *,
+    outcome_type: str = "continuous",
+    t_norm_ctx: np.ndarray | None = None,
+    ev_ctx: np.ndarray | None = None,
+) -> float:
+    """HC1 sandwich coupling z-statistic between OOF propensity logit and outcome surrogate (T2a).
+
+    Strictly treatment-swap invariant (A <-> 1-A), affine-Y invariant (c > 0 & c < 0),
+    and RMST horizon-scale invariant.
+    """
+    v_y = _arm_centered_outcome_vector(
+        a_int, y_raw, outcome_type=outcome_type, t_norm_ctx=t_norm_ctx, ev_ctx=ev_ctx
+    )
+    if v_y is None:
+        return 0.0
+    er = np.clip(np.asarray(e_oof_raw, dtype=np.float64).reshape(-1), 1e-4, 1.0 - 1e-4)
+    if er.size != v_y.size:
+        return 0.0
+    eta = np.log(er / (1.0 - er))
+    z_vals: list[float] = []
+    eta_arm_c = np.zeros_like(eta)
+    for arm_v in (0, 1):
+        ma = a_int == arm_v
+        na = int(np.sum(ma))
+        if na < 6:
+            continue
+        et_a = eta[ma] - float(np.mean(eta[ma]))
+        eta_arm_c[ma] = et_a
+        y_a = v_y[ma]
+        u_a = et_a * y_a
+        u_bar = float(np.mean(u_a))
+        var_u = float(np.sum((u_a - u_bar) ** 2)) / float(na * (na - 1))
+        if var_u > 1e-24:
+            z_vals.append(abs(u_bar) / math.sqrt(var_u))
+    # Also compute pooled within-arm covariance z-stat (exact swap-symmetric)
+    n_tot = int(eta.size)
+    if n_tot >= 12:
+        u_p = eta_arm_c * v_y
+        u_p_bar = float(np.mean(u_p))
+        var_p = float(np.sum((u_p - u_p_bar) ** 2)) / float(n_tot * (n_tot - 1))
+        if var_p > 1e-24:
+            z_vals.append(abs(u_p_bar) / math.sqrt(var_p))
+    return float(max(z_vals)) if z_vals else 0.0
+
+
 @dataclass(frozen=True)
 class PostfitATEFeasibilityResult:
     ate_abstained: bool
@@ -763,6 +1238,9 @@ def evaluate_postfit_ate_feasibility(
     g_at_t_oof: np.ndarray | None = None,
     X_bal_ctx: np.ndarray | None = None,
     solver_failed: bool = False,
+    e_conf_oof: np.ndarray | None = None,
+    y_raw: np.ndarray | None = None,
+    use_r10_iv_gate_i3: bool = False,
 ) -> PostfitATEFeasibilityResult:
     """Evaluate Gates I2 (hostile data shape) and I3 (collapsed Kish ESS, M1e P1-D02/P1-D05)."""
     n = int(len(a_int))
@@ -932,8 +1410,95 @@ def evaluate_postfit_ate_feasibility(
         elif ess_r_a < 0.18 and _weighted_smd_exceeds(0.50) and rbf_mmd2_z > 5.0:
             ess_collapsed = True
     if ess_collapsed:
-        reasons.append("collapsed_ess_infeasible")
+        # Round 10 T2a: Diagnostic-only confounder-screened pure-IV exemption inside Gate I3 ONLY.
+        # Pure instruments (X_I _|_ Y(a) | X_C, X_P) collapse unscreened IPW ESS without breaking
+        # identification; require confounding corroboration before abstaining on Gate I3.
+        ess_conf_0: float | None = None
+        ess_conf_1: float | None = None
+        z_prop_y_val: float | None = None
+        pure_iv_exempted = False
+        if use_r10_iv_gate_i3 and e_conf_oof is not None and np.all(np.isfinite(e_conf_oof)):
+            ec_raw = np.clip(np.asarray(e_conf_oof, dtype=np.float64).reshape(-1), 1e-4, 1.0 - 1e-4)
+            ec_c = np.clip(ec_raw, max(eta_clip, 1e-4), 1.0 - max(eta_clip, 1e-4))
+            wc0 = 1.0 / np.clip(1.0 - ec_c, 1e-4, 1.0)
+            wc1 = 1.0 / np.clip(ec_c, 1e-4, 1.0)
+            ess_c0, ess_c_r0, _ = _within_arm_ess_and_leverage(wc0[m0])
+            ess_c1, ess_c_r1, _ = _within_arm_ess_and_leverage(wc1[m1])
+            ess_c_loo0, ess_c_loo_r0 = _leave_top1_out_ess(1.0 / np.maximum(1.0 - ec_raw[m0], 1e-4))
+            ess_c_loo1, ess_c_loo_r1 = _leave_top1_out_ess(1.0 / np.maximum(ec_raw[m1], 1e-4))
+            ess_c_rmst0: float | None = None
+            ess_c_rmst1: float | None = None
+            if (
+                outcome_type == "rmst"
+                and t_norm_ctx is not None
+                and ev_ctx is not None
+                and g_at_t_oof is not None
+                and np.all(np.isfinite(g_at_t_oof))
+            ):
+                t_c_r = np.clip(np.asarray(t_norm_ctx, dtype=np.float64), 0.0, 1.0)
+                ev_r = np.asarray(ev_ctx, dtype=np.int8)
+                res_r = (ev_r == 1) | (t_c_r >= 1.0 - 1e-12)
+                gs_r = np.maximum(np.asarray(g_at_t_oof, dtype=np.float64), 0.05)
+                ess_c_rmst0 = (
+                    _within_arm_ess_and_leverage(wc0[m0 & res_r] / gs_r[m0 & res_r])[0]
+                    if np.any(m0 & res_r)
+                    else 0.0
+                )
+                ess_c_rmst1 = (
+                    _within_arm_ess_and_leverage(wc1[m1 & res_r] / gs_r[m1 & res_r])[0]
+                    if np.any(m1 & res_r)
+                    else 0.0
+                )
+            clip_rate_conf = float(np.mean((ec_raw < eta_clip) | (ec_raw > 1.0 - eta_clip)))
+            ess_conf_collapsed = False
+            for ec_a, ec_r_a, ec_rl_a, ec_rl_r_a, ec_rm_a, na_c in (
+                (ess_c0, ess_c_r0, ess_c_loo0, ess_c_loo_r0, ess_c_rmst0, n0),
+                (ess_c1, ess_c_r1, ess_c_loo1, ess_c_loo_r1, ess_c_rmst1, n1),
+            ):
+                if (
+                    ec_a < 6.0
+                    or (ec_a < 10.0 and ec_r_a < 0.20)
+                    or (ec_a < 10.0 and ec_r_a < 0.35 and clip_rate_conf >= 0.05)
+                ):
+                    ess_conf_collapsed = True
+                elif ec_rm_a is not None and (
+                    ec_rm_a < 5.0
+                    or (ec_rm_a < 8.0 and (ec_rm_a / float(max(na_c, 1))) < 0.25)
+                    or (ec_rm_a < 8.0 and (ec_rm_a / float(max(na_c, 1))) < 0.45 and clip_rate_conf >= 0.05)
+                ):
+                    ess_conf_collapsed = True
+                elif ec_r_a < 0.12 and ec_a < 30.0 and clip_rate_conf >= 0.10:
+                    ess_conf_collapsed = True
+                elif (
+                    ((ec_rl_a < 12.0 and ec_rl_r_a < 0.12) or (ec_rl_r_a < 0.05 and ec_rl_a < 30.0))
+                    and clip_rate_conf >= 0.05
+                ):
+                    ess_conf_collapsed = True
+
+            z_prop_y_val = _propensity_outcome_coupling_z(
+                er, a_int, y_raw, outcome_type=outcome_type, t_norm_ctx=t_norm_ctx, ev_ctx=ev_ctx
+            )
+            ess_conf_0 = ess_c0
+            ess_conf_1 = ess_c1
+            catastrophic_floor = bool(min(ess_raw_loo0, ess_raw_loo1) < 3.0 and clip_rate >= 0.40)
+            conf_corroborated = bool(
+                ess_conf_collapsed
+                or (z_prop_y_val >= 2.807)
+                or (p_shared_f < 0.05 and min(ess_c0, ess_c1) < 20.0)
+                or catastrophic_floor
+            )
+            if conf_corroborated:
+                reasons.append("collapsed_ess_infeasible")
+            else:
+                pure_iv_exempted = True
+                warnings_ate.append("pure_iv_ess_warning")
+        else:
+            reasons.append("collapsed_ess_infeasible")
     else:
+        ess_conf_0 = None
+        ess_conf_1 = None
+        z_prop_y_val = None
+        pure_iv_exempted = False
         min_ess_any = min(ess0, ess1, ess_ipw0, ess_ipw1)
         min_ess_r_any = min(ess_r0, ess_r1, ess_ipw_r0, ess_ipw_r1)
         low_ess = bool(
@@ -982,6 +1547,10 @@ def evaluate_postfit_ate_feasibility(
         "ess_rmst_arm1": _finite_or_none(ess_rmst_ipw1),
         "max_weight_share_arm0": _finite_or_none(lmax_ipw0),
         "max_weight_share_arm1": _finite_or_none(lmax_ipw1),
+        "ess_conf_arm0": _finite_or_none(ess_conf_0),
+        "ess_conf_arm1": _finite_or_none(ess_conf_1),
+        "z_prop_y": _finite_or_none(z_prop_y_val),
+        "pure_iv_exempted": bool(pure_iv_exempted),
     }
 
     reasons_u = tuple(sorted(set(reasons)))
@@ -1160,13 +1729,17 @@ def compute_rb_complement_overlap(
     e_oof_raw: np.ndarray,
     unsupported_mask_arm0: np.ndarray | None,
     unsupported_mask_arm1: np.ndarray | None,
+    *,
+    min_supported_complement_mass: float = 0.20,
 ) -> dict[str, Any]:
-    """Horvitz-Thompson Rao-Blackwellized overlap diagnostics on S_a = ~U_a (M1c P0-R05).
+    """Horvitz-Thompson Rao-Blackwellized overlap diagnostics on S_a = ~U_a (M1c P0-R05 / R10 T2c).
 
     Evaluates ALL rows (both arms) in the complement S_a to eliminate survivor bias from
     empty-of-arm-a regions:
       ESS_ratio_a^RB(S_a) = [p_hat_a(S_a) * mean_{i in S_a}(1 / e_{a,raw,oof}(X_i))]^{-1}
       f_ext_a(S_a)        = mean_{i in S_a}(1{e_{a,raw,oof}(X_i) < 0.05})
+    Requires minimum supported-complement mass (per-arm and joint >= min_supported_complement_mass)
+    so a thin supported sliver never overrides global ESS collapse into Regime B.
     Strictly treatment-swap symmetric and context-only.
     """
     n = int(len(a_int))
@@ -1182,11 +1755,13 @@ def compute_rb_complement_overlap(
         else np.zeros(n, dtype=bool)
     )
 
+    min_mass = max(0.0, float(min_supported_complement_mass))
     out: dict[str, Any] = {}
     healthy_arms: list[bool] = []
     for arm_val, u_mask in ((0, u0), (1, u1)):
         s_mask = ~u_mask
         n_s = int(np.sum(s_mask))
+        sup_mass_a = float(n_s) / float(max(n, 1)) if n > 0 else 0.0
         if n_s < 2:
             rb_ratio = 0.0
             f_ext = 1.0
@@ -1204,14 +1779,17 @@ def compute_rb_complement_overlap(
                 rb_ratio = float(1.0 / max(p_a * inv_mean, 1e-12))
                 f_ext = float(np.mean(e_a < 0.05))
                 ess_loo = float(_leave_top1_out_ess(1.0 / np.maximum(e_a[in_arm], 1e-4))[0])
-        arm_ok = bool(rb_ratio >= 0.35 and f_ext < 0.05 and ess_loo >= 25.0)
+        arm_ok = bool(rb_ratio >= 0.35 and f_ext < 0.05 and ess_loo >= 25.0 and sup_mass_a >= min_mass)
         healthy_arms.append(arm_ok)
         out[f"rb_ess_ratio_arm{arm_val}"] = _finite_or_none(rb_ratio)
         out[f"f_ext_arm{arm_val}"] = _finite_or_none(f_ext)
         out[f"ess_raw_loo1_complement_arm{arm_val}"] = _finite_or_none(ess_loo)
+        out[f"supported_mass_arm{arm_val}"] = _finite_or_none(sup_mass_a)
         out[f"complement_healthy_arm{arm_val}"] = arm_ok
 
-    out["complement_healthy"] = bool(all(healthy_arms))
+    sup_mass_joint = float(np.mean((~u0) & (~u1))) if n > 0 else 0.0
+    out["supported_mass_joint"] = _finite_or_none(sup_mass_joint)
+    out["complement_healthy"] = bool(all(healthy_arms) and sup_mass_joint >= min_mass)
     return out
 
 
@@ -1224,16 +1802,14 @@ def arbitrate_gate_i3_vs_i4(
     unsupported_mask_arm0: np.ndarray | None,
     unsupported_mask_arm1: np.ndarray | None,
     other_reasons: Sequence[str] = (),
+    min_supported_complement_mass: float = 0.20,
 ) -> dict[str, Any]:
-    """Arbitrate Gate I3 (global ESS collapse) vs Gate I4 (localized overlap wall) (M1d P0-C04).
+    """Arbitrate Gate I3 (global ESS collapse) vs Gate I4 (localized overlap wall) (M1d P0-C04 / R10 T2c).
 
     Routes localized empirical practical-overlap violations whose complement S_a = ~U_a has
-    healthy Rao-Blackwellized overlap (rb_ratio >= 0.35, f_ext < 0.05, LOO-1 ESS >= 25) to
-    Regime B (``empirical_overlap_violation``), and global/unlocalized overlap collapse to
-    Regime A (``operational_infeasible``). Honest qualification: no finite-sample screen can
-    separate structural zero propensity (e(x) = 0) from arbitrarily sharp smooth positive tails
-    (e.g. e(x) = 0.002 + 0.498*expit(1200*(x-0.6))), both of which empirically violate the
-    practical overlap floor on the affected region.
+    healthy Rao-Blackwellized overlap (rb_ratio >= 0.35, f_ext < 0.05, LOO-1 ESS >= 25,
+    supported_mass >= min_supported_complement_mass) to Regime B (``empirical_overlap_violation``),
+    and global/unlocalized overlap collapse to Regime A (``operational_infeasible``).
     """
     n = int(len(a_int))
     u0 = (
@@ -1247,7 +1823,13 @@ def arbitrate_gate_i3_vs_i4(
         else np.zeros(n, dtype=bool)
     )
     any_u = bool(np.any(u0) or np.any(u1))
-    rb = compute_rb_complement_overlap(a_int, e_oof_raw, u0, u1)
+    rb = compute_rb_complement_overlap(
+        a_int,
+        e_oof_raw,
+        u0,
+        u1,
+        min_supported_complement_mass=min_supported_complement_mass,
+    )
     comp_healthy = bool(rb["complement_healthy"])
 
     other_set = {str(r) for r in other_reasons if r}
@@ -1405,6 +1987,7 @@ __all__ = [
     "R9_EXPANDED_ALPHA_GRID",
     "arbitrate_gate_i3_vs_i4",
     "build_feasibility_extra",
+    "compute_fold_local_confounder_screened_propensity",
     "compute_rb_complement_overlap",
     "compute_shape_diagnostics",
     "evaluate_cate_feasibility_and_blp",

@@ -5812,6 +5812,7 @@ def run_oof_rmst_censor_support_proposals(
     joint_block_ridge_fn: Callable[..., Any],
     sparse_l1_logistic_fn: Callable[..., tuple[np.ndarray, np.ndarray | None]],
     canonical_adapter_cls: Any | None = None,
+    use_r10_followup_wall: bool = False,
 ) -> dict[str, Any]:
     """5-fold swap-symmetric OOF covariate-conditional censoring proposals under the G-3 heuristic.
 
@@ -5824,7 +5825,7 @@ def run_oof_rmst_censor_support_proposals(
     """
     n = int(len(a_int))
     n_q = int(bf_sup_q.n_rows) if bf_sup_q is not None else 0
-    q_grid = (0.06, 0.08, 0.12, 0.16, 0.22, 0.30)
+    q_grid = (0.04, 0.06, 0.09, 0.14, 0.20, 0.28) if use_r10_followup_wall else (0.06, 0.08, 0.12, 0.16, 0.22, 0.30)
     checkpoints = (0.40, 0.55, 0.70, 0.82, 0.88, 0.93)
     # Exact 2-arm + 2-start multiplicity counts across 2 arms x 4 streams x 6 quantiles (Astra 6012fbcd §2.2 / A60-5)
     n_fam = 2 * 4 * len(q_grid)  # 48 arm-stream-quantile proposals
@@ -5952,7 +5953,12 @@ def run_oof_rmst_censor_support_proposals(
                     scores_q["pool_surv"][arm_v] += (-np.mean([np.log(v) for v in vals_q], axis=0)) / float(k_cf)
 
         # Clean concatenated matrices for L1 (w/ text_lexical) & LGB (compact + text_embed_set)
-        clean_keys = [k_b for k_b in ("manual", "longitudinal_ts", "encounter", "text_numeric") if k_b in bf_tr.blocks and bf_tr.blocks[k_b].shape[1] > 0]
+        base_clean_names = (
+            ("manual", "longitudinal_ts", "encounter", "text_numeric", "modality_presence", "text_num_neural")
+            if use_r10_followup_wall
+            else ("manual", "longitudinal_ts", "encounter", "text_numeric")
+        )
+        clean_keys = [k_b for k_b in base_clean_names if k_b in bf_tr.blocks and bf_tr.blocks[k_b].shape[1] > 0]
         parts_lgb_tr = [bf_tr.blocks[k_b] for k_b in clean_keys] + ([tset_tr] if tset_tr.shape[1] > 0 else [])
         parts_lgb_va = [bf_va.blocks[k_b] for k_b in clean_keys] + ([tset_va] if tset_va.shape[1] > 0 else [])
         X_lgb_tr = np.hstack(parts_lgb_tr) if parts_lgb_tr else np.zeros((len(tr), 0), dtype=np.float64)
@@ -5994,51 +6000,67 @@ def run_oof_rmst_censor_support_proposals(
                 if bf_k_q is not None and n_q > 0:
                     scores_q["arm_mkl_mart"][arm_v] += jb_m.predict(bf_k_q) / float(k_cf)
 
-            # Event-free censoring indicator at tau_wall = 0.88 (separates walls <= 0.88 from late smooth cens!)
-            ic_tau = (eva == 0) & (ta <= tau_wall + 1e-12) & (ta < 1.0 - 1e-12)
-            past_tau = ta > tau_wall + 1e-12
-            m_elig = ic_tau | past_tau
-            loc_el = loc_a[m_elig]
-            y_el = ic_tau[m_elig].astype(np.float64)
-            if len(loc_el) >= 24 and min(int(np.sum(y_el > 0.5)), int(np.sum(y_el <= 0.5))) >= 6:
-                # Stream 3: Arm-specific Sparse L1 Logistic at tau=0.88
-                if X_l1_tr.shape[1] > 0:
-                    p_va_l1, p_q_l1 = sparse_l1_logistic_fn(
-                        X_l1_tr[loc_el], X_l1_va, X_l1_q, y_el, None, swap_symmetrize=False
-                    )
-                    scores_oof["arm_l1_t88"][arm_v][va] = p_va_l1
-                    if p_q_l1 is not None and n_q > 0:
-                        scores_q["arm_l1_t88"][arm_v] += p_q_l1 / float(k_cf)
-
-                # Stream 4: Arm-specific Shallow LightGBM at tau=0.88 (canonicalized for col_perm/coding invariance!)
-                if lgb_mod is not None and X_lgb_tr.shape[1] > 0:
-                    try:
-                        if canonical_adapter_cls is not None:
-                            ad_g = canonical_adapter_cls(max_cols=96)
-                            Xg_tr_c = ad_g.fit_transform(X_lgb_tr[loc_el])
-                            Xg_va_c = ad_g.transform(X_lgb_va)
-                            Xg_q_c = ad_g.transform(X_lgb_q) if (X_lgb_q is not None and n_q > 0) else None
-                        else:
-                            Xg_tr_c, Xg_va_c, Xg_q_c = X_lgb_tr[loc_el], X_lgb_va, X_lgb_q
-                        clf_g = lgb_mod.LGBMClassifier(
-                            n_estimators=60,
-                            max_depth=3,
-                            num_leaves=7,
-                            learning_rate=0.05,
-                            min_child_samples=max(10, int(round(0.03 * len(loc_el)))),
-                            subsample=1.0,
-                            colsample_bytree=1.0,
-                            reg_lambda=2.0,
-                            random_state=seed + 761 + k * 7,
-                            n_jobs=1,
-                            verbose=-1,
+            # Event-free censoring indicator at tau_wall = 0.88 (or multi-horizon max across {0.65, 0.88} in R10 T2b!)
+            tau_horizons = (0.65, 0.88) if use_r10_followup_wall else (tau_wall,)
+            p_l1_va_acc: np.ndarray | None = None
+            p_l1_q_acc: np.ndarray | None = None
+            p_lgb_va_acc: np.ndarray | None = None
+            p_lgb_q_acc: np.ndarray | None = None
+            for tau_h_i, tau_cur in enumerate(tau_horizons):
+                ic_tau = (eva == 0) & (ta <= tau_cur + 1e-12) & (ta < 1.0 - 1e-12)
+                past_tau = ta > tau_cur + 1e-12
+                m_elig = ic_tau | past_tau
+                loc_el = loc_a[m_elig]
+                y_el = ic_tau[m_elig].astype(np.float64)
+                if len(loc_el) >= 24 and min(int(np.sum(y_el > 0.5)), int(np.sum(y_el <= 0.5))) >= 6:
+                    # Stream 3: Arm-specific Sparse L1 Logistic
+                    if X_l1_tr.shape[1] > 0:
+                        p_va_l1, p_q_l1 = sparse_l1_logistic_fn(
+                            X_l1_tr[loc_el], X_l1_va, X_l1_q, y_el, None, swap_symmetrize=False
                         )
-                        clf_g.fit(Xg_tr_c, y_el.astype(np.int8))
-                        scores_oof["arm_lgb_t88"][arm_v][va] = clf_g.predict_proba(Xg_va_c)[:, 1]
-                        if Xg_q_c is not None and n_q > 0:
-                            scores_q["arm_lgb_t88"][arm_v] += clf_g.predict_proba(Xg_q_c)[:, 1] / float(k_cf)
-                    except Exception:
-                        pass
+                        p_l1_va_acc = p_va_l1 if p_l1_va_acc is None else np.maximum(p_l1_va_acc, p_va_l1)
+                        if p_q_l1 is not None and n_q > 0:
+                            p_l1_q_acc = p_q_l1 if p_l1_q_acc is None else np.maximum(p_l1_q_acc, p_q_l1)
+
+                    # Stream 4: Arm-specific Shallow LightGBM (canonicalized for col_perm/coding invariance!)
+                    if lgb_mod is not None and X_lgb_tr.shape[1] > 0:
+                        try:
+                            if canonical_adapter_cls is not None:
+                                ad_g = canonical_adapter_cls(max_cols=96)
+                                Xg_tr_c = ad_g.fit_transform(X_lgb_tr[loc_el])
+                                Xg_va_c = ad_g.transform(X_lgb_va)
+                                Xg_q_c = ad_g.transform(X_lgb_q) if (X_lgb_q is not None and n_q > 0) else None
+                            else:
+                                Xg_tr_c, Xg_va_c, Xg_q_c = X_lgb_tr[loc_el], X_lgb_va, X_lgb_q
+                            clf_g = lgb_mod.LGBMClassifier(
+                                n_estimators=60,
+                                max_depth=3,
+                                num_leaves=7,
+                                learning_rate=0.05,
+                                min_child_samples=max(10, int(round(0.03 * len(loc_el)))),
+                                subsample=1.0,
+                                colsample_bytree=1.0,
+                                reg_lambda=2.0,
+                                random_state=seed + 761 + k * 7 + tau_h_i * 101,
+                                n_jobs=1,
+                                verbose=-1,
+                            )
+                            clf_g.fit(Xg_tr_c, y_el.astype(np.int8))
+                            pv_g = clf_g.predict_proba(Xg_va_c)[:, 1]
+                            p_lgb_va_acc = pv_g if p_lgb_va_acc is None else np.maximum(p_lgb_va_acc, pv_g)
+                            if Xg_q_c is not None and n_q > 0:
+                                pq_g = clf_g.predict_proba(Xg_q_c)[:, 1]
+                                p_lgb_q_acc = pq_g if p_lgb_q_acc is None else np.maximum(p_lgb_q_acc, pq_g)
+                        except Exception:
+                            pass
+            if p_l1_va_acc is not None:
+                scores_oof["arm_l1_t88"][arm_v][va] = p_l1_va_acc
+                if p_l1_q_acc is not None and n_q > 0:
+                    scores_q["arm_l1_t88"][arm_v] += p_l1_q_acc / float(k_cf)
+            if p_lgb_va_acc is not None:
+                scores_oof["arm_lgb_t88"][arm_v][va] = p_lgb_va_acc
+                if p_lgb_q_acc is not None and n_q > 0:
+                    scores_q["arm_lgb_t88"][arm_v] += p_lgb_q_acc / float(k_cf)
 
     hits: list[dict[str, Any]] = []
     q_unsup_mask = np.zeros(n_q, dtype=bool)
@@ -6078,6 +6100,7 @@ def run_oof_rmst_censor_support_proposals(
                     compute_sharp_fn=compute_sharp_fn,
                     compute_manski_fn=compute_manski_fn,
                     checkpoints=checkpoints,
+                    min_pop_imp_frac=(0.008 if use_r10_followup_wall else 0.015),
                     m_b1=m_b1,
                     m_b2_lrt=m_b2_lrt,
                     m_b2_comp=m_b2_comp,

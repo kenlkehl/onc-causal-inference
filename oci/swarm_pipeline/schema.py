@@ -672,6 +672,15 @@ class CausalPrediction:
                         f"Regime {ib.get('regime')} requires non-None identification_bounds.fold_arm_tr_support_metrics"
                     )
                 if f_tr_metrics is not None and f_demoted is not None:
+                    fm_tr = feas.get("metrics") if isinstance(feas, Mapping) else None
+                    n_arms_tr: tuple[int | None, int | None] | None = (
+                        (
+                            int(fm_tr["n0"]) if fm_tr.get("n0") is not None else None,
+                            int(fm_tr["n1"]) if fm_tr.get("n1") is not None else None,
+                        )
+                        if isinstance(fm_tr, Mapping)
+                        else None
+                    )
                     _validate_fold_tr_support_metrics(
                         f_tr_metrics,
                         f_demoted=f_demoted,
@@ -684,6 +693,7 @@ class CausalPrediction:
                         h_ub=(h_ref if outcome_type in ("binary", "rmst") else None),
                         h_scale=h_ref,
                         a_ctx=a_ctx,
+                        n_arms=n_arms_tr,
                     )
                 if is_r9_contract and abstained and outcome_type != "continuous":
                     if cm0 is None or cm1 is None or cfolds is None:
@@ -1368,7 +1378,7 @@ class CausalPrediction:
                         ):
                             w_m = float(ib["manski_ate_bound"][1]) - float(ib["manski_ate_bound"][0])
                             exp_red = (w_m - w_s) / max(w_m, 1e-12) if w_m > 1e-12 * h_ref else 0.0
-                            if abs(float(ib["width_reduction_vs_manski"]) - exp_red) > 1e-7:
+                            if abs(float(ib["width_reduction_vs_manski"]) - exp_red) > 1e-9:
                                 raise ValueError("identification_bounds.width_reduction_vs_manski inconsistent with widths")
                     else:
                         # Regime A (stratified_ate_bound is None): dependent stratified fields MUST be None
@@ -2716,6 +2726,40 @@ def _max_clipped_ipw_share(n_w: int, r_max: float = 1e4) -> float:
     return r / (r + float(n_w - 1))
 
 
+def _min_clipped_ipw_ess_for_share(n_w: int, m_share: float, r_max: float = 1e4) -> float:
+    """Exact joint clipped-IPW Kantorovich lower bound on Kish ESS given (n_w, max_weight_share) (P2-05F).
+
+    For n_w weights in [1.0, r_max], normalized weights p satisfy p_i in [ell, m] with
+    ell = m / r_max, sum(p_i) = 1, and max(p_i) = m. By Schur-convexity of sum(p_i^2),
+    the unique extreme-point maximizer packs k = floor((1 - n_w * ell) / (m - ell))
+    weights at m, one remainder weight r = 1 - k*m - (n_w - 1 - k)*ell in [ell, m],
+    and the remaining (n_w - 1 - k) weights at ell.
+    """
+    if n_w <= 0:
+        return 0.0
+    if n_w == 1:
+        return 1.0
+    m = float(m_share)
+    r = float(r_max)
+    if (not math.isfinite(m)) or m <= 1.0 / float(n_w):
+        return float(n_w)
+    ell = m / r
+    span = m - ell
+    if span <= 0.0:
+        return float(n_w)
+    delta_tot = 1.0 - float(n_w) * ell
+    if delta_tot <= 0.0:
+        return float(n_w)
+    k = max(1, min(n_w, int(math.floor(delta_tot / span))))
+    if k >= n_w:
+        s2_max = float(n_w) * m * m
+    else:
+        n_low = n_w - 1 - k
+        r_rem = max(ell, min(m, 1.0 - float(k) * m - float(n_low) * ell))
+        s2_max = float(k) * m * m + r_rem * r_rem + float(n_low) * ell * ell
+    return 1.0 / max(s2_max, 1e-18)
+
+
 def _validate_fold_tr_support_metrics(
     f_tr_metrics: Any,
     *,
@@ -2729,6 +2773,7 @@ def _validate_fold_tr_support_metrics(
     h_ub: float | None,
     h_scale: float,
     a_ctx: np.ndarray | Sequence[int] | None = None,
+    n_arms: tuple[int | None, int | None] | None = None,
 ) -> None:
     """Shared fold_arm_tr_support_metrics validator (100% parity between validate() and strict v3)."""
     if not isinstance(f_tr_metrics, (list, tuple)) or len(f_tr_metrics) != len(f_demoted):
@@ -2761,6 +2806,40 @@ def _validate_fold_tr_support_metrics(
     tol_12 = 1e-12 * max(float(h_scale), 1e-300)
     h_lim = h_ref if h_ref is not None else h_ub
 
+    # Precompute exact canonical stratified per-fold arm training counts when a_ctx is absent (P2-04F)
+    k_cnt_tr = len(uniq_f_tr)
+    n0_tot_tr: int | None = None
+    n1_tot_tr: int | None = None
+    canonical_strat_folds = False
+    if a_arr is not None:
+        n0_tot_tr = int(np.sum(a_arr == 0))
+        n1_tot_tr = int(np.sum(a_arr == 1))
+    elif n_arms is not None and n_arms[0] is not None and n_arms[1] is not None:
+        n0_tot_tr = int(n_arms[0])
+        n1_tot_tr = int(n_arms[1])
+    if (
+        is_r9_contract
+        and cf_arr is not None
+        and n_ib is not None
+        and n0_tot_tr is not None
+        and n1_tot_tr is not None
+        and (n0_tot_tr + n1_tot_tr) == n_ib
+        and k_cnt_tr >= 1
+        and uniq_f_tr == list(range(k_cnt_tr))
+    ):
+        if k_cnt_tr == 1:
+            canonical_strat_folds = True
+        else:
+            canonical_strat_folds = all(
+                int(np.sum(cf_arr == kk))
+                == (
+                    (n0_tot_tr // k_cnt_tr + (1 if kk < (n0_tot_tr % k_cnt_tr) else 0))
+                    + (n1_tot_tr // k_cnt_tr + (1 if kk < (n1_tot_tr % k_cnt_tr) else 0))
+                )
+                for kk in range(k_cnt_tr)
+            )
+    implied_arm_tr_by_fold: list[list[int]] = []
+
     for idx_f, pair_m in enumerate(f_tr_metrics):
         if not isinstance(pair_m, (list, tuple)) or len(pair_m) != 2:
             raise ValueError("fold_arm_tr_support_metrics entries must be [dict, dict]")
@@ -2770,6 +2849,7 @@ def _validate_fold_tr_support_metrics(
             else None
         )
         n_tr_k = (n_ib - n_fk_rows) if (n_ib is not None and n_fk_rows is not None) else None
+        fold_implied_pair: list[int] = [0, 0]
         for arm_i in (0, 1):
             md = pair_m[arm_i]
             if not isinstance(md, Mapping):
@@ -2830,11 +2910,29 @@ def _validate_fold_tr_support_metrics(
                     raise ValueError(
                         f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_unsup_arm_tr={n_unsup_v} exceeds n_tr={n_tr_k}"
                     )
-            n_tr_arm_k = (
-                int(np.sum((cf_arr != uniq_f_tr[idx_f]) & (a_arr == arm_i)))
-                if (a_arr is not None and cf_arr is not None and idx_f < len(uniq_f_tr))
-                else None
-            )
+            n_arm_tot_i = (n0_tot_tr if arm_i == 0 else n1_tot_tr)
+            n_oth_tot_i = (n1_tot_tr if arm_i == 0 else n0_tot_tr)
+            if a_arr is not None and cf_arr is not None and idx_f < len(uniq_f_tr):
+                n_tr_arm_k: int | None = int(np.sum((cf_arr != uniq_f_tr[idx_f]) & (a_arr == arm_i)))
+            elif canonical_strat_folds and n_arm_tot_i is not None and idx_f < len(uniq_f_tr):
+                if k_cnt_tr == 1:
+                    n_tr_arm_k = 0
+                else:
+                    kf_cur = uniq_f_tr[idx_f]
+                    n_tr_arm_k = n_arm_tot_i - (
+                        (n_arm_tot_i // k_cnt_tr) + (1 if kf_cur < (n_arm_tot_i % k_cnt_tr) else 0)
+                    )
+            else:
+                n_tr_arm_k = None
+            if n_arm_tot_i is not None:
+                if n_sup_v > n_arm_tot_i:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_sup_tr={n_sup_v} exceeds total arm count {n_arm_tot_i}"
+                    )
+                if n_unsup_v > n_arm_tot_i:
+                    raise ValueError(
+                        f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].n_unsup_arm_tr={n_unsup_v} exceeds total arm count {n_arm_tot_i}"
+                    )
             if n_tr_arm_k is not None:
                 if n_sup_v > n_tr_arm_k:
                     raise ValueError(
@@ -2893,7 +2991,8 @@ def _validate_fold_tr_support_metrics(
                     f"fold_demoted_arms[{idx_f}][{arm_i}]=True requires supported count == 0"
                 )
 
-            # Audit #2e P1-01D: Exact producer bounds on fold counts and ess_rb_tr (demoted vs non-demoted!)
+            # Audit #2e P1-01D & R10 P2-04F: Exact producer bounds on fold counts & coupled (ess_rb_tr, f_ext_tr)!
+            fold_implied_pair[arm_i] = n_unsup_v if exp_dem else (n_sup_v + n_unsup_v)
             if n_tr_k is not None:
                 if not exp_dem:
                     if n_sup_v + n_unsup_v > n_tr_k:
@@ -2917,19 +3016,43 @@ def _validate_fold_tr_support_metrics(
                             f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] demoted "
                             f"n_unsup_arm_tr={n_unsup_v} != n_tr_arm={n_tr_arm_k}"
                         )
-                if n_sup_v < 10 or (n_tr_k - n_sup_v) < 5 or n_tr_k < 16:
+                s_min_tr = max(16, n_sup_v + 5)
+                s_max_tr = (n_tr_k - n_unsup_v) if (not exp_dem) else n_tr_k
+                if n_tr_arm_k is not None:
+                    s_max_tr = min(s_max_tr, n_sup_v + max(0, n_tr_k - n_tr_arm_k))
+                elif n_oth_tot_i is not None:
+                    s_max_tr = min(s_max_tr, n_sup_v + n_oth_tot_i)
+                if n_sup_v < 10 or n_tr_k < 16 or s_max_tr < s_min_tr:
                     if ess_rb_v > 1e-12 or abs(f_ext_v - 1.0) > 1e-12 or not bool(md["has_residual_wall_tr"]):
                         raise ValueError(
                             f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] ineligible training support "
                             f"(n_sup_tr={n_sup_v}, n_tr={n_tr_k}) requires ess_rb_tr==0, f_ext_tr==1, has_residual_wall_tr==True"
                         )
+                elif ess_rb_v <= 1e-12:
+                    # Structurally eligible fold that fell back to Case I (e.g. n_oth_s < 5 or global fail)
+                    # MUST emit exact default sentinel (ess_rb_tr == 0, f_ext_tr == 1, has_residual_wall_tr == True).
+                    if abs(f_ext_v - 1.0) > 1e-12 or not bool(md["has_residual_wall_tr"]):
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}] zero ess_rb_tr={ess_rb_v} "
+                            f"requires f_ext_tr==1.0 and has_residual_wall_tr==True (got f_ext_tr={f_ext_v})"
+                        )
                 else:
-                    s_max_tr = (n_tr_k - n_unsup_v) if (not exp_dem) else n_tr_k
-                    ess_rb_ub = (float(s_max_tr) * (1.0 - 1e-4)) / float(n_sup_v)
+                    # Case II eligible producer branch: exact coupled two-sided bounds on ess_rb_tr given f_ext_tr
+                    # for e_i in [1e-4, 1 - 1e-4] with fraction f_ext_tr < 0.05 (P2-04F).
+                    f_cl = min(1.0, max(0.0, f_ext_v))
+                    m_min_tr = 20.0 * f_cl + (1.0 - f_cl) / (1.0 - 1e-4)
+                    m_max_tr = 1e4 * f_cl + 20.0 * (1.0 - f_cl)
+                    ess_rb_ub = float(s_max_tr) / (float(n_sup_v) * m_min_tr)
+                    ess_rb_lb = float(s_min_tr) / (float(n_sup_v) * m_max_tr)
                     if ess_rb_v > ess_rb_ub + 1e-6:
                         raise ValueError(
                             f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_rb_tr={ess_rb_v} "
-                            f"exceeds producer upper bound {ess_rb_ub:.6f}"
+                            f"exceeds coupled producer upper bound {ess_rb_ub:.6f} for f_ext_tr={f_ext_v}"
+                        )
+                    if ess_rb_v < ess_rb_lb - 1e-9:
+                        raise ValueError(
+                            f"fold_arm_tr_support_metrics[{idx_f}][{arm_i}].ess_rb_tr={ess_rb_v} "
+                            f"below coupled producer lower bound {ess_rb_lb:.6f} for f_ext_tr={f_ext_v}"
                         )
 
             ess_u_v = md["ess_unsup_tr"]
@@ -3015,6 +3138,27 @@ def _validate_fold_tr_support_metrics(
                             f"all_full_demoted_tr=True requires fold_arm_supported_counts[{idx_f}][{arm_i}]"
                             f"== {n_fk_rows}, got {f_counts[idx_f][arm_i]}"
                         )
+        implied_arm_tr_by_fold.append(fold_implied_pair)
+        if is_r9_contract and n_tr_k is not None and (fold_implied_pair[0] + fold_implied_pair[1]) != n_tr_k:
+            raise ValueError(
+                f"fold_arm_tr_support_metrics[{idx_f}] cross-arm implied training counts "
+                f"{fold_implied_pair[0]}+{fold_implied_pair[1]} != n_tr={n_tr_k}"
+            )
+    if (
+        is_r9_contract
+        and k_cnt_tr >= 2
+        and len(implied_arm_tr_by_fold) == k_cnt_tr
+        and n0_tot_tr is not None
+        and n1_tot_tr is not None
+    ):
+        for arm_i, n_arm_tot_i in ((0, n0_tot_tr), (1, n1_tot_tr)):
+            sum_imp = sum(pair_imp[arm_i] for pair_imp in implied_arm_tr_by_fold)
+            exp_sum = (k_cnt_tr - 1) * n_arm_tot_i
+            if sum_imp != exp_sum:
+                raise ValueError(
+                    f"fold_arm_tr_support_metrics cross-fold implied training sum for arm {arm_i} "
+                    f"({sum_imp}) != (K-1)*n{arm_i} ({exp_sum})"
+                )
 
 
 def _validate_rmst_arm_bounds(
@@ -3387,15 +3531,12 @@ def _validate_r9_semantic_domains(
                                         f"feasibility.metrics.{ess_k}={ef} exceeds sharp Cauchy-Schwarz "
                                         f"bound {ess_hi:.6f} for (n{arm_idx}={n_a}, {lmax_k}={lm})"
                                     )
-                            # Sharp lower bound: ESS >= 1 / (k*m^2 + (1-k*m)^2), k = floor(1/m)
-                            k_m = int(math.floor(1.0 / max(lm, 1e-12) + 1e-12))
-                            r_m = max(0.0, 1.0 - float(k_m) * lm)
-                            den_lo = float(k_m) * lm * lm + r_m * r_m
-                            ess_lo = 1.0 / max(den_lo, 1e-18)
-                            if ef < ess_lo - 1e-4 * max(1.0, ess_lo):
+                            # Exact joint clipped-IPW (ESS, max_weight_share) Kantorovich lower bound (P2-05F)
+                            ess_lo = _min_clipped_ipw_ess_for_share(n_a, lm, 1e4)
+                            if ef < ess_lo - 1e-6 * max(1.0, ess_lo):
                                 raise ValueError(
-                                    f"feasibility.metrics.{ess_k}={ef} below sharp Kish lower bound "
-                                    f"{ess_lo:.6f} for {lmax_k}={lm}"
+                                    f"feasibility.metrics.{ess_k}={ef} below exact clipped-IPW Kantorovich "
+                                    f"lower bound {ess_lo:.6f} for (n{arm_idx}={n_a}, {lmax_k}={lm})"
                                 )
                         elif abs(lm - 1.0) > 1e-6:
                             raise ValueError(
@@ -3883,6 +4024,7 @@ def _validate_r9_semantic_domains(
                         h_ub=h_ub_eff,
                         h_scale=h_scale_d,
                         a_ctx=a_ctx,
+                        n_arms=(n0_m, n1_m),
                     )
                     h_ks = (
                         "ctx_row_t_max_arm0",
@@ -3946,7 +4088,7 @@ def _validate_r9_semantic_domains(
                     if abs(float(ib_raw["bound_width_ci"]) - (sc_hi - sc_lo)) > tol_9:
                         raise ValueError("identification_bounds.bound_width_ci != stratified_ate_ci_bound width")
                     exp_red = (w_m - w_s) / max(w_m, 1e-12) if w_m > 1e-12 * h_scale_d else 0.0
-                    if abs(float(ib_raw["width_reduction_vs_manski"]) - exp_red) > 1e-7:
+                    if abs(float(ib_raw["width_reduction_vs_manski"]) - exp_red) > 1e-9:
                         raise ValueError("identification_bounds.width_reduction_vs_manski inconsistent with widths")
                     # Reconstruct fallback flags using actual horizon scale (ZERO 1.0 floor -> H=1e-14/1e-30 PASS!)
                     zero_unsup_d = bool(np.all(m0_arr) and np.all(m1_arr))
