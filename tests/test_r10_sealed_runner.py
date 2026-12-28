@@ -3137,7 +3137,6 @@ _stamp_mock_sealed_job_prov(
 orig_save_npz = mod.save_r10_prediction_npz
 orig_write_json = mod._durable_atomic_write_json
 orig_install = mod._durable_install_file
-orig_rmtree = mod.shutil.rmtree
 
 npz_calls = [0]
 
@@ -4144,6 +4143,8 @@ mod.publish_sealed_job_artifacts(
         h_f2.release()
 
     # --- PART B: AUD10-M1F-P1-01 — ALL 6 post-commit worker exception locations (3 ordinary + 3 prefix) ---
+    import signal
+    import time
     import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
 
     pred_full_stub = _mock_pred("S3")
@@ -4374,6 +4375,8 @@ def test_astra_m1h_concurrent_staging_remnant_auth_cleanliness_and_diag_persiste
        `operational_error_path=None`, explicit `operational_error_persist_error`, original error
        retained, committed publication recovered & verified).
     """
+    import signal
+    import time
     import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
 
     prov = _mock_clean_provenance()
@@ -5329,6 +5332,867 @@ mod.publish_sealed_job_artifacts(
             run_d, reg_d, h2, {"round10_unified": ad_d[("round10_unified", law_id, draw_idx, ctrl)]},
             with_prefix=with_prefix,
         )
+
+
+# ---------------------------------------------------------------------------
+# 20. External Astra M1h Re-Audit #1h Regressions (M1i: Cross-Attempt Spawned
+#     Quiescence, Unified Strict Marker Auth, Zero rmtree, & Complete Cleanliness)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_m1i_cross_attempt_quiescence_strict_marker_auth_zero_rmtree_and_cleanliness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AUD10-M1G-P1-01 + AUD10-M1E-P1-01 + AUD10-M1G-P2-01 (M1i):
+    1. Real `multiprocessing.get_context('spawn')` abrupt parent death (`os._exit(137)`) while
+       a spawned worker is paused (a) pre-publication after shared-root check and (b) mid-live
+       install with active `.tmp.` file (ordinary + prefix): recovery MUST fail closed with
+       `SealedExecutionError` preserving staging & active temp while worker is alive, and MUST
+       adopt & verify cleanly once the worker finishes.
+    2. Unified strict marker authentication in `_authenticate_and_complete_staged_bundle` (parent
+       & worker) rejecting contradictory `manifest_sha256`, `study_id`, `runtime_sec`, and extra
+       unknown keys on BOTH unledgered complete-live checkpoints (16/16) AND genuine post-marker-crash
+       interrupted publications (4/4), with repeat refusal & evidence preservation.
+    3. Post-install staged payload & marker byte verification refusing mutated staged `job.json` or
+       mutated `publication_bundle.json` right after final commitment install (4/4).
+    4. ZERO `shutil.rmtree` in `run_r10_sealed_eval.py`: bounded uncommitted cleanup preserves foreign
+       files across all 4 uncommitted paths (8/8) while cleanly recovering recognized Phase-1 files.
+    5. Complete archive cleanliness: visible `*.tmp*` at root/subdirs rejected, leftover
+       `.publisher_quiescence.lock` rejected, unconditional offline individual commitment bijection
+       enforced without registry (4/4), and pre-scoring finalizer cleans abandoned temps under LOCK_EX.
+    """
+    import signal
+    import time
+    import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
+
+    # Source guard: ZERO `rmtree` anywhere in `scripts/swarm/run_r10_sealed_eval.py`!
+    sealed_src = (REPO_ROOT / "scripts" / "swarm" / "run_r10_sealed_eval.py").read_text(encoding="utf-8")
+    assert "rmtree" not in sealed_src, "run_r10_sealed_eval.py MUST NOT contain any rmtree call!"
+
+    prov = _mock_clean_provenance()
+    law_id, draw_idx, ctrl = "law_m1i", 0, "factual"
+    sid = f"r10_mock_{law_id}_{draw_idx}"
+    study = FactualStudy(
+        study_id=sid,
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.zeros((8, 2), dtype=np.float64),
+        X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    sdig = study.input_digest()
+    job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+    k_pref = 2
+    pref_dig = dev_adj._slice_study_query_prefix(study, k_pref).input_digest()
+
+    def _make_variant_pred(variant: str) -> CausalPrediction:
+        if variant in mod.STRICT_V3_VARIANTS:
+            return _mock_pred("S3")
+        return CausalPrediction(
+            mu0=np.full(4, 0.35),
+            mu1=np.full(4, 0.45),
+            cate=np.full(4, 0.10),
+            propensity_q=np.full(4, 0.5),
+            ate=0.10,
+            ate_se=0.05,
+            ate_ci_low=0.0,
+            ate_ci_high=0.20,
+            extra={"abstained": False},
+        )
+
+    def _make_pred_and_pref(with_prefix: bool) -> tuple[CausalPrediction, CausalPrediction | None]:
+        pf = _mock_pred("S3")
+        if not with_prefix:
+            return pf, None
+        ex_p = json.loads(json.dumps(pf.extra))
+        ex_p["query_structural_supported"] = list(pf.extra["query_structural_supported"][:k_pref])
+        ex_p["capture_state_shift"]["unseen_modality_capture_query_mask"] = [False] * k_pref
+        ex_p["capture_state_shift"]["unseen_joint_pattern_query_mask"] = [False] * k_pref
+        pp = CausalPrediction(
+            mu0=np.asarray(pf.mu0[:k_pref], dtype=np.float64),
+            mu1=np.asarray(pf.mu1[:k_pref], dtype=np.float64),
+            cate=np.asarray(pf.cate[:k_pref], dtype=np.float64),
+            propensity_q=np.asarray(pf.propensity_q[:k_pref], dtype=np.float64),
+            ate=float(pf.ate),
+            ate_se=float(pf.ate_se),
+            ate_ci_low=float(pf.ate_ci_low),
+            ate_ci_high=float(pf.ate_ci_high),
+            extra=ex_p,
+        )
+        return pf, pp
+
+    def _make_record(
+        variant: str,
+        pred_obj: CausalPrediction,
+        *,
+        claim_id: str,
+        claim_nonce: str,
+        with_prefix: bool,
+    ) -> dict[str, Any]:
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        rec = {
+            "job_key": job_key,
+            "suite": mod.SUITE_NAME,
+            "status": "ok",
+            "error": None,
+            "traceback": None,
+            "variant": variant,
+            "seed": 0,
+            "law_id": law_id,
+            "draw_idx": draw_idx,
+            "control_kind": ctrl,
+            "study_id": sid,
+            "study_input_digest": sdig,
+            "commit_sha": prov["git_head"],
+            "worktree_content_sha256": prov["worktree_content_sha256"],
+            "claim_id": claim_id,
+            "claim_nonce": claim_nonce,
+            "outcome_type": "binary",
+            "has_ctx_notes": False,
+            "runtime_sec": 1.0,
+            "oracle": ({"horizon": None, "has_unseen_capture_shift": True} if with_prefix else {"horizon": None}),
+            "validation": {
+                "validate_ok": True,
+                "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": str(
+                    pred_obj.digest(sid, variant, version=("v3" if is_strict else "v1"), strict=is_strict)
+                ),
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": float(pred_obj.ate),
+                "ate_se": float(pred_obj.ate_se),
+                "ate_ci_low": float(pred_obj.ate_ci_low),
+                "ate_ci_high": float(pred_obj.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred_obj.mu0.tolist(),
+                "mu1_pred": pred_obj.mu1.tolist(),
+                "cate_pred": pred_obj.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+        }
+        _stamp_mock_sealed_job_prov(
+            rec,
+            prov=prov,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind=ctrl,
+            study_digest=sdig,
+            prefix_digest=(pref_dig if (with_prefix and variant == "round10_unified") else ""),
+        )
+        return rec
+
+    def _finish_archive_and_verify(
+        run_d: Path,
+        reg_d: Path,
+        handle: Any,
+        existing_comms: dict[str, dict[str, Any]],
+        *,
+        with_prefix: bool,
+    ) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+        commitments = dict(existing_comms)
+        for rem_var in ("round10_unified", "v35_base", "round9_unified"):
+            if rem_var in commitments:
+                continue
+            is_strict = rem_var in mod.STRICT_V3_VARIANTS
+            pred_v = _make_variant_pred(rem_var)
+            rec_v = _make_record(
+                rem_var, pred_v, claim_id=handle.claim_id, claim_nonce=handle.run_nonce, with_prefix=with_prefix
+            )
+            jp_v = run_d / "jobs" / rem_var / f"{job_key}.json"
+            cp_v = run_d / "commitments" / f"{rem_var}__{job_key}.json"
+            _, comm_v, _ = mod.publish_sealed_job_artifacts(
+                pred=pred_v, record=rec_v, provenance=prov, claim_id=handle.claim_id, claim_nonce=handle.run_nonce,
+                suite=mod.SUITE_NAME, variant=rem_var, law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                study_id=sid, seed=0, study_input_digest=sdig, require_v3_strict=is_strict, runtime_sec=1.0,
+                predictions_dir=run_d / "predictions", job_path=jp_v, commit_path=cp_v,
+            )
+            mod._record_completed_job_in_ledger(
+                handle, job_path=jp_v, commit_path=cp_v, predictions_dir=run_d / "predictions", comm=comm_v
+            )
+            commitments[rem_var] = comm_v
+
+        comm_list = sorted(
+            commitments.values(),
+            key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]),
+        )
+        comm_path = run_d / "emission_commitments.jsonl"
+        comm_path.write_text(
+            "\n".join(json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False) for c in comm_list) + "\n",
+            encoding="utf-8",
+        )
+        comm_sha = mod._sha256_file(comm_path)
+        now_iso = mod._utc_now_iso()
+        meta_p = run_d / "run_meta.json"
+        mod._durable_atomic_write_json(
+            meta_p,
+            {
+                "schema_version": mod.SEALED_RUN_SCHEMA_VERSION,
+                "suite": mod.SUITE_NAME,
+                "blind_sealed_status": "ACTIVE",
+                "seed": 0,
+                "n_laws": 1,
+                "n_draws": 1,
+                "n_jobs_expected": 3,
+                "n_jobs_committed": 3,
+                "n_resumed": 1,
+                "n_errors": 0,
+                "workers": 2,
+                "run_start_utc": now_iso,
+                "run_end_utc": now_iso,
+                "calendar_wall_time_sec": 0.1,
+                "sum_job_wall_time_sec": round(sum(float(c["runtime_sec"]) for c in comm_list), 2),
+                "emission_commitments_sha256": comm_sha,
+                "code_provenance": prov,
+            },
+        )
+        meta_sha = mod._sha256_file(meta_p)
+        mod._lock_one_shot_claim_for_scoring(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None,
+        )
+        sc_p = run_d / "scorecard_d8_strict.json"
+        mod._durable_atomic_write_json(
+            sc_p,
+            {
+                "suite": mod.SUITE_NAME,
+                "generated_utc": now_iso,
+                "gates": {f"gate{i}": {"passed": True, "checks": {}} for i in range(1, 6)},
+            },
+        )
+        sc_sha = mod._sha256_file(sc_p)
+        claim_sha = mod._complete_one_shot_execution_claim(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None, scorecard_sha256=sc_sha,
+        )
+        handle.release()
+
+        exp_keys = {(v, law_id, draw_idx, ctrl) for v in ("round10_unified", "v35_base", "round9_unified")}
+        lw_obj = types.SimpleNamespace(
+            law_id=law_id, has_unseen_capture_shift=bool(with_prefix),
+            outcome_type="binary", draws=(0,), has_numeric_notes=False,
+        )
+        hooks = _make_mock_rescore_hooks({(law_id, draw_idx, ctrl): (lw_obj, study, None)})
+        if with_prefix:
+            orig_eval = hooks["evaluator_fn"]
+
+            def _eval_with_cap(**kw: Any) -> dict[str, Any]:
+                out = orig_eval(**kw)
+                out["oracle"]["has_unseen_capture_shift"] = True
+                return out
+
+            hooks["evaluator_fn"] = _eval_with_cap
+        kw_v = dict(
+            expected_git_head=_MOCK_HEAD,
+            expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR,
+            expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+            expected_commitments_sha256=comm_sha,
+            expected_claim_sha256=claim_sha,
+            expected_job_keys=exp_keys,
+            expected_total_jobs=3,
+            require_text_controls=False,
+            _claim_root_override=reg_d,
+        )
+        rep_s = mod.verify_sealed_run(run_d, recompute_scorecard=False, **kw_v)
+        assert rep_s["structural_integrity_verified"] is True and rep_s["n_jobs_validated"] == 3
+        rep_f = mod.verify_sealed_run(run_d, recompute_scorecard=True, **hooks, **kw_v)
+        assert rep_f["oracle_rescore_verified"] is True and rep_f["n_jobs_scored"] == 3
+        return comm_sha, claim_sha, kw_v, hooks
+
+    env_child = dict(os.environ)
+    env_child["PYTHONPATH"] = str(REPO_ROOT)
+    env_child["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # --- PART A: AUD10-M1G-P1-01 — Real `spawn` ProcessPoolExecutor Abrupt Parent Death (Ordinary + Prefix) ---
+    # Write a small importable helper script in tmp_path so `mp.get_context("spawn")` can pickle the worker!
+    spawn_harness = tmp_path / "m1i_spawn_parent_death.py"
+    spawn_harness.write_text(
+        r'''
+import hashlib, json, multiprocessing as mp, os, sys, time, types
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+import numpy as np
+import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
+from oci.swarm_pipeline.schema import CausalPrediction, FactualStudy
+from scripts.swarm import run_r10_dev_sweep as dev_adj, run_r10_sealed_eval as mod
+from tests.test_r10_sealed_runner import _mock_pred
+
+
+def _spawned_worker(cfg):
+    run_d = Path(cfg["run_dir"])
+    sync_d = Path(cfg["sync_dir"])
+    pause_mode = cfg["pause_mode"]
+    with_prefix = bool(cfg["with_prefix"])
+    prov = cfg["prov"]
+    law_id, draw_idx, ctrl = cfg["law_id"], int(cfg["draw_idx"]), cfg["ctrl"]
+    sid = cfg["sid"]
+    k_pref = int(cfg["k_pref"])
+    job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+    paused_flag = sync_d / "worker_paused.json"
+    release_flag = sync_d / "release_worker.flag"
+
+    study = FactualStudy(
+        study_id=sid, outcome_type="binary", modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8), Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4, X_manual_ctx=np.zeros((8, 2), dtype=np.float64), X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    pf = _mock_pred("S3")
+    pp = None
+    if with_prefix:
+        ex_p = json.loads(json.dumps(pf.extra))
+        ex_p["query_structural_supported"] = list(pf.extra["query_structural_supported"][:k_pref])
+        ex_p["capture_state_shift"]["unseen_modality_capture_query_mask"] = [False] * k_pref
+        ex_p["capture_state_shift"]["unseen_joint_pattern_query_mask"] = [False] * k_pref
+        pp = CausalPrediction(
+            mu0=np.asarray(pf.mu0[:k_pref], dtype=np.float64), mu1=np.asarray(pf.mu1[:k_pref], dtype=np.float64),
+            cate=np.asarray(pf.cate[:k_pref], dtype=np.float64), propensity_q=np.asarray(pf.propensity_q[:k_pref], dtype=np.float64),
+            ate=float(pf.ate), ate_se=float(pf.ate_se), ate_ci_low=float(pf.ate_ci_low), ate_ci_high=float(pf.ate_ci_high),
+            extra=ex_p,
+        )
+
+    class _StubEst:
+        def fit_predict(self, st, seed=0):
+            return pp if (with_prefix and st.n_q == k_pref) else pf
+
+    truth = types.SimpleNamespace(tier=mod.SUITE_NAME, ate_pop=0.10, outcome_scale=1.0, eif_se_n=0.05, horizon=None)
+    lw = types.SimpleNamespace(
+        law_id=law_id, family_id="mock_fam", stress_family=("F2" if with_prefix else "F1"),
+        evaluation_group=("missingness_shift" if with_prefix else "calibration_hte"),
+        outcome_type="binary", modality="tabular_only", structurally_identified=True,
+        ate_feasible=True, ate_infeasibility_kind=None, cate_feasible=True,
+        cate_is_null_or_underpowered=False, has_unseen_capture_shift=with_prefix,
+        draws=(0,), has_numeric_notes=False, sample_draw=lambda di: (study, truth),
+    )
+    dgps_mod.get_adversarial_healthcare_r10_sealed_eval_laws = lambda: [lw]
+    mod._build_r10_estimator = lambda v: _StubEst()
+    dev_adj._evaluate_single_prediction = lambda **kw: {
+        "job_key": job_key, "status": "ok", "variant": kw["variant"],
+        "law_id": kw["law"].law_id, "draw_idx": int(kw["draw_idx"]), "control_kind": kw["control_kind"],
+        "study_input_digest": kw["study_digest"], "commit_sha": kw["commit_sha"],
+        "outcome_type": "binary", "runtime_sec": float(kw["runtime_sec"]),
+        "oracle": ({"horizon": None, "has_unseen_capture_shift": True} if with_prefix else {"horizon": None}),
+        "validation": {
+            "validate_ok": True, "full_arg_validated": True, "strict_digest_ok": True,
+            "digest_sha256": str(kw["pred"].digest(sid, kw["variant"], version="v3", strict=True)), "state": "S3",
+        },
+        "decision": {"abstained": False},
+        "metrics": {"ate_pred": float(kw["pred"].ate), "ate_se": float(kw["pred"].ate_se),
+                    "ate_ci_low": float(kw["pred"].ate_ci_low), "ate_ci_high": float(kw["pred"].ate_ci_high)},
+        "arrays": {"mu0_pred": kw["pred"].mu0.tolist(), "mu1_pred": kw["pred"].mu1.tolist(), "cate_pred": kw["pred"].cate.tolist()},
+        "diagnostics": {"abstained": False},
+    }
+    dev_adj._compute_estimator_config_sha256 = lambda est, v: hashlib.sha256(f"mock|{v}|{prov['git_head']}".encode("utf-8")).hexdigest()
+
+    def _wait_release():
+        paused_flag.write_text(json.dumps({"worker_pid": os.getpid()}), encoding="utf-8")
+        deadline = time.monotonic() + 25.0
+        while not release_flag.exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for release_worker.flag")
+            time.sleep(0.01)
+
+    if pause_mode == "after_root_check":
+        orig_mkdir = Path.mkdir
+        paused_once = [False]
+        def _hook_mkdir(self, *a, **kw):
+            res = orig_mkdir(self, *a, **kw)
+            if not paused_once[0] and self.name == mod.JOB_PUBLICATION_STAGING_DIRNAME:
+                paused_once[0] = True
+                _wait_release()
+            return res
+        Path.mkdir = _hook_mkdir
+    elif pause_mode == "before_live_npz_replace":
+        orig_replace = os.replace
+        paused_once = [False]
+        def _hook_replace(src, dst):
+            if not paused_once[0] and Path(dst).parent.name == "predictions" and Path(dst).suffix == ".npz":
+                paused_once[0] = True
+                _wait_release()
+            return orig_replace(src, dst)
+        os.replace = _hook_replace
+
+    res = mod._worker_run_sealed_estimator_job({
+        "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx, "control_kind": ctrl,
+        "seed": 0, "provenance": prov,
+        "job_path": str(run_d / "jobs" / "round10_unified" / f"{job_key}.json"),
+        "commit_path": str(run_d / "commitments" / f"round10_unified__{job_key}.json"),
+        "predictions_dir": str(run_d / "predictions"), "allow_resume": False,
+        "claim_id": cfg["claim_id"], "claim_nonce": cfg["claim_nonce"],
+        "valid_run_nonces": [cfg["claim_nonce"]], "expected_ledger_entry": None,
+    })
+    (sync_d / "worker_result.json").write_text(json.dumps(res), encoding="utf-8")
+    return res
+
+
+def main():
+    cfg = json.loads(sys.argv[1])
+    run_d = Path(cfg["run_dir"])
+    reg_d = Path(cfg["reg_dir"])
+    sync_d = Path(cfg["sync_dir"])
+    h = mod._acquire_one_shot_execution_claim(
+        run_d, provenance=cfg["prov"], resume_interrupted_run=False, _claim_root_override=reg_d
+    )
+    mod._durable_mkdir(run_d / mod.JOB_PUBLICATION_STAGING_DIRNAME)
+    cfg["claim_id"] = h.claim_id
+    cfg["claim_nonce"] = h.run_nonce
+    (sync_d / "parent_claim.json").write_text(
+        json.dumps({"claim_id": h.claim_id, "claim_nonce": h.run_nonce, "parent_pid": os.getpid()}),
+        encoding="utf-8",
+    )
+    ctx = mp.get_context("spawn")
+    pool = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+    pool.submit(_spawned_worker, cfg)
+    paused_flag = sync_d / "worker_paused.json"
+    deadline = time.monotonic() + 25.0
+    while not paused_flag.exists():
+        if time.monotonic() > deadline:
+            os._exit(99)
+        time.sleep(0.01)
+    # Abrupt parent death WITHOUT shutting down the spawned ProcessPoolExecutor!
+    os._exit(137)
+
+
+if __name__ == "__main__":
+    main()
+''',
+        encoding="utf-8",
+    )
+
+    env_spawn = dict(env_child)
+    env_spawn["PYTHONPATH"] = f"{REPO_ROOT}:{tmp_path}"
+    completed_clean_archives: dict[bool, tuple[Path, Path, dict[str, Any], dict[str, Any]]] = {}
+
+    for pause_mode in ("after_root_check", "before_live_npz_replace"):
+        for with_prefix in (False, True):
+            tag = f"spawn_die_{pause_mode}_{'pref' if with_prefix else 'ord'}"
+            run_s = tmp_path / tag
+            reg_s = tmp_path / f"reg_{tag}"
+            sync_s = tmp_path / f"sync_{tag}"
+            sync_s.mkdir(parents=True, exist_ok=True)
+            cfg_s = {
+                "run_dir": str(run_s), "reg_dir": str(reg_s), "sync_dir": str(sync_s),
+                "pause_mode": pause_mode, "with_prefix": with_prefix, "prov": prov,
+                "law_id": law_id, "draw_idx": draw_idx, "ctrl": ctrl, "sid": sid, "k_pref": k_pref,
+            }
+            p_par = subprocess.Popen(
+                [sys.executable, str(spawn_harness), json.dumps(cfg_s)],
+                cwd=str(REPO_ROOT), env=env_spawn,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            par_rc = p_par.wait(timeout=30)
+            assert par_rc == 137, f"{tag}: expected parent 137, got {par_rc}"
+            w_info = json.loads((sync_s / "worker_paused.json").read_text(encoding="utf-8"))
+            p_info = json.loads((sync_s / "parent_claim.json").read_text(encoding="utf-8"))
+            w_pid = int(w_info["worker_pid"])
+            assert mod._pid_is_alive(w_pid), f"{tag}: spawned worker {w_pid} unexpectedly dead"
+
+            try:
+                # While spawned worker is ALIVE: recovery claim acquisition & temp cleanup MUST FAIL CLOSED!
+                with pytest.raises(mod.SealedExecutionError, match="active publisher"):
+                    mod._acquire_one_shot_execution_claim(
+                        run_s, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_s
+                    )
+                with pytest.raises(mod.SealedExecutionError, match="active publisher"):
+                    mod._cleanup_abandoned_install_temp_files(run_s)
+                with pytest.raises(mod.SealedExecutionError, match="active publisher"):
+                    mod._finalize_archive_cleanliness_before_scoring(run_s)
+                # Shared staging root & any active installation temp MUST be 100% preserved!
+                assert (run_s / mod.JOB_PUBLICATION_STAGING_DIRNAME).is_dir()
+                if pause_mode == "before_live_npz_replace":
+                    active_tmps = [p for p in (run_s / "predictions").iterdir() if p.name.startswith(".")]
+                    assert len(active_tmps) == 1, f"{tag}: active temp was deleted prematurely!"
+            finally:
+                # Release spawned worker and wait for it to finish & drop LOCK_SH!
+                (sync_s / "release_worker.flag").write_text("go", encoding="utf-8")
+                dl = time.monotonic() + 25.0
+                while not (sync_s / "worker_result.json").exists():
+                    assert time.monotonic() < dl, f"{tag}: spawned worker did not complete"
+                    time.sleep(0.02)
+                # Wait briefly for worker process to release LOCK_SH & exit cleanly
+                dl_exit = time.monotonic() + 15.0
+                while mod._pid_is_alive(w_pid) and time.monotonic() < dl_exit:
+                    time.sleep(0.02)
+                if mod._pid_is_alive(w_pid):
+                    # Spawned pool worker stays idle waiting on dead pool pipe after finishing `_worker_run_sealed_estimator_job`
+                    # (its `_publisher_shared_guard` has ALREADY released `LOCK_SH` in `finally:`!)
+                    try:
+                        os.kill(w_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+            w_res = json.loads((sync_s / "worker_result.json").read_text(encoding="utf-8"))
+            assert w_res["status"] == "ok", f"{tag}: spawned worker failed instead of succeeding: {w_res}"
+
+            # Now publisher quiescence IS established: recovery adopts committed job cleanly WITHOUT re-fitting!
+            h2 = mod._acquire_one_shot_execution_claim(
+                run_s, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_s
+            )
+            rem_s, ad_s, n_ad_s, _ = mod._adopt_unrecorded_prior_checkpoints(
+                [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx, "control_kind": ctrl,
+                  "job_path": str(run_s / "jobs" / "round10_unified" / f"{job_key}.json"),
+                  "commit_path": str(run_s / "commitments" / f"round10_unified__{job_key}.json")}],
+                claim_handle=h2, ext_ledger={}, predictions_dir=run_s / "predictions",
+                provenance=prov, study_digest_resolver=lambda lid, di, ck: sdig,
+            )
+            assert n_ad_s == 1 and len(rem_s) == 0
+            r10_c = ad_s[("round10_unified", law_id, draw_idx, ctrl)]
+            assert r10_c["claim_id"] == p_info["claim_id"] and r10_c["claim_nonce"] == p_info["claim_nonce"]
+            _, _, kw_s, hooks_s = _finish_archive_and_verify(
+                run_s, reg_s, h2, {"round10_unified": r10_c}, with_prefix=with_prefix
+            )
+            if pause_mode == "after_root_check":
+                completed_clean_archives[with_prefix] = (run_s, reg_s, kw_s, hooks_s)
+
+    # --- PART B: AUD10-M1E-P1-01 — Unified Strict Marker Auth + Post-Install Byte Auth + 0 rmtree ---
+    truth_b = types.SimpleNamespace(tier=mod.SUITE_NAME, ate_pop=0.10, outcome_scale=1.0, eif_se_n=0.05, horizon=None)
+    for with_prefix in (False, True):
+        mode = "pref" if with_prefix else "ord"
+        pf_b, pp_b = _make_pred_and_pref(with_prefix)
+        synth_lw = types.SimpleNamespace(
+            law_id=law_id, family_id="mock_fam", stress_family=("F2" if with_prefix else "F1"),
+            evaluation_group=("missingness_shift" if with_prefix else "calibration_hte"),
+            outcome_type="binary", modality="tabular_only", structurally_identified=True,
+            ate_feasible=True, ate_infeasibility_kind=None, cate_feasible=True,
+            cate_is_null_or_underpowered=False, has_unseen_capture_shift=bool(with_prefix),
+            draws=(0,), has_numeric_notes=False, sample_draw=lambda di, _tr=truth_b: (study, _tr),
+        )
+        monkeypatch.setattr(dgps_mod, "get_adversarial_healthcare_r10_sealed_eval_laws", lambda _lw=synth_lw: [_lw])
+
+        # B1: Unledgered complete-live surviving marker with ALL 4 Astra §5.6 discrepancies (parent + worker)
+        for mut_kind in ("manifest_sha256", "study_id", "runtime_sec", "extra_field"):
+            run_m = tmp_path / f"b1_live_marker_{mode}_{mut_kind}"
+            reg_m = tmp_path / f"reg_b1_{mode}_{mut_kind}"
+            hm1 = mod._acquire_one_shot_execution_claim(
+                run_m, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_m
+            )
+            nm1 = hm1.run_nonce
+            rec_m = _make_record("round10_unified", pf_b, claim_id=hm1.claim_id, claim_nonce=nm1, with_prefix=with_prefix)
+            jp_m = run_m / "jobs" / "round10_unified" / f"{job_key}.json"
+            cp_m = run_m / "commitments" / f"round10_unified__{job_key}.json"
+            _, comm_m, _ = mod.publish_sealed_job_artifacts(
+                pred=pf_b, record=rec_m, provenance=prov, claim_id=hm1.claim_id, claim_nonce=nm1,
+                suite=mod.SUITE_NAME, variant="round10_unified", law_id=law_id, draw_idx=draw_idx,
+                control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig, require_v3_strict=True,
+                runtime_sec=1.0, predictions_dir=run_m / "predictions", job_path=jp_m, commit_path=cp_m,
+                pred_pref=pp_b, prefix_study_id=(sid if with_prefix else None),
+                prefix_study_input_digest=(pref_dig if with_prefix else None),
+                prefix_k=(k_pref if with_prefix else None),
+            )
+            stage_m = run_m / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+            stage_m.mkdir(parents=True, exist_ok=True)
+            live_jm = json.loads(jp_m.read_text(encoding="utf-8"))
+            bdoc_m = mod._expected_publication_bundle_fields(
+                variant="round10_unified", law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                claim_id=hm1.claim_id, claim_nonce=nm1, provenance=prov, study_id=sid,
+                study_input_digest=sdig, npz_file=comm_m["npz_file"], npz_file_sha256=comm_m["npz_file_sha256"],
+                prefix_npz_file=(live_jm["capture_shift_batch_indep"]["prefix_artifact"]["npz_file"] if with_prefix else None),
+                prefix_npz_file_sha256=(live_jm["capture_shift_batch_indep"]["prefix_artifact"]["npz_file_sha256"] if with_prefix else None),
+                job_file_sha256=mod._sha256_file(jp_m), commit_file_sha256=mod._sha256_file(cp_m),
+                prediction_digest=comm_m["prediction_digest"], extra_sha256=comm_m["extra_sha256"],
+                bundle_sha256=comm_m["bundle_sha256"], runtime_sec=float(comm_m["runtime_sec"]),
+            )
+            bdoc_m["staged_utc"] = mod._utc_now_iso()
+            if mut_kind == "manifest_sha256":
+                bdoc_m["manifest_sha256"] = "f" * 64
+            elif mut_kind == "study_id":
+                bdoc_m["study_id"] = "wrong_study_id"
+            elif mut_kind == "runtime_sec":
+                bdoc_m["runtime_sec"] = 999.0
+            else:
+                bdoc_m["unexpected_extra"] = "tampered"
+            bp_m = stage_m / "publication_bundle.json"
+            bp_m.write_text(json.dumps(bdoc_m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            bp_sha_orig = mod._sha256_file(bp_m)
+            mod._mark_one_shot_claim_interrupted(hm1, reason=f"b1_{mut_kind}")
+            hm1.release()
+
+            hm2 = mod._acquire_one_shot_execution_claim(
+                run_m, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_m
+            )
+            try:
+                # Parent synchronous adoption MUST refuse TWICE & preserve contradictory marker!
+                for _attempt in range(2):
+                    with pytest.raises(RuntimeError, match="publication_bundle.json"):
+                        mod._adopt_unrecorded_prior_checkpoints(
+                            [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                              "control_kind": ctrl, "job_path": str(jp_m), "commit_path": str(cp_m)}],
+                            claim_handle=hm2, ext_ledger={}, predictions_dir=run_m / "predictions",
+                            provenance=prov, study_digest_resolver=lambda lid, di, ck: sdig,
+                        )
+                    assert bp_m.is_file() and mod._sha256_file(bp_m) == bp_sha_orig
+                # Worker recovery MUST ALSO refuse TWICE & preserve contradictory marker!
+                for _attempt in range(2):
+                    with pytest.raises(RuntimeError, match="publication_bundle.json"):
+                        mod._worker_run_sealed_estimator_job({
+                            "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                            "control_kind": ctrl, "seed": 0, "provenance": prov,
+                            "job_path": str(jp_m), "commit_path": str(cp_m),
+                            "predictions_dir": str(run_m / "predictions"), "allow_resume": True,
+                            "claim_id": hm2.claim_id, "claim_nonce": hm2.run_nonce,
+                            "valid_run_nonces": list(hm2.known_run_nonces), "expected_ledger_entry": None,
+                        })
+                    assert bp_m.is_file() and mod._sha256_file(bp_m) == bp_sha_orig
+            finally:
+                hm2.release()
+
+        # B2: Genuine post-marker-crash interrupted publication (ZERO live artifacts) with contradictory manifest_sha256
+        run_b2 = tmp_path / f"b2_post_marker_crash_{mode}"
+        reg_b2 = tmp_path / f"reg_b2_{mode}"
+        hb2_1 = mod._acquire_one_shot_execution_claim(
+            run_b2, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_b2
+        )
+        nb2_1 = hb2_1.run_nonce
+        rec_b2 = _make_record("round10_unified", pf_b, claim_id=hb2_1.claim_id, claim_nonce=nb2_1, with_prefix=with_prefix)
+        jp_b2 = run_b2 / "jobs" / "round10_unified" / f"{job_key}.json"
+        cp_b2 = run_b2 / "commitments" / f"round10_unified__{job_key}.json"
+        orig_inst_b2 = mod._install_committed_publication_bundle
+        monkeypatch.setattr(mod, "_install_committed_publication_bundle", lambda **kw: (_ for _ in ()).throw(RuntimeError("stop_right_after_bundle")))
+        try:
+            with pytest.raises(RuntimeError, match="stop_right_after_bundle"):
+                mod.publish_sealed_job_artifacts(
+                    pred=pf_b, record=rec_b2, provenance=prov, claim_id=hb2_1.claim_id, claim_nonce=nb2_1,
+                    suite=mod.SUITE_NAME, variant="round10_unified", law_id=law_id, draw_idx=draw_idx,
+                    control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig, require_v3_strict=True,
+                    runtime_sec=1.0, predictions_dir=run_b2 / "predictions", job_path=jp_b2, commit_path=cp_b2,
+                    pred_pref=pp_b, prefix_study_id=(sid if with_prefix else None),
+                    prefix_study_input_digest=(pref_dig if with_prefix else None),
+                    prefix_k=(k_pref if with_prefix else None),
+                )
+        finally:
+            monkeypatch.setattr(mod, "_install_committed_publication_bundle", orig_inst_b2)
+        assert not jp_b2.exists() and not cp_b2.exists()
+        bp_b2 = run_b2 / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}" / "publication_bundle.json"
+        b2_obj = json.loads(bp_b2.read_text(encoding="utf-8"))
+        b2_obj["manifest_sha256"] = "e" * 64
+        bp_b2.write_text(json.dumps(b2_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        bp_b2_sha = mod._sha256_file(bp_b2)
+        mod._mark_one_shot_claim_interrupted(hb2_1, reason="b2_manifest_mismatch")
+        hb2_1.release()
+        hb2_2 = mod._acquire_one_shot_execution_claim(
+            run_b2, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_b2
+        )
+        try:
+            for _attempt in range(2):
+                with pytest.raises(RuntimeError, match="contradicting publication_bundle.json field 'manifest_sha256'"):
+                    mod._adopt_unrecorded_prior_checkpoints(
+                        [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                          "control_kind": ctrl, "job_path": str(jp_b2), "commit_path": str(cp_b2)}],
+                        claim_handle=hb2_2, ext_ledger={}, predictions_dir=run_b2 / "predictions",
+                        provenance=prov, study_digest_resolver=lambda lid, di, ck: sdig,
+                    )
+                assert bp_b2.is_file() and mod._sha256_file(bp_b2) == bp_b2_sha and not jp_b2.exists()
+            for _attempt in range(2):
+                with pytest.raises(RuntimeError, match="contradicting publication_bundle.json field 'manifest_sha256'"):
+                    mod._worker_run_sealed_estimator_job({
+                        "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                        "control_kind": ctrl, "seed": 0, "provenance": prov,
+                        "job_path": str(jp_b2), "commit_path": str(cp_b2),
+                        "predictions_dir": str(run_b2 / "predictions"), "allow_resume": True,
+                        "claim_id": hb2_2.claim_id, "claim_nonce": hb2_2.run_nonce,
+                        "valid_run_nonces": list(hb2_2.known_run_nonces), "expected_ledger_entry": None,
+                    })
+                assert bp_b2.is_file() and mod._sha256_file(bp_b2) == bp_b2_sha and not jp_b2.exists()
+        finally:
+            hb2_2.release()
+
+        # B3: Post-install staging mutation right after final commitment install before cleanup (Astra §5.9)
+        orig_dur_inst = mod._durable_install_file
+        for mut_target in ("marker_manifest", "staged_job_bytes"):
+            run_b3 = tmp_path / f"b3_post_install_mut_{mode}_{mut_target}"
+            reg_b3 = tmp_path / f"reg_b3_{mode}_{mut_target}"
+            hb3 = mod._acquire_one_shot_execution_claim(
+                run_b3, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_b3
+            )
+            rec_b3 = _make_record("round10_unified", pf_b, claim_id=hb3.claim_id, claim_nonce=hb3.run_nonce, with_prefix=with_prefix)
+            jp_b3 = run_b3 / "jobs" / "round10_unified" / f"{job_key}.json"
+            cp_b3 = run_b3 / "commitments" / f"round10_unified__{job_key}.json"
+            stage_b3 = run_b3 / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+
+            def _mutate_after_commit_install(src: Path, dst: Path, *, expected_sha256: str, _mt: str = mut_target, _sd: Path = stage_b3) -> None:
+                orig_dur_inst(src, dst, expected_sha256=expected_sha256)
+                if dst.parent.name == "commitments":
+                    if _mt == "marker_manifest":
+                        bp3 = _sd / "publication_bundle.json"
+                        bd3 = json.loads(bp3.read_text(encoding="utf-8"))
+                        bd3["manifest_sha256"] = "d" * 64
+                        bp3.write_text(json.dumps(bd3, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    else:
+                        (_sd / "job.json").write_text('{"mutated": true}\n', encoding="utf-8")
+
+            monkeypatch.setattr(mod, "_durable_install_file", _mutate_after_commit_install)
+            try:
+                with pytest.raises(RuntimeError, match="Refusing (staging|recovery) cleanup"):
+                    mod.publish_sealed_job_artifacts(
+                        pred=pf_b, record=rec_b3, provenance=prov, claim_id=hb3.claim_id, claim_nonce=hb3.run_nonce,
+                        suite=mod.SUITE_NAME, variant="round10_unified", law_id=law_id, draw_idx=draw_idx,
+                        control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig, require_v3_strict=True,
+                        runtime_sec=1.0, predictions_dir=run_b3 / "predictions", job_path=jp_b3, commit_path=cp_b3,
+                        pred_pref=pp_b, prefix_study_id=(sid if with_prefix else None),
+                        prefix_study_input_digest=(pref_dig if with_prefix else None),
+                        prefix_k=(k_pref if with_prefix else None),
+                    )
+                # Mutated staging evidence MUST be preserved untouched!
+                assert (stage_b3 / "publication_bundle.json").is_file()
+                assert (stage_b3 / "job.json").is_file()
+            finally:
+                monkeypatch.setattr(mod, "_durable_install_file", orig_dur_inst)
+                hb3.release()
+
+        # B4: ALL 4 previously-rmtree strictly uncommitted paths MUST preserve foreign files (Astra §5.11)!
+        for path_kind in ("parent_adopt", "worker_resume", "direct_publish", "pre_pub_exception"):
+            run_b4 = tmp_path / f"b4_uncommitted_foreign_{mode}_{path_kind}"
+            reg_b4 = tmp_path / f"reg_b4_{mode}_{path_kind}"
+            hb4 = mod._acquire_one_shot_execution_claim(
+                run_b4, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_b4
+            )
+            stage_b4 = run_b4 / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+            stage_b4.mkdir(parents=True, exist_ok=True)
+            foreign_f = stage_b4 / "foreign_evidence.txt"
+            foreign_f.write_text("must not be deleted", encoding="utf-8")
+            jp_b4 = run_b4 / "jobs" / "round10_unified" / f"{job_key}.json"
+            cp_b4 = run_b4 / "commitments" / f"round10_unified__{job_key}.json"
+            try:
+                if path_kind == "parent_adopt":
+                    with pytest.raises(RuntimeError, match="unexpected foreign entry"):
+                        mod._adopt_unrecorded_prior_checkpoints(
+                            [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                              "control_kind": ctrl, "job_path": str(jp_b4), "commit_path": str(cp_b4)}],
+                            claim_handle=hb4, ext_ledger={}, predictions_dir=run_b4 / "predictions",
+                            provenance=prov, study_digest_resolver=lambda lid, di, ck: sdig,
+                        )
+                elif path_kind == "worker_resume":
+                    with pytest.raises(RuntimeError, match="unexpected foreign entry"):
+                        mod._worker_run_sealed_estimator_job({
+                            "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                            "control_kind": ctrl, "seed": 0, "provenance": prov,
+                            "job_path": str(jp_b4), "commit_path": str(cp_b4),
+                            "predictions_dir": str(run_b4 / "predictions"), "allow_resume": True,
+                            "claim_id": hb4.claim_id, "claim_nonce": hb4.run_nonce,
+                            "valid_run_nonces": [hb4.run_nonce], "expected_ledger_entry": None,
+                        })
+                elif path_kind == "direct_publish":
+                    rec_b4 = _make_record("round10_unified", pf_b, claim_id=hb4.claim_id, claim_nonce=hb4.run_nonce, with_prefix=with_prefix)
+                    with pytest.raises(RuntimeError, match="unexpected foreign entry"):
+                        mod.publish_sealed_job_artifacts(
+                            pred=pf_b, record=rec_b4, provenance=prov, claim_id=hb4.claim_id, claim_nonce=hb4.run_nonce,
+                            suite=mod.SUITE_NAME, variant="round10_unified", law_id=law_id, draw_idx=draw_idx,
+                            control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig, require_v3_strict=True,
+                            runtime_sec=1.0, predictions_dir=run_b4 / "predictions", job_path=jp_b4, commit_path=cp_b4,
+                            pred_pref=pp_b, prefix_study_id=(sid if with_prefix else None),
+                            prefix_study_input_digest=(pref_dig if with_prefix else None),
+                            prefix_k=(k_pref if with_prefix else None),
+                        )
+                else:
+                    # Pre-publication worker exception inside `try:` (plant foreign file right as estimator throws)
+                    foreign_f.unlink()
+                    stage_b4.rmdir()
+                    def _boom_est_planting_foreign(_v: str, _sd: Path = stage_b4, _ff: Path = foreign_f) -> Any:
+                        _sd.mkdir(parents=True, exist_ok=True)
+                        _ff.write_text("must not be deleted", encoding="utf-8")
+                        raise RuntimeError("pre_pub_boom_with_foreign")
+                    monkeypatch.setattr(mod, "_build_r10_estimator", _boom_est_planting_foreign)
+                    res_b4 = mod._worker_run_sealed_estimator_job({
+                        "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                        "control_kind": ctrl, "seed": 0, "provenance": prov,
+                        "job_path": str(jp_b4), "commit_path": str(cp_b4),
+                        "predictions_dir": str(run_b4 / "predictions"), "allow_resume": False,
+                        "claim_id": hb4.claim_id, "claim_nonce": hb4.run_nonce,
+                        "valid_run_nonces": [hb4.run_nonce], "expected_ledger_entry": None,
+                    })
+                    assert res_b4["status"] == "error" and res_b4["error_phase"] == "pre_publication"
+                assert foreign_f.is_file(), f"{mode}/{path_kind}: foreign file in uncommitted stage dir was DELETED!"
+            finally:
+                hb4.release()
+
+        # Clean Phase-1 uncommitted control (only recognized staged files -> cleaned deterministically!)
+        run_p1ok = tmp_path / f"b4_clean_phase1_{mode}"
+        reg_p1ok = tmp_path / f"reg_b4_clean_{mode}"
+        hp1 = mod._acquire_one_shot_execution_claim(
+            run_p1ok, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_p1ok
+        )
+        try:
+            st_p1 = run_p1ok / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+            st_p1.mkdir(parents=True, exist_ok=True)
+            (st_p1 / "job.json").write_text("{}\n", encoding="utf-8")
+            (st_p1 / ".publication_bundle.json.tmp.99999.1").write_text("{}\n", encoding="utf-8")
+            rem_p1, _, n_p1, _ = mod._adopt_unrecorded_prior_checkpoints(
+                [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                  "control_kind": ctrl, "job_path": str(run_p1ok / "jobs" / "round10_unified" / f"{job_key}.json"),
+                  "commit_path": str(run_p1ok / "commitments" / f"round10_unified__{job_key}.json")}],
+                claim_handle=hp1, ext_ledger={}, predictions_dir=run_p1ok / "predictions",
+                provenance=prov, study_digest_resolver=lambda lid, di, ck: sdig,
+            )
+            assert n_p1 == 0 and len(rem_p1) == 1 and not st_p1.exists()
+        finally:
+            hp1.release()
+
+    # --- PART C: AUD10-M1G-P2-01 — Complete Cleanliness + Unconditional Offline Commitment Bijection ---
+    for with_prefix in (False, True):
+        run_c, reg_c, kw_c, hooks_c = completed_clean_archives[with_prefix]
+        # C1: Visible `*.tmp*` at root AND subdirs + leftover `.publisher_quiescence.lock` MUST be rejected!
+        bad_files = [
+            run_c / "run_meta.json.tmp",
+            run_c / "run_meta.json.tmp.99999.1",
+            run_c / mod.PUBLISHER_QUIESCENCE_LOCK_FILENAME,
+            run_c / "predictions" / "visible.tmp.npz",
+            run_c / "jobs" / "round10_unified" / "visible.tmp.json",
+        ]
+        for bf in bad_files:
+            bf.write_text("bad", encoding="utf-8")
+            try:
+                for recomp in (False, True):
+                    with pytest.raises(mod.SealedVerificationError, match="Abandoned temporary"):
+                        mod.verify_sealed_run(
+                            run_c, recompute_scorecard=recomp, **(hooks_c if recomp else {}), **kw_c
+                        )
+            finally:
+                bf.unlink()
+
+        # C2: Pre-scoring finalizer cleans production-shaped abandoned installation temps under LOCK_EX,
+        # removes empty staging root & `.publisher_quiescence.lock`, preserves receipt & operational diagnostics!
+        ab_tmp = run_c / "predictions" / ".round10_unified__law_m1i__d0__factual.npz.tmp.99999.1"
+        ab_tmp.write_text("stale tmp", encoding="utf-8")
+        (run_c / mod.JOB_PUBLICATION_STAGING_DIRNAME).mkdir(exist_ok=True)
+        op_dir_c = run_c / mod.OPERATIONAL_ERRORS_DIRNAME
+        op_dir_c.mkdir(exist_ok=True)
+        op_keep = op_dir_c / f"round10_unified__{job_key}__deadbeef.error.json"
+        op_keep.write_text('{"status":"error"}\n', encoding="utf-8")
+        mod._finalize_archive_cleanliness_before_scoring(run_c)
+        assert not ab_tmp.exists()
+        assert not (run_c / mod.JOB_PUBLICATION_STAGING_DIRNAME).exists()
+        assert not (run_c / mod.PUBLISHER_QUIESCENCE_LOCK_FILENAME).exists()
+        assert (run_c / mod.ONE_SHOT_CLAIM_FILENAME).is_file()
+        assert op_keep.is_file()
+        assert mod.verify_sealed_run(run_c, recompute_scorecard=False, **kw_c)["structural_integrity_verified"] is True
+        assert mod.verify_sealed_run(run_c, recompute_scorecard=True, **hooks_c, **kw_c)["oracle_rescore_verified"] is True
+
+        # C3: Missing individual commitment JSON MUST fail BOTH verifier modes even offline WITHOUT registry!
+        missing_reg = tmp_path / f"no_registry_{'pref' if with_prefix else 'ord'}"
+        kw_offline = dict(kw_c)
+        kw_offline["_claim_root_override"] = missing_reg
+        # Positive offline control (all commitments present -> PASSES structural & full!)
+        assert mod.verify_sealed_run(run_c, recompute_scorecard=False, **kw_offline)["structural_integrity_verified"] is True
+        assert mod.verify_sealed_run(run_c, recompute_scorecard=True, **hooks_c, **kw_offline)["oracle_rescore_verified"] is True
+        # Remove one individual commitment -> BOTH offline structural & full MUST reject!
+        victim_comm = run_c / "commitments" / f"round10_unified__{job_key}.json"
+        saved_comm_bytes = victim_comm.read_bytes()
+        victim_comm.unlink()
+        try:
+            for recomp in (False, True):
+                with pytest.raises(mod.SealedVerificationError, match="Missing required individual commitment JSON"):
+                    mod.verify_sealed_run(
+                        run_c, recompute_scorecard=recomp, **(hooks_c if recomp else {}), **kw_offline
+                    )
+        finally:
+            victim_comm.write_bytes(saved_comm_bytes)
+
 
 
 
