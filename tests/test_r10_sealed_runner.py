@@ -784,6 +784,8 @@ def test_p2_02f_canonical_utc_timestamp_accepts_valid(good_ts: str) -> None:
         "2026-12-27T24:00:00Z",       # hour 24
         "2026-12-27T18:50:60Z",       # second 60
         "2026-12-27T18:50:10.1234567Z",  # > 6 fractional digits
+        "2026-12-27T18:50:10Z\n",     # Astra P2-01: terminal newline
+        "\u0662\u0660\u0662\u0666-12-27T18:50:10Z",  # Astra P2-01: non-ASCII Arabic-Indic digits
     ],
 )
 def test_p2_02f_canonical_utc_timestamp_rejects_malformed(bad_ts: Any) -> None:
@@ -1571,3 +1573,243 @@ def test_permanent_retirement_guard_blocks_after_protocol_retires(
             confirm_sealed_unseal=True,
             expected_git_head=_MOCK_HEAD,
         )
+
+
+# ---------------------------------------------------------------------------
+# 10. M1 Internal Audit #1 Regressions (AUD10-M1-P1-01, P2-02, P2-03)
+# ---------------------------------------------------------------------------
+
+
+def test_aud10_m1_p1_01_resume_adopts_unrecorded_prior_nonce_before_fresh_jobs(
+    tmp_path: Path,
+) -> None:
+    """AUD10-M1-P1-01: Unrecorded nonce_1 checkpoints are adopted & ledgered BEFORE fresh nonce_2 jobs run."""
+    run_dir = tmp_path / "run_resume_order"
+    reg_dir = tmp_path / "claim_reg_resume_order"
+    prov = _mock_clean_provenance()
+
+    # Run 1 (nonce_1): acquire claim, write unrecorded checkpoint for job 0, then crash (interrupted)
+    h1 = mod._acquire_one_shot_execution_claim(
+        run_dir,
+        provenance=prov,
+        resume_interrupted_run=False,
+        _claim_root_override=reg_dir,
+    )
+    nonce_1 = h1.run_nonce
+    claim_id = h1.claim_id
+    preds_dir = run_dir / "predictions"
+    jobs_dir = run_dir / "jobs" / "round10_unified"
+    comms_dir = run_dir / "commitments"
+    preds_dir.mkdir(parents=True, exist_ok=True)
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    comms_dir.mkdir(parents=True, exist_ok=True)
+
+    npz0_name = "round10_unified__law_a__d0__factual.npz"
+    npz0_p = preds_dir / npz0_name
+    npz0_p.write_bytes(b"npz-job-0-nonce1")
+    npz0_sha = mod._sha256_file(npz0_p)
+    jp0 = jobs_dir / "law_a__d0__factual.json"
+    cp0 = comms_dir / "round10_unified__law_a__d0__factual.json"
+    study_dig_0 = "1" * 64
+    job0 = {
+        "status": "ok",
+        "variant": "round10_unified",
+        "law_id": "law_a",
+        "draw_idx": 0,
+        "control_kind": "factual",
+        "commit_sha": _MOCK_HEAD,
+        "study_input_digest": study_dig_0,
+        "claim_id": claim_id,
+        "claim_nonce": nonce_1,
+    }
+    comm0 = {
+        "variant": "round10_unified",
+        "law_id": "law_a",
+        "draw_idx": 0,
+        "control_kind": "factual",
+        "study_input_digest": study_dig_0,
+        "git_head": _MOCK_HEAD,
+        "worktree_content_sha256": prov["worktree_content_sha256"],
+        "npz_file": npz0_name,
+        "npz_file_sha256": npz0_sha,
+        "bundle_sha256": "a" * 64,
+        "runtime_sec": 0.4,
+        "claim_id": claim_id,
+        "claim_nonce": nonce_1,
+    }
+    jp0.write_text(json.dumps(job0), encoding="utf-8")
+    cp0.write_text(json.dumps(comm0), encoding="utf-8")
+    mod._mark_one_shot_claim_interrupted(h1, reason="simulated_crash_before_ledger_append")
+    h1.release()
+
+    # Run 2 (nonce_2): resume; adopt unrecorded nonce_1 checkpoint synchronously BEFORE fresh job 1 runs
+    h2 = mod._acquire_one_shot_execution_claim(
+        run_dir,
+        provenance=prov,
+        resume_interrupted_run=True,
+        _claim_root_override=reg_dir,
+    )
+    try:
+        nonce_2 = h2.run_nonce
+        assert h2.known_run_nonces == [nonce_1, nonce_2]
+        ext_ledger: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+        tasks = [
+            {
+                "variant": "round10_unified",
+                "law_id": "law_a",
+                "draw_idx": 0,
+                "control_kind": "factual",
+                "job_path": str(jp0),
+                "commit_path": str(cp0),
+            },
+            {
+                "variant": "round10_unified",
+                "law_id": "law_a",
+                "draw_idx": 1,
+                "control_kind": "factual",
+                "job_path": str(jobs_dir / "law_a__d1__factual.json"),
+                "commit_path": str(comms_dir / "round10_unified__law_a__d1__factual.json"),
+            },
+        ]
+        remaining, adopted, n_adopted, adopted_wall = mod._adopt_unrecorded_prior_checkpoints(
+            tasks,
+            claim_handle=h2,
+            ext_ledger=ext_ledger,
+            predictions_dir=preds_dir,
+            provenance=prov,
+            study_digest_resolver=lambda lid, di, ck: study_dig_0 if di == 0 else "2" * 64,
+        )
+        assert n_adopted == 1
+        assert abs(adopted_wall - 0.4) < 1e-12
+        assert ("round10_unified", "law_a", 0, "factual") in adopted
+        assert ("round10_unified", "law_a", 0, "factual") in ext_ledger
+        assert len(remaining) == 1 and remaining[0]["draw_idx"] == 1
+
+        # Now fresh job 1 finishes under nonce_2 and appends cleanly after nonce_1!
+        npz1_name = "round10_unified__law_a__d1__factual.npz"
+        (preds_dir / npz1_name).write_bytes(b"npz-job-1-nonce2")
+        jp1 = Path(remaining[0]["job_path"])
+        cp1 = Path(remaining[0]["commit_path"])
+        jp1.write_text(json.dumps({"status": "ok", "claim_id": claim_id, "claim_nonce": nonce_2}), encoding="utf-8")
+        comm1 = {
+            "variant": "round10_unified",
+            "law_id": "law_a",
+            "draw_idx": 1,
+            "control_kind": "factual",
+            "npz_file": npz1_name,
+            "bundle_sha256": "b" * 64,
+            "runtime_sec": 0.5,
+            "claim_id": claim_id,
+            "claim_nonce": nonce_2,
+        }
+        cp1.write_text(json.dumps(comm1), encoding="utf-8")
+        mod._record_completed_job_in_ledger(h2, job_path=jp1, commit_path=cp1, predictions_dir=preds_dir, comm=comm1)
+
+        # Ledger MUST load strictly with monotonic nonces [nonce_1, nonce_2]!
+        assert h2.ledger_path is not None
+        loaded, _ = mod._load_completed_jobs_ledger(
+            h2.ledger_path,
+            expected_claim_id=claim_id,
+            expected_valid_run_nonces=h2.known_run_nonces,
+            expected_count=h2.completed_jobs_count,
+            expected_ledger_sha256=h2.ledger_sha256,
+            expected_ledger_size_bytes=h2.ledger_size_bytes,
+            expected_chain_sha256=h2.ledger_chain_sha256,
+            allow_one_unanchored_tail=False,
+        )
+        assert len(loaded) == 2
+        assert loaded[("round10_unified", "law_a", 0, "factual")]["run_nonce"] == nonce_1
+        assert loaded[("round10_unified", "law_a", 1, "factual")]["run_nonce"] == nonce_2
+
+        # Attempting an out-of-order nonce_1 append after nonce_2 MUST fail closed!
+        with pytest.raises(RuntimeError, match="non-monotonic run_nonce"):
+            mod._record_completed_job_in_ledger(
+                h2,
+                job_path=jp0,
+                commit_path=cp0,
+                predictions_dir=preds_dir,
+                comm=dict(comm0, draw_idx=2),
+            )
+    finally:
+        h2.release()
+
+
+def test_aud10_m1_p2_02_and_p2_03_ledger_head_commitments_tok_prov_and_claim_flag(
+    tmp_path: Path,
+) -> None:
+    """AUD10-M1-P2-02 & P2-03: Strict ledger_head metadata, commitments dir, tokenizer_provenance, & claim flag."""
+    # (1) AUD10-M1-P2-02: Tampering ledger_head metadata fails verify_sealed_run!
+    for field_name, bad_val, err_pat in (
+        ("schema_version", "wrong_schema_v99", "Invalid ledger_head schema_version"),
+        ("suite", "wrong_suite", "suite/claim_id mismatch"),
+        ("run_nonce", "f" * 32, "ledger_head run_nonce"),
+        ("updated_utc", "2026-01-01 00:00:00+00:00", "RFC-3339"),
+    ):
+        run_d = tmp_path / f"run_lh_{field_name}"
+        reg_d = tmp_path / f"reg_lh_{field_name}"
+        exp_keys, comm_sha, reg_out, _ = _populate_mock_sealed_run(run_d, claim_reg=reg_d)
+        _, head_p = mod._suite_ledger_paths(reg_out)
+        head_obj = json.loads(head_p.read_text(encoding="utf-8"))
+        head_obj[field_name] = bad_val
+        head_p.write_text(json.dumps(head_obj), encoding="utf-8")
+        with pytest.raises(ValueError, match=err_pat):
+            mod.verify_sealed_run(
+                run_d,
+                **_verify_mock_kw(comm_sha=comm_sha, exp_keys=exp_keys, reg_dir=reg_out),
+            )
+
+    # (2) AUD10-M1-P2-03b: Deleting commitments/*.json when external ledger is authenticated MUST fail!
+    run_c = tmp_path / "run_missing_commit_json"
+    reg_c = tmp_path / "reg_missing_commit_json"
+    exp_keys_c, comm_sha_c, reg_out_c, _ = _populate_mock_sealed_run(run_c, claim_reg=reg_c)
+    first_comm = next((run_c / "commitments").glob("*.json"))
+    first_comm.unlink()
+    with pytest.raises(ValueError, match="Missing required individual commitment JSON"):
+        mod.verify_sealed_run(
+            run_c,
+            **_verify_mock_kw(comm_sha=comm_sha_c, exp_keys=exp_keys_c, reg_dir=reg_out_c),
+        )
+
+    # (3) AUD10-M1-P2-03c: Omitting tokenizer_provenance on note-bearing entry MUST fail even with recompute_scorecard=False!
+    run_tp = tmp_path / "run_missing_tok_prov"
+    reg_tp = tmp_path / "reg_missing_tok_prov"
+    exp_keys_tp, comm_sha_tp, reg_out_tp, _ = _populate_mock_sealed_run(run_tp, claim_reg=reg_tp)
+    tc_p = run_tp / "frozen_text_controls.json"
+    tc_doc = json.loads(tc_p.read_text(encoding="utf-8"))
+    del tc_doc["entries"][0]["tokenizer_surface_controls"]["tokenizer_provenance"]
+    tc_p.write_text(json.dumps(tc_doc), encoding="utf-8")
+    # Also update run_meta & claim's text_controls_sha256 so we isolate the structural tokenizer_provenance guard
+    new_tc_sha = mod._sha256_file(tc_p)
+    meta_p = run_tp / "run_meta.json"
+    meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+    meta_obj["text_controls_sha256"] = new_tc_sha
+    meta_p.write_text(json.dumps(meta_obj, indent=2, sort_keys=True), encoding="utf-8")
+    new_meta_sha = mod._sha256_file(meta_p)
+    for cp in (run_tp / mod.ONE_SHOT_CLAIM_FILENAME, mod._suite_claim_paths(reg_out_tp)[0]):
+        cd = json.loads(cp.read_text(encoding="utf-8"))
+        cd["text_controls_sha256"] = new_tc_sha
+        cd["run_meta_sha256"] = new_meta_sha
+        cp.write_text(json.dumps(cd, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required tokenizer_provenance"):
+        mod.verify_sealed_run(
+            run_tp,
+            **_verify_mock_kw(comm_sha=comm_sha_tp, exp_keys=exp_keys_tp, reg_dir=reg_out_tp),
+        )
+
+    # (4) AUD10-M1-P2-03a: When one-shot claim receipt is absent, job_claim_identity_verified MUST be False!
+    run_nc = tmp_path / "run_no_claim"
+    reg_nc = tmp_path / "reg_no_claim"
+    exp_keys_nc, comm_sha_nc, reg_out_nc, _ = _populate_mock_sealed_run(run_nc, claim_reg=reg_nc)
+    (run_nc / mod.ONE_SHOT_CLAIM_FILENAME).unlink()
+    rep_nc = mod.verify_sealed_run(
+        run_nc,
+        **_verify_mock_kw(comm_sha=comm_sha_nc, exp_keys=exp_keys_nc, reg_dir=reg_out_nc),
+    )
+    assert rep_nc["one_shot_claim_verified"] is False
+    assert rep_nc["job_claim_identity_verified"] is False
+    assert rep_nc["authoritative_sealed_verified"] is False
+    # P1-07: Without oracle rescoring (recompute_scorecard=False), n_jobs_scored MUST be 0 (not len(commitments)!)
+    assert rep_nc["n_jobs_committed"] == len(exp_keys_nc)
+    assert rep_nc["n_jobs_validated"] == len(exp_keys_nc)
+    assert rep_nc["n_jobs_oracle_rescored"] == 0
+    assert rep_nc["n_jobs_scored"] == 0

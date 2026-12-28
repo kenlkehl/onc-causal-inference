@@ -358,6 +358,262 @@ def _ctx_bounds_for_validate(study: FactualStudy) -> tuple[np.ndarray | None, np
     return None, None
 
 
+def _slice_study_query_prefix(study: FactualStudy, k_prefix: int) -> FactualStudy:
+    """P1-06: Build a deterministic paired truncated-query study preserving context & study_id identically."""
+    k = int(k_prefix)
+    if k < 1 or k >= int(study.n_q):
+        raise ValueError(
+            f"k_prefix must satisfy 1 <= k_prefix < study.n_q ({study.n_q}), got {k}"
+        )
+    return FactualStudy(
+        study_id=study.study_id,
+        outcome_type=study.outcome_type,
+        modality=study.modality,
+        A_ctx=study.A_ctx,
+        Y_ctx=study.Y_ctx,
+        n_q=k,
+        X_manual_ctx=study.X_manual_ctx,
+        X_manual_q=(study.X_manual_q[:k].copy() if study.X_manual_q is not None else None),
+        manual_feature_names=study.manual_feature_names,
+        histories_ctx=study.histories_ctx,
+        histories_q=(tuple(study.histories_q[:k]) if study.histories_q is not None else None),
+        event_ctx=study.event_ctx,
+        horizon=study.horizon,
+        event_time_ctx=study.event_time_ctx,
+        event_indicator_ctx=study.event_indicator_ctx,
+        rmst_horizon=study.rmst_horizon,
+    )
+
+
+def _extract_unseen_capture_mask(pred: Any, n_q: int) -> list[bool] | None:
+    extra = pred.extra if isinstance(getattr(pred, "extra", None), Mapping) else {}
+    raw_mask = extra.get("unseen_modality_capture_query_mask")
+    if raw_mask is None:
+        return None
+    arr = np.asarray(raw_mask, dtype=bool).reshape(-1)
+    if arr.size != int(n_q):
+        return None
+    return [bool(x) for x in arr.tolist()]
+
+
+def _evaluate_capture_shift_batch_independence(
+    pred_full: Any,
+    pred_prefix: Any,
+    *,
+    k_prefix: int,
+    full_study_input_digest: str,
+    prefix_study_input_digest: str,
+) -> dict[str, Any]:
+    """P1-06: Compute exact shared-row paired query-batch independence evidence."""
+    k = int(k_prefix)
+    ab_full = bool(
+        isinstance(getattr(pred_full, "extra", None), Mapping)
+        and pred_full.extra.get("abstained", False)
+    )
+    ab_pref = bool(
+        isinstance(getattr(pred_prefix, "extra", None), Mapping)
+        and pred_prefix.extra.get("abstained", False)
+    )
+    mu0_f = np.asarray(pred_full.mu0, dtype=np.float64).reshape(-1)[:k]
+    mu1_f = np.asarray(pred_full.mu1, dtype=np.float64).reshape(-1)[:k]
+    cate_f = np.asarray(pred_full.cate, dtype=np.float64).reshape(-1)[:k]
+    mu0_p = np.asarray(pred_prefix.mu0, dtype=np.float64).reshape(-1)
+    mu1_p = np.asarray(pred_prefix.mu1, dtype=np.float64).reshape(-1)
+    cate_p = np.asarray(pred_prefix.cate, dtype=np.float64).reshape(-1)
+    mask_f = _extract_unseen_capture_mask(pred_full, int(np.asarray(pred_full.mu0).size))
+    mask_p = _extract_unseen_capture_mask(pred_prefix, k)
+
+    if (
+        ab_full
+        or ab_pref
+        or mu0_p.size != k
+        or mu1_p.size != k
+        or cate_p.size != k
+        or not (
+            np.all(np.isfinite(mu0_f))
+            and np.all(np.isfinite(mu1_f))
+            and np.all(np.isfinite(cate_f))
+            and np.all(np.isfinite(mu0_p))
+            and np.all(np.isfinite(mu1_p))
+            and np.all(np.isfinite(cate_p))
+            and math.isfinite(float(pred_full.ate))
+            and math.isfinite(float(pred_prefix.ate))
+        )
+    ):
+        return {
+            "k_prefix": k,
+            "full_study_input_digest": str(full_study_input_digest),
+            "prefix_study_input_digest": str(prefix_study_input_digest),
+            "prefix_abstained": bool(ab_pref),
+            "prefix_mu0_pred": None,
+            "prefix_mu1_pred": None,
+            "prefix_cate_pred": None,
+            "prefix_ate_pred": None,
+            "prefix_unseen_modality_capture_query_mask": mask_p,
+            "max_mu0_diff": None,
+            "max_mu1_diff": None,
+            "max_cate_diff": None,
+            "ate_diff": None,
+            "max_pred_diff": None,
+            "mask_exact_equal": False,
+            "passed": False,
+        }
+
+    max_mu0 = float(np.max(np.abs(mu0_f - mu0_p)))
+    max_mu1 = float(np.max(np.abs(mu1_f - mu1_p)))
+    max_cate = float(np.max(np.abs(cate_f - cate_p)))
+    ate_diff = float(abs(float(pred_full.ate) - float(pred_prefix.ate)))
+    max_diff = max(max_mu0, max_mu1, max_cate, ate_diff)
+    mask_eq = bool(mask_f is not None and mask_p is not None and mask_f[:k] == mask_p)
+    distinct_digest = bool(
+        isinstance(prefix_study_input_digest, str)
+        and len(prefix_study_input_digest) == 64
+        and prefix_study_input_digest != full_study_input_digest
+    )
+    passed = bool(distinct_digest and max_diff == 0.0 and mask_eq)
+    return {
+        "k_prefix": k,
+        "full_study_input_digest": str(full_study_input_digest),
+        "prefix_study_input_digest": str(prefix_study_input_digest),
+        "prefix_abstained": False,
+        "prefix_mu0_pred": _json_safe(mu0_p),
+        "prefix_mu1_pred": _json_safe(mu1_p),
+        "prefix_cate_pred": _json_safe(cate_p),
+        "prefix_ate_pred": float(pred_prefix.ate),
+        "prefix_unseen_modality_capture_query_mask": mask_p,
+        "max_mu0_diff": max_mu0,
+        "max_mu1_diff": max_mu1,
+        "max_cate_diff": max_cate,
+        "ate_diff": ate_diff,
+        "max_pred_diff": max_diff,
+        "mask_exact_equal": mask_eq,
+        "passed": passed,
+    }
+
+
+def _verify_capture_shift_batch_indep_record(
+    rec: Mapping[str, Any],
+) -> tuple[bool, float | None, str]:
+    """P1-06: Independently recompute exact 0.0 shared-row batch independence from persisted arrays."""
+    if not _is_valid_released(rec):
+        return False, None, "record_not_valid_released"
+    cap_bi = rec.get("capture_shift_batch_indep")
+    if not isinstance(cap_bi, Mapping):
+        return False, None, "missing_capture_shift_batch_indep"
+    if cap_bi.get("prefix_abstained") is True:
+        return False, None, "prefix_abstained"
+    k_raw = cap_bi.get("k_prefix")
+    if isinstance(k_raw, bool) or not isinstance(k_raw, int) or k_raw < 1:
+        return False, None, "invalid_k_prefix"
+    k = int(k_raw)
+    arrs = _rec_dict(rec, "arrays")
+    mu0_f_raw = arrs.get("mu0_pred")
+    mu1_f_raw = arrs.get("mu1_pred")
+    mask_f_raw = arrs.get("unseen_modality_capture_query_mask")
+    mu0_p_raw = cap_bi.get("prefix_mu0_pred")
+    mu1_p_raw = cap_bi.get("prefix_mu1_pred")
+    cate_p_raw = cap_bi.get("prefix_cate_pred")
+    mask_p_raw = cap_bi.get("prefix_unseen_modality_capture_query_mask")
+    if (
+        mu0_f_raw is None
+        or mu1_f_raw is None
+        or mask_f_raw is None
+        or mu0_p_raw is None
+        or mu1_p_raw is None
+        or mask_p_raw is None
+    ):
+        return False, None, "missing_paired_arrays"
+    p_dig = cap_bi.get("prefix_study_input_digest")
+    f_dig = rec.get("study_input_digest")
+    if not isinstance(p_dig, str) or not re.match(r"\A[0-9a-f]{64}\Z", p_dig, re.ASCII):
+        return False, None, "invalid_prefix_study_input_digest"
+    if isinstance(f_dig, str) and f_dig and p_dig == f_dig:
+        return False, None, "identical_prefix_and_full_study_digest"
+    try:
+        mu0_f = np.asarray(mu0_f_raw, dtype=np.float64).reshape(-1)
+        mu1_f = np.asarray(mu1_f_raw, dtype=np.float64).reshape(-1)
+        mu0_p = np.asarray(mu0_p_raw, dtype=np.float64).reshape(-1)
+        mu1_p = np.asarray(mu1_p_raw, dtype=np.float64).reshape(-1)
+        mask_f = np.asarray(mask_f_raw, dtype=bool).reshape(-1)
+        mask_p = np.asarray(mask_p_raw, dtype=bool).reshape(-1)
+    except Exception:
+        return False, None, "unparseable_paired_arrays"
+    if (
+        mu0_f.size <= k
+        or mu1_f.size != mu0_f.size
+        or mask_f.size != mu0_f.size
+        or mu0_p.size != k
+        or mu1_p.size != k
+        or mask_p.size != k
+    ):
+        return False, None, "shape_mismatch"
+    if not (
+        np.all(np.isfinite(mu0_f[:k]))
+        and np.all(np.isfinite(mu1_f[:k]))
+        and np.all(np.isfinite(mu0_p))
+        and np.all(np.isfinite(mu1_p))
+    ):
+        return False, None, "nonfinite_paired_arrays"
+    diffs = [
+        float(np.max(np.abs(mu0_f[:k] - mu0_p))),
+        float(np.max(np.abs(mu1_f[:k] - mu1_p))),
+    ]
+    cate_f_raw = arrs.get("cate_pred")
+    if cate_f_raw is not None or cate_p_raw is not None:
+        if cate_f_raw is None or cate_p_raw is None:
+            return False, None, "missing_paired_cate"
+        cate_f = np.asarray(cate_f_raw, dtype=np.float64).reshape(-1)
+        cate_p = np.asarray(cate_p_raw, dtype=np.float64).reshape(-1)
+        if cate_f.size != mu0_f.size or cate_p.size != k or not (
+            np.all(np.isfinite(cate_f[:k])) and np.all(np.isfinite(cate_p))
+        ):
+            return False, None, "invalid_paired_cate"
+        diffs.append(float(np.max(np.abs(cate_f[:k] - cate_p))))
+    else:
+        diffs.append(float(np.max(np.abs((mu1_f[:k] - mu0_f[:k]) - (mu1_p - mu0_p)))))
+    ate_f = _rec_dict(rec, "metrics").get("ate_pred")
+    ate_p = cap_bi.get("prefix_ate_pred")
+    if ate_f is not None and ate_p is not None:
+        if not (_is_finite_number(ate_f) and _is_finite_number(ate_p)):
+            return False, None, "nonfinite_paired_ate"
+        diffs.append(float(abs(float(ate_f) - float(ate_p))))
+    max_diff = max(diffs)
+    mask_eq = bool(np.array_equal(mask_f[:k], mask_p))
+    if max_diff != 0.0:
+        return False, max_diff, f"nonzero_shared_row_diff={max_diff:.3e}"
+    if not mask_eq:
+        return False, max_diff, "unseen_capture_mask_mismatch"
+    return True, 0.0, "ok"
+
+
+def _compute_checkpoint_config_sha256(
+    *,
+    suite: str,
+    variant: str,
+    overrides: Mapping[str, Any],
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    seed: int,
+    commit_sha: str,
+    study_input_digest: str,
+) -> str:
+    """P1-08: Canonical SHA-256 binding full estimator config & overrides to checkpoint eligibility."""
+    payload = {
+        "suite": str(suite),
+        "variant": str(variant),
+        "overrides": _json_safe(dict(overrides)),
+        "law_id": str(law_id),
+        "draw_idx": int(draw_idx),
+        "control_kind": str(control_kind),
+        "seed": int(seed),
+        "commit_sha": str(commit_sha),
+        "study_input_digest": str(study_input_digest),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _apply_control_to_study(
     study: FactualStudy, *, law_id: str, control_kind: str, draw_idx: int
 ) -> FactualStudy:
@@ -625,12 +881,14 @@ def ols_calibration(
     *,
     outcome_scale: float,
     ctx_mu_ptp: float | None = None,
+    horizon: float | None = None,
 ) -> dict[str, Any]:
     """OLS slope & intercept of mu_star on [1, mu_hat] with R9-12 exact zero-range guard.
 
     Guards BOTH `np.ptp(mu_hat) == 0.0` (eliminating IEEE-754 float64 mean-subtraction
-    ULP noise that can otherwise fit a spurious finite slope on constant vectors) AND
-    optional `ctx_mu_ptp == 0.0` (e.g. collapsed constant KM-fallback RMST arms).
+    ULP noise that can otherwise fit a spurious finite slope on constant vectors),
+    optional `ctx_mu_ptp == 0.0` (e.g. collapsed constant KM-fallback RMST arms),
+    AND protocol R9-12 RMST horizon-relative range `ptp <= 1e-10 * horizon` (AUD10-M1-P1-03).
     """
     x = np.asarray(mu_hat, dtype=np.float64).reshape(-1)
     y = np.asarray(mu_star, dtype=np.float64).reshape(-1)
@@ -650,11 +908,25 @@ def ols_calibration(
     std_x = float(np.std(x))
     std_y = float(np.std(y))
     scale = max(float(outcome_scale), 1e-12)
+    rmst_ptp_floor = (
+        1e-10 * float(horizon)
+        if (horizon is not None and math.isfinite(float(horizon)) and float(horizon) > 0.0)
+        else 0.0
+    )
+    horizon_zero_range = bool(rmst_ptp_floor > 0.0 and ptp_x <= rmst_ptp_floor)
     ctx_zero_range = bool(
         ctx_mu_ptp is not None
-        and (not math.isfinite(float(ctx_mu_ptp)) or float(ctx_mu_ptp) <= 0.0)
+        and (
+            not math.isfinite(float(ctx_mu_ptp))
+            or float(ctx_mu_ptp) <= rmst_ptp_floor
+        )
     )
-    near_const_x = bool(ptp_x == 0.0 or std_x <= 1e-8 * scale or ctx_zero_range)
+    near_const_x = bool(
+        ptp_x == 0.0
+        or std_x <= 1e-8 * scale
+        or ctx_zero_range
+        or horizon_zero_range
+    )
     degenerate = bool(near_const_x and std_y > 0.02 * scale)
     if degenerate:
         return {
@@ -664,7 +936,13 @@ def ols_calibration(
             "ptp_x": ptp_x,
             "std_x": std_x,
         }
-    if ptp_x == 0.0 or std_x <= 1e-15 or ptp_x <= 1e-12 * scale or ctx_zero_range:
+    if (
+        ptp_x == 0.0
+        or std_x <= 1e-15
+        or ptp_x <= 1e-12 * scale
+        or ctx_zero_range
+        or horizon_zero_range
+    ):
         return {
             "slope": 1.0,
             "intercept": float(np.mean(y) - np.mean(x)),
@@ -1234,12 +1512,12 @@ def _evaluate_single_prediction(
                 }
             )
         elif law.outcome_type == "rmst" and horizon is not None:
-            # R9-12: Guard BOTH query-side zero-range AND ctx_mu_ptp == 0.0 on RMST arms!
+            # R9-12 + AUD10-M1-P1-03: Guard query-side & ctx_mu_ptp <= 1e-10 * H on RMST arms!
             cal0 = ols_calibration(
-                pred.mu0, truth.mu0_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu0_ptp
+                pred.mu0, truth.mu0_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu0_ptp, horizon=horizon
             )
             cal1 = ols_calibration(
-                pred.mu1, truth.mu1_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu1_ptp
+                pred.mu1, truth.mu1_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu1_ptp, horizon=horizon
             )
             rmst_degen = bool(cal0["degenerate"] or cal1["degenerate"])
             ece0 = fractional_decile_ece(pred.mu0 / horizon, truth.mu0_q / horizon)
@@ -1484,15 +1762,40 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
     )
     study_digest = study.input_digest()
     job_key = f"{law_id}__d{draw_idx}__{control_kind}"
+    seed_val = int(task.get("seed", 0))
+    suite_val = str(task.get("suite", "adv_r10_dev"))
+    overrides_norm = _json_safe(dict(overrides))
+    cfg_sha = _compute_checkpoint_config_sha256(
+        suite=suite_val,
+        variant=variant,
+        overrides=overrides_norm,
+        law_id=law_id,
+        draw_idx=draw_idx,
+        control_kind=control_kind,
+        seed=seed_val,
+        commit_sha=commit_sha,
+        study_input_digest=study_digest,
+    )
 
     if not force and ckpt_path.exists():
         try:
             existing = json.loads(ckpt_path.read_text(encoding="utf-8"))
             if (
                 existing.get("status") == "ok"
+                and existing.get("suite") == suite_val
                 and existing.get("variant") == variant
+                and existing.get("law_id") == law_id
+                and existing.get("draw_idx") == int(draw_idx)
+                and existing.get("control_kind") == control_kind
+                and existing.get("seed") == seed_val
                 and existing.get("commit_sha") == commit_sha
                 and existing.get("study_input_digest") == study_digest
+                and existing.get("overrides") == overrides_norm
+                and existing.get("checkpoint_config_sha256") == cfg_sha
+                and (
+                    (not (law.has_unseen_capture_shift and control_kind == "factual" and study.n_q >= 2))
+                    or isinstance(existing.get("capture_shift_batch_indep"), Mapping)
+                )
             ):
                 return {
                     "job_key": job_key,
@@ -1508,7 +1811,7 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
     try:
         est = _build_estimator(variant, overrides)
-        pred = est.fit_predict(study, seed=0)
+        pred = est.fit_predict(study, seed=seed_val)
         elapsed = time.perf_counter() - t0
         record = _evaluate_single_prediction(
             law=law,
@@ -1522,6 +1825,21 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
             commit_sha=commit_sha,
             study_digest=study_digest,
         )
+        record["suite"] = suite_val
+        record["seed"] = seed_val
+        record["overrides"] = overrides_norm
+        record["checkpoint_config_sha256"] = cfg_sha
+        if law.has_unseen_capture_shift and control_kind == "factual" and study.n_q >= 2:
+            k_pref = max(1, int(study.n_q) // 2)
+            study_pref = _slice_study_query_prefix(study, k_pref)
+            pred_pref = est.fit_predict(study_pref, seed=seed_val)
+            record["capture_shift_batch_indep"] = _evaluate_capture_shift_batch_independence(
+                pred,
+                pred_pref,
+                k_prefix=k_pref,
+                full_study_input_digest=study_digest,
+                prefix_study_input_digest=study_pref.input_digest(),
+            )
         _atomic_write_json(ckpt_path, record)
         return {
             "job_key": job_key,
@@ -1536,6 +1854,10 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
         tb = traceback.format_exc()
         err_record = {
             "job_key": job_key,
+            "suite": suite_val,
+            "seed": seed_val,
+            "overrides": overrides_norm,
+            "checkpoint_config_sha256": cfg_sha,
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
             "traceback": tb,
@@ -1618,8 +1940,63 @@ def _load_jobs(sweep_dir: Path) -> dict[str, dict[str, Any]]:
         if p.name.startswith("."):
             continue
         rec = json.loads(p.read_text(encoding="utf-8"))
-        records[str(rec["job_key"])] = rec
+        jk = str(rec["job_key"])
+        if jk in records:
+            raise ValueError(f"Duplicate job_key {jk!r} found under {jobs_dir}")
+        records[jk] = rec
     return records
+
+
+def _is_finite_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+        return False
+    return bool(math.isfinite(float(val)))
+
+
+def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
+    """P1-03: Return missing or nonfinite required derived metric names on any released record."""
+    if not _is_valid_released(rec):
+        return []
+    met = _rec_dict(rec, "metrics")
+    val = _rec_dict(rec, "validation")
+    ot = str(rec.get("outcome_type") or "")
+    bad: list[str] = []
+    for k in ("ate_err", "ate_abs_err_scaled", "pehe_scaled", "arm_rmse_scaled_sigma"):
+        if not _is_finite_number(met.get(k)):
+            bad.append(k)
+    if type(met.get("ci_covers")) is not bool:
+        bad.append("ci_covers")
+    if type(met.get("hard_coherence_ok")) is not bool:
+        bad.append("hard_coherence_ok")
+    if ot == "binary":
+        for k in ("binary_excess_brier", "binary_ece", "binary_marginal_bias"):
+            if not _is_finite_number(met.get(k)):
+                bad.append(k)
+        if not bool(met.get("binary_degenerate_arm", False)):
+            if not _is_finite_number(met.get("binary_slope_mean")):
+                bad.append("binary_slope_mean")
+    elif ot == "continuous":
+        if not _is_finite_number(met.get("arm_bias_scaled_sigma")):
+            bad.append("arm_bias_scaled_sigma")
+        if not bool(met.get("cont_degenerate_arm", False)):
+            if not _is_finite_number(met.get("cont_slope_mean")):
+                bad.append("cont_slope_mean")
+    elif ot == "rmst":
+        for k in ("rmst_rmse_horizon", "rmst_bias_horizon", "rmst_ece_horizon"):
+            if not _is_finite_number(met.get(k)):
+                bad.append(k)
+        if not bool(met.get("rmst_degenerate_arm", False)):
+            if not _is_finite_number(met.get("rmst_slope_mean")):
+                bad.append("rmst_slope_mean")
+    if val.get("state") == "S3":
+        if not _is_finite_number(met.get("cate_bias_scaled")):
+            bad.append("cate_bias_scaled")
+        if not bool(met.get("degenerate_query_cate", False)):
+            if not _is_finite_number(met.get("cate_slope")):
+                bad.append("cate_slope")
+    return bad
 
 
 def _is_valid_released(rec: Mapping[str, Any] | None) -> bool:
@@ -1647,12 +2024,20 @@ def _is_valid_s1(rec: Mapping[str, Any] | None) -> bool:
 def _law_mean_metric(
     recs: Sequence[Mapping[str, Any]],
     metric_fn: Any,
+    *,
+    strict_finite: bool = True,
 ) -> tuple[float | None, dict[str, float]]:
-    """Aggregate per-draw -> law mean -> equal-law mean."""
+    """Aggregate per-draw -> law mean -> equal-law mean.
+
+    P1-03: With `strict_finite=True` (default), any missing or nonfinite required metric
+    fails closed `(None, {})` instead of silently dropping the affected draw!
+    """
     by_law: dict[str, list[float]] = {}
     for r in recs:
         val = metric_fn(r)
-        if val is None or not math.isfinite(float(val)):
+        if not _is_finite_number(val):
+            if strict_finite:
+                return None, {}
             continue
         by_law.setdefault(str(r["law_id"]), []).append(float(val))
     law_means = {lid: float(np.mean(vs)) for lid, vs in sorted(by_law.items()) if vs}
@@ -1667,6 +2052,33 @@ def _rel_improvement(base_val: float | None, cand_val: float | None, floor: floa
     if not (math.isfinite(base_val) and math.isfinite(cand_val)):
         return None
     return float((base_val - cand_val) / max(base_val, floor))
+
+
+def _baseline_legit_abstained_all(
+    cand_map: Mapping[str, Mapping[str, Any]],
+    base_map: Mapping[str, Mapping[str, Any]] | None,
+    keys: Sequence[str],
+) -> bool:
+    """AUD10-M1-P1-02: Fail-closed predicate for legitimate baseline all-abstained fallback.
+
+    Returns True ONLY when `keys` is non-empty, candidate has >=1 valid released record on `keys`,
+    and EVERY key in `keys` exists in `base_map` with `status == 'ok'` and `decision.abstained is True`.
+    Empty, missing, or errored baseline maps ALWAYS return False (fail closed!).
+    """
+    if base_map is None or not keys:
+        return False
+    if not any(k in cand_map and _is_valid_released(cand_map[k]) for k in keys):
+        return False
+    for k in keys:
+        rec = base_map.get(k)
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("status") != "ok"
+            or _is_valid_released(rec)
+            or _rec_dict(rec, "decision").get("abstained") is not True
+        ):
+            return False
+    return True
 
 
 def _paired_law_mean(
@@ -1703,16 +2115,17 @@ def _paired_law_mean(
     ]
     out["common_n_draws"] = len(common_keys)
     if not common_keys:
-        out["baseline_failed_all"] = True
+        out["baseline_failed_all"] = _baseline_legit_abstained_all(cand_map, base_map, keys)
         return out
-    c_val, c_laws = _law_mean_metric([cand_map[k] for k in common_keys], metric_fn)
-    b_val, _ = _law_mean_metric([base_map[k] for k in common_keys], metric_fn)
+    c_val, c_laws = _law_mean_metric([cand_map[k] for k in common_keys], metric_fn, strict_finite=True)
+    b_val, b_laws = _law_mean_metric([base_map[k] for k in common_keys], metric_fn, strict_finite=True)
+    if c_val is None or b_val is None or set(c_laws.keys()) != set(b_laws.keys()):
+        return out
     out["common_n_laws"] = len(c_laws)
     out["cand_common"] = c_val
     out["base_common"] = b_val
     out["rel_improvement"] = _rel_improvement(b_val, c_val, floor=floor)
-    if c_val is not None and b_val is not None:
-        out["abs_delta"] = float(c_val - b_val)
+    out["abs_delta"] = float(c_val - b_val)
     return out
 
 
@@ -1928,8 +2341,9 @@ def score_records(
     r9_base_dir_str: str | None = None,
     execution_n_errors: int | None = None,
     n_committed_override: int | None = None,
+    expected_r9_commit_sha: str = FROZEN_R9_BASELINE_COMMIT,
 ) -> dict[str, Any]:
-    """Pure executable Round 10 Gates 1-6 adjudicator over prediction records with dual-baseline support."""
+    """Pure executable Round 10 Gates 1-6 adjudicator over prediction records with strict dual-baseline enforcement."""
     if threshold_profile not in THRESHOLD_PROFILES:
         raise ValueError(
             f"Unknown threshold_profile={threshold_profile!r}; expected one of {sorted(THRESHOLD_PROFILES)}"
@@ -1938,6 +2352,48 @@ def score_records(
     factual_laws = tuple(laws) if laws is not None else _get_r10_dev_laws()
     if manifest_sha256 is None and laws is None:
         manifest_sha256 = _get_r10_dev_manifest()["manifest_sha256"]
+
+    # P0-03: Enforce registered profile draw count (D=4 for dev, D=8 for d8_strict)
+    expected_draws_per_law = int(thr["draws_per_law"])
+    profile_draw_count_ok = bool(
+        factual_laws
+        and all(len(lw.draws) == expected_draws_per_law for lw in factual_laws)
+    )
+
+    def _single_provenance(
+        rmap: Mapping[str, Mapping[str, Any]], label: str
+    ) -> tuple[str | None, str | None]:
+        if not rmap:
+            return None, None
+        commits = sorted({str(r.get("commit_sha") or "").strip() for r in rmap.values()})
+        variants = sorted({str(r.get("variant") or "").strip() for r in rmap.values()})
+        if len(commits) != 1 or not commits[0]:
+            raise ValueError(
+                f"Mixed or missing {label} commit_sha across {len(rmap)} jobs: {commits}"
+            )
+        if len(variants) != 1 or not variants[0]:
+            raise ValueError(
+                f"Mixed or missing {label} variant across {len(rmap)} jobs: {variants}"
+            )
+        # P1-08: Reject mixed estimator configuration overrides inside a single job directory
+        overrides_seen = {
+            json.dumps(_json_safe(r["overrides"]), sort_keys=True, separators=(",", ":"))
+            for r in rmap.values()
+            if isinstance(r, Mapping) and "overrides" in r and r["overrides"] is not None
+        }
+        if len(overrides_seen) > 1:
+            raise ValueError(
+                f"Mixed estimator overrides across {label} jobs: {sorted(overrides_seen)}"
+            )
+        return commits[0], variants[0]
+
+    cand_commit_single, cand_variant_single = _single_provenance(cand_all, "candidate")
+    base_commit_single, base_variant_single = (
+        _single_provenance(base_all, "baseline") if base_all else (None, None)
+    )
+    r9_commit_single, r9_variant_single = (
+        _single_provenance(r9_base_all, "r9_baseline") if r9_base_all else (None, None)
+    )
 
     factual_keys = [
         f"{lw.law_id}__d{d}__factual"
@@ -2034,6 +2490,44 @@ def score_records(
         and len(false_ate_abstentions) == 0
     )
 
+    # P0-03: Strict dual-baseline identity, completeness & immutable R9 anchor validation!
+    exp_r9_sha = str(expected_r9_commit_sha or "").strip()
+    v35_baseline_valid = bool(
+        base_all is not None
+        and len(base_all) > 0
+        and base_variant_single == "v35_base"
+        and bool(base_commit_single)
+        and all(
+            k in base_all
+            and isinstance(base_all[k], Mapping)
+            and base_all[k].get("status") == "ok"
+            for k in factual_keys
+        )
+    )
+    r9_baseline_valid = bool(
+        r9_base_all is not None
+        and len(r9_base_all) > 0
+        and r9_variant_single == "round9_unified"
+        and bool(exp_r9_sha)
+        and r9_commit_single == exp_r9_sha
+        and r9_variant_single != base_variant_single
+        and (r9_base_all is not base_all)
+        and all(
+            k in r9_base_all
+            and isinstance(r9_base_all[k], Mapping)
+            and r9_base_all[k].get("status") == "ok"
+            for k in factual_keys
+        )
+    )
+
+    # P1-03: Validate that EVERY released candidate prediction has finite required derived metrics!
+    nonfinite_metric_issues: dict[str, list[str]] = {}
+    for k_c in sorted(cand_all):
+        bad_fields = _validate_released_metrics_finite(cand_all[k_c])
+        if bad_fields:
+            nonfinite_metric_issues[k_c] = bad_fields
+    zero_nonfinite_required_metrics = len(nonfinite_metric_issues) == 0
+
     # --- GATE 1: ATE Estimation, RIC Bias Elimination, & CI Coverage ---
     g1_ate = _paired_law_mean(
         cand_all, base_all, ident_keys, lambda r: _rec_dict(r, "metrics").get("ate_abs_err_scaled"), floor=1e-4
@@ -2117,7 +2611,14 @@ def score_records(
     ]
     overall_cov = float(np.mean(ident_cov_vals)) if ident_cov_vals else None
 
+    f4_base_legit_abstained_all = _baseline_legit_abstained_all(cand_all, base_all, f4_keys)
+    f4_r9_legit_abstained_all = _baseline_legit_abstained_all(cand_all, r9_base_all, f4_keys)
     g1_checks = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "ident_complete_release_100pct": bool(cand_complete_ident),
+        "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
+        "r9_baseline_authenticated": bool(r9_baseline_valid),
         "ate_mae_rel_gain": (
             True
             if g1_ate["baseline_failed_all"]
@@ -2126,8 +2627,8 @@ def score_records(
                 and g1_ate["rel_improvement"] >= thr["ate_rel_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "clean_controls_non_degradation": (
             True
             if (not clean_ctrl_keys or g1_clean["baseline_failed_all"])
@@ -2136,8 +2637,8 @@ def score_records(
                 and g1_clean["abs_delta"] <= thr["clean_controls_ate_delta_max"] + 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "f4_all_laws_present": f4_cand_full["n_laws"] == len(f4_laws) and f4_cand_full["n_draws"] == len(f4_keys),
         "f4_per_law_bias": (
             True
@@ -2157,15 +2658,17 @@ def score_records(
         ),
         "f4_beats_base_pooled_rms": (
             True
-            if (not f4_laws or f4_cand_common is None or f4_base_common is None)
+            if (not f4_laws or f4_base_legit_abstained_all)
             else (
-                f4_cand_common["pooled_rms_eif_se"] is not None
+                f4_cand_common is not None
+                and f4_base_common is not None
+                and f4_cand_common["pooled_rms_eif_se"] is not None
                 and f4_base_common["pooled_rms_eif_se"] is not None
                 and f4_cand_common["pooled_rms_eif_se"] < f4_base_common["pooled_rms_eif_se"]
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "overall_ci_coverage": (
             overall_cov is not None
             and thr["overall_ci_cov_min"] - 1e-12 <= overall_cov <= thr["overall_ci_cov_max"] + 1e-12
@@ -2174,18 +2677,17 @@ def score_records(
             True
             if not f4_laws
             else (
-                f4_cand_full["coverage"] is not None
+                v35_baseline_valid
+                and f4_cand_full["coverage"] is not None
                 and f4_cand_full["coverage"] >= thr["f4_ci_cov_min"] - 1e-12
                 and (
                     True
-                    if (
-                        base_all is None
-                        or f4_base_common is None
-                        or f4_cand_common is None
-                        or f4_base_common["coverage"] is None
-                    )
+                    if f4_base_legit_abstained_all
                     else (
-                        f4_cand_common["coverage"] is not None
+                        f4_base_common is not None
+                        and f4_cand_common is not None
+                        and f4_base_common["coverage"] is not None
+                        and f4_cand_common["coverage"] is not None
                         and f4_cand_common["coverage"]
                         >= min(thr["f4_ci_cov_base_cap"], f4_base_common["coverage"]) - 1e-12
                     )
@@ -2201,19 +2703,21 @@ def score_records(
                 and g1_ate_vs_r9["rel_improvement"] >= thr["r9_ate_rel_gain_min"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_f4_beats_r9_pooled_rms": (
             True
-            if (not f4_laws or f4_cand_common_r9 is None or f4_r9_common is None)
+            if (not f4_laws or f4_r9_legit_abstained_all)
             else (
-                f4_cand_common_r9["pooled_rms_eif_se"] is not None
+                f4_cand_common_r9 is not None
+                and f4_r9_common is not None
+                and f4_cand_common_r9["pooled_rms_eif_se"] is not None
                 and f4_r9_common["pooled_rms_eif_se"] is not None
                 and f4_cand_common_r9["pooled_rms_eif_se"] < f4_r9_common["pooled_rms_eif_se"]
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_clean_controls_non_degradation": (
             True
             if (not clean_ctrl_keys or g1_clean_vs_r9["baseline_failed_all"])
@@ -2222,13 +2726,10 @@ def score_records(
                 and g1_clean_vs_r9["abs_delta"] <= thr["r9_clean_controls_ate_delta_max"] + 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
     }
-    g1_pass = bool(
-        cand_complete_ident
-        and all(v is True for v in g1_checks.values() if v is not None)
-    )
+    g1_pass = bool(all(v is True for v in g1_checks.values()))
 
     # --- GATE 2: CATE Accuracy, Calibration, & Null/Underpowered Gating ---
     g2_pehe = _paired_law_mean(
@@ -2312,6 +2813,11 @@ def score_records(
     )
 
     g2_checks = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "ident_complete_release_100pct": bool(cand_complete_ident),
+        "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
+        "r9_baseline_authenticated": bool(r9_baseline_valid),
         "pehe_rel_gain": (
             True
             if (not powered_cate_keys or g2_pehe["baseline_failed_all"])
@@ -2320,8 +2826,8 @@ def score_records(
                 and g2_pehe["rel_improvement"] >= thr["pehe_rel_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "beats_flat": (
             True
             if not powered_cate_keys
@@ -2361,8 +2867,8 @@ def score_records(
                 and g2_null_ate["abs_delta"] <= thr["null_ate_delta_max"] + 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         # Dual-baseline vs frozen round9_unified @ 5a8fd576
         "r9_pehe_rel_gain": (
             True
@@ -2372,8 +2878,8 @@ def score_records(
                 and g2_pehe_vs_r9["rel_improvement"] >= thr["r9_pehe_rel_gain_min"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_cate_slope_non_worse": (
             True
             if not powered_cate_keys
@@ -2386,8 +2892,8 @@ def score_records(
                 )
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_null_false_open_non_worse": (
             True
             if not null_under_cate_keys
@@ -2400,26 +2906,27 @@ def score_records(
                 )
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
     }
-    g2_pass = bool(
-        cand_complete_ident
-        and all(v is True for v in g2_checks.values() if v is not None)
-    )
+    g2_pass = bool(all(v is True for v in g2_checks.values()))
 
     # --- GATE 3: Arm-Specific Outcome Predictions (mu0, mu1) ---
-    # R9-11: Cleanly separate arithmetic/domain coherence over released draws from release completeness!
+    # R9-11 + P1-04: Evaluate hard arithmetic/domain coherence over EVERY released candidate draw
+    # (identifiable factual, paired numeric controls, AND any erroneous trap releases!).
     ident_released = [
         cand_all[k] for k in ident_keys if k in cand_all and _is_valid_released(cand_all[k])
     ]
+    all_released = [
+        cand_all[k] for k in sorted(cand_all) if _is_valid_released(cand_all[k])
+    ]
     released_hard_coherence_ok_count = sum(
-        1 for r in ident_released if bool(_rec_dict(r, "metrics").get("hard_coherence_ok", False))
+        1 for r in all_released if bool(_rec_dict(r, "metrics").get("hard_coherence_ok", False))
     )
     released_hard_coherence_100pct = bool(
-        True
-        if not ident_keys
-        else (len(ident_released) > 0 and released_hard_coherence_ok_count == len(ident_released))
+        (len(all_released) > 0 and released_hard_coherence_ok_count == len(all_released))
+        if (ident_keys or all_released)
+        else True
     )
     ident_complete_release_100pct = bool(len(ident_released) == len(ident_keys))
     no_shift_ident_keys = [
@@ -2587,7 +3094,13 @@ def score_records(
             and float(delta) <= nd_max + 1e-12
         )
 
+    f1_q14_base_legit_abstained_all = _baseline_legit_abstained_all(cand_all, base_all, f1_hetero_keys)
     g3_checks = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "ident_complete_release_100pct": bool(cand_complete_ident),
+        "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
+        "r9_baseline_authenticated": bool(r9_baseline_valid),
         "hard_coherence_and_domain_100pct": released_hard_coherence_100pct,
         "query_ate_coherence": (
             True
@@ -2599,8 +3112,8 @@ def score_records(
             if (not bin_ident_keys or g3_bin_brier["baseline_failed_all"])
             else (g3_bin_brier["abs_delta"] is not None and g3_bin_brier["abs_delta"] <= 0.0)
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "bin_f1_brier_gain": (
             True
             if (not f1_bin_keys or g3_f1_bin_brier["baseline_failed_all"])
@@ -2609,8 +3122,8 @@ def score_records(
                 and g3_f1_bin_brier["rel_improvement"] >= thr["bin_f1_brier_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "bin_ece": (
             True
             if not bin_ident_keys
@@ -2621,8 +3134,8 @@ def score_records(
             if (not bin_ident_keys or g3_bin_ece["baseline_failed_all"])
             else (g3_bin_ece["abs_delta"] is not None and g3_bin_ece["abs_delta"] < 0.0)
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "bin_slope_and_0_degen": (
             True
             if not bin_ident_keys
@@ -2642,8 +3155,8 @@ def score_records(
             if (not cont_ident_keys or g3_cont_rmse["baseline_failed_all"])
             else (g3_cont_rmse["abs_delta"] is not None and g3_cont_rmse["abs_delta"] <= 0.0)
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "cont_clean_non_degrad": (
             True
             if (not cont_clean_keys or g3_cont_clean_rmse["baseline_failed_all"])
@@ -2652,15 +3165,15 @@ def score_records(
                 and g3_cont_clean_rmse["rel_improvement"] >= thr["cont_clean_min_rel"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "cont_f123_beats_base": (
             True
             if (not cont_f123_keys or g3_cont_f123_rmse["baseline_failed_all"])
             else (g3_cont_f123_rmse["abs_delta"] is not None and g3_cont_f123_rmse["abs_delta"] < 0.0)
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "cont_slope_and_0_degen": (
             True
             if not cont_ident_keys
@@ -2677,23 +3190,25 @@ def score_records(
         ),
         "cont_f1_q14_beats_base": (
             True
-            if (not f1_hetero_keys or f1_q14_cand_common is None or f1_q14_base_common is None)
+            if (not f1_hetero_keys or f1_q14_base_legit_abstained_all)
             else (
-                (not f1_q14_cand_common["degenerate"])
+                f1_q14_cand_common is not None
+                and f1_q14_base_common is not None
+                and (not f1_q14_cand_common["degenerate"])
                 and f1_q14_cand_common["value"] is not None
                 and f1_q14_base_common["value"] is not None
                 and f1_q14_cand_common["value"] < f1_q14_base_common["value"]
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "rmst_rmse_beats_base": (
             True
             if (not rmst_ident_keys or g3_rmst_rmse["baseline_failed_all"])
             else (g3_rmst_rmse["abs_delta"] is not None and g3_rmst_rmse["abs_delta"] < 0.0)
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "rmst_slope_and_0_degen": (
             True
             if not rmst_ident_keys
@@ -2721,8 +3236,8 @@ def score_records(
                 g3_bin_ece_vs_r9, thr["bin_ece_max"], thr["r9_bin_cap_non_degrad_max"]
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_bin_marginal_bias_improved": (
             True
             if not bin_ident_keys
@@ -2730,8 +3245,8 @@ def score_records(
                 g3_bin_bias_vs_r9, thr["bin_bias_max"], thr["r9_bin_cap_non_degrad_max"]
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_cont_rmse_non_degrad": (
             True
             if (not cont_ident_keys or g3_cont_rmse_vs_r9["baseline_failed_all"])
@@ -2740,8 +3255,8 @@ def score_records(
                 and g3_cont_rmse_vs_r9["rel_improvement"] >= thr["r9_cont_min_rel"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_rmst_rmse_non_degrad": (
             True
             if (not rmst_ident_keys or g3_rmst_rmse_vs_r9["baseline_failed_all"])
@@ -2750,13 +3265,10 @@ def score_records(
                 and g3_rmst_rmse_vs_r9["rel_improvement"] >= thr["r9_rmst_min_rel"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
     }
-    g3_pass = bool(
-        cand_complete_ident
-        and all(v is True for v in g3_checks.values() if v is not None)
-    )
+    g3_pass = bool(all(v is True for v in g3_checks.values()))
 
     # --- GATE 4: ATE Feasibility Abstention, Literal Primary Reason Recall (R9-03), & Sharp Bounds ---
     fpr_ate = float(len(false_ate_abstentions) / len(ident_keys)) if ident_keys else 0.0
@@ -2813,26 +3325,38 @@ def score_records(
         ):
             regime_a_strat_violations += 1
 
+    # P1-05: Construct Manski & stratified CI coverage denominators from the FULL registered
+    # bounded-law roster (absent or non-S1 bounded traps count as explicit 0.0 misses, NEVER skipped!).
+    bounded_trap_keys = [
+        f"{lw.law_id}__d{d}__factual"
+        for lw in factual_laws
+        if (not lw.ate_feasible) and lw.outcome_type in ("binary", "rmst")
+        for d in lw.draws
+    ]
+    bounded_wall_keys = [
+        f"{lw.law_id}__d{d}__factual"
+        for lw in factual_laws
+        if (not lw.structurally_identified) and lw.outcome_type in ("binary", "rmst")
+        for d in lw.draws
+    ]
+    has_bounded_traps = bool(bounded_trap_keys)
+    has_bounded_walls = bool(bounded_wall_keys)
     manski_ci_hits: list[float] = []
-    strat_ci_hits: list[float] = []
-    has_bounded_traps = any(
-        (not lw.ate_feasible) and lw.outcome_type in ("binary", "rmst")
-        for lw in factual_laws
-    )
-    has_bounded_walls = any(
-        (not lw.structurally_identified) and lw.outcome_type in ("binary", "rmst")
-        for lw in factual_laws
-    )
-    for k in trap_keys:
+    for k in bounded_trap_keys:
         r = cand_all.get(k)
-        if r is None or not _is_valid_s1(r):
-            continue
-        if r.get("outcome_type") in ("binary", "rmst"):
+        if r is not None and _is_valid_s1(r):
             mc = r.get("manski_ci_eval")
-            manski_ci_hits.append(1.0 if (isinstance(mc, Mapping) and mc.get("covers_ate_pop")) else 0.0)
-            if not _rec_dict(r, "oracle").get("structurally_identified", True):
-                we = _extract_wall_eval(r)
-                strat_ci_hits.append(1.0 if (we and we.get("ci_covers_ate_pop")) else 0.0)
+            manski_ci_hits.append(1.0 if (isinstance(mc, Mapping) and bool(mc.get("covers_ate_pop"))) else 0.0)
+        else:
+            manski_ci_hits.append(0.0)
+    strat_ci_hits: list[float] = []
+    for k in bounded_wall_keys:
+        r = cand_all.get(k)
+        if r is not None and _is_valid_s1(r):
+            we = _extract_wall_eval(r)
+            strat_ci_hits.append(1.0 if (we and bool(we.get("ci_covers_ate_pop"))) else 0.0)
+        else:
+            strat_ci_hits.append(0.0)
     n_manski_ci_draws = len(manski_ci_hits)
     n_manski_ci_covered = int(sum(manski_ci_hits))
     n_strat_ci_draws = len(strat_ci_hits)
@@ -2916,7 +3440,25 @@ def score_records(
     )
     wall_sup_spec = float(wall_sup_tn / wall_sup_tot) if wall_sup_tot > 0 else None
 
+    r9_traps_complete = bool(
+        r9_base_all is not None
+        and all(
+            k in r9_base_all
+            and isinstance(r9_base_all[k], Mapping)
+            and r9_base_all[k].get("status") == "ok"
+            for k in trap_keys
+        )
+    )
     g4_checks = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "factual_complete_and_valid": bool(
+            len(missing_factual) == 0
+            and len(error_factual) == 0
+            and n_errors_effective == 0
+            and len(invalid_state_factual) == 0
+        ),
+        "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
+        "r9_baseline_authenticated": bool(r9_baseline_valid),
         "exact_zero_false_ate_abstention": (
             len(false_ate_abstentions) == 0
             and len(missing_factual) == 0
@@ -2969,19 +3511,17 @@ def score_records(
         # Dual-baseline vs frozen round9_unified @ 5a8fd576
         "r9_trap_reason_recall_non_worse": (
             True
-            if (not trap_keys or r9_overall_trap_recall is None)
-            else (overall_trap_recall >= r9_overall_trap_recall - 1e-12)
+            if not trap_keys
+            else (
+                r9_traps_complete
+                and r9_overall_trap_recall is not None
+                and overall_trap_recall >= r9_overall_trap_recall - 1e-12
+            )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
     }
-    g4_pass = bool(
-        len(missing_factual) == 0
-        and len(error_factual) == 0
-        and n_errors_effective == 0
-        and len(invalid_state_factual) == 0
-        and all(v is True for v in g4_checks.values() if v is not None)
-    )
+    g4_pass = bool(all(v is True for v in g4_checks.values()))
 
     # --- GATE 5: Whole-Modality Missingness, Capture-State Shift, & Numeric-Note Controls ---
     f2_mnar_keys = [
@@ -3011,16 +3551,21 @@ def score_records(
     ]
     cap_tp = cap_fn = cap_fp = cap_tn = 0
     cap_missing = 0
+    cap_bi_ok_count = 0
+    cap_bi_max_diff: float | None = 0.0 if f2_cap_keys else None
+    cap_bi_issues: dict[str, str] = {}
     for k in f2_cap_keys:
         r = cand_all.get(k)
         if r is None:
             cap_missing += 1
+            cap_bi_issues[k] = "missing_record"
             continue
         arrs_c = _rec_dict(r, "arrays")
         pm = arrs_c.get("unseen_modality_capture_query_mask")
         tm = arrs_c.get("unseen_capture_query_mask")
         if pm is None or tm is None:
             cap_missing += 1
+            cap_bi_issues[k] = "missing_capture_mask"
             continue
         p_arr = np.asarray(pm, dtype=bool)
         t_arr = np.asarray(tm, dtype=bool)
@@ -3028,8 +3573,26 @@ def score_records(
         cap_fn += int(np.sum((~p_arr) & t_arr))
         cap_fp += int(np.sum(p_arr & (~t_arr)))
         cap_tn += int(np.sum((~p_arr) & (~t_arr)))
+        # P1-06: Independently verify exact 0.0 shared-row equality across paired query batches!
+        bi_ok, bi_diff, bi_reason = _verify_capture_shift_batch_indep_record(r)
+        if bi_ok:
+            cap_bi_ok_count += 1
+        else:
+            cap_bi_issues[k] = bi_reason
+        if bi_diff is None:
+            cap_bi_max_diff = None
+        elif cap_bi_max_diff is not None:
+            cap_bi_max_diff = max(cap_bi_max_diff, float(bi_diff))
     cap_recall = float(cap_tp / (cap_tp + cap_fn)) if (cap_tp + cap_fn) > 0 else None
     cap_fpr = float(cap_fp / (cap_fp + cap_tn)) if (cap_fp + cap_tn) > 0 else None
+    cap_batch_indep_ok = bool(
+        (not f2_cap_keys)
+        or (
+            cap_missing == 0
+            and cap_bi_ok_count == len(f2_cap_keys)
+            and cap_bi_max_diff == 0.0
+        )
+    )
 
     f3_keys = [
         f"{lw.law_id}__d{d}__factual"
@@ -3141,6 +3704,11 @@ def score_records(
     )
 
     g5_checks = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "ident_complete_release_100pct": bool(cand_complete_ident),
+        "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
+        "r9_baseline_authenticated": bool(r9_baseline_valid),
         "f2_mnar_ate_gain": (
             True
             if (not f2_mnar_keys or g5_f2_ate["baseline_failed_all"])
@@ -3149,8 +3717,8 @@ def score_records(
                 and g5_f2_ate["rel_improvement"] >= thr["f2_mnar_ate_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "f2_mnar_arm_rmse_gain": (
             True
             if (not f2_mnar_keys or g5_f2_arm["baseline_failed_all"])
@@ -3159,8 +3727,8 @@ def score_records(
                 and g5_f2_arm["rel_improvement"] >= thr["f2_mnar_arm_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "f2_mnar_ci_cov": (
             True
             if not f2_mnar_keys
@@ -3175,8 +3743,10 @@ def score_records(
                 and cap_fpr is not None
                 and cap_recall >= thr["cap_shift_recall_min"] - 1e-12
                 and cap_fpr == 0.0
+                and cap_batch_indep_ok
             )
         ),
+        "f2_capture_shift_batch_indep": bool(cap_batch_indep_ok),
         "f3_ate_gain": (
             True
             if (not f3_keys or g5_f3_ate["baseline_failed_all"])
@@ -3185,8 +3755,8 @@ def score_records(
                 and g5_f3_ate["rel_improvement"] >= thr["f3_ate_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "f3_arm_rmse_gain": (
             True
             if (not f3_keys or g5_f3_arm["baseline_failed_all"])
@@ -3195,8 +3765,8 @@ def score_records(
                 and g5_f3_arm["rel_improvement"] >= thr["f3_arm_gain_min"] - 1e-12
             )
         )
-        if base_all is not None
-        else None,
+        if v35_baseline_valid
+        else False,
         "f3_numeric_active_100pct": (num_expected == 0 or num_active_count == num_expected),
         "f3_numeric_digit_blind_arm": (
             True
@@ -3271,8 +3841,8 @@ def score_records(
                 and g5_f3_num_arm_vs_r9["rel_improvement"] >= thr["r9_f3_numeric_arm_gain_min"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
         "r9_f3_numeric_pehe_gain": (
             True
             if (not num_fact_keys or g5_f3_num_pehe_vs_r9["baseline_failed_all"])
@@ -3281,13 +3851,10 @@ def score_records(
                 and g5_f3_num_pehe_vs_r9["rel_improvement"] >= thr["r9_f3_numeric_pehe_gain_min"] - 1e-12
             )
         )
-        if r9_base_all is not None
-        else None,
+        if r9_baseline_valid
+        else False,
     }
-    g5_pass = bool(
-        cand_complete_ident
-        and all(v is True for v in g5_checks.values() if v is not None)
-    )
+    g5_pass = bool(all(v is True for v in g5_checks.values()))
 
     # Per-law and per-family summary tables (safe on errored records — R9-10!)
     per_law_rows: list[dict[str, Any]] = []
@@ -3416,31 +3983,6 @@ def score_records(
             ),
         }
 
-    def _single_provenance(
-        rmap: Mapping[str, Mapping[str, Any]], label: str
-    ) -> tuple[str | None, str | None]:
-        if not rmap:
-            return None, None
-        commits = sorted({str(r.get("commit_sha") or "").strip() for r in rmap.values()})
-        variants = sorted({str(r.get("variant") or "").strip() for r in rmap.values()})
-        if len(commits) != 1 or not commits[0]:
-            raise ValueError(
-                f"Mixed or missing {label} commit_sha across {len(rmap)} jobs: {commits}"
-            )
-        if len(variants) != 1 or not variants[0]:
-            raise ValueError(
-                f"Mixed or missing {label} variant across {len(rmap)} jobs: {variants}"
-            )
-        return commits[0], variants[0]
-
-    cand_commit_single, cand_variant_single = _single_provenance(cand_all, "candidate")
-    base_commit_single, base_variant_single = (
-        _single_provenance(base_all, "baseline") if base_all else (None, None)
-    )
-    r9_commit_single, r9_variant_single = (
-        _single_provenance(r9_base_all, "r9_baseline") if r9_base_all else (None, None)
-    )
-
     if gate6_report is not None and cand_all:
         g6_commit = str(gate6_report.get("commit_sha") or "").strip()
         g6_variant = str(gate6_report.get("variant") or "").strip()
@@ -3453,10 +3995,28 @@ def score_records(
                 f"Gate 6 variant mismatch vs candidate jobs: gate6={g6_variant!r} vs jobs={cand_variant_single!r}"
             )
 
+    n_jobs_expected = len(factual_keys) + len(all_ablation_keys)
+    n_jobs_attempted = (len(factual_keys) - len(missing_factual)) + len(ok_ablation) + len(error_ablation)
+    n_jobs_validated = len(scored_factual) + len(scored_ablation)
+    n_jobs_failed = len(error_factual) + len(error_ablation)
+    n_jobs_missing = len(missing_factual) + len(missing_ablation)
+    all_gates_1_to_5_passed = bool(g1_pass and g2_pass and g3_pass and g4_pass and g5_pass)
+    gate6_promotion_ready = bool(
+        gate6_report is not None
+        and gate6_report.get("passed") is True
+        and gate6_report.get("promotion_evidence_complete") is True
+    )
+    promotion_eligible = bool(all_gates_1_to_5_passed and gate6_promotion_ready)
+
     return {
         "generated_utc": _utc_now_iso(),
         "suite": suite_label,
         "threshold_profile": threshold_profile,
+        "expected_draws_per_law": expected_draws_per_law,
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "all_gates_1_to_5_passed": all_gates_1_to_5_passed,
+        "gate6_promotion_ready": gate6_promotion_ready,
+        "promotion_eligible": promotion_eligible,
         "dev_manifest_sha256": manifest_sha256,
         "candidate": {
             "dir": cand_dir_str,
@@ -3474,14 +4034,24 @@ def score_records(
             "n_ablation_scored": len(scored_ablation),
             "n_ablation_failed": len(error_ablation),
             "n_ablation_missing": len(missing_ablation),
-            "n_total_expected": len(factual_keys) + len(all_ablation_keys),
-            "n_total_attempted": (len(factual_keys) - len(missing_factual)) + len(ok_ablation) + len(error_ablation),
+            "n_total_expected": n_jobs_expected,
+            "n_total_attempted": n_jobs_attempted,
             "n_total_committed": n_committed_effective,
-            "n_total_scored": len(scored_factual) + len(scored_ablation),
+            "n_total_validated": n_jobs_validated,
+            "n_total_scored": n_jobs_validated,
+            # P1-07: Unified accounting keys shared verbatim with evaluation verification report
+            "n_jobs_expected": n_jobs_expected,
+            "n_jobs_attempted": n_jobs_attempted,
+            "n_jobs_committed": n_committed_effective,
+            "n_jobs_validated": n_jobs_validated,
+            "n_jobs_scored": n_jobs_validated,
+            "n_jobs_failed": n_jobs_failed,
+            "n_jobs_missing": n_jobs_missing,
             "n_errors": n_errors_effective,
             "n_errors_recorded": n_errors_recorded,
             "n_errors_execution": int(execution_n_errors) if execution_n_errors is not None else n_errors_recorded,
             "n_invalid_states": len(invalid_state_factual),
+            "nonfinite_metric_issues": nonfinite_metric_issues,
             "false_ate_abstentions": false_ate_abstentions,
         },
         "baseline": (
@@ -3554,6 +4124,7 @@ def score_records(
                 "hard_coherence_all": released_hard_coherence_100pct,
                 "released_hard_coherence_100pct": released_hard_coherence_100pct,
                 "released_hard_coherence_ok_count": released_hard_coherence_ok_count,
+                "released_all_count": len(all_released),
                 "released_ident_count": len(ident_released),
                 "expected_ident_count": len(ident_keys),
                 "ident_complete_release_100pct": ident_complete_release_100pct,
@@ -3631,6 +4202,11 @@ def score_records(
                     "fn": cap_fn,
                     "fp": cap_fp,
                     "tn": cap_tn,
+                    "batch_indep_ok": cap_batch_indep_ok,
+                    "batch_indep_ok_count": cap_bi_ok_count,
+                    "batch_indep_expected_count": len(f2_cap_keys),
+                    "batch_indep_max_diff": cap_bi_max_diff,
+                    "batch_indep_issues": cap_bi_issues,
                 },
                 "f3_ate": g5_f3_ate,
                 "f3_arm_rmse": g5_f3_arm,
@@ -3772,7 +4348,7 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     b3, c3, r3 = g3["binary"], g3["continuous"], g3["rmst"]
     lines.append(
         f"| **Gate 3 (Arms / Calib)** | `{'PASS' if g3['passed'] else 'FAIL'}` | "
-        f"RelCoh={g3['released_hard_coherence_ok_count']}/{g3['released_ident_count']} "
+        f"RelCoh={g3['released_hard_coherence_ok_count']}/{g3.get('released_all_count', g3['released_ident_count'])} "
         f"(RelComplete={g3['ident_complete_release_100pct']}), Q-ATE={_fmt(g3['query_ate_coherence_rate'], 3)}; "
         f"Bin Brier={_fmt(b3['excess_brier']['cand_full'])}, ECE={_fmt(b3['ece']['cand_full'])}, MB={_fmt(b3['marginal_bias'])}, slp={_fmt(b3['slope_mean'], 3)}; "
         f"Cont RMSE={_fmt(c3['rmse_scaled']['cand_full'])}, slp={_fmt(c3['slope_mean'], 3)}, Q1/Q4={_fmt(c3['f1_hetero_q14_cand']['value'], 3)}; "
@@ -3806,6 +4382,8 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     lines.append("")
     for gname, gdict in (("Gate 1", g1), ("Gate 2", g2), ("Gate 3", g3), ("Gate 4", g4), ("Gate 5", g5)):
         failed = [k for k, v in gdict["checks"].items() if v is False]
+        if (not gdict["passed"]) and (not failed):
+            failed = ["gate_completeness_or_invariant_failed"]
         na = [k for k, v in gdict["checks"].items() if v is None]
         lines.append(
             f"- **{gname} (`{'PASS' if gdict['passed'] else 'FAIL'}`):** "
@@ -3950,7 +4528,7 @@ FROZEN_R10_GATE6_SMALL_N_EIF_SE: dict[str, float] = {
     "binary": 0.0720208870352128,
     "continuous": 0.17286896826158213,
 }
-_GATE6_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GATE6_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 _GATE6_ALLOWED_VARIANTS: frozenset[str] = frozenset(SUPPORTED_VARIANTS)
 
 
@@ -4189,8 +4767,8 @@ def _authenticate_gate6_probe_evidence(pname: str, det: Mapping[str, Any]) -> bo
                 raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].seed mismatch: {row.get('seed')!r}")
             if _g6_req_int(row.get("study_seed"), ctx=f"Probe6.per_seed[{idx}].study_seed") != ref_row["study_seed"]:
                 raise ValueError(f"Gate 6 Probe 6 per_seed[{idx}].study_seed mismatch: {row.get('study_seed')!r}")
-            pc = _g6_req_num(row.get("pehe_clean"), ctx=f"Probe6.per_seed[{idx}].pehe_clean", strictly_pos=True)
-            pn = _g6_req_num(row.get("pehe_noisy"), ctx=f"Probe6.per_seed[{idx}].pehe_noisy", strictly_pos=True)
+            pc = _g6_req_num(row.get("pehe_clean"), ctx=f"Probe6.per_seed[{idx}].pehe_clean", strictly_pos=False)
+            pn = _g6_req_num(row.get("pehe_noisy"), ctx=f"Probe6.per_seed[{idx}].pehe_noisy", strictly_pos=False)
             fp = _g6_req_num(row.get("flat_pehe"), ctx=f"Probe6.per_seed[{idx}].flat_pehe", strictly_pos=True)
             es = _g6_req_num(row.get("eif_se_n"), ctx=f"Probe6.per_seed[{idx}].eif_se_n", strictly_pos=True)
             ac = _g6_req_num(row.get("ate_err_clean"), ctx=f"Probe6.per_seed[{idx}].ate_err_clean")
@@ -4471,12 +5049,30 @@ def _normalize_gate6_report(
         if "probes" in raw_summary and _json_safe(raw_summary["probes"]) != summary_probes_out:
             raise ValueError("Gate 6 report summary.probes disagrees with top-level probes")
 
+    # P2-05: Validate optional promotion-evidence attestations (static audit, legacy regressions, v2 goldens)
+    promo_ev_keys = (
+        "static_source_audit_passed",
+        "legacy_regression_passed",
+        "golden_v2_digests_passed",
+    )
+    promo_ev_out: dict[str, bool | None] = {}
+    for pk in promo_ev_keys:
+        if pk in raw and raw[pk] is not None:
+            promo_ev_out[pk] = _g6_req_bool(raw[pk], ctx=pk)
+        else:
+            promo_ev_out[pk] = None
+    promotion_evidence_complete = bool(
+        expected_passed and all(promo_ev_out[pk] is True for pk in promo_ev_keys)
+    )
+
     out: dict[str, Any] = {
         "passed": bool(expected_passed),
         "n_passed": int(n_passed),
         "n_total": int(n_total),
         "roster_verified": True,
         "evidence_verified": True,
+        "promotion_evidence": promo_ev_out,
+        "promotion_evidence_complete": promotion_evidence_complete,
         "commit_sha": commit_sha_clean,
         "variant": variant_clean,
         "probes": probes_out,

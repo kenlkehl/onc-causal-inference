@@ -149,20 +149,19 @@ _ONE_SHOT_CLAIM_REGISTRY_DIR: Path = (
 )
 
 _EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
-_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
-# P2-02F: Strict canonical RFC-3339 / ISO-8601 UTC timestamp grammar.
-# Requires literal uppercase 'T', valid 2-digit fields, optional 1-6 digit fractional seconds,
-# and canonical UTC designator ('Z' or '+00:00') ONLY. Rejects space/'X' separators, naive
-# timestamps, non-UTC offsets, '-00:00', and invalid offsets like '+00:75'.
+# P2-02F + P2-01: Strict full-string ASCII canonical RFC-3339 / ISO-8601 UTC timestamp grammar.
+# Uses \A...\Z + re.ASCII + [0-9] so trailing newlines and non-ASCII Unicode digits are REJECTED!
 _CANONICAL_RFC3339_UTC_RE = re.compile(
-    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"\A(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
     r"T"
-    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
-    r"(?:\.(?P<frac>\d{1,6}))?"
-    r"(?P<tz>Z|\+00:00)$"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,6}))?"
+    r"(?P<tz>Z|\+00:00)\Z",
+    re.ASCII,
 )
 
 _CANONICAL_CF_FAMILIES: frozenset[str] = frozenset(
@@ -1381,6 +1380,40 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         record["worktree_content_sha256"] = str(provenance["worktree_content_sha256"])
         record["claim_id"] = claim_id
         record["claim_nonce"] = claim_nonce
+        if (
+            variant == "round10_unified"
+            and bool(getattr(law, "has_unseen_capture_shift", False))
+            and control_kind == "factual"
+            and study.n_q >= 2
+        ):
+            # P1-06: Persist separately authenticated paired truncated-query .npz for exact 0.0 batch independence!
+            k_pref = max(1, int(study.n_q) // 2)
+            study_pref = dev_adj._slice_study_query_prefix(study, k_pref)
+            pref_digest = study_pref.input_digest()
+            pred_pref = est.fit_predict(study_pref, seed=seed)
+            batch_indep_dir = predictions_dir.parent / "batch_indep_predictions"
+            pref_art = save_r10_prediction_npz(
+                pred_pref,
+                batch_indep_dir,
+                suite=SUITE_NAME,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+                study_id=study_pref.study_id,
+                seed=seed,
+                study_input_digest=pref_digest,
+                require_v3_strict=require_v3_strict,
+            )
+            bi_rec = dev_adj._evaluate_capture_shift_batch_independence(
+                pred,
+                pred_pref,
+                k_prefix=k_pref,
+                full_study_input_digest=study_digest,
+                prefix_study_input_digest=pref_digest,
+            )
+            bi_rec["prefix_artifact"] = pref_art
+            record["capture_shift_batch_indep"] = bi_rec
 
         comm = make_emission_commitment(
             art,
@@ -1670,6 +1703,7 @@ class _OneShotClaimHandle:
     ledger_size_bytes: int = 0
     ledger_sha256: str = _EMPTY_FILE_SHA256
     ledger_chain_sha256: str = ""
+    last_recorded_nonce_rank: int = -1
     _lock_fd: int | None = None
 
     def __post_init__(self) -> None:
@@ -1922,6 +1956,7 @@ def _load_completed_jobs_ledger(
         "completed_jobs_ledger_size_bytes": len(raw_bytes),
         "completed_jobs_ledger_sha256": _sha256_bytes(raw_bytes),
         "completed_jobs_chain_sha256": running_chain,
+        "last_recorded_nonce_rank": int(last_nonce_rank),
     }
     return entries, actual_state
 
@@ -2016,9 +2051,16 @@ def _record_completed_job_in_ledger(
     seq = int(handle.completed_jobs_count) + 1
     prev_chain = handle.ledger_chain_sha256
     entry_nonce = str(comm.get("claim_nonce") or handle.run_nonce)
-    if entry_nonce not in set(handle.known_run_nonces):
+    nonce_rank = {nc: i for i, nc in enumerate(handle.known_run_nonces)}
+    if entry_nonce not in nonce_rank:
         raise RuntimeError(
             f"Refusing to record job in ledger with unauthorized claim_nonce={entry_nonce!r}"
+        )
+    if nonce_rank[entry_nonce] < int(handle.last_recorded_nonce_rank):
+        raise RuntimeError(
+            f"Refusing non-monotonic run_nonce append to external ledger: "
+            f"entry_nonce={entry_nonce!r} (rank {nonce_rank[entry_nonce]}) < "
+            f"last_recorded_nonce_rank={handle.last_recorded_nonce_rank}"
         )
     entry_body = {
         "schema_version": ONE_SHOT_LEDGER_SCHEMA_VERSION,
@@ -2049,6 +2091,7 @@ def _record_completed_job_in_ledger(
     handle.ledger_chain_sha256 = entry_chain
     handle.ledger_sha256 = _sha256_file(handle.ledger_path)
     handle.ledger_size_bytes = int(handle.ledger_path.stat().st_size)
+    handle.last_recorded_nonce_rank = nonce_rank[entry_nonce]
 
     # Durably commit external progress anchor to ledger_head, external claim, and output_dir mirror!
     _write_ledger_head(handle, updated_utc=now_iso)
@@ -2068,6 +2111,144 @@ def _record_completed_job_in_ledger(
     return entry
 
 
+def _validate_ledger_head_metadata(
+    head_doc: Any,
+    *,
+    claim_id: str,
+    expected_run_nonce: str | None = None,
+    expected_known_run_nonces: Sequence[str] | None = None,
+    min_utc: datetime | None = None,
+    max_utc: datetime | None = None,
+) -> datetime:
+    """AUD10-M1-P2-02: Strictly validate ledger_head.json schema/suite/claim/nonce/timestamp metadata."""
+    if not isinstance(head_doc, Mapping):
+        raise ValueError("External ledger_head.json must decode to a JSON object")
+    if head_doc.get("schema_version") != ONE_SHOT_LEDGER_HEAD_SCHEMA_VERSION:
+        raise ValueError(
+            f"Invalid ledger_head schema_version={head_doc.get('schema_version')!r}"
+        )
+    if head_doc.get("suite") != SUITE_NAME or head_doc.get("claim_id") != claim_id:
+        raise ValueError("External ledger_head suite/claim_id mismatch")
+    head_nonce = head_doc.get("run_nonce")
+    if not isinstance(head_nonce, str) or not _HEX32_RE.match(head_nonce):
+        raise ValueError(f"Invalid ledger_head run_nonce={head_nonce!r}")
+    if expected_run_nonce is not None and head_nonce != expected_run_nonce:
+        raise ValueError(
+            f"External ledger_head run_nonce={head_nonce!r} != claim run_nonce={expected_run_nonce!r}"
+        )
+    head_known = head_doc.get("known_run_nonces")
+    if not isinstance(head_known, list) or not head_known or not all(
+        isinstance(x, str) and bool(_HEX32_RE.match(x)) for x in head_known
+    ):
+        raise ValueError(f"Invalid ledger_head known_run_nonces={head_known!r}")
+    if expected_known_run_nonces is not None and list(head_known) != list(expected_known_run_nonces):
+        raise ValueError("External ledger_head known_run_nonces disagrees with claim")
+    if head_nonce != head_known[-1]:
+        raise ValueError("External ledger_head run_nonce does not match latest known_run_nonces")
+    t_upd = parse_canonical_utc_timestamp(head_doc.get("updated_utc"), label="ledger_head.updated_utc")
+    if min_utc is not None and t_upd < min_utc:
+        raise ValueError("External ledger_head updated_utc precedes claim.claimed_utc")
+    if max_utc is not None and t_upd > max_utc:
+        raise ValueError("External ledger_head updated_utc exceeds claim.completed_utc")
+    return t_upd
+
+
+def _adopt_unrecorded_prior_checkpoints(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    claim_handle: _OneShotClaimHandle,
+    ext_ledger: dict[tuple[str, str, int, str], dict[str, Any]],
+    predictions_dir: Path,
+    provenance: Mapping[str, Any],
+    study_digest_resolver: Callable[[str, int, str], str],
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
+    """AUD10-M1-P1-01: Synchronously validate and ledger unrecorded prior-nonce checkpoints
+    BEFORE spawning fresh workers so concurrent fresh-nonce completions can NEVER invert
+    monotonic run_nonce ordering in the external hash-chained ledger.
+    """
+    valid_nonces = list(claim_handle.known_run_nonces)
+    nonce_rank = {nc: i for i, nc in enumerate(valid_nonces)}
+    max_existing_rank = int(claim_handle.last_recorded_nonce_rank)
+    for ent in ext_ledger.values():
+        rn = str(ent.get("run_nonce") or "")
+        if rn in nonce_rank:
+            max_existing_rank = max(max_existing_rank, nonce_rank[rn])
+
+    to_adopt: list[tuple[int, int, tuple[str, str, int, str], Path, Path, dict[str, Any]]] = []
+    remaining_tasks: list[dict[str, Any]] = []
+    for idx_t, task in enumerate(tasks):
+        variant = str(task["variant"])
+        law_id = str(task["law_id"])
+        draw_idx = int(task["draw_idx"])
+        control_kind = str(task["control_kind"])
+        ck = (variant, law_id, draw_idx, control_kind)
+        job_path = Path(task["job_path"])
+        commit_path = Path(task["commit_path"])
+        if ck not in ext_ledger and (job_path.exists() or commit_path.exists()):
+            full_key = f"{variant}__{law_id}__d{draw_idx}__{control_kind}"
+            if not (job_path.is_file() and commit_path.is_file()):
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: incomplete unrecorded checkpoint on disk."
+                )
+            existing_job = json.loads(job_path.read_text(encoding="utf-8"))
+            existing_comm = json.loads(commit_path.read_text(encoding="utf-8"))
+            npz_p = predictions_dir / str(existing_comm.get("npz_file") or "")
+            j_nonce = existing_job.get("claim_nonce")
+            c_nonce = existing_comm.get("claim_nonce")
+            study_digest = study_digest_resolver(law_id, draw_idx, control_kind)
+            if (
+                existing_job.get("claim_id") != claim_handle.claim_id
+                or existing_comm.get("claim_id") != claim_handle.claim_id
+                or not isinstance(j_nonce, str)
+                or j_nonce != c_nonce
+                or j_nonce not in nonce_rank
+                or existing_job.get("status") != "ok"
+                or existing_job.get("variant") != variant
+                or existing_job.get("law_id") != law_id
+                or int(existing_job.get("draw_idx", -1)) != draw_idx
+                or existing_job.get("control_kind") != control_kind
+                or existing_job.get("commit_sha") != provenance["git_head"]
+                or existing_job.get("study_input_digest") != study_digest
+                or existing_comm.get("variant") != variant
+                or existing_comm.get("law_id") != law_id
+                or int(existing_comm.get("draw_idx", -1)) != draw_idx
+                or existing_comm.get("control_kind") != control_kind
+                or existing_comm.get("study_input_digest") != study_digest
+                or existing_comm.get("git_head") != provenance["git_head"]
+                or existing_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+                or not npz_p.is_file()
+                or _sha256_file(npz_p) != existing_comm.get("npz_file_sha256")
+            ):
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: pre-existing file is not a valid checkpoint "
+                    "bound to this claim_id, authorized claim_nonce & provenance."
+                )
+            r_idx = nonce_rank[j_nonce]
+            if r_idx < max_existing_rank:
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: unrecorded checkpoint claim_nonce={j_nonce!r} "
+                    f"precedes newer nonce already committed to external ledger."
+                )
+            to_adopt.append((r_idx, idx_t, ck, job_path, commit_path, existing_comm))
+        else:
+            remaining_tasks.append(dict(task))
+
+    to_adopt.sort(key=lambda item: (item[0], item[1]))
+    adopted_comms: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    adopted_wall = 0.0
+    for _, _, ck, job_path, commit_path, existing_comm in to_adopt:
+        ext_ledger[ck] = _record_completed_job_in_ledger(
+            claim_handle,
+            job_path=job_path,
+            commit_path=commit_path,
+            predictions_dir=predictions_dir,
+            comm=existing_comm,
+        )
+        adopted_comms[ck] = existing_comm
+        adopted_wall += float(existing_comm["runtime_sec"])
+    return remaining_tasks, adopted_comms, len(to_adopt), adopted_wall
+
+
 def _reconcile_external_progress_anchors(
     *,
     claim_doc: Mapping[str, Any],
@@ -2076,11 +2257,15 @@ def _reconcile_external_progress_anchors(
     claim_id: str,
 ) -> dict[str, Any]:
     """Cross-check claim, external ledger_head, and mirror receipt progress anchors (fail closed on tamper!)."""
-    if head_doc.get("schema_version") != ONE_SHOT_LEDGER_HEAD_SCHEMA_VERSION:
-        raise RuntimeError(f"Invalid ledger_head schema_version={head_doc.get('schema_version')!r}")
-    if head_doc.get("suite") != SUITE_NAME or head_doc.get("claim_id") != claim_id:
-        raise RuntimeError("External ledger_head suite/claim_id mismatch")
-    parse_canonical_utc_timestamp(head_doc.get("updated_utc"), label="ledger_head.updated_utc")
+    try:
+        _validate_ledger_head_metadata(
+            head_doc,
+            claim_id=claim_id,
+            expected_run_nonce=str(claim_doc.get("run_nonce") or ""),
+            expected_known_run_nonces=claim_doc.get("known_run_nonces"),
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     if mirror_doc.get("suite") != SUITE_NAME or mirror_doc.get("claim_id") != claim_id:
         raise RuntimeError("Output-dir mirror claim receipt suite/claim_id mismatch")
 
@@ -2447,6 +2632,7 @@ def _acquire_one_shot_execution_claim(
             ledger_size_bytes=actual_ledger_state["completed_jobs_ledger_size_bytes"],
             ledger_sha256=actual_ledger_state["completed_jobs_ledger_sha256"],
             ledger_chain_sha256=actual_ledger_state["completed_jobs_chain_sha256"],
+            last_recorded_nonce_rank=actual_ledger_state["last_recorded_nonce_rank"],
             _lock_fd=lock_fd,
         )
         _write_ledger_head(handle, updated_utc=now_iso)
@@ -2783,12 +2969,20 @@ def _verify_one_shot_execution_claim(
                     f"One-shot execution receipt claim_registry_path={claim_reg_path!r} "
                     f"disagrees with canonical suite registry {reg_path}"
                 )
-            # P1-02F: When canonical external registry is present, authenticate external ledger_head & ledger!
+            # P1-02F + AUD10-M1-P2-02: Authenticate external ledger_head metadata & progress anchor + ledger!
             if not reg_head_path.is_file():
                 raise ValueError(
                     f"Missing external ledger_head commitment {reg_head_path} beside canonical suite claim"
                 )
             head_doc = json.loads(reg_head_path.read_text(encoding="utf-8"))
+            _validate_ledger_head_metadata(
+                head_doc,
+                claim_id=claim_id,
+                expected_run_nonce=str(claim.get("run_nonce") or ""),
+                expected_known_run_nonces=known_nonces,
+                min_utc=t_claimed,
+                max_utc=t_completed,
+            )
             head_anchor = _extract_progress_anchor(head_doc, label="ledger_head")
             if head_anchor != anchor:
                 raise ValueError("External ledger_head disagrees with completed claim progress anchor")
@@ -3275,8 +3469,13 @@ def verify_sealed_run(
             raise ValueError(
                 f"Job claim_nonce unauthorized vs authenticated receipt for {ck}: job={j_cnonce!r}"
             )
-        # If individual commitment JSON exists under commitments/, verify exact match too!
+        # AUD10-M1-P2-03: Require individual commitment JSON whenever external ledger is authenticated;
+        # otherwise verify exact match whenever present on disk!
         indiv_comm_p = commits_dir / f"{variant}__{job_key}.json"
+        if verified_ledger is not None and not indiv_comm_p.is_file():
+            raise ValueError(
+                f"Missing required individual commitment JSON {indiv_comm_p} recorded in authenticated external ledger for {ck}"
+            )
         if indiv_comm_p.is_file():
             indiv_comm = json.loads(indiv_comm_p.read_text(encoding="utf-8"))
             if indiv_comm != comm:
@@ -3495,15 +3694,28 @@ def verify_sealed_run(
             sid_tc = str(ent["study_id"]).strip()
             if sid_tc in tc_by_sid:
                 raise ValueError(f"Duplicate frozen_text_controls entry for {sid_tc!r}")
-            # R9-02: Check single-file tokenizer.json SHA-256 on every entry when tokenizer_provenance present!
+            # R9-02 + AUD10-M1-P2-03: Unconditionally require tokenizer_provenance & exact single-file
+            # tokenizer.json SHA-256 on every note-bearing entry whenever require_text_controls=True!
             ts_blk = ent.get("tokenizer_surface_controls")
-            if isinstance(ts_blk, Mapping) and isinstance(ts_blk.get("tokenizer_provenance"), Mapping):
-                tok_sha_sub = ts_blk["tokenizer_provenance"].get("tokenizer_sha256")
-                if tok_sha_sub is not None and str(tok_sha_sub) != exp_enc_tok_json:
-                    raise ValueError(
-                        f"frozen_text_controls[{sid_tc}] tokenizer_json_sha256 mismatch: "
-                        f"submitted={tok_sha_sub!r} != expected single-file tokenizer.json SHA {exp_enc_tok_json!r}"
-                    )
+            tok_prov = (
+                ts_blk.get("tokenizer_provenance")
+                if isinstance(ts_blk, Mapping)
+                else None
+            )
+            if not isinstance(tok_prov, Mapping):
+                raise ValueError(
+                    f"frozen_text_controls[{sid_tc}] missing required tokenizer_provenance"
+                )
+            tok_sha_sub = tok_prov.get("tokenizer_sha256")
+            if not isinstance(tok_sha_sub, str):
+                raise ValueError(
+                    f"frozen_text_controls[{sid_tc}] missing required tokenizer_json_sha256"
+                )
+            if tok_sha_sub != exp_enc_tok_json:
+                raise ValueError(
+                    f"frozen_text_controls[{sid_tc}] tokenizer_json_sha256 mismatch: "
+                    f"submitted={tok_sha_sub!r} != expected single-file tokenizer.json SHA {exp_enc_tok_json!r}"
+                )
             tc_by_sid[sid_tc] = ent
         if "n_note_bearing_studies" in tc_doc_raw and (
             not _is_strict_int(tc_doc_raw["n_note_bearing_studies"])
@@ -3546,6 +3758,7 @@ def verify_sealed_run(
     scorecard_recomputed = False
     full_scorecard_verified = False
     oracle_rescore_verified = False
+    oracle_rescored_count = 0
     oracle_rescore_full_arg_count = 0
     scorecard_summary: dict[str, Any] | None = None
     if recompute_scorecard:
@@ -3680,6 +3893,57 @@ def verify_sealed_run(
             fresh_rec["worktree_content_sha256"] = exp_wt
             fresh_rec["claim_id"] = str(comm["claim_id"])
             fresh_rec["claim_nonce"] = str(comm["claim_nonce"])
+            if (
+                variant == "round10_unified"
+                and bool(getattr(lw_o, "has_unseen_capture_shift", False))
+                and control_kind == "factual"
+                and st_o.n_q >= 2
+            ):
+                # P1-06: Independently authenticate paired truncated-query .npz & recompute batch independence!
+                from scripts.swarm import run_r10_dev_sweep as _dev_bi
+
+                bi_disk = rec_disk.get("capture_shift_batch_indep")
+                if not isinstance(bi_disk, Mapping) or not isinstance(bi_disk.get("prefix_artifact"), Mapping):
+                    raise ValueError(
+                        f"Missing required capture_shift_batch_indep.prefix_artifact for capture-shift job {ck}"
+                    )
+                pref_art_d = bi_disk["prefix_artifact"]
+                k_pref_o = max(1, int(st_o.n_q) // 2)
+                st_pref_o = _dev_bi._slice_study_query_prefix(st_o, k_pref_o)
+                exp_pref_dig = st_pref_o.input_digest()
+                if str(pref_art_d.get("study_input_digest") or "") != exp_pref_dig:
+                    raise ValueError(f"Capture-shift prefix study_input_digest mismatch for {ck}")
+                pref_npz_p = output_dir / "batch_indep_predictions" / str(pref_art_d.get("npz_file") or "")
+                if not pref_npz_p.is_file():
+                    raise ValueError(f"Missing capture-shift prefix NPZ artifact {pref_npz_p} for {ck}")
+                if _sha256_file(pref_npz_p) != str(pref_art_d.get("npz_file_sha256") or ""):
+                    raise ValueError(f"Capture-shift prefix NPZ SHA-256 tamper detected for {ck}")
+                pred_pref_npz, _, _ = load_r10_prediction_npz(pref_npz_p)
+                if not validate_prediction_full_args(pred_pref_npz, st_pref_o):
+                    raise ValueError(f"Full-arg validate unavailable for capture-shift prefix {ck}")
+                fresh_pref_dig = str(
+                    pred_pref_npz.digest(str(st_pref_o.study_id), variant, version="v3", strict=True)
+                )
+                if fresh_pref_dig != str(pref_art_d.get("prediction_digest") or ""):
+                    raise ValueError(f"Capture-shift prefix prediction_digest mismatch for {ck}")
+                fresh_bi = _dev_bi._evaluate_capture_shift_batch_independence(
+                    pred_npz,
+                    pred_pref_npz,
+                    k_prefix=k_pref_o,
+                    full_study_input_digest=fresh_sdig,
+                    prefix_study_input_digest=exp_pref_dig,
+                )
+                fresh_bi["prefix_artifact"] = dict(pref_art_d)
+                fresh_rec["capture_shift_batch_indep"] = _json_safe(fresh_bi)
+                ok_bi, msg_bi = _json_values_match(
+                    bi_disk,
+                    fresh_rec["capture_shift_batch_indep"],
+                    path=f"{ck}.capture_shift_batch_indep",
+                    tol=1e-9,
+                )
+                if not ok_bi:
+                    raise ValueError(f"Oracle capture_shift_batch_indep mismatch/tamper: {msg_bi}")
+            oracle_rescored_count += 1
             for sec_k in _ALL_DETERMINISTIC_JOB_KEYS:
                 if sec_k in fresh_rec or sec_k in rec_disk:
                     ok_sec, msg_sec = _json_values_match(
@@ -3800,6 +4064,7 @@ def verify_sealed_run(
                 base_dir_str=str(jobs_root / "v35_base"),
                 r9_base_dir_str=str(jobs_root / "round9_unified") if fresh_r9_base_records else None,
                 execution_n_errors=int(run_meta["n_errors"]),
+                expected_r9_commit_sha=exp_head,
             )
         if not sc_disk_path_top.is_file():
             raise ValueError(
@@ -3908,13 +4173,15 @@ def verify_sealed_run(
         "one_shot_claim_verified": one_shot_claim_verified,
         "one_shot_claim_independently_anchored": claim_independently_anchored,
         "one_shot_claim_sha256": claim_receipt_sha,
-        "job_claim_identity_verified": True,
+        "job_claim_identity_verified": bool(one_shot_claim_verified),
         "external_ledger_verified": verified_ledger is not None,
         "gate6_probes_sha256": g6_file_sha,
         "n_jobs_expected": int(run_meta["n_jobs_expected"]),
         "n_jobs_attempted": len(commitments),
         "n_jobs_committed": len(commitments),
-        "n_jobs_scored": len(commitments),
+        "n_jobs_validated": verified_npz_count,
+        "n_jobs_oracle_rescored": oracle_rescored_count,
+        "n_jobs_scored": oracle_rescored_count,
         "n_jobs_failed": 0,
         "n_jobs_missing": 0,
         "n_errors": 0,
@@ -4186,12 +4453,49 @@ def run_r10_sealed_evaluation(
         n_resumed = 0
         sum_job_wall = 0.0
         tc_entries: list[dict[str, Any]] = []
+        total_jobs_count = len(tasks)
+        tasks_to_submit = tasks
+        if resume_interrupted_run:
+            # AUD10-M1-P1-01: Synchronously adopt & ledger all valid unrecorded prior-nonce checkpoints
+            # BEFORE spawning fresh workers so run_nonce ordering in the external ledger stays strictly monotonic!
+            sealed_by_id = {lw.law_id: lw for lw in sealed_laws}
+            digest_cache: dict[tuple[str, int, str], str] = {}
+
+            def _resolve_sealed_study_digest(lid: str, di: int, ctrl_k: str) -> str:
+                key_d = (lid, int(di), ctrl_k)
+                if key_d not in digest_cache:
+                    st_raw, _ = sealed_by_id[lid].sample_draw(int(di))
+                    st_ctrl = apply_paired_numeric_control(
+                        st_raw, law_id=lid, control_kind=ctrl_k, draw_idx=int(di)
+                    )
+                    digest_cache[key_d] = st_ctrl.input_digest()
+                return digest_cache[key_d]
+
+            tasks_to_submit, adopted_comms, n_adopted, adopted_wall = (
+                _adopt_unrecorded_prior_checkpoints(
+                    tasks,
+                    claim_handle=claim_handle,
+                    ext_ledger=ext_ledger,
+                    predictions_dir=predictions_dir,
+                    provenance=prov,
+                    study_digest_resolver=_resolve_sealed_study_digest,
+                )
+            )
+            comm_by_key.update(adopted_comms)
+            n_resumed += n_adopted
+            sum_job_wall += adopted_wall
+            if n_adopted > 0:
+                print(
+                    f"[r10-sealed] Adopted & ledgered {n_adopted} unrecorded prior-nonce checkpoint(s) "
+                    f"synchronously before spawning fresh workers.",
+                    flush=True,
+                )
 
         with ProcessPoolExecutor(max_workers=int(n_workers), mp_context=ctx) as pool:
             tc_futs = [pool.submit(_worker_run_text_control_job, t) for t in tc_tasks]
-            est_futs = [pool.submit(_worker_run_sealed_estimator_job, t) for t in tasks]
+            est_futs = [pool.submit(_worker_run_sealed_estimator_job, t) for t in tasks_to_submit]
 
-            done_cnt = 0
+            done_cnt = n_resumed
             for fut in as_completed(est_futs):
                 res = fut.result()
                 done_cnt += 1
@@ -4201,7 +4505,7 @@ def run_r10_sealed_evaluation(
                 if res.get("status") != "ok":
                     n_errors += 1
                     print(
-                        f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} ERROR: {res.get('error')}",
+                        f"  [{done_cnt:3d}/{total_jobs_count}] {res['full_key']} ERROR: {res.get('error')}",
                         flush=True,
                     )
                 else:
@@ -4223,7 +4527,7 @@ def run_r10_sealed_evaluation(
                         )
                     elapsed_wall = time.perf_counter() - t_wall0
                     print(
-                        f"  [{done_cnt:3d}/{len(tasks)}] {res['full_key']} "
+                        f"  [{done_cnt:3d}/{total_jobs_count}] {res['full_key']} "
                         f"state={res.get('state')} {res.get('runtime_sec', 0.0):.1f}s "
                         f"{'(resumed) ' if res.get('resumed') else ''}(wall {elapsed_wall:.1f}s)",
                         flush=True,
@@ -4339,6 +4643,7 @@ def run_r10_sealed_evaluation(
             base_dir_str=str(jobs_root / "v35_base"),
             r9_base_dir_str=str(jobs_root / "round9_unified"),
             execution_n_errors=n_errors,
+            expected_r9_commit_sha=str(prov["git_head"]),
         )
         _write_d8_scorecard_files(output_dir, sc)
         sc_file_sha = _sha256_file(output_dir / "scorecard_d8_strict.json")
