@@ -30,7 +30,7 @@ import numpy as np
 import pytest
 
 from benchmarks.swarm_bench_v1.anti_cheating import ProbeResult, ProbeSuiteReport
-from oci.swarm_pipeline.schema import FactualStudy
+from oci.swarm_pipeline.schema import CausalPrediction, FactualStudy
 import scripts.swarm.run_r10_dev_sweep as adj
 
 
@@ -89,7 +89,7 @@ class _SynthLaw:
                 ate_pop = 0.05 if self.outcome_type == "binary" else 1.5
                 sharp_ora = None
                 manski_ora = [-0.45, 0.55] if self.outcome_type == "binary" else None
-            eif_se = 0.1
+            eif_se: float | None = None if is_wall else 0.1
         else:
             ate_pop = 0.08 if self.outcome_type == "binary" else (20.0 if self.outcome_type == "rmst" else 2.0)
             sharp_ora = None
@@ -100,7 +100,9 @@ class _SynthLaw:
             "n_ctx": int(self.n_ctx),
             "ate_pop": float(ate_pop),
             "outcome_scale": float(scale),
-            "eif_se_n": float(eif_se),
+            "eif_se_n": None if eif_se is None else float(eif_se),
+            "eif_se_available": bool(eif_se is not None),
+            "structurally_identified": bool(self.structurally_identified),
             "horizon": horizon,
             "sharp_stratified_ate_bound": sharp_ora,
             "unstratified_manski_ate_bound": manski_ora,
@@ -342,7 +344,8 @@ def _make_released_rec(
     ora_canon = lw.expected_oracle(d)
     scale = float(ora_canon["outcome_scale"])
     horizon = ora_canon["horizon"]
-    eif_se = float(ora_canon["eif_se_n"])
+    eif_se = None if ora_canon["eif_se_n"] is None else float(ora_canon["eif_se_n"])
+    eif_se_avail = bool(ora_canon.get("eif_se_available", eif_se is not None))
     ate_pop_target = float(ora_canon["ate_pop"])
     st = state or ("S3" if lw.cate_feasible else "S2")
     n_q = int(ora_canon["n_q"])
@@ -377,7 +380,7 @@ def _make_released_rec(
 
     ate_pop = float(np.mean(cate_t))
     ate_p_val = float(ate_pop + ate_err_scaled * scale)
-    ate_se_val = float(eif_se)
+    ate_se_val = float(eif_se) if eif_se is not None else float(0.05 * scale)
     if ci_covers:
         hw = max(1.96 * ate_se_val, abs(ate_err_scaled * scale) + 0.05 * scale)
         ate_ci_low = float(ate_p_val - hw)
@@ -599,6 +602,7 @@ def _make_released_rec(
             "ate_pop": ate_pop,
             "outcome_scale": scale,
             "eif_se_n": eif_se,
+            "eif_se_available": eif_se_avail,
             "horizon": horizon,
             "structurally_identified": lw.structurally_identified,
             "ate_feasible": lw.ate_feasible,
@@ -786,7 +790,8 @@ def _make_trap_s1_rec(
         "oracle": {
             "ate_pop": ate_pop,
             "outcome_scale": 1.0 if lw.outcome_type == "binary" else (120.0 if lw.outcome_type == "rmst" else 10.0),
-            "eif_se_n": 0.1,
+            "eif_se_n": None if is_wall else 0.1,
+            "eif_se_available": not is_wall,
             "horizon": horizon,
             "structurally_identified": lw.structurally_identified,
             "ate_feasible": False,
@@ -1320,7 +1325,12 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
         (d_p / "jobs").mkdir(parents=True)
         for jk, rv in rmap.items():
             (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
-        adj._write_jobs_sha256_manifest(d_p)
+        jman_cli = adj._write_jobs_sha256_manifest(d_p)
+        assert jman_cli is not None
+        (d_p / "run_meta.json").write_text(
+            json.dumps({"jobs_manifest_sha256": jman_cli["aggregate_sha256"], "n_errors": 0}),
+            encoding="utf-8",
+        )
     monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
     monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
     rc = adj.main(
@@ -2306,6 +2316,8 @@ def test_astra_m1c_m1b_02_promotion_requires_authenticated_probes_and_idempotent
         "probes": probes,
         "commit_sha": commit,
         "variant": "round10_unified",
+        "oci_tree_sha1": _SYNTH_CAND_OCI_TREE,
+        "estimator_config_sha256": _SYNTH_CAND_EST_CFG,
         "static_source_audit_passed": True,
         "legacy_regression_passed": True,
         "golden_v2_digests_passed": True,
@@ -3141,4 +3153,982 @@ def test_astra_m1e_p1_05_p1_06_p1_07_p1_08_dimensions_absent_ci_overrides_subgro
     adj._write_jobs_sha256_manifest(c_dir)
     with pytest.raises(ValueError, match="jobs_manifest_sha256"):
         adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev")
+
+
+# ---------------------------------------------------------------------------
+# 12. External Astra M1e Re-Audit #1e Regressions (M1f Closure: P0-03 / P1-03 + P2-01..04)
+# ---------------------------------------------------------------------------
+
+
+def _build_zero_fit_pred_for_real_dev_study(
+    law: Any,
+    study: FactualStudy,
+    truth: Any,
+    *,
+    variant: str,
+    control_kind: str = "factual",
+    release_on_wall: bool = False,
+) -> CausalPrediction:
+    """Construct a physically exact, schema-valid CausalPrediction directly from (study, truth) — ZERO estimator fits!"""
+    from oci.swarm_pipeline.stratified_bounds import (
+        _manski_kl_exact_ci,
+        _sparse_boundary_valid_ci,
+        _swap_symmetric_folds_local,
+    )
+
+    is_strict = variant in ("round9_unified", "round10_unified")
+    ot = str(law.outcome_type)
+    n_ctx = int(study.n_ctx)
+    n_q = int(study.n_q)
+    a_ctx = np.asarray(study.A_ctx, dtype=np.int64).reshape(-1)
+    n0 = int(np.sum(a_ctx == 0))
+    n1 = int(np.sum(a_ctx == 1))
+    horizon = float(truth.horizon) if truth.horizon is not None else None
+    h_ref = 1.0 if ot == "binary" else (float(horizon) if (ot == "rmst" and horizon is not None) else None)
+    scale = max(float(truth.outcome_scale), 1e-12)
+    truth_meta = truth.metadata if isinstance(getattr(truth, "metadata", None), dict) else {}
+    unsup_true_raw = truth_meta.get("unsupported_query_mask")
+    unsup_true = (
+        [bool(x) for x in np.asarray(unsup_true_raw, dtype=bool).reshape(-1).tolist()]
+        if unsup_true_raw is not None
+        else [False] * n_q
+    )
+    cap_true_raw = truth_meta.get("unseen_capture_query_mask")
+    cap_true = (
+        [bool(x) for x in np.asarray(cap_true_raw, dtype=bool).reshape(-1).tolist()]
+        if cap_true_raw is not None
+        else [False] * n_q
+    )
+    per_stream = {
+        s: {"ctx_rate": 1.0, "q_rate": 1.0, "abs_shift": 0.0, "unseen_q_count": 0}
+        for s in ("manual", "notes", "encounters", "labs", "vitals", "pros")
+    }
+    n_loo0 = n0 if n0 <= 2 else n0 - 1
+    n_loo1 = n1 if n1 <= 2 else n1 - 1
+    diag_base: dict[str, Any] = {
+        "oof_selection": None,
+        "prop_weights": None,
+        "outcome_arm0_weights": None,
+        "outcome_arm1_weights": None,
+        "cate_weights": None,
+        "riesz_weights_arm0": None,
+        "riesz_weights_arm1": None,
+        "neural_text_active": False,
+        "neural_numeric_active": bool(
+            variant == "round10_unified"
+            and adj._law_has_numeric_ablations(law)
+            and control_kind == "factual"
+        ),
+        "n_text_num_neural_cols_mean": 4.0 if adj._law_has_numeric_ablations(law) else 0.0,
+        "sentence_nystrom_active": False,
+        "balance_max_smd": 0.04,
+        "propensity_clip_rate": 0.0,
+        "riesz_ess_arm0": float(max(n0, 1)) * 0.8,
+        "riesz_ess_arm1": float(max(n1, 1)) * 0.8,
+        "riesz_balance_residual_arm0": 0.01,
+        "riesz_balance_residual_arm1": 0.01,
+        "riesz_sum_inv_median_dev": 0.0,
+        "riesz_sum_inv_max_dev": 0.0,
+        "nu_ipw": float(n_ctx) * 0.8,
+        "ess_ate_harmonic_diag": float(max(min(n0, n1), 1)) * 0.8,
+        "query_positivity_supported": None,
+        "followup_unsupported_query_mask": None,
+        "rmst_support_lrt_diag": None,
+        "unassessed_small_cell_warning": False,
+        "neural_mil_active": False,
+        "neural_mil_requested_mode": None,
+        "neural_mil_mode": None,
+        "neural_mil_integration_mode": None,
+        "neural_mil_inner_folds": None,
+        "neural_mil_sl_active_folds": None,
+        "neural_mil_effective_unfreeze_layers": None,
+        "neural_mil_n_features": None,
+        "neural_mil_dina_accepted_folds": None,
+        "neural_mil_dina_accepted_fits": None,
+        "neural_mil_dina_total_fits": None,
+        "neural_mil_weights_sha256": None,
+        "neural_mil_tokenizer_sha256": None,
+        "mil_weight_summary": {
+            "prop_mil_weight": None,
+            "prop_stack_eligible": False,
+            "arm0_mil_weight": None,
+            "arm0_stack_eligible": False,
+            "arm1_mil_weight": None,
+            "arm1_stack_eligible": False,
+            "cate_mil_weight": None,
+            "cate_stack_eligible": False,
+        },
+        "n_num_km_clusters_mean": None,
+        "num_km_anisotropy_centering_applied": None,
+        "num_km_eff_sim_threshold": None,
+        "num_km_eff_seed_stop_sim": None,
+        "num_km_eff_merge_sim": None,
+    }
+    feas_metrics: dict[str, Any] = {
+        "n_ctx": n_ctx,
+        "n0": n0,
+        "n1": n1,
+        "d_manual_varying": 4,
+        "effective_rank": 3.5,
+        "p_eff_over_n_min": 3.5 / max(min(n0, n1), 1),
+        "wide_screen_reduced": False,
+        "global_treat_p": float(n1) / float(max(n_ctx, 1)),
+        "global_shared_conf_p": 0.5,
+        "ess_arm0": float(max(n0, 1)) * 0.8,
+        "ess_arm1": float(max(n1, 1)) * 0.8,
+        "ess_ratio_arm0": 0.8,
+        "ess_ratio_arm1": 0.8,
+        "ess_raw_loo1_arm0": float(max(n_loo0, 1)) * 0.8,
+        "ess_raw_loo1_arm1": float(max(n_loo1, 1)) * 0.8,
+        "ess_raw_loo1_ratio_arm0": 0.8,
+        "ess_raw_loo1_ratio_arm1": 0.8,
+        "ess_rmst_arm0": None,
+        "ess_rmst_arm1": None,
+        "max_weight_share_arm0": min(0.95, 1.5 / max(n0, 1)),
+        "max_weight_share_arm1": min(0.95, 1.5 / max(n1, 1)),
+        "n_eff_cate_overlap": float(n_ctx) * 0.2,
+        "cate_mdes_oracle_1dof_lb": 0.1,
+        "cate_oof_dr_blp_slope": 1.0,
+        "cate_oof_dr_blp_se": 0.1,
+        "cate_oof_rob_blp_slope": 1.0,
+        "cate_oof_rob_blp_se": 0.1,
+    }
+    css_blk: dict[str, Any] = {
+        "per_stream": per_stream,
+        "unseen_modality_capture_query_mask": list(cap_true),
+        "unseen_joint_pattern_query_mask": list(cap_true),
+        "any_unseen_query_capture_state": bool(any(cap_true)),
+        "cohort_shift_warning": False,
+    }
+
+    should_abstain = (not bool(law.ate_feasible)) and (not (release_on_wall and not bool(law.structurally_identified)))
+    if not is_strict:
+        # Legacy v35_base (no strict v3 contract; releases on walls when release_on_wall=True!)
+        if should_abstain and not release_on_wall:
+            return CausalPrediction(
+                mu0=np.full(n_q, np.nan),
+                mu1=np.full(n_q, np.nan),
+                cate=np.full(n_q, np.nan),
+                propensity_q=np.full(n_q, 0.5),
+                ate=float("nan"),
+                ate_se=float("nan"),
+                ate_ci_low=float("nan"),
+                ate_ci_high=float("nan"),
+                extra={
+                    "abstained": True,
+                    "abstention_reason": adj.GATE4_REASON_FAMILIES[str(law.ate_infeasibility_kind)][0],
+                    "selected_alpha": 0.0,
+                },
+            )
+        mu0_t = np.asarray(truth.mu0_q, dtype=np.float64).reshape(-1)
+        mu1_t = np.asarray(truth.mu1_q, dtype=np.float64).reshape(-1)
+        cate_t = np.asarray(truth.cate_q, dtype=np.float64).reshape(-1)
+        # Distinct deterministic noise for v35_base (worse than candidate/R9 so paired gains pass cleanly!)
+        idx_v = np.linspace(-1.0, 1.0, n_q, dtype=np.float64)
+        idx_v -= float(np.mean(idx_v))
+        idx_v /= max(float(np.sqrt(np.mean(idx_v ** 2))), 1e-12)
+        if ot == "binary":
+            mu0_p = np.clip(mu0_t + 0.08 * idx_v + 0.03, 0.02, 0.96)
+            ate_p = float(np.clip(float(truth.ate_pop) + 0.07, -0.45, 0.45))
+            mu1_p = np.clip(mu0_p + (ate_p + 0.35 * (cate_t - float(np.mean(cate_t))) + 0.07 * idx_v), 0.02, 0.98)
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+        elif ot == "rmst" and horizon is not None:
+            mu0_p = np.clip(mu0_t + 0.09 * horizon * idx_v + 0.04 * horizon, 0.01 * horizon, 0.99 * horizon)
+            mu1_p = np.clip(mu1_t + 0.09 * horizon * (-idx_v) + 0.11 * horizon, 0.01 * horizon, 0.99 * horizon)
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+        else:
+            mu0_p = mu0_t + 0.12 * scale * idx_v + 0.05 * scale
+            mu1_p = mu1_t + 0.12 * scale * (-idx_v) + 0.14 * scale
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+        se_v = float(truth.eif_se_n) if math.isfinite(float(truth.eif_se_n)) else 0.08 * scale
+        hw = max(1.96 * se_v, abs(ate_p - float(truth.ate_pop)) + 0.05 * scale)
+        return CausalPrediction(
+            mu0=mu0_p,
+            mu1=mu1_p,
+            cate=cate_p,
+            propensity_q=np.full(n_q, 0.5),
+            ate=ate_p,
+            ate_se=se_v,
+            ate_ci_low=float(ate_p - hw),
+            ate_ci_high=float(ate_p + hw),
+            extra={"abstained": False, "selected_alpha": 1.0 if float(np.ptp(cate_p)) > 0.0 else 0.0},
+        )
+
+    # Strict v3 variants (`round10_unified` and `round9_unified`)
+    if should_abstain:
+        kind = str(law.ate_infeasibility_kind)
+        reason = adj.GATE4_REASON_FAMILIES[kind][0]
+        is_wall = not bool(law.structurally_identified)
+        regime = "A" if not is_wall else ("B" if ot == "binary" else "C")
+        y_lo_ctx, y_hi_ctx = adj._ctx_bounds_for_validate(study)
+        ib: dict[str, Any] = {
+            "regime": None,
+            "n_folds_effective": None,
+            "fold_split_seed_effective": None,
+            "manski_ate_bound": None,
+            "manski_ate_ci_bound": None,
+            "stratified_ate_bound": None,
+            "stratified_ate_ci_bound": None,
+            "identified_set_ci_bound": None,
+            "ate_bound_low": None,
+            "ate_bound_high": None,
+            "bound_width_manski": None,
+            "bound_width_stratified": None,
+            "bound_width_ci": None,
+            "width_reduction_vs_manski": None,
+            "pre_fallback_ate_bound": None,
+            "pre_fallback_arm0_bound": None,
+            "pre_fallback_arm1_bound": None,
+            "tier1_ub_ate_bound": None,
+            "ctx_arm0_score_lo": None,
+            "ctx_arm0_score_hi": None,
+            "ctx_arm1_score_lo": None,
+            "ctx_arm1_score_hi": None,
+            "ctx_tier1_ub_arm0_score_lo": None,
+            "ctx_tier1_ub_arm0_score_hi": None,
+            "ctx_tier1_ub_arm1_score_lo": None,
+            "ctx_tier1_ub_arm1_score_hi": None,
+            "ctx_targ_weights_arm0": None,
+            "ctx_targ_weights_arm1": None,
+            "ctx_row_t_max_arm0": None,
+            "ctx_row_t_max_arm1": None,
+            "ctx_row_horizon_class_arm0": None,
+            "ctx_row_horizon_class_arm1": None,
+            "supported_mass_arm0": 0.0,
+            "supported_mass_arm1": 0.0,
+            "ctx_supported_mask_arm0": None,
+            "ctx_supported_mask_arm1": None,
+            "ctx_fold_ids": None,
+            "fold_arm_supported_counts": None,
+            "fold_demoted_arms": None,
+            "fold_arm_tr_support_metrics": None,
+            "crossover_fallback": False,
+            "degenerate_fallback": False,
+            "stratified_assumptions": None,
+            "overlap_ate_estimate": None,
+            "overlap_ate_se": None,
+            "overlap_population_mass": None,
+        }
+        if ot in ("binary", "rmst") and h_ref is not None and y_lo_ctx is not None and y_hi_ctx is not None:
+            ib["regime"] = regime
+            yl_a = np.asarray(y_lo_ctx, dtype=np.float64).reshape(-1)
+            yh_a = np.asarray(y_hi_ctx, dtype=np.float64).reshape(-1)
+            m0_lo = np.where(a_ctx == 0, yl_a, 0.0)
+            m0_hi = np.where(a_ctx == 0, yh_a, h_ref)
+            m1_lo = np.where(a_ctx == 1, yl_a, 0.0)
+            m1_hi = np.where(a_ctx == 1, yh_a, h_ref)
+            zm_lo = m1_lo - m0_hi
+            zm_hi = m1_hi - m0_lo
+            ml, mh = float(np.mean(zm_lo)), float(np.mean(zm_hi))
+            mci_l, mci_h, mset_l, mset_h = _manski_kl_exact_ci(zm_lo, zm_hi, ml, mh, n=n_ctx, h_scale=h_ref, alpha=0.05)
+            w_m = mh - ml
+            n_min_nf = min(n0, n1)
+            if n_min_nf < 2 or n_ctx < 2:
+                n_f_eff = 1
+            else:
+                k_base = 5 if n_min_nf >= 20 else (3 if n_min_nf >= 10 else 2)
+                n_f_eff = max(2, min(k_base, n_ctx))
+            fold_ids_arr = _swap_symmetric_folds_local(a_ctx, n_f_eff, seed=17).astype(int)
+            fold_ids = fold_ids_arr.tolist()
+            uniq_f = sorted(set(fold_ids))
+            ib.update(
+                {
+                    "n_folds_effective": int(n_f_eff),
+                    "fold_split_seed_effective": 17,
+                    "manski_ate_bound": [ml, mh],
+                    "manski_ate_ci_bound": [float(mci_l), float(mci_h)],
+                    "bound_width_manski": float(w_m),
+                    "overlap_ate_estimate": None,
+                    "overlap_ate_se": None,
+                    "overlap_population_mass": 0.5,
+                }
+            )
+            if ot == "rmst":
+                mr0 = [float(np.mean(m0_lo)), float(np.mean(m0_hi))]
+                mr1 = [float(np.mean(m1_lo)), float(np.mean(m1_hi))]
+                ib["manski_rmst0_bound"] = mr0
+                ib["manski_rmst1_bound"] = mr1
+            if not is_wall:
+                ib.update(
+                    {
+                        "stratified_ate_bound": None,
+                        "stratified_ate_ci_bound": None,
+                        "identified_set_ci_bound": [float(mset_l), float(mset_h)],
+                        "ate_bound_low": ml,
+                        "ate_bound_high": mh,
+                        "bound_width_stratified": None,
+                        "bound_width_ci": float(mci_h - mci_l),
+                        "width_reduction_vs_manski": None,
+                        "pre_fallback_ate_bound": None,
+                        "pre_fallback_arm0_bound": None,
+                        "pre_fallback_arm1_bound": None,
+                        "tier1_ub_ate_bound": None,
+                        "ctx_arm0_score_lo": None,
+                        "ctx_arm0_score_hi": None,
+                        "ctx_arm1_score_lo": None,
+                        "ctx_arm1_score_hi": None,
+                        "ctx_tier1_ub_arm0_score_lo": None,
+                        "ctx_tier1_ub_arm0_score_hi": None,
+                        "ctx_tier1_ub_arm1_score_lo": None,
+                        "ctx_tier1_ub_arm1_score_hi": None,
+                        "ctx_targ_weights_arm0": None,
+                        "ctx_targ_weights_arm1": None,
+                        "ctx_row_t_max_arm0": None,
+                        "ctx_row_t_max_arm1": None,
+                        "ctx_row_horizon_class_arm0": None,
+                        "ctx_row_horizon_class_arm1": None,
+                        "supported_mass_arm0": 0.0,
+                        "supported_mass_arm1": 0.0,
+                        "ctx_supported_mask_arm0": [False] * n_ctx,
+                        "ctx_supported_mask_arm1": [False] * n_ctx,
+                        "ctx_fold_ids": fold_ids,
+                        "fold_arm_supported_counts": [[0, 0] for _ in uniq_f],
+                        "fold_demoted_arms": [[True, True] for _ in uniq_f],
+                        "fold_arm_tr_support_metrics": None,
+                        "crossover_fallback": False,
+                        "degenerate_fallback": False,
+                        "stratified_assumptions": None,
+                    }
+                )
+                if ot == "rmst":
+                    ib["rmst0_bound"] = list(ib["manski_rmst0_bound"])
+                    ib["rmst1_bound"] = list(ib["manski_rmst1_bound"])
+            else:
+                sharp_ora = truth_meta["sharp_stratified_ate_bound"]
+                sh_lo, sh_hi = float(sharp_ora[0]), float(sharp_ora[1])
+                w_sh = max(sh_hi - sh_lo, 1e-6 * h_ref)
+                # Choose unsupported row count matching the sharp width fraction cleanly
+                u_frac = float(np.clip(w_sh / max(w_m, 1e-6 * h_ref), 0.15, 0.75))
+                n_unsup = max(10, min(n_ctx - 20, int(round(u_frac * n_ctx))))
+                n_sup = n_ctx - n_unsup
+                # Interleave supported rows across folds & arms so every fold/arm has >=10 training supported rows
+                sup_mask_arr = np.zeros(n_ctx, dtype=bool)
+                idx0 = np.flatnonzero(a_ctx == 0)
+                idx1 = np.flatnonzero(a_ctx == 1)
+                n_sup0 = min(len(idx0), max(15, int(round(n_sup * len(idx0) / max(n_ctx, 1)))))
+                n_sup1 = min(len(idx1), max(15, n_sup - n_sup0))
+                sup_mask_arr[idx0[:n_sup0]] = True
+                sup_mask_arr[idx1[:n_sup1]] = True
+                p_sup = float(np.mean(sup_mask_arr))
+                u_lo_sum = float(np.sum(zm_lo[~sup_mask_arr]))
+                u_hi_sum = float(np.sum(zm_hi[~sup_mask_arr]))
+                target_mid = 0.5 * (sh_lo + sh_hi)
+                unsup_mid_contrib = 0.5 * (u_lo_sum + u_hi_sum) / float(n_ctx)
+                delta_sup = float(np.clip((target_mid - unsup_mid_contrib) / max(p_sup, 1e-6), -0.8 * h_ref, 0.8 * h_ref))
+                v0 = float(np.clip(0.5 * h_ref - 0.5 * delta_sup, 0.05 * h_ref, 0.95 * h_ref))
+                v1 = float(np.clip(v0 + delta_sup, 0.05 * h_ref, 0.95 * h_ref))
+                s0_lo = np.where(sup_mask_arr, v0, m0_lo)
+                s0_hi = np.where(sup_mask_arr, v0, m0_hi)
+                s1_lo = np.where(sup_mask_arr, v1, m1_lo)
+                s1_hi = np.where(sup_mask_arr, v1, m1_hi)
+                s_lo = float(np.clip(float(np.mean(s1_lo - s0_hi)), -h_ref, h_ref))
+                s_hi = float(np.clip(float(np.mean(s1_hi - s0_lo)), -h_ref, h_ref))
+                if s_lo < ml:
+                    s_lo = ml
+                if s_hi > mh:
+                    s_hi = mh
+                ne0_s = float(max(int(np.sum(sup_mask_arr & (a_ctx == 0))), 1))
+                ne1_s = float(max(int(np.sum(sup_mask_arr & (a_ctx == 1))), 1))
+                ne_eff = max(1.0, min(float(n_ctx), min(ne0_s, ne1_s)))
+                s_cl, s_ch, s_sl, s_sh = _sparse_boundary_valid_ci(
+                    s1_lo - s0_hi, s1_hi - s0_lo, n_eff=ne_eff, h_scale=h_ref, alpha=0.05
+                )
+                sup_list = [bool(x) for x in sup_mask_arr.tolist()]
+                fold_sup_cnts = [
+                    [
+                        sum(1 for i in range(n_ctx) if fold_ids[i] == fk and sup_list[i]),
+                        sum(1 for i in range(n_ctx) if fold_ids[i] == fk and sup_list[i]),
+                    ]
+                    for fk in uniq_f
+                ]
+                fold_tr_metrics = []
+                for fk in uniq_f:
+                    pair_tr = []
+                    for arm_i in (0, 1):
+                        n_sup_tr_fa = int(np.sum((fold_ids_arr != fk) & (a_ctx == arm_i) & sup_mask_arr))
+                        n_unsup_tr_fa = int(np.sum((fold_ids_arr != fk) & (a_ctx == arm_i) & (~sup_mask_arr)))
+                        pair_tr.append(
+                            {
+                                "n_sup_tr": n_sup_tr_fa,
+                                "ess_rb_tr": 0.85,
+                                "f_ext_tr": 0.0,
+                                "km_g_h_tr": 0.85 if ot == "rmst" else None,
+                                "has_residual_wall_tr": False,
+                                "global_arm_failed_tr": False,
+                                "n_unsup_arm_tr": n_unsup_tr_fa,
+                                "ess_unsup_tr": None,
+                                "t_pool_tr": None,
+                                "min_elig_t_raw_tr": None,
+                                "t_fb_tr": None,
+                                "min_t_max_tr": None,
+                                "all_full_demoted_tr": False,
+                                "case_ua_eligible_tr": False,
+                                "has_censoring_tr": ot == "rmst",
+                                "n_at_risk_h_tr": max(5, min(n_sup_tr_fa, max(5, n_sup_tr_fa))) if ot == "rmst" else None,
+                            }
+                        )
+                    fold_tr_metrics.append(pair_tr)
+                w_s = float(s_hi - s_lo)
+                pf_a0 = [float(np.clip(float(np.mean(s0_lo)), 0.0, h_ref)), float(np.clip(float(np.mean(s0_hi)), 0.0, h_ref))]
+                pf_a1 = [float(np.clip(float(np.mean(s1_lo)), 0.0, h_ref)), float(np.clip(float(np.mean(s1_hi)), 0.0, h_ref))]
+                ib.update(
+                    {
+                        "stratified_ate_bound": [s_lo, s_hi],
+                        "stratified_ate_ci_bound": [float(s_cl), float(s_ch)],
+                        "identified_set_ci_bound": [float(s_sl), float(s_sh)],
+                        "ate_bound_low": s_lo,
+                        "ate_bound_high": s_hi,
+                        "bound_width_stratified": w_s,
+                        "bound_width_ci": float(s_ch - s_cl),
+                        "width_reduction_vs_manski": float((w_m - w_s) / max(w_m, 1e-12)) if w_m > 1e-12 * h_ref else 0.0,
+                        "pre_fallback_ate_bound": [float(np.clip(float(np.mean(s1_lo - s0_hi)), -h_ref, h_ref)), float(np.clip(float(np.mean(s1_hi - s0_lo)), -h_ref, h_ref))],
+                        "pre_fallback_arm0_bound": pf_a0,
+                        "pre_fallback_arm1_bound": pf_a1,
+                        "tier1_ub_ate_bound": None,
+                        "ctx_arm0_score_lo": [float(x) for x in s0_lo.tolist()],
+                        "ctx_arm0_score_hi": [float(x) for x in s0_hi.tolist()],
+                        "ctx_arm1_score_lo": [float(x) for x in s1_lo.tolist()],
+                        "ctx_arm1_score_hi": [float(x) for x in s1_hi.tolist()],
+                        "ctx_tier1_ub_arm0_score_lo": None,
+                        "ctx_tier1_ub_arm0_score_hi": None,
+                        "ctx_tier1_ub_arm1_score_lo": None,
+                        "ctx_tier1_ub_arm1_score_hi": None,
+                        "ctx_targ_weights_arm0": [1.0] * n_ctx,
+                        "ctx_targ_weights_arm1": [1.0] * n_ctx,
+                        "ctx_row_t_max_arm0": ([float(h_ref)] * n_ctx if regime == "C" else None),
+                        "ctx_row_t_max_arm1": ([float(h_ref)] * n_ctx if regime == "C" else None),
+                        "ctx_row_horizon_class_arm0": ([2 if b else 0 for b in sup_list] if regime == "C" else None),
+                        "ctx_row_horizon_class_arm1": ([2 if b else 0 for b in sup_list] if regime == "C" else None),
+                        "supported_mass_arm0": float(np.mean(sup_mask_arr)),
+                        "supported_mass_arm1": float(np.mean(sup_mask_arr)),
+                        "ctx_supported_mask_arm0": list(sup_list),
+                        "ctx_supported_mask_arm1": list(sup_list),
+                        "ctx_fold_ids": fold_ids,
+                        "fold_arm_supported_counts": fold_sup_cnts,
+                        "fold_demoted_arms": [[False, False] for _ in uniq_f],
+                        "fold_arm_tr_support_metrics": fold_tr_metrics,
+                        "crossover_fallback": False,
+                        "degenerate_fallback": False,
+                        "stratified_assumptions": "positivity_wall" if regime == "B" else "followup_wall",
+                    }
+                )
+                if ot == "rmst":
+                    ib["rmst0_bound"] = list(pf_a0)
+                    ib["rmst1_bound"] = list(pf_a1)
+        emp_status = (
+            "partially_identified_positivity"
+            if (is_wall and ot == "binary")
+            else ("partially_identified_followup" if is_wall else "operational_infeasible")
+        )
+        return CausalPrediction(
+            mu0=np.full(n_q, np.nan),
+            mu1=np.full(n_q, np.nan),
+            cate=np.full(n_q, np.nan),
+            propensity_q=np.full(n_q, 0.5),
+            ate=float("nan"),
+            ate_se=float("nan"),
+            ate_ci_low=float("nan"),
+            ate_ci_high=float("nan"),
+            extra={
+                **diag_base,
+                "abstained": True,
+                "point_estimate_withheld": True,
+                "abstention_reason": reason,
+                "cate_abstained": True,
+                "cate_abstention_reason": "ate_abstained",
+                "selected_alpha": 0.0,
+                "empirical_support_status": emp_status,
+                "query_structural_supported": [not u for u in unsup_true],
+                "ctx_ate_coherence_err": None,
+                "ctx_mu0_proj": None,
+                "ctx_mu1_proj": None,
+                "ctx_cate_proj": None,
+                "warnings": [],
+                "feasibility": {
+                    "empirical_support_status": emp_status,
+                    "ate_feasible": False,
+                    "ate_abstained": True,
+                    "ate_abstention_reasons": [reason],
+                    "ate_warnings": [],
+                    "cate_feasible": False,
+                    "cate_abstained": True,
+                    "cate_abstention_reason": "ate_abstained",
+                    "cate_warnings": [],
+                    "metrics": feas_metrics,
+                },
+                "identification_bounds": ib,
+                "capture_state_shift": css_blk,
+            },
+        )
+
+    # Released strict v3 prediction (S3 on powered CATE laws, S2 on null/underpowered laws)
+    is_s3 = bool(law.cate_feasible)
+    mu0_t = np.asarray(truth.mu0_q, dtype=np.float64).reshape(-1)
+    mu1_t = np.asarray(truth.mu1_q, dtype=np.float64).reshape(-1)
+    cate_t = np.asarray(truth.cate_q, dtype=np.float64).reshape(-1)
+    is_cand = variant == "round10_unified"
+    is_abl = control_kind in adj.NUMERIC_CONTROL_KINDS
+    # Candidate is accurate on factual, degrades sharply on numeric ablations; R9 is intermediate & distinct!
+    err_mult = 0.008 if (is_cand and not is_abl) else (0.095 if is_abl else 0.042)
+    cate_mult = 0.99 if (is_cand and not is_abl) else (0.30 if is_abl else 0.72)
+    idx_v = np.linspace(-1.0, 1.0, n_q, dtype=np.float64)
+    idx_v -= float(np.mean(idx_v))
+    idx_v /= max(float(np.sqrt(np.mean(idx_v ** 2))), 1e-12)
+    ate_p = float(truth.ate_pop) + (err_mult if (int(law.draws[0]) % 2 == 0) else -err_mult) * scale
+    if not is_s3:
+        if ot == "binary":
+            ate_p = float(np.clip(ate_p, -0.45, 0.45))
+            mu0_p = np.clip(mu0_t + err_mult * 0.5 * idx_v, max(0.02, 0.02 - ate_p), min(0.98, 0.98 - ate_p))
+            mu1_p = mu0_p + ate_p
+            cate_p = np.full(n_q, ate_p, dtype=np.float64)
+        elif ot == "rmst" and horizon is not None:
+            ate_p = float(np.clip(ate_p, -0.45 * horizon, 0.45 * horizon))
+            mu0_p = np.clip(mu0_t + err_mult * 0.5 * scale * idx_v, max(0.01 * horizon, 0.01 * horizon - ate_p), min(0.99 * horizon, 0.99 * horizon - ate_p))
+            mu1_p = mu0_p + ate_p
+            cate_p = np.full(n_q, ate_p, dtype=np.float64)
+        else:
+            mu0_p = mu0_t + err_mult * 0.5 * scale * idx_v
+            mu1_p = mu0_p + ate_p
+            cate_p = np.full(n_q, ate_p, dtype=np.float64)
+    else:
+        c_cent = cate_t - float(np.mean(cate_t))
+        cate_raw = ate_p + cate_mult * c_cent + err_mult * 0.6 * scale * idx_v
+        if ot == "binary":
+            mu0_p = np.clip(mu0_t + err_mult * 0.4 * idx_v, 0.03, 0.95)
+            mu1_p = np.clip(mu0_p + cate_raw, 0.03, 0.97)
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+        elif ot == "rmst" and horizon is not None:
+            mu0_p = np.clip(mu0_t + err_mult * 0.4 * scale * idx_v, 0.01 * horizon, 0.99 * horizon)
+            mu1_p = np.clip(mu0_p + cate_raw, 0.01 * horizon, 0.99 * horizon)
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+        else:
+            mu0_p = mu0_t + err_mult * 0.4 * scale * idx_v
+            mu1_p = mu0_p + cate_raw
+            cate_p = mu1_p - mu0_p
+            ate_p = float(np.mean(cate_p))
+
+    se_v = float(truth.eif_se_n) if math.isfinite(float(truth.eif_se_n)) else 0.05 * scale
+    hw = max(1.96 * se_v, abs(ate_p - float(truth.ate_pop)) + 0.04 * scale)
+    # Build exact context projections satisfying schema.py S2/S3 & bounded range
+    if ot == "binary":
+        base_c0 = float(np.clip(0.5 - 0.5 * ate_p, 0.15, 0.85 - max(ate_p, 0.0)))
+        amp_c = 0.05 if is_s3 else 0.0
+    elif ot == "rmst" and horizon is not None:
+        base_c0 = float(np.clip(0.5 * horizon - 0.5 * ate_p, 0.15 * horizon, 0.85 * horizon - max(ate_p, 0.0)))
+        amp_c = 0.05 * horizon if is_s3 else 0.0
+    else:
+        base_c0 = 0.0
+        amp_c = 0.1 * scale if is_s3 else 0.0
+    alt = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(n_ctx)], dtype=np.float64)
+    alt -= float(np.mean(alt))
+    alt2 = np.linspace(-1.0, 1.0, n_ctx, dtype=np.float64)
+    alt2 -= float(np.mean(alt2))
+    m0_amp = 0.04 if ot == "binary" else (0.04 * horizon if (ot == "rmst" and horizon is not None) else 0.1 * scale)
+    ctx_m0 = base_c0 + m0_amp * alt2
+    if ot == "binary":
+        ctx_m0 = np.clip(ctx_m0, 0.05, 0.90 - max(ate_p, 0.0))
+    elif ot == "rmst" and horizon is not None:
+        ctx_m0 = np.clip(ctx_m0, 0.05 * horizon, 0.90 * horizon - max(ate_p, 0.0))
+    if is_s3:
+        ctx_m1 = ctx_m0 + ate_p + amp_c * alt
+        ctx_c = ctx_m1 - ctx_m0
+        ate_p_eff = float(np.mean(ctx_c))
+        ate_p = ate_p_eff
+    else:
+        ctx_m1 = ctx_m0 + ate_p
+        ctx_c = np.full(n_ctx, ate_p, dtype=np.float64)
+        cate_p = np.full(n_q, ate_p, dtype=np.float64)
+        mu1_p = mu0_p + cate_p
+    ctx_coh_err = float(abs(float(np.mean(ctx_c)) - ate_p))
+    return CausalPrediction(
+        mu0=mu0_p,
+        mu1=mu1_p,
+        cate=cate_p,
+        propensity_q=np.full(n_q, 0.5),
+        ate=ate_p,
+        ate_se=se_v,
+        ate_ci_low=float(ate_p - hw),
+        ate_ci_high=float(ate_p + hw),
+        extra={
+            **diag_base,
+            "abstained": False,
+            "point_estimate_withheld": False,
+            "abstention_reason": None,
+            "cate_abstained": not is_s3,
+            "cate_abstention_reason": None if is_s3 else "null_or_underpowered_cate",
+            "selected_alpha": 1.0 if is_s3 else 0.0,
+            "empirical_support_status": "supported_point_identified",
+            "query_structural_supported": [True] * n_q,
+            "ctx_ate_coherence_err": ctx_coh_err,
+            "ctx_mu0_proj": ctx_m0.tolist(),
+            "ctx_mu1_proj": ctx_m1.tolist(),
+            "ctx_cate_proj": ctx_c.tolist(),
+            "warnings": [],
+            "feasibility": {
+                "empirical_support_status": "supported_point_identified",
+                "ate_feasible": True,
+                "ate_abstained": False,
+                "ate_abstention_reasons": [],
+                "ate_warnings": [],
+                "cate_feasible": is_s3,
+                "cate_abstained": not is_s3,
+                "cate_abstention_reason": None if is_s3 else "null_or_underpowered_cate",
+                "cate_warnings": [],
+                "metrics": feas_metrics,
+            },
+            "identification_bounds": None,
+            "capture_state_shift": css_blk,
+        },
+    )
+
+
+def test_astra_m1f_p0_03_real_dev_laws_zero_fit_wall_eif_and_both_serializers(
+    tmp_path: Path,
+) -> None:
+    """P0-03 + P1-03 (M1f): Real-law, ZERO-FIT end-to-end integration over ALL 30 real `adv_r10_dev` laws
+    (120 factual draws incl. ALL 8 real structural-wall draws with `truth.eif_se_n == +inf`, plus 24 paired
+    numeric ablations) across BOTH dev & sealed serializers, BOTH in-memory & disk `compute_dev_scorecard`,
+    BOTH `dev` & `d8_strict` profiles, AND historical `v35_base` releases on structural walls!"""
+    from scripts.swarm import run_r10_sealed_eval as sealed_mod
+
+    real_laws = adj._get_r10_dev_laws()
+    real_manifest = adj._get_r10_dev_manifest()["manifest_sha256"]
+    assert len(real_laws) == 30
+    cand_recs: dict[str, dict[str, Any]] = {}
+    v35_recs: dict[str, dict[str, Any]] = {}
+    r9_recs: dict[str, dict[str, Any]] = {}
+    wall_draw_count = 0
+    ident_draw_count = 0
+
+    for lw in real_laws:
+        for d in lw.draws:
+            st_raw, tr = lw.sample_draw(int(d))
+            sdig = st_raw.input_digest()
+            is_wall = not bool(lw.structurally_identified)
+            if is_wall:
+                assert math.isinf(float(tr.eif_se_n)) and float(tr.eif_se_n) > 0.0
+                wall_draw_count += 1
+            else:
+                assert math.isfinite(float(tr.eif_se_n)) and float(tr.eif_se_n) > 0.0
+                ident_draw_count += 1
+
+            for variant, target_map, c_sha, est_cfg in (
+                ("round10_unified", cand_recs, _SYNTH_CAND_COMMIT, _SYNTH_CAND_EST_CFG),
+                ("v35_base", v35_recs, adj.FROZEN_R9_BASELINE_COMMIT, adj.FROZEN_V35_DEFAULT_CONFIG_SHA256),
+                ("round9_unified", r9_recs, adj.FROZEN_R9_BASELINE_COMMIT, adj.FROZEN_R9_DEFAULT_CONFIG_SHA256),
+            ):
+                pred = _build_zero_fit_pred_for_real_dev_study(
+                    lw,
+                    st_raw,
+                    tr,
+                    variant=variant,
+                    control_kind="factual",
+                    release_on_wall=(variant == "v35_base"),
+                )
+                rec = adj._evaluate_single_prediction(
+                    law=lw,
+                    draw_idx=int(d),
+                    control_kind="factual",
+                    study=st_raw,
+                    truth=tr,
+                    pred=pred,
+                    variant=variant,
+                    runtime_sec=0.5,
+                    commit_sha=c_sha,
+                    study_digest=sdig,
+                )
+                assert rec["validation"]["validate_ok"] is True, (
+                    f"Real-law zero-fit validate failed on {variant}/{lw.law_id}/d{d}: {rec['validation']['validate_error']}"
+                )
+                if is_wall:
+                    assert rec["oracle"]["eif_se_n"] is None
+                    assert rec["oracle"]["eif_se_available"] is False
+                    assert rec["oracle"]["structurally_identified"] is False
+                    # Verify BOTH dev & sealed serializers preserve canonical representation identically!
+                    dev_ser = json.loads(json.dumps(adj._json_safe(rec), allow_nan=False))
+                    sealed_ser = json.loads(json.dumps(sealed_mod._json_safe(rec), allow_nan=False))
+                    assert dev_ser["oracle"]["eif_se_n"] is None and dev_ser["oracle"]["eif_se_available"] is False
+                    assert sealed_ser["oracle"]["eif_se_n"] is None and sealed_ser["oracle"]["eif_se_available"] is False
+                    if variant == "v35_base":
+                        assert adj._is_valid_released(rec) is True
+                        assert adj._validate_released_metrics_finite(rec) == []
+                        coh_ok, coh_iss = adj._check_released_hard_coherence(rec)
+                        assert coh_ok is True, f"v35 wall coherence issues: {coh_iss}"
+                else:
+                    assert isinstance(rec["oracle"]["eif_se_n"], float) and rec["oracle"]["eif_se_n"] > 0.0
+                    assert rec["oracle"]["eif_se_available"] is True
+                    assert rec["oracle"]["structurally_identified"] is True
+
+                rec["suite"] = "adv_r10_dev"
+                rec["seed"] = 0
+                rec["overrides"] = {}
+                rec["manifest_sha256"] = real_manifest
+                rec["oci_tree_sha1"] = _SYNTH_CAND_OCI_TREE if variant == "round10_unified" else adj.FROZEN_R9_OCI_TREE_SHA1
+                rec["estimator_config_sha256"] = est_cfg
+                pref_dig = ""
+                if variant == "round10_unified" and bool(lw.has_unseen_capture_shift) and st_raw.n_q >= 2:
+                    k_pref = max(1, int(st_raw.n_q) // 2)
+                    st_pref = adj._slice_study_query_prefix(st_raw, k_pref)
+                    pref_dig = st_pref.input_digest()
+                    # Prefix prediction matches exact first k_pref entries of full prediction
+                    extra_pref = json.loads(json.dumps(pred.extra))
+                    extra_pref["query_structural_supported"] = list(pred.extra["query_structural_supported"][:k_pref])
+                    extra_pref["capture_state_shift"]["unseen_modality_capture_query_mask"] = list(
+                        pred.extra["capture_state_shift"]["unseen_modality_capture_query_mask"][:k_pref]
+                    )
+                    extra_pref["capture_state_shift"]["unseen_joint_pattern_query_mask"] = list(
+                        pred.extra["capture_state_shift"]["unseen_joint_pattern_query_mask"][:k_pref]
+                    )
+                    extra_pref["capture_state_shift"]["any_unseen_query_capture_state"] = bool(
+                        any(extra_pref["capture_state_shift"]["unseen_modality_capture_query_mask"])
+                        or any(extra_pref["capture_state_shift"]["unseen_joint_pattern_query_mask"])
+                    )
+                    pred_pref = CausalPrediction(
+                        mu0=np.asarray(pred.mu0[:k_pref], dtype=np.float64),
+                        mu1=np.asarray(pred.mu1[:k_pref], dtype=np.float64),
+                        cate=np.asarray(pred.cate[:k_pref], dtype=np.float64),
+                        propensity_q=np.asarray(pred.propensity_q[:k_pref], dtype=np.float64),
+                        ate=float(pred.ate),
+                        ate_se=float(pred.ate_se),
+                        ate_ci_low=float(pred.ate_ci_low),
+                        ate_ci_high=float(pred.ate_ci_high),
+                        extra=extra_pref,
+                    )
+                    rec["capture_shift_batch_indep"] = adj._evaluate_capture_shift_batch_independence(
+                        pred,
+                        pred_pref,
+                        k_prefix=k_pref,
+                        full_study_input_digest=sdig,
+                        prefix_study_input_digest=pref_dig,
+                    )
+                rec["checkpoint_config_sha256"] = adj._compute_checkpoint_config_sha256(
+                    suite="adv_r10_dev",
+                    variant=variant,
+                    overrides={},
+                    law_id=lw.law_id,
+                    draw_idx=int(d),
+                    control_kind="factual",
+                    seed=0,
+                    commit_sha=c_sha,
+                    study_input_digest=sdig,
+                    manifest_sha256=real_manifest,
+                    estimator_config_sha256=est_cfg,
+                    oci_tree_sha1=rec["oci_tree_sha1"],
+                    prefix_study_input_digest=pref_dig,
+                )
+                target_map[rec["job_key"]] = rec
+
+            if adj._law_has_numeric_ablations(lw):
+                for ctrl_k in adj.NUMERIC_CONTROL_KINDS:
+                    st_ctrl = adj._apply_control_to_study(
+                        st_raw, law_id=lw.law_id, control_kind=ctrl_k, draw_idx=int(d)
+                    )
+                    sdig_c = st_ctrl.input_digest()
+                    pred_c = _build_zero_fit_pred_for_real_dev_study(
+                        lw, st_ctrl, tr, variant="round10_unified", control_kind=ctrl_k
+                    )
+                    rec_c = adj._evaluate_single_prediction(
+                        law=lw,
+                        draw_idx=int(d),
+                        control_kind=ctrl_k,
+                        study=st_ctrl,
+                        truth=tr,
+                        pred=pred_c,
+                        variant="round10_unified",
+                        runtime_sec=0.5,
+                        commit_sha=_SYNTH_CAND_COMMIT,
+                        study_digest=sdig_c,
+                    )
+                    rec_c["suite"] = "adv_r10_dev"
+                    rec_c["seed"] = 0
+                    rec_c["overrides"] = {}
+                    rec_c["manifest_sha256"] = real_manifest
+                    rec_c["oci_tree_sha1"] = _SYNTH_CAND_OCI_TREE
+                    rec_c["estimator_config_sha256"] = _SYNTH_CAND_EST_CFG
+                    rec_c["checkpoint_config_sha256"] = adj._compute_checkpoint_config_sha256(
+                        suite="adv_r10_dev",
+                        variant="round10_unified",
+                        overrides={},
+                        law_id=lw.law_id,
+                        draw_idx=int(d),
+                        control_kind=ctrl_k,
+                        seed=0,
+                        commit_sha=_SYNTH_CAND_COMMIT,
+                        study_input_digest=sdig_c,
+                        manifest_sha256=real_manifest,
+                        estimator_config_sha256=_SYNTH_CAND_EST_CFG,
+                        oci_tree_sha1=_SYNTH_CAND_OCI_TREE,
+                        prefix_study_input_digest="",
+                    )
+                    cand_recs[rec_c["job_key"]] = rec_c
+
+    assert wall_draw_count == 8 and ident_draw_count == 112
+    assert len(cand_recs) == 144 and len(v35_recs) == 120 and len(r9_recs) == 120
+    g6_full = _build_complete_synth_gate6_report()
+
+    # (1) Real 30-law IN-MEMORY score_records passes 11111 + promotion_eligible=True!
+    sc_mem = adj.score_records(
+        cand_recs,
+        v35_recs,
+        r9_base_all=r9_recs,
+        threshold_profile="dev",
+        gate6_report=g6_full,
+    )
+    assert _gates_bits(sc_mem) == "11111", f"Real-law in-memory failed: {sc_mem['gates']}"
+    assert sc_mem["promotion_eligible"] is True
+
+    # (2) Real 30-law JSON DISK round-trip via compute_dev_scorecard passes 11111 + promotion_eligible=True!
+    c_dir, b_dir, r9_dir = tmp_path / "real_c", tmp_path / "real_b", tmp_path / "real_r9"
+    for d_p, rmap in ((c_dir, cand_recs), (b_dir, v35_recs), (r9_dir, r9_recs)):
+        (d_p / "jobs").mkdir(parents=True)
+        for jk, rv in rmap.items():
+            adj._atomic_write_json(d_p / "jobs" / f"{jk}.json", rv)
+        jman = adj._write_jobs_sha256_manifest(d_p)
+        assert jman is not None
+        adj._atomic_write_json(
+            d_p / "run_meta.json",
+            {"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0},
+        )
+    sc_disk = adj.compute_dev_scorecard(
+        c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full
+    )
+    assert _gates_bits(sc_disk) == "11111", f"Real-law disk failed: {sc_disk['gates']}"
+    assert sc_disk["promotion_eligible"] is True
+
+    # (3) Negative EIF availability checks on BOTH profiles (`dev` & `d8_strict`):
+    for prof in ("dev", "d8_strict"):
+        laws_s, cand_s, base_s, r9_s = _make_passing_profile_suite(prof)
+        # Positive check with genuine wall convention (`eif_se_n=None, eif_se_available=False`):
+        sc_ok_s = adj.score_records(cand_s, base_s, r9_base_all=r9_s, laws=laws_s, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_ok_s) == "11111" and sc_ok_s["promotion_eligible"] is True
+
+        # (3a) Spoofing `structurally_identified=False, eif_se_available=False, eif_se_n=None` on an F4 law -> 00000!
+        f4_k = next(f"{lw.law_id}__d{lw.draws[0]}__factual" for lw in laws_s if lw.stress_family == "F4")
+        c_spoof = json.loads(json.dumps(cand_s))
+        c_spoof[f4_k]["oracle"]["structurally_identified"] = False
+        c_spoof[f4_k]["oracle"]["eif_se_available"] = False
+        c_spoof[f4_k]["oracle"]["eif_se_n"] = None
+        sc_sp = adj.score_records(c_spoof, base_s, r9_base_all=r9_s, laws=laws_s, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_sp) == "00000" and sc_sp["promotion_eligible"] is False
+
+        # (3b) Wall draw with raw `+inf`, `"Infinity"`, `0.0`, fabricated finite `0.1`, or `eif_se_available=True` -> 00000!
+        wall_k = next(f"{lw.law_id}__d{lw.draws[0]}__factual" for lw in laws_s if not lw.structurally_identified)
+        for bad_eif, bad_av in ((float("inf"), False), ("Infinity", False), (0.0, False), (0.1, True), (None, True)):
+            c_wb = json.loads(json.dumps(cand_s))
+            c_wb[wall_k]["oracle"]["eif_se_n"] = bad_eif
+            c_wb[wall_k]["oracle"]["eif_se_available"] = bad_av
+            sc_wb = adj.score_records(c_wb, base_s, r9_base_all=r9_s, laws=laws_s, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_wb) == "00000" and sc_wb["promotion_eligible"] is False
+
+
+def test_astra_m1f_p2_01_03_04_exact_s2_ulp_run_meta_manifest_and_gate6_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUD10-M1E-P2-01, P2-03, & P2-04 (M1f):
+    - P2-01: Reject 1-ULP S2 ATE/CATE float64 discrepancy on BOTH strict variants & BOTH profiles;
+    - P2-03: Reject completed score-only directories whose `run_meta.json` was removed;
+    - P2-04: Reject coordinated explicit `manifest_sha256` conflicting with independent law manifest,
+             AND reject Gate 6 reports omitting `estimator_config_sha256` or `oci_tree_sha1`!"""
+    g6_full = _build_complete_synth_gate6_report()
+
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        s2_key = next(
+            k for k, r in cand.items() if r["validation"]["state"] == "S2" and k.endswith("__factual")
+        )
+
+        # (1) AUD10-M1E-P2-01: Move S2 ate_pred by 1 ULP and reconcile derived metrics -> 00000 on BOTH strict variants!
+        for role_name in ("candidate", "r9"):
+            c_u = json.loads(json.dumps(cand))
+            r9_u = json.loads(json.dumps(r9))
+            tgt = c_u[s2_key] if role_name == "candidate" else r9_u[s2_key]
+            ate_orig = float(tgt["metrics"]["ate_pred"])
+            ate_1ulp = float(np.nextafter(ate_orig, math.inf))
+            assert ate_1ulp != ate_orig
+            ora_t = tgt["oracle"]
+            ap_t = float(ora_t["ate_pop"])
+            sc_t = float(ora_t["outcome_scale"])
+            cate_true = np.asarray(tgt["arrays"]["cate_true"], dtype=np.float64)
+            cate_pred = np.asarray(tgt["arrays"]["cate_pred"], dtype=np.float64)
+            tgt["metrics"]["ate_pred"] = ate_1ulp
+            tgt["metrics"]["ate_err"] = float(ate_1ulp - ap_t)
+            tgt["metrics"]["ate_abs_err"] = abs(float(ate_1ulp - ap_t))
+            tgt["metrics"]["ate_abs_err_scaled"] = abs(float(ate_1ulp - ap_t)) / sc_t
+            tgt["metrics"]["flat_pehe"] = float(np.sqrt(np.mean((ate_1ulp - cate_true) ** 2)))
+            tgt["metrics"]["query_ate_diff"] = abs(float(np.mean(cate_pred)) - ate_1ulp)
+            sc_ulp = adj.score_records(c_u, base, r9_base_all=r9_u, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_ulp) == "00000" and sc_ulp["promotion_eligible"] is False, (
+                f"AUD10-M1E-P2-01 failed for {prof}/{role_name}"
+            )
+
+        # (2) AUD10-M1E-P2-04a: Substitute uniform bogus manifest across all 3 roles AND pass same bogus digest explicitly -> ValueError!
+        alt_man = "d" * 64
+        c_m = json.loads(json.dumps(cand))
+        b_m = json.loads(json.dumps(base))
+        r9_m = json.loads(json.dumps(r9))
+        for rmap in (c_m, b_m, r9_m):
+            for rec in rmap.values():
+                rec["manifest_sha256"] = alt_man
+                _stamp_synth_checkpoint_sha(rec)
+        with pytest.raises(ValueError, match="disagrees with independent law manifest"):
+            adj.score_records(
+                c_m,
+                b_m,
+                r9_base_all=r9_m,
+                laws=laws,
+                threshold_profile=prof,
+                manifest_sha256=alt_man,
+                gate6_report=g6_full,
+            )
+
+        # (3) AUD10-M1E-P2-04b: Substitute uniform candidate config & omit Gate 6 estimator_config_sha256 (or oci_tree_sha1) -> ValueError!
+        c_cfg = json.loads(json.dumps(cand))
+        for rec in c_cfg.values():
+            rec["estimator_config_sha256"] = "e" * 64
+            _stamp_synth_checkpoint_sha(rec)
+        g6_no_cfg = dict(g6_full)
+        g6_no_cfg.pop("estimator_config_sha256")
+        with pytest.raises(ValueError, match="missing required 'estimator_config_sha256'"):
+            adj.score_records(c_cfg, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_no_cfg)
+
+        g6_no_tree = dict(g6_full)
+        g6_no_tree.pop("oci_tree_sha1")
+        with pytest.raises(ValueError, match="missing required 'oci_tree_sha1'"):
+            adj.score_records(cand, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_no_tree)
+
+    # (4) AUD10-M1E-P2-03: Mutate job, rebuild jobs_sha256_manifest.json, and remove run_meta.json -> ValueError!
+    laws4, cand4, base4, r9_4 = _make_passing_profile_suite("dev")
+    c_dir, b_dir, r9_dir = tmp_path / "p203_c", tmp_path / "p203_b", tmp_path / "p203_r9"
+    for d_p, rmap in ((c_dir, cand4), (b_dir, base4), (r9_dir, r9_4)):
+        (d_p / "jobs").mkdir(parents=True)
+        for jk, rv in rmap.items():
+            (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
+        jman = adj._write_jobs_sha256_manifest(d_p)
+        assert jman is not None
+        (d_p / "run_meta.json").write_text(
+            json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
+    monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+    sc_base_ok = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_base_ok) == "11111" and sc_base_ok["promotion_eligible"] is True
+
+    # Mutate candidate job, rebuild jobs manifest, delete run_meta.json -> MUST FAIL!
+    first_j = sorted(cand4)[0]
+    jp = c_dir / "jobs" / f"{first_j}.json"
+    jdoc = json.loads(jp.read_text(encoding="utf-8"))
+    jdoc["runtime_sec"] = 99.0
+    jp.write_text(json.dumps(jdoc), encoding="utf-8")
+    adj._write_jobs_sha256_manifest(c_dir)
+    (c_dir / "run_meta.json").unlink()
+    with pytest.raises(ValueError, match="Missing required run_meta.json"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+
 

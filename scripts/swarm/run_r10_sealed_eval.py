@@ -64,6 +64,7 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -172,6 +173,8 @@ ONE_SHOT_LEDGER_SCHEMA_VERSION = "r10_sealed_completed_job_ledger_v2"
 ONE_SHOT_LEDGER_HEAD_SCHEMA_VERSION = "r10_sealed_ledger_head_v1"
 FROZEN_TEXT_CONTROLS_SCHEMA_VERSION = "r10_frozen_text_controls_v1"
 VERIFICATION_REPORT_SCHEMA_VERSION = "r10_sealed_verification_v1"
+JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION = "r10_sealed_job_publication_bundle_v1"
+JOB_PUBLICATION_STAGING_DIRNAME = ".job_publication_staging"
 ONE_SHOT_CLAIM_FILENAME = "one_shot_execution_claim.json"
 
 # Fixed suite-specific durable claim & ledger registry OUTSIDE both caller output_dir and REPO_ROOT.
@@ -322,6 +325,74 @@ def _durable_atomic_write_json(path: Path, payload: Any, *, sanitize: bool = Tru
         os.close(fd)
     os.replace(tmp, path)
     _fsync_directory(path.parent)
+
+
+def _durable_install_file(src: Path, dst: Path, *, expected_sha256: str) -> None:
+    """AUD10-M1E-P1-01: Crash-durable idempotent file install (refuses differing pre-existing dst!)."""
+    if not src.is_file():
+        raise RuntimeError(f"Missing staged artifact source {src} during durable publication")
+    src_sha = _sha256_file(src)
+    if src_sha != expected_sha256:
+        raise RuntimeError(
+            f"Staged artifact SHA-256 mismatch at {src}: got={src_sha}, expected={expected_sha256}"
+        )
+    if dst.exists():
+        if dst.is_file() and _sha256_file(dst) == expected_sha256:
+            return
+        raise RuntimeError(
+            f"Refusing to overwrite conflicting pre-existing artifact {dst}: "
+            "SHA-256 differs from authenticated publication bundle"
+        )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    raw = src.read_bytes()
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{time.time_ns()}"
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, dst)
+    _fsync_directory(dst.parent)
+
+
+def _find_existing_prediction_npzs(
+    directory: Path,
+    *,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+) -> list[Path]:
+    """Return any already-published .npz artifacts for `(variant, law_id, draw_idx, control_kind)`."""
+    if not directory.is_dir():
+        return []
+    base = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}".replace("/", "_")
+    exact_name = f"{base}.npz"
+    pref = f"{base}__"
+    found: list[Path] = []
+    for p in sorted(directory.iterdir()):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        if p.name == exact_name or (p.name.startswith(pref) and p.name.endswith(".npz")):
+            found.append(p)
+    return found
+
+
+def _safe_artifact_filename(name: Any, *, label: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or name.startswith(".")
+    ):
+        raise RuntimeError(f"Invalid artifact filename for {label}: {name!r}")
+    return name
 
 
 def _atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> None:
@@ -882,6 +953,7 @@ def save_r10_prediction_npz(
     seed: int,
     study_input_digest: str,
     require_v3_strict: bool,
+    allow_overwrite: bool = False,
 ) -> dict[str, Any]:
     """Persist full prediction arrays + exact pred.extra JSON and self-verify bit-exact digest round-trip."""
     predictions_dir.mkdir(parents=True, exist_ok=True)
@@ -889,6 +961,10 @@ def save_r10_prediction_npz(
         f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}__{study_id}__s{int(seed)}.npz"
     ).replace("/", "_")
     npz_path = predictions_dir / safe_name
+    if npz_path.exists() and not allow_overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite pre-existing prediction artifact {npz_path}"
+        )
 
     extra_raw = dict(pred.extra) if isinstance(pred.extra, Mapping) else {}
     digest_version = "v3" if require_v3_strict else "v1"
@@ -957,7 +1033,10 @@ def save_r10_prediction_npz(
         extra_json=np.asarray(extra_str),
         meta_json=np.asarray(meta_str),
     )
+    with tmp_path.open("rb") as _fh_npz:
+        os.fsync(_fh_npz.fileno())
     os.replace(tmp_path, npz_path)
+    _fsync_directory(predictions_dir)
 
     # Mandatory immediate round-trip verification from disk!
     rt_pred, rt_meta, rt_extra_str = load_r10_prediction_npz(npz_path)
@@ -1080,6 +1159,598 @@ def make_emission_commitment(
         "encoder_tokenizer_json_sha256": str(enc.get("tokenizer_json_sha256") or ""),
         "emitted_utc": _utc_now_iso(),
     }
+
+
+def _install_committed_publication_bundle(
+    *,
+    bundle: Mapping[str, Any],
+    job_stage_dir: Path,
+    predictions_dir: Path,
+    batch_indep_dir: Path,
+    job_path: Path,
+    commit_path: Path,
+) -> None:
+    """AUD10-M1E-P1-01: Idempotently install all committed staged artifacts and clean up staging dir."""
+    npz_name = _safe_artifact_filename(bundle.get("npz_file"), label="bundle.npz_file")
+    npz_sha = str(bundle.get("npz_file_sha256") or "")
+    _durable_install_file(
+        job_stage_dir / npz_name,
+        predictions_dir / npz_name,
+        expected_sha256=npz_sha,
+    )
+    pref_name_raw = bundle.get("prefix_npz_file")
+    if pref_name_raw is not None:
+        pref_name = _safe_artifact_filename(pref_name_raw, label="bundle.prefix_npz_file")
+        pref_sha = str(bundle.get("prefix_npz_file_sha256") or "")
+        _durable_install_file(
+            job_stage_dir / pref_name,
+            batch_indep_dir / pref_name,
+            expected_sha256=pref_sha,
+        )
+    _durable_install_file(
+        job_stage_dir / "job.json",
+        job_path,
+        expected_sha256=str(bundle.get("job_file_sha256") or ""),
+    )
+    _durable_install_file(
+        job_stage_dir / "commitment.json",
+        commit_path,
+        expected_sha256=str(bundle.get("commit_file_sha256") or ""),
+    )
+    if job_stage_dir.exists():
+        shutil.rmtree(job_stage_dir)
+        _fsync_directory(job_stage_dir.parent)
+        try:
+            job_stage_dir.parent.rmdir()
+        except OSError:
+            pass
+
+
+def publish_sealed_job_artifacts(
+    *,
+    pred: CausalPrediction,
+    record: dict[str, Any],
+    provenance: Mapping[str, Any],
+    claim_id: str,
+    claim_nonce: str,
+    suite: str,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    study_id: str,
+    seed: int,
+    study_input_digest: str,
+    require_v3_strict: bool,
+    runtime_sec: float,
+    predictions_dir: Path,
+    job_path: Path,
+    commit_path: Path,
+    pred_pref: CausalPrediction | None = None,
+    prefix_study_id: str | None = None,
+    prefix_study_input_digest: str | None = None,
+    prefix_k: int | None = None,
+    batch_indep_dir: Path | None = None,
+    staging_root: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """AUD10-M1E-P1-01: Two-phase crash-recoverable per-job publication protocol.
+
+    Phase 1 stages the prediction .npz, optional capture-shift prefix .npz, job JSON, and
+    individual emission commitment JSON inside `.job_publication_staging/<full_key>/`, then
+    durably commits `publication_bundle.json` binding all SHA-256s + claim_id + claim_nonce +
+    provenance before exposing ANY final artifact.
+    Phase 2 idempotently installs all files into `predictions/`, `batch_indep_predictions/`,
+    `jobs/`, and `commitments/` (refusing to overwrite conflicting pre-existing artifacts)
+    and removes the staging directory only after all final files are durably on disk.
+    """
+    from scripts.swarm import run_r10_dev_sweep as _dev_pub
+
+    full_key = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}"
+    job_key = f"{law_id}__d{int(draw_idx)}__{control_kind}"
+    eff_batch_dir = (
+        batch_indep_dir
+        if batch_indep_dir is not None
+        else (predictions_dir.parent / "batch_indep_predictions")
+    )
+    eff_staging_root = (
+        staging_root
+        if staging_root is not None
+        else (predictions_dir.parent / JOB_PUBLICATION_STAGING_DIRNAME)
+    )
+    job_stage_dir = eff_staging_root / full_key
+    bundle_path = job_stage_dir / "publication_bundle.json"
+
+    existing_npzs = _find_existing_prediction_npzs(
+        predictions_dir,
+        variant=variant,
+        law_id=law_id,
+        draw_idx=int(draw_idx),
+        control_kind=control_kind,
+    )
+    existing_pref_npzs = (
+        _find_existing_prediction_npzs(
+            eff_batch_dir,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind="capture_shift_prefix",
+        )
+        if pred_pref is not None
+        else []
+    )
+    if (
+        job_path.exists()
+        or commit_path.exists()
+        or existing_npzs
+        or existing_pref_npzs
+        or bundle_path.exists()
+    ):
+        raise RuntimeError(
+            f"Refusing fresh publication for {full_key}: pre-existing artifact(s) already exist on disk"
+        )
+    if job_stage_dir.exists():
+        shutil.rmtree(job_stage_dir)
+    job_stage_dir.mkdir(parents=True, exist_ok=True)
+
+    art = save_r10_prediction_npz(
+        pred,
+        job_stage_dir,
+        suite=suite,
+        variant=variant,
+        law_id=law_id,
+        draw_idx=int(draw_idx),
+        control_kind=control_kind,
+        study_id=study_id,
+        seed=int(seed),
+        study_input_digest=study_input_digest,
+        require_v3_strict=require_v3_strict,
+    )
+    record["prediction_artifact"] = art
+
+    pref_art: dict[str, Any] | None = None
+    if pred_pref is not None:
+        if not prefix_study_id or not prefix_study_input_digest or prefix_k is None:
+            raise ValueError(
+                f"Incomplete capture-shift prefix arguments for {full_key}"
+            )
+        pref_art = save_r10_prediction_npz(
+            pred_pref,
+            job_stage_dir,
+            suite=suite,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind="capture_shift_prefix",
+            study_id=str(prefix_study_id),
+            seed=int(seed),
+            study_input_digest=str(prefix_study_input_digest),
+            require_v3_strict=require_v3_strict,
+        )
+        bi_rec = _dev_pub._evaluate_capture_shift_batch_independence(
+            pred,
+            pred_pref,
+            k_prefix=int(prefix_k),
+            full_study_input_digest=study_input_digest,
+            prefix_study_input_digest=str(prefix_study_input_digest),
+        )
+        bi_rec["prefix_artifact"] = pref_art
+        record["capture_shift_batch_indep"] = bi_rec
+
+    comm = make_emission_commitment(
+        art,
+        suite=suite,
+        provenance=provenance,
+        claim_id=claim_id,
+        claim_nonce=claim_nonce,
+        runtime_sec=float(runtime_sec),
+    )
+
+    staged_job_path = job_stage_dir / "job.json"
+    staged_commit_path = job_stage_dir / "commitment.json"
+    _durable_atomic_write_json(staged_job_path, record)
+    _durable_atomic_write_json(staged_commit_path, comm, sanitize=False)
+    job_file_sha = _sha256_file(staged_job_path)
+    commit_file_sha = _sha256_file(staged_commit_path)
+
+    bundle: dict[str, Any] = {
+        "schema_version": JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION,
+        "suite": str(suite),
+        "full_key": full_key,
+        "job_key": job_key,
+        "variant": str(variant),
+        "law_id": str(law_id),
+        "draw_idx": int(draw_idx),
+        "control_kind": str(control_kind),
+        "study_id": str(art["study_id"]),
+        "seed": int(seed),
+        "study_input_digest": str(study_input_digest),
+        "claim_id": str(claim_id),
+        "claim_nonce": str(claim_nonce),
+        "git_head": str(provenance["git_head"]),
+        "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
+        "manifest_sha256": str(provenance.get("adv_r10_sealed_manifest_sha256") or ""),
+        "npz_file": str(art["npz_file"]),
+        "npz_file_sha256": str(art["npz_file_sha256"]),
+        "prefix_npz_file": str(pref_art["npz_file"]) if pref_art is not None else None,
+        "prefix_npz_file_sha256": str(pref_art["npz_file_sha256"]) if pref_art is not None else None,
+        "job_file_sha256": job_file_sha,
+        "commit_file_sha256": commit_file_sha,
+        "prediction_digest": str(art["prediction_digest"]),
+        "extra_sha256": str(art["extra_sha256"]),
+        "bundle_sha256": str(art["bundle_sha256"]),
+        "runtime_sec": float(comm["runtime_sec"]),
+        "staged_utc": _utc_now_iso(),
+    }
+    # Commit point: once publication_bundle.json is atomically replaced, recovery completes deterministically!
+    _durable_atomic_write_json(bundle_path, bundle, sanitize=False)
+    _install_committed_publication_bundle(
+        bundle=bundle,
+        job_stage_dir=job_stage_dir,
+        predictions_dir=predictions_dir,
+        batch_indep_dir=eff_batch_dir,
+        job_path=job_path,
+        commit_path=commit_path,
+    )
+    return record, comm, art
+
+
+def _verify_npz_matches_artifact(
+    npz_path: Path,
+    art: Mapping[str, Any],
+    *,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    expected_study_digest: str | None = None,
+    label: str = "npz",
+) -> None:
+    """Reload an .npz from disk and verify file SHA-256, metadata, and recomputed digests."""
+    if not npz_path.is_file():
+        raise RuntimeError(f"Missing {label} artifact at {npz_path}")
+    got_sha = _sha256_file(npz_path)
+    if got_sha != str(art.get("npz_file_sha256") or ""):
+        raise RuntimeError(
+            f"{label} SHA-256 mismatch at {npz_path}: disk={got_sha} vs declared={art.get('npz_file_sha256')!r}"
+        )
+    pred_npz, meta_npz, extra_str = load_r10_prediction_npz(npz_path)
+    is_strict = variant in STRICT_V3_VARIANTS
+    exp_dver = "v3" if is_strict else "v1"
+    if (
+        meta_npz.get("suite") != SUITE_NAME
+        or meta_npz.get("variant") != variant
+        or meta_npz.get("law_id") != law_id
+        or not _is_strict_int(meta_npz.get("draw_idx"))
+        or int(meta_npz["draw_idx"]) != int(draw_idx)
+        or meta_npz.get("control_kind") != control_kind
+        or meta_npz.get("study_id") != art.get("study_id")
+        or not _is_strict_int(meta_npz.get("seed"))
+        or int(meta_npz["seed"]) != EXPECTED_SEED
+        or meta_npz.get("digest_version") != exp_dver
+        or (expected_study_digest is not None and meta_npz.get("study_input_digest") != expected_study_digest)
+        or meta_npz.get("study_input_digest") != art.get("study_input_digest")
+        or not _is_strict_int(meta_npz.get("n_q"))
+        or int(meta_npz["n_q"]) != len(pred_npz.cate)
+    ):
+        raise RuntimeError(f"{label} metadata mismatch at {npz_path}")
+    fresh_dig = str(
+        pred_npz.digest(str(art["study_id"]), variant, version=exp_dver, strict=is_strict)
+    )
+    fresh_extra_sha = _sha256_bytes(extra_str.encode("utf-8"))
+    fresh_bundle_sha = _prediction_bundle_sha256(fresh_dig, fresh_extra_sha)
+    if (
+        fresh_dig != str(art.get("prediction_digest") or "")
+        or fresh_extra_sha != str(art.get("extra_sha256") or "")
+        or fresh_bundle_sha != str(art.get("bundle_sha256") or "")
+        or bool(pred_npz.extra.get("abstained", False)) is not bool(art.get("abstained"))
+        or int(len(pred_npz.cate)) != int(art.get("n_q", -1))
+    ):
+        raise RuntimeError(f"{label} recomputed digest/content mismatch at {npz_path}")
+
+
+def _authenticate_and_complete_staged_bundle(
+    *,
+    job_stage_dir: Path,
+    predictions_dir: Path,
+    batch_indep_dir: Path,
+    job_path: Path,
+    commit_path: Path,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    expected_claim_id: str,
+    nonce_rank: Mapping[str, int],
+    max_existing_rank: int,
+    provenance: Mapping[str, Any],
+    expected_study_digest: str,
+    existing_npzs: Sequence[Path],
+    existing_pref_npzs: Sequence[Path],
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """AUD10-M1E-P1-01: Authenticate committed staged bundle and durably complete final publication."""
+    full_key = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}"
+    job_key = f"{law_id}__d{int(draw_idx)}__{control_kind}"
+    bundle_path = job_stage_dir / "publication_bundle.json"
+    raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_bundle, Mapping):
+        raise RuntimeError(f"Malformed publication_bundle.json for {full_key}")
+    b_nonce = raw_bundle.get("claim_nonce")
+    if (
+        raw_bundle.get("schema_version") != JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION
+        or raw_bundle.get("suite") != SUITE_NAME
+        or raw_bundle.get("full_key") != full_key
+        or raw_bundle.get("job_key") != job_key
+        or raw_bundle.get("variant") != variant
+        or raw_bundle.get("law_id") != law_id
+        or not _is_strict_int(raw_bundle.get("draw_idx"))
+        or int(raw_bundle["draw_idx"]) != int(draw_idx)
+        or raw_bundle.get("control_kind") != control_kind
+        or not _is_strict_int(raw_bundle.get("seed"))
+        or int(raw_bundle["seed"]) != EXPECTED_SEED
+        or raw_bundle.get("claim_id") != expected_claim_id
+        or not isinstance(b_nonce, str)
+        or b_nonce not in nonce_rank
+        or raw_bundle.get("study_input_digest") != expected_study_digest
+        or raw_bundle.get("git_head") != provenance["git_head"]
+        or raw_bundle.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+    ):
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: staged publication_bundle.json failed authentication"
+        )
+    parse_canonical_utc_timestamp(raw_bundle.get("staged_utc"), label=f"{full_key}.staged_utc")
+    if nonce_rank[b_nonce] < max_existing_rank:
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: staged bundle claim_nonce={b_nonce!r} "
+            "precedes newer nonce already committed to external ledger."
+        )
+    npz_name = _safe_artifact_filename(raw_bundle.get("npz_file"), label=f"{full_key}.npz_file")
+    staged_npz = job_stage_dir / npz_name
+    staged_job_p = job_stage_dir / "job.json"
+    staged_comm_p = job_stage_dir / "commitment.json"
+    if not (staged_npz.is_file() and staged_job_p.is_file() and staged_comm_p.is_file()):
+        raise RuntimeError(f"Refusing recovery for {full_key}: incomplete staged bundle files")
+    if _sha256_file(staged_npz) != str(raw_bundle.get("npz_file_sha256") or ""):
+        raise RuntimeError(f"Refusing recovery for {full_key}: staged NPZ SHA-256 mismatch")
+    if _sha256_file(staged_job_p) != str(raw_bundle.get("job_file_sha256") or ""):
+        raise RuntimeError(f"Refusing recovery for {full_key}: staged job JSON SHA-256 mismatch")
+    if _sha256_file(staged_comm_p) != str(raw_bundle.get("commit_file_sha256") or ""):
+        raise RuntimeError(f"Refusing recovery for {full_key}: staged commitment JSON SHA-256 mismatch")
+
+    staged_job = json.loads(staged_job_p.read_text(encoding="utf-8"))
+    staged_comm = json.loads(staged_comm_p.read_text(encoding="utf-8"))
+    if not isinstance(staged_job, dict) or not isinstance(staged_comm, dict):
+        raise RuntimeError(f"Refusing recovery for {full_key}: malformed staged job/commitment JSON")
+    if (
+        staged_job.get("status") != "ok"
+        or staged_job.get("claim_id") != expected_claim_id
+        or staged_comm.get("claim_id") != expected_claim_id
+        or staged_job.get("claim_nonce") != b_nonce
+        or staged_comm.get("claim_nonce") != b_nonce
+        or staged_job.get("variant") != variant
+        or staged_job.get("law_id") != law_id
+        or not _is_strict_int(staged_job.get("draw_idx"))
+        or int(staged_job["draw_idx"]) != int(draw_idx)
+        or staged_job.get("control_kind") != control_kind
+        or staged_job.get("commit_sha") != provenance["git_head"]
+        or staged_job.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+        or staged_job.get("study_input_digest") != expected_study_digest
+        or staged_comm.get("variant") != variant
+        or staged_comm.get("law_id") != law_id
+        or not _is_strict_int(staged_comm.get("draw_idx"))
+        or int(staged_comm["draw_idx"]) != int(draw_idx)
+        or staged_comm.get("control_kind") != control_kind
+        or staged_comm.get("study_input_digest") != expected_study_digest
+        or staged_comm.get("git_head") != provenance["git_head"]
+        or staged_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+        or staged_comm.get("npz_file") != npz_name
+        or staged_comm.get("npz_file_sha256") != raw_bundle.get("npz_file_sha256")
+        or staged_comm.get("prediction_digest") != raw_bundle.get("prediction_digest")
+        or staged_comm.get("extra_sha256") != raw_bundle.get("extra_sha256")
+        or staged_comm.get("bundle_sha256") != raw_bundle.get("bundle_sha256")
+    ):
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: staged job/commitment disagrees with publication bundle"
+        )
+    art_staged = staged_job.get("prediction_artifact")
+    if not isinstance(art_staged, Mapping) or art_staged.get("npz_file") != npz_name:
+        raise RuntimeError(f"Refusing recovery for {full_key}: invalid staged prediction_artifact")
+    _verify_npz_matches_artifact(
+        staged_npz,
+        art_staged,
+        variant=variant,
+        law_id=law_id,
+        draw_idx=int(draw_idx),
+        control_kind=control_kind,
+        expected_study_digest=expected_study_digest,
+        label=f"{full_key}.staged_npz",
+    )
+
+    pref_name_raw = raw_bundle.get("prefix_npz_file")
+    if pref_name_raw is not None:
+        pref_name = _safe_artifact_filename(pref_name_raw, label=f"{full_key}.prefix_npz_file")
+        staged_pref_npz = job_stage_dir / pref_name
+        if not staged_pref_npz.is_file() or _sha256_file(staged_pref_npz) != str(
+            raw_bundle.get("prefix_npz_file_sha256") or ""
+        ):
+            raise RuntimeError(f"Refusing recovery for {full_key}: staged prefix NPZ missing/tampered")
+        bi_st = staged_job.get("capture_shift_batch_indep")
+        if not isinstance(bi_st, Mapping) or not isinstance(bi_st.get("prefix_artifact"), Mapping):
+            raise RuntimeError(f"Refusing recovery for {full_key}: staged job missing prefix_artifact")
+        _verify_npz_matches_artifact(
+            staged_pref_npz,
+            bi_st["prefix_artifact"],
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind="capture_shift_prefix",
+            label=f"{full_key}.staged_prefix_npz",
+        )
+        final_pref_p = (batch_indep_dir / pref_name).resolve()
+        for ep in existing_pref_npzs:
+            if ep.resolve() != final_pref_p or _sha256_file(ep) != str(raw_bundle["prefix_npz_file_sha256"]):
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: conflicting pre-existing prefix NPZ {ep}"
+                )
+    elif existing_pref_npzs:
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: unexpected pre-existing prefix NPZ {existing_pref_npzs[0]}"
+        )
+
+    final_npz_p = (predictions_dir / npz_name).resolve()
+    for ep in existing_npzs:
+        if ep.resolve() != final_npz_p or _sha256_file(ep) != str(raw_bundle["npz_file_sha256"]):
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: conflicting pre-existing prediction NPZ {ep}"
+            )
+    if job_path.exists() and (not job_path.is_file() or _sha256_file(job_path) != str(raw_bundle["job_file_sha256"])):
+        raise RuntimeError(f"Refusing recovery for {full_key}: conflicting pre-existing job JSON {job_path}")
+    if commit_path.exists() and (
+        not commit_path.is_file() or _sha256_file(commit_path) != str(raw_bundle["commit_file_sha256"])
+    ):
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: conflicting pre-existing commitment JSON {commit_path}"
+        )
+
+    _install_committed_publication_bundle(
+        bundle=raw_bundle,
+        job_stage_dir=job_stage_dir,
+        predictions_dir=predictions_dir,
+        batch_indep_dir=batch_indep_dir,
+        job_path=job_path,
+        commit_path=commit_path,
+    )
+    return staged_job, staged_comm, b_nonce
+
+
+def _reconstruct_commitment_from_unrecorded_job(
+    *,
+    job_path: Path,
+    commit_path: Path,
+    predictions_dir: Path,
+    batch_indep_dir: Path,
+    job_stage_dir: Path,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    expected_claim_id: str,
+    nonce_rank: Mapping[str, int],
+    max_existing_rank: int,
+    provenance: Mapping[str, Any],
+    expected_study_digest: str,
+    existing_npzs: Sequence[Path],
+    existing_pref_npzs: Sequence[Path],
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """AUD10-M1E-P1-01: Deterministically recover missing individual commitment from authenticated job+NPZ."""
+    from scripts.swarm import run_r10_dev_sweep as _dev_rec
+
+    full_key = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}"
+    existing_job = json.loads(job_path.read_text(encoding="utf-8"))
+    if not isinstance(existing_job, dict):
+        raise RuntimeError(f"Refusing recovery for {full_key}: malformed job JSON")
+    j_nonce = existing_job.get("claim_nonce")
+    rt_val = existing_job.get("runtime_sec")
+    if (
+        existing_job.get("status") != "ok"
+        or existing_job.get("claim_id") != expected_claim_id
+        or not isinstance(j_nonce, str)
+        or j_nonce not in nonce_rank
+        or existing_job.get("variant") != variant
+        or existing_job.get("law_id") != law_id
+        or not _is_strict_int(existing_job.get("draw_idx"))
+        or int(existing_job["draw_idx"]) != int(draw_idx)
+        or existing_job.get("control_kind") != control_kind
+        or existing_job.get("commit_sha") != provenance["git_head"]
+        or existing_job.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+        or existing_job.get("study_input_digest") != expected_study_digest
+        or rt_val is None
+        or isinstance(rt_val, bool)
+        or not isinstance(rt_val, (int, float))
+        or not math.isfinite(float(rt_val))
+        or float(rt_val) < 0.0
+    ):
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: incomplete unrecorded job JSON failed provenance/claim authentication"
+        )
+    if nonce_rank[j_nonce] < max_existing_rank:
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: unrecorded job claim_nonce={j_nonce!r} "
+            "precedes newer nonce already committed to external ledger."
+        )
+    art = existing_job.get("prediction_artifact")
+    if not isinstance(art, Mapping):
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: unrecorded job JSON missing prediction_artifact"
+        )
+    npz_name = _safe_artifact_filename(art.get("npz_file"), label=f"{full_key}.prediction_artifact.npz_file")
+    npz_p = (predictions_dir / npz_name).resolve()
+    if not npz_p.is_file() or [p.resolve() for p in existing_npzs] != [npz_p]:
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: prediction NPZ missing or ambiguous for unrecorded job JSON"
+        )
+    _verify_npz_matches_artifact(
+        npz_p,
+        art,
+        variant=variant,
+        law_id=law_id,
+        draw_idx=int(draw_idx),
+        control_kind=control_kind,
+        expected_study_digest=expected_study_digest,
+        label=f"{full_key}.npz",
+    )
+    bi_rec = existing_job.get("capture_shift_batch_indep")
+    has_cap_shift = bool(
+        variant == "round10_unified"
+        and control_kind == "factual"
+        and (
+            bool((existing_job.get("oracle") or {}).get("has_unseen_capture_shift", False))
+            or bi_rec is not None
+        )
+    )
+    if has_cap_shift:
+        if not isinstance(bi_rec, Mapping) or not isinstance(bi_rec.get("prefix_artifact"), Mapping):
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: capture-shift job missing prefix_artifact"
+            )
+        pref_art = bi_rec["prefix_artifact"]
+        pref_name = _safe_artifact_filename(pref_art.get("npz_file"), label=f"{full_key}.prefix_artifact.npz_file")
+        pref_p = (batch_indep_dir / pref_name).resolve()
+        if not pref_p.is_file() or [p.resolve() for p in existing_pref_npzs] != [pref_p]:
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: capture-shift prefix NPZ missing or ambiguous"
+            )
+        _verify_npz_matches_artifact(
+            pref_p,
+            pref_art,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind="capture_shift_prefix",
+            label=f"{full_key}.prefix_npz",
+        )
+    elif existing_pref_npzs:
+        raise RuntimeError(
+            f"Refusing recovery for {full_key}: unexpected pre-existing prefix NPZ {existing_pref_npzs[0]}"
+        )
+    if existing_job.get("checkpoint_config_sha256") is not None:
+        _dev_rec._verify_record_checkpoint_config_sha256(
+            existing_job,
+            label=f"unrecorded_job[{full_key}]",
+            require_present=True,
+            expect_prefix_digest=has_cap_shift,
+        )
+    comm = make_emission_commitment(
+        art,
+        suite=SUITE_NAME,
+        provenance=provenance,
+        claim_id=expected_claim_id,
+        claim_nonce=j_nonce,
+        runtime_sec=float(rt_val),
+    )
+    _durable_atomic_write_json(commit_path, comm, sanitize=False)
+    if job_stage_dir.exists():
+        shutil.rmtree(job_stage_dir)
+    return existing_job, comm, j_nonce
 
 
 # ---------------------------------------------------------------------------
@@ -1382,12 +2053,40 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
     job_key = f"{law_id}__d{draw_idx}__{control_kind}"
     full_key = f"{variant}__{job_key}"
     require_v3_strict = variant in STRICT_V3_VARIANTS
+    batch_indep_dir = predictions_dir.parent / "batch_indep_predictions"
+    staging_root = predictions_dir.parent / JOB_PUBLICATION_STAGING_DIRNAME
+    job_stage_dir = staging_root / full_key
+    bundle_path = job_stage_dir / "publication_bundle.json"
+    existing_npzs = _find_existing_prediction_npzs(
+        predictions_dir,
+        variant=variant,
+        law_id=law_id,
+        draw_idx=draw_idx,
+        control_kind=control_kind,
+    )
+    existing_pref_npzs = (
+        _find_existing_prediction_npzs(
+            batch_indep_dir,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind="capture_shift_prefix",
+        )
+        if (variant == "round10_unified" and control_kind == "factual")
+        else []
+    )
 
     if not allow_resume:
-        if job_path.exists() or commit_path.exists():
+        if (
+            job_path.exists()
+            or commit_path.exists()
+            or existing_npzs
+            or existing_pref_npzs
+            or job_stage_dir.exists()
+        ):
             raise RuntimeError(
-                f"Refusing fresh execution for {full_key}: pre-existing job/commitment file found "
-                f"({job_path} / {commit_path}); fresh acquisition cannot adopt existing output."
+                f"Refusing fresh execution for {full_key}: pre-existing job/commitment/prediction/staging file found "
+                f"({job_path} / {commit_path}); fresh acquisition cannot adopt or overwrite existing output."
             )
     else:
         if expected_ledger_entry is not None:
@@ -1447,36 +2146,83 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 "job_path": str(job_path),
                 "commit_path": str(commit_path),
             }
-        elif job_path.exists() or commit_path.exists():
-            # Unrecorded partial checkpoint from a crash right before ledger append: accept ONLY if
-            # strictly bound to this exact claim_id + authorized claim_nonce + provenance + valid NPZ!
-            if not (job_path.is_file() and commit_path.is_file()):
-                raise RuntimeError(
-                    f"Refusing recovery for {full_key}: incomplete unrecorded checkpoint on disk."
+        elif (
+            bundle_path.exists()
+            or job_path.exists()
+            or commit_path.exists()
+            or existing_npzs
+            or existing_pref_npzs
+        ):
+            # AUD10-M1E-P1-01: Never silently requeue or overwrite previously emitted artifacts!
+            nonce_rank_w = {nc: i for i, nc in enumerate(list(task.get("valid_run_nonces") or [claim_nonce]))}
+            if bundle_path.exists():
+                existing_job, existing_comm, _ = _authenticate_and_complete_staged_bundle(
+                    job_stage_dir=job_stage_dir,
+                    predictions_dir=predictions_dir,
+                    batch_indep_dir=batch_indep_dir,
+                    job_path=job_path,
+                    commit_path=commit_path,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    expected_claim_id=claim_id,
+                    nonce_rank=nonce_rank_w,
+                    max_existing_rank=0,
+                    provenance=provenance,
+                    expected_study_digest=study_digest,
+                    existing_npzs=existing_npzs,
+                    existing_pref_npzs=existing_pref_npzs,
                 )
-            existing_job = json.loads(job_path.read_text(encoding="utf-8"))
-            existing_comm = json.loads(commit_path.read_text(encoding="utf-8"))
-            npz_p = predictions_dir / str(existing_comm.get("npz_file") or "")
-            j_nonce = existing_job.get("claim_nonce")
-            c_nonce = existing_comm.get("claim_nonce")
-            if (
-                existing_job.get("claim_id") != claim_id
-                or existing_comm.get("claim_id") != claim_id
-                or not isinstance(j_nonce, str)
-                or j_nonce != c_nonce
-                or j_nonce not in valid_run_nonces
-                or existing_job.get("status") != "ok"
-                or existing_job.get("variant") != variant
-                or existing_job.get("commit_sha") != provenance["git_head"]
-                or existing_job.get("study_input_digest") != study_digest
-                or existing_comm.get("git_head") != provenance["git_head"]
-                or existing_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
-                or not npz_p.is_file()
-                or _sha256_file(npz_p) != existing_comm.get("npz_file_sha256")
-            ):
+            elif job_path.is_file() and not commit_path.exists():
+                existing_job, existing_comm, _ = _reconstruct_commitment_from_unrecorded_job(
+                    job_path=job_path,
+                    commit_path=commit_path,
+                    predictions_dir=predictions_dir,
+                    batch_indep_dir=batch_indep_dir,
+                    job_stage_dir=job_stage_dir,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    expected_claim_id=claim_id,
+                    nonce_rank=nonce_rank_w,
+                    max_existing_rank=0,
+                    provenance=provenance,
+                    expected_study_digest=study_digest,
+                    existing_npzs=existing_npzs,
+                    existing_pref_npzs=existing_pref_npzs,
+                )
+            elif job_path.is_file() and commit_path.is_file():
+                existing_job = json.loads(job_path.read_text(encoding="utf-8"))
+                existing_comm = json.loads(commit_path.read_text(encoding="utf-8"))
+                npz_p = predictions_dir / str(existing_comm.get("npz_file") or "")
+                j_nonce = existing_job.get("claim_nonce")
+                c_nonce = existing_comm.get("claim_nonce")
+                if (
+                    existing_job.get("claim_id") != claim_id
+                    or existing_comm.get("claim_id") != claim_id
+                    or not isinstance(j_nonce, str)
+                    or j_nonce != c_nonce
+                    or j_nonce not in valid_run_nonces
+                    or existing_job.get("status") != "ok"
+                    or existing_job.get("variant") != variant
+                    or existing_job.get("commit_sha") != provenance["git_head"]
+                    or existing_job.get("study_input_digest") != study_digest
+                    or existing_comm.get("git_head") != provenance["git_head"]
+                    or existing_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+                    or not npz_p.is_file()
+                    or _sha256_file(npz_p) != existing_comm.get("npz_file_sha256")
+                    or [p.resolve() for p in existing_npzs] != [npz_p.resolve()]
+                ):
+                    raise RuntimeError(
+                        f"Refusing recovery for {full_key}: pre-existing file is not a valid checkpoint "
+                        "bound to this claim_id, authorized claim_nonce & provenance."
+                    )
+            else:
                 raise RuntimeError(
-                    f"Refusing recovery for {full_key}: pre-existing file is not a valid checkpoint "
-                    "bound to this claim_id, authorized claim_nonce & provenance."
+                    f"Refusing recovery for {full_key}: unauthenticated/orphan artifact(s) found on disk "
+                    "without matching publication bundle or job record."
                 )
             return {
                 "full_key": full_key,
@@ -1492,6 +2238,9 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 "job_path": str(job_path),
                 "commit_path": str(commit_path),
             }
+        elif job_stage_dir.exists():
+            # Uncommitted staging dir with zero published artifacts: safe to clean before fresh fit.
+            shutil.rmtree(job_stage_dir)
 
     t0 = time.perf_counter()
     try:
@@ -1499,19 +2248,6 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         pred = est.fit_predict(study, seed=seed)
         elapsed = time.perf_counter() - t0
 
-        art = save_r10_prediction_npz(
-            pred,
-            predictions_dir,
-            suite=SUITE_NAME,
-            variant=variant,
-            law_id=law_id,
-            draw_idx=draw_idx,
-            control_kind=control_kind,
-            study_id=study.study_id,
-            seed=seed,
-            study_input_digest=study_digest,
-            require_v3_strict=require_v3_strict,
-        )
         record = dev_adj._evaluate_single_prediction(
             law=law,
             draw_idx=draw_idx,
@@ -1537,46 +2273,25 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         record["error"] = None
         record["traceback"] = None
         record["has_ctx_notes"] = bool(_study_has_ctx_notes(study))
-        record["prediction_artifact"] = art
         record["worktree_content_sha256"] = str(provenance["worktree_content_sha256"])
         record["claim_id"] = claim_id
         record["claim_nonce"] = claim_nonce
         pref_dig_for_ckpt = ""
+        pred_pref: CausalPrediction | None = None
+        pref_study_id: str | None = None
+        k_pref_v: int | None = None
         if (
             variant == "round10_unified"
             and bool(getattr(law, "has_unseen_capture_shift", False))
             and control_kind == "factual"
             and study.n_q >= 2
         ):
-            # P1-06: Persist separately authenticated paired truncated-query .npz for exact 0.0 batch independence!
-            k_pref = max(1, int(study.n_q) // 2)
-            study_pref = dev_adj._slice_study_query_prefix(study, k_pref)
-            pref_digest = study_pref.input_digest()
-            pref_dig_for_ckpt = pref_digest
+            # P1-06: Compute paired truncated-query prefix prediction BEFORE staged publication!
+            k_pref_v = max(1, int(study.n_q) // 2)
+            study_pref = dev_adj._slice_study_query_prefix(study, k_pref_v)
+            pref_dig_for_ckpt = study_pref.input_digest()
+            pref_study_id = str(study_pref.study_id)
             pred_pref = est.fit_predict(study_pref, seed=seed)
-            batch_indep_dir = predictions_dir.parent / "batch_indep_predictions"
-            pref_art = save_r10_prediction_npz(
-                pred_pref,
-                batch_indep_dir,
-                suite=SUITE_NAME,
-                variant=variant,
-                law_id=law_id,
-                draw_idx=draw_idx,
-                control_kind="capture_shift_prefix",
-                study_id=study_pref.study_id,
-                seed=seed,
-                study_input_digest=pref_digest,
-                require_v3_strict=require_v3_strict,
-            )
-            bi_rec = dev_adj._evaluate_capture_shift_batch_independence(
-                pred,
-                pred_pref,
-                k_prefix=k_pref,
-                full_study_input_digest=study_digest,
-                prefix_study_input_digest=pref_digest,
-            )
-            bi_rec["prefix_artifact"] = pref_art
-            record["capture_shift_batch_indep"] = bi_rec
         record["checkpoint_config_sha256"] = dev_adj._compute_checkpoint_config_sha256(
             suite=SUITE_NAME,
             variant=variant,
@@ -1593,16 +2308,33 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
             prefix_study_input_digest=pref_dig_for_ckpt,
         )
 
-        comm = make_emission_commitment(
-            art,
-            suite=SUITE_NAME,
+        # AUD10-M1E-P1-01: Two-phase staged publication binds .npz + prefix .npz + job JSON + commitment JSON!
+        record, comm, _ = publish_sealed_job_artifacts(
+            pred=pred,
+            record=record,
             provenance=provenance,
             claim_id=claim_id,
             claim_nonce=claim_nonce,
+            suite=SUITE_NAME,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind=control_kind,
+            study_id=str(study.study_id),
+            seed=int(seed),
+            study_input_digest=study_digest,
+            require_v3_strict=require_v3_strict,
             runtime_sec=float(elapsed),
+            predictions_dir=predictions_dir,
+            job_path=job_path,
+            commit_path=commit_path,
+            pred_pref=pred_pref,
+            prefix_study_id=pref_study_id,
+            prefix_study_input_digest=pref_dig_for_ckpt or None,
+            prefix_k=k_pref_v,
+            batch_indep_dir=batch_indep_dir,
+            staging_root=staging_root,
         )
-        _durable_atomic_write_json(job_path, record)
-        _durable_atomic_write_json(commit_path, comm, sanitize=False)
         return {
             "full_key": full_key,
             "job_key": job_key,
@@ -1619,6 +2351,12 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         }
     except Exception as exc:
         elapsed = time.perf_counter() - t0
+        try:
+            eif_err_canon, eif_err_avail = dev_adj._canonicalize_oracle_eif_se(
+                truth.eif_se_n, structurally_identified=bool(law.structurally_identified)
+            )
+        except ValueError:
+            eif_err_canon, eif_err_avail = None, False
         # R9-10: Structured error record with validation/decision/metrics/arrays blocks (never KeyError!)
         err_rec = {
             "job_key": job_key,
@@ -1649,7 +2387,8 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
             "oracle": {
                 "ate_pop": float(truth.ate_pop),
                 "outcome_scale": float(truth.outcome_scale),
-                "eif_se_n": float(truth.eif_se_n),
+                "eif_se_n": eif_err_canon,
+                "eif_se_available": bool(eif_err_avail),
                 "horizon": float(truth.horizon) if truth.horizon is not None else None,
                 "structurally_identified": bool(law.structurally_identified),
                 "ate_feasible": bool(law.ate_feasible),
@@ -2355,9 +3094,9 @@ def _adopt_unrecorded_prior_checkpoints(
     provenance: Mapping[str, Any],
     study_digest_resolver: Callable[[str, int, str], str],
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
-    """AUD10-M1-P1-01: Synchronously validate and ledger unrecorded prior-nonce checkpoints
-    BEFORE spawning fresh workers so concurrent fresh-nonce completions can NEVER invert
-    monotonic run_nonce ordering in the external hash-chained ledger.
+    """AUD10-M1-P1-01 + AUD10-M1E-P1-01: Synchronously recover, finish publishing, validate, and
+    ledger ALL unrecorded prior-nonce checkpoints & committed publication bundles BEFORE spawning
+    fresh workers, and fail closed on any unauthenticated/orphan prediction NPZ (never overwrite!).
     """
     valid_nonces = list(claim_handle.known_run_nonces)
     nonce_rank = {nc: i for i, nc in enumerate(valid_nonces)}
@@ -2367,6 +3106,8 @@ def _adopt_unrecorded_prior_checkpoints(
         if rn in nonce_rank:
             max_existing_rank = max(max_existing_rank, nonce_rank[rn])
 
+    batch_indep_dir = predictions_dir.parent / "batch_indep_predictions"
+    staging_root = predictions_dir.parent / JOB_PUBLICATION_STAGING_DIRNAME
     to_adopt: list[tuple[int, int, tuple[str, str, int, str], Path, Path, dict[str, Any]]] = []
     remaining_tasks: list[dict[str, Any]] = []
     for idx_t, task in enumerate(tasks):
@@ -2377,8 +3118,61 @@ def _adopt_unrecorded_prior_checkpoints(
         ck = (variant, law_id, draw_idx, control_kind)
         job_path = Path(task["job_path"])
         commit_path = Path(task["commit_path"])
-        if ck not in ext_ledger and (job_path.exists() or commit_path.exists()):
-            full_key = f"{variant}__{law_id}__d{draw_idx}__{control_kind}"
+        full_key = f"{variant}__{law_id}__d{draw_idx}__{control_kind}"
+        job_stage_dir = staging_root / full_key
+        bundle_path = job_stage_dir / "publication_bundle.json"
+
+        if ck in ext_ledger:
+            # Already externally ledgered: clean any remnant staging dir only after verifying final files exist.
+            if job_stage_dir.exists() and job_path.is_file() and commit_path.is_file():
+                shutil.rmtree(job_stage_dir)
+            remaining_tasks.append(dict(task))
+            continue
+
+        existing_npzs = _find_existing_prediction_npzs(
+            predictions_dir,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind=control_kind,
+        )
+        existing_pref_npzs = (
+            _find_existing_prediction_npzs(
+                batch_indep_dir,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+            )
+            if (variant == "round10_unified" and control_kind == "factual")
+            else []
+        )
+        has_bundle = bundle_path.exists()
+        has_job = job_path.exists()
+        has_commit = commit_path.exists()
+
+        if has_bundle:
+            study_digest = study_digest_resolver(law_id, draw_idx, control_kind)
+            _, existing_comm, b_nonce = _authenticate_and_complete_staged_bundle(
+                job_stage_dir=job_stage_dir,
+                predictions_dir=predictions_dir,
+                batch_indep_dir=batch_indep_dir,
+                job_path=job_path,
+                commit_path=commit_path,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind=control_kind,
+                expected_claim_id=claim_handle.claim_id,
+                nonce_rank=nonce_rank,
+                max_existing_rank=max_existing_rank,
+                provenance=provenance,
+                expected_study_digest=study_digest,
+                existing_npzs=existing_npzs,
+                existing_pref_npzs=existing_pref_npzs,
+            )
+            to_adopt.append((nonce_rank[b_nonce], idx_t, ck, job_path, commit_path, existing_comm))
+        elif has_job and has_commit:
             if not (job_path.is_file() and commit_path.is_file()):
                 raise RuntimeError(
                     f"Refusing recovery for {full_key}: incomplete unrecorded checkpoint on disk."
@@ -2411,20 +3205,74 @@ def _adopt_unrecorded_prior_checkpoints(
                 or existing_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
                 or not npz_p.is_file()
                 or _sha256_file(npz_p) != existing_comm.get("npz_file_sha256")
+                or [p.resolve() for p in existing_npzs] != [npz_p.resolve()]
             ):
                 raise RuntimeError(
                     f"Refusing recovery for {full_key}: pre-existing file is not a valid checkpoint "
                     "bound to this claim_id, authorized claim_nonce & provenance."
                 )
+            bi_chk = existing_job.get("capture_shift_batch_indep")
+            if isinstance(bi_chk, Mapping) and isinstance(bi_chk.get("prefix_artifact"), Mapping):
+                pref_art_c = bi_chk["prefix_artifact"]
+                pref_name_c = _safe_artifact_filename(pref_art_c.get("npz_file"), label=f"{full_key}.prefix_npz")
+                pref_p_c = (batch_indep_dir / pref_name_c).resolve()
+                if (
+                    not pref_p_c.is_file()
+                    or _sha256_file(pref_p_c) != str(pref_art_c.get("npz_file_sha256") or "")
+                    or [p.resolve() for p in existing_pref_npzs] != [pref_p_c]
+                ):
+                    raise RuntimeError(
+                        f"Refusing recovery for {full_key}: capture-shift prefix NPZ missing/tampered"
+                    )
             r_idx = nonce_rank[j_nonce]
             if r_idx < max_existing_rank:
                 raise RuntimeError(
                     f"Refusing recovery for {full_key}: unrecorded checkpoint claim_nonce={j_nonce!r} "
                     f"precedes newer nonce already committed to external ledger."
                 )
+            if job_stage_dir.exists():
+                shutil.rmtree(job_stage_dir)
             to_adopt.append((r_idx, idx_t, ck, job_path, commit_path, existing_comm))
+        elif has_job and not has_commit:
+            study_digest = study_digest_resolver(law_id, draw_idx, control_kind)
+            _, existing_comm, j_nonce = _reconstruct_commitment_from_unrecorded_job(
+                job_path=job_path,
+                commit_path=commit_path,
+                predictions_dir=predictions_dir,
+                batch_indep_dir=batch_indep_dir,
+                job_stage_dir=job_stage_dir,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind=control_kind,
+                expected_claim_id=claim_handle.claim_id,
+                nonce_rank=nonce_rank,
+                max_existing_rank=max_existing_rank,
+                provenance=provenance,
+                expected_study_digest=study_digest,
+                existing_npzs=existing_npzs,
+                existing_pref_npzs=existing_pref_npzs,
+            )
+            to_adopt.append((nonce_rank[j_nonce], idx_t, ck, job_path, commit_path, existing_comm))
+        elif has_commit or existing_npzs or existing_pref_npzs:
+            # AUD10-M1E-P1-01: Bare orphan .npz or commit-without-job MUST fail closed (NEVER requeue/overwrite!).
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: unauthenticated/orphan artifact(s) found on disk "
+                f"(commit_exists={has_commit}, n_orphan_npz={len(existing_npzs)}, "
+                f"n_orphan_prefix_npz={len(existing_pref_npzs)}) without matching publication bundle or job record."
+            )
         else:
+            if job_stage_dir.exists():
+                # Crash happened during Phase-1 staging BEFORE publication_bundle.json commit point
+                # and ZERO final artifacts exist anywhere: clean uncommitted staging dir and schedule fresh run.
+                shutil.rmtree(job_stage_dir)
             remaining_tasks.append(dict(task))
+
+    if staging_root.is_dir():
+        try:
+            staging_root.rmdir()
+        except OSError:
+            pass
 
     to_adopt.sort(key=lambda item: (item[0], item[1]))
     adopted_comms: dict[tuple[str, str, int, str], dict[str, Any]] = {}
@@ -3656,6 +4504,13 @@ def _verify_sealed_run_impl(
         raise ValueError(f"Missing required emission_commitments.jsonl at {comm_jsonl_path}")
     if not predictions_dir.is_dir():
         raise ValueError(f"Missing required predictions directory at {predictions_dir}")
+    staging_dir_chk = output_dir / JOB_PUBLICATION_STAGING_DIRNAME
+    if staging_dir_chk.exists():
+        leftover_stage = sorted(p.name for p in staging_dir_chk.iterdir()) if staging_dir_chk.is_dir() else [staging_dir_chk.name]
+        if leftover_stage:
+            raise ValueError(
+                f"Leftover uncommitted job publication staging entries found in archive: {leftover_stage[:4]}"
+            )
 
     run_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if not isinstance(run_meta, Mapping):
@@ -4270,16 +5125,20 @@ def _verify_sealed_run_impl(
                         if not ok_a:
                             raise ValueError(f"Prediction array tamper/mismatch against .npz: {msg_a}")
 
-        # P1-06: Verify paired capture-shift truncated-query prefix NPZ artifact during structural
-        # checks as well as oracle rescore (so missing or altered prefix files ALWAYS fail closed!).
-        if (
+        # P1-06 + AUD10-M1E-P2-02: Verify paired capture-shift truncated-query prefix NPZ artifact AND
+        # rebuild/authenticate checkpoint_config_sha256 (including prefix digest & provenance consistency)
+        # during structural-only verification too (so stale checkpoint digests NEVER pass structural checks!).
+        from scripts.swarm import run_r10_dev_sweep as _dev_ck_struct
+
+        has_cap_shift_struct = bool(
             variant == "round10_unified"
             and control_kind == "factual"
             and (
                 bool((rec.get("oracle") or {}).get("has_unseen_capture_shift", False))
                 or "capture_shift_batch_indep" in rec
             )
-        ):
+        )
+        if has_cap_shift_struct:
             _verify_capture_shift_prefix_artifact_structural(
                 output_dir,
                 rec=rec,
@@ -4287,6 +5146,30 @@ def _verify_sealed_run_impl(
                 pred_npz=pred_npz,
                 ck=ck,
             )
+        if rec.get("manifest_sha256") != exp_man:
+            raise ValueError(
+                f"Job manifest_sha256 mismatch for {ck}: got {rec.get('manifest_sha256')!r}, expected {exp_man!r}"
+            )
+        if rec.get("oci_tree_sha1") != exp_oci_tree:
+            raise ValueError(
+                f"Job oci_tree_sha1 mismatch for {ck}: got {rec.get('oci_tree_sha1')!r}, expected {exp_oci_tree!r}"
+            )
+        if variant == "v35_base" and rec.get("estimator_config_sha256") != FROZEN_V35_DEFAULT_CONFIG_SHA256:
+            raise ValueError(
+                f"Job v35_base estimator_config_sha256 mismatch for {ck}: got {rec.get('estimator_config_sha256')!r}"
+            )
+        if variant == "round9_unified" and rec.get("estimator_config_sha256") != FROZEN_R9_DEFAULT_CONFIG_SHA256:
+            raise ValueError(
+                f"Job round9_unified estimator_config_sha256 mismatch for {ck}: got {rec.get('estimator_config_sha256')!r}"
+            )
+        if rec.get("overrides") != {}:
+            raise ValueError(f"Non-empty overrides on sealed job {ck}: {rec.get('overrides')!r}")
+        _dev_ck_struct._verify_record_checkpoint_config_sha256(
+            rec,
+            label=f"sealed_job[{ck}]",
+            require_present=True,
+            expect_prefix_digest=has_cap_shift_struct,
+        )
 
         if control_kind == "factual" and rec["has_ctx_notes"] is True:
             submitted_note_bearing_factual_studies[str(comm["study_id"])] = (law_id, draw_idx)

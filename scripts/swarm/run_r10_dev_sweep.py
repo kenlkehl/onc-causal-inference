@@ -1925,6 +1925,9 @@ def _evaluate_single_prediction(
                 "covers_ate_pop": False,
             }
 
+    eif_se_canon, eif_se_avail = _canonicalize_oracle_eif_se(
+        truth.eif_se_n, structurally_identified=bool(law.structurally_identified)
+    )
     job_key = f"{law.law_id}__d{draw_idx}__{control_kind}"
     return {
         "job_key": job_key,
@@ -1949,7 +1952,8 @@ def _evaluate_single_prediction(
             "ate_pop": float(truth.ate_pop),
             "ate_query": float(truth.ate_query),
             "outcome_scale": float(truth.outcome_scale),
-            "eif_se_n": float(truth.eif_se_n),
+            "eif_se_n": eif_se_canon,
+            "eif_se_available": bool(eif_se_avail),
             "horizon": horizon,
             "structurally_identified": bool(law.structurally_identified),
             "identification_status": str(law.identification_status),
@@ -2191,6 +2195,12 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         elapsed = time.perf_counter() - t0
         tb = traceback.format_exc()
+        try:
+            eif_se_err_canon, eif_se_err_avail = _canonicalize_oracle_eif_se(
+                truth.eif_se_n, structurally_identified=bool(law.structurally_identified)
+            )
+        except ValueError:
+            eif_se_err_canon, eif_se_err_avail = None, False
         err_record = {
             "job_key": job_key,
             "suite": suite_val,
@@ -2220,7 +2230,8 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
             "oracle": {
                 "ate_pop": float(truth.ate_pop),
                 "outcome_scale": float(truth.outcome_scale),
-                "eif_se_n": float(truth.eif_se_n),
+                "eif_se_n": eif_se_err_canon,
+                "eif_se_available": bool(eif_se_err_avail),
                 "horizon": float(truth.horizon) if truth.horizon is not None else None,
                 "structurally_identified": bool(law.structurally_identified),
                 "ate_feasible": bool(law.ate_feasible),
@@ -2360,11 +2371,18 @@ def _verify_jobs_sha256_manifest(
     man_path = sweep_dir / "jobs_sha256_manifest.json"
     rm_path = sweep_dir / "run_meta.json"
     rm_doc: Mapping[str, Any] | None = None
-    if check_run_meta and rm_path.is_file():
-        raw_rm = json.loads(rm_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_rm, Mapping):
-            raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
-        rm_doc = raw_rm
+    if check_run_meta:
+        if rm_path.is_file():
+            raw_rm = json.loads(rm_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_rm, Mapping):
+                raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
+            rm_doc = raw_rm
+        elif require_manifest and records:
+            # AUD10-M1E-P2-03: Completed score-only directories MUST retain run_meta.json and its
+            # jobs_manifest_sha256 aggregate commitment so removing run_meta.json cannot bypass checks!
+            raise ValueError(
+                f"Missing required run_meta.json at {rm_path} for completed score-only directory"
+            )
     if not man_path.is_file():
         if rm_doc is not None and (rm_doc.get("jobs_manifest_sha256") is not None or (records and require_manifest)):
             raise ValueError(f"Missing required jobs_sha256_manifest.json at {man_path}")
@@ -2545,6 +2563,42 @@ def _is_finite_number(val: Any) -> bool:
     return bool(math.isfinite(float(val)))
 
 
+def _canonicalize_oracle_eif_se(
+    raw_eif: Any, *, structurally_identified: bool
+) -> tuple[float | None, bool]:
+    """P0-03 + P1-03: Canonical explicit EIF availability across producers, authority recovery, and scoring.
+
+    - Structurally identified laws MUST provide a positive finite EIF standard error (`eif_se_available=True`).
+    - Structural-wall laws (`structurally_identified=False`) with legitimate `+inf` (or canonical JSON `None`)
+      represent unavailable EIF variance canonically as `(None, False)`, bit-identical across in-memory Python
+      and JSON persistence.
+    - Never blanket-accept `-inf`, `NaN`, `0.0`, negative numbers, strings (`"Infinity"`), or nonfinite values
+      on structurally identified laws!
+    """
+    if _is_finite_number(raw_eif):
+        val = float(raw_eif)
+        if val > 0.0:
+            return val, True
+        raise ValueError(
+            f"Invalid non-positive oracle eif_se_n={raw_eif!r} "
+            f"(structurally_identified={structurally_identified})"
+        )
+    if not structurally_identified:
+        if raw_eif is None:
+            return None, False
+        if (
+            not isinstance(raw_eif, bool)
+            and isinstance(raw_eif, (int, float, np.integer, np.floating))
+            and math.isinf(float(raw_eif))
+            and float(raw_eif) > 0.0
+        ):
+            return None, False
+    raise ValueError(
+        f"Invalid non-finite oracle eif_se_n={raw_eif!r} for "
+        f"structurally_identified={structurally_identified}"
+    )
+
+
 def _validate_finite_numeric_seq(val: Any) -> tuple[bool, int]:
     """Return (is_valid_nonempty_finite_sequence, length); rejects bool/None/NaN/inf/string."""
     if not isinstance(val, (list, tuple, np.ndarray)):
@@ -2593,7 +2647,12 @@ def _recomputed_released_ci_covers(rec: Mapping[str, Any]) -> bool | None:
     return bool(lo_f <= ap_f <= hi_f)
 
 
-def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
+def _validate_released_metrics_finite(
+    rec: Mapping[str, Any],
+    *,
+    structurally_identified_expected: bool | None = None,
+    eif_se_available_expected: bool | None = None,
+) -> list[str]:
     """P1-03 + P1-04 + P1-05 + P0-03: Exhaustively validate release numbers, decision fields,
     strict schema flags, arrays, verified degeneracy, & independently recomputed derived metrics."""
     if not _is_valid_released(rec):
@@ -2793,16 +2852,41 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
             if not ok_o or (pred_lens and ln_o != pred_lens[0]):
                 bad.append(f"arrays.{opt_t}")
 
-    # Validate oracle scalars required for exact derived-metric & degeneracy recomputation (incl. eif_se_n!)
+    # Validate oracle scalars required for exact derived-metric & degeneracy recomputation (incl. explicit EIF availability!)
     ate_pop_v = ora.get("ate_pop")
     scale_v = ora.get("outcome_scale")
     eif_se_v = ora.get("eif_se_n")
+    si_decl = ora.get("structurally_identified")
+    eif_avail_decl = ora.get("eif_se_available")
     if not _is_finite_number(ate_pop_v):
         bad.append("oracle.ate_pop")
     if not _is_finite_number(scale_v) or float(scale_v) <= 0.0:
         bad.append("oracle.outcome_scale")
-    if not _is_finite_number(eif_se_v) or float(eif_se_v) <= 0.0:
-        bad.append("oracle.eif_se_n")
+    if type(si_decl) is not bool:
+        bad.append("oracle.structurally_identified")
+    elif structurally_identified_expected is not None and si_decl is not structurally_identified_expected:
+        bad.append("oracle.structurally_identified")
+    if type(eif_avail_decl) is not bool:
+        bad.append("oracle.eif_se_available")
+    elif eif_se_available_expected is not None and eif_avail_decl is not eif_se_available_expected:
+        bad.append("oracle.eif_se_available")
+    eff_si = (
+        structurally_identified_expected
+        if structurally_identified_expected is not None
+        else (si_decl if type(si_decl) is bool else True)
+    )
+    if eif_avail_decl is False:
+        # P0-03 + P1-03: Canonical unavailable EIF (`None`) is valid ONLY on structural walls
+        # (`structurally_identified=False`) where EIF availability is genuinely False!
+        if eff_si is not False or eif_se_available_expected is True:
+            if "oracle.eif_se_available" not in bad:
+                bad.append("oracle.eif_se_available")
+            bad.append("oracle.eif_se_n")
+        elif eif_se_v is not None:
+            bad.append("oracle.eif_se_n")
+    else:
+        if not _is_finite_number(eif_se_v) or float(eif_se_v) <= 0.0:
+            bad.append("oracle.eif_se_n")
     hor_v = ora.get("horizon")
     if ot == "rmst" and (not _is_finite_number(hor_v) or float(hor_v) <= 0.0):
         bad.append("oracle.horizon")
@@ -2848,13 +2932,14 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
             ):
                 bad.append(f"decision.{dqk}_recompute_mismatch")
 
-        # P1-04: Exact S2 query CATE flatness AND equality to reported ATE!
+        # P1-04 + AUD10-M1E-P2-01: Exact S2 query CATE flatness AND exact float64 equality to reported ATE
+        # matching schema.py:1634 (`bool(np.all(self.cate == float(self.ate)))`, zero 1-ULP tolerance)!
         if state == "S2":
             if exp_q_ptp != 0.0:
                 bad.append("S2_query_cate_not_exact_flat")
             if (is_strict_var or has_strict_schema is True) and _is_finite_number(met.get("ate_pred")):
                 ate_p_s2 = float(met["ate_pred"])
-                if float(np.max(np.abs(cate_p - ate_p_s2))) > 1e-12 * max(abs(ate_p_s2), scale_f, 1.0):
+                if not bool(np.all(cate_p == ate_p_s2)):
                     bad.append("S2_query_cate_not_equal_ate")
 
         # Recompute core derived metrics & reject any discrepancy (closes P0-03 & P1-05!)
@@ -3182,7 +3267,7 @@ def _check_released_hard_coherence(rec: Mapping[str, Any]) -> tuple[bool, list[s
                 if not isinstance(cate_rsn, str) or not cate_rsn.strip():
                     issues.append("S2_missing_cate_abstention_reason")
                 ate_p_c = met.get("ate_pred")
-                if not _is_finite_number(ate_p_c) or float(np.max(np.abs(cate - float(ate_p_c)))) > 1e-12 * max(abs(float(ate_p_c)), scale, 1.0):
+                if not _is_finite_number(ate_p_c) or not bool(np.all(cate == float(ate_p_c))):
                     issues.append("S2_query_cate_not_equal_ate")
                 ctx_cp_c = dec.get("ctx_cate_ptp")
                 if not _is_finite_number(ctx_cp_c) or float(ctx_cp_c) != 0.0:
@@ -3801,25 +3886,47 @@ def score_records(
         )
     thr = THRESHOLD_PROFILES[threshold_profile]
     factual_laws = tuple(laws) if laws is not None else _get_r10_dev_laws()
-    # P1-08: Require an independently authenticated manifest_sha256 (auto-derived from dev manifest or law roster)!
+    # P1-08 + AUD10-M1E-P2-04: Derive independent manifest authority FIRST and strictly reconcile
+    # any explicit caller-supplied manifest_sha256 against it whenever an independent authority exists!
+    independent_manifest_sha: str | None = None
+    if laws is None:
+        independent_manifest_sha = str(_get_r10_dev_manifest()["manifest_sha256"]).strip()
+    else:
+        raw_law_mans = [getattr(lw, "manifest_sha256", None) for lw in factual_laws]
+        valid_law_mans = {
+            m.strip()
+            for m in raw_law_mans
+            if isinstance(m, str) and _HEX64_STRICT_RE.match(m.strip())
+        }
+        if len(valid_law_mans) > 1:
+            raise ValueError(f"Mixed manifest_sha256 values across law roster: {sorted(valid_law_mans)}")
+        if len(valid_law_mans) == 1 and all(
+            isinstance(m, str) and _HEX64_STRICT_RE.match(m.strip()) for m in raw_law_mans
+        ):
+            independent_manifest_sha = next(iter(valid_law_mans))
+        elif (
+            suite_label == "adv_r10_dev"
+            and factual_laws
+            and all(callable(getattr(lw, "sample_draw", None)) for lw in factual_laws)
+        ):
+            dev_laws_ref = _get_r10_dev_laws()
+            if tuple(lw.law_id for lw in factual_laws) == tuple(lw.law_id for lw in dev_laws_ref):
+                independent_manifest_sha = str(_get_r10_dev_manifest()["manifest_sha256"]).strip()
+
     manifest_authenticated = False
     if manifest_sha256 is not None:
         if not isinstance(manifest_sha256, str) or not _HEX64_STRICT_RE.match(manifest_sha256.strip()):
             raise ValueError(f"Invalid expected manifest_sha256={manifest_sha256!r}")
         manifest_sha256 = manifest_sha256.strip()
+        if independent_manifest_sha is not None and manifest_sha256 != independent_manifest_sha:
+            raise ValueError(
+                f"Caller manifest_sha256={manifest_sha256!r} disagrees with independent law manifest "
+                f"{independent_manifest_sha!r}"
+            )
         manifest_authenticated = True
-    elif laws is None:
-        manifest_sha256 = _get_r10_dev_manifest()["manifest_sha256"]
+    elif independent_manifest_sha is not None:
+        manifest_sha256 = independent_manifest_sha
         manifest_authenticated = True
-    else:
-        law_mans = {
-            getattr(lw, "manifest_sha256", None) for lw in factual_laws
-        }
-        if len(law_mans) == 1:
-            lm_only = next(iter(law_mans))
-            if isinstance(lm_only, str) and _HEX64_STRICT_RE.match(lm_only.strip()):
-                manifest_sha256 = lm_only.strip()
-                manifest_authenticated = True
 
     # P0-03: Enforce registered profile draw count (D=4 for dev, D=8 for d8_strict)
     expected_draws_per_law = int(thr["draws_per_law"])
@@ -3936,6 +4043,9 @@ def score_records(
                         if cap_m is not None
                         else None
                     )
+                    eif_auth_val, eif_auth_avail = _canonicalize_oracle_eif_se(
+                        tr_raw_e.eif_se_n, structurally_identified=bool(lw_e.structurally_identified)
+                    )
                     entry = {
                         "full_digest": f_d,
                         "prefix_digest": p_d,
@@ -3943,7 +4053,9 @@ def score_records(
                         "n_ctx": int(st_e.n_ctx),
                         "ate_pop": float(tr_raw_e.ate_pop),
                         "outcome_scale": float(tr_raw_e.outcome_scale),
-                        "eif_se_n": float(tr_raw_e.eif_se_n),
+                        "eif_se_n": eif_auth_val,
+                        "eif_se_available": bool(eif_auth_avail),
+                        "structurally_identified": bool(lw_e.structurally_identified),
                         "horizon": float(tr_raw_e.horizon) if tr_raw_e.horizon is not None else None,
                         "sharp_stratified_ate_bound": _json_safe(t_meta.get("sharp_stratified_ate_bound")),
                         "unstratified_manski_ate_bound": _json_safe(t_meta.get("unstratified_manski_ate_bound")),
@@ -3984,10 +4096,18 @@ def score_records(
                     nctx_attr = getattr(lw_e, "n_ctx", None)
                 if type(nctx_attr) is int and nctx_attr >= 1:
                     entry["n_ctx"] = int(nctx_attr)
+                entry["structurally_identified"] = bool(lw_e.structurally_identified)
                 if callable(getattr(lw_e, "expected_oracle", None)):
                     ora_exp = lw_e.expected_oracle(int(d_e))
                     if isinstance(ora_exp, Mapping):
                         entry.update(dict(ora_exp))
+                        if "eif_se_n" in entry:
+                            ev_s, ea_s = _canonicalize_oracle_eif_se(
+                                entry["eif_se_n"],
+                                structurally_identified=bool(lw_e.structurally_identified),
+                            )
+                            entry["eif_se_n"] = ev_s
+                            entry["eif_se_available"] = bool(ea_s)
                 if entry:
                     canon_auth[k_exp] = entry
 
@@ -4256,9 +4376,31 @@ def score_records(
         if "n_ctx" in auth and "n_ctx" in rec and rec["n_ctx"] is not None:
             if type(rec.get("n_ctx")) is not int or int(rec["n_ctx"]) != int(auth["n_ctx"]):
                 return False
-        for ok_s in ("ate_pop", "outcome_scale", "eif_se_n", "horizon"):
+        exp_lw_c, _, _ = expected_meta_by_key[k_map]
+        exp_si = bool(exp_lw_c.structurally_identified)
+        if ora_r.get("structurally_identified") is not exp_si:
+            return False
+        for ok_s in ("ate_pop", "outcome_scale", "horizon"):
             if ok_s in auth:
                 if not _pair_close(ora_r.get(ok_s), auth[ok_s], tol=1e-10):
+                    return False
+        if "eif_se_n" in auth:
+            exp_eif_avail = (
+                bool(auth["eif_se_available"])
+                if "eif_se_available" in auth
+                else (auth["eif_se_n"] is not None)
+            )
+            got_eif_v = ora_r.get("eif_se_n")
+            got_eif_avail = ora_r.get("eif_se_available")
+            if type(got_eif_avail) is not bool or got_eif_avail is not exp_eif_avail:
+                return False
+            if exp_eif_avail:
+                if not _is_finite_number(got_eif_v) or float(got_eif_v) <= 0.0:
+                    return False
+                if not _pair_close(got_eif_v, auth["eif_se_n"], tol=1e-10):
+                    return False
+            else:
+                if exp_si is not False or got_eif_v is not None:
                     return False
         for ok_b in ("sharp_stratified_ate_bound", "unstratified_manski_ate_bound"):
             if ok_b in auth and auth[ok_b] is not None:
@@ -4291,8 +4433,27 @@ def score_records(
             if int(rec_a["n_q"]) != int(rec_b["n_q"]):
                 return False
         ora_a, ora_b = _rec_dict(rec_a, "oracle"), _rec_dict(rec_b, "oracle")
-        for ok_s in ("ate_pop", "outcome_scale", "eif_se_n", "horizon"):
+        si_a, si_b = ora_a.get("structurally_identified"), ora_b.get("structurally_identified")
+        if type(si_a) is not bool or si_a is not si_b:
+            return False
+        ea_a, ea_b = ora_a.get("eif_se_available"), ora_b.get("eif_se_available")
+        if type(ea_a) is not bool or ea_a is not ea_b:
+            return False
+        for ok_s in ("ate_pop", "outcome_scale", "horizon"):
             if not _pair_close(ora_a.get(ok_s), ora_b.get(ok_s), tol=1e-10):
+                return False
+        if ea_a:
+            eif_a, eif_b = ora_a.get("eif_se_n"), ora_b.get("eif_se_n")
+            if (
+                not _is_finite_number(eif_a)
+                or float(eif_a) <= 0.0
+                or not _is_finite_number(eif_b)
+                or float(eif_b) <= 0.0
+                or not _pair_close(eif_a, eif_b, tol=1e-10)
+            ):
+                return False
+        else:
+            if si_a is not False or ora_a.get("eif_se_n") is not None or ora_b.get("eif_se_n") is not None:
                 return False
         for ok_b in ("sharp_stratified_ate_bound", "unstratified_manski_ate_bound"):
             if ora_a.get(ok_b) is not None and ora_b.get(ok_b) is not None:
@@ -4337,10 +4498,20 @@ def score_records(
         )
     )
 
-    # P1-03: Validate EVERY released candidate prediction's required numbers, flags, and arrays BEFORE accounting!
+    # P1-03 + P0-03: Validate EVERY released candidate prediction's required numbers, flags, arrays, & EIF availability BEFORE accounting!
     nonfinite_metric_issues: dict[str, list[str]] = {}
     for k_c in sorted(cand_all):
-        bad_fields = _validate_released_metrics_finite(cand_all[k_c])
+        exp_lw_kc = expected_meta_by_key[k_c][0] if k_c in expected_meta_by_key else None
+        auth_kc = canon_authority_by_key.get(k_c) or {}
+        bad_fields = _validate_released_metrics_finite(
+            cand_all[k_c],
+            structurally_identified_expected=(
+                bool(exp_lw_kc.structurally_identified) if exp_lw_kc is not None else None
+            ),
+            eif_se_available_expected=(
+                bool(auth_kc["eif_se_available"]) if "eif_se_available" in auth_kc else None
+            ),
+        )
         if bad_fields:
             nonfinite_metric_issues[k_c] = bad_fields
     zero_nonfinite_required_metrics = len(nonfinite_metric_issues) == 0
@@ -4494,7 +4665,9 @@ def score_records(
     )
 
     # P0-03: Strict dual-baseline identity, validation, coherence, config, oracle & canonical float64 anti-aliasing!
-    def _baseline_record_valid(rec: Mapping[str, Any] | None, *, expect_strict_schema: bool) -> bool:
+    def _baseline_record_valid(
+        k_map: str, rec: Mapping[str, Any] | None, *, expect_strict_schema: bool
+    ) -> bool:
         if not isinstance(rec, Mapping) or rec.get("status") != "ok":
             return False
         val_b = _rec_dict(rec, "validation")
@@ -4507,7 +4680,22 @@ def score_records(
             if not isinstance(dig_b, str) or not _HEX64_STRICT_RE.match(dig_b):
                 return False
         if _is_valid_released(rec):
-            if len(_validate_released_metrics_finite(rec)) != 0:
+            exp_lw_kb = expected_meta_by_key[k_map][0] if k_map in expected_meta_by_key else None
+            auth_kb = canon_authority_by_key.get(k_map) or {}
+            if (
+                len(
+                    _validate_released_metrics_finite(
+                        rec,
+                        structurally_identified_expected=(
+                            bool(exp_lw_kb.structurally_identified) if exp_lw_kb is not None else None
+                        ),
+                        eif_se_available_expected=(
+                            bool(auth_kb["eif_se_available"]) if "eif_se_available" in auth_kb else None
+                        ),
+                    )
+                )
+                != 0
+            ):
                 return False
             coh_ok_b, _ = _check_released_hard_coherence(rec)
             return coh_ok_b is True
@@ -4604,7 +4792,10 @@ def score_records(
         and _baseline_overrides_clean(base_meta)
         and v35_cfg_ok
         and all(k in base_all for k in factual_keys)
-        and all(_baseline_record_valid(rec_b, expect_strict_schema=False) for rec_b in base_all.values())
+        and all(
+            _baseline_record_valid(k_b, rec_b, expect_strict_schema=False)
+            for k_b, rec_b in base_all.items()
+        )
         and (
             (not ident_keys)
             or any(k in base_all and _is_valid_released(base_all[k]) for k in ident_keys)
@@ -4634,7 +4825,10 @@ def score_records(
         and _baseline_overrides_clean(r9_meta)
         and r9_cfg_ok
         and all(k in r9_base_all for k in factual_keys)
-        and all(_baseline_record_valid(rec_r9, expect_strict_schema=True) for rec_r9 in r9_base_all.values())
+        and all(
+            _baseline_record_valid(k_r9, rec_r9, expect_strict_schema=True)
+            for k_r9, rec_r9 in r9_base_all.items()
+        )
         and (
             (not ident_keys)
             or any(k in r9_base_all and _is_valid_released(r9_base_all[k]) for k in ident_keys)
@@ -4669,12 +4863,21 @@ def score_records(
             eif_vals: list[float] = []
             errs: list[float] = []
             for k_r, r in krs:
-                eif_raw = _rec_dict(r, "oracle").get("eif_se_n")
-                if not _is_finite_number(eif_raw) or float(eif_raw) <= 0.0:
+                ora_f4 = _rec_dict(r, "oracle")
+                eif_raw = ora_f4.get("eif_se_n")
+                if (
+                    ora_f4.get("structurally_identified") is not True
+                    or ora_f4.get("eif_se_available") is not True
+                    or not _is_finite_number(eif_raw)
+                    or float(eif_raw) <= 0.0
+                ):
                     any_invalid_eif = True
                     break
                 auth_r = canon_authority_by_key.get(k_r)
-                if auth_r and "eif_se_n" in auth_r and not _pair_close(eif_raw, auth_r["eif_se_n"], tol=1e-10):
+                if auth_r and (
+                    auth_r.get("eif_se_available") is False
+                    or ("eif_se_n" in auth_r and not _pair_close(eif_raw, auth_r["eif_se_n"], tol=1e-10))
+                ):
                     any_invalid_eif = True
                     break
                 ate_err_raw = _rec_dict(r, "metrics").get("ate_err")
@@ -6234,12 +6437,24 @@ def score_records(
         )
 
     all_gates_1_to_5_passed = bool(g1_pass and g2_pass and g3_pass and g4_pass and g5_pass)
+    # AUD10-M1E-P2-04: Require Gate 6 to bind BOTH candidate estimator_config_sha256 AND oci_tree_sha1
+    # explicitly before promotion eligibility can ever be granted!
+    gate6_cfg_bound = bool(
+        gate6_authenticated is not None
+        and isinstance(cand_meta.get("estimator_config_sha256"), str)
+        and _HEX64_STRICT_RE.match(str(cand_meta.get("estimator_config_sha256")))
+        and gate6_authenticated.get("estimator_config_sha256") == cand_meta.get("estimator_config_sha256")
+        and isinstance(cand_meta.get("oci_tree_sha1"), str)
+        and _HEX40_STRICT_RE.match(str(cand_meta.get("oci_tree_sha1")))
+        and gate6_authenticated.get("oci_tree_sha1") == cand_meta.get("oci_tree_sha1")
+    )
     gate6_promotion_ready = bool(
         gate6_authenticated is not None
         and gate6_authenticated.get("passed") is True
         and gate6_authenticated.get("roster_verified") is True
         and gate6_authenticated.get("evidence_verified") is True
         and gate6_authenticated.get("promotion_evidence_complete") is True
+        and gate6_cfg_bound
     )
     promotion_eligible = bool(all_gates_1_to_5_passed and gate6_promotion_ready)
 
@@ -6497,18 +6712,19 @@ def compute_dev_scorecard(
     exp_cand_cfg: str | None = None
     exp_cand_commit: str | None = None
     rm_path = cand_dir / "run_meta.json"
-    if rm_path.is_file():
-        rm = json.loads(rm_path.read_text(encoding="utf-8"))
-        if not isinstance(rm, Mapping):
-            raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
-        if isinstance(rm.get("n_errors"), int) and not isinstance(rm.get("n_errors"), bool):
-            exec_n_errors = int(rm["n_errors"])
-        if isinstance(rm.get("estimator_config_sha256"), str) and _HEX64_STRICT_RE.match(
-            rm["estimator_config_sha256"].strip()
-        ):
-            exp_cand_cfg = rm["estimator_config_sha256"].strip()
-        if isinstance(rm.get("commit_sha"), str) and _HEX40_STRICT_RE.match(rm["commit_sha"].strip()):
-            exp_cand_commit = rm["commit_sha"].strip()
+    if not rm_path.is_file():
+        raise ValueError(f"Missing required run_meta.json at {rm_path} for completed score-only directory")
+    rm = json.loads(rm_path.read_text(encoding="utf-8"))
+    if not isinstance(rm, Mapping):
+        raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
+    if isinstance(rm.get("n_errors"), int) and not isinstance(rm.get("n_errors"), bool):
+        exec_n_errors = int(rm["n_errors"])
+    if isinstance(rm.get("estimator_config_sha256"), str) and _HEX64_STRICT_RE.match(
+        rm["estimator_config_sha256"].strip()
+    ):
+        exp_cand_cfg = rm["estimator_config_sha256"].strip()
+    if isinstance(rm.get("commit_sha"), str) and _HEX40_STRICT_RE.match(rm["commit_sha"].strip()):
+        exp_cand_commit = rm["commit_sha"].strip()
     return score_records(
         cand_all,
         base_all,
@@ -7319,6 +7535,10 @@ def _normalize_gate6_report(
             raise ValueError(
                 f"Gate 6 report oci_tree_sha1 mismatch: got {oci_tree_clean!r}, expected {expected_oci_tree_sha1!r}"
             )
+    elif expected_oci_tree_sha1:
+        raise ValueError(
+            "Gate 6 report missing required 'oci_tree_sha1' to bind candidate estimator tree"
+        )
     raw_est_cfg = raw.get("estimator_config_sha256")
     est_cfg_clean: str | None = None
     if raw_est_cfg is not None:
@@ -7330,6 +7550,10 @@ def _normalize_gate6_report(
                 f"Gate 6 report estimator_config_sha256 mismatch: got {est_cfg_clean!r}, "
                 f"expected {expected_estimator_config_sha256!r}"
             )
+    elif expected_estimator_config_sha256:
+        raise ValueError(
+            "Gate 6 report missing required 'estimator_config_sha256' to bind candidate configuration"
+        )
 
     n_total = len(probes_out)
     n_passed = sum(1 for p in probes_out if p["passed"])
