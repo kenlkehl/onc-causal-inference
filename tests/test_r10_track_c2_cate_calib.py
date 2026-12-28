@@ -41,9 +41,11 @@ from scipy.special import expit, logit
 from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
 from oci.swarm_pipeline.arm_calibration import (
     _BIN_EPS,
+    _apply_beta_cal_binary,
     _solve_1d_logit_moment_shift,
     calibrate_arm_predictions,
     fit_binary_outer_oof_shared_calibrator,
+    project_logit_moment_arms,
     stabilize_riesz_fold_refit_ess,
 )
 from oci.swarm_pipeline.schema import FactualStudy
@@ -52,6 +54,7 @@ from oci.swarm_pipeline.unified_v3 import (
     _BlockBundle,
     _eb_bagged_cate_scale_oof,
     _eb_stein_cate_scale,
+    _export_calibrator_from_spec,
     _fit_propensity_models_set,
     _fit_r10_3family_cate_stack,
     _fit_wide_view_balanced_gibbs,
@@ -266,6 +269,18 @@ def test_t3a_3family_stack_eliminates_tree_dilution_and_preserves_exact_invarian
     # Well-calibrated direction without bagging noise stays strictly 1.0!
     g_cal_b, _, _ = _eb_bagged_cate_scale_oof(1.05 * tau_true, W, rc, cate_bag_var_oof=None)
     assert g_cal_b == 1.0
+    # Sweep 3 bounded regime (binary/RMST, alpha_star = 0.7 -> scaled (alpha_star^2) * v_bag):
+    # recovers damped 0.7x direction cleanly while remaining exact Y <-> 1 - Y label-swap invariant!
+    d_bnd_07 = 0.7 * d_noisy_1f
+    v_bag_07 = (0.7 * 0.7) * v_bag_true
+    g_b07, raw_b07, t_b07 = _eb_bagged_cate_scale_oof(
+        d_bnd_07, W, rc, cate_bag_var_oof=v_bag_07, gamma_max=1.85, c_up=2.0, min_gamma_bag=1.08
+    )
+    assert 1.35 <= g_b07 <= 1.85 and t_b07 > 2.0
+    g_b07_ls, raw_b07_ls, t_b07_ls = _eb_bagged_cate_scale_oof(
+        -d_bnd_07, W, -rc, cate_bag_var_oof=v_bag_07, gamma_max=1.85, c_up=2.0, min_gamma_bag=1.08
+    )
+    assert abs(g_b07_ls - g_b07) <= 1e-12 and abs(raw_b07_ls - raw_b07) <= 1e-12 and abs(t_b07_ls - t_b07) <= 1e-12
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +469,59 @@ def test_t3b_binary_logodds_stack_unit_ece_and_exact_invariances() -> None:
     )
     assert spec_ls is not None and abs(diag_ls["beta_deploy"] - diag_s4["beta_deploy"]) <= 1e-8
     assert abs(diag_ls["z_center"] + diag_s4["z_center"]) <= 1e-12
+
+    # Sweep 3: Stage-4 asymmetric 2-slope beta_cal on skewed binary probabilities + exact symmetries!
+    rng_s3 = np.random.default_rng(2028)
+    n_s3 = 900
+    z_s3 = rng_s3.normal(0.0, 1.35, size=n_s3)
+    a_s3 = rng_s3.binomial(1, 0.5, size=n_s3).astype(np.float64)
+    u0_sk = np.clip(expit(-1.0 + 1.15 * z_s3), 1e-4, 1.0 - 1e-4)
+    u1_sk = np.clip(expit(-0.5 + 1.15 * z_s3), 1e-4, 1.0 - 1e-4)
+    p0_sk = _apply_beta_cal_binary(u0_sk, -0.45, 0.65, 1.85)
+    p1_sk = _apply_beta_cal_binary(u1_sk, -0.45, 0.65, 1.85)
+    y_sk = rng_s3.binomial(1, np.where(a_s3 >= 0.5, p1_sk, p0_sk)).astype(np.float64)
+    f_sk = np.arange(n_s3, dtype=np.int64) % 5
+    spec_sk, diag_sk = fit_binary_outer_oof_shared_calibrator(
+        u0_sk, u1_sk, a_s3, y_sk, None, None, f_sk, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.0
+    )
+    assert spec_sk is not None and diag_sk["active"] and diag_sk["family"] == "beta_cal"
+    assert diag_sk["b2_deploy"] > diag_sk["b1_deploy"] + 0.15
+    # Verify ECE improves after centered beta_cal + exact logit-moment projection
+    cal_sk = _export_calibrator_from_spec(spec_sk)
+    psi0_sk, psi1_sk = float(np.mean(p0_sk)), float(np.mean(p1_sk))
+    r0_sk, r1_sk, _ = project_logit_moment_arms(u0_sk, u1_sk, u0_sk, u1_sk, psi0_sk, psi1_sk)
+    q0_sk, q1_sk, _ = project_logit_moment_arms(
+        cal_sk.apply(u0_sk), cal_sk.apply(u1_sk), cal_sk.apply(u0_sk), cal_sk.apply(u1_sk), psi0_sk, psi1_sk
+    )
+    ece_raw_sk = 0.5 * (_ece_10(r0_sk, p0_sk) + _ece_10(r1_sk, p1_sk))
+    ece_cal_sk = 0.5 * (_ece_10(q0_sk, p0_sk) + _ece_10(q1_sk, p1_sk))
+    assert ece_cal_sk < ece_raw_sk, f"Expected Stage-4 beta_cal to cut skewed ECE: {ece_cal_sk:.4f} vs {ece_raw_sk:.4f}"
+    # Exact A <-> 1 - A treatment-swap invariance & Y <-> 1 - Y label-swap equivariance for beta_cal!
+    spec_sk_sw, diag_sk_sw = fit_binary_outer_oof_shared_calibrator(
+        u1_sk, u0_sk, 1.0 - a_s3, y_sk, None, None, f_sk, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.0
+    )
+    assert spec_sk_sw is not None
+    assert abs(diag_sk_sw["b1_deploy"] - diag_sk["b1_deploy"]) <= 1e-8
+    assert abs(diag_sk_sw["b2_deploy"] - diag_sk["b2_deploy"]) <= 1e-8
+    spec_sk_ls, diag_sk_ls = fit_binary_outer_oof_shared_calibrator(
+        1.0 - u0_sk, 1.0 - u1_sk, a_s3, 1.0 - y_sk, None, None, f_sk, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.0
+    )
+    assert spec_sk_ls is not None and spec_sk_ls["kind"] == "beta_cal"
+    assert abs(diag_sk_ls["b1_deploy"] - diag_sk["b2_deploy"]) <= 1e-8
+    assert abs(diag_sk_ls["b2_deploy"] - diag_sk["b1_deploy"]) <= 1e-8
+    cal_sk_ls = _export_calibrator_from_spec(spec_sk_ls)
+    np.testing.assert_allclose(cal_sk_ls.apply(1.0 - u0_sk), 1.0 - cal_sk.apply(u0_sk), atol=1e-8)
+
+    # Guard against kappa_bag over-stretching already over-dispersed 1-fold models (beta_raw < 1.0)
+    p0_od = expit(-0.5 + 0.75 * z_s2)
+    p1_od = expit(0.1 + 0.75 * z_s2)
+    y_od = rng_s2.binomial(1, np.where(a_s2 >= 0.5, p1_od, p0_od)).astype(np.float64)
+    u0_od = expit(-0.5 + 1.05 * z_s2)
+    u1_od = expit(0.1 + 1.05 * z_s2)
+    _, diag_od = fit_binary_outer_oof_shared_calibrator(
+        u0_od, u1_od, a_s2, y_od, None, None, f_s2, alpha_star=0.0, n_outer_folds=5, inner_logit_diff_var=0.25
+    )
+    assert diag_od["beta_deploy"] <= 1.05, f"Over-dispersed 1-fold model must not be inflated: {diag_od}"
 
     # Label-free Riesz fold-refit ESS guard: rescues 3x tail collapse cleanly, no-op on healthy weights!
     e_va_s2 = np.clip(expit(0.5 * z_s2[:200]), 0.10, 0.90)
@@ -681,3 +749,28 @@ def test_t3_rmst_strict_v3_and_horizon_swap_invariance() -> None:
     p_q1 = est.fit_predict(st_q1, seed=0)
     assert float(abs(p_q1.mu0[0] - pred.mu0[0])) == 0.0
     assert float(abs(p_q1.cate[0] - pred.cate[0])) == 0.0
+
+    # Sweep 3: .fit()/.predict() parity for opened RMST (post-gate gamma_bag_deploy) & binary
+    # (Stage-6 logit_moment + bounded gamma_bag_deploy + Stage-4 pre_bin_recal)!
+    est_r_fp = _fast_est("round10_unified")
+    est_r_fp.fit(st, seed=0)
+    pred_r_fp = est_r_fp.predict(st)
+    np.testing.assert_allclose(pred_r_fp.mu0, pred.mu0, atol=1e-6)
+    np.testing.assert_allclose(pred_r_fp.mu1, pred.mu1, atol=1e-6)
+    np.testing.assert_allclose(pred_r_fp.cate, pred.cate, atol=1e-6)
+
+    rng_b = np.random.default_rng(405)
+    Xb = rng_b.normal(size=(260, 6))
+    Ab = (rng_b.uniform(size=260) < expit(0.4 * Xb[:, 0])).astype(np.int8)
+    p0_b = expit(-1.1 + 0.9 * Xb[:, 0] - 0.6 * Xb[:, 1])
+    p1_b = expit(-0.5 + 0.9 * Xb[:, 0] - 0.6 * Xb[:, 1] + 1.3 * Xb[:, 2])
+    Yb = rng_b.binomial(1, np.where(Ab[:220] == 1, p1_b[:220], p0_b[:220])).astype(np.float64)
+    st_b = FactualStudy("r10_c2_bin_fp", "binary", "tabular_only", Ab[:220], Yb, 40, Xb[:220], Xb[220:])
+    est_b1 = _fast_est("round10_unified")
+    pred_b1 = est_b1.fit_predict(st_b, seed=0)
+    est_b2 = _fast_est("round10_unified")
+    est_b2.fit(st_b, seed=0)
+    pred_b2 = est_b2.predict(st_b)
+    np.testing.assert_allclose(pred_b2.mu0, pred_b1.mu0, atol=1e-6)
+    np.testing.assert_allclose(pred_b2.mu1, pred_b1.mu1, atol=1e-6)
+    np.testing.assert_allclose(pred_b2.cate, pred_b1.cate, atol=1e-6)
