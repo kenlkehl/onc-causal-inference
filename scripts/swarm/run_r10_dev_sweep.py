@@ -47,6 +47,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 import datetime as dt
+import functools
 import hashlib
 import inspect
 import json
@@ -70,8 +71,12 @@ if str(REPO_ROOT) not in sys.path:
 from oci.swarm_pipeline.schema import FactualStudy
 
 FROZEN_R9_BASELINE_COMMIT = "5a8fd5769d97db9aac069d4461b56c88ae3bd84b"
-# P0-03: Immutable set of cryptographically anchored Round-9 baseline execution commits.
-# Unanchored caller-supplied commit overrides are ALWAYS rejected fail-closed!
+# P0-03: Cryptographic git tree SHA-1 of `oci/` at archival Round-9 commit `5a8fd576` (`git rev-parse 5a8fd576:oci`).
+FROZEN_R9_OCI_TREE_SHA1 = "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387"
+FROZEN_V35_OCI_TREE_SHA1 = FROZEN_R9_OCI_TREE_SHA1
+# P0-03: Pinned at M3 candidate freeze (remains non-40-hex placeholder until M3 freeze lock).
+FROZEN_CANDIDATE_FREEZE_COMMIT = "PENDING_M3_FREEZE_COMMIT"
+# P0-03: Immutable set of cryptographically anchored Round-9 baseline archival commits.
 FROZEN_R9_ANCHORED_EXECUTION_COMMITS: frozenset[str] = frozenset(
     {FROZEN_R9_BASELINE_COMMIT}
 )
@@ -86,9 +91,28 @@ FROZEN_R9_DEFAULT_CONFIG_SHA256 = (
 _BASELINE_RUNTIME_ONLY_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {"n_fold_jobs", "neural_device", "verbose"}
 )
+_STRICT_SCHEMA_VARIANTS: frozenset[str] = frozenset({"round9_unified", "round10_unified"})
+ALLOWED_S1_ABSTENTION_REASONS: frozenset[str] = frozenset(
+    {
+        "min_arm_lt_2",
+        "insufficient_arm_support_for_cv",
+        "insufficient_sample_size",
+        "hostile_data_shape_infeasible",
+        "collapsed_ess_infeasible",
+        "treatment_positivity_violation",
+        "insufficient_followup_support",
+        "insufficient_conditional_followup_support",
+        "rmst_followup_wall",
+        "nonfinite_outcome_or_treatment",
+        "missing_rmst_survival_fields",
+        "invalid_rmst_horizon",
+    }
+)
 _EXPECTED_DEFAULT_SEED: int = 0
 _HEX40_STRICT_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 _HEX64_STRICT_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_GIT_OCI_TREE_CACHE: dict[str, str] = {}
+_EXPECTED_STUDY_DIGEST_CACHE: dict[tuple[str, str, int, str], tuple[str, str | None]] = {}
 
 SUPPORTED_VARIANTS: tuple[str, ...] = (
     "v35_base",
@@ -281,6 +305,96 @@ def _git_head_sha() -> str:
         return out or "unknown"
     except Exception:
         return "unknown"
+
+
+def _git_oci_tree_sha1(ref: str = "HEAD") -> str:
+    """Resolve the exact 40-hex git tree SHA-1 for `<ref>:oci` (fail-closed `'unknown'` on error)."""
+    ref_s = str(ref or "").strip()
+    if not ref_s:
+        return "unknown"
+    if ref_s != "HEAD" and ref_s in _GIT_OCI_TREE_CACHE:
+        return _GIT_OCI_TREE_CACHE[ref_s]
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{ref_s}:oci"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        res = out if _HEX40_STRICT_RE.match(out) else "unknown"
+    except Exception:
+        res = "unknown"
+    if ref_s != "HEAD":
+        _GIT_OCI_TREE_CACHE[ref_s] = res
+    return res
+
+
+def _authenticate_baseline_execution_identity(
+    commit_sha: str | None,
+    declared_oci_tree_sha1: str | None,
+    *,
+    role: str,
+    expected_commit_sha: str | None = None,
+    expected_frozen_candidate_commit_sha: str | None = None,
+    expected_baseline_oci_tree_sha1: str | None = None,
+) -> tuple[bool, str]:
+    """P0-03: Independently authenticate execution HEAD vs implementation `oci/` tree identity.
+
+    Separates:
+      1. Execution HEAD (`commit_sha`) under which the baseline ran,
+      2. Archival baseline `oci/` tree (`FROZEN_R9_OCI_TREE_SHA1` = `5a8fd576:oci`), and
+      3. Optional pinned candidate-freeze `oci/` tree (`FROZEN_CANDIDATE_FREEZE_COMMIT`, once pinned).
+    Accepts any clean git commit whose `<commit>:oci` tree matches the authenticated target tree
+    (so M1 archival/dev runs with byte-identical `oci/` pass cleanly while arbitrary/unanchored
+    commits or modified-`oci/` commits ALWAYS fail closed!).
+    """
+    if not isinstance(commit_sha, str) or not _HEX40_STRICT_RE.match(commit_sha.strip()):
+        return False, f"{role}_invalid_commit_sha"
+    c_sha = commit_sha.strip()
+    if not isinstance(declared_oci_tree_sha1, str) or not _HEX40_STRICT_RE.match(
+        declared_oci_tree_sha1.strip()
+    ):
+        return False, f"{role}_missing_or_invalid_oci_tree_sha1"
+    decl_tree = declared_oci_tree_sha1.strip()
+
+    if expected_commit_sha is not None:
+        exp_c = str(expected_commit_sha).strip()
+        if not _HEX40_STRICT_RE.match(exp_c) or c_sha != exp_c:
+            return False, f"{role}_commit_sha_mismatch"
+
+    archival_tree = FROZEN_V35_OCI_TREE_SHA1 if role == "v35_base" else FROZEN_R9_OCI_TREE_SHA1
+    allowed_tree = archival_tree
+    if expected_frozen_candidate_commit_sha is not None:
+        f_sha = str(expected_frozen_candidate_commit_sha).strip()
+        if not _HEX40_STRICT_RE.match(f_sha):
+            return False, f"{role}_invalid_expected_frozen_candidate_commit"
+        f_tree = _git_oci_tree_sha1(f_sha)
+        if not _HEX40_STRICT_RE.match(f_tree):
+            return False, f"{role}_unresolvable_expected_frozen_candidate_commit"
+        pinned_cand_ok = bool(
+            _HEX40_STRICT_RE.match(FROZEN_CANDIDATE_FREEZE_COMMIT)
+            and f_sha == FROZEN_CANDIDATE_FREEZE_COMMIT
+        )
+        if f_tree != archival_tree and not pinned_cand_ok:
+            return False, f"{role}_unanchored_frozen_candidate_commit"
+        if expected_baseline_oci_tree_sha1 is not None:
+            exp_t = str(expected_baseline_oci_tree_sha1).strip()
+            if exp_t != f_tree:
+                return False, f"{role}_expected_baseline_oci_tree_mismatch"
+        allowed_tree = f_tree
+    elif expected_baseline_oci_tree_sha1 is not None:
+        exp_t = str(expected_baseline_oci_tree_sha1).strip()
+        if exp_t != archival_tree:
+            return False, f"{role}_unanchored_baseline_oci_tree_override"
+
+    resolved_tree = _git_oci_tree_sha1(c_sha)
+    if not _HEX40_STRICT_RE.match(resolved_tree):
+        return False, f"{role}_commit_not_authenticated_in_git"
+    if decl_tree != resolved_tree:
+        return False, f"{role}_declared_oci_tree_mismatch"
+    if resolved_tree != allowed_tree:
+        return False, f"{role}_oci_tree_not_anchored"
+    return True, "ok"
 
 
 def _utc_now_iso() -> str:
@@ -522,8 +636,10 @@ def _evaluate_capture_shift_batch_independence(
 
 def _verify_capture_shift_batch_indep_record(
     rec: Mapping[str, Any],
+    *,
+    expected_prefix_study_input_digest: str | None = None,
 ) -> tuple[bool, float | None, str]:
-    """P1-06: Independently recompute exact 0.0 shared-row batch independence from persisted arrays."""
+    """P1-06: Independently recompute exact 0.0 shared-row batch independence & authenticate prefix input."""
     if not _is_valid_released(rec):
         return False, None, "record_not_valid_released"
     cap_bi = rec.get("capture_shift_batch_indep")
@@ -565,7 +681,8 @@ def _verify_capture_shift_batch_indep_record(
         or not all(type(x) is bool for x in mask_p_raw)
     ):
         return False, None, "non_boolean_capture_mask"
-    # P1-06: Require BOTH full and prefix study input digests to be valid 64-hex, bound, and distinct!
+    # P1-06: Require BOTH full and prefix study input digests to be valid 64-hex, bound, distinct,
+    # AND authenticated against the independently expected prefix study digest!
     f_dig = rec.get("study_input_digest")
     cap_f_dig = cap_bi.get("full_study_input_digest")
     p_dig = cap_bi.get("prefix_study_input_digest")
@@ -579,6 +696,12 @@ def _verify_capture_shift_batch_indep_record(
         return False, None, "invalid_prefix_study_input_digest"
     if p_dig == f_dig:
         return False, None, "identical_prefix_and_full_study_digest"
+    if not isinstance(expected_prefix_study_input_digest, str) or not _HEX64_STRICT_RE.match(
+        expected_prefix_study_input_digest
+    ):
+        return False, None, "unauthenticated_expected_prefix_study_digest"
+    if p_dig != expected_prefix_study_input_digest:
+        return False, None, "prefix_study_input_digest_mismatch"
     # P1-06: Require strict finite numeric elements (no bool/string coercion) in all paired arrays!
     for seq_name, seq_val in (
         ("mu0_pred", mu0_f_raw),
@@ -651,8 +774,10 @@ def _compute_checkpoint_config_sha256(
     study_input_digest: str,
     manifest_sha256: str = "",
     estimator_config_sha256: str = "",
+    oci_tree_sha1: str = "",
+    prefix_study_input_digest: str = "",
 ) -> str:
-    """P1-08: Canonical SHA-256 binding full job identity, suite, manifest, config & overrides."""
+    """P1-08 + P1-06: Canonical SHA-256 binding full job identity, suite, manifest, oci tree, config & inputs."""
     payload: dict[str, Any] = {
         "suite": str(suite),
         "variant": str(variant),
@@ -669,6 +794,10 @@ def _compute_checkpoint_config_sha256(
         payload["manifest_sha256"] = str(manifest_sha256)
     if estimator_config_sha256:
         payload["estimator_config_sha256"] = str(estimator_config_sha256)
+    if oci_tree_sha1:
+        payload["oci_tree_sha1"] = str(oci_tree_sha1)
+    if prefix_study_input_digest:
+        payload["prefix_study_input_digest"] = str(prefix_study_input_digest)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -738,26 +867,12 @@ def fractional_decile_ece(pred: np.ndarray, true: np.ndarray, n_bins: int = 10) 
     return float(ece_sum / float(n_bins))
 
 
-def binary_logit_calibration(
-    mu_hat: np.ndarray, mu_star: np.ndarray
-) -> dict[str, Any]:
-    """Ridge-stabilized quasi-binomial calibration slope & CITL with exact zero-range guard."""
-    raw_hat = np.asarray(mu_hat, dtype=np.float64).reshape(-1)
-    raw_star = np.asarray(mu_star, dtype=np.float64).reshape(-1)
-    if (
-        raw_hat.size == 0
-        or raw_hat.size != raw_star.size
-        or not (np.all(np.isfinite(raw_hat)) and np.all(np.isfinite(raw_star)))
-    ):
-        return {
-            "slope": float("nan"),
-            "intercept": float("nan"),
-            "citl": float("nan"),
-            "degenerate": True,
-            "std_eta": float("nan"),
-            "ptp_hat": float("nan"),
-        }
-
+@functools.lru_cache(maxsize=4096)
+def _binary_logit_calibration_cached(
+    hat_bytes: bytes, star_bytes: bytes
+) -> tuple[float, float, float, bool, float, float]:
+    raw_hat = np.frombuffer(hat_bytes, dtype=np.float64)
+    raw_star = np.frombuffer(star_bytes, dtype=np.float64)
     ptp_hat = float(np.ptp(raw_hat))
     p = np.clip(raw_hat, 1e-4, 1.0 - 1e-4)
     y = np.clip(raw_star, 1e-6, 1.0 - 1e-6)
@@ -769,14 +884,7 @@ def binary_logit_calibration(
 
     const_degen = bool((ptp_hat == 0.0 or ptp_eta == 0.0 or std_eta <= 1e-6) and std_y > 0.02)
     if const_degen:
-        return {
-            "slope": float("nan"),
-            "intercept": float("nan"),
-            "citl": float("nan"),
-            "degenerate": True,
-            "std_eta": std_eta,
-            "ptp_hat": ptp_hat,
-        }
+        return (float("nan"), float("nan"), float("nan"), True, std_eta, ptp_hat)
 
     def _obj_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
         a, b = float(theta[0]), float(theta[1])
@@ -924,6 +1032,31 @@ def binary_logit_calibration(
     slope = float(th[1]) if (kkt_ok and not const_degen) else float("nan")
     intercept = float(th[0]) if (kkt_ok and not const_degen) else float("nan")
     citl = float(th_c[0]) if citl_ok else float("nan")
+    return (slope, intercept, citl, degenerate, std_eta, ptp_hat)
+
+
+def binary_logit_calibration(
+    mu_hat: np.ndarray, mu_star: np.ndarray
+) -> dict[str, Any]:
+    """Ridge-stabilized quasi-binomial calibration slope & CITL with exact zero-range guard."""
+    raw_hat = np.ascontiguousarray(np.asarray(mu_hat, dtype=np.float64).reshape(-1))
+    raw_star = np.ascontiguousarray(np.asarray(mu_star, dtype=np.float64).reshape(-1))
+    if (
+        raw_hat.size == 0
+        or raw_hat.size != raw_star.size
+        or not (np.all(np.isfinite(raw_hat)) and np.all(np.isfinite(raw_star)))
+    ):
+        return {
+            "slope": float("nan"),
+            "intercept": float("nan"),
+            "citl": float("nan"),
+            "degenerate": True,
+            "std_eta": float("nan"),
+            "ptp_hat": float("nan"),
+        }
+    slope, intercept, citl, degenerate, std_eta, ptp_hat = _binary_logit_calibration_cached(
+        raw_hat.tobytes(), raw_star.tobytes()
+    )
     return {
         "slope": slope,
         "intercept": intercept,
@@ -1842,9 +1975,22 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
     seed_val = int(task.get("seed", _EXPECTED_DEFAULT_SEED))
     suite_val = str(task.get("suite", "adv_r10_dev"))
     manifest_sha_val = str(task.get("manifest_sha256") or "")
+    oci_tree_val = str(task.get("oci_tree_sha1") or _git_oci_tree_sha1(commit_sha))
     overrides_norm = _json_safe(dict(overrides))
     est_for_cfg = _build_estimator(variant, overrides)
     est_cfg_sha = _compute_estimator_config_sha256(est_for_cfg, variant)
+    needs_cap_pref = bool(
+        variant == "round10_unified"
+        and law.has_unseen_capture_shift
+        and control_kind == "factual"
+        and study.n_q >= 2
+    )
+    study_pref: FactualStudy | None = None
+    pref_dig_val = ""
+    if needs_cap_pref:
+        k_pref_pre = max(1, int(study.n_q) // 2)
+        study_pref = _slice_study_query_prefix(study, k_pref_pre)
+        pref_dig_val = study_pref.input_digest()
     cfg_sha = _compute_checkpoint_config_sha256(
         suite=suite_val,
         variant=variant,
@@ -1857,6 +2003,7 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
         study_input_digest=study_digest,
         manifest_sha256=manifest_sha_val,
         estimator_config_sha256=est_cfg_sha,
+        oci_tree_sha1=oci_tree_val,
     )
 
     if not force and ckpt_path.exists():
@@ -1876,14 +2023,18 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
                 and type(existing.get("seed")) is int
                 and existing.get("seed") == seed_val
                 and existing.get("commit_sha") == commit_sha
+                and existing.get("oci_tree_sha1") == oci_tree_val
                 and existing.get("study_input_digest") == study_digest
                 and existing.get("overrides") == overrides_norm
                 and existing.get("estimator_config_sha256") == est_cfg_sha
                 and ((not manifest_sha_val) or existing.get("manifest_sha256") == manifest_sha_val)
                 and existing.get("checkpoint_config_sha256") == cfg_sha
                 and (
-                    (not (law.has_unseen_capture_shift and control_kind == "factual" and study.n_q >= 2))
-                    or isinstance(existing.get("capture_shift_batch_indep"), Mapping)
+                    (not needs_cap_pref)
+                    or (
+                        isinstance(existing.get("capture_shift_batch_indep"), Mapping)
+                        and existing["capture_shift_batch_indep"].get("prefix_study_input_digest") == pref_dig_val
+                    )
                 )
             ):
                 return {
@@ -1918,19 +2069,19 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
         record["seed"] = seed_val
         record["overrides"] = overrides_norm
         record["estimator_config_sha256"] = est_cfg_sha
+        record["oci_tree_sha1"] = oci_tree_val
         if manifest_sha_val:
             record["manifest_sha256"] = manifest_sha_val
         record["checkpoint_config_sha256"] = cfg_sha
-        if law.has_unseen_capture_shift and control_kind == "factual" and study.n_q >= 2:
+        if needs_cap_pref and study_pref is not None:
             k_pref = max(1, int(study.n_q) // 2)
-            study_pref = _slice_study_query_prefix(study, k_pref)
             pred_pref = est.fit_predict(study_pref, seed=seed_val)
             record["capture_shift_batch_indep"] = _evaluate_capture_shift_batch_independence(
                 pred,
                 pred_pref,
                 k_prefix=k_pref,
                 full_study_input_digest=study_digest,
-                prefix_study_input_digest=study_pref.input_digest(),
+                prefix_study_input_digest=pref_dig_val,
             )
         _atomic_write_json(ckpt_path, record)
         return {
@@ -1950,6 +2101,7 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
             "seed": seed_val,
             "overrides": overrides_norm,
             "estimator_config_sha256": est_cfg_sha,
+            "oci_tree_sha1": oci_tree_val,
             **({"manifest_sha256": manifest_sha_val} if manifest_sha_val else {}),
             "checkpoint_config_sha256": cfg_sha,
             "status": "error",
@@ -2025,20 +2177,50 @@ def _worker_run_job(task: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _verify_record_checkpoint_config_sha256(rec: Mapping[str, Any], label: str = "record") -> None:
-    """P1-08: When checkpoint_config_sha256 is present, rebuild it canonically and reject any drift."""
-    if "checkpoint_config_sha256" not in rec or rec.get("checkpoint_config_sha256") is None:
-        return
+def _verify_record_checkpoint_config_sha256(
+    rec: Mapping[str, Any],
+    label: str = "record",
+    *,
+    require_present: bool = True,
+) -> None:
+    """P1-08: Require and canonically rebuild checkpoint_config_sha256, rejecting omission or drift."""
     got_sha = rec.get("checkpoint_config_sha256")
+    if got_sha is None:
+        if require_present:
+            raise ValueError(f"Missing required checkpoint_config_sha256 on {label}")
+        return
     if not isinstance(got_sha, str) or not _HEX64_STRICT_RE.match(got_sha):
         raise ValueError(f"Invalid checkpoint_config_sha256 on {label}: {got_sha!r}")
-    for req_k in ("suite", "variant", "law_id", "draw_idx", "control_kind", "seed", "commit_sha", "study_input_digest", "overrides"):
+    for req_k in (
+        "suite",
+        "variant",
+        "law_id",
+        "draw_idx",
+        "control_kind",
+        "seed",
+        "commit_sha",
+        "oci_tree_sha1",
+        "study_input_digest",
+        "manifest_sha256",
+        "estimator_config_sha256",
+        "overrides",
+    ):
         if req_k not in rec or rec[req_k] is None:
             raise ValueError(f"Incomplete checkpoint metadata ({req_k!r} missing) on {label}")
     if type(rec["draw_idx"]) is not int or type(rec["seed"]) is not int:
         raise ValueError(f"Non-integer draw_idx/seed on {label}")
     if not isinstance(rec["overrides"], Mapping):
         raise ValueError(f"Non-mapping overrides on {label}")
+    if not isinstance(rec["oci_tree_sha1"], str) or not _HEX40_STRICT_RE.match(rec["oci_tree_sha1"]):
+        raise ValueError(f"Invalid oci_tree_sha1 on {label}: {rec['oci_tree_sha1']!r}")
+    if not isinstance(rec["manifest_sha256"], str) or not _HEX64_STRICT_RE.match(rec["manifest_sha256"]):
+        raise ValueError(f"Invalid manifest_sha256 on {label}: {rec['manifest_sha256']!r}")
+    if not isinstance(rec["estimator_config_sha256"], str) or not _HEX64_STRICT_RE.match(
+        rec["estimator_config_sha256"]
+    ):
+        raise ValueError(f"Invalid estimator_config_sha256 on {label}: {rec['estimator_config_sha256']!r}")
+    if not isinstance(rec["study_input_digest"], str) or not _HEX64_STRICT_RE.match(rec["study_input_digest"]):
+        raise ValueError(f"Invalid study_input_digest on {label}: {rec['study_input_digest']!r}")
     rebuilt = _compute_checkpoint_config_sha256(
         suite=str(rec["suite"]),
         variant=str(rec["variant"]),
@@ -2049,13 +2231,62 @@ def _verify_record_checkpoint_config_sha256(rec: Mapping[str, Any], label: str =
         seed=int(rec["seed"]),
         commit_sha=str(rec["commit_sha"]),
         study_input_digest=str(rec["study_input_digest"]),
-        manifest_sha256=str(rec.get("manifest_sha256") or ""),
-        estimator_config_sha256=str(rec.get("estimator_config_sha256") or ""),
+        manifest_sha256=str(rec["manifest_sha256"]),
+        estimator_config_sha256=str(rec["estimator_config_sha256"]),
+        oci_tree_sha1=str(rec["oci_tree_sha1"]),
     )
     if rebuilt != got_sha:
         raise ValueError(
             f"checkpoint_config_sha256 mismatch on {label}: stored={got_sha!r} vs rebuilt={rebuilt!r}"
         )
+
+
+def _verify_jobs_sha256_manifest(
+    sweep_dir: Path,
+    records: Mapping[str, Mapping[str, Any]],
+    file_hashes: Mapping[str, str],
+) -> None:
+    """P1-08: Authenticate jobs directory against jobs_sha256_manifest.json whenever present."""
+    man_path = sweep_dir / "jobs_sha256_manifest.json"
+    if not man_path.is_file():
+        return
+    doc = json.loads(man_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, Mapping) or doc.get("schema_version") != "r10_dev_jobs_sha256_manifest_v1":
+        raise ValueError(f"Malformed jobs_sha256_manifest.json at {man_path}")
+    files_map = doc.get("files")
+    if not isinstance(files_map, Mapping) or doc.get("n_jobs") != len(files_map):
+        raise ValueError(f"Invalid files map in {man_path}")
+    disk_by_name = {f"{jk}.json": h for jk, h in file_hashes.items()}
+    if set(files_map.keys()) != set(disk_by_name.keys()):
+        raise ValueError(
+            f"jobs_sha256_manifest.json inventory mismatch at {sweep_dir}: "
+            f"missing={sorted(set(files_map.keys()) - set(disk_by_name.keys()))[:4]}, "
+            f"extra={sorted(set(disk_by_name.keys()) - set(files_map.keys()))[:4]}"
+        )
+    agg = hashlib.sha256()
+    for fname in sorted(files_map.keys()):
+        if files_map[fname] != disk_by_name[fname]:
+            raise ValueError(f"Job file SHA-256 tamper detected against {man_path} for {fname!r}")
+        agg.update(f"{fname}:{disk_by_name[fname]}\n".encode("utf-8"))
+    if doc.get("aggregate_sha256") != agg.hexdigest():
+        raise ValueError(f"jobs_sha256_manifest.json aggregate_sha256 mismatch at {man_path}")
+    jobs_map = doc.get("jobs")
+    if jobs_map is not None:
+        if not isinstance(jobs_map, Mapping) or set(jobs_map.keys()) != set(records.keys()):
+            raise ValueError(f"jobs_sha256_manifest.json jobs-metadata inventory mismatch at {man_path}")
+        for jk, entry in jobs_map.items():
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"Malformed entry {jk!r} in {man_path}")
+            if entry.get("sha256") != file_hashes.get(jk):
+                raise ValueError(f"Job file SHA-256 tamper detected against {man_path} for {jk!r}")
+            rec = records[jk]
+            for fk in ("status", "variant", "commit_sha", "oci_tree_sha1", "study_input_digest", "checkpoint_config_sha256"):
+                if entry.get(fk) != rec.get(fk):
+                    raise ValueError(f"Job field {fk!r} disagrees with {man_path} for {jk!r}")
+            cap_bi = rec.get("capture_shift_batch_indep")
+            got_pref = cap_bi.get("prefix_study_input_digest") if isinstance(cap_bi, Mapping) else None
+            if entry.get("prefix_study_input_digest") != got_pref:
+                raise ValueError(f"Job prefix_study_input_digest disagrees with {man_path} for {jk!r}")
 
 
 def _load_jobs(sweep_dir: Path) -> dict[str, dict[str, Any]]:
@@ -2064,10 +2295,12 @@ def _load_jobs(sweep_dir: Path) -> dict[str, dict[str, Any]]:
     if not jobs_dir.exists():
         return records
     file_stems: dict[str, str] = {}
+    file_hashes: dict[str, str] = {}
     for p in sorted(jobs_dir.glob("*.json")):
         if p.name.startswith("."):
             continue
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        raw_b = p.read_bytes()
+        rec = json.loads(raw_b.decode("utf-8"))
         if not isinstance(rec, Mapping):
             raise ValueError(f"Malformed job JSON {p}: expected object")
         jk_raw = rec.get("job_key")
@@ -2078,22 +2311,19 @@ def _load_jobs(sweep_dir: Path) -> dict[str, dict[str, Any]]:
             raise ValueError(f"Duplicate job_key {jk!r} found under {jobs_dir}")
         records[jk] = dict(rec)
         file_stems[jk] = p.stem
+        file_hashes[jk] = hashlib.sha256(raw_b).hexdigest()
 
-    # P1-08: Verify canonical key, filename binding, config digest, and directory homogeneity!
+    _verify_jobs_sha256_manifest(sweep_dir, records, file_hashes)
+
+    # P1-08: Verify canonical key, filename binding, mandatory config digest, and directory homogeneity!
     commits: set[str] = set()
+    oci_trees: set[str] = set()
     variants: set[str] = set()
     suites: set[str] = set()
     seeds: set[int] = set()
     manifests: set[str] = set()
     est_cfgs: set[str] = set()
     overrides_json: set[str] = set()
-    n_with_overrides = 0
-    n_with_suite = 0
-    n_with_seed = 0
-    n_with_manifest = 0
-    n_with_est_cfg = 0
-    n_with_ckpt_sha = 0
-    n_ok_records = 0
 
     for jk, rec in records.items():
         if all(k in rec and rec[k] is not None for k in ("law_id", "draw_idx", "control_kind")):
@@ -2104,55 +2334,39 @@ def _load_jobs(sweep_dir: Path) -> dict[str, dict[str, Any]]:
                 raise ValueError(f"Embedded job_key mismatch: job_key={jk!r} != canonical={canon_jk!r}")
             if file_stems[jk] != jk:
                 raise ValueError(f"Job filename stem {file_stems[jk]!r} != embedded job_key {jk!r}")
-        _verify_record_checkpoint_config_sha256(rec, label=f"{jobs_dir}/{jk}")
         if rec.get("commit_sha") is not None:
             commits.add(str(rec.get("commit_sha") or "").strip())
         if rec.get("variant") is not None:
             variants.add(str(rec.get("variant") or "").strip())
         if rec.get("status") == "ok":
-            n_ok_records += 1
-            if "suite" in rec and rec["suite"] is not None:
-                n_with_suite += 1
-                suites.add(str(rec["suite"]))
-            if "seed" in rec and rec["seed"] is not None:
-                if type(rec["seed"]) is not int:
-                    raise ValueError(f"Job {jk!r} has non-integer seed={rec['seed']!r}")
-                n_with_seed += 1
-                seeds.add(int(rec["seed"]))
-            if "manifest_sha256" in rec and rec["manifest_sha256"] is not None:
-                n_with_manifest += 1
-                manifests.add(str(rec["manifest_sha256"]))
-            if "estimator_config_sha256" in rec and rec["estimator_config_sha256"] is not None:
-                n_with_est_cfg += 1
-                est_cfgs.add(str(rec["estimator_config_sha256"]))
-            if "overrides" in rec and rec["overrides"] is not None:
-                if not isinstance(rec["overrides"], Mapping):
-                    raise ValueError(f"Job {jk!r} has non-mapping overrides")
-                n_with_overrides += 1
-                overrides_json.add(
-                    json.dumps(_json_safe(rec["overrides"]), sort_keys=True, separators=(",", ":"))
-                )
-            if "checkpoint_config_sha256" in rec and rec["checkpoint_config_sha256"] is not None:
-                n_with_ckpt_sha += 1
+            _verify_record_checkpoint_config_sha256(rec, label=f"{jobs_dir}/{jk}", require_present=True)
+            suites.add(str(rec["suite"]))
+            seeds.add(int(rec["seed"]))
+            manifests.add(str(rec["manifest_sha256"]))
+            est_cfgs.add(str(rec["estimator_config_sha256"]))
+            oci_trees.add(str(rec["oci_tree_sha1"]))
+            overrides_json.add(
+                json.dumps(_json_safe(rec["overrides"]), sort_keys=True, separators=(",", ":"))
+            )
+        else:
+            _verify_record_checkpoint_config_sha256(rec, label=f"{jobs_dir}/{jk}", require_present=False)
 
     if len(commits) > 1:
         raise ValueError(f"Mixed commit_sha in {jobs_dir}: {sorted(commits)}")
+    if len(oci_trees) > 1:
+        raise ValueError(f"Mixed oci_tree_sha1 in {jobs_dir}: {sorted(oci_trees)}")
     if len(variants) > 1:
         raise ValueError(f"Mixed variant in {jobs_dir}: {sorted(variants)}")
-    if len(suites) > 1 or (0 < n_with_suite < n_ok_records):
-        raise ValueError(f"Mixed or incomplete suite metadata in {jobs_dir}: {sorted(suites)}")
-    if len(seeds) > 1 or (0 < n_with_seed < n_ok_records):
-        raise ValueError(f"Mixed or incomplete seed metadata in {jobs_dir}: {sorted(seeds)}")
-    if len(manifests) > 1 or (0 < n_with_manifest < n_ok_records):
-        raise ValueError(f"Mixed or incomplete manifest_sha256 in {jobs_dir}")
-    if len(est_cfgs) > 1 or (0 < n_with_est_cfg < n_ok_records):
-        raise ValueError(f"Mixed or incomplete estimator_config_sha256 in {jobs_dir}")
+    if len(suites) > 1:
+        raise ValueError(f"Mixed suite metadata in {jobs_dir}: {sorted(suites)}")
+    if len(seeds) > 1:
+        raise ValueError(f"Mixed seed metadata in {jobs_dir}: {sorted(seeds)}")
+    if len(manifests) > 1:
+        raise ValueError(f"Mixed manifest_sha256 in {jobs_dir}")
+    if len(est_cfgs) > 1:
+        raise ValueError(f"Mixed estimator_config_sha256 in {jobs_dir}")
     if len(overrides_json) > 1:
         raise ValueError(f"Mixed estimator overrides in {jobs_dir}: {sorted(overrides_json)}")
-    if 0 < n_with_overrides < n_ok_records:
-        raise ValueError(f"Incomplete estimator overrides metadata in {jobs_dir}")
-    if 0 < n_with_ckpt_sha < n_ok_records:
-        raise ValueError(f"Incomplete checkpoint_config_sha256 metadata in {jobs_dir}")
     return records
 
 
@@ -2176,20 +2390,132 @@ def _validate_finite_numeric_seq(val: Any) -> tuple[bool, int]:
     return True, len(seq)
 
 
+def _validate_strict_bool_mask(val: Any, expected_len: int | None) -> list[bool] | None:
+    """P1-05: Require a non-empty strict Python-bool list/tuple matching expected_len exactly."""
+    if not isinstance(val, (list, tuple)):
+        return None
+    if not val or not all(type(x) is bool for x in val):
+        return None
+    if expected_len is not None and len(val) != int(expected_len):
+        return None
+    return list(val)
+
+
+def _is_inf_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+        return False
+    return bool(math.isinf(float(val)))
+
+
+def _recomputed_released_ci_covers(rec: Mapping[str, Any]) -> bool | None:
+    """P1-05: Independently recompute released-ATE CI coverage from finite endpoints & oracle ate_pop."""
+    if not _is_valid_released(rec):
+        return None
+    met = _rec_dict(rec, "metrics")
+    ora = _rec_dict(rec, "oracle")
+    lo = met.get("ate_ci_low")
+    hi = met.get("ate_ci_high")
+    ate_pop = ora.get("ate_pop")
+    if not (_is_finite_number(lo) and _is_finite_number(hi) and _is_finite_number(ate_pop)):
+        return None
+    lo_f, hi_f, ap_f = float(lo), float(hi), float(ate_pop)
+    if lo_f > hi_f:
+        return None
+    return bool(lo_f <= ap_f <= hi_f)
+
+
 def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
-    """P1-03: Exhaustively validate all applicable release numbers, arrays, flags, and outcome type."""
+    """P1-03 + P1-04 + P1-05 + P0-03: Exhaustively validate release numbers, decision fields,
+    strict schema flags, arrays, verified degeneracy, & independently recomputed derived metrics."""
     if not _is_valid_released(rec):
         return []
     met = _rec_dict(rec, "metrics")
     val = _rec_dict(rec, "validation")
+    dec = _rec_dict(rec, "decision")
+    ora = _rec_dict(rec, "oracle")
     arrs = _rec_dict(rec, "arrays")
+    diag = _rec_dict(rec, "diagnostics")
     ot = rec.get("outcome_type")
+    variant = rec.get("variant")
+    state = val.get("state")
     bad: list[str] = []
     if ot not in ("binary", "continuous", "rmst"):
         bad.append("outcome_type")
         return bad
 
-    # Required core numeric release metrics
+    # P0-03 + P1-04: Strict schema validation evidence for round9_unified & round10_unified
+    is_strict_var = variant in _STRICT_SCHEMA_VARIANTS
+    has_strict_schema = val.get("has_strict_schema")
+    if is_strict_var:
+        if has_strict_schema is not True:
+            bad.append("validation.has_strict_schema")
+        if val.get("full_arg_validated") is not True:
+            bad.append("validation.full_arg_validated")
+        if val.get("strict_digest_ok") is not True:
+            bad.append("validation.strict_digest_ok")
+        dig_v = val.get("digest_sha256")
+        if not isinstance(dig_v, str) or not _HEX64_STRICT_RE.match(dig_v):
+            bad.append("validation.digest_sha256")
+    elif has_strict_schema is True:
+        if val.get("full_arg_validated") is False:
+            bad.append("validation.full_arg_validated")
+        if val.get("strict_digest_ok") is False:
+            bad.append("validation.strict_digest_ok")
+
+    # P1-03 + P1-04: Exhaustive decision payload validation on EVERY released record!
+    if dec.get("abstained") is not False:
+        bad.append("decision.abstained")
+    if dec.get("point_estimate_withheld") is not False:
+        bad.append("decision.point_estimate_withheld")
+    cate_ab_v = dec.get("cate_abstained")
+    if type(cate_ab_v) is not bool:
+        bad.append("decision.cate_abstained")
+    sel_alpha_v = dec.get("selected_alpha")
+    if not _is_finite_number(sel_alpha_v) or not (0.0 <= float(sel_alpha_v) <= 1.0):
+        bad.append("decision.selected_alpha")
+    else:
+        sel_a_f = float(sel_alpha_v)
+        if state == "S2":
+            if sel_a_f != 0.0:
+                bad.append("decision.S2_selected_alpha_not_zero")
+            if cate_ab_v is not True:
+                bad.append("decision.S2_cate_abstained_not_true")
+        elif state == "S3":
+            if not (0.0 < sel_a_f <= 1.0):
+                bad.append("decision.S3_selected_alpha_not_positive")
+            if cate_ab_v is not False:
+                bad.append("decision.S3_cate_abstained_not_false")
+    for dk_nonneg in (
+        "q_arm_sub_max_err",
+        "ctx_outcome_scale",
+        "ctx_mu0_ptp",
+        "ctx_mu1_ptp",
+        "ctx_cate_ptp",
+        "ctx_ate_coherence_err",
+        "ctx_coherence_recomputed",
+        "q_ptp",
+        "q_mu0_ptp",
+        "q_mu1_ptp",
+    ):
+        if dk_nonneg in dec and dec[dk_nonneg] is not None:
+            if not _is_finite_number(dec[dk_nonneg]) or float(dec[dk_nonneg]) < 0.0:
+                bad.append(f"decision.{dk_nonneg}")
+    # Catch ANY nonfinite number anywhere in decision!
+    for dk, dv in dec.items():
+        if isinstance(dv, (int, float, np.integer, np.floating)) and not isinstance(dv, bool):
+            if not math.isfinite(float(dv)):
+                tag = f"decision.{dk}"
+                if tag not in bad:
+                    bad.append(tag)
+
+    # P1-03: Strict boolean check on neural_numeric_active whenever present!
+    if "neural_numeric_active" in diag and diag["neural_numeric_active"] is not None:
+        if type(diag["neural_numeric_active"]) is not bool:
+            bad.append("diagnostics.neural_numeric_active")
+
+    # Required core numeric release metrics (including flat_pehe, query_ate_diff, cate_bias_scaled!)
     for k in (
         "ate_pred",
         "ate_se",
@@ -2200,10 +2526,13 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
         "ate_abs_err_scaled",
         "pehe",
         "pehe_scaled",
+        "flat_pehe",
+        "cate_bias_scaled",
         "arm_rmse_raw",
         "arm_rmse_scaled_sigma",
         "arm_bias_raw",
         "arm_bias_scaled_sigma",
+        "query_ate_diff",
     ):
         if not _is_finite_number(met.get(k)):
             bad.append(k)
@@ -2215,11 +2544,6 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
         and float(met["ate_ci_low"]) > float(met["ate_ci_high"])
     ):
         bad.append("ate_ci_inverted")
-
-    # Optional additional release scalars: whenever present in metrics, MUST be finite (never None/NaN/inf)!
-    for opt_k in ("flat_pehe", "query_ate_diff", "cate_bias_scaled"):
-        if opt_k in met and not _is_finite_number(met.get(opt_k)):
-            bad.append(opt_k)
 
     # Required strict boolean flags on every released record
     for bk in (
@@ -2236,77 +2560,13 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
         if type(met.get(bk)) is not bool:
             bad.append(bk)
 
-    allowed_nan_slopes: set[str] = set()
-    if ot == "binary":
-        for k in ("binary_excess_brier", "binary_ece", "binary_marginal_bias"):
-            if not _is_finite_number(met.get(k)):
-                bad.append(k)
-        if type(met.get("binary_degenerate_arm")) is not bool:
-            bad.append("binary_degenerate_arm")
-        elif met["binary_degenerate_arm"] is True:
-            allowed_nan_slopes.update({"binary_slope0", "binary_slope1", "binary_slope_mean"})
-        else:
-            if not _is_finite_number(met.get("binary_slope_mean")):
-                bad.append("binary_slope_mean")
-            for sk in ("binary_slope0", "binary_slope1"):
-                if sk in met and not _is_finite_number(met.get(sk)):
-                    bad.append(sk)
-        for ck in ("binary_citl0", "binary_citl1"):
-            if ck in met and not _is_finite_number(met.get(ck)):
-                bad.append(ck)
-    elif ot == "continuous":
-        if type(met.get("cont_degenerate_arm")) is not bool:
-            bad.append("cont_degenerate_arm")
-        elif met["cont_degenerate_arm"] is True:
-            allowed_nan_slopes.update({"cont_slope0", "cont_slope1", "cont_slope_mean"})
-        else:
-            if not _is_finite_number(met.get("cont_slope_mean")):
-                bad.append("cont_slope_mean")
-            for sk in ("cont_slope0", "cont_slope1"):
-                if sk in met and not _is_finite_number(met.get(sk)):
-                    bad.append(sk)
-    elif ot == "rmst":
-        for k in ("rmst_rmse_horizon", "rmst_bias_horizon", "rmst_ece_horizon"):
-            if not _is_finite_number(met.get(k)):
-                bad.append(k)
-        if type(met.get("rmst_degenerate_arm")) is not bool:
-            bad.append("rmst_degenerate_arm")
-        elif met["rmst_degenerate_arm"] is True:
-            allowed_nan_slopes.update({"rmst_slope0", "rmst_slope1", "rmst_slope_mean"})
-        else:
-            if not _is_finite_number(met.get("rmst_slope_mean")):
-                bad.append("rmst_slope_mean")
-            for sk in ("rmst_slope0", "rmst_slope1"):
-                if sk in met and not _is_finite_number(met.get(sk)):
-                    bad.append(sk)
-        for pk in ("rmst_ctx_mu0_ptp", "rmst_ctx_mu1_ptp", "rmst_q_mu0_ptp", "rmst_q_mu1_ptp"):
-            if pk in met and met[pk] is not None and not _is_finite_number(met[pk]):
-                bad.append(pk)
-
-    if val.get("state") == "S3":
-        if not _is_finite_number(met.get("cate_bias_scaled")):
-            bad.append("cate_bias_scaled")
-        if met.get("degenerate_query_cate") is True:
-            allowed_nan_slopes.add("cate_slope")
-        elif not _is_finite_number(met.get("cate_slope")):
-            bad.append("cate_slope")
-    elif val.get("state") == "S2":
-        # Flat S2 CATE legitimately has degenerate_query_cate=True and undefined cate_slope
-        if met.get("degenerate_query_cate") is True:
-            allowed_nan_slopes.add("cate_slope")
-        elif "cate_slope" in met and met["cate_slope"] is not None and not _is_finite_number(met["cate_slope"]):
-            bad.append("cate_slope")
-
-    # Catch any other nonfinite float/int anywhere in metrics outside registered degenerate slopes!
+    # Unconditionally reject +-inf anywhere in metrics (NEVER exempted even under degeneracy!)
     for mk, mv in met.items():
-        if mk in allowed_nan_slopes:
-            continue
-        if isinstance(mv, (int, float, np.integer, np.floating)) and not isinstance(mv, bool):
-            if not math.isfinite(float(mv)):
-                if mk not in bad:
-                    bad.append(mk)
+        if _is_inf_number(mv):
+            if mk not in bad:
+                bad.append(f"{mk}_infinite")
 
-    # P1-03: Validate all three prediction arrays on EVERY released record (factual AND controls)!
+    # Validate prediction AND oracle truth arrays on EVERY released record (factual & controls)!
     pred_lens: list[int] = []
     for ak in ("mu0_pred", "mu1_pred", "cate_pred"):
         ok_seq, ln = _validate_finite_numeric_seq(arrs.get(ak))
@@ -2314,25 +2574,251 @@ def _validate_released_metrics_finite(rec: Mapping[str, Any]) -> list[str]:
             bad.append(f"arrays.{ak}")
         else:
             pred_lens.append(ln)
+    true_lens: list[int] = []
+    for tk in ("mu0_true", "mu1_true", "cate_true"):
+        ok_t, ln_t = _validate_finite_numeric_seq(arrs.get(tk))
+        if not ok_t:
+            bad.append(f"arrays.{tk}")
+        else:
+            true_lens.append(ln_t)
     if len(pred_lens) == 3:
         if len(set(pred_lens)) != 1:
             bad.append("arrays.pred_length_mismatch")
         nq_rec = rec.get("n_q")
         if type(nq_rec) is int and pred_lens[0] != nq_rec:
             bad.append("arrays.n_q_mismatch")
-    for tk in ("mu0_true", "mu1_true", "cate_true", "sigma0_sq_q", "sigma1_sq_q"):
-        if tk in arrs and arrs[tk] is not None:
-            ok_t, ln_t = _validate_finite_numeric_seq(arrs[tk])
-            if not ok_t or (pred_lens and ln_t != pred_lens[0]):
-                bad.append(f"arrays.{tk}")
+    if len(true_lens) == 3 and len(pred_lens) == 3:
+        if len(set(true_lens)) != 1 or true_lens[0] != pred_lens[0]:
+            bad.append("arrays.true_length_mismatch")
+    for opt_t in ("sigma0_sq_q", "sigma1_sq_q"):
+        if opt_t in arrs and arrs[opt_t] is not None:
+            ok_o, ln_o = _validate_finite_numeric_seq(arrs[opt_t])
+            if not ok_o or (pred_lens and ln_o != pred_lens[0]):
+                bad.append(f"arrays.{opt_t}")
+
+    # Validate oracle scalars required for exact derived-metric & degeneracy recomputation
+    ate_pop_v = ora.get("ate_pop")
+    scale_v = ora.get("outcome_scale")
+    if not _is_finite_number(ate_pop_v):
+        bad.append("oracle.ate_pop")
+    if not _is_finite_number(scale_v) or float(scale_v) <= 0.0:
+        bad.append("oracle.outcome_scale")
+    hor_v = ora.get("horizon")
+    if ot == "rmst" and (not _is_finite_number(hor_v) or float(hor_v) <= 0.0):
+        bad.append("oracle.horizon")
+
+    allowed_nan_slopes: set[str] = set()
+    can_recompute = (
+        len(pred_lens) == 3
+        and len(true_lens) == 3
+        and len(set(pred_lens)) == 1
+        and len(set(true_lens)) == 1
+        and pred_lens[0] == true_lens[0]
+        and _is_finite_number(ate_pop_v)
+        and _is_finite_number(scale_v)
+        and float(scale_v) > 0.0
+        and (ot != "rmst" or (_is_finite_number(hor_v) and float(hor_v) > 0.0))
+    )
+
+    if can_recompute:
+        mu0_p = np.asarray(arrs["mu0_pred"], dtype=np.float64).reshape(-1)
+        mu1_p = np.asarray(arrs["mu1_pred"], dtype=np.float64).reshape(-1)
+        cate_p = np.asarray(arrs["cate_pred"], dtype=np.float64).reshape(-1)
+        mu0_t = np.asarray(arrs["mu0_true"], dtype=np.float64).reshape(-1)
+        mu1_t = np.asarray(arrs["mu1_true"], dtype=np.float64).reshape(-1)
+        cate_t = np.asarray(arrs["cate_true"], dtype=np.float64).reshape(-1)
+        scale_f = max(float(scale_v), 1e-12)
+        ate_pop_f = float(ate_pop_v)
+
+        # P1-04: Exact S2 query CATE flatness!
+        if state == "S2" and float(np.ptp(cate_p)) != 0.0:
+            bad.append("S2_query_cate_not_exact_flat")
+
+        # Recompute core derived metrics & reject any discrepancy (closes P0-03 & P1-05!)
+        def _chk_close(mkey: str, exp_val: float, tol: float = 1e-11) -> None:
+            got = met.get(mkey)
+            if not _is_finite_number(got) or not math.isclose(
+                float(got), float(exp_val), rel_tol=tol, abs_tol=tol
+            ):
+                if mkey not in bad:
+                    bad.append(f"{mkey}_recompute_mismatch")
+
+        if _is_finite_number(met.get("ate_pred")):
+            ate_p_f = float(met["ate_pred"])
+            exp_ate_err = float(ate_p_f - ate_pop_f)
+            exp_ate_abs = abs(exp_ate_err)
+            exp_ate_abs_sc = float(exp_ate_abs / scale_f)
+            _chk_close("ate_err", exp_ate_err)
+            _chk_close("ate_abs_err", exp_ate_abs)
+            _chk_close("ate_abs_err_scaled", exp_ate_abs_sc)
+            exp_flat_pehe = float(np.sqrt(np.mean((ate_p_f - cate_t) ** 2)))
+            _chk_close("flat_pehe", exp_flat_pehe)
+            exp_q_ate_diff = abs(float(np.mean(cate_p)) - ate_p_f)
+            _chk_close("query_ate_diff", exp_q_ate_diff)
+        if _is_finite_number(met.get("ate_ci_low")) and _is_finite_number(met.get("ate_ci_high")):
+            exp_cov = bool(float(met["ate_ci_low"]) <= ate_pop_f <= float(met["ate_ci_high"]))
+            if met.get("ci_covers") is not exp_cov:
+                bad.append("ci_covers_recompute_mismatch")
+
+        exp_pehe = float(np.sqrt(np.mean((cate_p - cate_t) ** 2)))
+        exp_pehe_sc = float(exp_pehe / scale_f)
+        _chk_close("pehe", exp_pehe)
+        _chk_close("pehe_scaled", exp_pehe_sc)
+        if _is_finite_number(met.get("ate_pred")):
+            exp_flat_pehe_b = float(np.sqrt(np.mean((float(met["ate_pred"]) - cate_t) ** 2)))
+            if met.get("beats_flat") is not bool(exp_pehe < exp_flat_pehe_b):
+                bad.append("beats_flat_recompute_mismatch")
+        exp_cate_bias = float(abs(float(np.mean(cate_p)) - float(np.mean(cate_t))) / scale_f)
+        _chk_close("cate_bias_scaled", exp_cate_bias)
+
+        exp_rmse0 = float(np.sqrt(np.mean((mu0_p - mu0_t) ** 2)))
+        exp_rmse1 = float(np.sqrt(np.mean((mu1_p - mu1_t) ** 2)))
+        exp_arm_rmse = 0.5 * (exp_rmse0 + exp_rmse1)
+        _chk_close("arm_rmse_raw", exp_arm_rmse)
+        _chk_close("arm_rmse_scaled_sigma", float(exp_arm_rmse / scale_f))
+        exp_bias0 = abs(float(np.mean(mu0_p)) - float(np.mean(mu0_t)))
+        exp_bias1 = abs(float(np.mean(mu1_p)) - float(np.mean(mu1_t)))
+        exp_arm_bias = 0.5 * (exp_bias0 + exp_bias1)
+        _chk_close("arm_bias_raw", exp_arm_bias)
+        _chk_close("arm_bias_scaled_sigma", float(exp_arm_bias / scale_f))
+
+        # Independently derive CATE degeneracy & slope
+        exp_q_cate_degen = bool(state == "S3" and float(np.ptp(cate_p)) <= 1e-8 * scale_f)
+        if met.get("degenerate_query_cate") is not exp_q_cate_degen:
+            bad.append("degenerate_query_cate_recompute_mismatch")
+        cate_ols = ols_calibration(cate_p, cate_t, outcome_scale=scale_f)
+        if cate_ols["degenerate"]:
+            allowed_nan_slopes.add("cate_slope")
+            if met.get("cate_slope") is not None and _is_finite_number(met.get("cate_slope")):
+                bad.append("cate_slope_finite_when_degenerate")
+        else:
+            if not _is_finite_number(met.get("cate_slope")):
+                bad.append("cate_slope")
+            else:
+                _chk_close("cate_slope", float(cate_ols["slope"]), tol=1e-7)
+
+        # Outcome-specific derived metrics & verified degeneracy!
+        if ot == "binary":
+            for k in ("binary_excess_brier", "binary_ece", "binary_marginal_bias"):
+                if not _is_finite_number(met.get(k)):
+                    bad.append(k)
+            exp_brier = 0.5 * (
+                float(np.mean((mu0_p - mu0_t) ** 2)) + float(np.mean((mu1_p - mu1_t) ** 2))
+            )
+            exp_ece = 0.5 * (
+                fractional_decile_ece(mu0_p, mu0_t) + fractional_decile_ece(mu1_p, mu1_t)
+            )
+            _chk_close("binary_excess_brier", exp_brier)
+            _chk_close("binary_ece", exp_ece)
+            _chk_close("binary_marginal_bias", exp_arm_bias)
+            cal0 = binary_logit_calibration(mu0_p, mu0_t)
+            cal1 = binary_logit_calibration(mu1_p, mu1_t)
+            exp_bin_degen = bool(cal0["degenerate"] or cal1["degenerate"])
+            if type(met.get("binary_degenerate_arm")) is not bool:
+                bad.append("binary_degenerate_arm")
+            elif met["binary_degenerate_arm"] is not exp_bin_degen:
+                bad.append("binary_degenerate_arm_recompute_mismatch")
+            if exp_bin_degen:
+                allowed_nan_slopes.add("binary_slope_mean")
+                if cal0["degenerate"]:
+                    allowed_nan_slopes.update({"binary_slope0", "binary_citl0"})
+                if cal1["degenerate"]:
+                    allowed_nan_slopes.update({"binary_slope1", "binary_citl1"})
+            else:
+                exp_bsm = 0.5 * (float(cal0["slope"]) + float(cal1["slope"]))
+                _chk_close("binary_slope_mean", exp_bsm, tol=1e-4)
+                if "binary_slope0" in met:
+                    _chk_close("binary_slope0", float(cal0["slope"]), tol=1e-4)
+                if "binary_slope1" in met:
+                    _chk_close("binary_slope1", float(cal1["slope"]), tol=1e-4)
+                if "binary_citl0" in met:
+                    _chk_close("binary_citl0", float(cal0["citl"]), tol=1e-4)
+                if "binary_citl1" in met:
+                    _chk_close("binary_citl1", float(cal1["citl"]), tol=1e-4)
+        elif ot == "continuous":
+            ctx_p0 = dec.get("ctx_mu0_ptp") if _is_finite_number(dec.get("ctx_mu0_ptp")) else None
+            ctx_p1 = dec.get("ctx_mu1_ptp") if _is_finite_number(dec.get("ctx_mu1_ptp")) else None
+            cal0 = ols_calibration(mu0_p, mu0_t, outcome_scale=scale_f, ctx_mu_ptp=ctx_p0)
+            cal1 = ols_calibration(mu1_p, mu1_t, outcome_scale=scale_f, ctx_mu_ptp=ctx_p1)
+            exp_cont_degen = bool(cal0["degenerate"] or cal1["degenerate"])
+            if type(met.get("cont_degenerate_arm")) is not bool:
+                bad.append("cont_degenerate_arm")
+            elif met["cont_degenerate_arm"] is not exp_cont_degen:
+                bad.append("cont_degenerate_arm_recompute_mismatch")
+            if exp_cont_degen:
+                allowed_nan_slopes.add("cont_slope_mean")
+                if cal0["degenerate"]:
+                    allowed_nan_slopes.add("cont_slope0")
+                if cal1["degenerate"]:
+                    allowed_nan_slopes.add("cont_slope1")
+            else:
+                exp_csm = 0.5 * (float(cal0["slope"]) + float(cal1["slope"]))
+                _chk_close("cont_slope_mean", exp_csm, tol=1e-7)
+                if "cont_slope0" in met:
+                    _chk_close("cont_slope0", float(cal0["slope"]), tol=1e-7)
+                if "cont_slope1" in met:
+                    _chk_close("cont_slope1", float(cal1["slope"]), tol=1e-7)
+        elif ot == "rmst":
+            hor_f = float(hor_v)
+            for k in ("rmst_rmse_horizon", "rmst_bias_horizon", "rmst_ece_horizon"):
+                if not _is_finite_number(met.get(k)):
+                    bad.append(k)
+            _chk_close("rmst_rmse_horizon", float(exp_arm_rmse / hor_f))
+            _chk_close("rmst_bias_horizon", float(exp_arm_bias / hor_f))
+            exp_rmst_ece = 0.5 * (
+                fractional_decile_ece(mu0_p / hor_f, mu0_t / hor_f)
+                + fractional_decile_ece(mu1_p / hor_f, mu1_t / hor_f)
+            )
+            _chk_close("rmst_ece_horizon", exp_rmst_ece)
+            for pk in ("rmst_ctx_mu0_ptp", "rmst_ctx_mu1_ptp", "rmst_q_mu0_ptp", "rmst_q_mu1_ptp"):
+                if pk in met and met[pk] is not None and not _is_finite_number(met[pk]):
+                    bad.append(pk)
+            ctx_r0 = met.get("rmst_ctx_mu0_ptp") if _is_finite_number(met.get("rmst_ctx_mu0_ptp")) else (
+                dec.get("ctx_mu0_ptp") if _is_finite_number(dec.get("ctx_mu0_ptp")) else None
+            )
+            ctx_r1 = met.get("rmst_ctx_mu1_ptp") if _is_finite_number(met.get("rmst_ctx_mu1_ptp")) else (
+                dec.get("ctx_mu1_ptp") if _is_finite_number(dec.get("ctx_mu1_ptp")) else None
+            )
+            cal0 = ols_calibration(mu0_p, mu0_t, outcome_scale=scale_f, ctx_mu_ptp=ctx_r0, horizon=hor_f)
+            cal1 = ols_calibration(mu1_p, mu1_t, outcome_scale=scale_f, ctx_mu_ptp=ctx_r1, horizon=hor_f)
+            exp_rmst_degen = bool(cal0["degenerate"] or cal1["degenerate"])
+            if type(met.get("rmst_degenerate_arm")) is not bool:
+                bad.append("rmst_degenerate_arm")
+            elif met["rmst_degenerate_arm"] is not exp_rmst_degen:
+                bad.append("rmst_degenerate_arm_recompute_mismatch")
+            if exp_rmst_degen:
+                allowed_nan_slopes.add("rmst_slope_mean")
+                if cal0["degenerate"]:
+                    allowed_nan_slopes.add("rmst_slope0")
+                if cal1["degenerate"]:
+                    allowed_nan_slopes.add("rmst_slope1")
+            else:
+                exp_rsm = 0.5 * (float(cal0["slope"]) + float(cal1["slope"]))
+                _chk_close("rmst_slope_mean", exp_rsm, tol=1e-7)
+                if "rmst_slope0" in met:
+                    _chk_close("rmst_slope0", float(cal0["slope"]), tol=1e-7)
+                if "rmst_slope1" in met:
+                    _chk_close("rmst_slope1", float(cal1["slope"]), tol=1e-7)
+
+    # Catch any other NaN/nonfinite float/int anywhere in metrics outside VERIFIED degenerate NaN slopes!
+    for mk, mv in met.items():
+        if mk in allowed_nan_slopes:
+            if _is_inf_number(mv) and f"{mk}_infinite" not in bad:
+                bad.append(f"{mk}_infinite")
+            continue
+        if isinstance(mv, (int, float, np.integer, np.floating)) and not isinstance(mv, bool):
+            if not math.isfinite(float(mv)):
+                if mk not in bad:
+                    bad.append(mk)
     return bad
 
 
 def _check_released_hard_coherence(rec: Mapping[str, Any]) -> tuple[bool, list[str]]:
-    """P1-04: Require strict component booleans, reject contradictory summaries, & recompute from arrays."""
+    """P1-04: Enforce complete S2/S3 state contract, strict booleans, & recomputed domain/arm/ctx coherence."""
     if not _is_valid_released(rec):
         return False, ["not_valid_released"]
     met = _rec_dict(rec, "metrics")
+    val = _rec_dict(rec, "validation")
     arrs = _rec_dict(rec, "arrays")
     ora = _rec_dict(rec, "oracle")
     dec = _rec_dict(rec, "decision")
@@ -2360,7 +2846,7 @@ def _check_released_hard_coherence(rec: Mapping[str, Any]) -> tuple[bool, list[s
             if comp_vals[fk] is not True:
                 issues.append(f"{fk}_false")
 
-    # Recompute domain, arm-subtraction, and flat-alpha0 invariants directly from persisted arrays!
+    # Recompute domain, arm-subtraction, state-specific S2/S3 alpha/flatness, and ctx coherence!
     ok0, l0 = _validate_finite_numeric_seq(arrs.get("mu0_pred"))
     ok1, l1 = _validate_finite_numeric_seq(arrs.get("mu1_pred"))
     okc, lc = _validate_finite_numeric_seq(arrs.get("cate_pred"))
@@ -2401,10 +2887,62 @@ def _check_released_hard_coherence(rec: Mapping[str, Any]) -> tuple[bool, list[s
     arm_sub_err = float(np.max(np.abs((mu1 - mu0) - cate)))
     if arm_sub_err > 1e-8 * scale:
         issues.append(f"recomputed_arm_subtraction_err={arm_sub_err:.3e}")
+    q_sub_decl = dec.get("q_arm_sub_max_err")
+    if q_sub_decl is not None:
+        if not _is_finite_number(q_sub_decl) or float(q_sub_decl) < 0.0 or float(q_sub_decl) > 1e-8 * scale:
+            issues.append("invalid_or_failing_q_arm_sub_max_err")
+        elif abs(float(q_sub_decl) - arm_sub_err) > 1e-8 * scale:
+            issues.append("q_arm_sub_max_err_recompute_mismatch")
 
+    # P1-04: Complete S2 / S3 state contract (never allow missing selected_alpha to bypass S2 flatness!)
+    state = val.get("state")
     sel_a = dec.get("selected_alpha")
-    if _is_finite_number(sel_a) and float(sel_a) == 0.0 and float(np.ptp(cate)) > 0.0:
-        issues.append("recomputed_flat_alpha0_violation")
+    cate_ab = dec.get("cate_abstained")
+    if dec.get("point_estimate_withheld") is not False:
+        issues.append("released_point_estimate_withheld_not_false")
+    if not _is_finite_number(sel_a) or not (0.0 <= float(sel_a) <= 1.0):
+        issues.append("missing_or_invalid_selected_alpha")
+    else:
+        sel_a_f = float(sel_a)
+        q_ptp = float(np.ptp(cate))
+        if sel_a_f == 0.0 and q_ptp > 0.0:
+            issues.append("recomputed_flat_alpha0_violation")
+        if state == "S2":
+            if sel_a_f != 0.0:
+                issues.append("S2_selected_alpha_not_zero")
+            if cate_ab is not True:
+                issues.append("S2_cate_abstained_not_true")
+            if q_ptp != 0.0:
+                issues.append("S2_query_cate_not_exact_flat")
+        elif state == "S3":
+            if not (0.0 < sel_a_f <= 1.0):
+                issues.append("S3_selected_alpha_not_positive")
+            if cate_ab is not False:
+                issues.append("S3_cate_abstained_not_false")
+    if state == "S2" and float(np.ptp(cate)) != 0.0 and "S2_query_cate_not_exact_flat" not in issues:
+        issues.append("S2_query_cate_not_exact_flat")
+
+    # P1-04: Reconcile persisted context-coherence evidence (NEVER trust stale ctx_coherence_ok=True!)
+    has_strict = (val.get("has_strict_schema") is True) or (rec.get("variant") in _STRICT_SCHEMA_VARIANTS)
+    ctx_coh_rec = dec.get("ctx_coherence_recomputed")
+    ctx_coh_err = dec.get("ctx_ate_coherence_err")
+    if has_strict:
+        if not _is_finite_number(ctx_coh_rec) or float(ctx_coh_rec) < 0.0:
+            issues.append("missing_or_invalid_ctx_coherence_recomputed")
+        elif float(ctx_coh_rec) > 1e-6 * scale:
+            issues.append(f"recomputed_ctx_coherence_violation={float(ctx_coh_rec):.3e}")
+        if ctx_coh_err is not None:
+            if not _is_finite_number(ctx_coh_err) or float(ctx_coh_err) < 0.0:
+                issues.append("invalid_ctx_ate_coherence_err")
+            elif float(ctx_coh_err) > 1e-6 * scale:
+                issues.append(f"ctx_ate_coherence_err_violation={float(ctx_coh_err):.3e}")
+    else:
+        if ctx_coh_rec is not None:
+            if not _is_finite_number(ctx_coh_rec) or float(ctx_coh_rec) < 0.0 or float(ctx_coh_rec) > 1e-6 * scale:
+                issues.append("recomputed_ctx_coherence_violation")
+        if ctx_coh_err is not None:
+            if not _is_finite_number(ctx_coh_err) or float(ctx_coh_err) < 0.0 or float(ctx_coh_err) > 1e-6 * scale:
+                issues.append("ctx_ate_coherence_err_violation")
 
     return len(issues) == 0, issues
 
@@ -2436,15 +2974,41 @@ def _is_valid_s1(rec: Mapping[str, Any] | None) -> bool:
 
 
 def _has_legit_s1_abstention_evidence(rec: Mapping[str, Any] | None) -> bool:
-    """P0-03: Strict S1 abstention validity requiring validate_ok=True, state='S1', and explicit reason."""
+    """P0-03: Strict S1 abstention contract requiring validate_ok=True, point_estimate_withheld=True,
+    canonical abstention_reason, zero leftover released arrays/metrics, and strict schema evidence."""
     if not _is_valid_s1(rec):
         return False
+    assert isinstance(rec, Mapping)
+    val = _rec_dict(rec, "validation")
     dec = _rec_dict(rec, "decision")
+    met = _rec_dict(rec, "metrics")
+    arrs = _rec_dict(rec, "arrays")
+    if rec.get("variant") in _STRICT_SCHEMA_VARIANTS:
+        if val.get("has_strict_schema") is not True:
+            return False
+        if val.get("full_arg_validated") is not True:
+            return False
+        if val.get("strict_digest_ok") is not True:
+            return False
+        dig_v = val.get("digest_sha256")
+        if not isinstance(dig_v, str) or not _HEX64_STRICT_RE.match(dig_v):
+            return False
+    if dec.get("point_estimate_withheld") is not True:
+        return False
     prim = dec.get("abstention_reason")
-    if not isinstance(prim, str) or not prim.strip():
+    if not isinstance(prim, str) or prim not in ALLOWED_S1_ABSTENTION_REASONS:
         return False
-    if dec.get("point_estimate_withheld") is False:
+    if dec.get("cate_abstained") is not True:
         return False
+    sel_a = dec.get("selected_alpha")
+    if not _is_finite_number(sel_a) or float(sel_a) != 0.0:
+        return False
+    # S1 MUST NOT retain leftover released metrics or prediction arrays!
+    if len(met) > 0:
+        return False
+    for ak in ("mu0_pred", "mu1_pred", "cate_pred"):
+        if arrs.get(ak) is not None:
+            return False
     return True
 
 
@@ -2614,45 +3178,70 @@ def _gate5_arm_rmse(rec: Mapping[str, Any]) -> Any:
     return metrics.get("arm_rmse_scaled_sigma")
 
 
-def _verify_manski_ci_coverage(rec: Mapping[str, Any] | None) -> bool:
-    """P1-05: Require literal True coverage flag AND recompute finite endpoint containment."""
+def _verify_manski_ci_coverage_and_consistency(
+    rec: Mapping[str, Any] | None,
+) -> tuple[bool, bool]:
+    """P1-05: Return `(covered, evidence_consistent)` requiring complete raw & summary Manski CI agreement."""
     if rec is None or not _is_valid_s1(rec):
-        return False
+        return False, True
     mc = rec.get("manski_ci_eval")
     if not isinstance(mc, Mapping):
-        return False
-    if mc.get("present") is not True or mc.get("covers_ate_pop") is not True:
-        return False
+        return False, False
+    pres = mc.get("present")
+    cov_flag = mc.get("covers_ate_pop")
+    if type(pres) is not bool or type(cov_flag) is not bool:
+        return False, False
+    if pres is not True:
+        return False, (cov_flag is False)
     ci = mc.get("ci")
     if (
         not isinstance(ci, (list, tuple))
         or len(ci) != 2
         or not (_is_finite_number(ci[0]) and _is_finite_number(ci[1]))
     ):
-        return False
+        return False, False
     lo, hi = float(ci[0]), float(ci[1])
     if lo > hi:
-        return False
+        return False, False
     ora = _rec_dict(rec, "oracle")
     ate_pop = ora.get("ate_pop")
     if not _is_finite_number(ate_pop):
-        return False
+        return False, False
+    ap_f = float(ate_pop)
+    # P1-05: Require raw diagnostics.identification_bounds.manski_ate_ci_bound present & matching!
     ib = _rec_dict(rec, "diagnostics").get("identification_bounds")
-    if isinstance(ib, Mapping) and ib.get("manski_ate_ci_bound") is not None:
-        ib_ci = ib.get("manski_ate_ci_bound")
-        if (
-            not isinstance(ib_ci, (list, tuple))
-            or len(ib_ci) != 2
-            or not (_is_finite_number(ib_ci[0]) and _is_finite_number(ib_ci[1]))
-            or not math.isclose(float(ib_ci[0]), lo, rel_tol=1e-9, abs_tol=1e-9)
-            or not math.isclose(float(ib_ci[1]), hi, rel_tol=1e-9, abs_tol=1e-9)
-        ):
-            return False
-    return bool(lo <= float(ate_pop) <= hi)
+    if not isinstance(ib, Mapping):
+        return False, False
+    ib_ci = ib.get("manski_ate_ci_bound")
+    if (
+        not isinstance(ib_ci, (list, tuple))
+        or len(ib_ci) != 2
+        or not (_is_finite_number(ib_ci[0]) and _is_finite_number(ib_ci[1]))
+    ):
+        return False, False
+    ib_lo, ib_hi = float(ib_ci[0]), float(ib_ci[1])
+    if ib_lo > ib_hi:
+        return False, False
+    if not (
+        math.isclose(ib_lo, lo, rel_tol=1e-12, abs_tol=1e-12)
+        and math.isclose(ib_hi, hi, rel_tol=1e-12, abs_tol=1e-12)
+    ):
+        return False, False
+    sum_cov = bool(lo <= ap_f <= hi)
+    raw_cov = bool(ib_lo <= ap_f <= ib_hi)
+    if sum_cov is not raw_cov or cov_flag is not raw_cov:
+        return False, False
+    return bool(sum_cov and raw_cov), True
+
+
+def _verify_manski_ci_coverage(rec: Mapping[str, Any] | None) -> bool:
+    """P1-05: Require complete raw & summary Manski CI endpoints, exact agreement, and dual containment."""
+    cov, consistent = _verify_manski_ci_coverage_and_consistency(rec)
+    return bool(cov and consistent)
 
 
 def _extract_wall_eval(rec: Mapping[str, Any]) -> dict[str, Any] | None:
-    """P1-05: Return strictly verified structural wall evaluation, recomputing containment from finite bounds."""
+    """P1-05: Strictly verify structural wall summary & raw endpoints, recomputing containment on both."""
     ora = _rec_dict(rec, "oracle")
     sharp = ora.get("sharp_stratified_ate_bound")
     manski = ora.get("unstratified_manski_ate_bound")
@@ -2660,13 +3249,14 @@ def _extract_wall_eval(rec: Mapping[str, Any]) -> dict[str, Any] | None:
     hor_raw = ora.get("horizon")
     h_bound = 1.0 if ot == "binary" else (float(hor_raw) if _is_finite_number(hor_raw) else None)
     ib = _rec_dict(rec, "diagnostics").get("identification_bounds")
+    ate_pop_v = ora.get("ate_pop")
 
     recomputed: dict[str, Any] | None = None
     if (
         sharp is not None
         and manski is not None
         and h_bound is not None
-        and _is_finite_number(ora.get("ate_pop"))
+        and _is_finite_number(ate_pop_v)
     ):
         recomputed = evaluate_structural_wall_draw(
             abstained=_is_valid_s1(rec),
@@ -2674,14 +3264,17 @@ def _extract_wall_eval(rec: Mapping[str, Any]) -> dict[str, Any] | None:
             strat_ci=ib.get("stratified_ate_ci_bound") if isinstance(ib, Mapping) else None,
             sharp_oracle=sharp,
             manski_oracle=manski,
-            ate_pop=float(ora["ate_pop"]),
+            ate_pop=float(ate_pop_v),
             h_bound=float(h_bound),
         )
 
     we = rec.get("wall_eval")
     if isinstance(we, Mapping):
         out = dict(we)
+        evidence_consistent = True
         # Strict boolean typing: non-boolean truthy strings ("false") or NaN MUST NEVER get credit!
+        if type(out.get("present")) is not bool or type(out.get("ci_covers_ate_pop")) is not bool or type(out.get("hard_pass")) is not bool:
+            evidence_consistent = False
         if out.get("present") is not True:
             out["present"] = False
             out["hard_pass"] = False
@@ -2690,28 +3283,55 @@ def _extract_wall_eval(rec: Mapping[str, Any]) -> dict[str, Any] | None:
             out["ci_covers_ate_pop"] = False
         if out.get("hard_pass") is not True:
             out["hard_pass"] = False
-        if recomputed is not None:
-            # Reconcile against independently recomputed finite bounds & containment!
+        if recomputed is not None and _is_finite_number(ate_pop_v):
+            ap_f = float(ate_pop_v)
             if recomputed.get("present") is not True:
+                if out.get("present") is True:
+                    evidence_consistent = False
                 out["present"] = False
-            if recomputed.get("ci_covers_ate_pop") is not True:
-                out["ci_covers_ate_pop"] = False
-            if recomputed.get("hard_pass") is not True:
                 out["hard_pass"] = False
-            for nk in ("w_ratio_manski", "w_ratio_star", "jaccard"):
-                rv = recomputed.get(nk)
-                ov = out.get(nk)
-                if not (_is_finite_number(rv) and _is_finite_number(ov)) or not math.isclose(
-                    float(rv), float(ov), rel_tol=1e-9, abs_tol=1e-9
-                ):
+                out["ci_covers_ate_pop"] = False
+            else:
+                # Reconcile ALL summary interval endpoints & ratios against independently recomputed raw bounds!
+                mismatch = False
+                for nk in ("l_hat", "u_hat", "ci_lo", "ci_hi", "w_hat", "w_ratio_manski", "w_ratio_star", "jaccard"):
+                    rv = recomputed.get(nk)
+                    ov = out.get(nk)
+                    if not (_is_finite_number(rv) and _is_finite_number(ov)) or not math.isclose(
+                        float(rv), float(ov), rel_tol=1e-12, abs_tol=1e-12
+                    ):
+                        mismatch = True
+                        break
+                if not mismatch:
+                    sum_cov = bool(float(out["ci_lo"]) <= ap_f <= float(out["ci_hi"]))
+                    raw_cov = bool(recomputed.get("ci_covers_ate_pop") is True)
+                    if sum_cov is not raw_cov or (we.get("ci_covers_ate_pop") is not raw_cov):
+                        mismatch = True
+                    if not (sum_cov and raw_cov):
+                        out["ci_covers_ate_pop"] = False
+                    if we.get("hard_pass") is not recomputed.get("hard_pass"):
+                        mismatch = True
+                    if recomputed.get("hard_pass") is not True:
+                        out["hard_pass"] = False
+                    for bk in ("ordered_nested", "non_degen", "width_ok", "endpoints_ok"):
+                        if bk in out and out[bk] is not recomputed.get(bk):
+                            mismatch = True
+                            break
+                if mismatch:
+                    evidence_consistent = False
                     out["present"] = False
                     out["hard_pass"] = False
                     out["ci_covers_ate_pop"] = False
         else:
             # Without raw oracle/bound evidence to recompute containment, fail closed on credit!
+            evidence_consistent = False
+            out["present"] = False
             out["ci_covers_ate_pop"] = False
             out["hard_pass"] = False
+        out["evidence_consistent"] = evidence_consistent
         return out
+    if recomputed is not None:
+        recomputed["evidence_consistent"] = True
     return recomputed
 
 
@@ -2841,7 +3461,12 @@ def score_records(
     r9_base_dir_str: str | None = None,
     execution_n_errors: int | None = None,
     n_committed_override: int | None = None,
-    expected_r9_commit_sha: str = FROZEN_R9_BASELINE_COMMIT,
+    expected_v35_commit_sha: str | None = None,
+    expected_r9_commit_sha: str | None = None,
+    expected_frozen_candidate_commit_sha: str | None = None,
+    expected_baseline_oci_tree_sha1: str | None = None,
+    expected_study_digests: Mapping[str, str] | None = None,
+    expected_prefix_study_digests: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Pure executable Round 10 Gates 1-6 adjudicator over prediction records with strict dual-baseline enforcement."""
     if threshold_profile not in THRESHOLD_PROFILES:
@@ -2914,6 +3539,67 @@ def score_records(
                 expected_meta_by_key[f"{lw.law_id}__d{d}__{ctrl_k}"] = (lw, int(d), ctrl_k)
     allowed_keys_set = set(expected_meta_by_key.keys())
 
+    def _resolve_expected_study_digests() -> tuple[dict[str, str], dict[str, str]]:
+        """P1-06 + P1-08: Independently compute or authenticate expected full, control & prefix study digests."""
+        exp_full: dict[str, str] = {}
+        exp_pref: dict[str, str] = {}
+        if expected_study_digests is not None:
+            for k_e, v_e in expected_study_digests.items():
+                if not isinstance(v_e, str) or not _HEX64_STRICT_RE.match(v_e):
+                    raise ValueError(f"Invalid expected_study_digests[{k_e!r}]={v_e!r}")
+                exp_full[str(k_e)] = v_e
+        if expected_prefix_study_digests is not None:
+            for k_p, v_p in expected_prefix_study_digests.items():
+                if not isinstance(v_p, str) or not _HEX64_STRICT_RE.match(v_p):
+                    raise ValueError(f"Invalid expected_prefix_study_digests[{k_p!r}]={v_p!r}")
+                exp_pref[str(k_p)] = v_p
+
+        cache_ns = str(manifest_sha256 or suite_label)
+        sampled_raw: dict[tuple[str, int], FactualStudy] = {}
+        for k_exp, (lw_e, d_e, ctrl_e) in expected_meta_by_key.items():
+            need_full = k_exp not in exp_full
+            need_pref = (
+                bool(lw_e.has_unseen_capture_shift)
+                and ctrl_e == "factual"
+                and k_exp not in exp_pref
+            )
+            if not (need_full or need_pref):
+                continue
+            c_key = (cache_ns, str(lw_e.law_id), int(d_e), str(ctrl_e))
+            if callable(getattr(lw_e, "sample_draw", None)):
+                if c_key in _EXPECTED_STUDY_DIGEST_CACHE:
+                    f_d, p_d = _EXPECTED_STUDY_DIGEST_CACHE[c_key]
+                else:
+                    if (str(lw_e.law_id), int(d_e)) not in sampled_raw:
+                        st_raw_e, _ = lw_e.sample_draw(int(d_e))
+                        sampled_raw[(str(lw_e.law_id), int(d_e))] = st_raw_e
+                    st_raw_e = sampled_raw[(str(lw_e.law_id), int(d_e))]
+                    st_e = _apply_control_to_study(
+                        st_raw_e, law_id=str(lw_e.law_id), control_kind=str(ctrl_e), draw_idx=int(d_e)
+                    )
+                    f_d = str(st_e.input_digest())
+                    p_d = None
+                    if bool(lw_e.has_unseen_capture_shift) and ctrl_e == "factual" and int(st_e.n_q) >= 2:
+                        k_pref_e = max(1, int(st_e.n_q) // 2)
+                        p_d = str(_slice_study_query_prefix(st_e, k_pref_e).input_digest())
+                    _EXPECTED_STUDY_DIGEST_CACHE[c_key] = (f_d, p_d)
+                if need_full:
+                    exp_full[k_exp] = f_d
+                if need_pref and p_d is not None:
+                    exp_pref[k_exp] = p_d
+            else:
+                if need_full and callable(getattr(lw_e, "expected_study_digest", None)):
+                    f_d = str(lw_e.expected_study_digest(int(d_e), str(ctrl_e)))
+                    if _HEX64_STRICT_RE.match(f_d):
+                        exp_full[k_exp] = f_d
+                if need_pref and callable(getattr(lw_e, "expected_prefix_study_digest", None)):
+                    p_d = str(lw_e.expected_prefix_study_digest(int(d_e)))
+                    if _HEX64_STRICT_RE.match(p_d):
+                        exp_pref[k_exp] = p_d
+        return exp_full, exp_pref
+
+    exp_study_digests_by_key, exp_prefix_digests_by_key = _resolve_expected_study_digests()
+
     def _single_provenance(
         rmap: Mapping[str, Mapping[str, Any]], label: str
     ) -> tuple[str | None, str | None, dict[str, Any]]:
@@ -2925,6 +3611,7 @@ def score_records(
                 f"Unexpected extra job key(s) in {label}: {extra_keys[:5]} (n={len(extra_keys)})"
             )
         commits: set[str] = set()
+        oci_trees: set[str] = set()
         variants: set[str] = set()
         suites: set[str] = set()
         seeds: set[int] = set()
@@ -2932,13 +3619,6 @@ def score_records(
         est_cfgs: set[str] = set()
         overrides_seen: set[str] = set()
         overrides_obj: dict[str, Any] | None = None
-        n_ok = 0
-        n_with_suite = 0
-        n_with_seed = 0
-        n_with_manifest = 0
-        n_with_est_cfg = 0
-        n_with_overrides = 0
-        n_with_ckpt_sha = 0
 
         for k_map, r in rmap.items():
             if not isinstance(r, Mapping):
@@ -2970,57 +3650,64 @@ def score_records(
                         f"control_kind mismatch in {label}[{k_map}]: got {r.get('control_kind')!r}, expected {exp_ctrl!r}"
                     )
             if is_ok:
-                n_ok += 1
                 if r.get("outcome_type") != exp_lw.outcome_type:
                     raise ValueError(
                         f"outcome_type mismatch in {label}[{k_map}]: got {r.get('outcome_type')!r}, expected {exp_lw.outcome_type!r}"
                     )
-                if "suite" in r and r["suite"] is not None:
-                    n_with_suite += 1
-                    s_v = str(r["suite"])
-                    suites.add(s_v)
-                    if s_v != str(suite_label):
-                        raise ValueError(
-                            f"Suite mismatch in {label}[{k_map}]: got {s_v!r}, expected {suite_label!r}"
-                        )
-                if "seed" in r and r["seed"] is not None:
-                    if type(r["seed"]) is not int:
-                        raise ValueError(f"Non-integer seed in {label}[{k_map}]: {r['seed']!r}")
-                    n_with_seed += 1
-                    seeds.add(int(r["seed"]))
-                    if int(r["seed"]) != _EXPECTED_DEFAULT_SEED:
-                        raise ValueError(
-                            f"Unexpected seed in {label}[{k_map}]: got {r['seed']!r}, expected {_EXPECTED_DEFAULT_SEED}"
-                        )
-                if "manifest_sha256" in r and r["manifest_sha256"] is not None:
-                    n_with_manifest += 1
-                    m_v = str(r["manifest_sha256"])
-                    manifests.add(m_v)
-                    if manifest_sha256 is not None and m_v != str(manifest_sha256):
-                        raise ValueError(
-                            f"manifest_sha256 mismatch in {label}[{k_map}]: got {m_v!r}, expected {manifest_sha256!r}"
-                        )
-                if "estimator_config_sha256" in r and r["estimator_config_sha256"] is not None:
-                    ec_v = str(r["estimator_config_sha256"])
-                    if not _HEX64_STRICT_RE.match(ec_v):
-                        raise ValueError(f"Invalid estimator_config_sha256 in {label}[{k_map}]: {ec_v!r}")
-                    n_with_est_cfg += 1
-                    est_cfgs.add(ec_v)
-                if "overrides" in r and r["overrides"] is not None:
-                    if not isinstance(r["overrides"], Mapping):
-                        raise ValueError(f"Non-mapping overrides in {label}[{k_map}]")
-                    n_with_overrides += 1
-                    overrides_obj = dict(r["overrides"])
-                    overrides_seen.add(
-                        json.dumps(_json_safe(r["overrides"]), sort_keys=True, separators=(",", ":"))
+                # P1-08: ALL canonical provenance & checkpoint identity fields are STRICTLY MANDATORY on ok records!
+                if "suite" not in r or not isinstance(r["suite"], str) or not r["suite"].strip():
+                    raise ValueError(f"Missing required suite metadata in {label}[{k_map}]")
+                s_v = str(r["suite"])
+                suites.add(s_v)
+                if s_v != str(suite_label):
+                    raise ValueError(
+                        f"Suite mismatch in {label}[{k_map}]: got {s_v!r}, expected {suite_label!r}"
                     )
-                if "checkpoint_config_sha256" in r and r["checkpoint_config_sha256"] is not None:
-                    n_with_ckpt_sha += 1
-                    _verify_record_checkpoint_config_sha256(r, label=f"{label}[{k_map}]")
-                if "study_input_digest" in r and r["study_input_digest"] is not None:
-                    sd_v = r["study_input_digest"]
-                    if not isinstance(sd_v, str) or not _HEX64_STRICT_RE.match(sd_v):
-                        raise ValueError(f"Invalid study_input_digest in {label}[{k_map}]: {sd_v!r}")
+                if "seed" not in r or type(r["seed"]) is not int:
+                    raise ValueError(f"Missing or non-integer seed in {label}[{k_map}]: {r.get('seed')!r}")
+                seeds.add(int(r["seed"]))
+                if int(r["seed"]) != _EXPECTED_DEFAULT_SEED:
+                    raise ValueError(
+                        f"Unexpected seed in {label}[{k_map}]: got {r['seed']!r}, expected {_EXPECTED_DEFAULT_SEED}"
+                    )
+                m_v = r.get("manifest_sha256")
+                if not isinstance(m_v, str) or not _HEX64_STRICT_RE.match(m_v):
+                    raise ValueError(f"Missing or invalid manifest_sha256 in {label}[{k_map}]: {m_v!r}")
+                manifests.add(m_v)
+                if manifest_sha256 is not None and m_v != str(manifest_sha256):
+                    raise ValueError(
+                        f"manifest_sha256 mismatch in {label}[{k_map}]: got {m_v!r}, expected {manifest_sha256!r}"
+                    )
+                ec_v = r.get("estimator_config_sha256")
+                if not isinstance(ec_v, str) or not _HEX64_STRICT_RE.match(ec_v):
+                    raise ValueError(f"Missing or invalid estimator_config_sha256 in {label}[{k_map}]: {ec_v!r}")
+                est_cfgs.add(ec_v)
+                ot_v = r.get("oci_tree_sha1")
+                if not isinstance(ot_v, str) or not _HEX40_STRICT_RE.match(ot_v):
+                    raise ValueError(f"Missing or invalid oci_tree_sha1 in {label}[{k_map}]: {ot_v!r}")
+                oci_trees.add(ot_v)
+                if "overrides" not in r or not isinstance(r["overrides"], Mapping):
+                    raise ValueError(f"Missing or non-mapping overrides in {label}[{k_map}]")
+                overrides_obj = dict(r["overrides"])
+                overrides_seen.add(
+                    json.dumps(_json_safe(r["overrides"]), sort_keys=True, separators=(",", ":"))
+                )
+                sd_v = r.get("study_input_digest")
+                if not isinstance(sd_v, str) or not _HEX64_STRICT_RE.match(sd_v):
+                    raise ValueError(f"Missing or invalid study_input_digest in {label}[{k_map}]: {sd_v!r}")
+                exp_sd = exp_study_digests_by_key.get(k_map)
+                if exp_sd is None:
+                    raise ValueError(
+                        f"Cannot authenticate study_input_digest for {label}[{k_map}]: "
+                        "no independent study/digest authority available"
+                    )
+                if sd_v != exp_sd:
+                    raise ValueError(
+                        f"study_input_digest mismatch in {label}[{k_map}]: got {sd_v!r}, expected {exp_sd!r}"
+                    )
+                _verify_record_checkpoint_config_sha256(
+                    r, label=f"{label}[{k_map}]", require_present=True
+                )
 
         commits_sorted = sorted(commits)
         variants_sorted = sorted(variants)
@@ -3032,29 +3719,29 @@ def score_records(
             raise ValueError(
                 f"Mixed or unsupported {label} variant across {len(rmap)} jobs: {variants_sorted}"
             )
-        if len(suites) > 1 or (0 < n_with_suite < n_ok):
-            raise ValueError(f"Mixed or incomplete suite metadata across {label} jobs: {sorted(suites)}")
-        if len(seeds) > 1 or (0 < n_with_seed < n_ok):
-            raise ValueError(f"Mixed or incomplete seed metadata across {label} jobs: {sorted(seeds)}")
-        if len(manifests) > 1 or (0 < n_with_manifest < n_ok):
-            raise ValueError(f"Mixed or incomplete manifest_sha256 across {label} jobs")
-        if len(est_cfgs) > 1 or (0 < n_with_est_cfg < n_ok):
-            raise ValueError(f"Mixed or incomplete estimator_config_sha256 across {label} jobs")
+        if len(oci_trees) > 1:
+            raise ValueError(f"Mixed oci_tree_sha1 across {label} jobs: {sorted(oci_trees)}")
+        if len(suites) > 1:
+            raise ValueError(f"Mixed suite metadata across {label} jobs: {sorted(suites)}")
+        if len(seeds) > 1:
+            raise ValueError(f"Mixed seed metadata across {label} jobs: {sorted(seeds)}")
+        if len(manifests) > 1:
+            raise ValueError(f"Mixed manifest_sha256 across {label} jobs")
+        if len(est_cfgs) > 1:
+            raise ValueError(f"Mixed estimator_config_sha256 across {label} jobs")
         if len(overrides_seen) > 1:
             raise ValueError(
                 f"Mixed estimator overrides across {label} jobs: {sorted(overrides_seen)}"
             )
-        if 0 < n_with_overrides < n_ok:
-            raise ValueError(f"Incomplete estimator overrides metadata across {label} jobs")
-        if 0 < n_with_ckpt_sha < n_ok:
-            raise ValueError(f"Incomplete checkpoint_config_sha256 metadata across {label} jobs")
         meta = {
             "overrides": overrides_obj,
             "estimator_config_sha256": next(iter(est_cfgs)) if est_cfgs else None,
+            "manifest_sha256": next(iter(manifests)) if manifests else None,
+            "oci_tree_sha1": next(iter(oci_trees)) if oci_trees else None,
         }
         return commits_sorted[0], variants_sorted[0], meta
 
-    cand_commit_single, cand_variant_single, _ = _single_provenance(cand_all, "candidate")
+    cand_commit_single, cand_variant_single, cand_meta = _single_provenance(cand_all, "candidate")
     base_commit_single, base_variant_single, base_meta = (
         _single_provenance(base_all, "baseline") if base_all else (None, None, {})
     )
@@ -3062,24 +3749,47 @@ def score_records(
         _single_provenance(r9_base_all, "r9_baseline") if r9_base_all else (None, None, {})
     )
 
-    # P1-08: Verify paired study_input_digest consistency across candidate and baseline maps!
+    # P1-08: Require candidate, v35_base, and round9_unified to commit to ONE identical manifest_sha256!
+    seen_role_manifests = {
+        lbl: m_meta.get("manifest_sha256")
+        for lbl, m_meta in (("candidate", cand_meta), ("baseline", base_meta), ("r9_baseline", r9_meta))
+        if m_meta.get("manifest_sha256") is not None
+    }
+    if len(set(seen_role_manifests.values())) > 1:
+        raise ValueError(f"Cross-role manifest_sha256 mismatch across candidate/baselines: {seen_role_manifests}")
+    if manifest_sha256 is None and seen_role_manifests:
+        manifest_sha256 = next(iter(seen_role_manifests.values()))
+
+    # P1-08: Verify paired study_input_digest consistency across candidate and baselines + distinct numeric controls!
     for k_f in factual_keys:
         rc_d = cand_all.get(k_f)
         if not (isinstance(rc_d, Mapping) and rc_d.get("status") == "ok"):
             continue
         c_sdig = rc_d.get("study_input_digest")
-        if not isinstance(c_sdig, str) or not c_sdig:
-            continue
         for b_lbl, b_map in (("baseline", base_all), ("r9_baseline", r9_base_all)):
             if not b_map or k_f not in b_map:
                 continue
             rb_d = b_map[k_f]
             if isinstance(rb_d, Mapping) and rb_d.get("status") == "ok":
                 b_sdig = rb_d.get("study_input_digest")
-                if isinstance(b_sdig, str) and b_sdig and b_sdig != c_sdig:
+                if b_sdig != c_sdig:
                     raise ValueError(
                         f"Paired study_input_digest mismatch on {k_f}: candidate={c_sdig!r} vs {b_lbl}={b_sdig!r}"
                     )
+    for lw_n in num_laws:
+        for d_n in lw_n.draws:
+            fk_n = f"{lw_n.law_id}__d{d_n}__factual"
+            db_n = f"{lw_n.law_id}__d{d_n}__numeric_digit_blind"
+            vr_n = f"{lw_n.law_id}__d{d_n}__numeric_value_rand"
+            digs_n: list[str] = []
+            for kk_n in (fk_n, db_n, vr_n):
+                r_n = cand_all.get(kk_n)
+                if isinstance(r_n, Mapping) and r_n.get("status") == "ok":
+                    digs_n.append(str(r_n["study_input_digest"]))
+            if len(digs_n) != len(set(digs_n)):
+                raise ValueError(
+                    f"Duplicate study_input_digest across factual/numeric controls for {lw_n.law_id} d={d_n}"
+                )
 
     # P1-03: Validate EVERY released candidate prediction's required numbers, flags, and arrays BEFORE accounting!
     nonfinite_metric_issues: dict[str, list[str]] = {}
@@ -3095,7 +3805,7 @@ def score_records(
     error_factual = [k for k in factual_keys if k in cand_all and cand_all[k].get("status") != "ok"]
     ok_factual = [k for k in factual_keys if k in cand_all and cand_all[k].get("status") == "ok"]
     validated_factual = [
-        k for k in ok_factual if _is_valid_released(cand_all[k]) or _is_valid_s1(cand_all[k])
+        k for k in ok_factual if _is_valid_released(cand_all[k]) or _has_legit_s1_abstention_evidence(cand_all[k])
     ]
     invalid_state_factual = [k for k in ok_factual if k not in set(validated_factual)]
     metric_failed_factual = [k for k in validated_factual if k in nonfinite_metric_issues]
@@ -3114,7 +3824,7 @@ def score_records(
         k for k in all_ablation_keys if k in cand_all and cand_all[k].get("status") == "ok"
     ]
     validated_ablation = [
-        k for k in ok_ablation if _is_valid_released(cand_all[k]) or _is_valid_s1(cand_all[k])
+        k for k in ok_ablation if _is_valid_released(cand_all[k]) or _has_legit_s1_abstention_evidence(cand_all[k])
     ]
     invalid_state_ablation = [k for k in ok_ablation if k not in set(validated_ablation)]
     metric_failed_ablation = [k for k in validated_ablation if k in nonfinite_metric_issues]
@@ -3122,22 +3832,39 @@ def score_records(
 
     all_error_keys_in_map = [k for k, r in cand_all.items() if r.get("status") != "ok"]
     n_errors_recorded = len(all_error_keys_in_map)
-    if execution_n_errors is not None:
-        if isinstance(execution_n_errors, bool) or not isinstance(execution_n_errors, int) or execution_n_errors < 0:
-            raise ValueError(f"Invalid execution_n_errors={execution_n_errors!r}")
-        n_errors_effective = max(n_errors_recorded, int(execution_n_errors))
-    else:
-        n_errors_effective = n_errors_recorded
 
     n_jobs_expected = len(factual_keys) + len(all_ablation_keys)
     n_jobs_missing = len(missing_factual) + len(missing_ablation)
-    n_jobs_attempted = n_jobs_expected - n_jobs_missing
     actual_committed = len(ok_factual) + len(ok_ablation)
     n_jobs_execution_errors = len(error_factual) + len(error_ablation)
     n_jobs_validation_failed = len(invalid_state_factual) + len(invalid_state_ablation)
     n_jobs_metric_failed = len(metric_failed_factual) + len(metric_failed_ablation)
     n_jobs_validated = len(validated_factual) + len(validated_ablation)
     n_jobs_scored = len(scored_factual) + len(scored_ablation)
+
+    # P1-07: Reject impossible/contradictory execution_n_errors & conserve exclusive job partition!
+    if execution_n_errors is not None:
+        if (
+            isinstance(execution_n_errors, bool)
+            or not isinstance(execution_n_errors, int)
+            or execution_n_errors < 0
+            or execution_n_errors > n_jobs_expected
+            or execution_n_errors < n_jobs_execution_errors
+            or execution_n_errors > n_jobs_execution_errors + n_jobs_missing
+        ):
+            raise ValueError(
+                f"Impossible/contradictory execution_n_errors={execution_n_errors!r}: "
+                f"recorded_execution_errors={n_jobs_execution_errors}, "
+                f"missing={n_jobs_missing}, expected={n_jobs_expected}"
+            )
+        uncheckpointed_errors = int(execution_n_errors) - n_jobs_execution_errors
+        n_jobs_execution_errors += uncheckpointed_errors
+        n_jobs_missing -= uncheckpointed_errors
+        n_errors_effective = int(execution_n_errors)
+    else:
+        n_errors_effective = n_errors_recorded
+
+    n_jobs_attempted = n_jobs_expected - n_jobs_missing
     n_jobs_failed = n_jobs_execution_errors + n_jobs_validation_failed + n_jobs_metric_failed
 
     if n_committed_override is not None:
@@ -3169,29 +3896,36 @@ def score_records(
     )
     candidate_variant_authenticated = bool(cand_variant_single == "round10_unified")
 
-    # P0-03: Strict dual-baseline identity, validation, config, anti-aliasing & immutable R9 anchor check!
-    def _baseline_record_valid(rec: Mapping[str, Any] | None, *, expect_strict_schema: bool | None) -> bool:
+    # P0-03: Strict dual-baseline identity, validation, coherence, config, derived-metric & immutable anti-aliasing!
+    def _baseline_record_valid(rec: Mapping[str, Any] | None, *, expect_strict_schema: bool) -> bool:
         if not isinstance(rec, Mapping) or rec.get("status") != "ok":
             return False
         val_b = _rec_dict(rec, "validation")
-        if expect_strict_schema is not None and "has_strict_schema" in val_b and val_b["has_strict_schema"] is not None:
-            if val_b["has_strict_schema"] is not expect_strict_schema:
+        if val_b.get("has_strict_schema") is not expect_strict_schema:
+            return False
+        if expect_strict_schema:
+            if val_b.get("full_arg_validated") is not True or val_b.get("strict_digest_ok") is not True:
+                return False
+            dig_b = val_b.get("digest_sha256")
+            if not isinstance(dig_b, str) or not _HEX64_STRICT_RE.match(dig_b):
                 return False
         if _is_valid_released(rec):
-            return len(_validate_released_metrics_finite(rec)) == 0
+            if len(_validate_released_metrics_finite(rec)) != 0:
+                return False
+            coh_ok_b, _ = _check_released_hard_coherence(rec)
+            return coh_ok_b is True
         if _has_legit_s1_abstention_evidence(rec):
             return True
         return False
 
     def _baseline_overrides_clean(meta: Mapping[str, Any]) -> bool:
         ov = meta.get("overrides")
-        if ov is None:
-            return True
         if not isinstance(ov, Mapping):
             return False
         return set(ov.keys()).issubset(_BASELINE_RUNTIME_ONLY_OVERRIDE_KEYS)
 
-    def _baseline_prediction_fingerprint(rec: Mapping[str, Any]) -> str:
+    def _baseline_raw_prediction_fingerprint(rec: Mapping[str, Any]) -> str:
+        """P0-03: Immutable fingerprint over RAW estimator outputs ONLY (never mutable derived scores!)."""
         val_b = _rec_dict(rec, "validation")
         dec_b = _rec_dict(rec, "decision")
         met_b = _rec_dict(rec, "metrics")
@@ -3201,39 +3935,57 @@ def score_records(
             "abstained": dec_b.get("abstained"),
             "abstention_reason": dec_b.get("abstention_reason"),
             "ate_pred": met_b.get("ate_pred"),
-            "ate_err": met_b.get("ate_err"),
-            "pehe_scaled": met_b.get("pehe_scaled"),
-            "arm_rmse_scaled_sigma": met_b.get("arm_rmse_scaled_sigma"),
-            "binary_ece": met_b.get("binary_ece"),
-            "rmst_rmse_horizon": met_b.get("rmst_rmse_horizon"),
+            "ate_se": met_b.get("ate_se"),
+            "ate_ci_low": met_b.get("ate_ci_low"),
+            "ate_ci_high": met_b.get("ate_ci_high"),
             "mu0_pred": arr_b.get("mu0_pred"),
             "mu1_pred": arr_b.get("mu1_pred"),
             "cate_pred": arr_b.get("cate_pred"),
         }
         return json.dumps(_json_safe(fp), sort_keys=True, separators=(",", ":"))
 
-    exp_r9_sha = str(expected_r9_commit_sha or "").strip()
-    v35_cfg_ok = (
-        base_meta.get("estimator_config_sha256") is None
-        or base_meta.get("estimator_config_sha256") == FROZEN_V35_DEFAULT_CONFIG_SHA256
+    v35_cfg_ok = bool(base_meta.get("estimator_config_sha256") == FROZEN_V35_DEFAULT_CONFIG_SHA256)
+    r9_cfg_ok = bool(r9_meta.get("estimator_config_sha256") == FROZEN_R9_DEFAULT_CONFIG_SHA256)
+    v35_id_ok, v35_id_reason = _authenticate_baseline_execution_identity(
+        base_commit_single,
+        base_meta.get("oci_tree_sha1"),
+        role="v35_base",
+        expected_commit_sha=expected_v35_commit_sha,
+        expected_frozen_candidate_commit_sha=expected_frozen_candidate_commit_sha,
+        expected_baseline_oci_tree_sha1=expected_baseline_oci_tree_sha1,
     )
-    r9_cfg_ok = (
-        r9_meta.get("estimator_config_sha256") is None
-        or r9_meta.get("estimator_config_sha256") == FROZEN_R9_DEFAULT_CONFIG_SHA256
+    r9_id_ok, r9_id_reason = _authenticate_baseline_execution_identity(
+        r9_commit_single,
+        r9_meta.get("oci_tree_sha1"),
+        role="round9_unified",
+        expected_commit_sha=expected_r9_commit_sha,
+        expected_frozen_candidate_commit_sha=expected_frozen_candidate_commit_sha,
+        expected_baseline_oci_tree_sha1=expected_baseline_oci_tree_sha1,
     )
     v35_baseline_valid = bool(
         base_all is not None
         and len(base_all) > 0
         and base_variant_single == "v35_base"
-        and bool(base_commit_single)
+        and v35_id_ok
         and _baseline_overrides_clean(base_meta)
         and v35_cfg_ok
-        and all(_baseline_record_valid(base_all.get(k), expect_strict_schema=False) for k in factual_keys)
+        and all(k in base_all for k in factual_keys)
+        and all(_baseline_record_valid(rec_b, expect_strict_schema=False) for rec_b in base_all.values())
         and (
             (not ident_keys)
             or any(k in base_all and _is_valid_released(base_all[k]) for k in ident_keys)
         )
     )
+    common_released_ident_v35_r9 = [
+        k
+        for k in ident_keys
+        if base_all is not None
+        and r9_base_all is not None
+        and k in base_all
+        and k in r9_base_all
+        and _is_valid_released(base_all[k])
+        and _is_valid_released(r9_base_all[k])
+    ]
     r9_distinct_from_v35 = bool(
         base_all is not None
         and r9_base_all is not None
@@ -3243,25 +3995,31 @@ def score_records(
             or any(
                 k not in base_all
                 or k not in r9_base_all
-                or _baseline_prediction_fingerprint(base_all[k]) != _baseline_prediction_fingerprint(r9_base_all[k])
+                or _baseline_raw_prediction_fingerprint(base_all[k])
+                != _baseline_raw_prediction_fingerprint(r9_base_all[k])
                 for k in factual_keys
             )
         )
-    )
-    r9_commit_anchored = bool(
-        exp_r9_sha in FROZEN_R9_ANCHORED_EXECUTION_COMMITS
-        and r9_commit_single == exp_r9_sha
+        and (
+            (not common_released_ident_v35_r9)
+            or any(
+                _baseline_raw_prediction_fingerprint(base_all[k])
+                != _baseline_raw_prediction_fingerprint(r9_base_all[k])
+                for k in common_released_ident_v35_r9
+            )
+        )
     )
     r9_baseline_valid = bool(
         r9_base_all is not None
         and len(r9_base_all) > 0
         and r9_variant_single == "round9_unified"
-        and r9_commit_anchored
+        and r9_id_ok
         and r9_variant_single != base_variant_single
         and r9_distinct_from_v35
         and _baseline_overrides_clean(r9_meta)
         and r9_cfg_ok
-        and all(_baseline_record_valid(r9_base_all.get(k), expect_strict_schema=True) for k in factual_keys)
+        and all(k in r9_base_all for k in factual_keys)
+        and all(_baseline_record_valid(rec_r9, expect_strict_schema=True) for rec_r9 in r9_base_all.values())
         and (
             (not ident_keys)
             or any(k in r9_base_all and _is_valid_released(r9_base_all[k]) for k in ident_keys)
@@ -3296,7 +4054,8 @@ def score_records(
             mean_err = float(np.mean([float(_rec_dict(r, "metrics")["ate_err"]) for r in rs]))
             per_law_bias[lid] = float(abs(mean_err) / eif_se)
             for r in rs:
-                covs.append(1.0 if _rec_dict(r, "metrics").get("ci_covers") else 0.0)
+                rcov = _recomputed_released_ci_covers(r)
+                covs.append(1.0 if (rcov is True and _rec_dict(r, "metrics").get("ci_covers") is True) else 0.0)
         rms = (
             float(np.sqrt(np.mean([v * v for v in per_law_bias.values()])))
             if per_law_bias
@@ -3345,7 +4104,12 @@ def score_records(
     f4_r9_common = _f4_ric_stats(r9_base_all, f4_r9_common_keys) if (r9_base_all is not None and f4_r9_common_keys) else None
 
     ident_cov_vals = [
-        1.0 if _rec_dict(cand_all[k], "metrics").get("ci_covers") else 0.0
+        1.0
+        if (
+            _recomputed_released_ci_covers(cand_all[k]) is True
+            and _rec_dict(cand_all[k], "metrics").get("ci_covers") is True
+        )
+        else 0.0
         for k in ident_keys
         if k in cand_all and _is_valid_released(cand_all[k])
     ]
@@ -4085,15 +4849,25 @@ def score_records(
     has_bounded_traps = bool(bounded_trap_keys)
     has_bounded_walls = bool(bounded_wall_keys)
     manski_ci_hits: list[float] = []
+    manski_wall_inconsistent_count = 0
     for k in bounded_trap_keys:
         r = cand_all.get(k)
-        manski_ci_hits.append(1.0 if _verify_manski_ci_coverage(r) else 0.0)
+        cov_m, cons_m = _verify_manski_ci_coverage_and_consistency(r)
+        if not cons_m:
+            manski_wall_inconsistent_count += 1
+        manski_ci_hits.append(1.0 if (cov_m and cons_m) else 0.0)
     strat_ci_hits: list[float] = []
     for k in bounded_wall_keys:
         r = cand_all.get(k)
         if r is not None and _is_valid_s1(r):
             we = _extract_wall_eval(r)
-            strat_ci_hits.append(1.0 if (we is not None and we.get("ci_covers_ate_pop") is True) else 0.0)
+            if we is None or we.get("evidence_consistent") is not True:
+                manski_wall_inconsistent_count += 1
+            strat_ci_hits.append(
+                1.0
+                if (we is not None and we.get("evidence_consistent") is True and we.get("ci_covers_ate_pop") is True)
+                else 0.0
+            )
         else:
             strat_ci_hits.append(0.0)
     n_manski_ci_draws = len(manski_ci_hits)
@@ -4145,27 +4919,39 @@ def score_records(
     for k in ident_keys:
         r = cand_all.get(k)
         if r is None:
-            continue
-        qm = _rec_dict(r, "arrays").get("query_structural_supported")
-        if qm is None:
             q_mask_missing_count += 1
             continue
-        arr = np.asarray(qm, dtype=bool)
+        nq_i = r.get("n_q")
+        if type(nq_i) is not int or nq_i < 1:
+            q_mask_missing_count += 1
+            continue
+        qm_valid = _validate_strict_bool_mask(
+            _rec_dict(r, "arrays").get("query_structural_supported"), expected_len=nq_i
+        )
+        if qm_valid is None:
+            q_mask_missing_count += 1
+            continue
+        arr = np.asarray(qm_valid, dtype=bool)
         ident_fp_warn_num += int(np.sum(~arr))
         ident_fp_warn_den += int(arr.size)
     for lw in wall_laws:
         for d in lw.draws:
             r = cand_all.get(f"{lw.law_id}__d{d}__factual")
             if r is None:
-                continue
-            arrs_w = _rec_dict(r, "arrays")
-            qm = arrs_w.get("query_structural_supported")
-            om = arrs_w.get("unsupported_query_mask")
-            if qm is None or om is None:
                 q_mask_missing_count += 1
                 continue
-            pred_sup = np.asarray(qm, dtype=bool)
-            true_unsup = np.asarray(om, dtype=bool)
+            nq_w = r.get("n_q")
+            if type(nq_w) is not int or nq_w < 1:
+                q_mask_missing_count += 1
+                continue
+            arrs_w = _rec_dict(r, "arrays")
+            qm_w = _validate_strict_bool_mask(arrs_w.get("query_structural_supported"), expected_len=nq_w)
+            om_w = _validate_strict_bool_mask(arrs_w.get("unsupported_query_mask"), expected_len=nq_w)
+            if qm_w is None or om_w is None:
+                q_mask_missing_count += 1
+                continue
+            pred_sup = np.asarray(qm_w, dtype=bool)
+            true_unsup = np.asarray(om_w, dtype=bool)
             wall_unsup_tp += int(np.sum((~pred_sup) & true_unsup))
             wall_unsup_tot += int(np.sum(true_unsup))
             wall_sup_tn += int(np.sum(pred_sup & (~true_unsup)))
@@ -4209,6 +4995,7 @@ def score_records(
         ),
         "overall_trap_reason_recall": overall_trap_recall >= thr["overall_trap_recall_min"] - 1e-12,
         "per_trap_reason_recall_all_pass": all(v["passed"] for v in per_trap_stats.values()),
+        "manski_wall_evidence_consistent": bool(manski_wall_inconsistent_count == 0),
         "manski_ci_cov": (
             True
             if not has_bounded_traps
@@ -4279,7 +5066,12 @@ def score_records(
         cand_all, base_all, f2_mnar_keys, _gate5_arm_rmse, floor=1e-4
     )
     f2_mnar_cov_vals = [
-        1.0 if _rec_dict(cand_all[k], "metrics").get("ci_covers") else 0.0
+        1.0
+        if (
+            _recomputed_released_ci_covers(cand_all[k]) is True
+            and _rec_dict(cand_all[k], "metrics").get("ci_covers") is True
+        )
+        else 0.0
         for k in f2_mnar_keys
         if k in cand_all and _is_valid_released(cand_all[k])
     ]
@@ -4302,21 +5094,33 @@ def score_records(
             cap_missing += 1
             cap_bi_issues[k] = "missing_record"
             continue
-        arrs_c = _rec_dict(r, "arrays")
-        pm = arrs_c.get("unseen_modality_capture_query_mask")
-        tm = arrs_c.get("unseen_capture_query_mask")
-        if pm is None or tm is None:
+        nq_c = r.get("n_q")
+        if type(nq_c) is not int or nq_c < 2:
             cap_missing += 1
-            cap_bi_issues[k] = "missing_capture_mask"
+            cap_bi_issues[k] = "invalid_n_q"
             continue
-        p_arr = np.asarray(pm, dtype=bool)
-        t_arr = np.asarray(tm, dtype=bool)
+        arrs_c = _rec_dict(r, "arrays")
+        pm_v = _validate_strict_bool_mask(
+            arrs_c.get("unseen_modality_capture_query_mask"), expected_len=nq_c
+        )
+        tm_v = _validate_strict_bool_mask(
+            arrs_c.get("unseen_capture_query_mask"), expected_len=nq_c
+        )
+        if pm_v is None or tm_v is None:
+            cap_missing += 1
+            cap_bi_issues[k] = "missing_or_invalid_capture_mask"
+            continue
+        p_arr = np.asarray(pm_v, dtype=bool)
+        t_arr = np.asarray(tm_v, dtype=bool)
         cap_tp += int(np.sum(p_arr & t_arr))
         cap_fn += int(np.sum((~p_arr) & t_arr))
         cap_fp += int(np.sum(p_arr & (~t_arr)))
         cap_tn += int(np.sum((~p_arr) & (~t_arr)))
-        # P1-06: Independently verify exact 0.0 shared-row equality across paired query batches!
-        bi_ok, bi_diff, bi_reason = _verify_capture_shift_batch_indep_record(r)
+        # P1-06: Independently verify exact 0.0 shared-row equality AND authenticated prefix study digest!
+        bi_ok, bi_diff, bi_reason = _verify_capture_shift_batch_indep_record(
+            r,
+            expected_prefix_study_input_digest=exp_prefix_digests_by_key.get(k),
+        )
         if bi_ok:
             cap_bi_ok_count += 1
         else:
@@ -4359,7 +5163,7 @@ def score_records(
     num_active_count = sum(
         1
         for k in num_fact_keys
-        if k in cand_all and bool(_rec_dict(cand_all[k], "diagnostics").get("neural_numeric_active", False))
+        if k in cand_all and _rec_dict(cand_all[k], "diagnostics").get("neural_numeric_active") is True
     )
 
     def _ablation_delta_over_laws(
@@ -4649,9 +5453,32 @@ def score_records(
             arm_r9 = _mean_or_none(r9_rel, lambda r: _rec_dict(r, "metrics").get("arm_rmse_scaled_sigma")) if r9_base_all else None
             ece_c = None
             slope_c = _mean_or_none(c_rel, lambda r: _rec_dict(r, "metrics").get("cont_slope_mean"))
-        cov_c = _mean_or_none(c_rel, lambda r: 1.0 if _rec_dict(r, "metrics").get("ci_covers") else 0.0)
-        cov_b = _mean_or_none(b_rel, lambda r: 1.0 if _rec_dict(r, "metrics").get("ci_covers") else 0.0) if base_all else None
-        cov_r9 = _mean_or_none(r9_rel, lambda r: 1.0 if _rec_dict(r, "metrics").get("ci_covers") else 0.0) if r9_base_all else None
+        cov_c = _mean_or_none(
+            c_rel,
+            lambda r: 1.0
+            if (_recomputed_released_ci_covers(r) is True and _rec_dict(r, "metrics").get("ci_covers") is True)
+            else 0.0,
+        )
+        cov_b = (
+            _mean_or_none(
+                b_rel,
+                lambda r: 1.0
+                if (_recomputed_released_ci_covers(r) is True and _rec_dict(r, "metrics").get("ci_covers") is True)
+                else 0.0,
+            )
+            if base_all
+            else None
+        )
+        cov_r9 = (
+            _mean_or_none(
+                r9_rel,
+                lambda r: 1.0
+                if (_recomputed_released_ci_covers(r) is True and _rec_dict(r, "metrics").get("ci_covers") is True)
+                else 0.0,
+            )
+            if r9_base_all
+            else None
+        )
         rt_c = _mean_or_none(c_recs, lambda r: r.get("runtime_sec"))
         per_law_rows.append(
             {
@@ -5612,11 +6439,35 @@ def _write_jobs_sha256_manifest(
     if not job_files:
         return None
     file_hashes: dict[str, str] = {}
+    job_entries: dict[str, dict[str, Any]] = {}
     agg = hashlib.sha256()
     for jp in job_files:
-        h = hashlib.sha256(jp.read_bytes()).hexdigest()
+        raw_b = jp.read_bytes()
+        h = hashlib.sha256(raw_b).hexdigest()
         file_hashes[jp.name] = h
         agg.update(f"{jp.name}:{h}\n".encode("utf-8"))
+        try:
+            rec = json.loads(raw_b.decode("utf-8"))
+        except Exception:
+            rec = None
+        if isinstance(rec, Mapping):
+            jk = str(rec.get("job_key") or jp.stem)
+            cap_bi = rec.get("capture_shift_batch_indep")
+            job_entries[jk] = {
+                "file": jp.name,
+                "sha256": h,
+                "status": rec.get("status"),
+                "variant": rec.get("variant"),
+                "commit_sha": rec.get("commit_sha"),
+                "oci_tree_sha1": rec.get("oci_tree_sha1"),
+                "study_input_digest": rec.get("study_input_digest"),
+                "checkpoint_config_sha256": rec.get("checkpoint_config_sha256"),
+                "prefix_study_input_digest": (
+                    cap_bi.get("prefix_study_input_digest")
+                    if isinstance(cap_bi, Mapping)
+                    else None
+                ),
+            }
     manifest = {
         "schema_version": "r10_dev_jobs_sha256_manifest_v1",
         "generated_utc": _utc_now_iso(),
@@ -5625,6 +6476,7 @@ def _write_jobs_sha256_manifest(
         "n_jobs": len(file_hashes),
         "aggregate_sha256": agg.hexdigest(),
         "files": file_hashes,
+        "jobs": job_entries,
     }
     _atomic_write_json(out_dir / "jobs_sha256_manifest.json", manifest)
     return manifest
@@ -6032,6 +6884,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.score_only:
         commit_sha = args.commit_sha.strip() or _git_head_sha()
+        oci_tree_sha = _git_oci_tree_sha1(commit_sha)
         dev_laws = _get_r10_dev_laws()
         dev_manifest_sha = str(_get_r10_dev_manifest()["manifest_sha256"])
         law_filter = {x.strip() for x in args.laws.split(",") if x.strip()}
@@ -6062,6 +6915,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "variant": args.variant,
                             "overrides": overrides,
                             "commit_sha": commit_sha,
+                            "oci_tree_sha1": oci_tree_sha,
                             "ckpt_path": str(jobs_dir / f"{job_key}.json"),
                             "force": bool(args.force),
                         }
@@ -6120,12 +6974,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(resumed={resumed_n}, errors={err_n}) in {total_wall:.1f}s",
             flush=True,
         )
+        jman_out = _write_jobs_sha256_manifest(
+            out_dir, commit_sha=commit_sha, variant=args.variant
+        )
+        jobs_manifest_sha = jman_out["aggregate_sha256"] if jman_out is not None else None
         _atomic_write_json(
             out_dir / "run_meta.json",
             {
                 "variant": args.variant,
                 "commit_sha": commit_sha,
+                "oci_tree_sha1": oci_tree_sha,
                 "overrides": overrides,
+                "jobs_manifest_sha256": jobs_manifest_sha,
                 "n_jobs": len(tasks),
                 "n_resumed": resumed_n,
                 "n_errors": err_n,

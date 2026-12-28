@@ -65,11 +65,15 @@ def _mock_clean_provenance() -> dict[str, Any]:
         "untracked_files": [],
         "untracked_files_sha256": "none",
         "worktree_content_sha256": wt,
+        "oci_tree_sha1": mod.FROZEN_R9_OCI_TREE_SHA1,
+        "archival_r9_baseline_commit": mod.FROZEN_R9_BASELINE_COMMIT,
+        "archival_r9_oci_tree_sha1": mod.FROZEN_R9_OCI_TREE_SHA1,
         "frozen_estimator_commit": _MOCK_FROZEN_COMMIT,
         "estimator_tree_matches_frozen": True,
         "baseline_config_provenance": {
             "v35_base_default_config_sha256": mod.FROZEN_V35_DEFAULT_CONFIG_SHA256,
             "round9_unified_default_config_sha256": mod.FROZEN_R9_DEFAULT_CONFIG_SHA256,
+            "archival_r9_oci_tree_sha1": mod.FROZEN_R9_OCI_TREE_SHA1,
         },
         "clinical_encoder_provenance": {
             "model_path": "/mock/tinyoncbert_6l_384d",
@@ -1850,16 +1854,16 @@ def test_astra_m1c_m1b_03_crash_safe_nonce_turnover_and_p2_03_ledger_head_harden
     head_doc["updated_utc"] = mod._utc_now_iso()
     head_p.write_text(json.dumps(head_doc, indent=2, sort_keys=True), encoding="utf-8")
 
-    # Second resume MUST recover cleanly, preserving aborted_nonce in known_run_nonces and appending n3!
+    # Second resume MUST idempotently adopt pending aborted_nonce so known_run_nonces validates 1-to-1!
     h2 = mod._acquire_one_shot_execution_claim(run_b1, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_b1)
     try:
-        assert len(h2.known_run_nonces) == 3
-        assert h2.known_run_nonces[0] == n1
-        assert h2.known_run_nonces[1] == aborted_nonce
-        assert h2.known_run_nonces[2] == h2.run_nonce
+        assert len(h2.known_run_nonces) == 2
+        assert h2.known_run_nonces == [n1, aborted_nonce]
+        assert h2.run_nonce == aborted_nonce
         claim_after = json.loads(claim_p.read_text(encoding="utf-8"))
         assert claim_after["known_run_nonces"] == h2.known_run_nonces
-        assert claim_after["recovery_history"][-1]["aborted_turnover_nonce"] == aborted_nonce
+        assert claim_after["recovery_history"][-1]["adopted_pending_turnover_nonce"] == aborted_nonce
+        assert mod._validate_known_run_nonces_for_claim(claim_after) == [n1, aborted_nonce]
     finally:
         h2.release()
 
@@ -2072,3 +2076,454 @@ def test_astra_m1c_p1_06_structural_prefix_verification_and_p1_07_exception_acco
         expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
     )
     assert ok_bp is False and "round9_unified_default_config_sha256" in msg_bp
+
+
+# ---------------------------------------------------------------------------
+# 12. External Astra M1c Re-Audit #1c Regressions (M1d: M1b-03 9/9 Matrix, P0-03, P1-07)
+# ---------------------------------------------------------------------------
+
+
+def _complete_synthetic_three_variant_from_handle(
+    root: Path,
+    handle: mod._OneShotClaimHandle,
+    prov: dict[str, Any],
+) -> tuple[
+    set[tuple[str, str, int, str]],
+    str,
+    str,
+    dict[tuple[str, int, str], tuple[Any, FactualStudy, Any]],
+]:
+    """Complete a minimal 3-variant sealed archive on an already-acquired (or recovered) claim handle."""
+    pred_dir = root / "predictions"
+    jobs_root = root / "jobs"
+    commits_dir = root / "commitments"
+    law_id, draw_idx, ctrl = "mock_law_rec", 0, "factual"
+    sid = f"r10_mock_{law_id}_{draw_idx}"
+    study = FactualStudy(
+        study_id=sid,
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.zeros((8, 2), dtype=np.float64),
+        X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    sdig = study.input_digest()
+    expected_keys: set[tuple[str, str, int, str]] = set()
+    commitments: list[dict[str, Any]] = []
+    for variant in ("round10_unified", "v35_base", "round9_unified"):
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        pred = _mock_pred("S3") if is_strict else CausalPrediction(
+            mu0=np.full(4, 0.35),
+            mu1=np.full(4, 0.45),
+            cate=np.full(4, 0.10),
+            propensity_q=np.full(4, 0.5),
+            ate=0.10,
+            ate_se=0.06,
+            ate_ci_low=-0.02,
+            ate_ci_high=0.22,
+            extra={"abstained": False},
+        )
+        art = mod.save_r10_prediction_npz(
+            pred,
+            pred_dir,
+            suite=mod.SUITE_NAME,
+            variant=variant,
+            law_id=law_id,
+            draw_idx=draw_idx,
+            control_kind=ctrl,
+            study_id=sid,
+            seed=0,
+            study_input_digest=sdig,
+            require_v3_strict=is_strict,
+        )
+        comm = mod.make_emission_commitment(
+            art,
+            suite=mod.SUITE_NAME,
+            provenance=prov,
+            claim_id=handle.claim_id,
+            claim_nonce=handle.run_nonce,
+            runtime_sec=1.0,
+        )
+        commitments.append(comm)
+        expected_keys.add((variant, law_id, draw_idx, ctrl))
+        job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+        rec = {
+            "job_key": job_key,
+            "suite": mod.SUITE_NAME,
+            "status": "ok",
+            "error": None,
+            "traceback": None,
+            "variant": variant,
+            "seed": 0,
+            "law_id": law_id,
+            "draw_idx": draw_idx,
+            "control_kind": ctrl,
+            "study_id": sid,
+            "study_input_digest": sdig,
+            "commit_sha": prov["git_head"],
+            "worktree_content_sha256": prov["worktree_content_sha256"],
+            "claim_id": handle.claim_id,
+            "claim_nonce": handle.run_nonce,
+            "outcome_type": "binary",
+            "has_ctx_notes": False,
+            "runtime_sec": 1.0,
+            "oracle": {"horizon": None},
+            "validation": {
+                "validate_ok": True,
+                "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": art["prediction_digest"],
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": float(pred.ate),
+                "ate_se": float(pred.ate_se),
+                "ate_ci_low": float(pred.ate_ci_low),
+                "ate_ci_high": float(pred.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred.mu0.tolist(),
+                "mu1_pred": pred.mu1.tolist(),
+                "cate_pred": pred.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+            "prediction_artifact": art,
+        }
+        j_path = jobs_root / variant / f"{job_key}.json"
+        c_path = commits_dir / f"{variant}__{job_key}.json"
+        mod._durable_atomic_write_json(j_path, rec)
+        mod._durable_atomic_write_json(c_path, comm, sanitize=False)
+        mod._record_completed_job_in_ledger(
+            handle,
+            job_path=j_path,
+            commit_path=c_path,
+            predictions_dir=pred_dir,
+            comm=comm,
+        )
+
+    comm_path = root / "emission_commitments.jsonl"
+    comm_lines = [
+        json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        for c in sorted(commitments, key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]))
+    ]
+    comm_path.write_text("\n".join(comm_lines) + "\n", encoding="utf-8")
+    comm_sha = mod._sha256_file(comm_path)
+
+    now_iso = mod._utc_now_iso()
+    run_meta = {
+        "schema_version": mod.SEALED_RUN_SCHEMA_VERSION,
+        "suite": mod.SUITE_NAME,
+        "blind_sealed_status": "ACTIVE",
+        "seed": 0,
+        "n_laws": 1,
+        "n_draws": 1,
+        "n_jobs_expected": 3,
+        "n_jobs_committed": 3,
+        "n_resumed": 0,
+        "n_errors": 0,
+        "workers": 1,
+        "run_start_utc": now_iso,
+        "run_end_utc": now_iso,
+        "calendar_wall_time_sec": 0.1,
+        "sum_job_wall_time_sec": 3.0,
+        "emission_commitments_sha256": comm_sha,
+        "code_provenance": prov,
+    }
+    meta_p = root / "run_meta.json"
+    mod._durable_atomic_write_json(meta_p, run_meta)
+    meta_sha = mod._sha256_file(meta_p)
+
+    mod._lock_one_shot_claim_for_scoring(
+        handle,
+        emission_commitments_sha256=comm_sha,
+        run_meta_sha256=meta_sha,
+        text_controls_sha256=None,
+        gate6_probes_sha256=None,
+    )
+    sc_stub = {
+        "suite": mod.SUITE_NAME,
+        "generated_utc": now_iso,
+        "gates": {f"gate{i}": {"passed": True, "checks": {}} for i in range(1, 6)},
+    }
+    sc_p = root / "scorecard_d8_strict.json"
+    mod._durable_atomic_write_json(sc_p, sc_stub)
+    sc_sha = mod._sha256_file(sc_p)
+    claim_sha = mod._complete_one_shot_execution_claim(
+        handle,
+        emission_commitments_sha256=comm_sha,
+        run_meta_sha256=meta_sha,
+        text_controls_sha256=None,
+        gate6_probes_sha256=None,
+        scorecard_sha256=sc_sha,
+    )
+    handle.release()
+    return expected_keys, comm_sha, claim_sha, {(law_id, draw_idx, ctrl): (types.SimpleNamespace(law_id=law_id), study, None)}
+
+
+def _make_mock_rescore_hooks(
+    oracle_map: dict[tuple[str, int, str], tuple[Any, FactualStudy, Any]],
+    *,
+    ate_bump_variant: str | None = None,
+    scorecard_mismatch: bool = False,
+) -> dict[str, Any]:
+    def _oracle_provider(lid: str, di: int, ctrl_k: str) -> tuple[Any, FactualStudy, Any]:
+        return oracle_map[(lid, di, ctrl_k)]
+
+    def _eval_fn(
+        *,
+        law: Any,
+        draw_idx: int,
+        control_kind: str,
+        study: FactualStudy,
+        truth: Any,
+        pred: CausalPrediction,
+        variant: str,
+        runtime_sec: float,
+        commit_sha: str,
+        study_digest: str,
+    ) -> dict[str, Any]:
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        ate_val = float(pred.ate) + (0.1 if (ate_bump_variant is not None and variant == ate_bump_variant) else 0.0)
+        return {
+            "job_key": f"{law.law_id}__d{draw_idx}__{control_kind}",
+            "status": "ok",
+            "variant": variant,
+            "commit_sha": commit_sha,
+            "study_input_digest": study_digest,
+            "runtime_sec": runtime_sec,
+            "law_id": law.law_id,
+            "draw_idx": draw_idx,
+            "control_kind": control_kind,
+            "outcome_type": "binary",
+            "oracle": {"horizon": None},
+            "validation": {
+                "validate_ok": True,
+                "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": str(
+                    pred.digest(study.study_id, variant, version=("v3" if is_strict else "v1"), strict=is_strict)
+                ),
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": ate_val,
+                "ate_se": float(pred.ate_se),
+                "ate_ci_low": float(pred.ate_ci_low),
+                "ate_ci_high": float(pred.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred.mu0.tolist(),
+                "mu1_pred": pred.mu1.tolist(),
+                "cate_pred": pred.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+        }
+
+    def _scorer_fn(c_all: Any, b_all: Any, r9_all: Any = None) -> dict[str, Any]:
+        return {
+            "suite": mod.SUITE_NAME,
+            "generated_utc": mod._utc_now_iso(),
+            "gates": {
+                f"gate{i}": {"passed": (False if (scorecard_mismatch and i == 1) else True), "checks": {}}
+                for i in range(1, 6)
+            },
+        }
+
+    return {
+        "oracle_provider": _oracle_provider,
+        "evaluator_fn": _eval_fn,
+        "scorer_fn": _scorer_fn,
+    }
+
+
+def test_astra_m1d_m1b_03_all_9_two_interruption_pairs_and_completion_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1b-03 (M1d): Exercise ALL 9 ordered pairs of consecutive resume interruptions
+    `{after_head, after_claim, after_mirror} x {after_head, after_claim, after_mirror}` through
+    immediate validation, synthetic 3-variant completion, AND BOTH structural & full `verify_sealed_run`!"""
+    prov = _mock_clean_provenance()
+    orig_write = mod._durable_atomic_write_json
+
+    def _run_interrupted_resume(
+        run_d: Path, reg_d: Path, crash_target: str
+    ) -> None:
+        claim_p, _ = mod._suite_claim_paths(reg_d)
+        _, head_p = mod._suite_ledger_paths(reg_d)
+        mirror_p = run_d / mod.ONE_SHOT_CLAIM_FILENAME
+        target_p = {"head": head_p, "claim": claim_p, "mirror": mirror_p}[crash_target].resolve()
+        saw_head = False
+
+        def _crash_after_target(path: Path, payload: Any, *, sanitize: bool = True) -> None:
+            nonlocal saw_head
+            orig_write(path, payload, sanitize=sanitize)
+            p_res = Path(path).resolve()
+            if p_res == head_p.resolve():
+                saw_head = True
+            # For crash_target='mirror', trigger on the turnover mirror write (after head), or on repair write!
+            if p_res == target_p and (crash_target != "mirror" or saw_head):
+                raise RuntimeError(f"injected_crash_after_{crash_target}")
+
+        monkeypatch.setattr(mod, "_durable_atomic_write_json", _crash_after_target)
+        try:
+            with pytest.raises(RuntimeError, match=f"injected_crash_after_{crash_target}"):
+                mod._acquire_one_shot_execution_claim(
+                    run_d, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_d
+                )
+        finally:
+            monkeypatch.setattr(mod, "_durable_atomic_write_json", orig_write)
+        # Simulate dead prior owner on claim if status became in_progress after a claim crash
+        c_doc = json.loads(claim_p.read_text(encoding="utf-8"))
+        if c_doc.get("status") == "in_progress":
+            c_doc["pid"] = 999999999
+            orig_write(claim_p, c_doc, sanitize=False)
+            if crash_target == "mirror":
+                orig_write(mirror_p, c_doc, sanitize=False)
+
+    for first_pt in ("head", "claim", "mirror"):
+        for second_pt in ("head", "claim", "mirror"):
+            run_d = tmp_path / f"pair_{first_pt}_{second_pt}"
+            reg_d = tmp_path / f"reg_{first_pt}_{second_pt}"
+            h0 = mod._acquire_one_shot_execution_claim(
+                run_d, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_d
+            )
+            mod._mark_one_shot_claim_interrupted(h0, reason="initial_crash")
+            h0.release()
+
+            # Inject TWO consecutive resume interruptions!
+            _run_interrupted_resume(run_d, reg_d, first_pt)
+            _run_interrupted_resume(run_d, reg_d, second_pt)
+
+            # Third resume MUST recover cleanly, validate immediately, complete 3-variant archive, & pass BOTH verifiers!
+            h_ok = mod._acquire_one_shot_execution_claim(
+                run_d, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_d
+            )
+            claim_p, _ = mod._suite_claim_paths(reg_d)
+            claim_doc = json.loads(claim_p.read_text(encoding="utf-8"))
+            assert mod._validate_known_run_nonces_for_claim(claim_doc) == h_ok.known_run_nonces
+
+            exp_keys, comm_sha, claim_sha, oracle_map = _complete_synthetic_three_variant_from_handle(
+                run_d, h_ok, prov
+            )
+            hooks = _make_mock_rescore_hooks(oracle_map)
+            kw_common = dict(
+                expected_git_head=_MOCK_HEAD,
+                expected_manifest_sha256=_MOCK_MANIFEST,
+                expected_generator_sha256=_MOCK_GENERATOR,
+                expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+                expected_commitments_sha256=comm_sha,
+                expected_claim_sha256=claim_sha,
+                expected_job_keys=exp_keys,
+                expected_total_jobs=3,
+                require_text_controls=False,
+                _claim_root_override=reg_d,
+            )
+            rep_struct = mod.verify_sealed_run(run_d, recompute_scorecard=False, **kw_common)
+            assert rep_struct["structural_integrity_verified"] is True
+            assert rep_struct["one_shot_claim_verified"] is True
+            assert rep_struct["n_jobs_validated"] == 3 and rep_struct["n_jobs_scored"] == 0
+
+            rep_full = mod.verify_sealed_run(run_d, recompute_scorecard=True, **hooks, **kw_common)
+            assert rep_full["oracle_rescore_verified"] is True
+            assert rep_full["full_scorecard_verified"] is True
+            assert rep_full["n_jobs_scored"] == 3 and rep_full["n_jobs_failed"] == 0
+
+
+def test_astra_m1d_p0_03_mandatory_baseline_prov_and_p1_07_exclusive_verification_accounting(
+    tmp_path: Path,
+) -> None:
+    """P0-03 & P1-07 (M1d): Mandatory baseline_config_provenance; zero double-count on late oracle/scorecard mismatch;
+    never allow attempted > expected or adopt untrusted run_meta.n_jobs_expected=999!"""
+    # (1) P0-03: Removing baseline_config_provenance OR setting it to None MUST fail verify_clean_frozen_provenance!
+    for mode in ("delete", "none"):
+        p_bad = _mock_clean_provenance()
+        if mode == "delete":
+            del p_bad["baseline_config_provenance"]
+        else:
+            p_bad["baseline_config_provenance"] = None
+        ok_p, msg_p = mod.verify_clean_frozen_provenance(
+            p_bad,
+            expected_git_head=_MOCK_HEAD,
+            expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR,
+            expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+        )
+        assert ok_p is False and "baseline_config_provenance" in msg_p
+
+    # (2) P1-07 #1a: Late oracle mismatch on final baseline (job 3/3) MUST report scored=2, failed=1, missing=0 (NO 3+1=4!)
+    prov = _mock_clean_provenance()
+    run_3 = tmp_path / "run_late_oracle"
+    reg_3 = tmp_path / "reg_late_oracle"
+    h3 = mod._acquire_one_shot_execution_claim(run_3, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_3)
+    exp_keys3, comm_sha3, claim_sha3, oracle_map3 = _complete_synthetic_three_variant_from_handle(run_3, h3, prov)
+    hooks_bad_last = _make_mock_rescore_hooks(oracle_map3, ate_bump_variant="v35_base")
+    kw3 = dict(
+        expected_git_head=_MOCK_HEAD,
+        expected_manifest_sha256=_MOCK_MANIFEST,
+        expected_generator_sha256=_MOCK_GENERATOR,
+        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+        expected_commitments_sha256=comm_sha3,
+        expected_claim_sha256=claim_sha3,
+        expected_job_keys=exp_keys3,
+        expected_total_jobs=3,
+        require_text_controls=False,
+        _claim_root_override=reg_3,
+    )
+    with pytest.raises(mod.SealedVerificationError, match="Oracle rescore mismatch") as exc_ora:
+        mod.verify_sealed_run(run_3, recompute_scorecard=True, **hooks_bad_last, **kw3)
+    ac_ora = exc_ora.value.accounting
+    assert ac_ora["n_jobs_expected"] == 3
+    assert ac_ora["n_jobs_attempted"] == 3
+    assert ac_ora["n_jobs_validated"] == 3
+    assert ac_ora["n_jobs_scored"] == 2
+    assert ac_ora["n_jobs_failed"] == 1
+    assert ac_ora["n_jobs_missing"] == 0
+    assert ac_ora["n_jobs_scored"] + ac_ora["n_jobs_failed"] + ac_ora["n_jobs_missing"] == ac_ora["n_jobs_expected"]
+
+    # (3) P1-07 #1b: Final scorecard mismatch AFTER all 3/3 jobs rescored -> scored=3, failed=0, archive_level_failure=True!
+    hooks_bad_sc = _make_mock_rescore_hooks(oracle_map3, scorecard_mismatch=True)
+    with pytest.raises(mod.SealedVerificationError, match="scorecard_d8_strict mismatch") as exc_sc:
+        mod.verify_sealed_run(run_3, recompute_scorecard=True, **hooks_bad_sc, **kw3)
+    ac_sc = exc_sc.value.accounting
+    assert ac_sc["n_jobs_expected"] == 3
+    assert ac_sc["n_jobs_scored"] == 3
+    assert ac_sc["n_jobs_failed"] == 0
+    assert ac_sc["n_jobs_missing"] == 0
+    assert ac_sc["archive_level_failure"] is True
+    assert ac_sc["failure_stage"] == "scorecard"
+    assert ac_sc["n_jobs_scored"] + ac_sc["n_jobs_failed"] + ac_sc["n_jobs_missing"] == ac_sc["n_jobs_expected"]
+
+    # (4) P1-07 #2a: 9-job fixture with run_meta.n_errors=2 -> attempted <= 9 (NEVER 11!) & exact conservation!
+    run_9 = tmp_path / "run_9_meta_err"
+    reg_9 = tmp_path / "reg_9_meta_err"
+    exp_keys9, comm_sha9, reg_out9, _ = _populate_mock_sealed_run(run_9, claim_reg=reg_9)
+    assert len(exp_keys9) == 9
+    mp9 = run_9 / "run_meta.json"
+    m9 = json.loads(mp9.read_text(encoding="utf-8"))
+    m9["n_errors"] = 2
+    mp9.write_text(json.dumps(m9, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="n_errors") as exc_m9:
+        mod.verify_sealed_run(run_9, **_verify_mock_kw(comm_sha=comm_sha9, exp_keys=exp_keys9, reg_dir=reg_out9))
+    ac_m9 = exc_m9.value.accounting
+    assert ac_m9["n_jobs_expected"] == 9
+    assert ac_m9["n_jobs_attempted"] <= 9
+    assert ac_m9["n_jobs_scored"] + ac_m9["n_jobs_failed"] + ac_m9["n_jobs_missing"] == 9
+    assert ac_m9["n_errors"] == 2 and ac_m9["metadata_invalid"] is True
+
+    # (5) P1-07 #2b: 9-job fixture with run_meta.n_jobs_expected=999 -> preserves authoritative expected=9 (NEVER 999!)
+    m9_exp = json.loads(mp9.read_text(encoding="utf-8"))
+    m9_exp["n_errors"] = 0
+    m9_exp["n_jobs_expected"] = 999
+    mp9.write_text(json.dumps(m9_exp, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="n_jobs_expected") as exc_e999:
+        mod.verify_sealed_run(run_9, **_verify_mock_kw(comm_sha=comm_sha9, exp_keys=exp_keys9, reg_dir=reg_out9))
+    ac_999 = exc_e999.value.accounting
+    assert ac_999["n_jobs_expected"] == 9
+    assert ac_999["submitted_run_meta_n_jobs_expected"] == 999
+    assert ac_999["n_jobs_attempted"] <= 9
+    assert ac_999["metadata_invalid"] is True
