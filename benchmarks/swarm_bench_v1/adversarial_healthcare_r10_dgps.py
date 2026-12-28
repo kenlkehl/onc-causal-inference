@@ -162,23 +162,23 @@ _SMALL_MANUAL_CFG = {
     "sealed_eval": {"d": 16},
 }
 
-# Globally C^2 7-Lock 1D Canonical-SI Ratio Wave parameters (gamma, scale):
-#   w = clip(|u| / L_j, 0, 1),  v = 4*w - 2*w^2 - 1 ~ Unif(-1, +1) on attainable |u| <= L_j,
-#   t = clip((|u| - L_j) / (0.50 - L_j), 0, 1),  env = 1 - (10*t^3 - 15*t^4 + 6*t^5) (=== 1 on |u| <= L_j!),
-#   psi_j(u) = tanh(gamma * v) * env  for |u| < 0.50, 0.0 otherwise  (distributively symmetric: psi(u) =^d -psi(u)!),
+# Globally C^infinity Odd-Cubic 6-Lock Canonical-SI Fold-Change Wave parameters (gamma, scale, c_star, bump_alpha):
+#   w = u / L_j,  poly = w * (w^2 - c_star^2)   [exact odd, C^infinity analytic at u = 0; NO |u|, NO clip!],
+#   bump = exp(-bump_alpha * (1 / (1 - 4*u^2) - 1)) for |u| < 0.50 (C^infinity compactly supported on (-0.50, +0.50)),
+#   psi_j(u) = tanh(gamma * poly) * bump,
 #   r_j(C_e, C_r) = scale * ([-psi_j(z-2) + psi_j(z-3) - psi_j(z-4)] + [+psi_j(z+2) - psi_j(z+3) + psi_j(z+4)])
-#   where z = log10(C_r / C_e).
-# Pure 1D odd function of canonical SI log-ratio z = log10(C_r / C_e):
-#   Lock 1 (strictly decimal-blind: M, ld, strip_dec, 1{M_r>M_e}, U_e, U_r, unit_agree) -> exact algebraic 0 on discrete grid;
-#   Lock 2 (unit-blind + decimal-parsed 1{D_r>D_e} + unit_agree, Astra P0-01) -> exact algebraic 0 on discrete grid;
-#   Lock 3 (digit-blind: B_e, B_r, U_e, U_r, unit_agree) -> exact 0 in continuous limit (distributively symmetric for ALL odd heads!),
-#          bounded discrete 2-decimal rounding residual r^2_disc <= 2e-10;
-#   Lock 4 (visit-order-blind unordered {C_e, C_r}) -> exact algebraic 0 on discrete grid (r_j(-z) == -r_j(z));
-#   Lock 5 (single-visit canonical-SI oracle C_r or C_e + ALL 40 additive 58-family features) -> exact algebraic 0 on discrete grid;
-#   Lock 6 (ALL 18 same-sign 58-family features + Astra P0-01) -> exact algebraic 0 on discrete grid (subset of Lock 2).
-_STEEP_WAVE_CFG: dict[str, tuple[float, float]] = {
-    "dev": (4.0, 1.50),
-    "sealed_eval": (4.4, 1.48),
+#   where z = log10(C_r / C_e). Because psi_j is odd, r_j(-z) === +r_j(z) depends strictly on unsigned canonical-SI
+#   fold-change |log10(C_r / C_e)|, resolving the Klein-4 identity (sigma_disp = sigma_visit o sigma_unit on U_e != U_r):
+#     1. Strictly decimal-blind (M, ld, strip_dec, 1{M_r>M_e}, U_e, U_r, unit_agree) -> exact discrete-grid 0 (B_r -> 1-B_r);
+#     2. Unit-blind + decimal-parsed 1{D_r>D_e} + unit_agree + ALL 22 same-sign 58-family features JOINTLY -> exact discrete-grid 0 (sigma_unit);
+#     3. Digit-blind (B_e, B_r, U_e, U_r, unit_agree) across ALL odd nonlinear heads -> exact discrete-grid 0 mean & skewness (M_e <-> M_r);
+#     4. ALL 36 additive 58-family features JOINTLY (incl. (tf_width_raw, tf_raw_raw, tf_raw_sq) unordered gap!) AND ALL
+#        pure-equality surface interactions ((label_r - label_e) * eq_dot_pos * eq_first_digit) -> exact discrete-grid 0 (sigma_disp);
+#     5. Single-visit canonical-SI oracle (C_r alone OR C_e alone) -> exact discrete-grid 0 (B_e -> 1-B_e or B_r -> 1-B_r);
+#     6. Neutral same-unit baseline (U_e == U_r -> r_j === 0).
+_STEEP_WAVE_CFG: dict[str, tuple[float, float, float, float]] = {
+    "dev": (100.0, 1.50, 0.42, 0.10),
+    "sealed_eval": (104.0, 1.48, 0.42, 0.10),
 }
 
 
@@ -2312,18 +2312,24 @@ def _canonicalize_numeric_batch(split: SplitType, raw_disp: np.ndarray, uflags: 
 
 
 def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, _Arm, _Arm]:
-    """Exact globally C^2 7-Lock 1D canonical-SI ratio laws (bin, cont, rmst).
+    """Exact globally C^infinity odd-cubic 6-Lock canonical-SI fold-change laws (bin, cont, rmst).
 
-    Every outcome family uses exact odd responses around baseline over the pure 1D canonical-SI
-    log-ratio wave ``r_j(C_e, C_r) = Psi_j(log10(C_r / C_e))`` using the symmetric-CDF flat-top
-    C^2 kernel ``v = 4*w - 2*w^2 - 1 ~ Unif(-1, +1)`` on all attainable ``|u| <= L_j``:
-      - Globally C^2 steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
-      - Exact algebraic 0.0 Bayes R^2 on the discrete displayed-rounded grid under Locks 1 (strictly
-        decimal-blind), 2 (unit-blind + decimal-parsed ordering + unit-agree + Astra P0-01), 4 (visit-
-        order-blind), 5 (single-visit + ALL 40 additive 58-family features), 6 (ALL 18 same-sign
-        58-family features), AND exact continuous distributive symmetry (bounded discrete residual
-        r^2_disc <= 2e-10 for ALL odd nonlinear heads!) under Lock 3 (digit-blind `(B, U)`);
-      - High canonical-SI learnability (`R2_SI >= 0.85` on `(z1, z2, z3)`) AND strong noisy learnability;
+    Every outcome family uses exact odd responses around baseline over the pure 1D unsigned canonical-SI
+    fold-change wave ``r_j(C_e, C_r) = Psi_j(log10(C_r / C_e))`` (with ``r_j(-z) === +r_j(z)``) built from
+    the globally C^infinity compactly supported odd-cubic kernel ``psi_j(u) = tanh(gamma * w * (w^2 - c*^2)) *
+    exp(-alpha * (1 / (1 - 4*u^2) - 1))`` on ``|u| < 0.50`` (zero ``|u|``, zero ``clip``, zero interior joins!):
+      - Globally C^infinity steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
+      - Exact algebraic 0.0 joint Bayes R^2 on the discrete displayed-rounded grid under ALL 6 locks:
+        (1) strictly decimal-blind `(M, ld, strip_dec, 1{M_r>M_e}, U_e, U_r, unit_agree)`,
+        (2) unit-blind + decimal-parsed `1{D_r>D_e}` + `unit_agree` + ALL 22 same-sign 58-family features JOINTLY,
+        (3) digit-blind `(B_e, B_r, U_e, U_r, unit_agree)` across ALL odd nonlinear heads with exact discrete-grid
+            zero mean and zero skewness (`M_e <-> M_r` exact measure-preserving involution!),
+        (4) ALL 36 additive 58-family features JOINTLY (incl. `(tf_width_raw, tf_raw_raw, tf_raw_sq)` unordered-gap
+            reconstruction) AND ALL pure-equality surface interactions `(label_r - label_e) * eq_dot_pos * eq_first_digit`
+            (`sigma_disp`: `D_e <-> D_r` at fixed `(U_e, U_r)`),
+        (5) single-visit canonical-SI oracle (`C_r` alone OR `C_e` alone),
+        (6) neutral same-unit baseline (`U_e == U_r`);
+      - High canonical-SI learnability (`R2_SI >= 0.85`) AND strong noisy learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """
     v1e = np.maximum(canon_vals[:, 0], 1e-9)
@@ -2333,24 +2339,25 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
     v3e = np.maximum(canon_vals[:, 4], 1e-9)
     v3r = np.maximum(canon_vals[:, 5], 1e-9)
 
-    gamma, scale = _STEEP_WAVE_CFG[law.split]
+    gamma, scale, c_star, bump_alpha = _STEEP_WAVE_CFG[law.split]
     bounds = _NUMERIC_DISP_BOUNDS[law.split]
 
     def _ratio_7lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
         lo_b, hi_b, _ = bounds[role_idx]
         half_span = math.log10(hi_b / lo_b)
-        gap_span = 0.50 - half_span
         z = np.log10(vr / ve)
 
         def _p0(u: np.ndarray) -> np.ndarray:
-            au = np.abs(u)
-            in_s = au < 0.50
-            uc = np.where(in_s, au, 0.0)
-            w = np.clip(uc / half_span, 0.0, 1.0)
-            v = 4.0 * w - 2.0 * (w * w) - 1.0
-            t = np.clip((uc - half_span) / gap_span, 0.0, 1.0)
-            env = 1.0 - (10.0 * (t**3) - 15.0 * (t**4) + 6.0 * (t**5))
-            return np.where(in_s, np.tanh(gamma * v) * env, 0.0)
+            in_s = np.abs(u) < 0.50
+            uc = np.where(in_s, u, 0.0)
+            t2_raw = 1.0 - 4.0 * (uc * uc)
+            active = in_s & (t2_raw > 1e-4)
+            ua = np.where(active, uc, 0.0)
+            t2 = np.where(active, t2_raw, 1.0)
+            w = ua / half_span
+            poly = w * (w * w - c_star * c_star)
+            bump = np.where(active, np.exp(-bump_alpha * (1.0 / t2 - 1.0)), 0.0)
+            return np.where(active, np.tanh(gamma * poly) * bump, 0.0)
 
         pos = -_p0(z - 2.0) + _p0(z - 3.0) - _p0(z - 4.0)
         neg = +_p0(z + 2.0) - _p0(z + 3.0) + _p0(z + 4.0)
