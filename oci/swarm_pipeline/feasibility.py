@@ -1263,6 +1263,60 @@ def _fit_arm_sym_oal_weights(
     return omega, float(0.5 * (r2s[0] + r2s[1]))
 
 
+def _dropped_propensity_resid_coupling_z(
+    e_in_c: np.ndarray,
+    e_oal_in: np.ndarray,
+    a_tr: np.ndarray,
+    r0_s: np.ndarray,
+    r1_s: np.ndarray,
+) -> tuple[float, float]:
+    """Swap- & affine-Y-invariant HC1 z-stats between dropped propensity logit and Y - mu_A.
+
+    Tests whether propensity variation dropped by e_oal (Delta_eta = logit(e_in) - proj(logit(e_in)|logit(e_oal)))
+    retains residual within-arm confounding with r_A = (Y - mu_A) / sd_Y.
+    Under ANY true pure IV, E[Delta_eta * r_A | A=a] = 0; under residual nonlinear/orthogonal
+    confounding captured by e_in and missed by mu_in, Delta_eta is strongly coupled to r_A
+    without IPW weight variance explosion.
+    """
+    n_tr = int(a_tr.size)
+    if n_tr < 16:
+        return 0.0, 0.0
+    eta0 = np.log(e_in_c / (1.0 - e_in_c))
+    eta_o = np.log(e_oal_in / (1.0 - e_oal_in))
+    e0_c = eta0 - float(np.mean(eta0))
+    var_e0 = float(np.dot(e0_c, e0_c))
+    if var_e0 <= 1e-12:
+        return 0.0, 0.0
+    eo_c = eta_o - float(np.mean(eta_o))
+    den_o = float(np.dot(eo_c, eo_c))
+    slope = (float(np.dot(e0_c, eo_c)) / den_o) if den_o > 1e-12 else 0.0
+    d_eta = e0_c - slope * eo_c
+    # Only flag genuinely dropped propensity signal (>5% of logit(e_in) variance).
+    if float(np.dot(d_eta, d_eta)) <= 0.05 * var_e0:
+        return 0.0, 0.0
+
+    u_pool = np.zeros(n_tr, dtype=np.float64)
+    z_arms: list[float] = []
+    for arm_v, r_arm in ((0, r0_s), (1, r1_s)):
+        ma = a_tr == arm_v
+        na = int(np.sum(ma))
+        if na < 6:
+            z_arms.append(0.0)
+            continue
+        de_a = d_eta[ma] - float(np.mean(d_eta[ma]))
+        ra_c = r_arm[ma] - float(np.mean(r_arm[ma]))
+        u_a = de_a * ra_c
+        u_pool[ma] = u_a
+        v_a = float(np.var(u_a, ddof=1)) / float(na)
+        m_a = abs(float(np.mean(u_a)))
+        z_arms.append((m_a / math.sqrt(v_a)) if v_a > 1e-18 else 0.0)
+
+    v_p = float(np.var(u_pool, ddof=1)) / float(n_tr)
+    m_p = abs(float(np.mean(u_pool)))
+    z_pool = (m_p / math.sqrt(v_p)) if v_p > 1e-18 else 0.0
+    return float(z_pool), float(max(z_arms) if z_arms else 0.0)
+
+
 def fit_fold_local_oal_propensity_blend(
     *,
     X_tr: np.ndarray,
@@ -1279,6 +1333,8 @@ def fit_fold_local_oal_propensity_blend(
     mu1_in: np.ndarray,
     in_folds: np.ndarray,
     eta_clip: float,
+    Z_extra_tr: np.ndarray | None = None,
+    Z_extra_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]:
     """Strictly D_{-k}-local Shortreed-Ertefaie outcome-adaptive L2 propensity & Riesz blend (R10 B1+).
 
@@ -1289,9 +1345,10 @@ def fit_fold_local_oal_propensity_blend(
     Invariances (exact):
       - Strictly D_{-k}-local: ZERO contact with validation (Y_va, A_va) or query rows.
       - Exact treatment-swap (A <-> 1-A) symmetry via arm-symmetrized outcome weights,
-        swap-symmetrized L2 logistic regression, and swap-invariant objective J(tau).
+        swap-symmetrized L2 logistic regression, swap-invariant Hausman bias-shift +
+        dropped-logit residual-confounding guard, and swap-invariant objective J(tau).
       - Exact affine-Y (c > 0 and c < 0) invariance via inner-train unit-SD Y standardization
-        and scale-normalized AIPW variance + squared prognostic SMD balance penalty.
+        and scale-normalized AIPW variance + debiased Hausman shift + prognostic SMD penalties.
       - Exact column-permutation invariance via sign-canonicalized column sorting.
     """
     e_va_arr = np.asarray(e_va, dtype=np.float64)
@@ -1313,6 +1370,23 @@ def fit_fold_local_oal_propensity_blend(
         or f_in.size != n_tr
     ):
         return e_va_arr, a0_va_out, a1_va_out, diag
+
+    # Optional strictly (X,A)-only cross-modal / bilinear basis columns appended before canonical sort.
+    X_tr_work = np.asarray(X_tr, dtype=np.float64)
+    X_va_work = np.asarray(X_va, dtype=np.float64)
+    if Z_extra_tr is not None and Z_extra_va is not None:
+        ze_tr = np.asarray(Z_extra_tr, dtype=np.float64)
+        ze_va = np.asarray(Z_extra_va, dtype=np.float64)
+        if (
+            ze_tr.ndim == 2
+            and ze_va.ndim == 2
+            and ze_tr.shape[0] == n_tr
+            and ze_va.shape[0] == X_va_work.shape[0]
+            and ze_tr.shape[1] == ze_va.shape[1]
+            and ze_tr.shape[1] >= 1
+        ):
+            X_tr_work = np.hstack([X_tr_work, ze_tr])
+            X_va_work = np.hstack([X_va_work, ze_va])
 
     m0_tr = a_tr == 0
     m1_tr = a_tr == 1
@@ -1350,8 +1424,8 @@ def fit_fold_local_oal_propensity_blend(
     tr_cols: list[np.ndarray] = []
     va_cols: list[np.ndarray] = []
     col_keys: list[bytes] = []
-    for j in range(X_tr.shape[1]):
-        c_tr = X_tr[:, j]
+    for j in range(X_tr_work.shape[1]):
+        c_tr = X_tr_work[:, j]
         fin_tr = np.isfinite(c_tr)
         if int(np.sum(fin_tr)) < 4:
             continue
@@ -1367,7 +1441,7 @@ def fit_fold_local_oal_propensity_blend(
         if (not math.isfinite(sd_s)) or sd_s <= 1e-12:
             continue
         z_tr_j = np.clip(xc_s / sd_s, -8.0, 8.0)
-        c_va = X_va[:, j]
+        c_va = X_va_work[:, j]
         x_va_i = np.where(np.isfinite(c_va), c_va, med_j)
         z_va_j = np.clip(((x_va_i / max_a) - mu_s) / sd_s, -8.0, 8.0)
         tr_cols.append(z_tr_j)
@@ -1446,6 +1520,8 @@ def fit_fold_local_oal_propensity_blend(
     a_f = a_tr.astype(np.float64)
     mu0_arr = np.asarray(mu0_in, dtype=np.float64).reshape(-1)
     mu1_arr = np.asarray(mu1_in, dtype=np.float64).reshape(-1)
+    r0_s = (y_arr - mu0_arr) / sd_y_tr
+    r1_s = (y_arr - mu1_arr) / sd_y_tr
     r2_mu_arms: list[float] = []
     for arm_v, mu_a in ((0, mu0_arr), (1, mu1_arr)):
         ma = a_tr == arm_v
@@ -1455,14 +1531,35 @@ def fit_fold_local_oal_propensity_blend(
             r2_mu_arms.append(max(0.0, min(1.0, 1.0 - mse_a / va_y)))
     r2_mu_bar = max(0.05, float(np.mean(r2_mu_arms)) if r2_mu_arms else 0.05)
 
-    def _eval_j(al0_cand: np.ndarray, al1_cand: np.ndarray) -> tuple[float, float]:
+    def _shift_bias_and_z(vec: np.ndarray) -> tuple[float, float]:
+        m_v = float(np.mean(vec))
+        v_v = float(np.var(vec, ddof=1)) / float(max(n_tr, 2))
+        # Soft-thresholded excess squared shift (zero below sqrt(2)-sigma null noise so pure-IV
+        # variance inflation does not penalize tau -> 1, while true confounding shifts pay full B^2).
+        b2_v = max(0.0, m_v * m_v - 2.0 * v_v)
+        if v_v <= 1e-18:
+            z_v = 0.0 if abs(m_v) <= 1e-12 else 1e6
+        else:
+            z_v = abs(m_v) / math.sqrt(v_v)
+        return float(b2_v), float(z_v)
+
+    def _eval_j(al0_cand: np.ndarray, al1_cand: np.ndarray) -> tuple[float, float, float, float, float]:
         phi = (
-            (mu1_arr - mu0_arr)
-            + a_f * al1_cand * (y_arr - mu1_arr)
-            - (1.0 - a_f) * al0_cand * (y_arr - mu0_arr)
-        ) / sd_y_tr
+            (mu1_arr - mu0_arr) / sd_y_tr
+            + a_f * al1_cand * r1_s
+            - (1.0 - a_f) * al0_cand * r0_s
+        )
         var_aipw = float(np.var(phi, ddof=1)) / float(max(n_tr, 2))
-        # Prognostic score imbalance (catches nonlinear & orthogonal confounding!)
+        # Exact nonparametric Hausman weight-shift bias-squared identity (zero under ANY pure IV;
+        # strictly positive under ANY residual nonlinear/orthogonal confounding captured by e_in!)
+        d1 = a_f * (al1_cand - al1_in_c) * r1_s
+        d0 = (1.0 - a_f) * (al0_cand - al0_in_c) * r0_s
+        delta = d1 - d0
+        b2_ate, z_ate = _shift_bias_and_z(delta)
+        b2_0, z_0 = _shift_bias_and_z(d0)
+        b2_1, z_1 = _shift_bias_and_z(d1)
+        z_arm_max = max(z_0, z_1)
+        # Prognostic score imbalance (catches nonlinear & orthogonal confounding captured by mu!)
         bal_mu = 0.5 * (
             _weighted_smd_sq_1d(mu0_arr, a_tr, al0_cand, al1_cand)
             + _weighted_smd_sq_1d(mu1_arr, a_tr, al0_cand, al1_cand)
@@ -1474,33 +1571,65 @@ def fit_fold_local_oal_propensity_blend(
             w1_n = al1_cand[m1_tr] / max(float(np.sum(al1_cand[m1_tr])), 1e-12)
             diff_z = (w1_n @ Z_tr[m1_tr]) - (w0_n @ Z_tr[m0_tr])
             bal_x = float(np.dot(w_bar_sq, diff_z * diff_z)) / w_bar_sq_sum
-        # Dimensionless MSE = Var(ATE)/Var(Y) + 2 * (Bias^2 proxy / Var(Y))
-        j_val = var_aipw + 2.0 * (r2_mu_bar * bal_mu + r2_lin_bar * bal_x)
-        return float(j_val), float(var_aipw)
+        # Dimensionless MSE = Var(ATE)/Var(Y) + debiased Hausman shift Bias^2 + prognostic/covariate SMD^2
+        j_val = (
+            var_aipw
+            + 2.0 * b2_ate
+            + (b2_0 + b2_1)
+            + 2.0 * (r2_mu_bar * bal_mu + r2_lin_bar * bal_x)
+        )
+        return float(j_val), float(var_aipw), float(z_ate), float(z_arm_max), float(b2_ate)
 
-    j_base, var_base = _eval_j(al0_in_c, al1_in_c)
+    j_base, var_base, _, _, _ = _eval_j(al0_in_c, al1_in_c)
     best_lam: float | None = None
     best_tau = 0.0
     best_j = j_base
     best_var = var_base
+    best_z_ate = 0.0
+    best_z_arm_max = 0.0
+    best_b2_ate = 0.0
+    max_z_drop_pool = 0.0
+    max_z_drop_arm = 0.0
     tau_grid = (0.25, 0.50, 0.75, 1.0)
     for lam in lam_grid:
         e_o_in = e_oal_in_by_lam[lam]
+        # Belt-and-suspenders arm-symmetric HC1 dropped-logit residual-confounding guard:
+        # vetoes lam if dropped propensity logit retains residual confounding with Y - mu_A.
+        z_dp, z_da = _dropped_propensity_resid_coupling_z(e_in_c, e_o_in, a_tr, r0_s, r1_s)
+        max_z_drop_pool = max(max_z_drop_pool, z_dp)
+        max_z_drop_arm = max(max_z_drop_arm, z_da)
+        if z_dp > 2.33 or z_da > 2.58:
+            continue
         al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max)
         al1_o = np.clip(1.0 / e_o_in, 1.0, a_max)
         for tau in tau_grid:
             al0_t = (1.0 - tau) * al0_in_c + tau * al0_o
             al1_t = (1.0 - tau) * al1_in_c + tau * al1_o
-            j_t, v_t = _eval_j(al0_t, al1_t)
+            j_t, v_t, z_ate_t, z_arm_t, b2_ate_t = _eval_j(al0_t, al1_t)
+            # Nonparametric Hausman bias-shift guard: reject any candidate inducing significant shift
+            if z_ate_t > 1.96 or z_arm_t > 2.24:
+                continue
             if j_t < best_j - 1e-12:
                 best_j = j_t
                 best_var = v_t
                 best_tau = float(tau)
                 best_lam = float(lam)
+                best_z_ate = float(z_ate_t)
+                best_z_arm_max = float(z_arm_t)
+                best_b2_ate = float(b2_ate_t)
 
     # Require meaningful variance AND MSE reduction before blending away from full (X,A) weights
     if best_lam is None or best_tau <= 0.0 or best_j >= 0.90 * j_base or best_var >= 0.85 * var_base:
-        diag.update({"j_base": j_base, "j_best": best_j, "var_base": var_base, "var_best": best_var})
+        diag.update(
+            {
+                "j_base": j_base,
+                "j_best": best_j,
+                "var_base": var_base,
+                "var_best": best_var,
+                "z_drop_pool_max": float(max_z_drop_pool),
+                "z_drop_arm_max": float(max_z_drop_arm),
+            }
+        )
         return e_va_arr, a0_va_out, a1_va_out, diag
 
     # 3. Refit winning Shortreed-Ertefaie OAL logistic model ONCE on all of D_{-k} -> predict Z_va
@@ -1540,6 +1669,11 @@ def fit_fold_local_oal_propensity_blend(
             "var_base": float(var_base),
             "var_best": float(best_var),
             "ess_r_in_min": float(min(ess_r0_in, ess_r1_in)),
+            "z_ate_shift": float(best_z_ate),
+            "z_arm_shift_max": float(best_z_arm_max),
+            "b2_ate_shift": float(best_b2_ate),
+            "z_drop_pool_max": float(max_z_drop_pool),
+            "z_drop_arm_max": float(max_z_drop_arm),
         }
     )
     return e_va_blend, a0_blend, a1_blend, diag

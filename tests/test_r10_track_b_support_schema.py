@@ -1381,6 +1381,62 @@ def test_r10_s2_b1_oal_propensity_invariances_and_pure_iv_variance_reduction():
     )
     assert d_nl["active"] is False and d_nl["tau"] == 0.0
 
+    # Hard zero-marginal orthogonal binary RIC regression (#1404 / #1406):
+    # e_in captures orthogonal confounder Z = X0 * X1 (AUROC > 0.85), while mu_in misses it
+    # (residual confounding in Y - mu_a!). Hausman weight-shift + dropped-logit guard MUST lock tau == 0.0!
+    rng_b = np.random.default_rng(1404)
+    nb_tr, nb_va = 220, 55
+    Xb_tr = rng_b.normal(size=(nb_tr, 40))
+    Xb_va = rng_b.normal(size=(nb_va, 40))
+    zb_tr = Xb_tr[:, 0] * Xb_tr[:, 1]
+    zb_va = Xb_va[:, 0] * Xb_va[:, 1]
+    pb_tr = 1.0 / (1.0 + np.exp(-2.2 * zb_tr))
+    pb_va = 1.0 / (1.0 + np.exp(-2.2 * zb_va))
+    ab_tr = (rng_b.uniform(size=nb_tr) < pb_tr).astype(np.int64)
+    py_tr = 1.0 / (1.0 + np.exp(-2.0 * zb_tr))  # true ATE = 0.0, pure orthogonal binary confounding
+    yb_tr = (rng_b.uniform(size=nb_tr) < py_tr).astype(np.float64)
+    eb_in = np.clip(pb_tr, 0.02, 0.98)
+    eb_va = np.clip(pb_va, 0.02, 0.98)
+    # Imperfect linear-only mu_in (misses orthogonal Z completely -> constant 0.5!)
+    mu0_miss = np.full(nb_tr, 0.5, dtype=np.float64)
+    mu1_miss = np.full(nb_tr, 0.5, dtype=np.float64)
+    in_fb = np.arange(nb_tr, dtype=np.int64) % 4
+    ev_orth, a0_orth, a1_orth, d_orth = fit_fold_local_oal_propensity_blend(
+        X_tr=Xb_tr, X_va=Xb_va, a_tr_int=ab_tr, y_tr=yb_tr,
+        e_in=eb_in, e_va=eb_va, alpha0_in=1.0 / (1.0 - eb_in), alpha1_in=1.0 / eb_in,
+        alpha0_va=1.0 / (1.0 - eb_va), alpha1_va=1.0 / eb_va,
+        mu0_in=mu0_miss, mu1_in=mu1_miss,
+        in_folds=in_fb, eta_clip=0.015,
+    )
+    assert d_orth["active"] is False and d_orth["tau"] == 0.0
+    assert np.array_equal(ev_orth, eb_va)
+    assert a0_orth is not None and np.array_equal(a0_orth, 1.0 / (1.0 - eb_va))
+    assert a1_orth is not None and np.array_equal(a1_orth, 1.0 / eb_va)
+
+    # Passing strictly (X,A)-only bilinear Z_extra_tr/va preserves invariances (affine-Y, swap, col-perm)
+    # and allows OAL to retain the bilinear confounder while still pruning pure IVs!
+    Z_ex_tr = np.column_stack([zb_tr, Xb_tr[:, 2] * Xb_tr[:, 3]])
+    Z_ex_va = np.column_stack([zb_va, Xb_va[:, 2] * Xb_va[:, 3]])
+    ev_ze0, _, _, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=Xb_tr, X_va=Xb_va, a_tr_int=ab_tr, y_tr=yb_tr,
+        e_in=eb_in, e_va=eb_va, alpha0_in=1.0 / (1.0 - eb_in), alpha1_in=1.0 / eb_in,
+        alpha0_va=1.0 / (1.0 - eb_va), alpha1_va=1.0 / eb_va,
+        mu0_in=mu0_miss, mu1_in=mu1_miss,
+        in_folds=in_fb, eta_clip=0.015,
+        Z_extra_tr=Z_ex_tr, Z_extra_va=Z_ex_va,
+    )
+    ev_ze_sw, _, _, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=Xb_tr, X_va=Xb_va, a_tr_int=1 - ab_tr, y_tr=yb_tr,
+        e_in=1.0 - eb_in, e_va=1.0 - eb_va, alpha0_in=1.0 / eb_in, alpha1_in=1.0 / (1.0 - eb_in),
+        alpha0_va=1.0 / eb_va, alpha1_va=1.0 / (1.0 - eb_va),
+        mu0_in=mu1_miss, mu1_in=mu0_miss,
+        in_folds=in_fb, eta_clip=0.015,
+        Z_extra_tr=Z_ex_tr[:, ::-1], Z_extra_va=Z_ex_va[:, ::-1],
+    )
+    assert float(np.max(np.abs(ev_ze_sw - (1.0 - ev_ze0)))) <= 1e-10
+    # Even with Z_extra present, orthogonal confounder predictions stay strongly correlated with true pb_va
+    assert float(np.corrcoef(ev_ze0, pb_va)[0, 1]) > 0.85
+
 
 def test_r10_s2_b2_bayes_wall_boundary_recovers_full_wall_width():
     """R10 Sweep 2 B2: _bayes_wall_boundary_cut recovers full wall width below a strict high-purity core cut."""
