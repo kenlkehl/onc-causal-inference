@@ -345,4 +345,44 @@ All Track 2 hostile red-team probes below were independently live-executed on BO
 | **`P1-08`** | Candidate wrong `oci_tree_sha1` rejected (`00000`/`ValueError`); `jobs_sha256_manifest.json`, complete `jobs` metadata map, and matching `run_meta.jobs_manifest_sha256` strictly required in score-only directories; candidate `estimator_config_sha256` & manifest authority verified. | **CLOSED** |
 | **`M1b-03`** | 2-phase crash-safe recovery (Phase 1 durable tail progress reconciliation across `head -> claim -> mirror` at existing nonce history; Phase 2 nonce turnover ONLY after synchronized progress) verified across ALL `18/18` (`16` combined `{progress} x {turnover}` + `2` mid-Phase-1 crash) sequences through completion & both `verify_sealed_run` modes in `-k "astra_m1e"` (`6/6` PASS). | **CLOSED** |
 
+---
+
+## 10. M1f Re-Audit (`r10-freeze @ bc77a5a981535d0556af2f59b59a909ffb65bec1`, 2026-12-28)
+
+- **Audited M1f Freeze Candidate Commit (`M1F_PINNED_SHA`):** `bc77a5a981535d0556af2f59b59a909ffb65bec1` (strict descendant of `c1443960` / `4644f765` / `f145e5bb` / `9c331f9a`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 6da7862de926dd308f2b484425437a5173529451d9e786d3d63468e7b6ee7dbd`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/` Immutability & Sealed Lock:** `git diff 5a8fd576..bc77a5a9 -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse bc77a5a9:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`), `V35_BASE` default intact, `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...`) unchanged with `10/10` retired sealed suites locked, `.r10_sealed_one_shot_claims/` absent, **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1f Re-Audit Verdict:** **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `0` P2**
+  - **External Astra Audit #1e Blockers (`astra_audit_01e_m1.md`):** **ALL `3/3` M1 BLOCKERS CLOSED** (`P0-01` strict-inclusion $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ + $A_{\text{same}}$ + $W_1..W_3$ + Class 1..5; `P0-03`/`P1-03` canonical structural-wall EIF availability across all `24/24` real wall draws + 30-law 120-draw real-law no-fit integration; `AUD10-M1E-P1-01` two-phase recoverable staged worker publication across all 10 child-process boundaries + orphan `.npz` refusal).
+  - **External Astra Audit #1e Secondary Pre-M3 P2s (`§10.2`):** **ALL `4/4` CLOSED** (`AUD10-M1E-P2-01..04`).
+  - **Unlock Scope:** Cleared for **`[APPROVED: R10_M1_LOCK]`** & **`[APPROVED: R10_DEV_UNLOCK]`** upon concurrence from `honesty-r10` & External Astra M1f Re-Audit #1f alongside `theorist-r10` (`#1336`). **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 10.1 Programmatically Verified M1f 64-Hex SHA-256 Registry (`r10-freeze @ bc77a5a9`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py:92-94` pin; docstring-stripped executable AST (`cb988dc0...`) bit-identical across `4644f765 == c1443960 == bc77a5a9` |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Matches `dgp_manifest_r10.md` (`31/31` `oci/swarm_pipeline` AST `0` violations) |
+| `docs/swarm/round10/protocol_r10.md` | `42ff8f5bc3038b306e980e1bfb34a28ffa1f831cd1eacc9b66e48e26e39e0fbc` | Matches `dgp_manifest_r10.md` (`§4.6` exact 5-involution $\mathcal{I}(\tau)$ vs $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ + $A_{\text{same}}$) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `3cde5be3a806e25c6fcdd970adb9efc1710be8bd018266d8acc300cd0ed93649` | All pins synced (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `8c06f814eecde6b5b109f98e018eb592b54c1aae01134148d6a024bced6fed47` | Canonical wall EIF availability + `AUD10-M1E-P2-01/03/04` + `PENDING_M3_FREEZE_COMMIT` active |
+| `scripts/swarm/run_r10_sealed_eval.py` | `18dfb2c7fb0b603fc6e73addbf5d7543f43f619c59547ddcae81afc69359f3de` | Pins `5f430c3e...`, `8d3e77eb...`, `125cdf52...`, `PENDING_M3_FREEZE_COMMIT`; staged worker publication + `AUD10-M1E-P2-02` |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `d5020a7247a1c86e110b574ae7f07884619a0cbff7b1c0d6584f22144fdb02c5` | Targeted `-k "numeric_notes or reversal or pooled_12draw or manifest"`: **`23/23` PASS** (`253.62s`, incl. $W_1..W_3$ witnesses, $A_{\text{same}}$, Class 1..5!) |
+| `tests/test_r10_adjudicator.py` | `7b0b22caedbc4b143f485b6f1716a750372baa557f059310629234d70d73f8da` | `100%` PASS (incl. 30-law 120-draw real-law no-fit wall EIF integration & `P2-01/03/04`!) |
+| `tests/test_r10_sealed_runner.py` | `3728aac37a9d3f25aa2b6ab1538754efed1f3ebf5014d1a38dab5eeb46c94f3f` | Combined runner + adjudicator: **`84/85` PASS** in sandbox (`83/85` in bare uv Python + `1/1` `test_astra_m1f_p1_01` child-process publication test PASS via `/tmp/r10_auditor_venv` in `86.67s`; sole sandbox failure = `test_repo_wide_cleanliness_catches_root_untracked` `econml` env qualification) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c/M1d/M1e; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c/M1d/M1e; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`bc77a5a9\|clean\|none`) | `6da7862de926dd308f2b484425437a5173529451d9e786d3d63468e7b6ee7dbd` | Clean spotless freeze worktree verified |
+
+### 10.2 Complete M1f Closure Matrix (`3/3` Astra #1e Blockers + `4/4` Secondary Pre-M3 P2s)
+
+| Finding ID | Independent M1f Verification (`bc77a5a9`) | Status |
+|---|---|---|
+| **`P0-01` (§4.6 & `L228`)** | Verified `9/9` wording checks (`0` `"lossless bijection"`, $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ strict inclusion, $W_1..W_3$ witnesses, $A_{\text{same}}$ conditional neutral-subspace theorem across `P:45`, `M:64`, `D:2319-2339`); docstring-stripped executable AST bit-identical across `4644f765 == c1443960 == bc77a5a9`; targeted DGP pytest **`23/23` PASS** (`253.62s`). | **CLOSED** |
+| **`P0-03` + `P1-03`** | Independently verified `_canonicalize_oracle_eif_se` across ALL **`24/24`** real structural-wall draws (`8/8` `adv_r10_dev` + `16/16` `adv_r10_sealed`, boolean-only for sealed!) -> `(None, False)` and ALL `112/112` structurally identified `adv_r10_dev` draws -> positive finite `(val, True)`; `8/8` hostile EIF inputs (`+inf` on ident, `-inf`/`NaN`/`0.0`/`"Infinity"` on wall, `-0.1`/`True`/`None` on ident) raise `ValueError`; spoofing `structurally_identified=False` + `eif_se_n=None` on F4 fails **`00000`** on BOTH `dev` & `d8_strict`; full 30-law 120-draw real-law no-fit integration test PASSES in `tests/test_r10_adjudicator.py`. | **CLOSED** |
+| **`AUD10-M1E-P1-01`** | Executed `test_astra_m1f_p1_01_worker_publication_boundaries_child_process_recovery_and_orphan_refusal` LIVE via `/tmp/r10_auditor_venv` (`86.67s`, **`1/1` PASS**): ALL `10/10` child-process `os._exit(137)` worker-publication boundaries (ordinary + capture-shift prefix) + direct job-without-commitment + fail-closed bare orphan `.npz` refusal + tampered bundle & leftover staging dir rejection verified through full 3-variant archive completion & BOTH verifier modes; all `52/52` `M1b-03` recovery checks retained. | **CLOSED** |
+| **`AUD10-M1E-P2-01..04`** | Independently verified: `P2-01` exact `cate == ate` rejects 1-ULP (`math.nextafter`) S2 shift with **`00000`** on BOTH `dev` & `d8_strict`; `P2-02` structural-only `verify_sealed_run(recompute_scorecard=False)` rebuilds & checks prefix `checkpoint_config_sha256` (PASS); `P2-03` missing `run_meta.json` in completed score-only dir raises `ValueError` (PASS); `P2-04` explicit conflicting `manifest_sha256` raises `ValueError` & Gate 6 requires both `estimator_config_sha256` and `oci_tree_sha1` binding for promotion (PASS). | **CLOSED** |
+
+
 
