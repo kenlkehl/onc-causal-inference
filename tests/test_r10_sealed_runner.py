@@ -7222,16 +7222,24 @@ def test_astra_m1k_strict_json_temp_auth_and_zero_wildcard_fallback(
             job_key = f"{law_id}__d{draw_idx}__{ctrl}"
 
             pf = CausalPrediction(
-                mu0=np.full(4, 0.35), mu1=np.full(4, 0.45), cate=np.full(4, 0.10),
-                propensity_q=np.full(4, 0.5), ate=0.10, ate_se=0.05,
-                ate_ci_low=0.0, ate_ci_high=0.20, extra=cfg["pf_extra"],
+                mu0=np.asarray(cfg["pf_mu0"], dtype=np.float64),
+                mu1=np.asarray(cfg["pf_mu1"], dtype=np.float64),
+                cate=np.asarray(cfg["pf_cate"], dtype=np.float64),
+                propensity_q=np.asarray(cfg["pf_prop"], dtype=np.float64),
+                ate=float(cfg["pf_ate"]), ate_se=float(cfg["pf_ate_se"]),
+                ate_ci_low=float(cfg["pf_ci_lo"]), ate_ci_high=float(cfg["pf_ci_hi"]),
+                extra=cfg["pf_extra"],
             )
             pp = None
             if with_prefix:
                 pp = CausalPrediction(
-                    mu0=np.full(k_pref, 0.35), mu1=np.full(k_pref, 0.45), cate=np.full(k_pref, 0.10),
-                    propensity_q=np.full(k_pref, 0.5), ate=0.10, ate_se=0.05,
-                    ate_ci_low=0.0, ate_ci_high=0.20, extra=cfg["pp_extra"],
+                    mu0=np.asarray(cfg["pp_mu0"], dtype=np.float64),
+                    mu1=np.asarray(cfg["pp_mu1"], dtype=np.float64),
+                    cate=np.asarray(cfg["pp_cate"], dtype=np.float64),
+                    propensity_q=np.asarray(cfg["pp_prop"], dtype=np.float64),
+                    ate=float(cfg["pp_ate"]), ate_se=float(cfg["pp_ate_se"]),
+                    ate_ci_low=float(cfg["pp_ci_lo"]), ate_ci_high=float(cfg["pp_ci_hi"]),
+                    extra=cfg["pp_extra"],
                 )
 
             orig_save = mod.save_r10_prediction_npz
@@ -7284,6 +7292,18 @@ def test_astra_m1k_strict_json_temp_auth_and_zero_wildcard_fallback(
             "sid": use_sid, "sdig": use_sdig, "pref_dig": use_pdig, "k_pref": k_pref,
             "prov": prov, "claim_id": claim_id, "claim_nonce": claim_nonce,
             "pf_extra": pf_c.extra, "pp_extra": (pp_c.extra if pp_c is not None else None),
+            "pf_mu0": pf_c.mu0.tolist(), "pf_mu1": pf_c.mu1.tolist(),
+            "pf_cate": pf_c.cate.tolist(), "pf_prop": pf_c.propensity_q.tolist(),
+            "pf_ate": float(pf_c.ate), "pf_ate_se": float(pf_c.ate_se),
+            "pf_ci_lo": float(pf_c.ate_ci_low), "pf_ci_hi": float(pf_c.ate_ci_high),
+            "pp_mu0": (pp_c.mu0.tolist() if pp_c is not None else None),
+            "pp_mu1": (pp_c.mu1.tolist() if pp_c is not None else None),
+            "pp_cate": (pp_c.cate.tolist() if pp_c is not None else None),
+            "pp_prop": (pp_c.propensity_q.tolist() if pp_c is not None else None),
+            "pp_ate": (float(pp_c.ate) if pp_c is not None else None),
+            "pp_ate_se": (float(pp_c.ate_se) if pp_c is not None else None),
+            "pp_ci_lo": (float(pp_c.ate_ci_low) if pp_c is not None else None),
+            "pp_ci_hi": (float(pp_c.ate_ci_high) if pp_c is not None else None),
             "rec": rec_c,
         })
         env = dict(os.environ)
@@ -7769,6 +7789,712 @@ def test_astra_m1k_strict_json_temp_auth_and_zero_wildcard_fallback(
                 _finish_archive_and_verify(run_c, reg_c, hc, with_prefix=with_prefix)
             finally:
                 hc.release()
+
+
+# ---------------------------------------------------------------------------
+# AUD10-M1E-P1-01 (M1l): 100% shared-validator parity for uncommitted Phase-1
+# staging cleanup (all 4 callers authorized nonces, all 6 provenance fields +
+# checkpoint_config_sha256, prefix/validation/repeated-doc cross-entry checks,
+# strict RFC-8259 truncation classifier, and recursive math.isfinite guard)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_m1l_shared_validator_parity_nonce_provenance_and_strict_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AUD10-M1E-P1-01 (M1l): Closes ALL 5 Astra #1k parity gaps in uncommitted Phase-1 cleanup:
+    1. Authorized `valid_run_nonces` enforced across ALL 4 callers including `publish_sealed_job_artifacts`
+       (rejects rogue nonces in job/commitment/bundle temps 6/6 on direct pub & all other routes;
+       preserves legitimate cross-nonce direct-pub retry via receipt history; fails closed if empty/None).
+    2. Complete 6-field provenance (`git_head`, `worktree_content_sha256`, `manifest_sha256`,
+       `oci_tree_sha1`, `encoder_weights_sha256`, `encoder_tokenizer_bundle_sha256`,
+       `encoder_tokenizer_json_sha256`) + canonical `checkpoint_config_sha256` verification,
+       including genuine unedited production-writer provenance contradictions after claim turnover (16/16).
+    3. Complete prefix (`prediction_digest`, `extra_sha256`, `bundle_sha256`, `n_q`/`k_prefix`) +
+       `validation.digest_sha256` + strict full consistency across repeated readable job/commitment docs.
+    4. Exact RFC-8259 streaming truncation classifier (`_validate_truncated_json_object_prefix`) +
+       `raw_decode` rejecting complete JSON followed by trailing garbage bytes (10/10), mid-stream
+       syntax errors, and truncated wrong-study JSON with completed contradicting fields, while
+       passing EVERY proper byte-prefix truncation of legitimate own-production JSON objects.
+    5. Recursive `math.isfinite` guard rejecting numeric overflow (`1e500` -> `inf`) in staged JSON.
+    """
+    import subprocess
+    import sys
+    import textwrap
+    import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
+
+    prov = _mock_clean_provenance()
+    law_id, draw_idx, ctrl = "law_m1l", 0, "factual"
+    job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+    sid = f"r10_mock_{law_id}_{draw_idx}"
+    wrong_sid = "r10_mock_wrong_study_m1l"
+    k_pref = 2
+
+    study = FactualStudy(
+        study_id=sid, outcome_type="binary", modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.zeros((8, 2), dtype=np.float64),
+        X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    wrong_study = FactualStudy(
+        study_id=wrong_sid, outcome_type="binary", modality="tabular_only",
+        A_ctx=np.array([1, 0] * 4, dtype=np.int8),
+        Y_ctx=np.array([1.0, 0.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.ones((8, 2), dtype=np.float64),
+        X_manual_q=np.ones((4, 2), dtype=np.float64),
+    )
+    sdig = study.input_digest()
+    wrong_sdig = wrong_study.input_digest()
+    pref_dig = dev_adj._slice_study_query_prefix(study, k_pref).input_digest()
+    wrong_pref_dig = dev_adj._slice_study_query_prefix(wrong_study, k_pref).input_digest()
+
+    # --- UNIT PROOF: Exact RFC-8259 streaming prefix validator ---
+    sample_obj_str = json.dumps(
+        {
+            "abstained": False,
+            "claim_id": "a" * 32,
+            "nested": {"arr": [1, -2.5, 1e-4, True, None, "esc\"\\/\n\u0041"]},
+            "study_id": sid,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    for cut in range(1, len(sample_obj_str)):
+        ok_cut, _ = mod._validate_truncated_json_object_prefix(sample_obj_str[:cut])
+        assert ok_cut is True, f"Legitimate prefix cut={cut} rejected: {sample_obj_str[:cut]!r}"
+    # Complete object is NOT a proper truncated prefix, trailing garbage & syntax errors MUST fail!
+    assert mod._validate_truncated_json_object_prefix(sample_obj_str)[0] is False
+    assert mod._validate_truncated_json_object_prefix(sample_obj_str + " trailing")[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": ???')[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": 1, "a": 2')[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": 1e500')[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": NaN')[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": [1, 2}')[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": 1, }')[0] is False
+
+    # Fail-closed check: `_cleanup_uncommitted_stage_dir` refuses when valid_run_nonces is None or empty!
+    dummy_stage = tmp_path / "dummy_stage_no_nonce"
+    dummy_stage.mkdir()
+    (dummy_stage / ".job.json.tmp.1.1").write_bytes(b"")
+    for bad_nonces in (None, set()):
+        with pytest.raises(RuntimeError, match="insufficient independent study identity/digest/claim/nonce/provenance"):
+            mod._cleanup_uncommitted_stage_dir(
+                dummy_stage, variant="round10_unified", law_id=law_id, draw_idx=draw_idx,
+                control_kind=ctrl, study_id=sid, allow_prefix=False, expected_study_digest=sdig,
+                expected_claim_id="a" * 32, valid_run_nonces=bad_nonces, expected_provenance=prov,
+            )
+    assert (dummy_stage / ".job.json.tmp.1.1").is_file()
+
+    def _make_variant_pred(variant: str) -> CausalPrediction:
+        if variant in mod.STRICT_V3_VARIANTS:
+            return _mock_pred("S3")
+        return CausalPrediction(
+            mu0=np.full(4, 0.35), mu1=np.full(4, 0.45), cate=np.full(4, 0.10),
+            propensity_q=np.full(4, 0.5), ate=0.10, ate_se=0.05,
+            ate_ci_low=0.0, ate_ci_high=0.20, extra={"abstained": False},
+        )
+
+    def _make_pred_and_pref(with_prefix: bool) -> tuple[CausalPrediction, CausalPrediction | None]:
+        pf = _mock_pred("S3")
+        if not with_prefix:
+            return pf, None
+        ex_p = json.loads(json.dumps(pf.extra))
+        ex_p["query_structural_supported"] = list(pf.extra["query_structural_supported"][:k_pref])
+        ex_p["capture_state_shift"]["unseen_modality_capture_query_mask"] = [False] * k_pref
+        ex_p["capture_state_shift"]["unseen_joint_pattern_query_mask"] = [False] * k_pref
+        pp = CausalPrediction(
+            mu0=np.asarray(pf.mu0[:k_pref], dtype=np.float64),
+            mu1=np.asarray(pf.mu1[:k_pref], dtype=np.float64),
+            cate=np.asarray(pf.cate[:k_pref], dtype=np.float64),
+            propensity_q=np.asarray(pf.propensity_q[:k_pref], dtype=np.float64),
+            ate=float(pf.ate), ate_se=float(pf.ate_se),
+            ate_ci_low=float(pf.ate_ci_low), ate_ci_high=float(pf.ate_ci_high),
+            extra=ex_p,
+        )
+        return pf, pp
+
+    def _make_record(
+        variant: str, pred_obj: CausalPrediction, *, claim_id: str, claim_nonce: str,
+        with_prefix: bool, rec_sid: str = sid, rec_sdig: str = sdig, rec_pdig: str = pref_dig,
+        rec_prov: Mapping[str, Any] = prov,
+    ) -> dict[str, Any]:
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        rec = {
+            "job_key": job_key, "suite": mod.SUITE_NAME, "status": "ok",
+            "error": None, "traceback": None, "variant": variant, "seed": 0,
+            "law_id": law_id, "draw_idx": draw_idx, "control_kind": ctrl,
+            "study_id": rec_sid, "study_input_digest": rec_sdig,
+            "commit_sha": rec_prov["git_head"], "worktree_content_sha256": rec_prov["worktree_content_sha256"],
+            "claim_id": claim_id, "claim_nonce": claim_nonce,
+            "outcome_type": "binary", "has_ctx_notes": False, "runtime_sec": 1.0,
+            "oracle": ({"horizon": None, "has_unseen_capture_shift": True} if with_prefix else {"horizon": None}),
+            "validation": {
+                "validate_ok": True, "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": str(pred_obj.digest(rec_sid, variant, version=("v3" if is_strict else "v1"), strict=is_strict)),
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": float(pred_obj.ate), "ate_se": float(pred_obj.ate_se),
+                "ate_ci_low": float(pred_obj.ate_ci_low), "ate_ci_high": float(pred_obj.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred_obj.mu0.tolist(), "mu1_pred": pred_obj.mu1.tolist(),
+                "cate_pred": pred_obj.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+        }
+        _stamp_mock_sealed_job_prov(
+            rec, prov=rec_prov, variant=variant, law_id=law_id, draw_idx=draw_idx,
+            control_kind=ctrl, study_digest=rec_sdig,
+            prefix_digest=(rec_pdig if (with_prefix and variant == "round10_unified") else ""),
+        )
+        return rec
+
+    def _spawn_phase1_at(
+        run_d: Path, *, claim_id: str, claim_nonce: str, with_prefix: bool, stop_kind: str,
+        use_sid: str = sid, use_sdig: str = sdig, use_pdig: str = pref_dig,
+        use_prov: Mapping[str, Any] = prov,
+    ) -> Path:
+        pf_c, pp_c = _make_pred_and_pref(with_prefix)
+        rec_c = _make_record(
+            "round10_unified", pf_c, claim_id=claim_id, claim_nonce=claim_nonce,
+            with_prefix=with_prefix, rec_sid=use_sid, rec_sdig=use_sdig, rec_pdig=use_pdig, rec_prov=use_prov,
+        )
+        child_script = textwrap.dedent(
+            """\
+            import json, os, sys
+            from pathlib import Path
+            import numpy as np
+            from scripts.swarm import run_r10_sealed_eval as mod
+            from oci.swarm_pipeline.schema import CausalPrediction
+
+            cfg = json.loads(sys.argv[1])
+            run_d = Path(cfg["run_d"])
+            with_prefix = bool(cfg["with_prefix"])
+            stop_kind = cfg["stop_kind"]
+            law_id, draw_idx, ctrl = cfg["law_id"], int(cfg["draw_idx"]), cfg["ctrl"]
+            sid, sdig, pref_dig = cfg["sid"], cfg["sdig"], cfg["pref_dig"]
+            k_pref = int(cfg["k_pref"])
+            prov = cfg["prov"]
+            job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+
+            pf = CausalPrediction(
+                mu0=np.asarray(cfg["pf_mu0"], dtype=np.float64),
+                mu1=np.asarray(cfg["pf_mu1"], dtype=np.float64),
+                cate=np.asarray(cfg["pf_cate"], dtype=np.float64),
+                propensity_q=np.asarray(cfg["pf_prop"], dtype=np.float64),
+                ate=float(cfg["pf_ate"]), ate_se=float(cfg["pf_ate_se"]),
+                ate_ci_low=float(cfg["pf_ci_lo"]), ate_ci_high=float(cfg["pf_ci_hi"]),
+                extra=cfg["pf_extra"],
+            )
+            pp = None
+            if with_prefix:
+                pp = CausalPrediction(
+                    mu0=np.asarray(cfg["pp_mu0"], dtype=np.float64),
+                    mu1=np.asarray(cfg["pp_mu1"], dtype=np.float64),
+                    cate=np.asarray(cfg["pp_cate"], dtype=np.float64),
+                    propensity_q=np.asarray(cfg["pp_prop"], dtype=np.float64),
+                    ate=float(cfg["pp_ate"]), ate_se=float(cfg["pp_ate_se"]),
+                    ate_ci_low=float(cfg["pp_ci_lo"]), ate_ci_high=float(cfg["pp_ci_hi"]),
+                    extra=cfg["pp_extra"],
+                )
+
+            orig_save = mod.save_r10_prediction_npz
+            orig_replace = os.replace
+            orig_write = mod._durable_atomic_write_json
+            calls = [0]
+            target_calls = 2 if with_prefix else 1
+
+            def _hook_save(*a, **kw):
+                res = orig_save(*a, **kw)
+                calls[0] += 1
+                if stop_kind == "after_npz" and calls[0] == target_calls:
+                    os._exit(137)
+                return res
+
+            def _hook_replace(src, dst):
+                dnm = Path(dst).name
+                if stop_kind == "pre_replace_job" and dnm == "job.json":
+                    os._exit(137)
+                if stop_kind == "pre_replace_commit" and dnm == "commitment.json":
+                    os._exit(137)
+                if stop_kind == "pre_replace_bundle" and dnm == "publication_bundle.json":
+                    os._exit(137)
+                return orig_replace(src, dst)
+
+            def _hook_write(path, payload, *, sanitize=True):
+                orig_write(path, payload, sanitize=sanitize)
+                dnm = Path(path).name
+                if stop_kind == "after_job" and dnm == "job.json":
+                    os._exit(137)
+                if stop_kind == "after_commit" and dnm == "commitment.json":
+                    os._exit(137)
+
+            mod.save_r10_prediction_npz = _hook_save
+            os.replace = _hook_replace
+            mod._durable_atomic_write_json = _hook_write
+
+            mod.publish_sealed_job_artifacts(
+                pred=pf, record=cfg["rec"], provenance=prov,
+                claim_id=cfg["claim_id"], claim_nonce=cfg["claim_nonce"],
+                suite=mod.SUITE_NAME, variant="round10_unified",
+                law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                study_id=sid, seed=0, study_input_digest=sdig,
+                require_v3_strict=True, runtime_sec=1.0,
+                predictions_dir=run_d / "predictions",
+                job_path=run_d / "jobs" / "round10_unified" / f"{job_key}.json",
+                commit_path=run_d / "commitments" / f"round10_unified__{job_key}.json",
+                pred_pref=pp,
+                prefix_study_id=(sid if with_prefix else None),
+                prefix_study_input_digest=(pref_dig if with_prefix else None),
+                prefix_k=(k_pref if with_prefix else None),
+            )
+            """
+        )
+        cfg_json = json.dumps({
+            "run_d": str(run_d), "with_prefix": bool(with_prefix), "stop_kind": stop_kind,
+            "law_id": law_id, "draw_idx": draw_idx, "ctrl": ctrl,
+            "sid": use_sid, "sdig": use_sdig, "pref_dig": use_pdig, "k_pref": k_pref,
+            "prov": dict(use_prov), "claim_id": claim_id, "claim_nonce": claim_nonce,
+            "pf_extra": pf_c.extra, "pp_extra": (pp_c.extra if pp_c is not None else None),
+            "pf_mu0": pf_c.mu0.tolist(), "pf_mu1": pf_c.mu1.tolist(),
+            "pf_cate": pf_c.cate.tolist(), "pf_prop": pf_c.propensity_q.tolist(),
+            "pf_ate": float(pf_c.ate), "pf_ate_se": float(pf_c.ate_se),
+            "pf_ci_lo": float(pf_c.ate_ci_low), "pf_ci_hi": float(pf_c.ate_ci_high),
+            "pp_mu0": (pp_c.mu0.tolist() if pp_c is not None else None),
+            "pp_mu1": (pp_c.mu1.tolist() if pp_c is not None else None),
+            "pp_cate": (pp_c.cate.tolist() if pp_c is not None else None),
+            "pp_prop": (pp_c.propensity_q.tolist() if pp_c is not None else None),
+            "pp_ate": (float(pp_c.ate) if pp_c is not None else None),
+            "pp_ate_se": (float(pp_c.ate_se) if pp_c is not None else None),
+            "pp_ci_lo": (float(pp_c.ate_ci_low) if pp_c is not None else None),
+            "pp_ci_hi": (float(pp_c.ate_ci_high) if pp_c is not None else None),
+            "rec": rec_c,
+        })
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        p = subprocess.Popen(
+            [sys.executable, "-c", child_script, cfg_json],
+            cwd=str(REPO_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        _, err_s = p.communicate(timeout=30)
+        assert p.returncode == 137, f"{stop_kind}: expected 137, got {p.returncode}; stderr={err_s[-400:]}"
+        stage_d = run_d / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+        assert stage_d.is_dir() and not (stage_d / "publication_bundle.json").exists()
+        return stage_d
+
+    def _snap(stage_d: Path) -> dict[str, tuple[int, bytes]]:
+        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in sorted(stage_d.iterdir())}
+
+    def _finish_and_verify(run_d: Path, reg_d: Path, handle: Any, *, with_prefix: bool) -> None:
+        commitments: dict[str, dict[str, Any]] = {}
+        pf_full, pp_full = _make_pred_and_pref(with_prefix)
+        for rem_var in ("round10_unified", "v35_base", "round9_unified"):
+            is_strict = rem_var in mod.STRICT_V3_VARIANTS
+            pred_v = pf_full if rem_var == "round10_unified" else _make_variant_pred(rem_var)
+            rec_v = _make_record(rem_var, pred_v, claim_id=handle.claim_id, claim_nonce=handle.run_nonce, with_prefix=with_prefix)
+            jp_v = run_d / "jobs" / rem_var / f"{job_key}.json"
+            cp_v = run_d / "commitments" / f"{rem_var}__{job_key}.json"
+            use_pref = bool(with_prefix and rem_var == "round10_unified")
+            _, comm_v, _ = mod.publish_sealed_job_artifacts(
+                pred=pred_v, record=rec_v, provenance=prov,
+                claim_id=handle.claim_id, claim_nonce=handle.run_nonce,
+                suite=mod.SUITE_NAME, variant=rem_var, law_id=law_id, draw_idx=draw_idx,
+                control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig,
+                require_v3_strict=is_strict, runtime_sec=1.0,
+                predictions_dir=run_d / "predictions", job_path=jp_v, commit_path=cp_v,
+                pred_pref=(pp_full if use_pref else None),
+                prefix_study_id=(sid if use_pref else None),
+                prefix_study_input_digest=(pref_dig if use_pref else None),
+                prefix_k=(k_pref if use_pref else None),
+            )
+            mod._record_completed_job_in_ledger(
+                handle, job_path=jp_v, commit_path=cp_v, predictions_dir=run_d / "predictions", comm=comm_v
+            )
+            commitments[rem_var] = comm_v
+        mod._finalize_archive_cleanliness_before_scoring(run_d)
+        comm_list = sorted(commitments.values(), key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]))
+        comm_path = run_d / "emission_commitments.jsonl"
+        comm_path.write_text(
+            "\n".join(json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False) for c in comm_list) + "\n",
+            encoding="utf-8",
+        )
+        comm_sha = mod._sha256_file(comm_path)
+        now_iso = mod._utc_now_iso()
+        meta_p = run_d / "run_meta.json"
+        mod._durable_atomic_write_json(meta_p, {
+            "schema_version": mod.SEALED_RUN_SCHEMA_VERSION, "suite": mod.SUITE_NAME,
+            "blind_sealed_status": "ACTIVE", "seed": 0, "n_laws": 1, "n_draws": 1,
+            "n_jobs_expected": 3, "n_jobs_committed": 3, "n_resumed": 0, "n_errors": 0, "workers": 1,
+            "run_start_utc": now_iso, "run_end_utc": now_iso, "calendar_wall_time_sec": 0.1,
+            "sum_job_wall_time_sec": round(sum(float(c["runtime_sec"]) for c in comm_list), 2),
+            "emission_commitments_sha256": comm_sha, "code_provenance": prov,
+        })
+        meta_sha = mod._sha256_file(meta_p)
+        mod._lock_one_shot_claim_for_scoring(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None,
+        )
+        sc_p = run_d / "scorecard_d8_strict.json"
+        mod._durable_atomic_write_json(sc_p, {
+            "suite": mod.SUITE_NAME, "generated_utc": now_iso,
+            "gates": {f"gate{i}": {"passed": True, "checks": {}} for i in range(1, 6)},
+        })
+        sc_sha = mod._sha256_file(sc_p)
+        claim_sha = mod._complete_one_shot_execution_claim(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None, scorecard_sha256=sc_sha,
+        )
+        handle.release()
+        exp_keys = {(v, law_id, draw_idx, ctrl) for v in ("round10_unified", "v35_base", "round9_unified")}
+        lw_obj = types.SimpleNamespace(
+            law_id=law_id, has_unseen_capture_shift=bool(with_prefix),
+            outcome_type="binary", draws=(0,), has_numeric_notes=False,
+        )
+        hooks = _make_mock_rescore_hooks({(law_id, draw_idx, ctrl): (lw_obj, study, None)})
+        if with_prefix:
+            orig_eval = hooks["evaluator_fn"]
+
+            def _eval_cap(**kw: Any) -> dict[str, Any]:
+                out_e = orig_eval(**kw)
+                out_e["oracle"]["has_unseen_capture_shift"] = True
+                return out_e
+
+            hooks["evaluator_fn"] = _eval_cap
+        vkw = dict(
+            expected_git_head=_MOCK_HEAD, expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR, expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+            expected_commitments_sha256=comm_sha, expected_claim_sha256=claim_sha,
+            expected_job_keys=exp_keys, expected_total_jobs=3,
+            require_text_controls=False, _claim_root_override=reg_d,
+        )
+        assert mod.verify_sealed_run(run_d, recompute_scorecard=False, **vkw)["structural_integrity_verified"] is True
+        assert mod.verify_sealed_run(run_d, recompute_scorecard=True, **hooks, **vkw)["oracle_rescore_verified"] is True
+
+    truth_l = types.SimpleNamespace(tier=mod.SUITE_NAME, ate_pop=0.10, outcome_scale=1.0, eif_se_n=0.05, horizon=None)
+
+    def _assert_all_routes_refuse_twice(
+        *, tag: str, with_prefix: bool, setup_stage_fn: Any,
+        routes: tuple[str, ...] = ("direct_publish", "worker_resume", "pre_pub_exception", "parent_adopt_with_identity"),
+    ) -> None:
+        pf_m, pp_m = _make_pred_and_pref(with_prefix)
+        id_res = (
+            (lambda lid, di, ck: (sid, sid, True, pref_dig))
+            if with_prefix
+            else (lambda lid, di, ck: (sid, None, False, None))
+        )
+        for route in routes:
+            run_r = tmp_path / f"m1l_{tag}_{route}"
+            reg_r = tmp_path / f"reg_m1l_{tag}_{route}"
+            hr = mod._acquire_one_shot_execution_claim(
+                run_r, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_r
+            )
+            jp_r = run_r / "jobs" / "round10_unified" / f"{job_key}.json"
+            cp_r = run_r / "commitments" / f"round10_unified__{job_key}.json"
+            try:
+                if route == "pre_pub_exception":
+                    snap_box: list[tuple[Path, dict[str, tuple[int, bytes]]]] = []
+
+                    def _boom_l(_v: str) -> Any:
+                        st_loc = setup_stage_fn(run_r, hr.claim_id, hr.run_nonce)
+                        snap_box.append((st_loc, _snap(st_loc)))
+                        raise RuntimeError("m1l_pre_pub_boom")
+
+                    with monkeypatch.context() as mp:
+                        mp.setattr(mod, "_build_r10_estimator", _boom_l)
+                        res_e = mod._worker_run_sealed_estimator_job({
+                            "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                            "control_kind": ctrl, "seed": 0, "provenance": prov,
+                            "job_path": str(jp_r), "commit_path": str(cp_r),
+                            "predictions_dir": str(run_r / "predictions"), "allow_resume": False,
+                            "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                            "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                        })
+                    assert len(snap_box) == 1
+                    assert res_e["status"] == "error" and res_e["error_phase"] == "pre_publication"
+                    assert res_e["committed_publication_preserved"] is False
+                    assert _snap(snap_box[0][0]) == snap_box[0][1]
+                    continue
+
+                stage_r = setup_stage_fn(run_r, hr.claim_id, hr.run_nonce)
+                snap_before = _snap(stage_r)
+                for _attempt in range(2):
+                    if route == "direct_publish":
+                        rec_r = _make_record("round10_unified", pf_m, claim_id=hr.claim_id, claim_nonce=hr.run_nonce, with_prefix=with_prefix)
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod.publish_sealed_job_artifacts(
+                                pred=pf_m, record=rec_r, provenance=prov,
+                                claim_id=hr.claim_id, claim_nonce=hr.run_nonce,
+                                suite=mod.SUITE_NAME, variant="round10_unified",
+                                law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                                study_id=sid, seed=0, study_input_digest=sdig,
+                                require_v3_strict=True, runtime_sec=1.0,
+                                predictions_dir=run_r / "predictions", job_path=jp_r, commit_path=cp_r,
+                                pred_pref=pp_m,
+                                prefix_study_id=(sid if with_prefix else None),
+                                prefix_study_input_digest=(pref_dig if with_prefix else None),
+                                prefix_k=(k_pref if with_prefix else None),
+                            )
+                    elif route == "worker_resume":
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod._worker_run_sealed_estimator_job({
+                                "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                "control_kind": ctrl, "seed": 0, "provenance": prov,
+                                "job_path": str(jp_r), "commit_path": str(cp_r),
+                                "predictions_dir": str(run_r / "predictions"), "allow_resume": True,
+                                "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                                "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                            })
+                    else:
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod._adopt_unrecorded_prior_checkpoints(
+                                [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                  "control_kind": ctrl, "job_path": str(jp_r), "commit_path": str(cp_r)}],
+                                claim_handle=hr, ext_ledger={}, predictions_dir=run_r / "predictions",
+                                provenance=prov,
+                                study_digest_resolver=lambda lid, di, ck: sdig,
+                                study_identity_resolver=id_res,
+                            )
+                    assert _snap(stage_r) == snap_before, f"{tag}/{route}: evidence modified on refusal!"
+            finally:
+                hr.release()
+
+    for with_prefix in (False, True):
+        mode = "pref" if with_prefix else "ord"
+        pf_m, pp_m = _make_pred_and_pref(with_prefix)
+        synth_lw = types.SimpleNamespace(
+            law_id=law_id, family_id="mock_fam",
+            stress_family=("F2" if with_prefix else "F1"),
+            evaluation_group=("missingness_shift" if with_prefix else "calibration_hte"),
+            outcome_type="binary", modality="tabular_only",
+            structurally_identified=True, ate_feasible=True, ate_infeasibility_kind=None,
+            cate_feasible=True, cate_is_null_or_underpowered=False,
+            has_unseen_capture_shift=bool(with_prefix), draws=(0,), has_numeric_notes=False,
+            sample_draw=lambda _di, _st=study, _tr=truth_l: (_st, _tr),
+        )
+        monkeypatch.setattr(dgps_mod, "get_adversarial_healthcare_r10_sealed_eval_laws", lambda _lw=synth_lw: [_lw])
+        monkeypatch.setattr(mod, "apply_paired_numeric_control", lambda st, **kw: st)
+        id_res_m = (
+            (lambda lid, di, ck: (sid, sid, True, pref_dig))
+            if with_prefix
+            else (lambda lid, di, ck: (sid, None, False, None))
+        )
+
+        # Pre-generate authentic donor templates for matching study (job, commit, bundle temps)
+        donor_templates: dict[str, tuple[str, bytes]] = {}
+        for stop_k, pref_nm in (
+            ("pre_replace_job", ".job.json.tmp."),
+            ("pre_replace_commit", ".commitment.json.tmp."),
+            ("pre_replace_bundle", ".publication_bundle.json.tmp."),
+        ):
+            d_run = tmp_path / f"m1l_donor_{mode}_{stop_k}"
+            d_reg = tmp_path / f"reg_m1l_donor_{mode}_{stop_k}"
+            hd = mod._acquire_one_shot_execution_claim(
+                d_run, provenance=prov, resume_interrupted_run=False, _claim_root_override=d_reg
+            )
+            try:
+                dst = _spawn_phase1_at(
+                    d_run, claim_id=hd.claim_id, claim_nonce=hd.run_nonce,
+                    with_prefix=with_prefix, stop_kind=stop_k,
+                )
+                ms = [p for p in dst.iterdir() if p.name.startswith(pref_nm)]
+                assert len(ms) == 1
+                donor_templates[stop_k] = (ms[0].name, ms[0].read_bytes())
+            finally:
+                hd.release()
+
+        # --- GAP 1: Unauthorized nonce in ALL 3 JSON temp roles via DIRECT PUBLICATION (+ all routes)! ---
+        for stop_k, (tname, tbytes) in donor_templates.items():
+            def _setup_rogue_nonce(
+                run_d: Path, cid: str, cnonce: str,
+                _wp: bool = with_prefix, _tn: str = tname, _tb: bytes = tbytes,
+            ) -> Path:
+                st = _spawn_phase1_at(run_d, claim_id=cid, claim_nonce=cnonce, with_prefix=_wp, stop_kind="after_npz")
+                doc_n = json.loads(_tb.decode("utf-8"))
+                doc_n["claim_id"] = cid
+                doc_n["claim_nonce"] = "c" * 32 if cnonce != "c" * 32 else "d" * 32
+                (st / _tn).write_text(
+                    json.dumps(doc_n, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                return st
+
+            _assert_all_routes_refuse_twice(
+                tag=f"{mode}_rogue_nonce_{stop_k}", with_prefix=with_prefix, setup_stage_fn=_setup_rogue_nonce
+            )
+
+        # --- GAP 2: Genuine UNEDITED production-writer provenance contradictions after claim turnover (16/16)! ---
+        bad_provs: list[tuple[str, dict[str, Any], tuple[str, ...]]] = []
+        p_oci = json.loads(json.dumps(prov))
+        p_oci["oci_tree_sha1"] = "f" * 40 if prov["oci_tree_sha1"] != "f" * 40 else "e" * 40
+        bad_provs.append(("oci_tree", p_oci, ("pre_replace_job", "after_job")))
+        for enc_k in ("weights_sha256", "tokenizer_bundle_sha256", "tokenizer_json_sha256"):
+            p_enc = json.loads(json.dumps(prov))
+            p_enc["clinical_encoder_provenance"][enc_k] = "9" * 64 if p_enc["clinical_encoder_provenance"][enc_k] != "9" * 64 else "8" * 64
+            bad_provs.append((enc_k, p_enc, ("pre_replace_commit", "after_commit")))
+
+        for ptag, bad_p, stop_kinds in bad_provs:
+            for sk in stop_kinds:
+                run_gp = tmp_path / f"m1l_genprov_{mode}_{ptag}_{sk}"
+                reg_gp = tmp_path / f"reg_m1l_genprov_{mode}_{ptag}_{sk}"
+                h1 = mod._acquire_one_shot_execution_claim(
+                    run_gp, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_gp
+                )
+                n1 = h1.run_nonce
+                st_gp = _spawn_phase1_at(
+                    run_gp, claim_id=h1.claim_id, claim_nonce=n1,
+                    with_prefix=with_prefix, stop_kind=sk, use_prov=bad_p,
+                )
+                mod._mark_one_shot_claim_interrupted(h1, reason="prov_turnover_test")
+                h1.release()
+                h2 = mod._acquire_one_shot_execution_claim(
+                    run_gp, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_gp
+                )
+                try:
+                    snap_gp = _snap(st_gp)
+                    for _attempt in range(2):
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod._adopt_unrecorded_prior_checkpoints(
+                                [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                  "control_kind": ctrl,
+                                  "job_path": str(run_gp / "jobs" / "round10_unified" / f"{job_key}.json"),
+                                  "commit_path": str(run_gp / "commitments" / f"round10_unified__{job_key}.json")}],
+                                claim_handle=h2, ext_ledger={}, predictions_dir=run_gp / "predictions",
+                                provenance=prov,
+                                study_digest_resolver=lambda lid, di, ck: sdig,
+                                study_identity_resolver=id_res_m,
+                            )
+                        assert _snap(st_gp) == snap_gp
+                finally:
+                    h2.release()
+
+        # --- GAP 3: Validation digest, checkpoint_config_sha256, prefix nested digests/count, & repeated-job discrepancy ---
+        j_tname, j_tbytes = donor_templates["pre_replace_job"]
+        job_muts: list[tuple[str, Any]] = [
+            ("val_digest", lambda d: d["validation"].__setitem__("digest_sha256", "0" * 64)),
+            ("ckpt_cfg", lambda d: d.__setitem__("checkpoint_config_sha256", "0" * 64)),
+            ("repeated_job_runtime", lambda d: d.__setitem__("runtime_sec", 9.5)),
+        ]
+        if with_prefix:
+            job_muts.extend([
+                ("pref_pred_digest", lambda d: d["capture_shift_batch_indep"]["prefix_artifact"].__setitem__("prediction_digest", "0" * 64)),
+                ("pref_extra_sha", lambda d: d["capture_shift_batch_indep"]["prefix_artifact"].__setitem__("extra_sha256", "0" * 64)),
+                ("pref_bundle_sha", lambda d: d["capture_shift_batch_indep"]["prefix_artifact"].__setitem__("bundle_sha256", "0" * 64)),
+                ("pref_count", lambda d: (d["capture_shift_batch_indep"].__setitem__("k_prefix", 1), d["capture_shift_batch_indep"]["prefix_artifact"].__setitem__("n_q", 1))),
+            ])
+        for mtag, mut_fn in job_muts:
+            def _setup_job_mut(
+                run_d: Path, cid: str, cnonce: str,
+                _wp: bool = with_prefix, _fn: Any = mut_fn, _jtn: str = j_tname, _jtb: bytes = j_tbytes,
+            ) -> Path:
+                # Retain genuine finalized `job.json` + genuine NPZs AND add contradictory readable job temp!
+                st = _spawn_phase1_at(run_d, claim_id=cid, claim_nonce=cnonce, with_prefix=_wp, stop_kind="after_job")
+                doc_m = json.loads(_jtb.decode("utf-8"))
+                doc_m["claim_id"] = cid
+                doc_m["claim_nonce"] = cnonce
+                _fn(doc_m)
+                (st / _jtn).write_text(
+                    json.dumps(doc_m, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                return st
+
+            _assert_all_routes_refuse_twice(
+                tag=f"{mode}_jmut_{mtag}", with_prefix=with_prefix, setup_stage_fn=_setup_job_mut
+            )
+
+        # --- GAP 4: Complete wrong-study JSON + trailing bytes AND truncated wrong-study JSON ---
+        d_wrong_run = tmp_path / f"m1l_wrong_donor_{mode}"
+        d_wrong_reg = tmp_path / f"reg_m1l_wrong_donor_{mode}"
+        hdw = mod._acquire_one_shot_execution_claim(
+            d_wrong_run, provenance=prov, resume_interrupted_run=False, _claim_root_override=d_wrong_reg
+        )
+        try:
+            st_dw = _spawn_phase1_at(
+                d_wrong_run, claim_id=hdw.claim_id, claim_nonce=hdw.run_nonce,
+                with_prefix=with_prefix, stop_kind="pre_replace_job",
+                use_sid=wrong_sid, use_sdig=wrong_sdig, use_pdig=wrong_pref_dig,
+            )
+            w_ms = [p for p in st_dw.iterdir() if p.name.startswith(".job.json.tmp.")]
+            assert len(w_ms) == 1
+            w_tname, w_tbytes = w_ms[0].name, w_ms[0].read_bytes()
+        finally:
+            hdw.release()
+
+        for trunc_tag, suffix_mode in (
+            ("wrong_plus_trailing", "trailing"),
+            ("wrong_truncated_before_brace", "strip_brace"),
+            ("matching_plus_trailing", "matching_trailing"),
+            ("numeric_overflow_1e500", "overflow"),
+        ):
+            def _setup_trunc_or_overflow(
+                run_d: Path, cid: str, cnonce: str,
+                _wp: bool = with_prefix, _sm: str = suffix_mode,
+                _wtn: str = w_tname, _wtb: bytes = w_tbytes, _jtb: bytes = j_tbytes,
+            ) -> Path:
+                st = _spawn_phase1_at(run_d, claim_id=cid, claim_nonce=cnonce, with_prefix=_wp, stop_kind="after_npz")
+                if _sm == "trailing":
+                    doc_t = json.loads(_wtb.decode("utf-8"))
+                    doc_t["claim_id"] = cid
+                    doc_t["claim_nonce"] = cnonce
+                    raw = json.dumps(doc_t, sort_keys=True, separators=(",", ":"), allow_nan=False) + " TRAILING_GARBAGE"
+                    (st / _wtn).write_text(raw, encoding="utf-8")
+                elif _sm == "strip_brace":
+                    doc_t = json.loads(_wtb.decode("utf-8"))
+                    doc_t["claim_id"] = cid
+                    doc_t["claim_nonce"] = cnonce
+                    raw = json.dumps(doc_t, sort_keys=True, separators=(",", ":"), allow_nan=False)[:-1]
+                    (st / _wtn).write_text(raw, encoding="utf-8")
+                elif _sm == "matching_trailing":
+                    doc_t = json.loads(_jtb.decode("utf-8"))
+                    doc_t["claim_id"] = cid
+                    doc_t["claim_nonce"] = cnonce
+                    raw = json.dumps(doc_t, sort_keys=True, separators=(",", ":"), allow_nan=False) + " TRAILING_GARBAGE"
+                    (st / _wtn).write_text(raw, encoding="utf-8")
+                else:
+                    doc_t = json.loads(_jtb.decode("utf-8"))
+                    doc_t["claim_id"] = cid
+                    doc_t["claim_nonce"] = cnonce
+                    doc_t["metrics"]["ate_pred"] = 999999.0
+                    raw = json.dumps(doc_t, sort_keys=True, separators=(",", ":"), allow_nan=False).replace("999999.0", "1e500")
+                    (st / _wtn).write_text(raw + "\n", encoding="utf-8")
+                return st
+
+            _assert_all_routes_refuse_twice(
+                tag=f"{mode}_{trunc_tag}", with_prefix=with_prefix, setup_stage_fn=_setup_trunc_or_overflow
+            )
+
+        # --- POSITIVE CONTROL: Cross-nonce direct-publication retry after claim turnover + genuine truncated prefix ---
+        run_pos = tmp_path / f"m1l_pos_turnover_direct_{mode}"
+        reg_pos = tmp_path / f"reg_m1l_pos_turnover_direct_{mode}"
+        hp1 = mod._acquire_one_shot_execution_claim(
+            run_pos, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_pos
+        )
+        n1_p = hp1.run_nonce
+        st_pos = _spawn_phase1_at(
+            run_pos, claim_id=hp1.claim_id, claim_nonce=n1_p,
+            with_prefix=with_prefix, stop_kind="pre_replace_bundle",
+        )
+        mod._mark_one_shot_claim_interrupted(hp1, reason="legit_pre_bundle_crash")
+        hp1.release()
+        hp2 = mod._acquire_one_shot_execution_claim(
+            run_pos, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_pos
+        )
+        assert hp2.run_nonce != n1_p and n1_p in hp2.known_run_nonces
+        try:
+            # Direct `publish_sealed_job_artifacts` under nonce_2 cleans legitimate nonce_1 pre-bundle staging!
+            _finish_and_verify(run_pos, reg_pos, hp2, with_prefix=with_prefix)
+            assert not st_pos.exists()
+        finally:
+            hp2.release()
+
 
 
 
