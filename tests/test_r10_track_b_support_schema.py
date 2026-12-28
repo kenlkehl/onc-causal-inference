@@ -1294,3 +1294,114 @@ def test_r10_track_b_entrypoint_defaults_and_ast_hygiene():
     for fname in ("schema.py", "feasibility.py", "followup_support.py", "round3_components.py", "unified_v3.py"):
         src = (pipe_dir / fname).read_text(encoding="utf-8")
         assert "np.empty(" not in src, f"np.empty( found in {fname}"
+
+
+def test_r10_s2_b1_oal_propensity_invariances_and_pure_iv_variance_reduction():
+    """R10 Sweep 2 B1+: OAL propensity blend reduces pure-IV ATE variance, stays exact on affine-Y/swap/col-perm, and refuses nonlinear confounding."""
+    from oci.swarm_pipeline.feasibility import fit_fold_local_oal_propensity_blend
+
+    rng = np.random.default_rng(42)
+    n_tr, n_va, d = 72, 18, 120
+    X_tr = rng.normal(size=(n_tr, d))
+    X_va = rng.normal(size=(n_va, d))
+    logit_a = 1.6 * X_tr[:, 0] - 1.4 * X_tr[:, 1] + 1.2 * X_tr[:, 2] + 0.3 * X_tr[:, 5]
+    p_a = 1.0 / (1.0 + np.exp(-logit_a))
+    a_tr = (rng.uniform(size=n_tr) < p_a).astype(np.int64)
+    y_tr = 2.0 * a_tr + 1.5 * X_tr[:, 5] - 1.2 * X_tr[:, 6] + rng.normal(scale=0.8, size=n_tr)
+    mu0_in = 1.5 * X_tr[:, 5] - 1.2 * X_tr[:, 6]
+    mu1_in = 2.0 + mu0_in
+    e_in = np.clip(p_a, 0.02, 0.98)
+    e_va = np.clip(
+        1.0 / (1.0 + np.exp(-(1.6 * X_va[:, 0] - 1.4 * X_va[:, 1] + 1.2 * X_va[:, 2] + 0.3 * X_va[:, 5]))),
+        0.02,
+        0.98,
+    )
+    al0_in, al1_in = 1.0 / (1.0 - e_in), 1.0 / e_in
+    al0_va, al1_va = 1.0 / (1.0 - e_va), 1.0 / e_va
+    in_f = np.arange(n_tr, dtype=np.int64) % 3
+
+    ev0, a00, a10, d0 = fit_fold_local_oal_propensity_blend(
+        X_tr=X_tr, X_va=X_va, a_tr_int=a_tr, y_tr=y_tr,
+        e_in=e_in, e_va=e_va, alpha0_in=al0_in, alpha1_in=al1_in,
+        alpha0_va=al0_va, alpha1_va=al1_va, mu0_in=mu0_in, mu1_in=mu1_in,
+        in_folds=in_f, eta_clip=0.015,
+    )
+    assert d0["active"] is True and d0["tau"] > 0.0
+    assert d0["var_best"] < 0.85 * d0["var_base"]
+    assert a00 is not None and a10 is not None
+
+    # Exact Affine-Y (c = -2.5 < 0, b = +17.3)
+    ev_aff, a0_aff, a1_aff, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=X_tr, X_va=X_va, a_tr_int=a_tr, y_tr=17.3 - 2.5 * y_tr,
+        e_in=e_in, e_va=e_va, alpha0_in=al0_in, alpha1_in=al1_in,
+        alpha0_va=al0_va, alpha1_va=al1_va, mu0_in=17.3 - 2.5 * mu0_in, mu1_in=17.3 - 2.5 * mu1_in,
+        in_folds=in_f, eta_clip=0.015,
+    )
+    assert float(np.max(np.abs(ev_aff - ev0))) <= 1e-10
+    assert a0_aff is not None and a1_aff is not None
+    assert float(np.max(np.abs(a0_aff - a00))) <= 1e-10
+    assert float(np.max(np.abs(a1_aff - a10))) <= 1e-10
+
+    # Exact A <-> 1-A Swap Symmetry
+    ev_sw, a0_sw, a1_sw, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=X_tr, X_va=X_va, a_tr_int=1 - a_tr, y_tr=y_tr,
+        e_in=1.0 - e_in, e_va=1.0 - e_va, alpha0_in=al1_in, alpha1_in=al0_in,
+        alpha0_va=al1_va, alpha1_va=al0_va, mu0_in=mu1_in, mu1_in=mu0_in,
+        in_folds=in_f, eta_clip=0.015,
+    )
+    assert float(np.max(np.abs(ev_sw - (1.0 - ev0)))) <= 1e-10
+    assert a0_sw is not None and a1_sw is not None
+    assert float(np.max(np.abs(a0_sw - a10))) <= 1e-10
+    assert float(np.max(np.abs(a1_sw - a00))) <= 1e-10
+
+    # Exact Column-Permutation Invariance
+    perm = rng.permutation(d)
+    ev_cp, a0_cp, a1_cp, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=X_tr[:, perm], X_va=X_va[:, perm], a_tr_int=a_tr, y_tr=y_tr,
+        e_in=e_in, e_va=e_va, alpha0_in=al0_in, alpha1_in=al1_in,
+        alpha0_va=al0_va, alpha1_va=al1_va, mu0_in=mu0_in, mu1_in=mu1_in,
+        in_folds=in_f, eta_clip=0.015,
+    )
+    assert float(np.max(np.abs(ev_cp - ev0))) <= 1e-12
+
+    # Nonlinear orthogonal confounding safety: OAL must NOT drop nonlinear confounders (tau == 0.0)
+    nl_z = X_tr[:, 0] * X_tr[:, 1]
+    nl_z_va = X_va[:, 0] * X_va[:, 1]
+    p_nl = 1.0 / (1.0 + np.exp(-2.0 * nl_z))
+    a_nl = (rng.uniform(size=n_tr) < p_nl).astype(np.int64)
+    y_nl = 1.0 * a_nl + 3.0 * nl_z + rng.normal(scale=0.5, size=n_tr)
+    e_nl_in = np.clip(p_nl, 0.02, 0.98)
+    e_nl_va = np.clip(1.0 / (1.0 + np.exp(-2.0 * nl_z_va)), 0.02, 0.98)
+    _, _, _, d_nl = fit_fold_local_oal_propensity_blend(
+        X_tr=X_tr, X_va=X_va, a_tr_int=a_nl, y_tr=y_nl,
+        e_in=e_nl_in, e_va=e_nl_va, alpha0_in=1.0 / (1.0 - e_nl_in), alpha1_in=1.0 / e_nl_in,
+        alpha0_va=1.0 / (1.0 - e_nl_va), alpha1_va=1.0 / e_nl_va,
+        mu0_in=3.0 * nl_z, mu1_in=1.0 + 3.0 * nl_z,
+        in_folds=in_f, eta_clip=0.015,
+    )
+    assert d_nl["active"] is False and d_nl["tau"] == 0.0
+
+
+def test_r10_s2_b2_bayes_wall_boundary_recovers_full_wall_width():
+    """R10 Sweep 2 B2: _bayes_wall_boundary_cut recovers full wall width below a strict high-purity core cut."""
+    from oci.swarm_pipeline.followup_support import _bayes_wall_boundary_cut
+
+    rng = np.random.default_rng(7)
+    n = 400
+    in_wall = np.arange(n) < 88  # 22% true wall
+    # Imperfect classifier (AUROC ~ 0.96): wall scores ~0.70..0.95, complement scores ~0.15..0.55
+    p_in = np.where(in_wall, rng.uniform(0.70, 0.95, size=n), rng.uniform(0.10, 0.55, size=n))
+    # 10% boundary overlap noise inside top-88
+    p_in[88:96] = rng.uniform(0.71, 0.85, size=8)
+    # Wall withdraws 100%, complement withdraws 25%
+    w_tr = np.where(in_wall, True, rng.uniform(size=n) < 0.25)
+    o_tr = ~w_tr
+    core_cut = 0.89  # Strict high-purity core only captures ~25% of wall
+    b_cut = _bayes_wall_boundary_cut(p_in, w_tr, o_tr, core_cut, beta=0.50)
+    assert b_cut < core_cut
+    pred_wall = p_in >= b_cut
+    rec = float(np.mean(pred_wall[in_wall]))
+    spec = float(np.mean(~pred_wall[~in_wall]))
+    assert rec >= 0.85, f"Expected Bayes wall recall >= 0.85, got {rec:.3f}"
+    assert spec >= 0.95, f"Expected Bayes wall specificity >= 0.95, got {spec:.3f}"
+
