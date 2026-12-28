@@ -284,27 +284,130 @@ def _apply_logit_cal(eta: np.ndarray, alpha: float, beta: float, eta_center: flo
     return np.clip(expit(th), eps, 1.0 - eps)
 
 
+def _fit_logit_quasi_binomial_sym_platt(
+    eta: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+    *,
+    lam_alpha: float = 1e-4,
+    lam_beta: float = 1e-3,
+    beta_bounds: tuple[float, float] = (0.45, 2.20),
+    alpha_bounds: tuple[float, float] = (-8.0, 8.0),
+) -> tuple[float, float, float]:
+    """Label-swap-symmetrized Platt logit calibration guaranteeing exact Y <-> 1 - Y equivariance."""
+    a_f, b_f, _ = _fit_logit_quasi_binomial(
+        eta,
+        y,
+        w,
+        mode="platt",
+        lam_alpha=lam_alpha,
+        lam_beta=lam_beta,
+        beta_bounds=beta_bounds,
+        alpha_bounds=alpha_bounds,
+    )
+    a_r, b_r, _ = _fit_logit_quasi_binomial(
+        -eta,
+        1.0 - y,
+        w,
+        mode="platt",
+        lam_alpha=lam_alpha,
+        lam_beta=lam_beta,
+        beta_bounds=beta_bounds,
+        alpha_bounds=alpha_bounds,
+    )
+    return 0.5 * (a_f - a_r), 0.5 * (b_f + b_r), 0.0
+
+
+def _solve_logodds_simplex_stack(
+    L_mat: np.ndarray,
+    y_a: np.ndarray,
+    w_a: np.ndarray,
+    dofs: np.ndarray,
+    k_eff: float,
+) -> tuple[np.ndarray, float]:
+    """Globally strictly convex AIC/DOF-penalized Ranjan-Gneiting log-odds simplex stack.
+
+    Minimizes over ``lam in Delta^{M-1}``:
+        ``mean(w_a * bern_nll(y_a, expit(L_mat @ lam))) + sum_c (d_c / (2 * max(k_eff, 10))) * lam_c``
+    plus a symmetric ``1e-8 * ||lam - e_id||^2`` tie-breaker for uniqueness.
+    Exact ``Y <-> 1 - Y`` label-swap invariant because ``(L, y) -> (-L, 1 - y)`` preserves
+    both objective value and gradient identically.
+    """
+    n_a, m_cands = int(L_mat.shape[0]), int(L_mat.shape[1])
+    inv_n = 1.0 / float(max(n_a, 1))
+    pen = np.asarray(dofs, dtype=np.float64) / (2.0 * max(float(k_eff), 10.0))
+    e_id = np.zeros(m_cands, dtype=np.float64)
+    e_id[0] = 1.0
+    l2_tie = 1e-8
+
+    def _obj(lam: np.ndarray) -> tuple[float, np.ndarray]:
+        z = np.clip(L_mat @ lam, -_LOGIT_CLIP, _LOGIT_CLIP)
+        p = expit(z)
+        diff = lam - e_id
+        nll = float(np.sum(w_a * (np.logaddexp(0.0, z) - y_a * z))) * inv_n
+        val = nll + float(np.dot(pen, lam)) + 0.5 * l2_tie * float(np.dot(diff, diff))
+        grad = (L_mat.T @ (w_a * (p - y_a))) * inv_n + pen + l2_tie * diff
+        return val, grad
+
+    best_lam = e_id.copy()
+    best_val = _obj(best_lam)[0]
+    for j in range(1, m_cands):
+        ej = np.zeros(m_cands, dtype=np.float64)
+        ej[j] = 1.0
+        vj = _obj(ej)[0]
+        if math.isfinite(vj) and vj < best_val - 1e-14:
+            best_val = vj
+            best_lam = ej
+
+    lam0 = np.full(m_cands, 1.0 / float(m_cands), dtype=np.float64)
+    res = minimize(
+        _obj,
+        lam0,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * m_cands,
+        constraints={
+            "type": "eq",
+            "fun": lambda x: float(np.sum(x) - 1.0),
+            "jac": lambda x: np.ones(m_cands, dtype=np.float64),
+        },
+        options={"ftol": 1e-14, "maxiter": 200},
+    )
+    if np.all(np.isfinite(res.x)):
+        cand = np.clip(np.asarray(res.x, dtype=np.float64), 0.0, 1.0)
+        s_c = float(np.sum(cand))
+        if s_c > 1e-12:
+            cand /= s_c
+            vc = _obj(cand)[0]
+            if math.isfinite(vc) and vc < best_val:
+                best_val = vc
+                best_lam = cand
+    return best_lam, float(best_val)
+
+
 def _fit_continuous_affine_wls(
     m_s: np.ndarray,
     y_s: np.ndarray,
     w: np.ndarray,
     *,
     lam_beta: float = 1e-3,
+    lam_alpha: float = 0.0,
     beta_bounds: tuple[float, float] = (0.25, 2.5),
 ) -> tuple[float, float]:
-    """Weighted affine recalibration in standardized scale with ridge pull toward slope 1."""
+    """Weighted affine recalibration in standardized scale with ridge pull toward slope 1 & intercept 0."""
     w_sum = max(float(np.sum(w)), 1e-12)
     m_bar = float(np.sum(w * m_s) / w_sum)
     y_bar = float(np.sum(w * y_s) / w_sum)
     dm = m_s - m_bar
     dy = y_s - y_bar
     var_m = float(np.sum(w * dm * dm) / w_sum)
+    alpha_shrink = 1.0 / (1.0 + max(float(lam_alpha), 0.0))
     if var_m <= 1e-12:
-        return y_bar, 0.0
+        return y_bar * alpha_shrink, 0.0
     cov_my = float(np.sum(w * dm * dy) / w_sum)
     beta = (cov_my + lam_beta) / (var_m + lam_beta)
     beta = float(np.clip(beta, beta_bounds[0], beta_bounds[1]))
-    alpha = y_bar - beta * m_bar
+    alpha = (y_bar - beta * m_bar) * alpha_shrink
     return alpha, beta
 
 
@@ -315,6 +418,7 @@ def _fit_continuous_heteroskedastic_gls_huber(
     *,
     lam_var: float = 1.0,
     lam_beta: float = 1e-3,
+    lam_alpha: float = 0.0,
     huber_k: float = 2.5,
     beta_bounds: tuple[float, float] = (0.25, 2.5),
 ) -> tuple[float, float]:
@@ -360,7 +464,8 @@ def _fit_continuous_heteroskedastic_gls_huber(
         beta = float(np.clip((cov_my_u + lam_beta) / (var_m_u + lam_beta), beta_bounds[0], beta_bounds[1]))
 
     # Step 3: Recenter intercept strictly using pure covariate-shift weights w (unbiased under skewness!)
-    alpha = float(np.sum(w * (y_s - beta * m_s)) / w_sum)
+    alpha_shrink = 1.0 / (1.0 + max(float(lam_alpha), 0.0))
+    alpha = float(np.sum(w * (y_s - beta * m_s)) / w_sum) * alpha_shrink
     return alpha, beta
 
 
@@ -409,6 +514,8 @@ def calibrate_arm_predictions(
     mu_evals: Sequence[np.ndarray],
     *,
     outcome_type: str,
+    use_r10_logodds_stack: bool = False,
+    use_r10_low_ess_cont_ridge: bool = False,
 ) -> ArmCalibrationResult:
     """Stage-A strictly fold-local importance-weighted arm nuisance calibration.
 
@@ -511,9 +618,14 @@ def calibrate_arm_predictions(
                 )
                 oof_p[("temperature", cap_q)][iva] = _apply_logit_cal(eta_a[iva], a_t, b_t, c_t, _BIN_EPS)
 
-                a_p, b_p, c_p = _fit_logit_quasi_binomial(
-                    eta_a[itr], y_itr, w_itr, mode="platt", lam_beta=lam_b_itr, beta_bounds=(0.45, 2.20)
-                )
+                if use_r10_logodds_stack:
+                    a_p, b_p, c_p = _fit_logit_quasi_binomial_sym_platt(
+                        eta_a[itr], y_itr, w_itr, lam_beta=lam_b_itr, beta_bounds=(0.45, 2.20)
+                    )
+                else:
+                    a_p, b_p, c_p = _fit_logit_quasi_binomial(
+                        eta_a[itr], y_itr, w_itr, mode="platt", lam_beta=lam_b_itr, beta_bounds=(0.45, 2.20)
+                    )
                 oof_p[("platt", cap_q)][iva] = _apply_logit_cal(eta_a[iva], a_p, b_p, c_p, _BIN_EPS)
 
                 if beta_eligible:
@@ -549,6 +661,192 @@ def calibrate_arm_predictions(
         cv_losses: dict[str, float] = {
             (nm if cq is None else f"{nm}_cap98"): val for (nm, cq), val in cv_losses_key.items()
         }
+
+        if use_r10_logodds_stack:
+            # Round 10 T3b: Continuous AIC/DOF-penalized Ranjan-Gneiting log-odds simplex stacking
+            # with exact Brier non-degradation shrinkback (eliminates z-gate cliff cleanly!).
+            id_nll = cv_losses_key[("identity", None)]
+            id_brier = brier_mean[("identity", None)]
+            stack_names = ("identity", "temperature", "platt", "beta_cal") if beta_eligible else ("identity", "temperature", "platt")
+            stack_dofs = np.array([0.0, 1.0, 2.0, 3.0] if beta_eligible else [0.0, 1.0, 2.0], dtype=np.float64)
+            best_cq: float | None = None
+            best_lam = np.zeros(len(stack_names), dtype=np.float64)
+            best_lam[0] = 1.0
+            best_pen_obj = id_nll
+            best_oof_stack = mu_ac.copy()
+            best_nll_row_stack = nll_row[("identity", None)]
+            best_brier_stack = id_brier
+
+            for cq in cap_opts:
+                keys_cq = [("identity", None)] + [(nm, cq) for nm in stack_names[1:]]
+                L_cq = np.column_stack(
+                    [logit(np.clip(oof_p[k_i], _BIN_EPS, 1.0 - _BIN_EPS)) for k_i in keys_cq]
+                )
+                lam_raw, _ = _solve_logodds_simplex_stack(L_cq, y_a, w_a, stack_dofs, k_eff)
+
+                def _eval_lam(lv: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float]:
+                    z_v = np.clip(L_cq @ lv, -_LOGIT_CLIP, _LOGIT_CLIP)
+                    p_v = np.clip(expit(z_v), _BIN_EPS, 1.0 - _BIN_EPS)
+                    nr_v = w_a * (-(y_a * np.log(p_v) + (1.0 - y_a) * np.log1p(-p_v)))
+                    return p_v, nr_v, float(np.mean(nr_v)), float(np.mean(w_a * (y_a - p_v) ** 2))
+
+                p_s, nr_s, nll_s, br_s = _eval_lam(lam_raw)
+                nll_imp = id_nll - nll_s
+                br_tol = min(5e-3, 0.05 * max(nll_imp, 0.0))
+                lam_use = lam_raw.copy()
+                if br_s > id_brier + br_tol + 1e-12:
+                    # Exact 1D bisection shrinkback toward identity along (1 - th) * lam_raw + th * e_id
+                    e_id_v = np.zeros(len(stack_names), dtype=np.float64)
+                    e_id_v[0] = 1.0
+                    lo_th, hi_th = 0.0, 1.0
+                    for _ in range(32):
+                        mid_th = 0.5 * (lo_th + hi_th)
+                        lv_m = (1.0 - mid_th) * lam_raw + mid_th * e_id_v
+                        _, _, nll_m, br_m = _eval_lam(lv_m)
+                        br_tol_m = min(5e-3, 0.05 * max(id_nll - nll_m, 0.0))
+                        if br_m <= id_brier + br_tol_m + 1e-12:
+                            hi_th = mid_th
+                        else:
+                            lo_th = mid_th
+                    lam_use = (1.0 - hi_th) * lam_raw + hi_th * e_id_v
+                    p_s, nr_s, nll_s, br_s = _eval_lam(lam_use)
+
+                pen_val = nll_s + float(np.dot(stack_dofs / (2.0 * max(float(k_eff), 10.0)), lam_use))
+                if nll_s < id_nll - 1e-12 and pen_val < best_pen_obj - 1e-12:
+                    best_pen_obj = pen_val
+                    best_cq = cq
+                    best_lam = lam_use
+                    best_oof_stack = p_s
+                    best_nll_row_stack = nr_s
+                    best_brier_stack = br_s
+
+            cv_losses["logodds_stack"] = float(np.mean(best_nll_row_stack))
+
+            # Optional nonparametric isotonic upgrade ONLY when strongly supported vs log-odds stack
+            iso_win_cq: float | None = None
+            iso_won = False
+            best_iso_loss = float(np.mean(best_nll_row_stack))
+            if iso_eligible:
+                for cq in cap_opts:
+                    k_iso = ("regularized_isotonic", cq)
+                    imp_iso, z_iso = _paired_improvement_z(best_nll_row_stack, nll_row[k_iso])
+                    if (
+                        imp_iso > 0.0
+                        and z_iso >= 2.0
+                        and brier_mean[k_iso] <= best_brier_stack + 1e-12
+                        and cv_losses_key[k_iso] < best_iso_loss - 1e-12
+                    ):
+                        iso_won = True
+                        iso_win_cq = cq
+                        best_iso_loss = cv_losses_key[k_iso]
+
+            if iso_won:
+                w_fit_iso, ess_fit_iso = _normalize_arm_weights(w_a, n_a, cap_quantile=iso_win_cq)
+                eps_iso_f = 0.5 / float(max(ess_fit_iso, 1.0) + 1.0)
+                iso_f = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(mu_ac, y_a, sample_weight=w_fit_iso)
+                out_arrs = tuple(
+                    np.clip(
+                        np.asarray(iso_f.predict(np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS)), dtype=np.float64),
+                        eps_iso_f,
+                        1.0 - eps_iso_f,
+                    )
+                    for e in eval_list
+                )
+                return ArmCalibrationResult(
+                    chosen="regularized_isotonic",
+                    transformed=out_arrs,
+                    params={
+                        "eps_clip": eps_iso_f,
+                        "stage_a_ess": float(ess_a),
+                        "stage_a_k_eff": float(k_eff),
+                        "stage_a_weight_cap_used": iso_win_cq is not None,
+                    },
+                    cv_losses=cv_losses,
+                    n_arm=n_a,
+                )
+
+            if float(best_lam[0]) >= 1.0 - 1e-4:
+                return ArmCalibrationResult(
+                    chosen="identity",
+                    transformed=tuple(np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS) for e in eval_list),
+                    params={
+                        "stage_a_ess": float(ess_a),
+                        "stage_a_k_eff": float(k_eff),
+                        "stage_a_weight_cap_used": False,
+                        "logodds_weights": {nm: float(best_lam[idx_w]) for idx_w, nm in enumerate(stack_names)},
+                    },
+                    cv_losses=cv_losses,
+                    n_arm=n_a,
+                )
+
+            w_fit, _ = _normalize_arm_weights(w_a, n_a, cap_quantile=best_cq)
+            wp_f, wn_f = w_fit[pos_m], w_fit[neg_m]
+            k_eff_fit = min(
+                float((np.sum(wp_f) ** 2) / max(float(np.sum(wp_f * wp_f)), 1e-12)) if wp_f.size > 0 else 0.0,
+                float((np.sum(wn_f) ** 2) / max(float(np.sum(wn_f * wn_f)), 1e-12)) if wn_f.size > 0 else 0.0,
+            )
+            lam_b_fit = max(1e-3, 0.5 / max(k_eff_fit, 10.0))
+            active_w = np.where(best_lam > 1e-4, best_lam, 0.0)
+            active_w /= max(float(np.sum(active_w)), 1e-12)
+            comp_params: dict[str, Any] = {}
+            eval_eta_acc = [np.zeros(len(e), dtype=np.float64) for e in eval_list]
+            eval_clipped = [np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS) for e in eval_list]
+            eval_logits = [logit(ec) for ec in eval_clipped]
+
+            for idx_c, nm in enumerate(stack_names):
+                wc = float(active_w[idx_c])
+                if wc <= 0.0:
+                    continue
+                if nm == "identity":
+                    for ei, el in enumerate(eval_logits):
+                        eval_eta_acc[ei] += wc * el
+                elif nm == "temperature":
+                    a_f, b_f, c_f = _fit_logit_quasi_binomial(
+                        eta_a, y_a, w_fit, mode="temperature", lam_beta=lam_b_fit, beta_bounds=(0.50, 2.20)
+                    )
+                    comp_params["temperature"] = {"alpha": a_f, "beta": b_f, "eta_center": c_f}
+                    for ei, el in enumerate(eval_logits):
+                        p_c = _apply_logit_cal(el, a_f, b_f, c_f, _BIN_EPS)
+                        eval_eta_acc[ei] += wc * logit(p_c)
+                elif nm == "platt":
+                    a_f, b_f, c_f = _fit_logit_quasi_binomial_sym_platt(
+                        eta_a, y_a, w_fit, lam_beta=lam_b_fit, beta_bounds=(0.45, 2.20)
+                    )
+                    comp_params["platt"] = {"alpha": a_f, "beta": b_f, "eta_center": c_f}
+                    for ei, el in enumerate(eval_logits):
+                        p_c = _apply_logit_cal(el, a_f, b_f, c_f, _BIN_EPS)
+                        eval_eta_acc[ei] += wc * logit(p_c)
+                elif nm == "beta_cal":
+                    a_f, b1_f, b2_f = _fit_beta_calibration_binary(
+                        mu_ac,
+                        y_a,
+                        w_fit,
+                        lam_bmid=lam_b_fit,
+                        lam_bdiff=2.0 * lam_b_fit,
+                        slope_bounds=(0.35, 2.50),
+                    )
+                    comp_params["beta_cal"] = {"alpha": a_f, "b1": b1_f, "b2": b2_f}
+                    for ei, ec in enumerate(eval_clipped):
+                        p_c = _apply_beta_cal_binary(ec, a_f, b1_f, b2_f)
+                        eval_eta_acc[ei] += wc * logit(p_c)
+
+            out_arrs = tuple(
+                np.clip(expit(np.clip(eta_o, -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
+                for eta_o in eval_eta_acc
+            )
+            return ArmCalibrationResult(
+                chosen="logodds_stack",
+                transformed=out_arrs,
+                params={
+                    "logodds_weights": {nm: float(active_w[idx_w]) for idx_w, nm in enumerate(stack_names)},
+                    "components": comp_params,
+                    "stage_a_ess": float(ess_a),
+                    "stage_a_k_eff": float(k_eff),
+                    "stage_a_weight_cap_used": best_cq is not None,
+                },
+                cv_losses=cv_losses,
+                n_arm=n_a,
+            )
 
         best_key: tuple[str, float | None] = ("identity", None)
         best_loss = cv_losses_key[best_key]
@@ -796,11 +1094,15 @@ def calibrate_arm_predictions(
         yi_tr = (y_s[itr] - loc_i) / sc_i
         mi_va = (m_s[iva] - loc_i) / sc_i
         for cq in cap_opts:
-            w_itr, _ = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cq)
-            a_w, b_w = _fit_continuous_affine_wls(mi_tr, yi_tr, w_itr)
+            w_itr, ess_itr = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cq)
+            lam_c_itr = (1.0 / max(ess_itr, 5.0)) if (use_r10_low_ess_cont_ridge and ess_itr < 50.0) else 0.0
+            lam_b_itr_c = max(1e-3, lam_c_itr)
+            a_w, b_w = _fit_continuous_affine_wls(mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_c_itr)
             oof_c[("affine_wls", cq)][iva] = (a_w + b_w * mi_va) * sc_i + loc_i
 
-            a_g, b_g = _fit_continuous_heteroskedastic_gls_huber(mi_tr, yi_tr, w_itr)
+            a_g, b_g = _fit_continuous_heteroskedastic_gls_huber(
+                mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_c_itr
+            )
             oof_c[("heteroskedastic_gls_huber", cq)][iva] = (a_g + b_g * mi_va) * sc_i + loc_i
 
             if iso_eligible:
@@ -843,9 +1145,11 @@ def calibrate_arm_predictions(
             cv_losses=cv_losses,
             n_arm=n_a,
         )
-    w_fit, _ = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
+    w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
+    lam_c_fit = (1.0 / max(ess_fit, 5.0)) if (use_r10_low_ess_cont_ridge and ess_fit < 50.0) else 0.0
+    lam_b_fit_c = max(1e-3, lam_c_fit)
     if chosen == "affine_wls":
-        a_f, b_f = _fit_continuous_affine_wls(m_s, y_s, w_fit)
+        a_f, b_f = _fit_continuous_affine_wls(m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_c_fit)
         out_arrs = tuple((a_f + b_f * ((e - loc_a) / sc_a)) * sc_a + loc_a for e in eval_list)
         return ArmCalibrationResult(
             chosen=chosen,
@@ -855,7 +1159,9 @@ def calibrate_arm_predictions(
             n_arm=n_a,
         )
     if chosen == "heteroskedastic_gls_huber":
-        a_f, b_f = _fit_continuous_heteroskedastic_gls_huber(m_s, y_s, w_fit)
+        a_f, b_f = _fit_continuous_heteroskedastic_gls_huber(
+            m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_c_fit
+        )
         out_arrs = tuple((a_f + b_f * ((e - loc_a) / sc_a)) * sc_a + loc_a for e in eval_list)
         return ArmCalibrationResult(
             chosen=chosen,
@@ -995,6 +1301,8 @@ def calibrate_continuous_midpoint_once(
     Y_tr: np.ndarray,
     e_tr: np.ndarray,
     in_folds: np.ndarray | None,
+    *,
+    use_r10_low_ess_cont_ridge: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Shared fold-local continuous midpoint GLS+Huber calibration (fixed across alphas; zero CATE distortion)."""
     bc_tr = np.asarray(b_tr, dtype=np.float64).reshape(-1)
@@ -1024,6 +1332,7 @@ def calibrate_continuous_midpoint_once(
         in_folds=in_folds,
         mu_evals=(bc_tr, bc_va, bc_q),
         outcome_type="continuous",
+        use_r10_low_ess_cont_ridge=use_r10_low_ess_cont_ridge,
     )
     return (
         res.transformed[0],
