@@ -612,6 +612,7 @@ an independent confirmation. See
 | [Explicit-only extraction](docs/configuration.md#explicit-only-workflow) | Supply variables and ontologies, extract them with an LLM, and run Stage 2 without discovery |
 | [Tabular analysis](docs/configuration.md#tabular-workflow) | Supply measured columns and run the ensemble and diagnostics without an LLM |
 | [Standalone HTR](docs/standalone_htr.md) | Treatment effects from HTR models alone, per outer fold: Stage 1's cross-fitted HTR ensembles, or one joint network |
+| [Text-recovery experiment](docs/text_recovery.md) | Whether frozen, LoRA-adapted, or explicit-concept methods recover a known constant risk difference from clinical text |
 | [Serving](docs/serving.md) | LLM endpoints, managed vLLM pools, and hardware presets |
 | [Optional extensions](docs/optional_extensions.md) | Optional Stage 2 steps and the standalone `oci run` workflows |
 | [Synthetic data](docs/synthetic_data.md) | The synthetic cohort generator, causal roles, generation-time factors, re-equation, bundled cohorts, and oracle columns |

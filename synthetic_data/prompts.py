@@ -243,6 +243,54 @@ Now, generate the synthetic document corresponding to the notated event."""
 
 
 # =============================================================================
+# Faithful Prose (closed fact list, no added content)
+# =============================================================================
+
+# Adapted from EVENT_TIMELINE_PROMPT and NOTE_EXPANSION_PROMPT for experiments
+# in which the text must carry exactly the supplied facts. The two-step
+# timeline and expansion are replaced by one request, and every rule that
+# invites added clinical content is reversed.
+FAITHFUL_PROSE_PROMPT = """Write pretreatment clinical prose using the supplied patient facts.
+
+Patient facts (use every one, exactly once, in the order given):
+{patient_facts}
+
+Write the prose as {note_style}.
+
+Rules:
+1. Preserve every supplied value exactly in meaning and state every fact explicitly. Keep each number and its unit, and keep the terms ECOG and creatinine clearance.
+2. Do not add new patient measurements, diagnoses, treatments, symptoms, or outcomes. Do not mention the cancer site or stage, the patient's name, age, or sex, any drug, any date, or any plan.
+3. Do not omit or contradict a supplied fact, and do not say what a fact means, implies, or is good or bad for. Do not describe activity level, independence, functional ability, or kidney function, and state each fact only once.
+4. Express the facts naturally in full sentences of ordinary clinical English, not as a list or with headings. Vary the wording; do not copy the wording of the facts.
+5. Say "the patient" or "they"; never he, she, his, or her.
+6. Write 2 to 4 sentences and at most 75 words. Return only the prose."""
+
+FAITHFUL_PROSE_REPAIR = """
+
+A previous attempt was rejected:
+{previous_text}
+
+Problems: {problems}
+Write a new version that fixes every problem and follows all of the rules."""
+
+FAITHFUL_PROSE_AUDIT_PROMPT = """Read this clinical text and report what it says about the patient.
+
+Text:
+{text}
+
+Return one JSON object with these keys:
+- ecog: the ECOG performance status as a number, or null when not stated
+- creatinine_clearance: the creatinine clearance in mL/min as a number, or null when not stated
+- histology: "adenocarcinoma", "squamous", "other", or null when not stated
+- handedness: "left", "right", or null when not stated
+- living_arrangement: "alone", "with_family", "other", or null when not stated
+- contradictions: an array of short descriptions of statements about the patient that contradict one another (empty when none)
+- additional_patient_facts: an array of any other measurements, diagnoses, symptoms, treatments, or outcomes of the patient that the text states (empty when none; ignore office, scheduling, and record-keeping statements)
+
+Return JSON only."""
+
+
+# =============================================================================
 # Drug Perturbation Map (generic -> brand/abbreviation alternatives)
 # =============================================================================
 
