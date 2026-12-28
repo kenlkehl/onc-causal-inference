@@ -255,24 +255,50 @@ def _make_released_rec(
     n_q = 40
     x_grid = np.linspace(-2.0, 2.0, n_q)
     sd_vec = np.linspace(0.5, 2.5, n_q)
-    mu0_t = 5.0 * x_grid
-    mu1_t = 5.0 * x_grid + 2.0
-    mu0_p = (5.0 / (1.0 + q14_scale_err)) * x_grid
-    mu1_p = (5.0 / (1.0 + q14_scale_err)) * x_grid + 2.0
+    if lw.outcome_type == "binary":
+        mu0_t = 0.45 + 0.12 * (x_grid / 2.0)
+        mu1_t = mu0_t + (0.10 + (0.08 * (x_grid / 2.0) if st == "S3" else 0.0))
+        mu0_p = 0.45 + (0.12 / (1.0 + q14_scale_err)) * (x_grid / 2.0)
+        mu1_p = mu0_p + (0.10 + (0.08 * (x_grid / 2.0) if st == "S3" else 0.0))
+    elif lw.outcome_type == "rmst":
+        mu0_t = 180.0 + 40.0 * (x_grid / 2.0)
+        mu1_t = mu0_t + (15.0 + (20.0 * (x_grid / 2.0) if st == "S3" else 0.0))
+        mu0_p = 180.0 + (40.0 / (1.0 + q14_scale_err)) * (x_grid / 2.0)
+        mu1_p = mu0_p + (15.0 + (20.0 * (x_grid / 2.0) if st == "S3" else 0.0))
+    else:
+        mu0_t = 5.0 * x_grid
+        mu1_t = 5.0 * x_grid + (2.0 + (1.0 * x_grid if st == "S3" else 0.0))
+        mu0_p = (5.0 / (1.0 + q14_scale_err)) * x_grid
+        mu1_p = mu0_p + (2.0 + (1.0 * x_grid if st == "S3" else 0.0))
 
+    ate_p_val = float(ate_err_scaled * scale)
+    ate_se_val = float(eif_se)
     metrics: dict[str, Any] = {
-        "ate_err": ate_err_scaled * scale,
+        "ate_pred": ate_p_val,
+        "ate_se": ate_se_val,
+        "ate_ci_low": float(ate_p_val - 1.96 * ate_se_val),
+        "ate_ci_high": float(ate_p_val + 1.96 * ate_se_val),
+        "ate_err": ate_p_val,
         "ate_abs_err": abs(ate_err_scaled) * scale,
         "ate_abs_err_scaled": abs(ate_err_scaled),
         "ci_covers": ci_covers,
+        "pehe": float(pehe_scaled * scale),
         "pehe_scaled": pehe_scaled,
+        "flat_pehe": float(max(pehe_scaled * 1.5, 0.25) * scale),
         "beats_flat": True,
         "cate_bias_scaled": 0.02,
         "cate_slope": slope,
         "degenerate_query_cate": False,
+        "arm_rmse_raw": float(arm_rmse_sigma * scale),
         "arm_rmse_scaled_sigma": arm_rmse_sigma,
+        "arm_bias_raw": float(bin_bias if lw.outcome_type == "binary" else 0.02 * scale),
         "arm_bias_scaled_sigma": 0.02,
+        "domain_ok": True,
+        "arm_coherence_ok": True,
+        "ctx_coherence_ok": True,
+        "flat_alpha0_ok": True,
         "hard_coherence_ok": True,
+        "query_ate_diff": 0.005 * scale,
         "query_ate_coherent": True,
     }
     if lw.outcome_type == "binary":
@@ -280,7 +306,11 @@ def _make_released_rec(
             {
                 "binary_excess_brier": bin_brier,
                 "binary_ece": bin_ece,
+                "binary_slope0": slope,
+                "binary_slope1": slope,
                 "binary_slope_mean": slope,
+                "binary_citl0": 0.0,
+                "binary_citl1": 0.0,
                 "binary_marginal_bias": bin_bias,
                 "binary_degenerate_arm": degenerate_arm,
             }
@@ -288,6 +318,8 @@ def _make_released_rec(
     elif lw.outcome_type == "continuous":
         metrics.update(
             {
+                "cont_slope0": slope,
+                "cont_slope1": slope,
                 "cont_slope_mean": slope,
                 "cont_degenerate_arm": degenerate_arm,
             }
@@ -298,6 +330,8 @@ def _make_released_rec(
                 "rmst_rmse_horizon": rmst_rmse_h,
                 "rmst_bias_horizon": 0.012,
                 "rmst_ece_horizon": rmst_ece_h,
+                "rmst_slope0": slope,
+                "rmst_slope1": slope,
                 "rmst_slope_mean": slope,
                 "rmst_degenerate_arm": degenerate_arm,
             }
@@ -305,7 +339,13 @@ def _make_released_rec(
 
     unseen_true = [i < 10 for i in range(n_q)] if lw.has_unseen_capture_shift else None
     unseen_pred = list(unseen_true) if unseen_true is not None else None
-    cate_p = mu1_p - mu0_p
+    if st == "S2":
+        c_const = 0.10 if lw.outcome_type == "binary" else (15.0 if lw.outcome_type == "rmst" else 2.0)
+        cate_p = np.full(n_q, c_const, dtype=np.float64)
+        cate_t = np.full(n_q, c_const, dtype=np.float64)
+    else:
+        cate_p = mu1_p - mu0_p
+        cate_t = mu1_t - mu0_t
     study_dig = hashlib.sha256(f"{lw.law_id}|{d}|{control_kind}|full".encode()).hexdigest()
     pref_dig = hashlib.sha256(f"{lw.law_id}|{d}|{control_kind}|prefix".encode()).hexdigest()
     k_pref = n_q // 2
@@ -318,7 +358,7 @@ def _make_released_rec(
             "prefix_mu0_pred": mu0_p[:k_pref].tolist(),
             "prefix_mu1_pred": mu1_p[:k_pref].tolist(),
             "prefix_cate_pred": cate_p[:k_pref].tolist(),
-            "prefix_ate_pred": float(ate_err_scaled * scale),
+            "prefix_ate_pred": ate_p_val,
             "prefix_unseen_modality_capture_query_mask": list(unseen_pred[:k_pref]),
             "max_mu0_diff": 0.0,
             "max_mu1_diff": 0.0,
@@ -331,10 +371,22 @@ def _make_released_rec(
         if (lw.has_unseen_capture_shift and unseen_pred is not None)
         else None
     )
-    metrics["ate_pred"] = float(ate_err_scaled * scale)
 
+    est_cfg_sha = (
+        adj.FROZEN_V35_DEFAULT_CONFIG_SHA256
+        if variant == "v35_base"
+        else (
+            adj.FROZEN_R9_DEFAULT_CONFIG_SHA256
+            if variant == "round9_unified"
+            else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+        )
+    )
     rec_out: dict[str, Any] = {
         "job_key": f"{lw.law_id}__d{d}__{control_kind}",
+        "suite": "adv_r10_dev",
+        "seed": 0,
+        "overrides": {},
+        "estimator_config_sha256": est_cfg_sha,
         "status": "ok",
         "variant": variant,
         "commit_sha": commit_sha,
@@ -348,6 +400,7 @@ def _make_released_rec(
         "modality": lw.modality,
         "draw_idx": d,
         "control_kind": control_kind,
+        "n_q": n_q,
         "oracle": {
             "ate_pop": 0.0,
             "outcome_scale": scale,
@@ -363,6 +416,7 @@ def _make_released_rec(
         },
         "validation": {
             "validate_ok": True,
+            "has_strict_schema": variant in ("round9_unified", "round10_unified"),
             "state": st,
             "fabricated_cont_bound": False,
             "regime_a_strat_violation": False,
@@ -388,6 +442,7 @@ def _make_released_rec(
             "cate_pred": cate_p.tolist(),
             "mu0_true": mu0_t.tolist(),
             "mu1_true": mu1_t.tolist(),
+            "cate_true": cate_t.tolist(),
             "sigma0_sq_q": (sd_vec**2).tolist() if lw.family_id == "f1_hetero_heavy_cont" else None,
             "sigma1_sq_q": (sd_vec**2).tolist() if lw.family_id == "f1_hetero_heavy_cont" else None,
             "query_structural_supported": [True] * n_q,
@@ -482,11 +537,26 @@ def _make_trap_s1_rec(
     n_q = 40
     true_unsup = [i < 12 for i in range(n_q)] if is_wall else [False] * n_q
     pred_sup = [not u for u in true_unsup]
+    study_dig = hashlib.sha256(f"{lw.law_id}|{d}|factual|full".encode()).hexdigest()
+    est_cfg_sha = (
+        adj.FROZEN_V35_DEFAULT_CONFIG_SHA256
+        if variant == "v35_base"
+        else (
+            adj.FROZEN_R9_DEFAULT_CONFIG_SHA256
+            if variant == "round9_unified"
+            else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+        )
+    )
     return {
         "job_key": f"{lw.law_id}__d{d}__factual",
+        "suite": "adv_r10_dev",
+        "seed": 0,
+        "overrides": {},
+        "estimator_config_sha256": est_cfg_sha,
         "status": "ok",
         "variant": variant,
         "commit_sha": commit_sha,
+        "study_input_digest": study_dig,
         "runtime_sec": 1.0,
         "law_id": lw.law_id,
         "family_id": lw.family_id,
@@ -495,6 +565,7 @@ def _make_trap_s1_rec(
         "outcome_type": lw.outcome_type,
         "draw_idx": d,
         "control_kind": "factual",
+        "n_q": n_q,
         "oracle": {
             "ate_pop": ate_pop,
             "outcome_scale": 1.0 if lw.outcome_type == "binary" else (120.0 if lw.outcome_type == "rmst" else 10.0),
@@ -511,6 +582,7 @@ def _make_trap_s1_rec(
         },
         "validation": {
             "validate_ok": True,
+            "has_strict_schema": variant in ("round9_unified", "round10_unified"),
             "state": "S1",
             "fabricated_cont_bound": fabricated_cont_manski,
             "regime_a_strat_violation": bool((regime == "A" or not is_wall) and sb is not None),
@@ -1192,12 +1264,15 @@ def test_aud10_m1_p1_02_empty_missing_or_errored_baselines_fail_closed() -> None
     assert sc_err["gates"]["gate1"]["checks"]["ate_mae_rel_gain"] is False
     assert sc_err["gates"]["gate1"]["checks"]["r9_ate_mae_rel_gain"] is False
 
-    # (c) Legitimate all-abstained baseline (`status="ok"` + `decision.abstained=True` on EVERY key)
-    # sets `baseline_failed_all=True`, whereas deleting even ONE key fails closed (`False`)!
+    # (c) Legitimate all-abstained baseline (`status="ok"` + validated S1 + explicit abstention reason on EVERY key)
+    # sets `baseline_failed_all=True`, whereas deleting even ONE key or clearing validation fails closed (`False`)!
     abstained_base = json.loads(json.dumps(base4))
     for r in abstained_base.values():
         r["status"] = "ok"
         r["decision"]["abstained"] = True
+        r["decision"]["point_estimate_withheld"] = True
+        r["decision"]["abstention_reason"] = "collapsed_ess_infeasible"
+        r["validation"]["validate_ok"] = True
         r["validation"]["state"] = "S1"
     ident_keys = [
         f"{lw.law_id}__d{d}__factual"
@@ -1516,3 +1591,425 @@ def test_astra_p2_05_zero_pehe_allowed_and_promotion_evidence_explicit() -> None
     )
     assert norm_full_ev["passed"] is True
     assert norm_full_ev["promotion_evidence_complete"] is True
+
+
+# ---------------------------------------------------------------------------
+# 9. External Astra M1b Re-Audit #1b Regressions (P0-03, P1-03..08, M1b-02)
+# ---------------------------------------------------------------------------
+
+
+def _gates_bits(sc: dict[str, Any]) -> str:
+    return "".join("1" if sc["gates"][f"gate{i}"]["passed"] else "0" for i in range(1, 6))
+
+
+def _make_passing_profile_suite(profile: str) -> tuple[Any, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    n_draws = 4 if profile == "dev" else 8
+    laws, cand, base, r9_base = _build_all_passing_dual_baseline_suite(n_draws=n_draws)
+    if profile == "d8_strict":
+        for d_uncov in (0, 1, 2):
+            cand[f"syn_f1_bin__d{d_uncov}__factual"]["metrics"]["ci_covers"] = False
+    return laws, cand, base, r9_base
+
+
+def test_astra_m1c_p0_03_all_invalid_dual_baseline_perturbations_fail_all_five_gates() -> None:
+    """P0-03 (M1c): Reproduce EVERY single invalid baseline perturbation from Astra Audit #1b on BOTH profiles."""
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        sc_ok = adj.score_records(cand, base, r9_base_all=r9, laws=laws, threshold_profile=prof)
+        assert _gates_bits(sc_ok) == "11111", f"Untouched {prof} fixture failed: {sc_ok}"
+
+        # (1) Only V35 absent / empty / missing 1 key / errored 1 key / errored all -> 00000 (Gate 4 fails too!)
+        assert _gates_bits(adj.score_records(cand, None, r9_base_all=r9, laws=laws, threshold_profile=prof)) == "00000"
+        assert _gates_bits(adj.score_records(cand, {}, r9_base_all=r9, laws=laws, threshold_profile=prof)) == "00000"
+        b_miss = json.loads(json.dumps(base))
+        first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible)
+        del b_miss[first_ident]
+        assert _gates_bits(adj.score_records(cand, b_miss, r9_base_all=r9, laws=laws, threshold_profile=prof)) == "00000"
+        b_err1 = json.loads(json.dumps(base))
+        b_err1[first_ident] = {"status": "error", "error": "boom", "variant": "v35_base", "commit_sha": "b" * 40}
+        assert _gates_bits(adj.score_records(cand, b_err1, r9_base_all=r9, laws=laws, threshold_profile=prof)) == "00000"
+
+        # (2) Remove validation or set validate_ok=False on ONE feasible baseline draw in either map -> 00000!
+        for target_name in ("v35", "r9"):
+            for mutate_kind in ("remove", "false"):
+                b_m = json.loads(json.dumps(base))
+                r9_m = json.loads(json.dumps(r9))
+                tgt = b_m if target_name == "v35" else r9_m
+                if mutate_kind == "remove":
+                    del tgt[first_ident]["validation"]
+                else:
+                    tgt[first_ident]["validation"]["validate_ok"] = False
+                sc_m = adj.score_records(cand, b_m, r9_base_all=r9_m, laws=laws, threshold_profile=prof)
+                assert _gates_bits(sc_m) == "00000", f"{prof}/{target_name}/{mutate_kind} leaked: {_gates_bits(sc_m)}"
+
+        # (3) Keep status='ok', clear validation, set abstained=True throughout V35, R9, or both -> 00000!
+        for mode in ("v35", "r9", "both"):
+            b_m = json.loads(json.dumps(base))
+            r9_m = json.loads(json.dumps(r9))
+            maps = [b_m] if mode == "v35" else ([r9_m] if mode == "r9" else [b_m, r9_m])
+            for mp in maps:
+                for rec in mp.values():
+                    rec["status"] = "ok"
+                    rec["validation"] = {}
+                    rec["decision"]["abstained"] = True
+            sc_m = adj.score_records(cand, b_m, r9_base_all=r9_m, laws=laws, threshold_profile=prof)
+            assert _gates_bits(sc_m) == "00000", f"{prof}/clear_val_abstain/{mode} leaked: {_gates_bits(sc_m)}"
+
+        # (4) Copy V35 records into R9 changing ONLY variant & declared R9 commit -> 00000!
+        r9_copy = json.loads(json.dumps(base))
+        for rec in r9_copy.values():
+            rec["variant"] = "round9_unified"
+            rec["commit_sha"] = adj.FROZEN_R9_BASELINE_COMMIT
+        sc_copy = adj.score_records(cand, base, r9_base_all=r9_copy, laws=laws, threshold_profile=prof)
+        assert _gates_bits(sc_copy) == "00000"
+
+        # (5) Change R9 commit SHA AND supply same unanchored expected_r9_commit_sha -> 00000!
+        r9_unanch = json.loads(json.dumps(r9))
+        bogus_sha = "c" * 40
+        for rec in r9_unanch.values():
+            rec["commit_sha"] = bogus_sha
+        sc_unanch = adj.score_records(
+            cand,
+            base,
+            r9_base_all=r9_unanch,
+            laws=laws,
+            threshold_profile=prof,
+            expected_r9_commit_sha=bogus_sha,
+        )
+        assert _gates_bits(sc_unanch) == "00000"
+
+        # (6) Baseline algorithmic override or config SHA drift -> 00000!
+        r9_cfg = json.loads(json.dumps(r9))
+        for rec in r9_cfg.values():
+            rec["estimator_config_sha256"] = "0" * 64
+        assert _gates_bits(adj.score_records(cand, base, r9_base_all=r9_cfg, laws=laws, threshold_profile=prof)) == "00000"
+        b_ov = json.loads(json.dumps(base))
+        for rec in b_ov.values():
+            rec["overrides"] = {"use_arm_calibration": True}
+        assert _gates_bits(adj.score_records(cand, b_ov, r9_base_all=r9, laws=laws, threshold_profile=prof)) == "00000"
+
+
+def test_astra_m1c_p1_03_all_nonfinite_release_scalars_and_control_arrays_fail() -> None:
+    """P1-03 (M1c): Missing/NaN/±inf in ate_pred/ate_se/ate_ci_low/arm_rmse_raw or control arrays -> 00000!"""
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible)
+        for field in ("ate_pred", "ate_se", "ate_ci_low", "ate_ci_high", "arm_rmse_raw"):
+            for bad_v in ("__DELETE__", None, float("nan"), float("inf"), float("-inf")):
+                cm = json.loads(json.dumps(cand))
+                if bad_v == "__DELETE__":
+                    del cm[first_ident]["metrics"][field]
+                else:
+                    cm[first_ident]["metrics"][field] = bad_v
+                sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof)
+                assert _gates_bits(sc) == "00000", f"{prof}/{field}={bad_v!r} leaked: {_gates_bits(sc)}"
+
+        # NaN in ANY of a released numeric control's three prediction arrays -> 00000!
+        ctrl_key = next(k for k in cand if k.endswith("__numeric_digit_blind"))
+        for arr_k in ("mu0_pred", "mu1_pred", "cate_pred"):
+            cm = json.loads(json.dumps(cand))
+            cm[ctrl_key]["arrays"][arr_k][0] = float("nan")
+            sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof)
+            assert _gates_bits(sc) == "00000", f"{prof}/ctrl/{arr_k}=NaN leaked: {_gates_bits(sc)}"
+
+
+def test_astra_m1c_p1_04_contradictory_domain_ok_and_recomputed_domain_fail_gate3() -> None:
+    """P1-04 (M1c): domain_ok=False with stale hard_coherence_ok=True fails Gate 3 on controls & trap releases!"""
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    # (a) Control draw: domain_ok=False, stale hard_coherence_ok=True -> Gate 3 FAIL
+    ctrl_key = next(k for k in cand if k.endswith("__numeric_digit_blind"))
+    c_ctrl = json.loads(json.dumps(cand))
+    c_ctrl[ctrl_key]["metrics"]["domain_ok"] = False
+    c_ctrl[ctrl_key]["metrics"]["hard_coherence_ok"] = True
+    sc_ctrl = adj.score_records(c_ctrl, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    assert sc_ctrl["gates"]["gate3"]["checks"]["hard_coherence_and_domain_100pct"] is False
+    assert sc_ctrl["gates"]["gate3"]["passed"] is False
+
+    # (b) Erroneous trap release: domain_ok=False, stale hard_coherence_ok=True -> Gate 3 FAIL
+    trap_lw = next(lw for lw in laws if not lw.ate_feasible)
+    trap_key = f"{trap_lw.law_id}__d0__factual"
+    c_trap = json.loads(json.dumps(cand))
+    c_trap[trap_key] = _make_released_rec(trap_lw, 0, variant="round10_unified", commit_sha="a" * 40)
+    c_trap[trap_key]["metrics"]["domain_ok"] = False
+    c_trap[trap_key]["metrics"]["hard_coherence_ok"] = True
+    sc_trap = adj.score_records(c_trap, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    assert sc_trap["gates"]["gate3"]["checks"]["hard_coherence_and_domain_100pct"] is False
+    assert sc_trap["gates"]["gate3"]["passed"] is False
+
+    # (c) Recomputed out-of-domain binary prediction with all flags still True -> Gate 3 FAIL
+    bin_key = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and lw.outcome_type == "binary")
+    c_dom = json.loads(json.dumps(cand))
+    c_dom[bin_key]["arrays"]["mu0_pred"][0] = 1.25
+    sc_dom = adj.score_records(c_dom, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    assert sc_dom["gates"]["gate3"]["checks"]["hard_coherence_and_domain_100pct"] is False
+    assert sc_dom["gates"]["gate3"]["passed"] is False
+
+
+def test_astra_m1c_p1_05_nonboolean_truthy_and_contradictory_ci_coverage_rejected() -> None:
+    """P1-05 (M1c): String 'false' or NaN coverage flags MUST score 0% (never truthy 100%) & fail Gate 4!"""
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    for bad_flag in ("false", float("nan")):
+        cm = json.loads(json.dumps(cand))
+        for rec in cm.values():
+            if isinstance(rec.get("manski_ci_eval"), dict):
+                rec["manski_ci_eval"]["covers_ate_pop"] = bad_flag
+            if isinstance(rec.get("wall_eval"), dict):
+                rec["wall_eval"]["ci_covers_ate_pop"] = bad_flag
+        sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+        assert sc["gates"]["gate4"]["manski_ci_coverage"] == 0.0
+        assert sc["gates"]["gate4"]["stratified_ci_coverage"] == 0.0
+        assert sc["gates"]["gate4"]["passed"] is False
+
+    # Contradictory literal True when finite endpoints exclude ate_pop -> 0% coverage & Gate 4 FAIL
+    cm_contra = json.loads(json.dumps(cand))
+    for rec in cm_contra.values():
+        if isinstance(rec.get("manski_ci_eval"), dict):
+            rec["manski_ci_eval"]["ci"] = [0.90, 0.99]
+            rec["manski_ci_eval"]["covers_ate_pop"] = True
+            ib = rec["diagnostics"]["identification_bounds"]
+            if isinstance(ib, dict):
+                ib["manski_ate_ci_bound"] = [0.90, 0.99]
+    sc_contra = adj.score_records(cm_contra, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    assert sc_contra["gates"]["gate4"]["manski_ci_coverage"] == 0.0
+    assert sc_contra["gates"]["gate4"]["passed"] is False
+
+
+def test_astra_m1c_p1_06_capture_shift_batch_indep_all_bypass_vectors_blocked() -> None:
+    """P1-06 (M1c): Missing ATE, missing both CATEs, substituted full digest, or 1-row prefix -> Gate 5 FAIL!"""
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    cap_key = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.has_unseen_capture_shift)
+
+    # (1) Delete prefix_ate_pred
+    c1 = json.loads(json.dumps(cand))
+    del c1[cap_key]["capture_shift_batch_indep"]["prefix_ate_pred"]
+    assert adj.score_records(c1, base, r9_base_all=r9, laws=laws, threshold_profile="dev")["gates"]["gate5"]["passed"] is False
+
+    # (2) Delete BOTH cate_pred and prefix_cate_pred
+    c2 = json.loads(json.dumps(cand))
+    del c2[cap_key]["arrays"]["cate_pred"]
+    del c2[cap_key]["capture_shift_batch_indep"]["prefix_cate_pred"]
+    assert adj.score_records(c2, base, r9_base_all=r9, laws=laws, threshold_profile="dev")["gates"]["gate5"]["passed"] is False
+
+    # (3) Substitute paired full_study_input_digest
+    c3 = json.loads(json.dumps(cand))
+    c3[cap_key]["capture_shift_batch_indep"]["full_study_input_digest"] = "9" * 64
+    assert adj.score_records(c3, base, r9_base_all=r9, laws=laws, threshold_profile="dev")["gates"]["gate5"]["passed"] is False
+
+    # (4) Shorten prefix to 1 row
+    c4 = json.loads(json.dumps(cand))
+    bi4 = c4[cap_key]["capture_shift_batch_indep"]
+    bi4["k_prefix"] = 1
+    bi4["prefix_mu0_pred"] = bi4["prefix_mu0_pred"][:1]
+    bi4["prefix_mu1_pred"] = bi4["prefix_mu1_pred"][:1]
+    bi4["prefix_cate_pred"] = bi4["prefix_cate_pred"][:1]
+    bi4["prefix_unseen_modality_capture_query_mask"] = bi4["prefix_unseen_modality_capture_query_mask"][:1]
+    assert adj.score_records(c4, base, r9_base_all=r9, laws=laws, threshold_profile="dev")["gates"]["gate5"]["passed"] is False
+
+
+def test_astra_m1c_p1_07_mutually_reconciled_accounting_and_impossible_override_rejected() -> None:
+    """P1-07 (M1c): Reject impossible n_committed_override=0, and separate validation vs metric failures cleanly!"""
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        with pytest.raises(ValueError, match="Impossible/inconsistent n_committed_override"):
+            adj.score_records(cand, base, r9_base_all=r9, laws=laws, threshold_profile=prof, n_committed_override=0)
+
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible)
+    n_exp = len(cand)
+
+    # One invalid validation state -> validation_failed=1, failed=1, scored=n_exp-1, exact conservation!
+    c_val = json.loads(json.dumps(cand))
+    c_val[first_ident]["validation"]["validate_ok"] = False
+    sc_val = adj.score_records(c_val, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    cm_v = sc_val["candidate"]
+    assert cm_v["n_jobs_validation_failed"] == 1
+    assert cm_v["n_jobs_metric_failed"] == 0
+    assert cm_v["n_jobs_failed"] == 1
+    assert cm_v["n_jobs_validated"] == n_exp - 1
+    assert cm_v["n_jobs_scored"] == n_exp - 1
+    assert cm_v["n_jobs_scored"] + cm_v["n_jobs_failed"] + cm_v["n_jobs_missing"] == cm_v["n_jobs_expected"]
+
+    # One nonfinite required metric -> validated=n_exp, metric_failed=1, failed=1, scored=n_exp-1!
+    c_met = json.loads(json.dumps(cand))
+    c_met[first_ident]["metrics"]["ate_abs_err_scaled"] = float("nan")
+    sc_met = adj.score_records(c_met, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    cm_m = sc_met["candidate"]
+    assert cm_m["n_jobs_validation_failed"] == 0
+    assert cm_m["n_jobs_metric_failed"] == 1
+    assert cm_m["n_jobs_failed"] == 1
+    assert cm_m["n_jobs_validated"] == n_exp
+    assert cm_m["n_jobs_scored"] == n_exp - 1
+    assert cm_m["n_jobs_scored"] + cm_m["n_jobs_failed"] + cm_m["n_jobs_missing"] == cm_m["n_jobs_expected"]
+
+
+def test_astra_m1c_p1_08_canonical_identity_load_and_score_hardening(tmp_path: Path) -> None:
+    """P1-08 (M1c): Reject mixed load records, wrong embedded key, seed/suite/digest drift, extra key & mislabeled cand."""
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    first_k = next(k for k in sorted(cand) if k.endswith("__factual"))
+
+    # (1) Changed seed -> ValueError
+    c_seed = json.loads(json.dumps(cand))
+    c_seed[first_k]["seed"] = 99
+    with pytest.raises(ValueError, match="seed"):
+        adj.score_records(c_seed, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+
+    # (2) Changed suite -> ValueError
+    c_suite = json.loads(json.dumps(cand))
+    c_suite[first_k]["suite"] = "wrong_suite"
+    with pytest.raises(ValueError, match="Suite mismatch"):
+        adj.score_records(c_suite, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+
+    # (3) Changed study_input_digest on candidate -> ValueError (mismatches paired baselines)
+    c_dig = json.loads(json.dumps(cand))
+    c_dig[first_k]["study_input_digest"] = "0" * 64
+    with pytest.raises(ValueError, match="study_input_digest mismatch"):
+        adj.score_records(c_dig, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+
+    # (4) Changed embedded job_key -> ValueError
+    c_jk = json.loads(json.dumps(cand))
+    c_jk[first_k]["job_key"] = "bogus_key"
+    with pytest.raises(ValueError, match="Embedded job_key mismatch"):
+        adj.score_records(c_jk, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+
+    # (5) Extra unexpected key -> ValueError
+    c_extra = json.loads(json.dumps(cand))
+    c_extra["bogus_law__d0__factual"] = json.loads(json.dumps(cand[first_k]))
+    with pytest.raises(ValueError, match="Unexpected extra job key"):
+        adj.score_records(c_extra, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+
+    # (6) Uniformly mislabeled candidate (variant='v35_base') -> ALL 5 gates FAIL (00000)!
+    c_mislab = json.loads(json.dumps(cand))
+    for rec in c_mislab.values():
+        rec["variant"] = "v35_base"
+    sc_mislab = adj.score_records(c_mislab, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
+    assert _gates_bits(sc_mislab) == "00000"
+
+    # (7) _load_jobs rejects mixed commits & wrong embedded job_key
+    mix_d = tmp_path / "mix_load" / "jobs"
+    mix_d.mkdir(parents=True)
+    r0 = json.loads(json.dumps(cand[first_k]))
+    r1_k = sorted(cand)[1]
+    r1 = json.loads(json.dumps(cand[r1_k]))
+    r1["commit_sha"] = "f" * 40
+    (mix_d / f"{first_k}.json").write_text(json.dumps(r0), encoding="utf-8")
+    (mix_d / f"{r1_k}.json").write_text(json.dumps(r1), encoding="utf-8")
+    with pytest.raises(ValueError, match="Mixed commit_sha"):
+        adj._load_jobs(tmp_path / "mix_load")
+
+
+def test_astra_m1c_m1b_02_promotion_requires_authenticated_probes_and_idempotent_normalization(
+    tmp_path: Path,
+) -> None:
+    """M1b-02 (M1c): Reject bare promotion_evidence_complete=True without probes, & keep double-normalize idempotent!"""
+    laws, cand, base, r9 = _make_passing_profile_suite("dev")
+    commit = "a" * 40
+
+    # (1) Bare stub with passed=True & promotion_evidence_complete=True WITHOUT probes MUST raise ValueError!
+    bare_stub = {
+        "commit_sha": commit,
+        "variant": "round10_unified",
+        "passed": True,
+        "promotion_evidence_complete": True,
+    }
+    with pytest.raises(ValueError, match="probes"):
+        adj.score_records(cand, base, r9_base_all=r9, laws=laws, threshold_profile="dev", gate6_report=bare_stub)
+
+    # (2) Complete 9-probe report with companion attestations survives double normalization AND save->reload!
+    per_seed = [
+        {
+            "seed": ref["seed"],
+            "study_seed": ref["study_seed"],
+            "pehe_clean": 0.25,
+            "pehe_noisy": 0.31,
+            "flat_pehe": ref["flat_pehe"],
+            "eif_se_n": ref["eif_se_n"],
+            "ate_err_clean": 0.04,
+            "ate_err_noisy": 0.05,
+        }
+        for ref in adj.FROZEN_R10_PROBE6_REFERENCE_PER_SEED
+    ]
+    mean_flat = float(np.mean([r["flat_pehe"] for r in per_seed]))
+    mean_eif = float(np.mean([r["eif_se_n"] for r in per_seed]))
+    details_by_name: dict[str, dict[str, Any]] = {
+        "treatment_swap_equivariance": {"by_outcome": {"binary": 0.0, "continuous": 0.0}, "max_norm_err": 0.0, "tol": 1e-3},
+        "continuous_affine_equivariance": {
+            "by_transform": {
+                "pos": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+                "neg": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+            },
+            "components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0, "ate_se": 0.0},
+            "include_negative": True,
+            "max_norm_err": 0.0,
+            "tol": 2e-3,
+        },
+        "column_permutation_and_coding_invariance": {"components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0, "ate": 0.0}, "max_err": 0.0, "tol": 2e-3},
+        "query_batch_independence": {"components": {"mu0": 0.0, "mu1": 0.0, "cate": 0.0}, "max_err": 0.0, "tol": 0.0},
+        "confounded_null_and_prognostic_pair_falsification": {
+            k: {"ate": 0.0, "eif_se_n": v, "ate_limit": max(3.2 * v, 0.065), "false_het_sd": 0.0, "passed": True}
+            for k, v in adj.FROZEN_R10_GATE6_CONFOUNDED_NULL_EIF_SE.items()
+        } | {"conf_reversal_gap": 0.0},
+        "text_note_order_and_boilerplate_invariance": {"boilerplate_shift": 0.0, "note_order_max_err": 0.0, "tol": 0.05},
+        "small_n_stability": {
+            k: {"ate_err": 0.0, "eif_se_n": v, "coh": 0.0, "passed": True}
+            for k, v in adj.FROZEN_R10_GATE6_SMALL_N_EIF_SE.items()
+        },
+        "rmst_swap_and_horizon_equivariance": {"horizon_scale_norm_err": 0.0, "swap_norm_err": 0.0, "tol": 2e-3},
+        "high_dim_noise_do_no_harm_multiseed": {
+            "strict_probe_seed": 0,
+            "baseline_id": adj.FROZEN_R10_PROBE6_BASELINE_ID,
+            "baseline_git_head": adj.FROZEN_R10_PROBE6_BASELINE_GIT_HEAD,
+            "baseline_sha256": adj.FROZEN_R10_PROBE6_BASELINE_SHA256,
+            "baseline_mean_pehe_clean": adj.FROZEN_R10_PROBE6_BASELINE_MEAN_PEHE_CLEAN,
+            "baseline_mean_pehe_noisy": adj.FROZEN_R10_PROBE6_BASELINE_MEAN_PEHE_NOISY,
+            "p_noise_added": 200,
+            "vary_study_seed": True,
+            "seeds": [0, 1, 2, 3, 4],
+            "n_seeds": 5,
+            "per_seed": per_seed,
+            "mean_pehe_clean": 0.25,
+            "mean_pehe_noisy": 0.31,
+            "mean_flat_pehe": mean_flat,
+            "mean_ate_err_clean": 0.04,
+            "mean_ate_err_noisy": 0.05,
+            "mean_eif_se_n": mean_eif,
+            "all_ate_clean_ok": True,
+            "all_ate_noisy_ok": True,
+            "mean_ate_clean_ok": True,
+            "mean_ate_noisy_ok": True,
+            "all_ate_ok": True,
+            "all_clean_nonflat_080": True,
+            "mean_clean_nonflat_054_passed": True,
+            "mean_clean_beats_base_passed": True,
+            "all_noisy_nonflat_078": True,
+            "mean_noisy_nonflat_068_passed": True,
+            "mean_noisy_beats_base_078_passed": True,
+            "n_seeds_noisy_le_068_flat": 5,
+            "seeds_noisy_068_ge3_passed": True,
+        },
+    }
+    probes = [
+        {"name": pname, "passed": True, "mandatory": True, "details": details_by_name[pname]}
+        for pname in adj.FROZEN_R10_GATE6_MANDATORY_PROBES
+    ]
+    raw_full = {
+        "passed": True,
+        "probes": probes,
+        "commit_sha": commit,
+        "variant": "round10_unified",
+        "static_source_audit_passed": True,
+        "legacy_regression_passed": True,
+        "golden_v2_digests_passed": True,
+    }
+    norm1 = adj._normalize_gate6_report(raw_full, expected_commit_sha=commit, expected_variant="round10_unified")
+    norm2 = adj._normalize_gate6_report(norm1, expected_commit_sha=commit, expected_variant="round10_unified")
+    assert norm1["promotion_evidence_complete"] is True
+    assert norm2["promotion_evidence_complete"] is True
+    assert norm1 == norm2
+
+    g6_path = tmp_path / "gate6_probes.json"
+    g6_path.write_text(json.dumps(norm1, indent=2, sort_keys=True), encoding="utf-8")
+    reloaded = adj._load_gate6_json(g6_path, expected_commit_sha=commit, expected_variant="round10_unified")
+    assert reloaded["promotion_evidence_complete"] is True
+    sc_promo = adj.score_records(cand, base, r9_base_all=r9, laws=laws, threshold_profile="dev", gate6_report=reloaded)
+    assert sc_promo["gate6_promotion_ready"] is True
+    assert sc_promo["promotion_eligible"] is True
