@@ -721,10 +721,73 @@ def test_privacy_zero_n_ctx_arrays_and_security_tamper_rejection(tmp_path: Path)
         external_custom=False,
     )
     assert verify_and_resolve_encoder_dir(prov) == str(enc_dir)
-    # Tamper tokenizer.json -> fail closed!
-    (enc_dir / "tokenizer.json").write_text('{"vocab": {"a": 1}}', encoding="utf-8")
+    # Nulling out any required checksum while verify_checksums=True -> fail closed!
+    for field_null, pat in (
+        ("weights_sha256", "weights_sha256"),
+        ("tokenizer_bundle_sha256", "tokenizer_bundle_sha256"),
+        ("tokenizer_json_sha256", "tokenizer.json SHA-256 mismatch"),
+    ):
+        prov_null = NeuralEncoderProvenance(
+            active=True,
+            role="note",
+            model_path=str(enc_dir),
+            weights_sha256=(None if field_null == "weights_sha256" else prov.weights_sha256),
+            tokenizer_bundle_sha256=(
+                None if field_null == "tokenizer_bundle_sha256" else prov.tokenizer_bundle_sha256
+            ),
+            tokenizer_json_sha256=(None if field_null == "tokenizer_json_sha256" else prov.tokenizer_json_sha256),
+            external_custom=False,
+        )
+        with pytest.raises(ValueError, match=pat):
+            verify_and_resolve_encoder_dir(prov_null)
+    # Tamper tokenizer.json (different size) -> fail closed!
+    (enc_dir / "tokenizer.json").write_text('{"vocab": {"a": 1, "tampered": 2}}', encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_and_resolve_encoder_dir(prov)
+
+    # 10. Un-allowlisted estimator_config kwarg -> rejected fail-closed!
+    bad_cfg_m = json.loads(manifest_raw)
+    bad_cfg_m["state"]["estimator_config"]["note_embedder"] = "evil_injected"
+    bad_cfg_zip = tmp_path / "bad_cfg_kwarg.zip"
+    with zipfile.ZipFile(bad_cfg_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(bad_cfg_m).encode("utf-8"))
+        zf.writestr("arrays.npz", npz_raw)
+        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
+    with pytest.raises(ValueError, match="Disallowed estimator_config keys"):
+        UnifiedCausalPipelineV35.load(bad_cfg_zip)
+
+    # 11. Unsupported experimental flag enabled in saved manifest -> rejected fail-closed!
+    bad_exp_m = json.loads(manifest_raw)
+    bad_exp_m["state"]["estimator_config"]["use_neural_mil"] = True
+    bad_exp_zip = tmp_path / "bad_exp_flag.zip"
+    with zipfile.ZipFile(bad_exp_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(bad_exp_m).encode("utf-8"))
+        zf.writestr("arrays.npz", npz_raw)
+        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
+    with pytest.raises(ValueError, match="unsupported experimental flag"):
+        UnifiedCausalPipelineV35.load(bad_exp_zip)
+
+    # 12. Duplicate JSON key in manifest.json -> rejected fail-closed!
+    dup_key_raw = manifest_raw.replace('"format_version":', '"format_version": "dup", "format_version":', 1)
+    dup_key_zip = tmp_path / "dup_json_key.zip"
+    with zipfile.ZipFile(dup_key_zip, "w") as zf:
+        zf.writestr("manifest.json", dup_key_raw.encode("utf-8"))
+        zf.writestr("arrays.npz", npz_raw)
+        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        UnifiedCausalPipelineV35.load(dup_key_zip)
+
+    # 13. Non-abstained saved model with null ate/psi0 -> rejected fail-closed (no silent 0.0)!
+    null_ate_m = json.loads(manifest_raw)
+    assert null_ate_m["state"]["abstained"] is False
+    null_ate_m["state"]["ate"] = None
+    null_ate_zip = tmp_path / "null_ate.zip"
+    with zipfile.ZipFile(null_ate_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(null_ate_m).encode("utf-8"))
+        zf.writestr("arrays.npz", npz_raw)
+        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
+    with pytest.raises(ValueError, match="Non-abstained saved model requires finite numeric 'ate'"):
+        UnifiedCausalPipelineV35.load(null_ate_zip)
 
 
 # ---------------------------------------------------------------------------

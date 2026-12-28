@@ -20722,11 +20722,104 @@ class _OutsideInCausalPipelineBase:
                 f"Saved model class {target_cls.__name__} is not a subclass of {cls.__name__}"
             )
 
+        if not isinstance(state.estimator_config, Mapping):
+            raise ValueError("Saved estimator_config must be a JSON object")
+        _base_cfg_keys: frozenset[str] = frozenset(
+            {"n_folds", "use_neural_text", "neural_device", "rmst_n_bins", "oof_select_z_margin"}
+        )
+        _v3_cfg_keys: frozenset[str] = _base_cfg_keys | frozenset({"cf_trees"})
+        _v31_cfg_keys: frozenset[str] = _v3_cfg_keys | frozenset({"oof_gate_level"})
+        _v32_cfg_keys: frozenset[str] = _v31_cfg_keys | frozenset(
+            {"use_neural_numeric", "num_km_max_clusters", "num_km_sim_threshold", "cate_gate_bonferroni"}
+        )
+        _v33_cfg_keys: frozenset[str] = _v32_cfg_keys | frozenset({"exclude_cadence", "n_fold_jobs"})
+        _v35_cfg_keys: frozenset[str] = _v33_cfg_keys | frozenset(
+            {
+                "note_pooling",
+                "note_chunk_pooling",
+                "note_patient_pooling",
+                "note_max_length",
+                "note_max_chunks_per_note",
+                "note_chunk_overlap",
+                "use_neural_mil",
+                "mil_mode",
+                "mil_model_path",
+                "mil_integration_mode",
+                "mil_repr_dim",
+                "mil_replace_note_embedder",
+                "mil_inner_folds",
+                "mil_max_chunks_per_patient",
+                "mil_top_k_chunks",
+                "mil_unfreeze_layers",
+                "mil_max_epochs_tier1",
+                "mil_max_epochs_tier2",
+                "num_km_enable_anisotropy_centering",
+                "num_km_preserve_nominal_thresholds",
+                "arms_ok_z",
+                "use_centered_tensor",
+                "use_mkl_signed_interactions",
+                "use_sparse_effect",
+                "use_sparse_prior",
+                "use_sparse_propensity",
+                "use_residual_midpoint",
+                "use_joint_support",
+                "use_phrase_adjustment",
+                "use_phrase_balance",
+                "use_phrase_transport",
+                "use_followup_support",
+                "encounter_mode",
+                "encounter_rich_features",
+                "use_wide_screen",
+                "use_cross_modal_riesz",
+                "use_feasibility_gates",
+                "use_stratified_bounds",
+                "use_arm_calibration",
+                "use_modality_presence",
+                "use_long_note_pos_pooling",
+                "use_copy_forward_dedup",
+                "use_paraphrase_numkm",
+                "use_r9_nonlinear_screen",
+                "use_r10_xmodal_bilin",
+                "use_r10_scale_aware_numkm",
+                "use_r10_logit_dina_cate",
+                "use_r10_iv_gate_i3",
+                "use_r10_followup_wall",
+                "use_r10_min_complement_mass",
+                "use_r10_small_n_rmst",
+                "use_r10_cate_family_eb",
+                "use_r10_bin_logodds_cal",
+                "use_r10_prop_null_cand",
+            }
+        )
+        allowlisted_cfg_keys: dict[str, frozenset[str]] = {
+            "NestedSmallBaseline": _base_cfg_keys,
+            "UnifiedCausalPipelineV3": _v3_cfg_keys,
+            "UnifiedCausalPipelineV31": _v31_cfg_keys,
+            "UnifiedCausalPipelineV32": _v32_cfg_keys,
+            "UnifiedCausalPipelineV33": _v33_cfg_keys,
+            "UnifiedCausalPipelineV34": _v33_cfg_keys,
+            "UnifiedCausalPipelineV35": _v35_cfg_keys,
+        }
         cfg = dict(state.estimator_config)
+        allowed_for_cls = allowlisted_cfg_keys[state.estimator_class]
+        disallowed_cfg = sorted(set(cfg.keys()) - allowed_for_cls)
+        if disallowed_cfg:
+            raise ValueError(
+                f"Disallowed estimator_config keys for {state.estimator_class}: {disallowed_cfg}"
+            )
+        for exp_flag in (
+            "use_neural_mil",
+            "use_phrase_adjustment",
+            "use_sparse_propensity",
+            "use_sparse_effect",
+            "use_sparse_prior",
+        ):
+            if bool(cfg.get(exp_flag, False)):
+                raise ValueError(
+                    f"Saved model config enables unsupported experimental flag {exp_flag}=True"
+                )
         if neural_device is not None:
             cfg["neural_device"] = str(neural_device)
-        if target_cls is NestedSmallBaseline:
-            cfg.pop("cf_trees", None)
         inst = target_cls(**cfg)
 
         # Resolve and fail-closed verify offline neural note encoder

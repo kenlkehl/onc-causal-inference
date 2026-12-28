@@ -2083,22 +2083,28 @@ def verify_and_resolve_encoder_dir(
     if verify_checksums:
         from .neural_numeric import compute_encoder_weights_sha256, compute_tokenizer_sha256
 
-        if prov.weights_sha256 is not None:
-            got_w = compute_encoder_weights_sha256(p_dir)
-            if got_w != prov.weights_sha256:
-                raise ValueError(
-                    f"Neural {prov.role} encoder weights SHA-256 mismatch at {resolved!r}: "
-                    f"expected {prov.weights_sha256}, got {got_w}"
-                )
-        if prov.tokenizer_bundle_sha256 is not None:
-            got_tb = compute_tokenizer_sha256(p_dir)
-            if got_tb != prov.tokenizer_bundle_sha256:
-                raise ValueError(
-                    f"Neural {prov.role} encoder tokenizer-bundle SHA-256 mismatch at {resolved!r}: "
-                    f"expected {prov.tokenizer_bundle_sha256}, got {got_tb}"
-                )
-        if prov.tokenizer_json_sha256 is not None:
-            got_tj = compute_single_file_tokenizer_sha256(p_dir)
+        if not isinstance(prov.weights_sha256, str) or not prov.weights_sha256.strip():
+            raise ValueError(
+                f"Active neural {prov.role} encoder missing required weights_sha256 while verify_checksums=True"
+            )
+        got_w = compute_encoder_weights_sha256(p_dir)
+        if got_w != prov.weights_sha256:
+            raise ValueError(
+                f"Neural {prov.role} encoder weights SHA-256 mismatch at {resolved!r}: "
+                f"expected {prov.weights_sha256}, got {got_w}"
+            )
+        if not isinstance(prov.tokenizer_bundle_sha256, str) or not prov.tokenizer_bundle_sha256.strip():
+            raise ValueError(
+                f"Active neural {prov.role} encoder missing required tokenizer_bundle_sha256 while verify_checksums=True"
+            )
+        got_tb = compute_tokenizer_sha256(p_dir)
+        if got_tb != prov.tokenizer_bundle_sha256:
+            raise ValueError(
+                f"Neural {prov.role} encoder tokenizer-bundle SHA-256 mismatch at {resolved!r}: "
+                f"expected {prov.tokenizer_bundle_sha256}, got {got_tb}"
+            )
+        got_tj = compute_single_file_tokenizer_sha256(p_dir)
+        if got_tj is not None or prov.tokenizer_json_sha256 is not None:
             if got_tj != prov.tokenizer_json_sha256:
                 raise ValueError(
                     f"Neural {prov.role} encoder tokenizer.json SHA-256 mismatch at {resolved!r}: "
@@ -2292,7 +2298,31 @@ def _strict_json_loads(raw_bytes: bytes, label: str) -> Any:
     def _reject_const(tok: str) -> Any:
         raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
 
-    return json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_const)
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r} rejected in {label}")
+            out[k] = v
+        return out
+
+    return json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_const,
+        object_pairs_hook=_reject_dup_keys,
+    )
+
+
+def _decode_cohort_scalar(body: Mapping[str, Any], key: str, *, abstained: bool) -> float:
+    val = body.get(key)
+    if not abstained:
+        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"Non-abstained saved model requires finite numeric {key!r}, got {val!r}")
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-abstained saved model requires finite {key!r}, got {val!r}")
+        return fv
+    return _opt_float_dec(val, default_nan=True)
 
 
 def load_fitted_state(path: str | Path) -> FittedCohortState:
@@ -2389,12 +2419,12 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
         v35_enhanced=bool(body["v35_enhanced"]),
         use_feasibility_gates=bool(body["use_feasibility_gates"]),
         eta_clip_eff=float(body["eta_clip_eff"]),
-        ate=_opt_float_dec(body.get("ate"), default_nan=abstained),
-        ate_se=_opt_float_dec(body.get("ate_se"), default_nan=abstained),
-        ate_ci_low=_opt_float_dec(body.get("ate_ci_low"), default_nan=abstained),
-        ate_ci_high=_opt_float_dec(body.get("ate_ci_high"), default_nan=abstained),
-        psi0=_opt_float_dec(body.get("psi0"), default_nan=abstained),
-        psi1=_opt_float_dec(body.get("psi1"), default_nan=abstained),
+        ate=_decode_cohort_scalar(body, "ate", abstained=abstained),
+        ate_se=_decode_cohort_scalar(body, "ate_se", abstained=abstained),
+        ate_ci_low=_decode_cohort_scalar(body, "ate_ci_low", abstained=abstained),
+        ate_ci_high=_decode_cohort_scalar(body, "ate_ci_high", abstained=abstained),
+        psi0=_decode_cohort_scalar(body, "psi0", abstained=abstained),
+        psi1=_decode_cohort_scalar(body, "psi1", abstained=abstained),
         pi_hat_const=float(body["pi_hat_const"]),
         stage4_projection=_dec_projection(body.get("stage4_projection"), arrs),
         folds=[_dec_fold(fd, arrs, lgbs) for fd in body.get("folds", [])],
