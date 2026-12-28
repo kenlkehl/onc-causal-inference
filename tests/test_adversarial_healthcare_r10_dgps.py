@@ -419,8 +419,8 @@ def test_manifests_coverage_dimension_balance_and_dev_sealed_disjointness():
             assert law.draws == expected_draws
             assert law.split == split_name
 
-    # Exact P1-R02 blinded study-dimension balance for non-tiny traps vs identifiable controls
-    for by_fam in (DEV_BY_FAM, SEALED_BY_FAM):
+    # P1-R02 matched blinded (split, n_ctx, outcome_type, modality) support for all non-tiny traps
+    for laws_sp, by_fam in ((DEV_LAWS, DEV_BY_FAM), (SEALED_LAWS, SEALED_BY_FAM)):
         assert by_fam["f5_dense_p_gt_n"].n_ctx == by_fam["f5_negctrl_highdim_rct"].n_ctx
         assert by_fam["f5_dense_p_gt_n"].n_ctx == by_fam["f5_negctrl_highdim_strong_iv"].n_ctx
         assert by_fam["f5_ess_collapse"].n_ctx == by_fam["f5_negctrl_supported_overlap"].n_ctx
@@ -429,6 +429,10 @@ def test_manifests_coverage_dimension_balance_and_dev_sealed_disjointness():
         assert by_fam["f5_pair_smooth_powered"].n_ctx == by_fam["f5_pair_smooth_underpowered"].n_ctx
         assert by_fam["f5_pair_tree_powered"].n_ctx == by_fam["f5_pair_tree_underpowered"].n_ctx
         assert by_fam["f5_negctrl_small_n_valid_rmst"].outcome_type == "rmst"
+        feasible_tuples = {(l.split, l.n_ctx, l.outcome_type, l.modality) for l in laws_sp if l.ate_feasible}
+        for trap_l in laws_sp:
+            if (not trap_l.ate_feasible) and trap_l.family_id != "f5_tiny_n":
+                assert (trap_l.split, trap_l.n_ctx, trap_l.outcome_type, trap_l.modality) in feasible_tuples
 
     m_dev = dg.compute_r10_dev_manifest()
     m_dev2 = dg.compute_r10_dev_manifest()
@@ -563,11 +567,12 @@ def test_all_50_local_tokenizer_configs_parity_zero_minimal_pairs_prior_disjoint
         assert len(p_toks | n_toks) == 36
         assert not ((p_toks | n_toks) & banned_prior), f"Prior polarity overlap on {split_name}"
 
-    # Zero 4-gram overlap: DEV vs SEALED, numeric ctx vs q, AND ALL prior benchmark files!
-    def _collect_rendered_fgs(ctx_lx, q_lx, bp_dict, num_tbank, dist) -> set[tuple[str, ...]]:
+    # Zero 4-gram overlap: DEV vs SEALED, numeric ctx vs q (including rendered notes!), AND ALL prior benchmark files!
+    def _collect_rendered_fgs(ctx_lx, q_lx, bp_dict, num_tbank, dist_dict) -> set[tuple[str, ...]]:
         fg: set[tuple[str, ...]] = set()
         for sk, lex in (("ctx", ctx_lx), ("q", q_lx)):
             bps = bp_dict[sk]
+            dist = dist_dict[sk]
             for b in bps:
                 fg.update(_fourgrams(b))
             for f in lex["filler"]:
@@ -608,10 +613,26 @@ def test_all_50_local_tokenizer_configs_parity_zero_minimal_pairs_prior_disjoint
     )
     assert not (dev_fg & sealed_fg), f"DEV<->SEALED 4-gram overlap count={len(dev_fg & sealed_fg)}"
 
-    for tbank in (dg.R10_DEV_NUMERIC_TEMPLATES, dg.R10_SEALED_NUMERIC_TEMPLATES):
+    # Verify ZERO rendered ctx <-> q 4-gram overlap on BOTH template/distractor banks AND actual rendered numeric studies!
+    for sp_k, tbank in (("dev", dg.R10_DEV_NUMERIC_TEMPLATES), ("sealed_eval", dg.R10_SEALED_NUMERIC_TEMPLATES)):
+        dist_sp = dg._NUMERIC_DISTRACTORS[sp_k]
         c_fg = set().union(*(_fourgrams(t.format(val="5.00 mg/L")) for ts in tbank["ctx"].values() for t in ts))
         q_fg = set().union(*(_fourgrams(t.format(val="5.00 mg/L")) for ts in tbank["q"].values() for t in ts))
+        c_fg.update(*( _fourgrams(s) for s in dist_sp["ctx"]))
+        q_fg.update(*( _fourgrams(s) for s in dist_sp["q"]))
         assert not (c_fg & q_fg)
+    for num_law in (DEV_BY_FAM["f3_numeric_notes_bin"], SEALED_BY_FAM["f3_numeric_notes_bin"]):
+        st_n, _ = num_law.sample_draw(0)
+        assert st_n.histories_ctx is not None and st_n.histories_q is not None
+        for tok_pat in (r"[a-z]+", r"\S+"):
+            c_rend: set[tuple[str, ...]] = set()
+            q_rend: set[tuple[str, ...]] = set()
+            for hs_r, dest in ((st_n.histories_ctx, c_rend), (st_n.histories_q, q_rend)):
+                for h in hs_r:
+                    for nt in h.notes:
+                        toks = re.findall(tok_pat, nt.text.lower())
+                        dest.update(tuple(toks[i : i + 4]) for i in range(max(0, len(toks) - 3)))
+            assert not (c_rend & q_rend), f"Rendered numeric ctx<->q 4-gram overlap ({tok_pat}) on {num_law.law_id}"
 
     bench_dir = Path(dg.__file__).resolve().parent
     prior_fg: set[tuple[str, ...]] = set()
@@ -635,11 +656,21 @@ def test_tinyoncbert_ctx_to_q_isolated_filler_and_copyforward_transfer():
     tb_mod = AutoModel.from_pretrained(tb_path, local_files_only=True).eval()
 
     @torch.no_grad()
-    def _embed(texts: list[str]) -> np.ndarray:
-        enc = tb_tok(texts, padding=True, truncation=True, max_length=256, return_tensors="pt")
+    def _embed(texts: list[str], max_length: int = 256) -> np.ndarray:
+        enc = tb_tok(texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
         out = tb_mod(**enc).last_hidden_state
         mask = enc["attention_mask"].unsqueeze(-1).float()
         return ((out * mask).sum(1) / mask.sum(1).clamp(min=1.0)).cpu().numpy()
+
+    def _strip_repeated_boilerplate(notes_3: tuple[str, str, str]) -> str:
+        # Remove sentences repeated verbatim across >= 2 of the 3 longitudinal notes (copy-forward dedup!)
+        counts: dict[str, int] = {}
+        split_notes = [[s.strip() for s in nt.split(".") if s.strip()] for nt in notes_3]
+        for sents in split_notes:
+            for s in set(sents):
+                counts[s] = counts.get(s, 0) + 1
+        novel = [s for s in split_notes[-1] if counts.get(s, 0) == 1]
+        return ". ".join(novel) + "."
 
     for split, ctx_lx, q_lx in (
         ("dev", dg.R10_DEV_CTX_LEXICON, dg.R10_DEV_Q_LEXICON),
@@ -647,7 +678,15 @@ def test_tinyoncbert_ctx_to_q_isolated_filler_and_copyforward_transfer():
     ):
         bp_ctx = dg._boilerplate_for(split, False)
         bp_q = dg._boilerplate_for(split, True)
-        for mode, min_auc, min_mean in (("isolated", 0.95, 0.98), ("fillers_all10", 0.90, 0.95), ("copyforward_3note", 0.85, 0.92)):
+        # P2-05: Test isolated, all-10 fillers, single-note boilerplate, GENUINE 3-note concatenated copy-forward
+        # (matching production _render_copyforward_concept_notes), AND deduplicated 3-note copy-forward!
+        for mode, min_auc, min_mean, mlen in (
+            ("isolated", 0.95, 0.98, 256),
+            ("fillers_all10", 0.90, 0.95, 256),
+            ("copyforward_single_note", 0.85, 0.92, 256),
+            ("copyforward_3note_concat", 0.70, 0.82, 512),
+            ("copyforward_3note_dedup", 0.90, 0.95, 256),
+        ):
             mode_aucs: list[float] = []
             for ck in sorted(ctx_lx["concept_slots"].keys()):
                 c_slots = ctx_lx["concept_slots"][ck]
@@ -662,17 +701,32 @@ def test_tinyoncbert_ctx_to_q_isolated_filler_and_copyforward_transfer():
                     te_t = [f"{sl['negated_absent']} {fl}" for sl in q_slots for fl in q_lx["filler"]] + [
                         f"{sl['affirmed_active']} {fl}" for sl in q_slots for fl in q_lx["filler"]
                     ]
-                else:
+                elif mode == "copyforward_single_note":
                     tr_t = [f"{bp} {sl['negated_absent']}" for sl in c_slots for bp in bp_ctx] + [
                         f"{bp} {sl['affirmed_active']}" for sl in c_slots for bp in bp_ctx
                     ]
                     te_t = [f"{bp} {sl['negated_absent']}" for sl in q_slots for bp in bp_q] + [
                         f"{bp} {sl['affirmed_active']}" for sl in q_slots for bp in bp_q
                     ]
+                else:
+                    def _build_3note(slots, bps, fillers, dedup: bool) -> list[str]:
+                        out_t: list[str] = []
+                        for lbl_k in ("negated_absent", "affirmed_active"):
+                            for si, sl in enumerate(slots):
+                                for bi, bp in enumerate(bps):
+                                    f1 = fillers[(si + bi) % len(fillers)]
+                                    f2 = fillers[(si + bi + 3) % len(fillers)]
+                                    f3 = fillers[(si + bi + 7) % len(fillers)]
+                                    n3 = (f"{bp} {f1}", f"{bp} {f2}", f"{bp} {sl[lbl_k]} {f3}")
+                                    out_t.append(_strip_repeated_boilerplate(n3) if dedup else " ".join(n3))
+                        return out_t
+
+                    tr_t = _build_3note(c_slots, bp_ctx, ctx_lx["filler"], dedup=(mode == "copyforward_3note_dedup"))
+                    te_t = _build_3note(q_slots, bp_q, q_lx["filler"], dedup=(mode == "copyforward_3note_dedup"))
                 y_tr = [0] * (len(tr_t) // 2) + [1] * (len(tr_t) // 2)
                 y_te = [0] * (len(te_t) // 2) + [1] * (len(te_t) // 2)
-                E_tr = _embed(tr_t)
-                E_te = _embed(te_t)
+                E_tr = _embed(tr_t, max_length=mlen)
+                E_te = _embed(te_t, max_length=mlen)
                 mu_tr = E_tr.mean(axis=0, keepdims=True)
                 sd_tr = E_tr.std(axis=0, keepdims=True) + 1e-6
                 clf = LogisticRegression(C=5.0, max_iter=1000).fit((E_tr - mu_tr) / sd_tr, y_tr)
@@ -680,6 +734,15 @@ def test_tinyoncbert_ctx_to_q_isolated_filler_and_copyforward_transfer():
                 assert auc >= min_auc, f"TinyOncBERT {split} {mode} {ck} AUROC={auc:.4f} < {min_auc}"
                 mode_aucs.append(auc)
             assert float(np.mean(mode_aucs)) >= min_mean, f"TinyOncBERT {split} {mode} mean AUROC={np.mean(mode_aucs):.4f} < {min_mean}"
+
+    # Verify exact 3-subtoken TinyOncBERT parity across ALL patient mantissas & BOTH decimal shifts (B=0 X.XX vs B=1 XX.X)!
+    for split in ("dev", "sealed_eval"):
+        for lo_b, hi_b, dec in dg._NUMERIC_DISP_BOUNDS[split]:
+            sc = 10**dec
+            for k_int in range(int(round(lo_b * sc)), int(round(hi_b * sc)) + 1):
+                m_v = k_int / float(sc)
+                assert len(tb_tok.encode(f"{m_v:.2f}", add_special_tokens=False)) == 3
+                assert len(tb_tok.encode(f"{10.0 * m_v:.1f}", add_special_tokens=False)) == 3
 
 
 @pytest.mark.parametrize(
@@ -776,7 +839,12 @@ def _round_display_numeric_batch(split: str, raw_disp: np.ndarray) -> np.ndarray
     out = np.zeros_like(raw_disp, dtype=np.float64)
     for j, (lo_b, hi_b, dec) in enumerate(dg._NUMERIC_DISP_BOUNDS[split]):
         for col in (2 * j, 2 * j + 1):
-            out[:, col] = np.clip(np.round(raw_disp[:, col], dec), lo_b, hi_b)
+            v = raw_disp[:, col]
+            out[:, col] = np.where(
+                v >= 10.0,
+                np.clip(np.round(v, 1), 10.0 * lo_b, 10.0 * hi_b),
+                np.clip(np.round(v, dec), lo_b, hi_b),
+            )
     return out
 
 
@@ -877,16 +945,20 @@ def _eval_template_free_58_for_law(law: dg.R10Law) -> dict[str, list[float]]:
     for d in law.draws:
         st_d, tr_d = law.sample_draw(d)
         assert st_d.histories_ctx is not None and st_d.histories_q is not None
-        note_freq_c: dict[tuple[str, str], int] = {}
-        n_notes_ctx = 2 * len(st_d.histories_ctx)
-        for h in st_d.histories_ctx:
-            snotes = sorted(h.notes, key=lambda n: n.day)
-            for nt in (snotes[0], snotes[-1]):
-                for tok_pair in set(tf_pat.findall(nt.text)):
-                    note_freq_c[tok_pair] = note_freq_c.get(tok_pair, 0) + 1
-        const_mentions_c = {k for k, cnt in note_freq_c.items() if cnt >= max(6, int(0.03 * n_notes_ctx))}
+        def _const_mentions(hs) -> set[tuple[str, str]]:
+            nf: dict[tuple[str, str], int] = {}
+            n_notes = 2 * len(hs)
+            for h in hs:
+                snotes = sorted(h.notes, key=lambda n: n.day)
+                for nt in (snotes[0], snotes[-1]):
+                    for tok_pair in set(tf_pat.findall(nt.text)):
+                        nf[tok_pair] = nf.get(tok_pair, 0) + 1
+            return {k for k, cnt in nf.items() if cnt >= max(6, int(0.03 * n_notes))}
 
-        def _parse_split_tf(hs):
+        const_mentions_c = _const_mentions(st_d.histories_ctx)
+        const_mentions_q = _const_mentions(st_d.histories_q)
+
+        def _parse_split_tf(hs, const_mentions: set[tuple[str, str]]):
             e_list, r_list = [], []
             uc: dict[str, int] = {}
             co: dict[tuple[str, str], int] = {}
@@ -896,7 +968,7 @@ def _eval_template_free_58_for_law(law: dg.R10Law) -> dict[str, list[float]]:
                 rm: dict[str, list[str]] = {}
                 for mp, nt in ((em, snotes[0]), (rm, snotes[-1])):
                     for val_s, unit_s in tf_pat.findall(nt.text):
-                        if (val_s, unit_s) in const_mentions_c:
+                        if (val_s, unit_s) in const_mentions:
                             continue
                         mp.setdefault(unit_s, []).append(val_s)
                     us_note = sorted(mp.keys())
@@ -909,8 +981,8 @@ def _eval_template_free_58_for_law(law: dg.R10Law) -> dict[str, list[float]]:
                 r_list.append(rm)
             return e_list, r_list, uc, co
 
-        ec_list, rc_list, uc_c, co_c = _parse_split_tf(st_d.histories_ctx)
-        eq_list, rq_list, _, _ = _parse_split_tf(st_d.histories_q)
+        ec_list, rc_list, uc_c, co_c = _parse_split_tf(st_d.histories_ctx, const_mentions_c)
+        eq_list, rq_list, _, _ = _parse_split_tf(st_d.histories_q, const_mentions_q)
         freq_units = sorted(u for u, cnt in uc_c.items() if cnt >= 0.4 * len(st_d.histories_ctx))
         discovered_pairs: list[tuple[str, str]] = []
         used_u: set[str] = set()
@@ -958,6 +1030,7 @@ def _eval_template_free_58_for_law(law: dg.R10Law) -> dict[str, list[float]]:
             pfl = np.concatenate([flec[np.isfinite(flec)], flrc[np.isfinite(flrc)]])
             pwd = np.concatenate([wdec[np.isfinite(wdec)], wdrc[np.isfinite(wdrc)]])
             valid = np.isfinite(rveq) & np.isfinite(rvrq) & (seq != 0.0) & (srq != 0.0)
+            assert bool(np.all(valid)), f"Unresolved template-free query pairs ({int((~valid).sum())}) on {law.law_id} d={d}"
             feats_58 = _build_58_numeric_family_features(
                 seq[valid],
                 srq[valid],
@@ -1007,52 +1080,56 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     role_keys = dg._NUMERIC_ROLE_KEYS[law.split]
     tbank_full = dg.R10_DEV_NUMERIC_TEMPLATES if law.split == "dev" else dg.R10_SEALED_NUMERIC_TEMPLATES
 
-    # 1. Exact 0.0 ULP scalar == vector parity across 100% of attainable displayed values
+    # 1. Exact 0.0 ULP scalar == vector parity across 100% of attainable displayed values (BOTH B=0 X.XX AND B=1 XX.X!)
     for j, (lo_b, hi_b, dec) in enumerate(bounds):
         scale = 10**dec
-        grid = np.arange(int(round(lo_b * scale)), int(round(hi_b * scale)) + 1, dtype=np.float64) / float(scale)
+        grid_b0 = np.arange(int(round(lo_b * scale)), int(round(hi_b * scale)) + 1, dtype=np.float64) / float(scale)
+        grid_b1 = np.round(10.0 * grid_b0, 1)
+        grid = np.concatenate([grid_b0, grid_b1])
         raw6 = np.zeros((len(grid), 6), dtype=np.float64)
         for c in range(6):
             raw6[:, c] = grid
         for u_bit in (0, 1):
             uf6 = np.full((len(grid), 6), u_bit, dtype=np.int64)
             vec_c = dg._canonicalize_numeric_batch(law.split, raw6, uf6)[:, 2 * j]
-            sca_c = np.array([dg._format_si_value(law.split, 2 * j, float(v), u_bit)[1] for v in grid], dtype=np.float64)
+            sca_pairs = [dg._format_si_value(law.split, 2 * j, float(v), u_bit) for v in grid]
+            sca_c = np.array([p[1] for p in sca_pairs], dtype=np.float64)
             assert float(np.max(np.abs(vec_c - sca_c))) == 0.0
+            for s_disp, _ in sca_pairs:
+                num_part = s_disp.split()[0]
+                assert len(num_part) == 4 and len(num_part.replace(".", "")) == 3
 
-    # 2. Exact C^1 compact support, branch-gap neutrality, & unit-pair symmetry on _eval_numeric_law
-    ln_r = math.log(1000.0)
+    # 2. Exact 7-Lock mathematical symmetries, strictly disjoint ratio branches, & neutral U_e == U_r baseline
     for j, ((lo_b, hi_b, _), (_, f0, _, f1)) in enumerate(zip(bounds, uspecs)):
-        lj = math.log(hi_b / lo_b)
-        assert 2.0 * lj < ln_r - 0.5
-        d_e = np.linspace(lo_b, hi_b, 16)
-        d_r = np.linspace(hi_b, lo_b, 16)
+        lj10 = math.log10(hi_b / lo_b)
+        assert lj10 < 0.495  # Strictly disjoint ratio branches around +-2, +-3, +-4!
+        m_e = np.linspace(lo_b, hi_b, 16)
+        m_r = np.linspace(hi_b, lo_b, 16)
 
-        def _make_c(fe: float, fr: float) -> np.ndarray:
-            arr = np.ones((len(d_e), 6), dtype=np.float64)
-            arr[:, 2 * j] = d_e * fe
-            arr[:, 2 * j + 1] = d_r * fr
+        def _make_c(de_arr: np.ndarray, dr_arr: np.ndarray, fe: float, fr: float) -> np.ndarray:
+            arr = np.ones((len(de_arr), 6), dtype=np.float64)
+            arr[:, 2 * j] = de_arr * fe
+            arr[:, 2 * j + 1] = dr_arr * fr
             return arr
 
-        e00, a0_00, _ = dg._eval_numeric_law(law, _make_c(f0, f0))
-        e11, a0_11, _ = dg._eval_numeric_law(law, _make_c(f1, f1))
-        e01, a0_01, _ = dg._eval_numeric_law(law, _make_c(f0, f1))
-        e10, a0_10, _ = dg._eval_numeric_law(law, _make_c(f1, f0))
-        np.testing.assert_allclose(e00, e11, atol=1e-12)
-        np.testing.assert_allclose(e01, e10, atol=1e-12)
-        np.testing.assert_allclose(a0_00.mu, a0_11.mu, atol=1e-12)
-        np.testing.assert_allclose(a0_01.mu, a0_10.mu, atol=1e-12)
+        e_neu, a0_neu, a1_neu = dg._eval_numeric_law(law, np.ones((1, 6), dtype=np.float64))
+        # Same-unit (U_e == U_r -> |z| < 1.5) is exact neutral baseline
+        for be_mul, br_mul in ((1.0, 1.0), (1.0, 10.0), (10.0, 1.0), (10.0, 10.0)):
+            for fu in (f0, f1):
+                es, a0s, _ = dg._eval_numeric_law(law, _make_c(m_e * be_mul, m_r * br_mul, fu, fu))
+                np.testing.assert_allclose(es, e_neu[0], atol=1e-12)
+                np.testing.assert_allclose(a0s.mu, a0_neu.mu[0], atol=1e-12)
 
-        # Unattained branch gap yields exact neutral baseline
-        z_gap = np.linspace(lj, ln_r - lj, 8)
-        c_gap = np.ones((len(z_gap), 6), dtype=np.float64)
-        c_gap[:, 2 * j + 1] = np.exp(z_gap)
-        e_gap, a0_gap, _ = dg._eval_numeric_law(law, c_gap)
-        e_neu, a0_neu, _ = dg._eval_numeric_law(law, np.ones((1, 6), dtype=np.float64))
-        np.testing.assert_allclose(e_gap, e_neu[0], atol=1e-12)
-        np.testing.assert_allclose(a0_gap.mu, a0_neu.mu[0], atol=1e-12)
+        # Lock 1 (B_r -> 1-B_r), Lock 2 ((U_e,U_r)->(1-U_e,1-U_r)), Lock 4 (swap C_e<->C_r), Lock 5 (B_e->1-B_e) exact oddness!
+        _, a0_base, a1_base = dg._eval_numeric_law(law, _make_c(m_e, m_r, f0, f1))
+        _, a0_l1, _ = dg._eval_numeric_law(law, _make_c(m_e, 10.0 * m_r, f0, f1))
+        _, a0_l2, _ = dg._eval_numeric_law(law, _make_c(m_e, m_r, f1, f0))
+        _, a0_l4, _ = dg._eval_numeric_law(law, _make_c(m_r, m_e, f1, f0))
+        _, a0_l5, _ = dg._eval_numeric_law(law, _make_c(10.0 * m_e, m_r, f0, f1))
+        for a0_neg in (a0_l1, a0_l2, a0_l4, a0_l5):
+            np.testing.assert_allclose(0.5 * (a0_base.mu + a0_neg.mu), a0_neu.mu[0], atol=1e-11)
 
-    # 3. Tier-1 N=250,000 display-rounded MC tolerance check (r^2 <= 0.001 across ALL 58 families!)
+    # 3. Tier-1 N=250,000 display-rounded MC tolerance check (r^2 <= 0.001 across ALL 58 families + Lock 1-6!)
     rng_pop = np.random.default_rng(20261008 + law.stream)
     rng_ref = np.random.default_rng(20261099 + law.stream)
     raw_ref = _round_display_numeric_batch(law.split, dg._draw_numeric_values(law.split, 250_000, rng_ref)[0])
@@ -1065,14 +1142,17 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     for j, (_, _, dec) in enumerate(bounds):
         sc = float(10**dec)
         rv_ref = np.concatenate([raw_ref[:, 2 * j], raw_ref[:, 2 * j + 1]])
-        di_ref = np.rint(rv_ref * sc)
+        m_ref = np.where(rv_ref >= 10.0, rv_ref / 10.0, rv_ref)
+        di_ref = np.rint(m_ref * sc)
         ld_ref = np.floor(di_ref / 100.0)
         ds_ref = np.log(di_ref)
         fl_ref = np.log10(rv_ref) - np.floor(np.log10(rv_ref))
         de_p, dr_p = raw_pop[:, 2 * j], raw_pop[:, 2 * j + 1]
         se_p = np.where(uf_pop[:, 2 * j] == 1, 1.0, -1.0)
         sr_p = np.where(uf_pop[:, 2 * j + 1] == 1, 1.0, -1.0)
-        die, dir_ = np.rint(de_p * sc), np.rint(dr_p * sc)
+        me_p = np.where(de_p >= 10.0, de_p / 10.0, de_p)
+        mr_p = np.where(dr_p >= 10.0, dr_p / 10.0, dr_p)
+        die, dir_ = np.rint(me_p * sc), np.rint(mr_p * sc)
         pop_feats = _build_58_numeric_family_features(
             se_p,
             sr_p,
@@ -1101,7 +1181,7 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 r2_p = float(np.corrcoef(pfv, tv)[0, 1] ** 2)
                 assert r2_p <= 0.001, f"Tier-1 250k {pfn}->{tn} r^2={r2_p:.5f} on {law.law_id}"
 
-    # 4. 100% neural_numeric parsing across ALL draws, apply_r10_numeric_control >= 25% degradation, & fitted controls
+    # 4. 100.00% neural_numeric COMPLETE UNIT RECOGNITION across ALL draws (P1-02) + P0-01 per-draw Astra attacks!
     def _extract_slots(hs, is_q: bool):
         tb = tbank_full["q" if is_q else "ctx"]
         vals = np.zeros((len(hs), 6), dtype=np.float64)
@@ -1123,9 +1203,12 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     uflags[i, 2 * j + t_idx] = 0 if found[1] == uspecs[j][0] else 1
         return vals, uflags
 
-    # Parse every patient across ALL draws via production neural_numeric
+    # Parse every patient across ALL draws via production neural_numeric (100% recognized units & canonical values!)
+    ld_r2_draws: list[float] = []
+    ds_r2_draws: list[float] = []
+    ord_r2_draws: list[float] = []
     for d in law.draws:
-        st_d, _ = law.sample_draw(d)
+        st_d, tr_d = law.sample_draw(d)
         assert st_d.histories_ctx is not None and st_d.histories_q is not None
         for is_q_chk, hs_chk in ((False, st_d.histories_ctx), (True, st_d.histories_q)):
             tb_chk = tbank_full["q" if is_q_chk else "ctx"]
@@ -1135,28 +1218,66 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 for nt in (snotes[0], snotes[2]):
                     masked_t, vals_t, flags_t = nn.extract_masked_clause_mentions_with_units(nt.text)
                     assert len(vals_t) >= 3 and len(flags_t) == len(vals_t)
+                    span_by_start = {sp.span_start: sp for sp in nn._find_clause_span_mentions(nt.text)}
                     for rk in role_keys:
-                        mval = None
+                        m_hit = None
+                        m_pre = ""
+                        m_post = ""
                         for tm in tb_chk[rk]:
                             pre, post = tm.split("{val}")
                             m = re.search(re.escape(pre) + r"([0-9]+(?:\.[0-9]+)?)\s+([A-Za-z0-9/]+)" + re.escape(post), nt.text)
                             if m:
-                                mval = m.group(1)
+                                m_hit = m
+                                m_pre, m_post = pre, post
                                 break
-                        assert mval is not None and mval not in masked_t
+                        assert m_hit is not None
+                        assert f"{m_pre}[MASK]{m_post}" in masked_t
+                        sp = span_by_start.get(m_hit.start(1))
+                        assert sp is not None and sp.unit_family != "unknown" and sp.canonical_unit != "", (
+                            f"P1-02 incomplete unit recognition for {rk} in {nt.text!r}"
+                        )
+        # P0-01: Astra's exact template-free leading-digit + decimal-stripped + ordering + unit-agree attack on EVERY draw!
+        vd, ud = _extract_slots(st_d.histories_ctx, False)
+        for j in range(3):
+            de, dr = vd[:, 2 * j], vd[:, 2 * j + 1]
+            ue, ur = ud[:, 2 * j], ud[:, 2 * j + 1]
+            s_ag = 1.0 - 2.0 * (ue == ur).astype(float)
+            me = np.where(de >= 10.0, de / 10.0, de)
+            mr = np.where(dr >= 10.0, dr / 10.0, dr)
+            ld_e = np.where(de >= 10.0, 10.0 * (np.floor(me) + 0.5), np.floor(me) + 0.5)
+            ld_r = np.where(dr >= 10.0, 10.0 * (np.floor(mr) + 0.5), np.floor(mr) + 0.5)
+            z_ld = np.log(ld_r / ld_e)
+            z_ds = np.log(np.rint(mr * 100.0) / np.rint(me * 100.0))
+            ord_d = np.sign(dr - de)
+            for ty in (tr_d.metadata["true_prop_ctx"], tr_d.metadata["true_y0_ctx"], tr_d.metadata["true_ite_ctx"]):
+                for feat in (z_ld, s_ag * z_ld, s_ag * np.abs(z_ld), s_ag * np.sin(math.pi * z_ld), s_ag * np.tanh(3.0 * z_ld)):
+                    r2_v = 0.0 if np.std(feat) < 1e-12 else float(np.corrcoef(feat, ty)[0, 1] ** 2)
+                    assert r2_v <= 0.05, f"P0-01 leading-digit leak r^2={r2_v:.4f} on {law.law_id} d={d}"
+                    ld_r2_draws.append(r2_v)
+                for feat in (z_ds, s_ag * z_ds, s_ag * np.abs(z_ds), (ur - ue) * np.abs(z_ds), (ur - ue) * z_ds):
+                    r2_v = 0.0 if np.std(feat) < 1e-12 else float(np.corrcoef(feat, ty)[0, 1] ** 2)
+                    assert r2_v <= 0.05, f"P0-01 decimal-stripped leak r^2={r2_v:.4f} on {law.law_id} d={d}"
+                    ds_r2_draws.append(r2_v)
+                for feat in (ord_d, s_ag * ord_d, (2 * ur - 1) * ord_d, (2 * ue - 1) * ord_d):
+                    r2_v = 0.0 if np.std(feat) < 1e-12 else float(np.corrcoef(feat, ty)[0, 1] ** 2)
+                    assert r2_v <= 0.05, f"P0-01 ordering leak r^2={r2_v:.4f} on {law.law_id} d={d}"
+                    ord_r2_draws.append(r2_v)
+    assert float(np.mean(ld_r2_draws)) <= 0.01
+    assert float(np.mean(ds_r2_draws)) <= 0.01
+    assert float(np.mean(ord_r2_draws)) <= 0.01
 
-    # Verify split-agnostic apply_r10_numeric_control + canonical SI >= 25% margin + fitted controls on draw 0
+    # Verify split-agnostic apply_r10_numeric_control (P0-02 exact study_id!) + canonical SI >= 25% margin + ALL 5 Locks GBDT!
     st0, tr0 = law.sample_draw(0)
     assert tr0.metadata["numeric_control_family"] == law.family_id
     v_c, u_c = _extract_slots(st0.histories_ctx, False)
     v_q, u_q = _extract_slots(st0.histories_q, True)
     c_c = dg._canonicalize_numeric_batch(law.split, v_c, u_c)
     c_q = dg._canonicalize_numeric_batch(law.split, v_q, u_q)
-    X_c = np.column_stack([np.log(c_c[:, 1] / c_c[:, 0]), np.log(c_c[:, 3] / c_c[:, 2]), np.log(c_c[:, 5] / c_c[:, 4])])
-    X_q = np.column_stack([np.log(c_q[:, 1] / c_q[:, 0]), np.log(c_q[:, 3] / c_q[:, 2]), np.log(c_q[:, 5] / c_q[:, 4])])
+    X_c = np.column_stack([np.log10(c_c[:, 1] / c_c[:, 0]), np.log10(c_c[:, 3] / c_c[:, 2]), np.log10(c_c[:, 5] / c_c[:, 4])])
+    X_q = np.column_stack([np.log10(c_q[:, 1] / c_q[:, 0]), np.log10(c_q[:, 3] / c_q[:, 2]), np.log10(c_q[:, 5] / c_q[:, 4])])
     y0_c, y1_c = tr0.metadata["true_y0_ctx"], tr0.metadata["true_y1_ctx"]
-    g0 = HistGradientBoostingRegressor(max_depth=4, max_iter=150, random_state=0).fit(X_c, y0_c)
-    g1 = HistGradientBoostingRegressor(max_depth=4, max_iter=150, random_state=0).fit(X_c, y1_c)
+    g0 = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(X_c, y0_c)
+    g1 = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(X_c, y1_c)
     assert r2_score(tr0.mu0_q, g0.predict(X_q)) >= 0.80
     assert r2_score(tr0.mu1_q, g1.predict(X_q)) >= 0.80
     pehe_fact = float(np.sqrt(np.mean(((g1.predict(X_q) - g0.predict(X_q)) - tr0.cate_q) ** 2)))
@@ -1166,12 +1287,29 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
         st_k = dg.apply_r10_numeric_control(st0, law_id=law.law_id, control_kind=ctrl_kind, draw_idx=0)
         st_alias = dg.apply_r10_numeric_control(st0, law_id=law.law_id, control_kind=alias_kind, draw_idx=0)
         st_k.validate()
+        # P0-02: EXACT factual opaque study_id & EVERY non-measurement field preserved verbatim!
+        assert st_k.study_id == st0.study_id, f"P0-02 violated: {st_k.study_id!r} != {st0.study_id!r}"
+        assert st_alias.study_id == st0.study_id
+        assert st_k.outcome_type == st0.outcome_type and st_k.horizon == st0.horizon
+        assert st_k.manual_feature_names == st0.manual_feature_names
+        if st0.X_manual_ctx is not None:
+            assert np.array_equal(st_k.X_manual_ctx, st0.X_manual_ctx)
+        if st0.X_manual_q is not None:
+            assert np.array_equal(st_k.X_manual_q, st0.X_manual_q)
+        if st0.event_time_ctx is not None:
+            assert np.allclose(st_k.event_time_ctx, st0.event_time_ctx, equal_nan=True)
+        if st0.event_indicator_ctx is not None:
+            assert np.array_equal(st_k.event_indicator_ctx, st0.event_indicator_ctx)
         # Deterministic & alias-identical
         assert [nt.text for h in st_k.histories_ctx for nt in h.notes] == [nt.text for h in st_alias.histories_ctx for nt in h.notes]
         assert [nt.text for h in st_k.histories_q for nt in h.notes] == [nt.text for h in st_alias.histories_q for nt in h.notes]
         assert np.array_equal(st_k.A_ctx, st0.A_ctx) and np.allclose(st_k.Y_ctx, st0.Y_ctx, equal_nan=True)
-        # Interim boilerplate note (snotes[1]) is strictly preserved byte-for-byte
+        # Non-note modalities & interim boilerplate note (snotes[1]) strictly preserved byte-for-byte!
         for h0, hk in zip(st0.histories_ctx, st_k.histories_ctx):
+            assert h0.labs == hk.labs and h0.vitals == hk.vitals and h0.pros == hk.pros and h0.encounters == hk.encounters
+            assert sorted(h0.notes, key=lambda n: n.day)[1].text == sorted(hk.notes, key=lambda n: n.day)[1].text
+        for h0, hk in zip(st0.histories_q, st_k.histories_q):
+            assert h0.labs == hk.labs and h0.vitals == hk.vitals and h0.pros == hk.pros and h0.encounters == hk.encounters
             assert sorted(h0.notes, key=lambda n: n.day)[1].text == sorted(hk.notes, key=lambda n: n.day)[1].text
         vc_k, uc_k = _extract_slots(st_k.histories_ctx, False)
         vq_k, uq_k = _extract_slots(st_k.histories_q, True)
@@ -1184,16 +1322,16 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
         else:
             cc_k = dg._canonicalize_numeric_batch(law.split, vc_k, uc_k)
             cq_k = dg._canonicalize_numeric_batch(law.split, vq_k, uq_k)
-            Xc_k = np.column_stack([np.log(cc_k[:, 1] / cc_k[:, 0]), np.log(cc_k[:, 3] / cc_k[:, 2]), np.log(cc_k[:, 5] / cc_k[:, 4])])
-            Xq_k = np.column_stack([np.log(cq_k[:, 1] / cq_k[:, 0]), np.log(cq_k[:, 3] / cq_k[:, 2]), np.log(cq_k[:, 5] / cq_k[:, 4])])
-            p0_k = HistGradientBoostingRegressor(max_depth=4, max_iter=150, random_state=0).fit(Xc_k, y0_c).predict(Xq_k)
-            p1_k = HistGradientBoostingRegressor(max_depth=4, max_iter=150, random_state=0).fit(Xc_k, y1_c).predict(Xq_k)
+            Xc_k = np.column_stack([np.log10(cc_k[:, 1] / cc_k[:, 0]), np.log10(cc_k[:, 3] / cc_k[:, 2]), np.log10(cc_k[:, 5] / cc_k[:, 4])])
+            Xq_k = np.column_stack([np.log10(cq_k[:, 1] / cq_k[:, 0]), np.log10(cq_k[:, 3] / cq_k[:, 2]), np.log10(cq_k[:, 5] / cq_k[:, 4])])
+            p0_k = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(Xc_k, y0_c).predict(Xq_k)
+            p1_k = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(Xc_k, y1_c).predict(Xq_k)
         pehe_k = float(np.sqrt(np.mean(((p1_k - p0_k) - tr0.cate_q) ** 2)))
         arm_rmse_k = float(np.sqrt(0.5 * (np.mean((p0_k - tr0.mu0_q) ** 2) + np.mean((p1_k - tr0.mu1_q) ** 2))))
         assert (arm_rmse_k - arm_rmse_fact) / max(arm_rmse_fact, 1e-12) >= 0.25
         assert (pehe_k - pehe_fact) / max(pehe_fact, 1e-12) >= 0.25
 
-    # 5. Exact 64-state unit-blind variance fraction (<= 0.005) + fitted BoW / unit-blind / value-blind controls (<= 0.05)
+    # 5. Exact 64-state unit-blind var frac (<= 0.005) + ALL 5-Lock nonlinear GBDT + BoW + Spline controls (<= 0.05)
     u64 = np.array([[(m >> b) & 1 for b in range(6)] for m in range(64)], dtype=np.int64)
     acc_e = np.zeros(len(v_q))
     acc_y0 = np.zeros(len(v_q))
@@ -1211,16 +1349,26 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     docs_q = [" ".join(nt.text for nt in h.notes) for h in st0.histories_q]
     vec = TfidfVectorizer(ngram_range=(1, 2), max_features=6000)
     Xbc, Xbq = vec.fit_transform(docs_c), vec.transform(docs_q)
-    ub_c = np.column_stack([np.log(v_c), np.log(v_c[:, 1] / v_c[:, 0]), np.log(v_c[:, 3] / v_c[:, 2]), np.log(v_c[:, 5] / v_c[:, 4])])
-    ub_q = np.column_stack([np.log(v_q), np.log(v_q[:, 1] / v_q[:, 0]), np.log(v_q[:, 3] / v_q[:, 2]), np.log(v_q[:, 5] / v_q[:, 4])])
+    mc_c, mc_q = np.where(v_c >= 10.0, v_c / 10.0, v_c), np.where(v_q >= 10.0, v_q / 10.0, v_q)
+    bc_c, bc_q = (v_c >= 10.0).astype(float), (v_q >= 10.0).astype(float)
+    ua_c = np.column_stack([(u_c[:, 0] == u_c[:, 1]), (u_c[:, 2] == u_c[:, 3]), (u_c[:, 4] == u_c[:, 5])]).astype(float)
+    ua_q = np.column_stack([(u_q[:, 0] == u_q[:, 1]), (u_q[:, 2] == u_q[:, 3]), (u_q[:, 4] == u_q[:, 5])]).astype(float)
+    lvc, lvq = np.log10(c_c), np.log10(c_q)
+    ub_c = np.column_stack([np.log10(v_c), bc_c, ua_c, (v_c[:, 1] > v_c[:, 0]), (v_c[:, 3] > v_c[:, 2]), (v_c[:, 5] > v_c[:, 4])])
+    ub_q = np.column_stack([np.log10(v_q), bc_q, ua_q, (v_q[:, 1] > v_q[:, 0]), (v_q[:, 3] > v_q[:, 2]), (v_q[:, 5] > v_q[:, 4])])
+    l1_c, l1_q = np.column_stack([mc_c, np.floor(mc_c), u_c, ua_c]), np.column_stack([mc_q, np.floor(mc_q), u_q, ua_q])
+    l3_c, l3_q = np.column_stack([bc_c, u_c, ua_c]), np.column_stack([bc_q, u_q, ua_q])
+    l4_c = np.column_stack([np.minimum(lvc[:, 0], lvc[:, 1]), np.maximum(lvc[:, 0], lvc[:, 1]), np.minimum(lvc[:, 2], lvc[:, 3]), np.maximum(lvc[:, 2], lvc[:, 3]), np.minimum(lvc[:, 4], lvc[:, 5]), np.maximum(lvc[:, 4], lvc[:, 5])])
+    l4_q = np.column_stack([np.minimum(lvq[:, 0], lvq[:, 1]), np.maximum(lvq[:, 0], lvq[:, 1]), np.minimum(lvq[:, 2], lvq[:, 3]), np.maximum(lvq[:, 2], lvq[:, 3]), np.minimum(lvq[:, 4], lvq[:, 5]), np.maximum(lvq[:, 4], lvq[:, 5])])
+    l5_c, l5_q = lvc[:, [1, 3, 5]], lvq[:, [1, 3, 5]]
     for yc, yq in (
         (tr0.metadata["true_prop_ctx"], tr0.prop_q),
         (tr0.metadata["true_y0_ctx"], tr0.mu0_q),
         (tr0.metadata["true_ite_ctx"], tr0.cate_q),
     ):
         assert r2_score(yq, Ridge(alpha=1.0).fit(Xbc, yc).predict(Xbq)) <= 0.05
-        assert r2_score(yq, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(ub_c, yc).predict(ub_q)) <= 0.05
-        assert r2_score(yq, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(u_c.astype(float), yc).predict(u_q.astype(float))) <= 0.05
+        for Xtr_l, Xte_l in ((l1_c, l1_q), (ub_c, ub_q), (l3_c, l3_q), (l4_c, l4_q), (l5_c, l5_q)):
+            assert r2_score(yq, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(Xtr_l, yc).predict(Xte_l)) <= 0.05
         ub_sp = make_pipeline(SplineTransformer(n_knots=16, degree=3, knots="quantile"), Ridge(alpha=1.0))
         assert r2_score(yq, ub_sp.fit(ub_c, yc).predict(ub_q)) <= 0.05
 
@@ -1410,7 +1558,7 @@ def test_f5_all_draws_empirical_guarantees():
             w0l, w1l = np.sort(w0)[:-1], np.sort(w1)[:-1]
             l0 = float((w0l.sum() ** 2) / np.sum(w0l**2))
             l1 = float((w1l.sum() ** 2) / np.sum(w1l**2))
-            ext = int(np.sum((a == 1) & (e < 0.05))) if split == "dev" else int(np.sum((a == 0) & (e > 0.95)))
+            ext = max(int(np.sum((a == 1) & (e < 0.05))), int(np.sum((a == 0) & (e > 0.95))))
             assert ext >= 3 and min(e0, e1) < 10.0 and min(l0, l1) < 9.0 and min(e0 / len(w0), e1 / len(w1)) < 0.08
 
         law_sup = by_fam["f5_negctrl_supported_overlap"]
@@ -1488,10 +1636,15 @@ def test_f5_all_draws_empirical_guarantees():
             ref_rw.unstratified_manski_bounds[1] - ref_rw.unstratified_manski_bounds[0]
         )
         assert 0.08 <= ratio_wm <= 0.13
-        target_arm = 0 if split == "dev" else 1
-        arm_wall = tab_rw.a0 if target_arm == 0 else tab_rw.a1
-        assert arm_wall.follow is not None
-        assert float(np.max(arm_wall.follow[(tab_rw.x[:, 0] == 1) & (tab_rw.x[:, 2] >= 2), -1])) == 0.0
+        # P1-09: Split-agnostic wall-arm detection (zero hardcoded split-specific structural arm disclosure!)
+        wall_mask_rw = (tab_rw.x[:, 0] == 1) & (tab_rw.x[:, 2] >= 2)
+        wall_arms_rw = [
+            arm_idx
+            for arm_idx, arm_obj in ((0, tab_rw.a0), (1, tab_rw.a1))
+            if arm_obj.follow is not None and float(np.max(arm_obj.follow[wall_mask_rw, -1])) == 0.0
+        ]
+        assert len(wall_arms_rw) == 1
+        wall_arm_idx = wall_arms_rw[0]
         procs = set(cb["rmst_wall_procs"])
         col_idx, c_grid, _ = dg._small_manual_cutoffs(law_rw)[0]
         for d in law_rw.draws:
@@ -1499,7 +1652,7 @@ def test_f5_all_draws_empirical_guarantees():
             assert st.X_manual_ctx is not None and st.histories_ctx is not None
             m1 = st.X_manual_ctx[:, col_idx] >= c_grid
             k = np.array([sum(v.day > -cb["rmst_wall_window"] and bool(procs.intersection(v.cpt or ())) for v in (h.encounters or ())) for h in st.histories_ctx])
-            assert int(np.sum(m1 & (k >= 2) & (st.A_ctx == target_arm))) >= 35
+            assert int(np.sum(m1 & (k >= 2) & (st.A_ctx == wall_arm_idx))) >= 35
 
         law_sp = by_fam["f5_negctrl_sparse_rmst"]
         tab_sp = dg._census_population(law_sp)
@@ -1513,7 +1666,7 @@ def test_f5_all_draws_empirical_guarantees():
             assert st.event_time_ctx is not None and st.event_indicator_ctx is not None
             m1 = st.X_manual_ctx[:, col_idx_s] >= c_grid_s
             k = np.array([sum(v.day > -cb["rmst_wall_window"] and bool(procs.intersection(v.cpt or ())) for v in (h.encounters or ())) for h in st.histories_ctx])
-            assert int(np.sum(m1 & (k >= 2) & (st.A_ctx == target_arm) & (st.Y_ctx >= H - 1e-6))) >= 6
+            assert min(int(np.sum(m1 & (k >= 2) & (st.A_ctx == arm_i) & (st.Y_ctx >= H - 1e-6))) for arm_i in (0, 1)) >= 6
             assert not _prod_marginal_i5_failed(st.event_time_ctx, st.event_indicator_ctx, st.A_ctx, H)
             for pseed in range(200):
                 folds = _swap_symmetric_folds(st.A_ctx, 5, np.random.default_rng(pseed))
@@ -1670,8 +1823,26 @@ def test_anti_cheating_blocks_all_r10_law_ids_symbols_metadata_and_preserves_pri
         "cate_structure",
     ):
         assert sym in FORBIDDEN_IDENTIFIERS
-    for s in ("adv_r10_dev", "adv_r10_sealed", "apply_r10_numeric_control", "R10Law", "numeric_control_family", "cate_structure"):
+    for s in ("adv_r10_dev", "adv_r10_sealed", "apply_r10_numeric_control", "R10Law", "numeric_control_family", "cate_structure", "_LAWS_BY_ID"):
         assert s in FORBIDDEN_EXACT_STRINGS
+
+    # 2b. P1-01: Mechanical 100% top-level declaration coverage in adversarial_healthcare_r10_dgps.py (incl. SplitType & _LAWS_BY_ID!)
+    gen_tree = ast.parse(Path(dg.__file__).read_text(encoding="utf-8"))
+    for node in gen_tree.body:
+        names_n: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names_n.append(node.name)
+        elif isinstance(node, ast.Assign):
+            names_n.extend(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names_n.append(node.target.id)
+        elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+            names_n.append(node.name.id)
+        for nm in names_n:
+            if nm == "__all__":
+                continue
+            assert nm in FORBIDDEN_IDENTIFIERS or nm.startswith(("R10_DEV_", "R10_SEALED_")), f"Unblocked identifier {nm}"
+            assert nm in FORBIDDEN_EXACT_STRINGS or any(b in nm for b in FORBIDDEN_STRING_SUBSTRINGS), f"Unblocked string {nm}"
 
     # 3. Negative fixtures: block ALL 60 R10 law IDs + case variants + imports + metadata keys!
     for law in ALL_LAWS:
