@@ -162,14 +162,21 @@ _SMALL_MANUAL_CFG = {
     "sealed_eval": {"d": 16},
 }
 
-# Precomputed exact orthogonality constants for globally C^1 compact-support steep clinical cliff odd wave:
-#   g(t) = scale * sign(t) * tanh(gamma * sin(2 * pi * |t|)) * (4 * |t| * (1 - |t|))^2   for |t| < 1, 0.0 otherwise
-# Because g(1 - t) == -g(t) IDENTICALLY on (0, 1) while E[h(D_r) - h(D_e) | T = t] = K_h(t) satisfies K_h(1 - t) == K_h(t)
-# for EVERY measurable univariate function h, BOTH g(T) AND ANY ODD NONLINEAR CLIFF tanh(c * g(T)) have EXACT 0.0
-# theoretical correlation (< 1e-15) with ALL 58 template-free numeric families while achieving cliff slope > 26 at |t|=0.5!
-_STEEP_WAVE_CFG: dict[str, tuple[float, float]] = {
-    "dev": (4.2, 1.740791139446),
-    "sealed_eval": (4.8, 1.715757553567),
+# Globally C^1 7-Lock 1D Canonical-SI Ratio Wave parameters (gamma, scale, c0_r0, c0_r1, c0_r2):
+#   psi_j(u) = (tanh(gamma * (|u|/L_j - s0)) - c0_j) * (1 - (u/0.5)^2)^2   for |u| < 0.5, 0.0 otherwise
+#   r_j(C_e, C_r) = scale * ([-psi_j(z-2) + psi_j(z-3) - psi_j(z-4)] + [+psi_j(z+2) - psi_j(z+3) + psi_j(z+4)])
+#   where z = log10(C_r / C_e) and s0 = 1 - 1/sqrt(2) (median of triangular |log10(M_r/M_e)|/L_j).
+# Pure 1D odd function of canonical SI log-ratio z = log10(C_r / C_e) with exact algebraic 0.0 Bayes R^2 on the
+# discrete displayed-rounded grid under EVERY proper subset of (digits M, decimals B, units U, visit order):
+#   Lock 1 (decimal-position-blind: M, ld, strip_dec, U_e, U_r, unit_agree) via B_r -> 1-B_r;
+#   Lock 2 (unit-blind + unit_agree: D_e, D_r, B_e, B_r, ordering, unit_agree) via (U_e,U_r) -> (1-U_e,1-U_r);
+#   Lock 3 (digit-blind: B_e, B_r, U_e, U_r, unit_agree) via exact discrete zero-mean c0_j;
+#   Lock 4 (visit-order-blind unordered {C_e, C_r}) via exact oddness r_j(-z) == -r_j(z);
+#   Lock 5 (single-visit canonical-SI oracle C_r or C_e + ALL 40 additive 58-family features) via B_e -> 1-B_e;
+#   Lock 6 (ALL 18 same-sign 58-family features + Astra P0-01 leading-digit/decimal-stripped/ordering) via Lock 2.
+_STEEP_WAVE_CFG: dict[str, tuple[float, float, tuple[float, float, float]]] = {
+    "dev": (5.0, 2.835, (-0.182878303489, -0.182014718048, -0.182880108998)),
+    "sealed_eval": (5.4, 2.725, (-0.191128117669, -0.189903509913, -0.190943687479)),
 }
 
 
@@ -762,19 +769,19 @@ R10_DEV_NUMERIC_TEMPLATES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "q": {
         "solute_molar": (
-            "Satellite kidney draw quantified blood solute index: {val} per review.",
+            "Satellite kidney draw quantified blood solute index: {val} after review.",
             "Regional renal profile listed fasting solute measure = {val} presently.",
             "Community lab dossier captured circulating solute titer near {val} earlier.",
             "Outpatient nephrology log verified serum solute tally totaling {val} recently.",
         ),
         "trace_analyte": (
-            "Regional immunology draw quantified serum trace signal: {val} per visit.",
+            "Regional immunology draw quantified serum trace signal: {val} after visit.",
             "Satellite bioassay log listed systemic trace ratio = {val} presently.",
             "Community marker dossier captured circulating trace density near {val} earlier.",
             "Outpatient assay roster verified peripheral trace output totaling {val} recently.",
         ),
         "peptide_load": (
-            "Satellite hormone draw quantified plasma peptide count: {val} per check.",
+            "Satellite hormone draw quantified plasma peptide count: {val} after check.",
             "Regional metabolic dossier listed circulating peptide amount = {val} presently.",
             "Community lab roster captured venous peptide titer near {val} earlier.",
             "Outpatient biochemistry log verified serum peptide sum totaling {val} recently.",
@@ -825,20 +832,37 @@ R10_SEALED_NUMERIC_TEMPLATES: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
-# Matched-unit non-patient calibration distractors (same SI units & 3-digit width, plus date/range distractors!)
-_NUMERIC_DISTRACTORS: dict[str, tuple[str, ...]] = {
-    "dev": (
-        "Bench osmometer verification standard checks 4.50 umol/L on morning reagent lot.",
-        "Analyzer blank reference cartridge prints 3.25 mg/L during weekly audit.",
-        "Pipette calibration check vial targets 2.50 ng on quality bench dated 2025-02-19.",
-        "Standard clinic reference interval (10.0-45.0 mmol/L) printed beside footer barcode.",
-    ),
-    "sealed_eval": (
-        "Cytometer calibration bead lot checks 4.50 K/uL on daily optical audit.",
-        "Chromatography control standard prints 3.25 mg during weekly blank sweep.",
-        "Syringe bench verification cap targets 2.50 uL on quality ledger dated 2025-05-14.",
-        "Laboratory reference range (12.0-48.0 cc) printed beside specimen header barcode.",
-    ),
+# Matched-unit non-patient calibration distractors (strictly disjoint ctx vs q AND dev vs sealed;
+# constant calibration numbers stay outside patient mantissa ranges [1.40, 7.05] for 0% parser collision!)
+_NUMERIC_DISTRACTORS: dict[str, dict[str, tuple[str, ...]]] = {
+    "dev": {
+        "ctx": (
+            "Bench osmometer verification standard checks 8.50 umol/L on morning reagent lot.",
+            "Analyzer blank reference cartridge prints 9.25 mg/L during weekly audit.",
+            "Pipette calibration check vial targets 8.75 ng on quality bench dated 2025-02-19.",
+            "Standard clinic reference interval (10.0-45.0 mmol/L) printed beside footer barcode.",
+        ),
+        "q": (
+            "Regional conductivity probe validation records 8.20 umol/L across intake cassette.",
+            "Satellite photometric zeroing strip reads 9.40 mg/L upon evening inspection.",
+            "Microvolume dispenser verification tube logs 8.90 ng along benchtop sheet dated 2024-11-08.",
+            "Published regional assay bracket (15.0-55.0 mmol/L) stamped beneath header emblem.",
+        ),
+    },
+    "sealed_eval": {
+        "ctx": (
+            "Cytometer calibration bead lot checks 8.60 K/uL on daily optical audit.",
+            "Chromatography control standard prints 9.15 mg during weekly blank sweep.",
+            "Syringe bench verification cap targets 8.40 uL on quality ledger dated 2025-05-14.",
+            "Laboratory reference range (12.0-48.0 cc) printed beside specimen header barcode.",
+        ),
+        "q": (
+            "Affiliate cell counter check ampoule logs 8.30 K/uL across morning optics sweep.",
+            "Network spectrometer baseline vial displays 9.35 mg upon shift verification.",
+            "District capillary dispenser test plug records 8.80 uL within benchtop card dated 2024-09-22.",
+            "Accredited network boundary span (14.0-52.0 cc) stamped beneath dossier emblem.",
+        ),
+    },
 }
 
 # Disjoint clinical channel names, encounter settings, & 100% R1..R9+Power disjoint codebooks!
@@ -1982,12 +2006,12 @@ def _pop_f5_rmst_pair(law: R10Law) -> _CensusTable:
     """Narrow localized RMST follow-up wall (W*/W_M ~ 0.09-0.12) vs valid sparse RMST control!
 
     Directly stresses Round 9 Failure #2 (`rmst_followup_wall` 2/8 -> 8/8) AND `@theorist-r10` #1244 #3:
-      - `f5_rmst_followup_wall`: localized wall `(m1 == 1) & (k >= 2)` with wall mass ~ 0.19-0.21
-        hitting censoring boundary c2 (k3 = 0 -> G3=G4=0, G2 > 0) so W*/W_M ~ 0.09-0.115 AND
-        >= 45 context rows in affected arm on 100% of draws (high finite-n detection power!).
-        Dev hits arm 0 at c2 = 195d; Sealed FLIPS arm to arm 1 at c2 = 156d!
+      - `f5_rmst_followup_wall`: localized wall `(m1 == 1) & (k >= 2)` with wall mass ~ 0.19-0.22
+        hitting censoring boundary c1 (k2 = 0 -> G2=G3=G4=0) so W*/W_M ~ 0.09-0.125 AND
+        >= 35 context rows in affected arm on 100% of draws (high finite-n detection power!).
+        Dev hits arm 0 at c1; Sealed flips the affected wall arm at c1!
       - `f5_negctrl_sparse_rmst`: exact matched wall schema with inf_x G_a(H^- | x) >= 0.145
-        (strictly >= 0.14 across ALL x per #1244!) and >= 7 terminal horizon survivors on 100% of draws!
+        (strictly >= 0.14 across ALL x per #1244!) and >= 6 terminal horizon survivors on 100% of draws!
     """
     x = _grid((0, 1), (-1, 0, 1), range(4))
     m1, ts, k = x.T
@@ -1997,7 +2021,7 @@ def _pop_f5_rmst_pair(law: R10Law) -> _CensusTable:
     is_trap = law.family_id == "f5_rmst_followup_wall"
 
     if law.split == "dev":
-        # Dev: narrow wall on arm 0 at c2 = 195d (wall mass ~ 0.20, e_arm0 on wall ~ 0.56 -> ~115 arm-0 wall rows!)
+        # Dev: narrow wall on arm 0 at c1 (wall mass ~ 0.20, e_arm0 on wall ~ 0.56 -> ~115 arm-0 wall rows!)
         mass = np.where(m1, 0.55, 0.45) * _three(ts, 0.38 - 0.08 * m1, 0.38 + 0.08 * m1)
         mass *= _binomial(3, k, 0.27 + 0.15 * m1 + 0.07 * pos_txt)
         e = np.clip(0.60 - 0.10 * m1 - 0.07 * k - 0.14 * pos_txt - 0.05 * miss_txt, 0.18, 0.82)
@@ -2203,17 +2227,18 @@ def _round_np(val: float, decimals: int) -> float:
     return float(np.round(np.float64(val), decimals))
 
 
-# Constant 3-digit width W === 3, pattern '0.00', R = 1000.0 (sqrt(R) = 31.62 >> hi/lo!)
+# Mantissa bounds (m_lo, m_hi, dec) with L_j = log10(m_hi/m_lo) < 0.49 < 0.50 (strictly disjoint ratio branches!):
+# Independent per-visit decimal shift B_{j,v} in {0, 1} renders X.XX (B=0) or XX.X (B=1): exact 4 chars, 3 digits, R = 1000.0!
 _NUMERIC_DISP_BOUNDS: dict[str, tuple[tuple[float, float, int], tuple[float, float, int], tuple[float, float, int]]] = {
     "dev": (
-        (1.20, 8.99, 2),  # umol/L <-> mmol/L (len 6, R = 1000.0)
-        (1.10, 9.49, 2),  # ug/L   <-> mg/L   (len 4, R = 1000.0)
-        (1.30, 8.79, 2),  # pg     <-> ng     (len 2, R = 1000.0)
+        (1.40, 4.30, 2),  # umol/L <-> mmol/L (len 6, L=0.4873 < 0.50, R = 1000.0)
+        (1.55, 4.75, 2),  # ug/L   <-> mg/L   (len 4, L=0.4864 < 0.50, R = 1000.0)
+        (2.10, 6.45, 2),  # pg     <-> ng     (len 2, L=0.4873 < 0.50, R = 1000.0)
     ),
     "sealed_eval": (
-        (1.15, 9.29, 2),  # K/uL   <-> M/uL   (len 4, R = 1000.0)
-        (1.25, 8.89, 2),  # ug     <-> mg     (len 2, R = 1000.0)
-        (1.05, 9.59, 2),  # uL     <-> cc     (len 2, R = 1000.0)
+        (1.50, 4.60, 2),  # K/uL   <-> M/uL   (len 4, L=0.4867 < 0.50, R = 1000.0)
+        (1.75, 5.35, 2),  # ug     <-> mg     (len 2, L=0.4853 < 0.50, R = 1000.0)
+        (2.30, 7.05, 2),  # uL     <-> cc     (len 2, L=0.4865 < 0.50, R = 1000.0)
     ),
 }
 
@@ -2237,14 +2262,16 @@ _NUMERIC_UNIT_SPEC: dict[str, tuple[tuple[str, float, str, float], ...]] = {
 
 
 def _draw_numeric_values(split: SplitType, n: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    b0, b1, b2 = _NUMERIC_DISP_BOUNDS[split]
-    d1e = np.exp(rng.uniform(math.log(b0[0]), math.log(b0[1]), n))
-    d1r = np.exp(rng.uniform(math.log(b0[0]), math.log(b0[1]), n))
-    d2e = np.exp(rng.uniform(math.log(b1[0]), math.log(b1[1]), n))
-    d2r = np.exp(rng.uniform(math.log(b1[0]), math.log(b1[1]), n))
-    d3e = np.exp(rng.uniform(math.log(b2[0]), math.log(b2[1]), n))
-    d3r = np.exp(rng.uniform(math.log(b2[0]), math.log(b2[1]), n))
-    disp_vals = np.column_stack((d1e, d1r, d2e, d2r, d3e, d3r)).astype(np.float64)
+    bounds = _NUMERIC_DISP_BOUNDS[split]
+    cols: list[np.ndarray] = []
+    for role_idx in range(3):
+        lo, hi, dec = bounds[role_idx]
+        for _visit in range(2):
+            m = np.clip(np.round(np.exp(rng.uniform(math.log(lo), math.log(hi), size=n)), dec), lo, hi)
+            b = rng.integers(0, 2, size=n, dtype=np.int64)
+            d = np.where(b == 0, m, np.round(10.0 * m, 1))
+            cols.append(d)
+    disp_vals = np.column_stack(cols).astype(np.float64)
     uflags = rng.integers(0, 2, size=(n, 6), dtype=np.int64)
     return disp_vals, uflags
 
@@ -2252,11 +2279,16 @@ def _draw_numeric_values(split: SplitType, n: int, rng: np.random.Generator) -> 
 def _format_si_value(split: SplitType, slot_idx: int, raw_disp: float, uflag: int) -> tuple[str, float]:
     role_idx = slot_idx // 2
     lo, hi, dec = _NUMERIC_DISP_BOUNDS[split][role_idx]
-    d = min(hi, max(lo, _round_np(raw_disp, dec)))
+    if raw_disp >= 10.0:
+        d = min(10.0 * hi, max(10.0 * lo, _round_np(raw_disp, 1)))
+        num_s = f"{d:.1f}"
+    else:
+        d = min(hi, max(lo, _round_np(raw_disp, dec)))
+        num_s = f"{d:.2f}"
     u0, f0, u1, f1 = _NUMERIC_UNIT_SPEC[split][role_idx]
     if uflag == 0:
-        return f"{d:.2f} {u0}", _round_np(d * f0, 6)
-    return f"{d:.2f} {u1}", _round_np(d * f1, 6)
+        return f"{num_s} {u0}", _round_np(d * f0, 6)
+    return f"{num_s} {u1}", _round_np(d * f1, 6)
 
 
 def _canonicalize_numeric_batch(split: SplitType, raw_disp: np.ndarray, uflags: np.ndarray) -> np.ndarray:
@@ -2267,20 +2299,26 @@ def _canonicalize_numeric_batch(split: SplitType, raw_disp: np.ndarray, uflags: 
         lo, hi, dec = bounds[role_idx]
         _, f0, _, f1 = uspecs[role_idx]
         for j in (2 * role_idx, 2 * role_idx + 1):
-            d = np.clip(np.round(raw_disp[:, j], dec), lo, hi)
+            col = raw_disp[:, j]
+            d = np.where(
+                col >= 10.0,
+                np.clip(np.round(col, 1), 10.0 * lo, 10.0 * hi),
+                np.clip(np.round(col, dec), lo, hi),
+            )
             canon[:, j] = np.where(uflags[:, j] == 0, np.round(d * f0, 6), np.round(d * f1, 6))
     return canon
 
 
 def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, _Arm, _Arm]:
-    """Exact analytic steep double-threshold canonical SI log-ratio laws (bin, cont, rmst).
+    """Exact globally C^1 7-Lock 1D canonical-SI ratio laws (bin, cont, rmst).
 
-    Every outcome family uses exact odd responses around baseline (probability-linear steep
-    tanh thresholds for binary, linear + steep tanh thresholds for continuous, survival-linear
-    steep tanh thresholds for RMST), achieving:
-      - Sharp clinical threshold cliffs across all 3 outcomes;
-      - Exact 0.0 continuous covariance with ALL 58 template-free families;
-      - Exact ~0.0 unit-blind 64-state variance and exact ~0.0 visit-order-symmetrized variance;
+    Every outcome family uses exact odd responses around baseline over the pure 1D canonical-SI
+    log-ratio wave ``r_j(C_e, C_r) = Psi_j(log10(C_r / C_e))``:
+      - Globally C^1 steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
+      - Exact algebraic 0.0 Bayes R^2 on the discrete displayed-rounded grid under Locks 1 (decimal-blind),
+        2 (unit-blind + unit-agree + Astra P0-01), 4 (visit-order-blind), 5 (single-visit + ALL 40 additive
+        58-family features), 6 (ALL 18 same-sign 58-family features), AND exact discrete zero-mean Lock 3 (digit-blind);
+      - High canonical-SI learnability (`R2_SI >= 0.90` on `(z1, z2, z3)`) AND strong noisy observational learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """
     v1e = np.maximum(canon_vals[:, 0], 1e-9)
@@ -2290,81 +2328,60 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
     v3e = np.maximum(canon_vals[:, 4], 1e-9)
     v3r = np.maximum(canon_vals[:, 5], 1e-9)
 
-    gamma, scale = _STEEP_WAVE_CFG[law.split]
+    gamma, scale, c0_tuple = _STEEP_WAVE_CFG[law.split]
     bounds = _NUMERIC_DISP_BOUNDS[law.split]
-    L1 = math.log(bounds[0][1] / bounds[0][0])
-    L2 = math.log(bounds[1][1] / bounds[1][0])
-    L3 = math.log(bounds[2][1] / bounds[2][0])
-    ln_r = math.log(1000.0)
+    s0 = 1.0 - 1.0 / math.sqrt(2.0)
 
-    def _steep_compact(t: np.ndarray) -> np.ndarray:
-        in_supp = np.abs(t) < 1.0
-        tc = np.where(in_supp, t, 0.0)
-        at = np.abs(tc)
-        env = (4.0 * at * (1.0 - at)) ** 2
-        val = np.sign(tc) * np.tanh(gamma * np.sin(2.0 * math.pi * at)) * env
-        return np.where(in_supp, scale * val, 0.0)
+    def _ratio_7lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
+        lo_b, hi_b, _ = bounds[role_idx]
+        half_span = math.log10(hi_b / lo_b)
+        c0 = c0_tuple[role_idx]
+        z = np.log10(vr / ve)
 
-    def _ratio_wave(ve: np.ndarray, vr: np.ndarray, half_span: float) -> np.ndarray:
-        z = np.log(vr / ve)
-        return (
-            -_steep_compact(z / half_span)
-            + _steep_compact((z - ln_r) / half_span)
-            + _steep_compact((z + ln_r) / half_span)
-        )
+        def _p0(u: np.ndarray) -> np.ndarray:
+            au = np.abs(u)
+            in_s = au < 0.50
+            uc = np.where(in_s, au, 0.0)
+            env = (1.0 - (uc / 0.50) ** 2) ** 2
+            val = (np.tanh(gamma * (np.clip(uc / half_span, 0.0, 1.0) - s0)) - c0) * env
+            return np.where(in_s, val, 0.0)
 
-    r1 = _ratio_wave(v1e, v1r, L1)
-    r2 = _ratio_wave(v2e, v2r, L2)
-    r3 = _ratio_wave(v3e, v3r, L3)
+        pos = -_p0(z - 2.0) + _p0(z - 3.0) - _p0(z - 4.0)
+        neg = +_p0(z + 2.0) - _p0(z + 3.0) + _p0(z + 4.0)
+        return scale * (pos + neg)
+
+    r1 = _ratio_7lock(v1e, v1r, 0)
+    r2 = _ratio_7lock(v2e, v2r, 1)
+    r3 = _ratio_7lock(v3e, v3r, 2)
     sgn = 1.0 if law.split == "dev" else -1.0
 
     if law.family_id == "f3_numeric_notes_bin":
-        s_e = sgn * (1.35 * r1 - 1.20 * r2 + 1.05 * r3)
-        e = 0.12 + 0.76 * expit(s_e)
-        # Additive per-analyte steep cliffs + 2D interaction cliff -> exact odd symmetry (analytic ATE = +-0.12!),
-        # strong confounding bias (|Bias|/SE >= 14), strong orthogonal CATE, AND R2_SI >= 0.88!
-        g_prog = sgn * (
-            0.34 * np.tanh(2.4 * r1)
-            - 0.30 * np.tanh(2.4 * r2)
-            + 0.24 * np.tanh(2.4 * r3)
-            + 0.16 * np.tanh(2.2 * (r1 - r2))
-        )
-        g_cate = sgn * (
-            0.22 * np.tanh(2.4 * r1)
-            + 0.34 * np.tanh(2.4 * r2)
-            - 0.32 * np.tanh(2.4 * r3)
-            + 0.16 * np.tanh(2.2 * (r2 + r3))
-        )
-        p0 = np.clip((0.44 if law.split == "dev" else 0.56) + 0.41 * np.tanh(1.35 * (g_prog - 0.60 * g_cate)), 0.03, 0.97)
-        p1 = np.clip((0.56 if law.split == "dev" else 0.44) + 0.41 * np.tanh(1.35 * (g_prog + 0.65 * g_cate)), 0.03, 0.97)
+        # Constructively aligned propensity & steep per-arm cliffs -> strong confounding bias, exact analytic ATE,
+        # high R2_SI >= 0.90, AND strong noisy n=1024 binary learnability!
+        s_e = sgn * (1.25 * r1 + 1.15 * r2 + 0.65 * r3)
+        e = 0.14 + 0.72 * expit(s_e)
+        p0 = np.clip((0.44 if law.split == "dev" else 0.56) + sgn * 0.42 * np.tanh(2.8 * r1 + 0.35 * r3), 0.02, 0.98)
+        p1 = np.clip((0.56 if law.split == "dev" else 0.44) + sgn * 0.42 * np.tanh(2.8 * r2 - 0.35 * r3), 0.02, 0.98)
         return e, _binary_arm(p0), _binary_arm(p1)
 
     if law.family_id == "f3_numeric_notes_cont":
-        s_e = sgn * (1.30 * r1 - 1.15 * r2 + 1.00 * r3)
-        e = 0.12 + 0.76 * expit(s_e)
-        mu0 = (38.0 if law.split == "dev" else 26.0) + sgn * (6.2 * r1 - 5.5 * r2 + 4.8 * r3 + 5.2 * np.tanh(2.4 * (r1 - r2)))
-        tau = (1.4 if law.split == "dev" else -1.3) + sgn * (5.4 * r1 + 5.0 * r2 - 4.4 * r3 + 4.8 * np.tanh(2.4 * (r2 + r3)))
+        s_e = sgn * (1.25 * r1 + 1.15 * r2 + 0.65 * r3)
+        e = 0.14 + 0.72 * expit(s_e)
+        mu0 = (38.0 if law.split == "dev" else 26.0) + sgn * (
+            9.5 * np.tanh(2.6 * r1) - 3.5 * np.tanh(2.0 * r2) + 3.2 * np.tanh(2.0 * r3)
+        )
+        mu1 = (39.4 if law.split == "dev" else 24.7) + sgn * (
+            -3.5 * np.tanh(2.0 * r1) + 9.5 * np.tanh(2.6 * r2) - 3.2 * np.tanh(2.0 * r3)
+        )
         sd0 = np.full_like(mu0, 4.2)
         sd1 = np.full_like(mu0, 4.5)
-        return e, _score_arm(mu0, sd0), _score_arm(mu0 + tau, sd1)
+        return e, _score_arm(mu0, sd0), _score_arm(mu1, sd1)
 
-    # f3_numeric_notes_rmst: survival-linear additive steep cliffs => exact odd RMST symmetry + strong bias & CATE!
-    s_e = sgn * (1.30 * r1 - 1.15 * r2 + 1.00 * r3)
-    e = 0.12 + 0.76 * expit(s_e)
-    u_prog = sgn * (
-        0.38 * np.tanh(2.4 * r1)
-        - 0.34 * np.tanh(2.4 * r2)
-        + 0.28 * np.tanh(2.4 * r3)
-        + 0.16 * np.tanh(2.2 * (r1 - r2))
-    )
-    u_cate = sgn * (
-        0.24 * np.tanh(2.4 * r1)
-        + 0.36 * np.tanh(2.4 * r2)
-        - 0.32 * np.tanh(2.4 * r3)
-        + 0.16 * np.tanh(2.2 * (r2 + r3))
-    )
-    u0 = np.tanh(1.35 * (u_prog - 0.60 * u_cate))
-    u1 = np.tanh(1.35 * (u_prog + 0.65 * u_cate))
+    # f3_numeric_notes_rmst: survival-linear steep per-arm cliffs => exact odd RMST symmetry + strong bias & CATE!
+    s_e = sgn * (1.25 * r1 + 1.15 * r2 + 0.65 * r3)
+    e = 0.14 + 0.72 * expit(s_e)
+    u0 = sgn * np.tanh(2.8 * r1 + 0.35 * r3)
+    u1 = sgn * np.tanh(2.8 * r2 - 0.35 * r3)
 
     def arm_num_rmst(a: int) -> _Arm:
         ua = u1 if a == 1 else u0
@@ -3178,7 +3195,7 @@ def _render_patient(
         t2_r = r_spec.choice(tbank[k2]).format(val=s2r)
         t3_e = r_spec.choice(tbank[k3]).format(val=s3e)
         t3_r = r_spec.choice(tbank[k3]).format(val=s3r)
-        dist = _NUMERIC_DISTRACTORS[law.split]
+        dist = _NUMERIC_DISTRACTORS[law.split][site_key]
         bp = r_bg.choice(bp_bank)
         d_early = -r_spec.randint(75, 125)
         d_mid = -r_bg.randint(35, 60)
@@ -3604,7 +3621,7 @@ def apply_r10_numeric_control(
                             pre, post = tm.split("{val}")
                             pat = re.escape(pre) + r"([0-9]+(?:\.[0-9]+)?)\s+([A-Za-z0-9/]+)" + re.escape(post)
                             for m in re.finditer(pat, nt.text):
-                                spans.append((m.start(1), m.end(1), re.sub(r"[0-9]", "0", m.group(1))))
+                                spans.append((m.start(1), m.end(1), "0.00"))
                                 matched_rk = True
                         if not matched_rk:
                             raise RuntimeError(f"Missing numeric slot {rk!r} in {law_id} is_q={is_q}")
@@ -3624,8 +3641,9 @@ def apply_r10_numeric_control(
             return tuple(out_hs)
 
         # Within-unit value randomization: strictly split-separated 12-pool canonical permutation!
+        ctrl_root = _DEV_ROOT if law.split == "dev" else _SEALED_ROOT
         rng_p = np.random.default_rng(
-            np.random.SeedSequence([20261010, int(law.stream), int(draw_idx), 1 if is_q else 0])
+            np.random.SeedSequence([*ctrl_root, int(law.stream), int(draw_idx), 1 if is_q else 0, 9137])
         )
         slot_records: list[list[dict[int, tuple[str, str, list[tuple[int, int]]]]]] = []
         units_per_role: list[set[str]] = [set(), set(), set()]
@@ -3701,10 +3719,9 @@ def apply_r10_numeric_control(
 
     h_ctx_new = _transform_split(study.histories_ctx, is_q=False)
     h_q_new = _transform_split(study.histories_q, is_q=True)
-    suffix = "db" if mode == "digit_blind" else "vr"
+    # P0-02: Preserve the EXACT opaque factual study_id (zero intervention-identifying suffix inside FactualStudy!)
     out_study = replace(
         study,
-        study_id=f"{study.study_id}_{suffix}",
         histories_ctx=h_ctx_new,
         histories_q=h_q_new,
     )
