@@ -1461,3 +1461,60 @@ def test_r10_s2_b2_bayes_wall_boundary_recovers_full_wall_width():
     assert rec >= 0.85, f"Expected Bayes wall recall >= 0.85, got {rec:.3f}"
     assert spec >= 0.95, f"Expected Bayes wall specificity >= 0.95, got {spec:.3f}"
 
+
+def test_r10_s3_cv_cox_stratified_bounds_invariances_and_no_ipcw_explosion():
+    """R10 Sweep 3 B2: inner-CV Cox & logistic in stratified_bounds prevent high-dim IPCW blowup and stay O(d)/perm/swap invariant."""
+    from oci.swarm_pipeline.stratified_bounds import (
+        _eval_exact_rr_rmst_and_surv,
+        _fit_ridge_cox_cloglog_hazards,
+        _fit_ridge_logistic,
+    )
+
+    rng = np.random.default_rng(2026)
+    n_tr, n_va, d = 320, 100, 48
+    Z_tr = rng.normal(size=(n_tr, d))
+    Z_va = rng.normal(size=(n_va, d))
+    # Independent censoring (pure noise in Z) + genuine covariate-dependent event hazard on Z[:, 0]
+    t_ev_tr = rng.exponential(scale=np.exp(0.6 * Z_tr[:, 0]))
+    c_tr = rng.exponential(scale=1.6, size=n_tr)
+    t_tr = np.clip(np.minimum(t_ev_tr, c_tr), 1e-3, 1.0)
+    ev_tr = ((t_ev_tr <= c_tr) & (t_tr < 1.0)).astype(np.int8)
+    t_ev_va = rng.exponential(scale=np.exp(0.6 * Z_va[:, 0]))
+    c_va = rng.exponential(scale=1.6, size=n_va)
+    t_va = np.clip(np.minimum(t_ev_va, c_va), 1e-3, 1.0)
+    ev_va = ((t_ev_va <= c_va) & (t_va < 1.0)).astype(np.int8)
+
+    # 1. Fixed l2=6.0 overfits 48-dim noise censoring -> much lower min_G and higher phi variance than cv_l2=True!
+    ct_raw, _, lc_raw, _ = _fit_ridge_cox_cloglog_hazards(
+        Z_tr, t_tr, (ev_tr == 0) & (t_tr < 1.0), is_censoring=True, ev_raw_for_ties=ev_tr, Z_eval=Z_va, l2=6.0, cv_l2=False
+    )
+    ct_cv, _, lc_cv, _ = _fit_ridge_cox_cloglog_hazards(
+        Z_tr, t_tr, (ev_tr == 0) & (t_tr < 1.0), is_censoring=True, ev_raw_for_ties=ev_tr, Z_eval=Z_va, l2=6.0, cv_l2=True
+    )
+    g_raw = np.prod(1.0 - lc_raw, axis=1)
+    g_cv = np.prod(1.0 - lc_cv, axis=1)
+    assert float(np.min(g_cv)) > float(np.min(g_raw)) + 0.10
+
+    tau_cv, _, h_cv, _ = _fit_ridge_cox_cloglog_hazards(
+        Z_tr, t_tr, (ev_tr == 1) & (t_tr < 1.0), is_censoring=False, Z_eval=Z_va, l2=6.0, cv_l2=True
+    )
+    mu_cv, phi_cv, _, _ = _eval_exact_rr_rmst_and_surv(tau_cv, h_cv, ct_cv, lc_cv, t_va, ev_va, np.ones(n_va))
+    # Event model still captures genuine Z[:, 0] prognostic signal!
+    assert float(np.corrcoef(mu_cv, Z_va[:, 0])[0, 1]) > 0.70
+    assert float(np.max(np.abs(phi_cv))) < 2.5
+
+    # 2. Exact O(d) orthogonal rotation & column-permutation invariance of cv_l2 Cox and logistic!
+    Q, _ = np.linalg.qr(rng.normal(size=(d, d)))
+    tau_rot, _, h_rot, _ = _fit_ridge_cox_cloglog_hazards(
+        Z_tr @ Q, t_tr, (ev_tr == 1) & (t_tr < 1.0), is_censoring=False, Z_eval=Z_va @ Q, l2=6.0, cv_l2=True
+    )
+    assert np.array_equal(tau_cv, tau_rot)
+    assert float(np.max(np.abs(h_cv - h_rot))) <= 1e-7
+
+    y_bin = (rng.uniform(size=n_tr) < 1.0 / (1.0 + np.exp(-0.9 * Z_tr[:, 0]))).astype(np.float64)
+    p0 = _fit_ridge_logistic(Z_tr, y_bin, Z_va, l2=3.0, cv_l2=True)
+    p_rot = _fit_ridge_logistic(Z_tr @ Q, y_bin, Z_va @ Q, l2=3.0, cv_l2=True)
+    p_flip = _fit_ridge_logistic(Z_tr, 1.0 - y_bin, Z_va, l2=3.0, cv_l2=True)
+    assert float(np.max(np.abs(p0 - p_rot))) <= 1e-8
+    assert float(np.max(np.abs(p_flip - (1.0 - p0)))) <= 1e-8
+

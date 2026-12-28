@@ -487,6 +487,93 @@ def test_abstained_prefit_positivity_and_rmst_followup_roundtrip(tmp_path: Path)
     p_ld_r.validate(n_q=nq_rm, outcome_type="rmst", horizon=1.0, allow_saved_model_summary=True)
 
 
+def test_regime_c_conditional_rmst_followup_wall_parity_and_save_load(tmp_path: Path) -> None:
+    """AUD10-M2-P1-03: Regime C conditional RMST wall (no prespecified strata) matches fit_predict bit-exact."""
+    # Build a clean multimodal manual x note conjunction RMST wall (marginal_failed=False, conditional_failed=True)
+    rng = np.random.default_rng(105)
+    n_ctx, n_q, H = 480, 20, 365.0
+    X_ctx = rng.normal(size=(n_ctx, 6))
+    X_q = rng.normal(size=(n_q, 6))
+    # Ensure mixed wall & complement query rows
+    X_q[:6, 0] = rng.uniform(1.5, 2.5, size=6)
+    X_q[6:, 0] = rng.uniform(-1.5, 0.2, size=n_q - 6)
+    A_ctx = rng.binomial(1, 0.5, size=n_ctx).astype(np.int8)
+    in_wall_ctx = X_ctx[:, 0] > 1.15
+    in_wall_q = X_q[:, 0] > 1.15
+
+    def _mk_hists(flags: np.ndarray) -> tuple[PatientHistory, ...]:
+        out: list[PatientHistory] = []
+        for f in flags:
+            txt = (
+                "Baseline staging complete. Patient transferred to satellite clinic."
+                if bool(f)
+                else "Baseline staging complete. Patient followed at primary oncology center."
+            )
+            out.append(PatientHistory(notes=(PatientNote(day=-5.0, note_type="oncology", text=txt),)))
+        return tuple(out)
+
+    h_ctx = _mk_hists(in_wall_ctx)
+    h_q = _mk_hists(in_wall_q)
+    t_ev = rng.exponential(scale=520.0, size=n_ctx)
+    c_comp = rng.exponential(scale=900.0, size=n_ctx)
+    c_wall = rng.uniform(0.25 * H, 0.62 * H, size=n_ctx)
+    c_time = np.where((A_ctx == 1) & in_wall_ctx, c_wall, c_comp)
+    obs_t = np.minimum(np.minimum(t_ev, c_time), H)
+    ev_ind = ((t_ev <= c_time) & (t_ev < H)).astype(np.int8)
+    st = FactualStudy(
+        study_id="regime_c_cond_wall_parity",
+        outcome_type="rmst",
+        modality="multimodal",
+        A_ctx=A_ctx,
+        Y_ctx=obs_t,
+        n_q=n_q,
+        X_manual_ctx=X_ctx,
+        X_manual_q=X_q,
+        histories_ctx=h_ctx,
+        histories_q=h_q,
+        event_time_ctx=obs_t,
+        event_indicator_ctx=ev_ind,
+        rmst_horizon=H,
+    )
+    est = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    )
+    p_fp = est.fit_predict(st, seed=17)
+    assert p_fp.extra["abstained"] is True
+    assert p_fp.extra["abstention_reason"] == "insufficient_conditional_followup_support"
+    fu_fp = p_fp.extra["followup_unsupported_query_mask"]
+    qs_fp = p_fp.extra["query_structural_supported"]
+    assert isinstance(fu_fp, list) and any(fu_fp) and not all(fu_fp)
+
+    est.fit(st, seed=17)
+    qc = QueryCohort.from_study(st)
+    p_fit = est.predict(qc)
+    _assert_preds_match(p_fp, p_fit, tol=1e-12)
+    assert p_fit.extra["followup_unsupported_query_mask"] == fu_fp
+    assert p_fit.extra["query_structural_supported"] == qs_fp
+    assert p_fit.extra["n_followup_unsupported_queries"] == p_fp.extra["n_followup_unsupported_queries"]
+
+    zp = tmp_path / "regime_c_wall.zip"
+    est.save(zp)
+    with zipfile.ZipFile(zp, "r") as zf:
+        raw_m = zf.read("manifest.json").decode("utf-8")
+        json.loads(raw_m, parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
+        assert "Y_ctx" not in raw_m and "A_ctx" not in raw_m and "internal_count" not in raw_m
+    loaded = UnifiedCausalPipelineV35.load(zp)
+    p_ld = loaded.predict(qc)
+    _assert_preds_match(p_fit, p_ld, tol=0.0)
+    assert p_ld.extra["followup_unsupported_query_mask"] == fu_fp
+    assert p_ld.extra["query_structural_supported"] == qs_fp
+    p_ld.validate(n_q=n_q, outcome_type="rmst", horizon=H, allow_saved_model_summary=True)
+
+    # Exact row-independence (singleton query == batched query)
+    for qi in (0, 2, 10, n_q - 1):
+        qc1 = QueryCohort(X_manual=X_q[qi : qi + 1], histories=h_q[qi : qi + 1])
+        p1 = loaded.predict(qc1)
+        assert p1.extra["followup_unsupported_query_mask"] == [fu_fp[qi]]
+        assert p1.extra["query_structural_supported"] == [qs_fp[qi]]
+
+
 # ---------------------------------------------------------------------------
 # 4. Row Independence, Order Equivariance, Determinism & Immutability
 # ---------------------------------------------------------------------------

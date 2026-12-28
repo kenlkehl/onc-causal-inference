@@ -3344,16 +3344,74 @@ class RMSTFollowupQuerySpec:
     active: bool = False
     marginal_failed: bool = False
     conditional_failed: bool = False
-    # Prespecified strata that failed follow-up support
+    # Prespecified strata seen in context and those that failed follow-up support
     failed_prespecified_strata: list[str] = field(default_factory=list)
-    # Simple manual/compact column box rules: (col_idx, lo_opt, hi_opt, inclusive)
+    seen_prespecified_strata: list[str] = field(default_factory=list)
+    # Manual column discrete/box rules
     failed_manual_rules: list[dict[str, Any]] = field(default_factory=list)
+    # Exported zero-n_ctx fold-local followup_support linear/GBDT wall classifiers
+    followup_screen_spec: dict[str, Any] | None = None
+    followup_tnum_specs: list[FittedNumKMSpec | None] = field(default_factory=list)
+
+    def uses_neural_numeric(self) -> bool:
+        return bool(
+            self.active
+            and self.followup_screen_spec is not None
+            and any(nk is not None and nk.active for nk in self.followup_tnum_specs)
+        )
+
+    @staticmethod
+    def _eval_manual_rule(rule: Mapping[str, Any], X_manual_eval: np.ndarray, n_rows: int) -> np.ndarray:
+        rtype = str(rule.get("kind", "le"))
+        if rtype == "joint_and":
+            sub_rules = rule.get("rules") or ()
+            if not sub_rules:
+                return np.zeros(n_rows, dtype=bool)
+            acc = np.ones(n_rows, dtype=bool)
+            for sr in sub_rules:
+                acc &= RMSTFollowupQuerySpec._eval_manual_rule(sr, X_manual_eval, n_rows)
+            return acc
+        c_idx = int(rule["col_idx"])
+        if c_idx < 0 or c_idx >= X_manual_eval.shape[1]:
+            return np.zeros(n_rows, dtype=bool)
+        v = np.asarray(X_manual_eval[:, c_idx], dtype=np.float64)
+        fin = np.isfinite(v)
+        if rtype == "le":
+            return fin & (v <= float(rule["thr"]))
+        if rtype == "gt":
+            return fin & (v > float(rule["thr"]))
+        if rtype == "eq":
+            return fin & (np.abs(v - float(rule["val"])) <= 1e-9)
+        if rtype == "direct_code":
+            fin_lvls = np.asarray(rule.get("finite_levels", ()), dtype=np.float64)
+            has_nan = bool(rule.get("has_nan_level", False))
+            t_code = int(rule["target_code"])
+            if has_nan and t_code == int(fin_lvls.size):
+                return np.isnan(v)
+            if 0 <= t_code < int(fin_lvls.size):
+                from .followup_support import _match_levels
+
+                codes = _match_levels(v, fin_lvls)
+                return codes == t_code
+            return np.zeros(n_rows, dtype=bool)
+        if rtype == "norm_eq":
+            v_c = np.where(fin, v, 0.0)
+            span = float(rule["span"])
+            cmin = float(rule["cmin"])
+            t_val = float(rule["val"])
+            if span > 0.0:
+                return np.round((v_c - cmin) / span, 6) == t_val
+            return np.zeros(n_rows, dtype=bool)
+        return np.zeros(n_rows, dtype=bool)
 
     def evaluate_unsupported_mask(
         self,
         X_manual_eval: np.ndarray | None,
         prespecified_strata: np.ndarray | None,
         n_rows: int,
+        *,
+        histories_eval: Sequence[Any] | None = None,
+        q_mentions: Any | None = None,
     ) -> np.ndarray:
         if n_rows == 0:
             return np.zeros(0, dtype=bool)
@@ -3362,24 +3420,28 @@ class RMSTFollowupQuerySpec:
         if self.marginal_failed:
             return np.ones(n_rows, dtype=bool)
         mask = np.zeros(n_rows, dtype=bool)
-        if prespecified_strata is not None and self.failed_prespecified_strata:
-            fset = set(self.failed_prespecified_strata)
+        if prespecified_strata is not None:
             ps_str = [str(v) for v in np.asarray(prespecified_strata).reshape(-1)]
-            mask |= np.asarray([s in fset for s in ps_str], dtype=bool)
+            if self.seen_prespecified_strata:
+                s_set = set(self.seen_prespecified_strata)
+                mask |= np.asarray([s not in s_set for s in ps_str], dtype=bool)
+            if self.failed_prespecified_strata:
+                fset = set(self.failed_prespecified_strata)
+                mask |= np.asarray([s in fset for s in ps_str], dtype=bool)
         if X_manual_eval is not None and self.failed_manual_rules:
             for rule in self.failed_manual_rules:
-                c_idx = int(rule["col_idx"])
-                if c_idx >= X_manual_eval.shape[1]:
-                    continue
-                v = np.asarray(X_manual_eval[:, c_idx], dtype=np.float64)
-                fin = np.isfinite(v)
-                rtype = str(rule.get("kind", "le"))
-                if rtype == "le":
-                    mask |= fin & (v <= float(rule["thr"]))
-                elif rtype == "gt":
-                    mask |= fin & (v > float(rule["thr"]))
-                elif rtype == "eq":
-                    mask |= fin & (np.abs(v - float(rule["val"])) <= 1e-9)
+                mask |= self._eval_manual_rule(rule, X_manual_eval, n_rows)
+        if self.followup_screen_spec is not None:
+            from .followup_support import evaluate_followup_query_spec
+
+            mask |= evaluate_followup_query_spec(
+                self.followup_screen_spec,
+                X_manual_eval,
+                histories_eval,
+                n_rows,
+                tnum_specs=self.followup_tnum_specs,
+                q_mentions=q_mentions,
+            )
         return mask
 
 
@@ -4034,7 +4096,10 @@ def predict_from_fitted_state(
 
     # Encode query numeric mentions and sentence sets once (row-independently) if needed
     q_mentions = None
-    if state.use_neural_numeric and hists_eval is not None and any(f.num_km_spec is not None and f.num_km_spec.active for f in state.folds):
+    if state.use_neural_numeric and hists_eval is not None and (
+        any(f.num_km_spec is not None and f.num_km_spec.active for f in state.folds)
+        or state.rmst_followup_spec.uses_neural_numeric()
+    ):
         if numeric_embedder is None:
             raise RuntimeError("Fitted model uses neural numeric mentions, but no numeric_embedder is loaded")
         q_mentions = numeric_embedder.encode_histories_split(hists_eval)
@@ -4197,7 +4262,9 @@ def predict_from_fitted_state(
         extra["query_positivity_supported"] = None
 
     # RMST followup query mask
-    fu_unsup = state.rmst_followup_spec.evaluate_unsupported_mask(X_m_eval, ps_eval, n_new)
+    fu_unsup = state.rmst_followup_spec.evaluate_unsupported_mask(
+        X_m_eval, ps_eval, n_new, histories_eval=hists_eval, q_mentions=q_mentions
+    )
     if state.rmst_followup_spec.active:
         n_fu_u = int(np.sum(fu_unsup))
         fu_share = float(n_fu_u) / float(n_new)

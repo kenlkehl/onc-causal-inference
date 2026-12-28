@@ -54,6 +54,8 @@ class FollowupScreen:
     hits: list[tuple[dict[str, Any], np.ndarray]] = field(default_factory=list)
     oof_masks: dict[int, np.ndarray] = field(default_factory=dict)
     fold_partitions: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
+    query_spec: dict[str, Any] | None = None
+    query_tnum_specs: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -76,6 +78,8 @@ class _Fold:
     n_mod: int = 0
     unknown_mod: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
     blocks: tuple[tuple[str, int, int, tuple[tuple[np.ndarray, np.ndarray], ...]], ...] = ()
+    transform_spec: dict[str, Any] | None = None
+    tnum_spec: Any = None
 
 
 def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
@@ -134,7 +138,12 @@ def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
     return _manual_design(x, train)[0]
 
 
-def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _manual_design(
+    x: np.ndarray,
+    train: np.ndarray,
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Fit numeric scales, discrete levels and missing indicators on training rows.
 
     Use a symmetric ridge penalty on all indicators of a repeated, low-cardinality
@@ -144,8 +153,10 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
     obs = np.isfinite(x)
     present = obs[train]
     count = present.sum(axis=0)
+    n_tr = int(len(train))
     blocks = []
     unknown = []
+    col_specs: list[dict[str, Any]] = []
     for j in np.flatnonzero(observed_variation(x[train])):
         col = x[:, j]
         fitted = col[train[present[:, j]]]
@@ -158,26 +169,190 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
             values = codes[:, None] == np.arange(start, len(levels), dtype=np.int8)
             mean = values[train].sum(axis=0) / len(fitted)
             block = np.where(seen[:, None], values - mean, 0.0)
+            if return_spec:
+                col_specs.append(
+                    {
+                        "col_idx": int(j),
+                        "kind": "cat",
+                        "levels": [float(v) for v in levels.tolist()],
+                        "start": int(start),
+                        "mean": [float(v) for v in mean.tolist()],
+                        "count_eq_n": bool(int(count[j]) == n_tr),
+                    }
+                )
         else:
             seen = obs[:, j]
-            block = np.where(seen, col - fitted.mean(), 0.0)[:, None]
+            mu_j = float(fitted.mean())
+            block = np.where(seen, col - mu_j, 0.0)[:, None]
+            if return_spec:
+                col_specs.append(
+                    {
+                        "col_idx": int(j),
+                        "kind": "cont",
+                        "mean": mu_j,
+                        "count_eq_n": bool(int(count[j]) == n_tr),
+                    }
+                )
         # Missingness observed during training has its own fitted indicator.
         unseen = ~seen & (obs[:, j] | (count[j] == len(train)))
         blocks.append(block)
         unknown.append(np.broadcast_to(unseen[:, None], block.shape))
     missing = (count > 0) & (count < len(train))
+    miss_cols = [int(j) for j in np.flatnonzero(missing).tolist()]
+    miss_rates = [float(count[j] / len(train)) for j in miss_cols]
     if np.any(missing):
         blocks.append(obs[:, missing] - count[missing] / len(train))
         unknown.append(np.zeros_like(blocks[-1], dtype=bool))
     if not blocks:
-        return np.zeros((len(x), 0)), np.zeros((len(x), 0), dtype=bool)
+        empty_z = np.zeros((len(x), 0), dtype=np.float64)
+        empty_u = np.zeros((len(x), 0), dtype=bool)
+        if return_spec:
+            return empty_z, empty_u, {"empty": True, "n_in": int(x.shape[1])}
+        return empty_z, empty_u
     centered = np.column_stack(blocks)
     scale = np.sqrt(np.mean(np.square(centered[train]), axis=0))
     varying = np.isfinite(scale) & (scale > 0)
     # Stable summation order for the optimizer, even under column permutations.
     order = sorted(np.flatnonzero(varying), key=lambda j: centered[train, j].tobytes())
     result: np.ndarray = np.clip(centered[:, order] / scale[order], -5.0, 5.0)
-    return result, np.column_stack(unknown)[:, order]
+    u_out = np.column_stack(unknown)[:, order]
+    if return_spec:
+        spec = {
+            "empty": len(order) == 0,
+            "n_in": int(x.shape[1]),
+            "cols": col_specs,
+            "missing_cols": miss_cols,
+            "missing_rates": miss_rates,
+            "order": [int(idx) for idx in order],
+            "scale": [float(scale[idx]) for idx in order],
+        }
+        return result, u_out, spec
+    return result, u_out
+
+
+def _transform_manual_design_spec(
+    spec: Mapping[str, Any] | None,
+    x_new: np.ndarray | None,
+    n_rows: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent zero-n_ctx transform matching _manual_design bit-identically."""
+    if spec is None or bool(spec.get("empty", True)) or n_rows == 0:
+        d_out = 0 if (spec is None or bool(spec.get("empty", True))) else len(spec.get("order", ()))
+        return np.zeros((n_rows, d_out), dtype=np.float64), np.zeros((n_rows, d_out), dtype=bool)
+    if x_new is None or x_new.ndim != 2 or x_new.shape[0] != n_rows:
+        d_out = len(spec["order"])
+        return np.zeros((n_rows, d_out), dtype=np.float64), np.ones((n_rows, d_out), dtype=bool)
+    obs = np.isfinite(x_new)
+    blocks: list[np.ndarray] = []
+    unknown: list[np.ndarray] = []
+    for cs in spec["cols"]:
+        j = int(cs["col_idx"])
+        col = np.asarray(x_new[:, j], dtype=np.float64)
+        obs_j = obs[:, j]
+        if cs["kind"] == "cat":
+            levels = np.asarray(cs["levels"], dtype=np.float64)
+            codes = _match_levels(col, levels)
+            seen = codes >= 0
+            start = int(cs["start"])
+            values = codes[:, None] == np.arange(start, len(levels), dtype=np.int8)
+            mean = np.asarray(cs["mean"], dtype=np.float64)
+            block = np.where(seen[:, None], values - mean[None, :], 0.0)
+        else:
+            seen = obs_j
+            block = np.where(seen, col - float(cs["mean"]), 0.0)[:, None]
+        unseen = (~seen) & (obs_j | bool(cs["count_eq_n"]))
+        blocks.append(block)
+        unknown.append(np.broadcast_to(unseen[:, None], block.shape))
+    miss_cols = spec.get("missing_cols", ())
+    if miss_cols:
+        miss_rates = np.asarray(spec["missing_rates"], dtype=np.float64)
+        m_idx = np.asarray(miss_cols, dtype=np.int64)
+        m_blk = obs[:, m_idx].astype(np.float64) - miss_rates[None, :]
+        blocks.append(m_blk)
+        unknown.append(np.zeros_like(m_blk, dtype=bool))
+    centered = np.column_stack(blocks)
+    order = np.asarray(spec["order"], dtype=np.int64)
+    scale = np.asarray(spec["scale"], dtype=np.float64)
+    z_out = np.clip(centered[:, order] / scale[None, :], -5.0, 5.0)
+    u_out = np.column_stack(unknown)[:, order]
+    return z_out, u_out
+
+
+def _fit_sentence_factor_spec(train_sets: Sequence[frozenset[str]]) -> dict[str, Any] | None:
+    """Capture strictly O(vocab)-sized sentence factor projection (ZERO n_ctx rows)."""
+    from collections import Counter
+    from .phrase_factors import _incidence, _pca_directions
+
+    n_obs = sum(bool(row) for row in train_sets)
+    freq = Counter(s for row in train_sets for s in row)
+    minimum = max(3, int(np.ceil(n_obs * 0.005)))
+    candidates = [s for s, count in freq.items() if minimum <= count <= n_obs - minimum]
+    if n_obs < 16 or len(candidates) < 2:
+        return None
+    candidates.sort(key=lambda s: (-freq[s], s))
+    vocab_list = candidates[:512]
+    vocab = {s: j for j, s in enumerate(vocab_list)}
+    tr = _incidence(train_sets, vocab)
+    present = tr.any(axis=1)
+    n_obs = int(present.sum())
+    mean = tr[present].mean(axis=0)
+    varying = (mean > 0.0) & (mean < 1.0)
+    if n_obs < 16 or varying.sum() < 2:
+        return None
+    kept_idx = np.flatnonzero(varying)
+    vocab_kept = [vocab_list[int(j)] for j in kept_idx.tolist()]
+    mean_k = mean[varying]
+    sd_k = np.sqrt(mean_k * (1.0 - mean_k))
+    raw = tr[:, varying]
+    counts = raw.sum(axis=0)
+    denom = np.sqrt(counts * (n_obs - counts))
+    cross = n_obs * (raw.T @ raw) - np.outer(counts, counts)
+    weights = _pca_directions(cross / np.outer(denom, denom), n_obs)
+    if weights.shape[1] == 0:
+        return None
+    tol = (
+        np.finfo(weights.dtype).eps
+        * max(n_obs, len(weights))
+        * np.max(np.abs(weights), axis=0)
+    )
+    weights[np.abs(weights) <= tol] = 0.0
+    return {
+        "vocab": vocab_kept,
+        "mean": [float(v) for v in mean_k.tolist()],
+        "sd": [float(v) for v in sd_k.tolist()],
+        "weights": [[float(x) for x in row] for row in weights.tolist()],
+    }
+
+
+def _transform_sentence_factor_spec(
+    spec: Mapping[str, Any] | None,
+    eval_sets: Sequence[frozenset[str]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent sentence-factor transform matching fit_sentence_factors bit-identically."""
+    n_rows = len(eval_sets)
+    if spec is None:
+        return np.zeros((n_rows, 0), dtype=np.float64), np.zeros((n_rows, 0), dtype=bool)
+    from .phrase_factors import _incidence
+
+    vocab_list = list(spec["vocab"])
+    weights = np.asarray(spec["weights"], dtype=np.float64)
+    p = int(weights.shape[1]) if weights.ndim == 2 else 0
+    if n_rows == 0 or p == 0:
+        return np.zeros((n_rows, p), dtype=np.float64), np.zeros((n_rows, p), dtype=bool)
+    vocab = {str(s): j for j, s in enumerate(vocab_list)}
+    ev = _incidence(eval_sets, vocab)
+    mean = np.asarray(spec["mean"], dtype=np.float64)
+    sd = np.asarray(spec["sd"], dtype=np.float64)
+    ze = (ev - mean[None, :]) / sd[None, :]
+    used = weights != 0.0
+    eval_known = (ev > 0.0) @ used
+    scores = np.clip(
+        np.einsum("ij,jk->ik", np.ascontiguousarray(ze), weights, optimize=False),
+        -5.0,
+        5.0,
+    )
+    z_out = np.where(eval_known, scores, 0.0)
+    return z_out, ~eval_known
 
 
 def _latest_finite_value(series: Any) -> float:
@@ -206,7 +381,9 @@ def _ts_design(
     raw_ctx: tuple[PatientHistory, ...],
     raw_q: tuple[PatientHistory, ...],
     train: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Training-only extraction of latest finite lab/vital/PRO values + missingness."""
     n_tot = len(raw_ctx) + len(raw_q)
     keys_set: set[tuple[str, str]] = set()
@@ -218,7 +395,11 @@ def _ts_design(
                     if seq:
                         keys_set.add((stream, str(name)))
     if not keys_set:
-        return np.zeros((n_tot, 0), dtype=np.float64), np.zeros((n_tot, 0), dtype=bool)
+        z0 = np.zeros((n_tot, 0), dtype=np.float64)
+        u0 = np.zeros((n_tot, 0), dtype=bool)
+        if return_spec:
+            return z0, u0, None
+        return z0, u0
     keys = sorted(keys_set)
     all_h = raw_ctx + raw_q
     mat = np.full((n_tot, len(keys)), np.nan, dtype=np.float64)
@@ -228,6 +409,9 @@ def _ts_design(
             mapping = stream_maps[stream]
             if mapping and name in mapping:
                 mat[row_idx, col_idx] = _latest_finite_value(mapping[name])
+    if return_spec:
+        z_ts, u_ts, d_spec = _manual_design(mat, train, return_spec=True)
+        return z_ts, u_ts, {"keys": [[str(s), str(nm)] for s, nm in keys], "design": d_spec}
     return _manual_design(mat, train)
 
 
@@ -235,12 +419,18 @@ def _modality_presence_design(
     raw_ctx: tuple[PatientHistory, ...],
     raw_q: tuple[PatientHistory, ...],
     train: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Training-only stream-presence indicators across clinical history modalities."""
     all_h = raw_ctx + raw_q
     n_tot = len(all_h)
     if not n_tot:
-        return np.zeros((0, 0), dtype=np.float64), np.zeros((0, 0), dtype=bool)
+        z0 = np.zeros((0, 0), dtype=np.float64)
+        u0 = np.zeros((0, 0), dtype=bool)
+        if return_spec:
+            return z0, u0, None
+        return z0, u0
     mat = np.zeros((n_tot, 6), dtype=np.float64)
     for row_idx, h in enumerate(all_h):
         mat[row_idx, 0] = 1.0 if h.notes else 0.0
@@ -249,6 +439,8 @@ def _modality_presence_design(
         mat[row_idx, 3] = 1.0 if h.pros else 0.0
         mat[row_idx, 4] = 1.0 if h.encounters else 0.0
         mat[row_idx, 5] = 1.0 if h.encounters is None else 0.0
+    if return_spec:
+        return _manual_design(mat, train, return_spec=True)
     return _manual_design(mat, train)
 
 
@@ -261,6 +453,7 @@ def _make_folds(
     include_multimodal: bool = False,
     num_cache: Any | None = None,
     num_km_kwargs: Mapping[str, Any] | None = None,
+    capture_transform_specs: bool = False,
 ) -> list[_Fold]:
     if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
         raise ValueError(f"Unknown encounter_mode {encounter_mode!r}")
@@ -286,12 +479,21 @@ def _make_folds(
     for k in np.unique(folds):
         train = np.flatnonzero(folds != k)
         valid = np.flatnonzero(folds == k)
-        z, unknown = _manual_design(x, train)
+        t_spec: dict[str, Any] | None = {"blocks_order": []} if capture_transform_specs else None
+        tnum_model_k: Any = None
+        if capture_transform_specs:
+            z, unknown, man_spec = _manual_design(x, train, return_spec=True)
+        else:
+            z, unknown = _manual_design(x, train)
+            man_spec = None
         zt, zv, zq = z[train], z[valid], z[n:]
         unknown_manual = _missing_groups(unknown[n:])
         fold_blocks: list[tuple[str, int, int, tuple[tuple[np.ndarray, np.ndarray], ...]]] = []
         if zt.shape[1] > 0:
             fold_blocks.append(("manual", 0, zt.shape[1], unknown_manual))
+            if t_spec is not None:
+                t_spec["manual"] = man_spec
+                t_spec["blocks_order"].append("manual")
         ts_start = zt.shape[1]
         n_ts = 0
         unknown_ts: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
@@ -299,7 +501,11 @@ def _make_folds(
         n_mod = 0
         unknown_mod: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         if include_multimodal and use_hist:
-            z_ts, u_ts = _ts_design(raw_ctx, raw_q, train)
+            if capture_transform_specs:
+                z_ts, u_ts, ts_spec = _ts_design(raw_ctx, raw_q, train, return_spec=True)
+            else:
+                z_ts, u_ts = _ts_design(raw_ctx, raw_q, train)
+                ts_spec = None
             n_ts = z_ts.shape[1]
             if n_ts:
                 ts_start = zt.shape[1]
@@ -308,7 +514,14 @@ def _make_folds(
                 zq = np.column_stack((zq, z_ts[n:]))
                 unknown_ts = _missing_groups(u_ts[n:])
                 fold_blocks.append(("ts", ts_start, ts_start + n_ts, unknown_ts))
-            z_mod, u_mod = _modality_presence_design(raw_ctx, raw_q, train)
+                if t_spec is not None:
+                    t_spec["ts"] = ts_spec
+                    t_spec["blocks_order"].append("ts")
+            if capture_transform_specs:
+                z_mod, u_mod, mod_spec = _modality_presence_design(raw_ctx, raw_q, train, return_spec=True)
+            else:
+                z_mod, u_mod = _modality_presence_design(raw_ctx, raw_q, train)
+                mod_spec = None
             n_mod = z_mod.shape[1]
             if n_mod:
                 mod_start = zt.shape[1]
@@ -317,6 +530,9 @@ def _make_folds(
                 zq = np.column_stack((zq, z_mod[n:]))
                 unknown_mod = _missing_groups(u_mod[n:])
                 fold_blocks.append(("mod", mod_start, mod_start + n_mod, unknown_mod))
+                if t_spec is not None:
+                    t_spec["mod"] = mod_spec
+                    t_spec["blocks_order"].append("mod")
         enc_start = zt.shape[1]
         n_enc = 0
         unknown_encounters: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
@@ -353,11 +569,30 @@ def _make_folds(
                 zq = np.column_stack((zq, eq))
                 unknown_encounters = _missing_groups(enc_unknown)
                 fold_blocks.append(("enc", enc_start, enc_start + n_enc, unknown_encounters))
+                if t_spec is not None:
+                    t_spec["enc"] = {
+                        "names": list(enc_map.names),
+                        "groups": list(enc_map.groups),
+                        "mode": str(enc_map._mode),
+                        "terms": [[int(src), str(val)] for src, val in enc_map._terms],
+                        "keep": [int(j) for j in enc_map._keep],
+                        "means": [float(v) for v in enc_map._means],
+                        "scales": [float(v) for v in enc_map._scales],
+                        "rich": bool(enc_map._rich),
+                        "pairs": [[str(a_p), str(b_p)] for a_p, b_p in enc_map._pairs],
+                        "rate_priors": [float(v) for v in enc_map._rate_priors],
+                        "state_has_nan": {
+                            str(st_k): [bool(b) for b in arr_v.tolist()]
+                            for st_k, arr_v in state_has_nan.items()
+                        },
+                    }
+                    t_spec["blocks_order"].append("enc")
         missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         p = 0
         if ctx:
+            tr_sets = [ctx[i] for i in train]
             ft, fe, _, known = fit_sentence_factors(
-                [ctx[i] for i in train],
+                tr_sets,
                 [ctx[i] for i in valid] + query,
                 return_known=True,
                 axis_known=True,
@@ -373,6 +608,9 @@ def _make_folds(
                 zq = np.column_stack((zq, np.where(missing, 0.0, fe[len(valid) :])))
                 missing_groups = _missing_groups(missing)
                 fold_blocks.append(("text", txt_start, txt_start + p, missing_groups))
+                if t_spec is not None:
+                    t_spec["text"] = _fit_sentence_factor_spec(tr_sets)
+                    t_spec["blocks_order"].append("text")
         if (
             include_multimodal
             and num_cache is not None
@@ -381,6 +619,8 @@ def _make_folds(
             from .neural_numeric import fit_transform_fold_num_km
 
             km_kw = dict(num_km_kwargs or {})
+            if capture_transform_specs:
+                km_kw["return_model"] = True
             fn_res = fit_transform_fold_num_km(
                 num_cache.ctx,
                 num_cache.query,
@@ -390,7 +630,13 @@ def _make_folds(
             )
             if fn_res.Z_tr.shape[1] > 0:
                 z_num_all = np.vstack([fn_res.Z_tr, fn_res.Z_va, fn_res.Z_q])
-                z_num_std, u_num = _manual_design(z_num_all, np.arange(len(train), dtype=np.int64))
+                if capture_transform_specs:
+                    z_num_std, u_num, tnum_des = _manual_design(
+                        z_num_all, np.arange(len(train), dtype=np.int64), return_spec=True
+                    )
+                else:
+                    z_num_std, u_num = _manual_design(z_num_all, np.arange(len(train), dtype=np.int64))
+                    tnum_des = None
                 n_tnum = z_num_std.shape[1]
                 if n_tnum > 0:
                     tnum_start = zt.shape[1]
@@ -401,6 +647,10 @@ def _make_folds(
                     zq = np.column_stack((zq, z_num_std[n_tr_f + n_va_f :]))
                     unknown_tnum = _missing_groups(u_num[n_tr_f + n_va_f :])
                     fold_blocks.append(("tnum", tnum_start, tnum_start + n_tnum, unknown_tnum))
+                    if t_spec is not None:
+                        t_spec["tnum"] = tnum_des
+                        t_spec["blocks_order"].append("tnum")
+                        tnum_model_k = getattr(fn_res, "fitted_model", None)
         result.append(
             _Fold(
                 train,
@@ -421,6 +671,8 @@ def _make_folds(
                 n_mod,
                 unknown_mod,
                 tuple(fold_blocks),
+                transform_spec=t_spec,
+                tnum_spec=tnum_model_k,
             )
         )
     return result
@@ -571,7 +823,7 @@ def _bayes_wall_boundary_cut(
     the Bayes posterior midpoint ``tau_min = max(0.55, q_comp + beta * (1 - q_comp))``,
     stopping at the natural phase transition where a local 14-row window's observed rate
     exceeds ``0.45 * (1 - q_comp)`` or cumulative observed rate exceeds
-    ``min(0.22, 0.30 * (1 - q_comp))``. Never raises the cut above ``core_cut``.
+    ``min(0.18, 0.28 * (1 - q_comp))``. Never raises the cut above ``core_cut``.
     """
     elig = w_tr | o_tr
     if not np.any(elig):
@@ -2271,6 +2523,525 @@ def fit_fold_local_followup_partitions(
     return fp_by_arm[0], fp_by_arm[1], wl_by_arm[0], wl_by_arm[1]
 
 
+def _compact_lgb_tree(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip LightGBM tree_structure to pure finite decision rules (zero count metadata)."""
+    if "leaf_value" in node:
+        return {"leaf_value": float(node["leaf_value"])}
+    return {
+        "split_feature": int(node["split_feature"]),
+        "threshold": float(node["threshold"]),
+        "decision_type": str(node.get("decision_type", "<=")),
+        "left_child": _compact_lgb_tree(node["left_child"]),
+        "right_child": _compact_lgb_tree(node["right_child"]),
+    }
+
+
+def _export_arm_query_model(
+    *,
+    arm: int,
+    family_name: str,
+    data: list[_Fold],
+    withdrawn: np.ndarray,
+    observed: np.ndarray,
+    use_r10_followup_wall: bool,
+    cut_legacy: float | None = None,
+) -> dict[str, Any]:
+    """Export strictly O(d) zero-n_ctx fold-local wall classifiers for one withheld arm."""
+    eligible = withdrawn | observed
+    n_folds = len(data)
+    required = n_folds // 2 + 1
+    min_cnt_full = _R10_MIN_COUNT if use_r10_followup_wall else _MIN_COUNT
+    min_cnt_tr = max(6, int(round(min_cnt_full * 0.65))) if use_r10_followup_wall else _MIN_COUNT
+    fold_models: list[dict[str, Any]] = []
+
+    if family_name == "legacy_linear":
+        for fi, f in enumerate(data):
+            tr = eligible[f.train]
+            b = _ridge(f.x_train[tr], withdrawn[f.train[tr]])
+            col_min = [float(v) for v in np.min(f.x_train, axis=0).tolist()] if f.x_train.shape[1] else []
+            col_max = [float(v) for v in np.max(f.x_train, axis=0).tolist()] if f.x_train.shape[1] else []
+            blk_all: dict[str, list[float]] = {}
+            for bname, s, e, _ in f.blocks:
+                if e > s:
+                    c_all = f.x_train[:, s:e] @ b[1 + s : 1 + e]
+                    blk_all[str(bname)] = [min(0.0, float(c_all.min())), max(0.0, float(c_all.max()))]
+            fold_models.append(
+                {
+                    "fold_idx": int(fi),
+                    "beta": [float(v) for v in b.tolist()],
+                    "col_min": col_min,
+                    "col_max": col_max,
+                    "blk_all": blk_all,
+                }
+            )
+        return {
+            "arm": int(arm),
+            "family": "legacy_linear",
+            "cut_legacy": float(cut_legacy) if cut_legacy is not None else 1.0,
+            "n_folds": int(n_folds),
+            "fold_models": fold_models,
+        }
+
+    if family_name == "linear":
+        for fi, f in enumerate(data):
+            w_tr = withdrawn[f.train]
+            o_tr = observed[f.train]
+            elig_tr = eligible[f.train]
+            cut_k, _, _, _, _, _, _ = _fit_eval_fold_linear_candidate(
+                f,
+                w_tr,
+                o_tr,
+                elig_tr,
+                frac_cap=0.05,
+                min_count=min_cnt_tr,
+                prevalence_calibrated=use_r10_followup_wall,
+            )
+            if cut_k is None:
+                continue
+            d_tot = int(f.x_train.shape[1])
+            if d_tot > 128:
+                sel, _ = _screen_block_cols(f.x_train, elig_tr, w_tr, 128)
+            else:
+                sel = np.arange(d_tot, dtype=np.int64)
+            x_tr_s = f.x_train[:, sel]
+            lam = max(1.0, float(len(sel)) / 20.0)
+            b_full = _ridge_penalized(x_tr_s[elig_tr], w_tr[elig_tr], lam)
+            col_min = [float(v) for v in np.min(x_tr_s, axis=0).tolist()] if x_tr_s.shape[1] else []
+            col_max = [float(v) for v in np.max(x_tr_s, axis=0).tolist()] if x_tr_s.shape[1] else []
+            sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
+            blk_all = {}
+            for bname, s, e, _ in f.blocks:
+                pairs = [(sel_pos[c], c) for c in range(s, e) if c in sel_pos]
+                if pairs:
+                    w_b = np.asarray([b_full[1 + pos] for pos, _ in pairs], dtype=np.float64)
+                    c_all = f.x_train[:, [c for _, c in pairs]] @ w_b
+                    blk_all[str(bname)] = [min(0.0, float(c_all.min())), max(0.0, float(c_all.max()))]
+            fold_models.append(
+                {
+                    "fold_idx": int(fi),
+                    "cut_k": float(cut_k),
+                    "sel": [int(v) for v in sel.tolist()],
+                    "beta": [float(v) for v in b_full.tolist()],
+                    "col_min": col_min,
+                    "col_max": col_max,
+                    "blk_all": blk_all,
+                }
+            )
+        return {
+            "arm": int(arm),
+            "family": "linear",
+            "required_votes": int(required),
+            "fold_models": fold_models,
+        }
+
+    # family_name == "block_index_gbdt2"
+    gbdt_depth = 3 if use_r10_followup_wall else 2
+    gbdt_leaves = 6 if use_r10_followup_wall else 4
+    for fi, f in enumerate(data):
+        w_tr = withdrawn[f.train]
+        o_tr = observed[f.train]
+        elig_tr = eligible[f.train]
+        cut_k, _, _, _, _, _, _ = _fit_eval_fold_block_index_gbdt_candidate(
+            f,
+            w_tr,
+            o_tr,
+            elig_tr,
+            frac_cap=0.06,
+            min_count=min_cnt_tr,
+            prevalence_calibrated=use_r10_followup_wall,
+            use_r10_followup_wall=use_r10_followup_wall,
+        )
+        if cut_k is None:
+            continue
+        Z_fit, _, _, _ = _build_block_index_matrices(f, elig_tr, w_tr, [], eval_query_brackets=False)
+        if Z_fit.shape[1] == 0:
+            continue
+        models_full = _fit_bagged_depth2_gbdt(
+            Z_fit,
+            w_tr[elig_tr].astype(np.int32),
+            n_estimators=(45 if use_r10_followup_wall else 55),
+            max_depth=gbdt_depth,
+            num_leaves=gbdt_leaves,
+            r10_leaf_floor=use_r10_followup_wall,
+        )
+        gbdt_trees = [
+            [_compact_lgb_tree(t_info["tree_structure"]) for t_info in clf.booster_.dump_model()["tree_info"]]
+            for clf in models_full
+        ]
+        # Capture exact O(d) block ridge projections + top raw columns (matching _build_block_index_matrices)
+        idx_fit = np.flatnonzero(elig_tr)
+        y_fit = w_tr[idx_fit]
+        x_fit_all = f.x_train[idx_fit]
+        block_specs: list[dict[str, Any]] = []
+        for bname, s, e, _ in sorted(f.blocks, key=lambda b: b[0]):
+            if e <= s:
+                continue
+            xb_tr = f.x_train[:, s:e]
+            sel_b, corrs_b = _screen_block_cols(xb_tr, elig_tr, w_tr, _BLOCK_INDEX_MAX_COLS)
+            if len(sel_b) == 0:
+                continue
+            xb_fit = x_fit_all[:, s:e][:, sel_b]
+            scale_b = np.sqrt(np.mean(np.square(xb_fit), axis=0))
+            scale_b = np.where(np.isfinite(scale_b) & (scale_b > 1.0), scale_b, 1.0)
+            xb_fit_u = np.clip(xb_fit / scale_b, -5.0, 5.0)
+            lam_b = max(1.0, float(len(sel_b)) / 8.0)
+            b_full = _ridge_penalized(xb_fit_u, y_fit, lam_b)
+            xb_tr_u = np.clip(xb_tr[:, sel_b] / scale_b, -5.0, 5.0)
+            c_all_b = xb_tr_u @ b_full[1:]
+            raw_ord = sorted(
+                range(len(sel_b)),
+                key=lambda pos: (-round(float(corrs_b[pos]), 10), xb_fit[:, pos].round(8).tobytes()),
+            )[: min(len(sel_b), _BLOCK_RAW_MAX_COLS)]
+            raw_ord_canon = sorted(raw_ord, key=lambda pos: xb_fit[:, pos].round(8).tobytes())
+            raw_ljs = [int(sel_b[pos]) for pos in raw_ord_canon]
+            raw_mins = [min(0.0, float(xb_tr[:, lj].min())) for lj in raw_ljs]
+            raw_maxs = [max(0.0, float(xb_tr[:, lj].max())) for lj in raw_ljs]
+            block_specs.append(
+                {
+                    "name": str(bname),
+                    "sel_b": [int(v) for v in sel_b.tolist()],
+                    "scale_b": [float(v) for v in scale_b.tolist()],
+                    "beta": [float(v) for v in b_full.tolist()],
+                    "col_min_u": [float(v) for v in np.min(xb_tr_u, axis=0).tolist()],
+                    "col_max_u": [float(v) for v in np.max(xb_tr_u, axis=0).tolist()],
+                    "all_miss": [min(0.0, float(c_all_b.min())), max(0.0, float(c_all_b.max()))],
+                    "raw_ljs": raw_ljs,
+                    "raw_min": raw_mins,
+                    "raw_max": raw_maxs,
+                }
+            )
+        fold_models.append(
+            {
+                "fold_idx": int(fi),
+                "cut_k": float(cut_k),
+                "block_specs": block_specs,
+                "gbdt_trees": gbdt_trees,
+            }
+        )
+    return {
+        "arm": int(arm),
+        "family": "block_index_gbdt2",
+        "required_votes": int(required),
+        "fold_models": fold_models,
+    }
+
+
+def _transform_fold_query_spec(
+    ft_spec: Mapping[str, Any],
+    X_manual_eval: np.ndarray | None,
+    histories_eval: Sequence[PatientHistory] | None,
+    n_rows: int,
+    *,
+    tnum_spec: Any | None = None,
+    q_mentions: Any | None = None,
+) -> tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]:
+    """Row-independent zero-n_ctx feature reconstruction matching _make_folds query design."""
+    from .encounter_features import EncounterFeatureMap
+
+    parts: list[np.ndarray] = []
+    block_map: dict[str, tuple[int, int, np.ndarray]] = {}
+    col_off = 0
+    hists_use: tuple[PatientHistory, ...] = (
+        tuple(histories_eval)
+        if histories_eval is not None
+        else ((PatientHistory(),) * n_rows)
+    )
+    for bname in ft_spec.get("blocks_order", ()):
+        if bname == "manual":
+            z_m, u_m = _transform_manual_design_spec(ft_spec.get("manual"), X_manual_eval, n_rows)
+            if z_m.shape[1] > 0:
+                parts.append(z_m)
+                block_map["manual"] = (col_off, col_off + z_m.shape[1], u_m)
+                col_off += z_m.shape[1]
+        elif bname == "ts":
+            ts_d = ft_spec.get("ts")
+            if isinstance(ts_d, Mapping):
+                keys = list(ts_d.get("keys", ()))
+                mat_ts = np.full((n_rows, len(keys)), np.nan, dtype=np.float64)
+                for row_idx, h in enumerate(hists_use):
+                    stream_maps = {"labs": h.labs, "vitals": h.vitals, "pros": h.pros}
+                    for c_i, (stream, name) in enumerate(keys):
+                        mp = stream_maps.get(str(stream))
+                        if mp and str(name) in mp:
+                            mat_ts[row_idx, c_i] = _latest_finite_value(mp[str(name)])
+                z_ts, u_ts = _transform_manual_design_spec(ts_d.get("design"), mat_ts, n_rows)
+                if z_ts.shape[1] > 0:
+                    parts.append(z_ts)
+                    block_map["ts"] = (col_off, col_off + z_ts.shape[1], u_ts)
+                    col_off += z_ts.shape[1]
+        elif bname == "mod":
+            mat_mod = np.zeros((n_rows, 6), dtype=np.float64)
+            for row_idx, h in enumerate(hists_use):
+                mat_mod[row_idx, 0] = 1.0 if h.notes else 0.0
+                mat_mod[row_idx, 1] = 1.0 if h.labs else 0.0
+                mat_mod[row_idx, 2] = 1.0 if h.vitals else 0.0
+                mat_mod[row_idx, 3] = 1.0 if h.pros else 0.0
+                mat_mod[row_idx, 4] = 1.0 if h.encounters else 0.0
+                mat_mod[row_idx, 5] = 1.0 if h.encounters is None else 0.0
+            z_mod, u_mod = _transform_manual_design_spec(ft_spec.get("mod"), mat_mod, n_rows)
+            if z_mod.shape[1] > 0:
+                parts.append(z_mod)
+                block_map["mod"] = (col_off, col_off + z_mod.shape[1], u_mod)
+                col_off += z_mod.shape[1]
+        elif bname == "enc":
+            ed = ft_spec.get("enc")
+            if isinstance(ed, Mapping):
+                enc_map = EncounterFeatureMap(
+                    names=tuple(str(s) for s in ed["names"]),
+                    groups=tuple(str(s) for s in ed["groups"]),
+                    _mode=ed["mode"],
+                    _terms=tuple((int(src), str(val)) for src, val in ed["terms"]),
+                    _keep=tuple(int(j) for j in ed["keep"]),
+                    _means=tuple(float(v) for v in ed["means"]),
+                    _scales=tuple(float(v) for v in ed["scales"]),
+                    _rich=bool(ed["rich"]),
+                    _pairs=tuple((str(a_p), str(b_p)) for a_p, b_p in ed["pairs"]),
+                    _rate_priors=tuple(float(v) for v in ed["rate_priors"]),
+                )
+                eq = enc_map.transform(hists_use)
+                q_raw = enc_map.support_values(hists_use)
+                shn = {
+                    str(st_k): np.asarray(arr_v, dtype=bool)
+                    for st_k, arr_v in ed.get("state_has_nan", {}).items()
+                }
+                u_enc = np.zeros(q_raw.shape, dtype=bool)
+                for qi, hq in enumerate(hists_use):
+                    st = _feed_state(hq)
+                    if st not in shn:
+                        u_enc[qi, :] = True
+                    else:
+                        u_enc[qi, :] = np.isnan(q_raw[qi]) & (~shn[st])
+                eq = np.where(u_enc, 0.0, eq)
+                if eq.shape[1] > 0:
+                    parts.append(eq)
+                    block_map["enc"] = (col_off, col_off + eq.shape[1], u_enc)
+                    col_off += eq.shape[1]
+        elif bname == "text":
+            eval_sets = [sentence_set(h) for h in hists_use]
+            z_txt, u_txt = _transform_sentence_factor_spec(ft_spec.get("text"), eval_sets)
+            if z_txt.shape[1] > 0:
+                parts.append(z_txt)
+                block_map["text"] = (col_off, col_off + z_txt.shape[1], u_txt)
+                col_off += z_txt.shape[1]
+        elif bname == "tnum":
+            tnum_des = ft_spec.get("tnum")
+            if tnum_spec is not None and bool(getattr(tnum_spec, "active", False)) and q_mentions is not None:
+                z_val_q, _, _, _ = tnum_spec.transform(q_mentions, n_rows)
+                z_tn, u_tn = _transform_manual_design_spec(tnum_des, z_val_q, n_rows)
+            else:
+                z_tn, u_tn = _transform_manual_design_spec(tnum_des, None, n_rows)
+            if z_tn.shape[1] > 0:
+                parts.append(z_tn)
+                block_map["tnum"] = (col_off, col_off + z_tn.shape[1], u_tn)
+                col_off += z_tn.shape[1]
+
+    if not parts:
+        return np.zeros((n_rows, 0), dtype=np.float64), block_map
+    return np.column_stack(parts), block_map
+
+
+def _eval_compact_gbdt_bounds(
+    gbdt_trees: Sequence[Sequence[Mapping[str, Any]]],
+    F_q: np.ndarray,
+    F_q_lo: np.ndarray,
+    F_q_hi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent exact interval evaluation of compact bagged LightGBM trees."""
+    n_q = int(F_q.shape[0])
+    if n_q == 0 or not gbdt_trees:
+        return np.zeros(n_q, dtype=np.float64), np.zeros(n_q, dtype=np.float64)
+    n_models = float(len(gbdt_trees))
+    p_lo = np.zeros(n_q, dtype=np.float64)
+    p_hi = np.zeros(n_q, dtype=np.float64)
+    for qi in range(n_q):
+        lo_r = np.minimum(F_q_lo[qi], F_q[qi])
+        hi_r = np.maximum(F_q_hi[qi], F_q[qi])
+        sum_lo = 0.0
+        sum_hi = 0.0
+        for trees in gbdt_trees:
+            m_lo = 0.0
+            m_hi = 0.0
+            for root in trees:
+                t_lo, t_hi = _tree_node_interval(root, lo_r, hi_r)
+                m_lo += t_lo
+                m_hi += t_hi
+            sum_lo += float(expit(m_lo))
+            sum_hi += float(expit(m_hi))
+        p_lo[qi] = sum_lo / n_models
+        p_hi[qi] = sum_hi / n_models
+    return p_lo.round(10), p_hi.round(10)
+
+
+def _bracket_linear_delta(
+    w_sub: np.ndarray,
+    miss_sub: np.ndarray,
+    cmin_sub: np.ndarray,
+    cmax_sub: np.ndarray,
+    all_bounds: Sequence[float] | None,
+) -> tuple[float, float]:
+    """Exact single-axis / all-missing and valid conservative multi-axis bracket (zero n_ctx)."""
+    if not np.any(miss_sub):
+        return 0.0, 0.0
+    if np.all(miss_sub) and all_bounds is not None and len(all_bounds) == 2:
+        return float(all_bounds[0]), float(all_bounds[1])
+    w_m = w_sub[miss_sub]
+    mn_m = cmin_sub[miss_sub]
+    mx_m = cmax_sub[miss_sub]
+    p1 = w_m * mn_m
+    p2 = w_m * mx_m
+    lo_d = min(0.0, float(np.sum(np.minimum(p1, p2))))
+    hi_d = max(0.0, float(np.sum(np.maximum(p1, p2))))
+    return lo_d, hi_d
+
+
+def evaluate_followup_query_spec(
+    spec: Mapping[str, Any] | None,
+    X_manual_eval: np.ndarray | None,
+    histories_eval: Sequence[PatientHistory] | None,
+    n_rows: int,
+    *,
+    tnum_specs: Sequence[Any] | None = None,
+    q_mentions: Any | None = None,
+) -> np.ndarray:
+    """Row-independent zero-n_ctx evaluation matching screen_followup_support().warning."""
+    out = np.zeros(n_rows, dtype=bool)
+    if spec is None or n_rows == 0:
+        return out
+    arms = spec.get("arms") or ()
+    folds_spec = spec.get("folds") or ()
+    if not arms or not folds_spec:
+        return out
+
+    # Reconstruct each needed fold's query design matrix once
+    fold_cache: dict[int, tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]] = {}
+
+    def _get_fold(fi: int) -> tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]:
+        if fi not in fold_cache:
+            tn_sp = tnum_specs[fi] if (tnum_specs is not None and fi < len(tnum_specs)) else None
+            fold_cache[fi] = _transform_fold_query_spec(
+                folds_spec[fi],
+                X_manual_eval,
+                histories_eval,
+                n_rows,
+                tnum_spec=tn_sp,
+                q_mentions=q_mentions,
+            )
+        return fold_cache[fi]
+
+    for arm_d in arms:
+        fam = str(arm_d.get("family", ""))
+        fms = arm_d.get("fold_models") or ()
+        if not fms:
+            continue
+        if fam == "legacy_linear":
+            n_f = max(int(arm_d.get("n_folds", len(fms))), 1)
+            upper = np.zeros(n_rows, dtype=np.float64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                xq, bmap = _get_fold(fi)
+                beta = np.asarray(fm["beta"], dtype=np.float64)
+                cmin = np.asarray(fm["col_min"], dtype=np.float64)
+                cmax = np.asarray(fm["col_max"], dtype=np.float64)
+                blk_all = fm.get("blk_all", {})
+                q_lin = np.einsum("ij,j->i", xq, beta[1:], optimize=False) + beta[0]
+                hi = q_lin.copy()
+                for bname, (s, e, u_blk) in bmap.items():
+                    if not np.any(u_blk):
+                        continue
+                    w_b = beta[1 + s : 1 + e]
+                    for qi in np.flatnonzero(np.any(u_blk, axis=1)).tolist():
+                        _, d_hi = _bracket_linear_delta(w_b, u_blk[qi], cmin[s:e], cmax[s:e], blk_all.get(bname))
+                        hi[qi] += d_hi
+                upper += expit(hi) / float(n_f)
+            out |= upper.round(10) >= float(arm_d["cut_legacy"])
+        elif fam == "linear":
+            req = int(arm_d["required_votes"])
+            hi_votes = np.zeros(n_rows, dtype=np.int64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                cut_k = float(fm["cut_k"])
+                sel = np.asarray(fm["sel"], dtype=np.int64)
+                beta = np.asarray(fm["beta"], dtype=np.float64)
+                cmin = np.asarray(fm["col_min"], dtype=np.float64)
+                cmax = np.asarray(fm["col_max"], dtype=np.float64)
+                blk_all = fm.get("blk_all", {})
+                xq, bmap = _get_fold(fi)
+                xq_s = xq[:, sel]
+                q_lin = np.einsum("ij,j->i", xq_s, beta[1:], optimize=False) + beta[0]
+                hi = q_lin.copy()
+                sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
+                for bname, (s, e, u_blk) in bmap.items():
+                    if not np.any(u_blk):
+                        continue
+                    pairs = [(sel_pos[c], c - s) for c in range(s, e) if c in sel_pos]
+                    if not pairs:
+                        continue
+                    pos_arr = np.asarray([p_i for p_i, _ in pairs], dtype=np.int64)
+                    lj_arr = np.asarray([lj for _, lj in pairs], dtype=np.int64)
+                    w_b = beta[1 + pos_arr]
+                    mn_b = cmin[pos_arr]
+                    mx_b = cmax[pos_arr]
+                    for qi in np.flatnonzero(np.any(u_blk[:, lj_arr], axis=1)).tolist():
+                        _, d_hi = _bracket_linear_delta(w_b, u_blk[qi, lj_arr], mn_b, mx_b, blk_all.get(bname))
+                        hi[qi] += d_hi
+                hi_votes += (expit(hi).round(10) >= cut_k).astype(np.int64)
+            out |= hi_votes >= req
+        elif fam == "block_index_gbdt2":
+            req = int(arm_d["required_votes"])
+            hi_votes = np.zeros(n_rows, dtype=np.int64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                cut_k = float(fm["cut_k"])
+                xq, bmap = _get_fold(fi)
+                idx_cols: list[np.ndarray] = []
+                idx_lo_cols: list[np.ndarray] = []
+                idx_hi_cols: list[np.ndarray] = []
+                raw_cols: list[np.ndarray] = []
+                raw_lo_cols: list[np.ndarray] = []
+                raw_hi_cols: list[np.ndarray] = []
+                for bs in fm["block_specs"]:
+                    bname = str(bs["name"])
+                    if bname not in bmap:
+                        continue
+                    s, e, u_blk = bmap[bname]
+                    xb_q = xq[:, s:e]
+                    sel_b = np.asarray(bs["sel_b"], dtype=np.int64)
+                    scale_b = np.asarray(bs["scale_b"], dtype=np.float64)
+                    beta_b = np.asarray(bs["beta"], dtype=np.float64)
+                    cmin_u = np.asarray(bs["col_min_u"], dtype=np.float64)
+                    cmax_u = np.asarray(bs["col_max_u"], dtype=np.float64)
+                    all_m = bs.get("all_miss")
+                    mat_u = np.clip(xb_q[:, sel_b] / scale_b[None, :], -5.0, 5.0)
+                    z_q_b = (np.einsum("ij,j->i", mat_u, beta_b[1:], optimize=False) + beta_b[0]).round(8)
+                    z_lo = z_q_b.copy()
+                    z_hi = z_q_b.copy()
+                    u_sel = u_blk[:, sel_b]
+                    for qi in np.flatnonzero(np.any(u_sel, axis=1)).tolist():
+                        d_lo, d_hi = _bracket_linear_delta(beta_b[1:], u_sel[qi], cmin_u, cmax_u, all_m)
+                        z_lo[qi] += d_lo
+                        z_hi[qi] += d_hi
+                    idx_cols.append(z_q_b)
+                    idx_lo_cols.append(z_lo.round(8))
+                    idx_hi_cols.append(z_hi.round(8))
+                    for lj, r_min, r_max in zip(bs["raw_ljs"], bs["raw_min"], bs["raw_max"], strict=True):
+                        col_q = xb_q[:, int(lj)]
+                        c_lo = np.where(u_blk[:, int(lj)], float(r_min), col_q)
+                        c_hi = np.where(u_blk[:, int(lj)], float(r_max), col_q)
+                        raw_cols.append(col_q)
+                        raw_lo_cols.append(c_lo)
+                        raw_hi_cols.append(c_hi)
+                all_c = idx_cols + raw_cols
+                if not all_c:
+                    continue
+                F_q = np.column_stack(all_c).astype(np.float64, copy=False)
+                F_lo = np.column_stack(idx_lo_cols + raw_lo_cols).astype(np.float64, copy=False)
+                F_hi = np.column_stack(idx_hi_cols + raw_hi_cols).astype(np.float64, copy=False)
+                _, p_hi_k = _eval_compact_gbdt_bounds(fm["gbdt_trees"], F_q, F_lo, F_hi)
+                hi_votes += (p_hi_k >= cut_k).astype(np.int64)
+            out |= hi_votes >= req
+    return out
+
+
 def screen_followup_support(
     study: FactualStudy,
     a: np.ndarray,
@@ -2285,6 +3056,7 @@ def screen_followup_support(
     use_r10_followup_wall: bool = False,
     num_cache: Any | None = None,
     num_km_kwargs: Mapping[str, Any] | None = None,
+    capture_query_spec: bool = False,
 ) -> FollowupScreen:
     """Supplement the standard V3.5 checks. Use only validated RMST inputs."""
     if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
@@ -2354,7 +3126,9 @@ def screen_followup_support(
         include_multimodal=interaction_screen,
         num_cache=(num_cache if r10_active else None),
         num_km_kwargs=(num_km_kwargs if r10_active else None),
+        capture_transform_specs=bool(capture_query_spec),
     )
+    arm_query_specs: list[dict[str, Any]] = []
     diag["phrase_axes_per_fold"] = [f.n_factors for f in data]
     if encounter_mode != "off":
         diag["encounter_mode"] = encounter_mode
@@ -2707,6 +3481,19 @@ def screen_followup_support(
             "arm_joint_mass": float(cell.mean()),
         }
         result.hits.append((hit, group))
+        if capture_query_spec:
+            fam_win = str(summary.get("model_family", "legacy_linear")) if interaction_screen else "legacy_linear"
+            arm_query_specs.append(
+                _export_arm_query_model(
+                    arm=arm,
+                    family_name=fam_win,
+                    data=data,
+                    withdrawn=withdrawn,
+                    observed=observed,
+                    use_r10_followup_wall=r10_active,
+                    cut_legacy=(None if interaction_screen else float(summary["score_cut"])),
+                )
+            )
         if not compute_fold_partitions:
             continue
         if interaction_screen:
@@ -2747,4 +3534,10 @@ def screen_followup_support(
     diag["query_ambiguous"] = (warning & ~definite).tolist()
     diag["n_warning_queries"] = int(warning.sum())
     diag["n_hits"] = len(result.hits)
+    if capture_query_spec and arm_query_specs:
+        result.query_spec = {
+            "folds": [f.transform_spec for f in data],
+            "arms": arm_query_specs,
+        }
+        result.query_tnum_specs = [f.tnum_spec for f in data]
     return result
