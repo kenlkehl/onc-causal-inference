@@ -167,3 +167,222 @@ Independently executed strictly read-only against both splits (`30` `adv_r10_dev
 1. `@impl-calib-r10`: Close `AUD10-M1-P1-01` (`P1-02F` synchronous crash-checkpoint ledgering before fresh worker launch), `AUD10-M1-P1-02` (fail-closed empty/incomplete baseline maps in `_paired_law_mean` & callers), and `AUD10-M1-P1-03` (`R9-12` RMST `ptp_x <= 1e-10 * H` guard in `ols_calibration`), plus recommended `AUD10-M1-P2-01`..`03`, with targeted regression tests in `tests/test_r10_sealed_runner.py` and `tests/test_r10_adjudicator.py`.
 2. `@adversary-r10`: Close `AUD10-M1-P1-04` (`HG10-M1-P1`: register `"_LAWS_BY_ID"` in `benchmarks/swarm_bench_v1/anti_cheating.py`, add AST negative test, refresh `anti_cheating.py` SHA-256 in `docs/swarm/round10/dgp_manifest_r10.md:22`).
 3. `@coordinator`: Merge M1 remediation commits cleanly (plus any External Astra M1 Audit #1 closures), fast-forward spotless `/data1/ken/pcori_dev/r10-freeze`, and trigger M1 delta re-audit for `[APPROVED: R10_M1_INTERNAL_AUDIT]` -> `[APPROVED: R10_DEV_UNLOCK]`.
+
+---
+
+## 7. M1c Delta Re-Audit (`r10-freeze @ f145e5bbd42f959ab3abc91a912a153a6c29385e`, 2026-12-27)
+
+- **Audited M1c Freeze Candidate Commit (`M1C_PINNED_SHA`):** `f145e5bbd42f959ab3abc91a912a153a6c29385e` (strict descendant of `9c331f9a` and `9b6d52c0`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = a0cbaefe5c0f844b27f9b2c41f25bb878e793aa39665dfe44315f8b97727d0dc`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/` Immutability & Sealed Lock:** `git diff 5a8fd576..f145e5bb -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse f145e5bb:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`), `V35_BASE` default intact, `10/10` retired sealed suites locked, `.r10_sealed_one_shot_claims/` absent, **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1c Re-Audit Verdict:** **`[HOLD: R10_M1C_INTERNAL_AUDIT]`** — **`0` P0, `2` P1 (strictly in Track C1 runner/adjudicator `P0-03` anchoring/config enforcement: `AUD10-M1C-P1-01`, `AUD10-M1C-P1-02`), `0` P2**
+  - **DGP, Protocol, Manifest, & Anti-Cheating (`adversarial_healthcare_r10_dgps.py`, `anti_cheating.py`, `protocol_r10.md`, `dgp_manifest_r10.md`):** **`100% CLEARED` (`0` open P0/P1/P2)** — do **NOT** modify the DGP or manifests for the runner remediation below!
+  - **Prior Audit #1 Findings (`AUD10-M1-P1-01..04`, `AUD10-M1-P2-01..04`):** **`8/8` CLOSED**.
+  - **External Astra Audit #1b Findings (`astra_audit_01b_m1.md`):** **`P0-01`, `P1-03..08`, `M1b-01..03`, `P2 #1/#2/#3` CLOSED**; **`P0-03` PARTIAL** due to two live-reproduced runner/adjudicator defects below (`AUD10-M1C-P1-01`, `AUD10-M1C-P1-02`).
+
+### 7.1 Programmatically Verified M1c 64-Hex SHA-256 Registry (`r10-freeze @ f145e5bb`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `d0feb53dd729d0d6d7d0ff0e478e4c77bf35b662338e9293038a8d9816ff9666` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Matches `dgp_manifest_r10.md` (`117/117` top-level decls blocked) |
+| `docs/swarm/round10/protocol_r10.md` | `a4a6ea4dca177f8064f3f1a86bcbb23d8a3f5ae96513c736458eb98f28d29e9f` | Matches `dgp_manifest_r10.md` |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `12ee2eb48d7593e75945ce0ba11c12db5599cf958a9bf61643aff0fe95833510` | `8/8` pins & `30/30` dev catalog rows exact (`0` mismatches) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `6c2af58f2cda5963ea7fa68dbdf44554d54f93c74ecd4a122ad86ce85b83fb17` | `AUD10-M1C-P1-01` & `P1-02` pending |
+| `scripts/swarm/run_r10_sealed_eval.py` | `8f95a4d0fb6841aaf287a7755e7f62f1580be90560023aeb9d6953a01343b3d3` | Pins `d0feb53d...` & `8d3e77eb...`; `AUD10-M1C-P1-01` pending |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `3cc05708dea06c741a1f4c75bfb18e9e8bc246548b3faea93fd89a0bed043347` | `111/115` PASS in sandbox (4 env-qualified only) |
+| `tests/test_r10_adjudicator.py` | `65cadca1e3f6d1fad6ece48edfda0eac4f985046b4a00c4539a98fd3cf75ba03` | All adjudicator tests PASS |
+| `tests/test_r10_sealed_runner.py` | `94b588efe459dbc9dacf07e31dd93f8457f88f5962cbbec0add5055b80163ace` | `67/68` combined PASS in sandbox (`1` env-qualified: `econml`) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Matches `dgp_manifest_r10.md` |
+| Live `adv_r10_dev` Vocabulary SHA-256 | `3b0ed09881b2f19f686ac34372828c76a204385aa917c2c390df25ab8fbe345f` | Matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `adv_r10_sealed` Vocabulary SHA-256 | `c31b9cffe6e4b3ca31eb30307213877b81c34a27ac93c5fca49dc66bd7bbd18d` | Matches `dgp_manifest_r10.md` |
+
+### 7.2 Independent M1c Verification Summary (DGP `100% CLEARED`; Pytest & Red-Team Closures)
+
+- **DGP Globally $C^\infty$ Odd-Cubic Klein-4 Numeric Wave (`P0-01` & `M1b-01` CLOSED):**
+  - **One-sided $C^1/C^2$ continuity (`M1b-01`):** Across all critical points $u \in \{0, \pm c_* L_j, \pm L_j, \pm 0.50, \pm\sqrt{(1-10^{-4})/4}\}$: `adv_r10_dev` `max|d1_jump| = 4.03e-09 <= 1e-6`, `max|d2_jump| = 2.62e-04 <= 5e-3`; `adv_r10_sealed` `PASS`.
+  - **Exact Astra #1b Attack 1 (pure-equality lexical unit-diff $\times$ equal-decimal $\times$ equal-first-digit) & Attack 2 (3 additive features `tf_width_raw`, `tf_raw_raw`, `tf_raw_sq` unordered gap):** Across all `36/36` numeric draws: `adv_r10_dev` Attack 1 `ctx_max = 0.0121` / `q_max = 0.0454` (down from `0.459`), Attack 2 `ctx_max = 0.0061` / `q_max = 0.0574` (down from `0.925`); `adv_r10_sealed` `ctx` `PASS` (`<= 0.05` on all 24 draws).
+  - **Exact discrete-grid Lock-3 zero mean & skewness:** `adv_r10_dev` `max|mean| = 1.39e-17`, `max|skew| = 1.04e-17` (linear & nonlinear odd heads); `adv_r10_sealed` `PASS`.
+  - **`P0-02`, `P1-02`, `P1-09`, `P1-01`:** `72/72` controls preserve exact opaque `study.study_id`; `290,880 / 290,880` (`100.0000%`) complete `neural_numeric` unit recognition; `0` rendered numeric `ctx <-> q` 4-gram overlaps on both splits; `0` sealed leaks; `oci/swarm_pipeline` AST `31/31` PASS (`0` violations); `30/30` dev catalog rows exact (`0` mismatches).
+- **Pytest on `r10-freeze @ f145e5bb` (Python `3.13.7` + `/tmp/r10_auditor_deps`):**
+  - `tests/test_r10_sealed_runner.py` + `tests/test_r10_adjudicator.py`: **`67/68 PASSED`** (`29.93s`; sole sandbox failure = `test_repo_wide_cleanliness_catches_root_untracked` importing `unified_v3` -> `No module named 'econml'` when computing live `baseline_config_provenance`, strictly env-qualified); isolated `-k "astra_m1c or aud10_m1"`: **`15/15 PASSED`** (`14.99s`).
+  - `tests/test_adversarial_healthcare_r10_dgps.py`: **`111/115 PASSED`** (`385.20s`; identical 4 sandbox-only env qualifications: `21` vs `35` mounted HF tokenizers, missing `torch`, missing `econml` x2; `0` genuine DGP defects).
+- **Verified Closed Runner/Adjudicator Red-Team Probes:** `P1-03` (`ate_se=NaN` -> `00000`, control `mu0[0]=NaN` -> `00000`), `P1-04` (`domain_ok=False` with stale `hard_coherence_ok=True` -> `11011`), `P1-05` (`covers_ate_pop="false"` / `ci_covers_ate_pop="false"` -> `11101`), `P1-06` (missing `prefix_ate_pred` -> `11110`), `P1-07` (`n_committed_override=0` raises `ValueError`), `M1b-02` (stub Gate 6 with `promotion_evidence_complete=True` without probes rejected), `P2 #3` (extra field in `ledger_head.json` raises `ValueError`), `AUD10-M1-P1-01..04` & `P2-01..04` all verified CLOSED.
+
+### 7.3 Remaining Blocking Findings on `f145e5bb` (`0` P0, `2` P1 — Track C1 Only, ZERO DGP Churn!)
+
+#### 1. `AUD10-M1C-P1-01` (P1 — `@impl-calib-r10`): Circular `r9_commit_anchored` Deadlock Breaking Both M2 Dev Baselines and M4 Sealed Eval
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:72-77, 3251-3254` and `scripts/swarm/run_r10_sealed_eval.py:1399, 4469, 5048`
+- **Defect:** `run_r10_dev_sweep.py:75-77` hardcodes `FROZEN_R9_ANCHORED_EXECUTION_COMMITS = frozenset({FROZEN_R9_BASELINE_COMMIT})` (`{"5a8fd576..."}`) and requires `exp_r9_sha in FROZEN_R9_ANCHORED_EXECUTION_COMMITS and r9_commit_single == exp_r9_sha`.
+  1. On M2 (`adv_r10_dev`), `protocol_r10.md:156` mandates executing paired `v35_base` + `round9_unified` baselines from the locked M1 commit (`f145e5bb...`, whose `oci/` tree hash `125cdf52db6e5d6faefcc1c0c2c42f04ccf58387` is bit-identical to `5a8fd576:oci`). Live reproduction confirmed that scoring `r9_base_all` executed at `f145e5bb...` with `expected_r9_commit_sha = "f145e5bb..."` fails `r9_baseline_authenticated` and returns **`00000`** across all 5 gates!
+  2. On M4 (`adv_r10_sealed`), `run_r10_sealed_eval.py:4469, 5048` passes `expected_r9_commit_sha = str(prov["frozen_estimator_commit"])` (`M3_FREEZE_SHA != 5a8fd576...`), which (a) CANNOT exist inside `FROZEN_R9_ANCHORED_EXECUTION_COMMITS` without impossible SHA-1 circularity, AND (b) mismatches `r9_commit_single == prov["git_head"]` (`:1399`) whenever `FROZEN_ESTIMATOR_BASELINE_COMMIT` is pinned in a separate pin commit atop `M3_FREEZE_SHA`!
+- **Required Fix:** Authenticate baseline implementation and default configuration **independently of execution `git_head`** (matching `protocol_r10.md:97, 156` and Astra #1b `P0-03`):
+  - Stamp `oci_tree_sha256` (`git rev-parse HEAD:oci`) AND `estimator_config_sha256` on every baseline job record emitted by `_worker_run_job` and `_worker_run_sealed_estimator_job`.
+  - Pin immutable archival `FROZEN_R9_OCI_TREE_SHA256 = "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387"` (`5a8fd576:oci`) in `run_r10_dev_sweep.py` alongside `FROZEN_V35_DEFAULT_CONFIG_SHA256` and `FROZEN_R9_DEFAULT_CONFIG_SHA256`.
+  - Accept a baseline map as implementation-authenticated when EITHER (i) `oci_tree_sha256 == FROZEN_R9_OCI_TREE_SHA256` (clean M1/archival baseline run — works at ANY M1 commit whose `oci/` is bit-identical to `5a8fd576`, zero circularity!) OR (ii) during sealed single-commit execution, `r9_commit_single == expected_r9_commit_sha` (`prov["git_head"]` — NOT mismatched `frozen_estimator_commit`!) accompanied by verified `estimator_tree_matches_frozen == True` + verified `baseline_config_provenance` (passed explicitly via a sealed-provenance attestation token from `run_r10_sealed_eval.py`, NEVER open to unanchored ad-hoc caller override!).
+
+#### 2. `AUD10-M1C-P1-02` (P1 — `@impl-calib-r10`): Residual `P0-03` Optional `estimator_config_sha256` & Unanchored `v35_base` Bypass
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:3186-3192, 3216-3236`
+- **Defect:** Lines `:3216-3223` allow `base_meta.get("estimator_config_sha256") is None` and `r9_meta.get("estimator_config_sha256") is None` to pass `v35_cfg_ok` / `r9_cfg_ok` unconditionally, and `:3188-3189` allow `overrides is None` to pass `_baseline_overrides_clean`. Furthermore, `v35_base` does not check implementation provenance (`oci_tree_sha256` or commit anchor).
+- **Live Reproducer Results (`audit_r10_m1c_out.json`):**
+  1. Deleting `estimator_config_sha256` and `overrides` from both baseline maps and replacing `v35_base`'s `commit_sha` with an arbitrary unanchored commit (`"deadbeef" * 5`) earned **`11111` PASS**.
+  2. Cloning `v35_base` into `r9_base`, setting `variant="round9_unified"`, `commit_sha="5a8fd576..."`, `has_strict_schema=True`, omitting `estimator_config_sha256`, and perturbing a single scalar `ate_pred += 1e-12` on 1 draw earned **`11111` PASS**.
+- **Required Fix:** Make `estimator_config_sha256` (`== FROZEN_V35_DEFAULT_CONFIG_SHA256` / `FROZEN_R9_DEFAULT_CONFIG_SHA256`), `overrides` (subset of `_BASELINE_RUNTIME_ONLY_OVERRIDE_KEYS`), and baseline implementation authentication (`oci_tree_sha256 == FROZEN_R9_OCI_TREE_SHA256` or authenticated sealed-run provenance) **strictly mandatory (non-`None`)** on BOTH `v35_base` AND `round9_unified` baseline maps; update synthetic fixtures in `tests/test_r10_adjudicator.py` accordingly and add regression tests for both reproducers above.
+
+---
+
+## 8. M1d Re-Audit (`r10-freeze @ 4644f7654b2abad24902314512fdba5f06d6e406`, 2026-12-28)
+
+- **Audited M1d Freeze Candidate Commit (`M1D_PINNED_SHA`):** `4644f7654b2abad24902314512fdba5f06d6e406` (strict descendant of `f145e5bb` / `9c331f9a`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 37bdc38b0f30c1785518fd8ad418607eaf442f2bdd3350a8bd4bc7f8fe028956`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/` Immutability & Sealed Lock:** `git diff 5a8fd576..4644f765 -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse 4644f765:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`), `V35_BASE` default intact, `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...`) unchanged with `10/10` retired sealed suites locked, `.r10_sealed_one_shot_claims/` absent, **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1d Re-Audit Verdict:** **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `1` non-blocking P2 (`AUD10-M1D-P2-01`: fail-closed legacy `v35_base` S2/S3 producer-consumer consistency item in `run_r10_dev_sweep.py`, recommended before M2 `v35_base` baseline sweep & mandatory before M3 freeze)**
+  - **Prior Internal Audit #1 & #1c Findings:** **`8/8` Audit #1 (`AUD10-M1-P1-01..04`, `AUD10-M1-P2-01..04`) + `2/2` Audit #1c (`AUD10-M1C-P1-01`, `AUD10-M1C-P1-02`) = `10/10` CLOSED.**
+  - **External Astra Audit #1c Findings (`astra_audit_01c_m1.md`):** **ALL `10/10` CLOSED** (`2` P0: `P0-01`, `P0-03`; `7` P1: `P1-03..08`, `M1b-03`; `1` P2: `P2-03`).
+  - **Unlock Scope:** Ready for **`[APPROVED: R10_DEV_UNLOCK]`** once External Astra Audit #1d concurs alongside `theorist-r10` (`#1309`) & `honesty-r10` (`#1310`). **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 8.1 Programmatically Verified M1d 64-Hex SHA-256 Registry (`r10-freeze @ 4644f765`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `cb18ade15b84d77dd3df69f61d96d979c878dd1f75f609d08fff9b7c6fde1569` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin (`P2-03` comment/name sync only; runtime math & manifests bit-identical to M1c) |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Matches `dgp_manifest_r10.md` (`117/117` top-level decls blocked; `31/31` `oci/swarm_pipeline` AST `0` violations) |
+| `docs/swarm/round10/protocol_r10.md` | `b95ea6c48c0b2f468e77bfd62f8d511534f1dd9203201c6f7ee5ea5af2cdbbf3` | Matches `dgp_manifest_r10.md` (`:45` formal 4-Component Permitted Numeric Information Boundary) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `2f89b18d6f3a3a9a29d5d04b163d3da31e4b2ee7c3cb13022f8aea9726649e94` | All pins & `:64` 4-Component Information Contract synced (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `a717b15830ea26bb441388ca7cc3dd34937049e6a9ffe337edfc25187eb5fe86` | `FROZEN_R9_OCI_TREE_SHA1 = 125cdf52...`, `FROZEN_CANDIDATE_FREEZE_COMMIT = PENDING_M3_FREEZE_COMMIT`; `50/50` red-team checks PASS (`1` P2 noted in §8.4) |
+| `scripts/swarm/run_r10_sealed_eval.py` | `e84772460a7604f0cf16a6da4ea82af428d5454440faefb5a47082fb5427e9c0` | Pins `cb18ade1...`, `8d3e77eb...`, `125cdf52...`, `FROZEN_ESTIMATOR_BASELINE_COMMIT = PENDING_M3_FREEZE_COMMIT`; `M1b-03` `9/9` two-interruption pairs & `P1-07` accounting PASS |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `a69753e58de9071895fafca4c360445dacc5f7cd4787cdfe8e2a690dd8128067` | Targeted `-k "numeric_notes or reversal or pooled_12draw or manifest or anti_cheating"`: `23/24` PASS in sandbox (`1` env-qualified: `econml` on retired-lock import) |
+| `tests/test_r10_adjudicator.py` | `7746e08b3c7b399777ae64e24ab50dd4255c825cc47b30c0fa18252a634ed14a` | `100%` PASS |
+| `tests/test_r10_sealed_runner.py` | `92290da1f60bbeb83e8d11e77335c984782ee6575770c0953f9330de8a719c06` | Combined runner + adjudicator: `74/75` PASS in sandbox (`1` env-qualified: `econml`); isolated `-k "astra_m1d or astra_m1c or aud10_m1"`: `22/22` PASS (`61.35s`) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`4644f765\|clean\|none`) | `37bdc38b0f30c1785518fd8ad418607eaf442f2bdd3350a8bd4bc7f8fe028956` | Clean spotless freeze worktree verified |
+
+### 8.2 Complete M1d Closure Matrix (`AUD10-M1C-P1-01/02` + All `10/10` Astra #1c Findings)
+
+All adjudicator red-team probes below were independently executed on BOTH `dev` (`D=4`) and `d8_strict` (`D=8`) profiles via read-only `audit_r10_m1d.py` (`50/50` PASS) against `/data1/ken/pcori_dev/r10-freeze @ 4644f765`:
+
+| Finding ID | Scope | Independent M1d Verification (`4644f765`) | Status |
+|---|---|---|---|
+| **`P0-01`** | Formal 4-Component Numeric Boundary | `protocol_r10.md:45` & `dgp_manifest_r10.md:64` explicitly codify (A) Excluded Proper-Subset Surface Class (`R^2_Bayes === 0.0`, Locks 1–6), (B) Explicitly Permitted 4-Component Physical-SI Boundary (`Q_1(C)` incl. `K_mod3` `<= 0.35 < R2_SI` and cross-family additive $\cup$ same-sign bijection, both annihilated by `digit_blind`/`value_randomized`), and (C) population (`N=250k`) vs finite-sample $O(1/n)$ scope; targeted DGP M1d sentinels PASS (`23/24`, sole `F` = `econml` env qualification on retired-lock import). | **CLOSED** |
+| **`P2-03`** | Numeric-Note Comment/Name Sync | Verified `0` stale occurrences across `D`/`T`/`P`/`M`: `_ratio_3lock` removed (`_ratio_6lock` present), `R2_SI >= 0.80` aligned, odd-under-$\sigma_{\text{unit}}/\sigma_{\text{disp}}$ vs even-under-visit-exchange comment synced, `T:10` updated to globally $C^\infty$ 6-Lock wave. | **CLOSED** |
+| **`AUD10-M1C-P1-01`** | Circular `r9_commit_anchored` Deadlock | `_authenticate_baseline_execution_identity` cleanly separates execution HEAD from `oci/` tree (`FROZEN_R9_OCI_TREE_SHA1 = 125cdf52...`, optional pinned `FROZEN_CANDIDATE_FREEZE_COMMIT` at M3 with zero SHA-1 circularity because `C_pin:oci == C_est:oci`). Genuine `4644f765` baselines PASS **`11111`** on BOTH `dev` & `d8_strict` (both standalone M2 dev and simulated M4 sealed calls passing `expected_v35/r9_commit_sha = exp_head`, `expected_frozen_candidate_commit_sha`, `expected_baseline_oci_tree_sha1`). | **CLOSED** |
+| **`AUD10-M1C-P1-02` & `P0-03`** | Mandatory Baseline Config, Tree, Raw Fingerprint & Strict S1 | Fake commit `"deadbeef"*5` -> **`00000`**; wrong `oci_tree_sha1` -> **`00000`**; omitted `estimator_config_sha256` / `oci_tree_sha1` / `overrides` -> raises `ValueError`; V35 cloned into R9 with `ate_err += 1e-10` -> **`00000`** via immutable raw-prediction fingerprint; omitted `baseline_config_provenance` rejected by `verify_clean_frozen_provenance`; strict S1 contract (`ALLOWED_S1_ABSTENTION_REASONS`, `point_estimate_withheld=True`, zero leftover metrics/arrays) verified. | **CLOSED** |
+| **`P1-03`** | Decision / Degeneracy / Strict `bool` | Nonfinite `selected_alpha` -> **`00000`**; `point_estimate_withheld=True` on released -> **`00000`**; string `"false"` `neural_numeric_active` -> **`00000`**; recomputed degeneracy rejects fabricated `slope=inf` / fake degeneracy flags. | **CLOSED** |
+| **`P1-04`** | S2 Flatness & `ctx_coherence_recomputed` | Omitted `selected_alpha` on non-flat S2 -> **`00000`**; failing `ctx_coherence_recomputed = 0.5` with stale `ctx_coherence_ok = True` -> Gate 3 FAIL (`11011`). | **CLOSED** |
+| **`P1-05`** | Manski/Wall Raw-vs-Summary & Masks/CI | `1e-10` Manski raw-vs-summary mismatch -> Gate 4 FAIL; deleted raw `manski_ate_ci_bound` -> Gate 4 FAIL; string `query_structural_supported` -> Gate 4 FAIL; stale `ci_covers=True` on `[80, 90]` -> **`00000`**. | **CLOSED** |
+| **`P1-06`** | Authenticated Prefix Study Digest | Arbitrary distinct 64-hex `prefix_study_input_digest` in standalone `score_records` -> Gate 5 FAIL (`11110`); `exp_prefix_digests_by_key` independently authenticates prefix digest. | **CLOSED** |
+| **`P1-07`** | Exclusive Accounting Conservation | Impossible `execution_n_errors = 999` raises `ValueError`; 1 missing job + `execution_n_errors = 1` conserves `scored + failed + missing == expected` and `attempted <= expected`; `SealedVerificationError.accounting` tested in `test_astra_m1d_p0_03_mandatory_baseline_prov_and_p1_07_exclusive_verification_accounting` (PASS). | **CLOSED** |
+| **`P1-08`** | Mandatory Provenance & Checkpoint Digest | Uniform omission of ANY of `suite`, `seed`, `overrides`, `manifest_sha256`, `study_input_digest`, `oci_tree_sha1`, `checkpoint_config_sha256` raises `ValueError` on BOTH `dev` & `d8_strict`; cross-role manifest & paired `study_input_digest` agreement enforced. | **CLOSED** |
+| **`M1b-03`** | Idempotent Multi-Interruption Recovery | `test_astra_m1d_m1b_03_all_9_two_interruption_pairs_and_completion_verification` PASSED (`9/9` ordered two-interruption boundary pairs through completion and both verification modes); code inspection confirms `pending_head_nonce` adoption and synchronous `mirror_needs_repair` preserve exact 1-to-1 `known_run_nonces` bijection without orphan nonces. | **CLOSED** |
+
+### 8.3 Environment Qualifications (Strict Sandbox Transparency)
+
+All audit scripts and pytest invocations ran strictly read-only inside Standard Sandbox Mode (`BypassSandbox: false`, `PYTHONDONTWRITEBYTECODE=1`, `-p no:cacheprovider`) against Python `3.13.7` + `/tmp/r10_auditor_deps` (which lacks host-mounted `econml` and `torch`):
+- `tests/test_r10_sealed_runner.py` + `tests/test_r10_adjudicator.py`: **`74/75 PASSED`** (`81.98s`). Sole failure: `test_repo_wide_cleanliness_catches_root_untracked` calling `capture_r10_sealed_provenance` -> `_build_r10_estimator` -> `oci/swarm_pipeline/unified_v3.py:31` (`ModuleNotFoundError: No module named 'econml'`).
+- Isolated `-k "astra_m1d or astra_m1c or aud10_m1"`: **`22/22 PASSED`** (`61.35s`).
+- Targeted `tests/test_adversarial_healthcare_r10_dgps.py -k "numeric_notes or reversal or pooled_12draw or manifest or anti_cheating"`: **`23/24 PASSED`** (`262.50s`). Sole failure: step 4 of `test_anti_cheating_blocks_all_r10_law_ids_symbols_metadata_and_preserves_prior_locks` importing `scripts/swarm/run_sealed_eval.py` -> `unified_v3.py:31` (`econml`), AFTER steps 1, 2, 2b (`100%` AST & `117/117` DGP decl coverage), and 3 (`60/60` law IDs + negative snippets) all passed!
+
+### 8.4 Non-Blocking M1d Finding (`0` P0, `0` P1, `1` P2 — Mandatory Closure Before M3 Freeze)
+
+#### `AUD10-M1D-P2-01` (P2 — `@impl-calib-r10`): Producer/Consumer Legacy `v35_base` S2/S3 Mismatch on Collapsed Flat-CATE Draws (`run_r10_dev_sweep.py`)
+- **Location:** `scripts/swarm/run_r10_dev_sweep.py:1584-1590` vs `:2480-2484, 2634-2635, 2910-2923, 3912-3916, 3973`
+- **Defect (Fail-Closed False-Rejection Risk on Unmodified Frozen `v35_base`):**
+  - Unmodified frozen `v35_base` (`UnifiedCausalPipelineV35()` @ `5a8fd576`, `use_feasibility_gates=False` $\implies$ `has_strict_schema=False`) does **not** run Round 9's post-projection flat-CATE collapse (`oci/swarm_pipeline/unified_v3.py:19228` is gated on `if use_feas_gates and alpha_star > 0.0`). Consequently, when `v35_base` selects `selected_alpha > 0.0` (e.g. `0.25`) AND `project_midpoint_preserving_arms` (`unified_v3.py:9917`) hits its flat fallback (`q_ptp == 0.0`) or `[0, 1]` box clamping yields `0 < q_ptp <= 1e-8 * scale`, `v35_base` emits a valid `CausalPrediction` passing full-arg `pred.validate(...)`.
+  - `_evaluate_single_prediction` (`run_r10_dev_sweep.py:1585-1589`) classifies this legacy record via `is_opened_legacy = (selected_alpha > 0.0) and (q_ptp > 1e-8 * scale)` $\implies$ **`state = "S2"`** while persisting `decision["selected_alpha"] = 0.25` and `decision["cate_abstained"] = True` (with `metrics["flat_alpha0_ok"] = True`).
+  - However, M1d's `_baseline_record_valid` (`:3912-3916`, applied to all `base_all.values()` at `:3973`) invokes `_validate_released_metrics_finite` (`:2480-2484, 2634`) and `_check_released_hard_coherence` (`:2910-2923`), which unconditionally reject `state == "S2"` whenever `selected_alpha != 0.0` or `q_ptp != 0.0`.
+- **Live Reproducer (`audit_r10_m1d_out.json`):** Passing a `pred.validate()`-passing `v35_base` prediction (`selected_alpha = 0.25`, `q_ptp = 0.0` or `5e-9 * scale`) through `_evaluate_single_prediction` yields `state = "S2"`, `validate_ok = True`, `flat_alpha0_ok = True`, yet fails `_validate_released_metrics_finite` (`['decision.S2_selected_alpha_not_zero']` / `['decision.S2_selected_alpha_not_zero', 'S2_query_cate_not_exact_flat']`) and `_check_released_hard_coherence` (`False`), flipping `v35_baseline_authenticated = False` and **`00000`** across all 5 gates if even 1 of `120` dev or `240` sealed `v35_base` draws hits this path.
+- **Why P2 (Non-Blocking for M1 Dev Unlock) & Required Pre-M3 Fix:**
+  - Strictly fail-closed (`0` false passes, `0` security/custody/shortcut weakness, `0` DGP/manifest/`oci/` impact); `run_r10_dev_sweep.py` is already scheduled for an M3 freeze edit to pin `FROZEN_CANDIDATE_FREEZE_COMMIT`.
+  - **Clean 1-line fix (recommended before running the M2 archival `v35_base` dev baseline sweep, mandatory before M3 freeze lock):** Align legacy `v35_base` state classification in `_evaluate_single_prediction` (`run_r10_dev_sweep.py:1585-1589`) to `is_opened_legacy = bool(selected_alpha is not None and selected_alpha > 0.0)` (leaving `state == "S2"` strictly for `selected_alpha == 0.0`, where `project_constant_contrast_box_and_moments` guarantees exact `q_ptp == 0.0`, and routing collapsed `selected_alpha > 0` legacy `v35_base` draws to `state = "S3"` with `degenerate_query_cate = True` — zero relaxation of any P0-03 or P1-04 invariant!), plus 1 regression test in `tests/test_r10_adjudicator.py`.
+
+---
+
+## 9. M1e Re-Audit (`r10-freeze @ c144396069f35340ef7883e7d93d0a506a6115e0`, 2026-12-28)
+
+- **Audited M1e Freeze Candidate Commit (`M1E_PINNED_SHA`):** `c144396069f35340ef7883e7d93d0a506a6115e0` (strict descendant of `4644f765` / `f145e5bb` / `9c331f9a`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = c84f9a33183d758f8b6fd9cb657574a96cf04ffd463217423a8c4d3015b8a84e`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/` Immutability & Sealed Lock:** `git diff 5a8fd576..c1443960 -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse c1443960:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`), `V35_BASE` default intact, `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...`) unchanged with `10/10` retired sealed suites locked, `.r10_sealed_one_shot_claims/` absent, **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1e Re-Audit Verdict:** **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `0` P2**
+  - **External Astra Audit #1d Findings (`astra_audit_01d_m1.md`):** **ALL `9/9` CLOSED** (`2` P0: `P0-01`, `P0-03`; `7` P1: `P1-03..08`, `M1b-03`).
+  - **Prior Internal Audit Findings (`AUD10-M1-P1-01..04`, `AUD10-M1-P2-01..04`, `AUD10-M1C-P1-01/02`, `AUD10-M1D-P2-01`):** **ALL `11/11` CLOSED.**
+  - **Unlock Scope:** Cleared for **`[APPROVED: R10_M1_LOCK]`** & **`[APPROVED: R10_DEV_UNLOCK]`** upon concurrence from `honesty-r10` & External Astra M1e Re-Audit #1e alongside `theorist-r10` (`#1323`). **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 9.1 Programmatically Verified M1e 64-Hex SHA-256 Registry (`r10-freeze @ c1443960`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `75f38873ddc0689fdea98229f6f9e6d9189dc02f27cea6c63d12b44ca9d604d7` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py:92-94` pin (4-line docstring sync ONLY; runtime math & manifests bit-identical to M1c/M1d) |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Matches `dgp_manifest_r10.md` (`31/31` `oci/swarm_pipeline` AST `0` violations) |
+| `docs/swarm/round10/protocol_r10.md` | `133e76bd973c71fcf41cc62101397a39b94f549ab93bf52020695cfa7e088100` | Matches `dgp_manifest_r10.md` (`§4.8 #1..#7` exact multi-role $\sigma$-algebra contract) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `d58e67b78c0170f6cc9d07b227717bcf695ef1a2d0ac7f687a191d3bbfc65f96` | All `12/12` pin checks PASS (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `4131435fba274deec119c0db09cdfffd664e0110ceb772e450ee92831ff468ee` | `FROZEN_CANDIDATE_FREEZE_COMMIT = PENDING_M3_FREEZE_COMMIT`; `40/40` M1e red-team probes & `AUD10-M1D-P2-01` PASS |
+| `scripts/swarm/run_r10_sealed_eval.py` | `81cd7f96e472af5132e0c96d35520cc8c76c1fe8bd856a7160310b32b9c808ac` | Pins `75f38873...`, `8d3e77eb...`, `125cdf52...`, `PENDING_M3_FREEZE_COMMIT`; `18/18` `M1b-03` 2-phase crash recoveries PASS |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `2e25ccc215b58e76b407ec5d297bdc306d391b8aeec1a502245cebf2154530f6` | Targeted `-k "numeric_notes or reversal or pooled_12draw or manifest"`: **`23/23` PASS** (`276.59s`, incl. `F_raw` & multi-role $\tilde\tau_4$/$\tau_2$ sentinels!) |
+| `tests/test_r10_adjudicator.py` | `0bc83722821b6dd8d35f1ada73d5982c1f449aef90514b9771632ac7b40ba02c` | `100%` PASS |
+| `tests/test_r10_sealed_runner.py` | `4f328d88f5ee3d44d10f46dea6b0a0db27bcf151dca99b707d39905d57cc13a1` | Combined runner + adjudicator: **`80/81` PASS** in sandbox (`227.46s`; sole failure = `test_repo_wide_cleanliness_catches_root_untracked` `econml` env qualification); isolated `-k "astra_m1e"`: **`6/6` PASS** (`89.30s`) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c/M1d; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c/M1d; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`c1443960\|clean\|none`) | `c84f9a33183d758f8b6fd9cb657574a96cf04ffd463217423a8c4d3015b8a84e` | Clean spotless freeze worktree verified |
+
+### 9.2 Complete M1e Closure Matrix (`9/9` Astra #1d Findings + `AUD10-M1D-P2-01`)
+
+All Track 2 hostile red-team probes below were independently live-executed on BOTH `dev` (`D=4`) and `d8_strict` (`D=8`) profiles via read-only `audit_r10_m1e.py` (**`40/40` PASS**) against `/data1/ken/pcori_dev/r10-freeze @ c1443960`:
+
+| Finding ID | Independent M1e Verification (`c1443960`) | Status |
+|---|---|---|
+| **`P0-01` (§4.8 #1..#7)** | Verified `0` `"lossless bijection"` claims across `D`/`P`/`M`; exact multi-role fixed-point invariant $\sigma$-algebras $\mathcal{F}_1..\mathcal{F}_6$, many-to-one recoverability on opposite-unit rows, $Q_1(C)$ base-10 leading-significand truncation, $O_p(1/n)$ vs $O_p(n^{-1/2})$ sampling scale, scalar `digit_blind` constant-`0.0` collapse vs Lock-3 `tf_width_raw`, and `F_raw` classification (`<= 0.20 < R2_SI`) & symmetry/runtime-control annihilations all verified in `23/23` passing DGP tests (`276.59s`). | **CLOSED** |
+| **`P0-03`** | Canonical float64 `_baselines_numerically_distinct` blocks JSON `14.0 -> 14` (`00000`) & released `abstention_reason=""` (`00000`); `_git_is_commit_object` & `verify_clean_frozen_provenance` reject raw Git tree SHA `125cdf52...` as `commit_sha`/`git_head` (`00000` / `False`) and reject mismatched `oci_tree_sha1` (`False`); canonical oracle authority rejects baseline `ate_pop` substitution (`00000`); `_ALL_DETERMINISTIC_JOB_KEYS` covers all new provenance fields; genuine `c1443960` passes `11111` on BOTH `dev` & `d8_strict`. | **CLOSED** |
+| **`P1-03`** | `oracle.eif_se_n = +inf` and `"Infinity"` fail `00000`; omitted `binary_slope0` on non-degenerate binary release fails `00000`; query dispersion (`q_ptp`, `q_mu0_ptp`, `q_mu1_ptp`) & `query_ate_coherent` reconciled. | **CLOSED** |
+| **`P1-04` + `AUD10-M1D-P2-01`** | Strict S2 `cate != ate` (`00000`), S2 `ctx_cate_ptp = 0.05` (Gate 3 FAIL), S3 `ctx_cate_ptp = 0.0` (Gate 3 FAIL), non-empty `validation.state_issues` (Gate 3 FAIL) all blocked. Live repro of `AUD10-M1D-P2-01`: `pred.validate()`-passing legacy `v35_base` (`selected_alpha=0.25`, `q_ptp=0.0`) now emits `state="S3"`, `cate_abstained=False`, `degenerate_query_cate=True`, `bad_fin=[]`, `coh_ok=True`! | **CLOSED** |
+| **`P1-05`** | Simultaneous `n_q=2` + shortened masks on wall law fails Gate 4; `manski_ci_eval.present=False` while raw `manski_ate_ci_bound` exists fails Gate 4; all 12 `wall_eval` numerical fields & 4 boolean subflags validated & reconciled. | **CLOSED** |
+| **`P1-06`** | Caller-supplied `expected_prefix_study_digests` disagreeing with canonical law raises `ValueError`; tampered `capture_shift_batch_indep.max_pred_diff=1e-9` fails Gate 5; `prefix_study_input_digest` bound into `_compute_checkpoint_config_sha256` across dev & sealed production/loading/rescore. | **CLOSED** |
+| **`P1-07`** | Subgroup (`n_factual_*`, `n_ablation_*`) and total counts derived from one exclusive per-job partition with `n_unallocated_execution_errors`; untrusted `run_meta.n_errors`/`n_jobs_expected` excluded from authoritative accounting; non-dict JSON root rejected with `ValueError` (zero `AttributeError`). | **CLOSED** |
+| **`P1-08`** | Candidate wrong `oci_tree_sha1` rejected (`00000`/`ValueError`); `jobs_sha256_manifest.json`, complete `jobs` metadata map, and matching `run_meta.jobs_manifest_sha256` strictly required in score-only directories; candidate `estimator_config_sha256` & manifest authority verified. | **CLOSED** |
+| **`M1b-03`** | 2-phase crash-safe recovery (Phase 1 durable tail progress reconciliation across `head -> claim -> mirror` at existing nonce history; Phase 2 nonce turnover ONLY after synchronized progress) verified across ALL `18/18` (`16` combined `{progress} x {turnover}` + `2` mid-Phase-1 crash) sequences through completion & both `verify_sealed_run` modes in `-k "astra_m1e"` (`6/6` PASS). | **CLOSED** |
+
+---
+
+## 10. M1f Re-Audit (`r10-freeze @ bc77a5a981535d0556af2f59b59a909ffb65bec1`, 2026-12-28)
+
+- **Audited M1f Freeze Candidate Commit (`M1F_PINNED_SHA`):** `bc77a5a981535d0556af2f59b59a909ffb65bec1` (strict descendant of `c1443960` / `4644f765` / `f145e5bb` / `9c331f9a`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 6da7862de926dd308f2b484425437a5173529451d9e786d3d63468e7b6ee7dbd`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/` Immutability & Sealed Lock:** `git diff 5a8fd576..bc77a5a9 -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse bc77a5a9:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`), `V35_BASE` default intact, `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...`) unchanged with `10/10` retired sealed suites locked, `.r10_sealed_one_shot_claims/` absent, **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1f Re-Audit Verdict:** **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `0` P2**
+  - **External Astra Audit #1e Blockers (`astra_audit_01e_m1.md`):** **ALL `3/3` M1 BLOCKERS CLOSED** (`P0-01` strict-inclusion $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ + $A_{\text{same}}$ + $W_1..W_3$ + Class 1..5; `P0-03`/`P1-03` canonical structural-wall EIF availability across all `24/24` real wall draws + 30-law 120-draw real-law no-fit integration; `AUD10-M1E-P1-01` two-phase recoverable staged worker publication across all 10 child-process boundaries + orphan `.npz` refusal).
+  - **External Astra Audit #1e Secondary Pre-M3 P2s (`§10.2`):** **ALL `4/4` CLOSED** (`AUD10-M1E-P2-01..04`).
+  - **Unlock Scope:** Cleared for **`[APPROVED: R10_M1_LOCK]`** & **`[APPROVED: R10_DEV_UNLOCK]`** upon concurrence from `honesty-r10` & External Astra M1f Re-Audit #1f alongside `theorist-r10` (`#1336`). **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 10.1 Programmatically Verified M1f 64-Hex SHA-256 Registry (`r10-freeze @ bc77a5a9`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32` | Matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py:92-94` pin; docstring-stripped executable AST (`cb988dc0...`) bit-identical across `4644f765 == c1443960 == bc77a5a9` |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Matches `dgp_manifest_r10.md` (`31/31` `oci/swarm_pipeline` AST `0` violations) |
+| `docs/swarm/round10/protocol_r10.md` | `42ff8f5bc3038b306e980e1bfb34a28ffa1f831cd1eacc9b66e48e26e39e0fbc` | Matches `dgp_manifest_r10.md` (`§4.6` exact 5-involution $\mathcal{I}(\tau)$ vs $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ + $A_{\text{same}}$) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `3cde5be3a806e25c6fcdd970adb9efc1710be8bd018266d8acc300cd0ed93649` | All pins synced (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `8c06f814eecde6b5b109f98e018eb592b54c1aae01134148d6a024bced6fed47` | Canonical wall EIF availability + `AUD10-M1E-P2-01/03/04` + `PENDING_M3_FREEZE_COMMIT` active |
+| `scripts/swarm/run_r10_sealed_eval.py` | `18dfb2c7fb0b603fc6e73addbf5d7543f43f619c59547ddcae81afc69359f3de` | Pins `5f430c3e...`, `8d3e77eb...`, `125cdf52...`, `PENDING_M3_FREEZE_COMMIT`; staged worker publication + `AUD10-M1E-P2-02` |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `d5020a7247a1c86e110b574ae7f07884619a0cbff7b1c0d6584f22144fdb02c5` | Targeted `-k "numeric_notes or reversal or pooled_12draw or manifest"`: **`23/23` PASS** (`253.62s`, incl. $W_1..W_3$ witnesses, $A_{\text{same}}$, Class 1..5!) |
+| `tests/test_r10_adjudicator.py` | `7b0b22caedbc4b143f485b6f1716a750372baa557f059310629234d70d73f8da` | `100%` PASS (incl. 30-law 120-draw real-law no-fit wall EIF integration & `P2-01/03/04`!) |
+| `tests/test_r10_sealed_runner.py` | `3728aac37a9d3f25aa2b6ab1538754efed1f3ebf5014d1a38dab5eeb46c94f3f` | Combined runner + adjudicator: **`84/85` PASS** in sandbox (`83/85` in bare uv Python + `1/1` `test_astra_m1f_p1_01` child-process publication test PASS via `/tmp/r10_auditor_venv` in `86.67s`; sole sandbox failure = `test_repo_wide_cleanliness_catches_root_untracked` `econml` env qualification) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c/M1d/M1e; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c/M1d/M1e; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`bc77a5a9\|clean\|none`) | `6da7862de926dd308f2b484425437a5173529451d9e786d3d63468e7b6ee7dbd` | Clean spotless freeze worktree verified |
+
+### 10.2 Complete M1f Closure Matrix (`3/3` Astra #1e Blockers + `4/4` Secondary Pre-M3 P2s)
+
+| Finding ID | Independent M1f Verification (`bc77a5a9`) | Status |
+|---|---|---|
+| **`P0-01` (§4.6 & `L228`)** | Verified `9/9` wording checks (`0` `"lossless bijection"`, $\mathcal{G}_m \subsetneq \mathcal{I}(\tau)$ strict inclusion, $W_1..W_3$ witnesses, $A_{\text{same}}$ conditional neutral-subspace theorem across `P:45`, `M:64`, `D:2319-2339`); docstring-stripped executable AST bit-identical across `4644f765 == c1443960 == bc77a5a9`; targeted DGP pytest **`23/23` PASS** (`253.62s`). | **CLOSED** |
+| **`P0-03` + `P1-03`** | Independently verified `_canonicalize_oracle_eif_se` across ALL **`24/24`** real structural-wall draws (`8/8` `adv_r10_dev` + `16/16` `adv_r10_sealed`, boolean-only for sealed!) -> `(None, False)` and ALL `112/112` structurally identified `adv_r10_dev` draws -> positive finite `(val, True)`; `8/8` hostile EIF inputs (`+inf` on ident, `-inf`/`NaN`/`0.0`/`"Infinity"` on wall, `-0.1`/`True`/`None` on ident) raise `ValueError`; spoofing `structurally_identified=False` + `eif_se_n=None` on F4 fails **`00000`** on BOTH `dev` & `d8_strict`; full 30-law 120-draw real-law no-fit integration test PASSES in `tests/test_r10_adjudicator.py`. | **CLOSED** |
+| **`AUD10-M1E-P1-01`** | Executed `test_astra_m1f_p1_01_worker_publication_boundaries_child_process_recovery_and_orphan_refusal` LIVE via `/tmp/r10_auditor_venv` (`86.67s`, **`1/1` PASS**): ALL `10/10` child-process `os._exit(137)` worker-publication boundaries (ordinary + capture-shift prefix) + direct job-without-commitment + fail-closed bare orphan `.npz` refusal + tampered bundle & leftover staging dir rejection verified through full 3-variant archive completion & BOTH verifier modes; all `52/52` `M1b-03` recovery checks retained. | **CLOSED** |
+| **`AUD10-M1E-P2-01..04`** | Independently verified: `P2-01` exact `cate == ate` rejects 1-ULP (`math.nextafter`) S2 shift with **`00000`** on BOTH `dev` & `d8_strict`; `P2-02` structural-only `verify_sealed_run(recompute_scorecard=False)` rebuilds & checks prefix `checkpoint_config_sha256` (PASS); `P2-03` missing `run_meta.json` in completed score-only dir raises `ValueError` (PASS); `P2-04` explicit conflicting `manifest_sha256` raises `ValueError` & Gate 6 requires both `estimator_config_sha256` and `oci_tree_sha1` binding for promotion (PASS). | **CLOSED** |
+
+
+
