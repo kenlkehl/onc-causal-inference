@@ -67,6 +67,10 @@ def _mock_clean_provenance() -> dict[str, Any]:
         "worktree_content_sha256": wt,
         "frozen_estimator_commit": _MOCK_FROZEN_COMMIT,
         "estimator_tree_matches_frozen": True,
+        "baseline_config_provenance": {
+            "v35_base_default_config_sha256": mod.FROZEN_V35_DEFAULT_CONFIG_SHA256,
+            "round9_unified_default_config_sha256": mod.FROZEN_R9_DEFAULT_CONFIG_SHA256,
+        },
         "clinical_encoder_provenance": {
             "model_path": "/mock/tinyoncbert_6l_384d",
             "weights_sha256": _MOCK_ENC_W,
@@ -1813,3 +1817,258 @@ def test_aud10_m1_p2_02_and_p2_03_ledger_head_commitments_tok_prov_and_claim_fla
     assert rep_nc["n_jobs_validated"] == len(exp_keys_nc)
     assert rep_nc["n_jobs_oracle_rescored"] == 0
     assert rep_nc["n_jobs_scored"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 11. External Astra M1b Re-Audit #1b Regressions (P0-03, P1-06, P1-07, M1b-03, P2 #3)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_m1c_m1b_03_crash_safe_nonce_turnover_and_p2_03_ledger_head_hardening(
+    tmp_path: Path,
+) -> None:
+    """M1b-03 & P2 #3: Recover cleanly across EVERY durable write boundary during resume,
+    and reject extra fields or claim-predating timestamps in ledger_head.json on BOTH resume & verification!"""
+    prov = _mock_clean_provenance()
+
+    # (1) M1b-03 Boundary 1 (Astra's exact repro): interrupt IMMEDIATELY AFTER writing new ledger_head
+    # and BEFORE replacing claim_path -> second resume MUST succeed cleanly without nonce-mismatch deadlock!
+    run_b1 = tmp_path / "run_b1"
+    reg_b1 = tmp_path / "reg_b1"
+    h1 = mod._acquire_one_shot_execution_claim(run_b1, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_b1)
+    n1 = h1.run_nonce
+    mod._mark_one_shot_claim_interrupted(h1, reason="crash_before_resume")
+    h1.release()
+
+    # Simulate aborted resume that wrote new ledger_head with n_aborted, then crashed before replacing claim_path!
+    claim_p, _ = mod._suite_claim_paths(reg_b1)
+    _, head_p = mod._suite_ledger_paths(reg_b1)
+    head_doc = json.loads(head_p.read_text(encoding="utf-8"))
+    aborted_nonce = "d" * 32
+    head_doc["run_nonce"] = aborted_nonce
+    head_doc["known_run_nonces"] = [n1, aborted_nonce]
+    head_doc["updated_utc"] = mod._utc_now_iso()
+    head_p.write_text(json.dumps(head_doc, indent=2, sort_keys=True), encoding="utf-8")
+
+    # Second resume MUST recover cleanly, preserving aborted_nonce in known_run_nonces and appending n3!
+    h2 = mod._acquire_one_shot_execution_claim(run_b1, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_b1)
+    try:
+        assert len(h2.known_run_nonces) == 3
+        assert h2.known_run_nonces[0] == n1
+        assert h2.known_run_nonces[1] == aborted_nonce
+        assert h2.known_run_nonces[2] == h2.run_nonce
+        claim_after = json.loads(claim_p.read_text(encoding="utf-8"))
+        assert claim_after["known_run_nonces"] == h2.known_run_nonces
+        assert claim_after["recovery_history"][-1]["aborted_turnover_nonce"] == aborted_nonce
+    finally:
+        h2.release()
+
+    # (2) M1b-03 Boundary 2: crash right AFTER claim_path & ledger_head replaced, BEFORE mirror_path replaced!
+    run_b2 = tmp_path / "run_b2"
+    reg_b2 = tmp_path / "reg_b2"
+    hb2 = mod._acquire_one_shot_execution_claim(run_b2, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_b2)
+    nb1 = hb2.run_nonce
+    mod._mark_one_shot_claim_interrupted(hb2, reason="crash_1")
+    hb2.release()
+    mirror_p2 = run_b2 / mod.ONE_SHOT_CLAIM_FILENAME
+    mirror_before = mirror_p2.read_text(encoding="utf-8")
+    hb2_res = mod._acquire_one_shot_execution_claim(run_b2, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_b2)
+    nb2 = hb2_res.run_nonce
+    mod._mark_one_shot_claim_interrupted(hb2_res, reason="crash_before_mirror")
+    hb2_res.release()
+    # Revert mirror to pre-turnover snapshot to simulate crash between claim write and mirror write
+    mirror_p2.write_text(mirror_before, encoding="utf-8")
+    hb2_ok = mod._acquire_one_shot_execution_claim(run_b2, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_b2)
+    try:
+        assert hb2_ok.known_run_nonces[:2] == [nb1, nb2]
+        assert len(hb2_ok.known_run_nonces) == 3
+    finally:
+        hb2_ok.release()
+
+    # (3) Fail closed on unknown state: >1 nonce jump OR unrelated nonce in ledger_head!
+    run_bad = tmp_path / "run_bad_jump"
+    reg_bad = tmp_path / "reg_bad_jump"
+    hbad = mod._acquire_one_shot_execution_claim(run_bad, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_bad)
+    nbad1 = hbad.run_nonce
+    mod._mark_one_shot_claim_interrupted(hbad, reason="crash")
+    hbad.release()
+    _, head_bad_p = mod._suite_ledger_paths(reg_bad)
+    hd_bad = json.loads(head_bad_p.read_text(encoding="utf-8"))
+    hd_bad["known_run_nonces"] = [nbad1, "e" * 32, "f" * 32]
+    hd_bad["run_nonce"] = "f" * 32
+    head_bad_p.write_text(json.dumps(hd_bad), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="disagrees with claim"):
+        mod._acquire_one_shot_execution_claim(run_bad, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_bad)
+
+    # (4) P2 #3: Extra unknown field in ledger_head.json rejected on BOTH completed verification AND resume!
+    run_ex = tmp_path / "run_extra_lh"
+    reg_ex = tmp_path / "reg_extra_lh"
+    exp_k_ex, comm_sha_ex, reg_out_ex, _ = _populate_mock_sealed_run(run_ex, claim_reg=reg_ex)
+    _, head_ex_p = mod._suite_ledger_paths(reg_out_ex)
+    hd_ex = json.loads(head_ex_p.read_text(encoding="utf-8"))
+    hd_ex["unexpected_field"] = "tamper"
+    head_ex_p.write_text(json.dumps(hd_ex), encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected extra field"):
+        mod.verify_sealed_run(run_ex, **_verify_mock_kw(comm_sha=comm_sha_ex, exp_keys=exp_k_ex, reg_dir=reg_out_ex))
+
+    # (5) P2 #3: Extra field AND syntactically valid timestamp predating claim.claimed_utc rejected on RESUME!
+    for tamper_kind, err_pat in (
+        ("extra_field", "unexpected extra field"),
+        ("predates_claim", "precedes claim.claimed_utc"),
+    ):
+        run_r = tmp_path / f"run_res_{tamper_kind}"
+        reg_r = tmp_path / f"reg_res_{tamper_kind}"
+        hr = mod._acquire_one_shot_execution_claim(run_r, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_r)
+        mod._mark_one_shot_claim_interrupted(hr, reason="crash")
+        hr.release()
+        _, hp = mod._suite_ledger_paths(reg_r)
+        hd = json.loads(hp.read_text(encoding="utf-8"))
+        if tamper_kind == "extra_field":
+            hd["rogue_key"] = 123
+        else:
+            hd["updated_utc"] = "1999-01-01T00:00:00.000000+00:00"
+        hp.write_text(json.dumps(hd), encoding="utf-8")
+        with pytest.raises(RuntimeError, match=err_pat):
+            mod._acquire_one_shot_execution_claim(run_r, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_r)
+
+
+def test_astra_m1c_p1_06_structural_prefix_verification_and_p1_07_exception_accounting(
+    tmp_path: Path,
+) -> None:
+    """P1-06 & P1-07: Structural mode verifies capture-shift prefix .npz files, and verify errors emit accounting!"""
+    # (1) P1-07: Verification exception carries structured accounting via SealedVerificationError (subclass of ValueError)
+    run_err = tmp_path / "run_err_acct"
+    reg_err = tmp_path / "reg_err_acct"
+    exp_keys_e, comm_sha_e, reg_out_e, _ = _populate_mock_sealed_run(run_err, claim_reg=reg_err)
+    meta_p = run_err / "run_meta.json"
+    meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+    meta_obj["n_errors"] = 2
+    meta_p.write_text(json.dumps(meta_obj, indent=2, sort_keys=True), encoding="utf-8")
+    out_rep_p = tmp_path / "fail_report.json"
+    with pytest.raises(mod.SealedVerificationError) as exc_info:
+        mod.verify_sealed_run(
+            run_err,
+            **_verify_mock_kw(comm_sha=comm_sha_e, exp_keys=exp_keys_e, reg_dir=reg_out_e),
+            report_out=out_rep_p,
+        )
+    assert isinstance(exc_info.value, ValueError)
+    acct = exc_info.value.accounting
+    assert acct["verification_failed"] is True
+    assert acct["n_errors"] == 2
+    assert acct["n_jobs_failed"] >= 2
+    assert acct["n_jobs_expected"] == len(exp_keys_e)
+    assert out_rep_p.is_file()
+    disk_fail = json.loads(out_rep_p.read_text(encoding="utf-8"))
+    assert disk_fail["n_errors"] == 2 and disk_fail["verification_failed"] is True
+
+    # (2) P1-06: Structural mode (recompute_scorecard=False) verifies capture-shift prefix .npz files!
+    run_cs = tmp_path / "run_cap_shift_struct"
+    reg_cs = tmp_path / "reg_cap_shift_struct"
+    exp_keys_cs, comm_sha_cs, reg_out_cs, _ = _populate_mock_sealed_run(run_cs, claim_reg=reg_cs)
+    # Pick a RELEASED (non-abstained) round10_unified factual job from the mock archive
+    r10_key = None
+    for ck in sorted(exp_keys_cs):
+        if ck[0] == "round10_unified" and ck[3] == "factual":
+            jp_cand = run_cs / "jobs" / "round10_unified" / f"{ck[1]}__d{ck[2]}__{ck[3]}.json"
+            if json.loads(jp_cand.read_text(encoding="utf-8")).get("decision", {}).get("abstained") is False:
+                r10_key = ck
+                break
+    assert r10_key is not None
+    _, lid_cs, di_cs, ck_cs = r10_key
+    job_p = run_cs / "jobs" / "round10_unified" / f"{lid_cs}__d{di_cs}__{ck_cs}.json"
+    job_doc = json.loads(job_p.read_text(encoding="utf-8"))
+    comm_p = run_cs / "commitments" / f"round10_unified__{lid_cs}__d{di_cs}__{ck_cs}.json"
+    comm_doc = json.loads(comm_p.read_text(encoding="utf-8"))
+    full_npz_p = run_cs / "predictions" / str(comm_doc["npz_file"])
+    pred_full, _, _ = mod.load_r10_prediction_npz(full_npz_p)
+
+    # Create a matching valid 2-row prefix prediction NPZ (full n_q=4 -> k_prefix=2)
+    k_pref = max(1, int(comm_doc["n_q"]) // 2)
+    st_full = str(job_doc.get("validation", {}).get("state") or "S3")
+    extra_pref = _mock_strict_extra(state=st_full, n_q=k_pref, outcome_type=str(job_doc["outcome_type"]))
+    extra_pref["capture_state_shift"]["unseen_modality_capture_query_mask"] = list(
+        pred_full.extra["capture_state_shift"]["unseen_modality_capture_query_mask"][:k_pref]
+    )
+    extra_pref["unseen_modality_capture_query_mask"] = list(
+        pred_full.extra["capture_state_shift"]["unseen_modality_capture_query_mask"][:k_pref]
+    )
+    pred_pref = CausalPrediction(
+        ate=float(pred_full.ate),
+        ate_se=float(pred_full.ate_se),
+        ate_ci_low=float(pred_full.ate_ci_low),
+        ate_ci_high=float(pred_full.ate_ci_high),
+        cate=np.asarray(pred_full.cate[:k_pref], dtype=np.float64),
+        mu0=np.asarray(pred_full.mu0[:k_pref], dtype=np.float64),
+        mu1=np.asarray(pred_full.mu1[:k_pref], dtype=np.float64),
+        propensity_q=(
+            np.asarray(pred_full.propensity_q[:k_pref], dtype=np.float64)
+            if pred_full.propensity_q is not None
+            else None
+        ),
+        extra=extra_pref,
+    )
+    pref_dir = run_cs / "batch_indep_predictions"
+    pref_dig = "7" * 64
+    pref_art = mod.save_r10_prediction_npz(
+        pred_pref,
+        pref_dir,
+        suite=mod.SUITE_NAME,
+        variant="round10_unified",
+        law_id=lid_cs,
+        draw_idx=di_cs,
+        control_kind="capture_shift_prefix",
+        study_id=str(comm_doc["study_id"]),
+        seed=mod.EXPECTED_SEED,
+        study_input_digest=pref_dig,
+        require_v3_strict=True,
+    )
+    # Attach capture_shift_batch_indep to job JSON & verify structural check directly AND via verify_sealed_run!
+    bi_ok = dev_adj._evaluate_capture_shift_batch_independence(
+        pred_full,
+        pred_pref,
+        k_prefix=k_pref,
+        full_study_input_digest=str(comm_doc["study_input_digest"]),
+        prefix_study_input_digest=pref_dig,
+    )
+    bi_ok["prefix_artifact"] = pref_art
+    job_doc["oracle"]["has_unseen_capture_shift"] = True
+    job_doc["capture_shift_batch_indep"] = bi_ok
+    job_p.write_text(json.dumps(job_doc, indent=2, sort_keys=True), encoding="utf-8")
+
+    # Remove claim receipt so we exercise verify_sealed_run(recompute_scorecard=False) directly on the updated job!
+    (run_cs / mod.ONE_SHOT_CLAIM_FILENAME).unlink()
+    rep_struct_ok = mod.verify_sealed_run(
+        run_cs,
+        **_verify_mock_kw(comm_sha=comm_sha_cs, exp_keys=exp_keys_cs, reg_dir=reg_out_cs),
+    )
+    assert rep_struct_ok["structural_integrity_verified"] is True
+
+    # Altered prefix NPZ fails verify_sealed_run(recompute_scorecard=False) immediately!
+    pref_npz_path = pref_dir / str(pref_art["npz_file"])
+    orig_bytes = pref_npz_path.read_bytes()
+    pref_npz_path.write_bytes(orig_bytes + b"X")
+    with pytest.raises(mod.SealedVerificationError, match="SHA-256 tamper"):
+        mod.verify_sealed_run(
+            run_cs,
+            **_verify_mock_kw(comm_sha=comm_sha_cs, exp_keys=exp_keys_cs, reg_dir=reg_out_cs),
+        )
+
+    # Missing prefix NPZ fails verify_sealed_run(recompute_scorecard=False) immediately!
+    pref_npz_path.unlink()
+    with pytest.raises(mod.SealedVerificationError, match="Missing capture-shift prefix NPZ"):
+        mod.verify_sealed_run(
+            run_cs,
+            **_verify_mock_kw(comm_sha=comm_sha_cs, exp_keys=exp_keys_cs, reg_dir=reg_out_cs),
+        )
+
+    # (3) P0-03: Baseline config provenance mismatch fails verify_clean_frozen_provenance!
+    bad_prov = _mock_clean_provenance()
+    bad_prov["baseline_config_provenance"]["round9_unified_default_config_sha256"] = "0" * 64
+    ok_bp, msg_bp = mod.verify_clean_frozen_provenance(
+        bad_prov,
+        expected_git_head=_MOCK_HEAD,
+        expected_manifest_sha256=_MOCK_MANIFEST,
+        expected_generator_sha256=_MOCK_GENERATOR,
+        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+    )
+    assert ok_bp is False and "round9_unified_default_config_sha256" in msg_bp
