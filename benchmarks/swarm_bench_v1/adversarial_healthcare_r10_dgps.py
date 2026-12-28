@@ -2328,8 +2328,13 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
             reconstruction) AND ALL pure-equality surface interactions `(label_r - label_e) * eq_dot_pos * eq_first_digit`
             (`sigma_disp`: `D_e <-> D_r` at fixed `(U_e, U_r)`),
         (5) single-visit canonical-SI oracle (`C_r` alone OR `C_e` alone),
-        (6) neutral same-unit baseline (`U_e == U_r`);
-      - High canonical-SI learnability (`R2_SI >= 0.85`) AND strong noisy learnability;
+        (6) neutral same-unit baseline (`U_e == U_r`).
+        (Formal 4-component numeric information boundary: every proper subset omitting any of
+        `{digits M, decimal placement B, SI unit direction U_r - U_e, directed cross-visit pairing}`
+        has exact algebraic Bayes R^2 === 0.0, whereas 4-component coarse/full SI proxies such as
+        cyclic mod-3 first-digit transitions or additive-union-same-sign combinations are explicitly
+        permitted and completely annihilated by runtime `digit_blind` and `value_randomized` controls.)
+      - High canonical-SI learnability (`R2_SI >= 0.80`) AND strong noisy learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """
     v1e = np.maximum(canon_vals[:, 0], 1e-9)
@@ -2342,7 +2347,7 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
     gamma, scale, c_star, bump_alpha = _STEEP_WAVE_CFG[law.split]
     bounds = _NUMERIC_DISP_BOUNDS[law.split]
 
-    def _ratio_7lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
+    def _ratio_6lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
         lo_b, hi_b, _ = bounds[role_idx]
         half_span = math.log10(hi_b / lo_b)
         z = np.log10(vr / ve)
@@ -2363,14 +2368,14 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
         neg = +_p0(z + 2.0) - _p0(z + 3.0) + _p0(z + 4.0)
         return scale * (pos + neg)
 
-    r1 = _ratio_7lock(v1e, v1r, 0)
-    r2 = _ratio_7lock(v2e, v2r, 1)
-    r3 = _ratio_7lock(v3e, v3r, 2)
+    r1 = _ratio_6lock(v1e, v1r, 0)
+    r2 = _ratio_6lock(v2e, v2r, 1)
+    r3 = _ratio_6lock(v3e, v3r, 2)
     sgn = 1.0 if law.split == "dev" else -1.0
 
     if law.family_id == "f3_numeric_notes_bin":
         # Constructively aligned propensity & steep per-arm cliffs -> strong confounding bias, exact analytic ATE,
-        # high R2_SI >= 0.90, AND strong noisy n=1024 binary learnability!
+        # high canonical-SI learnability (R2_SI >= 0.80), AND strong noisy n=1024 binary learnability!
         s_e = sgn * (1.25 * r1 + 1.15 * r2 + 0.65 * r3)
         e = 0.14 + 0.72 * expit(s_e)
         p0 = np.clip((0.44 if law.split == "dev" else 0.56) + sgn * 0.42 * np.tanh(2.8 * r1 + 0.35 * r3), 0.02, 0.98)
@@ -2806,7 +2811,8 @@ def _reference(law: R10Law) -> _Reference:
             m0_hi = float(np.mean((1.0 - e) * eh0 + e * H))
             manski = (m1_lo - m0_hi, m1_hi - m0_lo)
         ref = _summarize_arrays(law.n_ctx, mass, e, a0, a1, None, manski, None, mc_n=n_ref)
-        # Exact antisymmetry under i.i.d. exchangeable early <-> recent draws yields exact analytic ATE!
+        # Exact centered odd-response symmetry under hidden-variable involutions (sigma_unit or sigma_disp, while
+        # r_j(-z) === +r_j(z) is even under whole-visit exchange) yields exact analytic population ATE!
         if law.family_id == "f3_numeric_notes_bin":
             exact_ate = 0.12 if law.split == "dev" else -0.12
             return _Reference(

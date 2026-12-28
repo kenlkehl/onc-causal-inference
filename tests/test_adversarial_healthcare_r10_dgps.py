@@ -7,7 +7,8 @@ sealed suite — tests ONLY generator math, exact observable-chart round-trip, o
 (isolated, per-word, AND all 10 fillers in both orders, incl. 3-state c5), ALL R1..R9+Power
 assertion & code disjointness, cross-sentence rendered 4-grams (incl. 3-note copy-forward
 boilerplate), TinyOncBERT CTX->Q transfer, ALL 6 numeric-note laws (0.0 ULP scalar==vector
-parity, globally C^1 antisymmetric steep clinical cliff wave, 100% neural_numeric parsing,
+parity, globally C^infinity 6-Lock odd-cubic canonical-SI fold-change wave (even under whole-visit
+exchange, exact algebraic odd under Locks 1-5), 100% neural_numeric parsing & canonical equality,
 split-agnostic ``apply_r10_numeric_control`` >= 25% arm RMSE & PEHE degradation across
 bin/cont/rmst, complete 58-family 3-tier battery, and all fitted shortcut controls), ALL 6
 F4 orthogonal zero-marginal cross-modal RIC laws (bin/cont/rmst), ALL F5 traps / controls /
@@ -1249,13 +1250,67 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
             0.0,
         )
         signed_ld_p = bu_sign * np.sign(ldr_p - lde_p)
+        # M1d P0-01 4-Component Permitted Information Boundary & Single-Component Proper-Subset Ablations (N=250,000!):
+        cls_e_p = (lde_p.astype(np.int64) - 1) % 3
+        cls_r_p = (ldr_p.astype(np.int64) - 1) % 3
+        k_mod3_p = np.where((cls_r_p - cls_e_p) % 3 == 1, 1.0, np.where((cls_r_p - cls_e_p) % 3 == 2, -1.0, 0.0))
+        eq_dot_p = np.where(be_p == br_p, 1.0, -1.0)
+        du_p = (ur_p - ue_p).astype(float)
+        uag_p = 1.0 - 2.0 * (ue_p == ur_p).astype(float)
+        mod3_4comp_p = du_p * eq_dot_p * k_mod3_p
+        mod3_no_dot_p = du_p * k_mod3_p
+        mod3_no_udir_p = uag_p * eq_dot_p * k_mod3_p
+        mod3_sym_p = du_p * eq_dot_p * np.where(cls_e_p == cls_r_p, 1.0, -1.0)
+        ss_raw_p = pop_feats["tf_ss_raw_lin"]
+        ss_dint_p = pop_feats["tf_ss_log_dint_lin"]
+        sin_dint_p = np.sin(2.0 * math.pi * ss_dint_p)
+        gap9_p = np.where(np.abs(ss_raw_p) > 9.0, -1.0, 1.0)
+        mix_no_width_p = np.where(nz_p, gap9_p * sin_dint_p, 0.0)
+        mix_no_gap_p = np.where(nz_p, np.sign(tfw_p) * sin_dint_p, 0.0)
+        mix_no_dint_p = np.where(nz_p, np.sign(tfw_p) * gap9_p, 0.0)
+        # Within-unit permutation annihilation of BOTH 4-component proxies at N=250,000:
+        rng_vr_pop = np.random.default_rng(20261228 + law.stream * 10 + j)
+        de_vr_p = de_p.copy()
+        dr_vr_p = dr_p.copy()
+        for uv_i in (0, 1):
+            me_u = ue_p == uv_i
+            mr_u = ur_p == uv_i
+            de_vr_p[me_u] = rng_vr_pop.permutation(de_p[me_u])
+            dr_vr_p[mr_u] = rng_vr_pop.permutation(dr_p[mr_u])
+        be_vr_p = (de_vr_p >= 10.0).astype(np.int64)
+        br_vr_p = (dr_vr_p >= 10.0).astype(np.int64)
+        me_vr_p = np.where(de_vr_p >= 10.0, de_vr_p / 10.0, de_vr_p)
+        mr_vr_p = np.where(dr_vr_p >= 10.0, dr_vr_p / 10.0, dr_vr_p)
+        lde_vr_p = np.floor(np.rint(me_vr_p * sc) / 100.0).astype(np.int64)
+        ldr_vr_p = np.floor(np.rint(mr_vr_p * sc) / 100.0).astype(np.int64)
+        ce_vr_p, cr_vr_p = (lde_vr_p - 1) % 3, (ldr_vr_p - 1) % 3
+        k_mod3_vr_p = np.where((cr_vr_p - ce_vr_p) % 3 == 1, 1.0, np.where((cr_vr_p - ce_vr_p) % 3 == 2, -1.0, 0.0))
+        mod3_vr_p = du_p * np.where(be_vr_p == br_vr_p, 1.0, -1.0) * k_mod3_vr_p
+        ss_raw_vr_p = (se_p * sr_p) * (dr_vr_p - de_vr_p)
+        ss_dint_vr_p = (se_p * sr_p) * (np.log(np.rint(mr_vr_p * sc)) - np.log(np.rint(me_vr_p * sc)))
+        mix_vr_p = np.where(nz_p, np.sign(tfw_p) * np.where(np.abs(ss_raw_vr_p) > 9.0, -1.0, 1.0) * np.sin(2.0 * math.pi * ss_dint_vr_p), 0.0)
         bu_state = be_p * 8 + br_p * 4 + ue_p * 2 + ur_p
         for tn, tv in tgts_pop:
             r2_bu = float(np.corrcoef(bu_sign, tv)[0, 1] ** 2)
             assert r2_bu <= 0.001, f"Tier-1 250k Lock-3 bu_sign->{tn} r^2={r2_bu:.5f} on {law.law_id}"
             assert float(np.corrcoef(astra1_p, tv)[0, 1] ** 2) <= 0.001, f"Tier-1 250k Astra1->{tn} leaked on {law.law_id}"
             assert float(np.corrcoef(astra2_p, tv)[0, 1] ** 2) <= 0.001, f"Tier-1 250k Astra2->{tn} leaked on {law.law_id}"
-            assert float(np.corrcoef(signed_ld_p, tv)[0, 1] ** 2) <= 0.01, f"Tier-1 250k signed_ld->{tn} leaked on {law.law_id}"
+            assert float(np.corrcoef(signed_ld_p, tv)[0, 1] ** 2) <= 0.005, f"Tier-1 250k signed_ld->{tn} leaked on {law.law_id}"
+            # Permitted 1-sig-fig coarse proxy strictly bounded below full canonical SI (<= 0.35 < 0.80):
+            assert float(np.corrcoef(mod3_4comp_p, tv)[0, 1] ** 2) <= 0.35, f"Tier-1 250k mod3_4comp->{tn} exceeded 0.35 on {law.law_id}"
+            # Every single-component proper-subset ablation AND value-randomized control collapses to <= 0.001!
+            for sname, svec in (
+                ("mod3_no_dot", mod3_no_dot_p),
+                ("mod3_no_udir", mod3_no_udir_p),
+                ("mod3_sym", mod3_sym_p),
+                ("mix_no_width", mix_no_width_p),
+                ("mix_no_gap", mix_no_gap_p),
+                ("mix_no_dint", mix_no_dint_p),
+                ("mod3_val_rand", mod3_vr_p),
+                ("mix_val_rand", mix_vr_p),
+            ):
+                r2_sub = float(np.corrcoef(svec, tv)[0, 1] ** 2)
+                assert r2_sub <= 0.001, f"Tier-1 250k M1d {sname}->{tn} r^2={r2_sub:.5f} on {law.law_id}"
             tv_c = tv - float(np.mean(tv))
             vf_16 = sum(float(np.mean(bu_state == st_i)) * (float(np.mean(tv_c[bu_state == st_i])) ** 2) for st_i in range(16)) / max(float(np.var(tv)), 1e-12)
             assert vf_16 <= 0.001, f"Tier-1 250k Lock-3 16-state vf->{tn}={vf_16:.5f} on {law.law_id}"
@@ -1323,6 +1378,10 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     astra2_r2_q: list[float] = []
     signed_ld_ctx: list[float] = []
     signed_ld_q: list[float] = []
+    m1d_sub_ctx: list[float] = []
+    m1d_sub_q: list[float] = []
+    m1d_vr_ctx: list[float] = []
+    m1d_vr_q: list[float] = []
     tf_pat_1b = re.compile(r"(?<![\d.-])(\d\d\.\d|\d\.\d\d)\s+([a-zA-Z/]+)\b")
     for d in law.draws:
         st_d, tr_d = law.sample_draw(d)
@@ -1454,6 +1513,27 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     0.0,
                 )
                 f_sld = (lbl_r - lbl_e) * np.where(dot_e == dot_r, 1.0, -1.0) * np.sign(fc_r - fc_e)
+                # M1d: Single-component proper-subset ablations of BOTH Astra #1c 4-component proxies across ALL 36 draws!
+                cls_e_s = (fc_e - 1) % 3
+                cls_r_s = (fc_r - 1) % 3
+                k_m3_s = np.where((cls_r_s - cls_e_s) % 3 == 1, 1.0, np.where((cls_r_s - cls_e_s) % 3 == 2, -1.0, 0.0))
+                eq_dot_s = np.where(dot_e == dot_r, 1.0, -1.0)
+                uag_s = 1.0 - 2.0 * (lbl_e == lbl_r).astype(float)
+                dint_e_s = np.where(dot_e == 1, np.rint(rv_e * 100.0), np.rint(rv_e * 10.0))
+                dint_r_s = np.where(dot_r == 1, np.rint(rv_r * 100.0), np.rint(rv_r * 10.0))
+                ss_raw_s = (se_s * sr_s) * (rv_r - rv_e)
+                ss_dint_s = (se_s * sr_s) * (np.log(np.maximum(dint_r_s, 1.0)) - np.log(np.maximum(dint_e_s, 1.0)))
+                gap9_s = np.where(np.abs(ss_raw_s) > 9.0, -1.0, 1.0)
+                sin_dint_s = np.sin(2.0 * math.pi * ss_dint_s)
+                sub_feats_1d = (
+                    (lbl_r - lbl_e) * k_m3_s,
+                    uag_s * eq_dot_s * k_m3_s,
+                    (lbl_r - lbl_e) * eq_dot_s * np.where(cls_e_s == cls_r_s, 1.0, -1.0),
+                    np.where(nz_s, gap9_s * sin_dint_s, 0.0),
+                    np.where(nz_s, np.sign(tfw_s) * sin_dint_s, 0.0),
+                    np.where(nz_s, np.sign(tfw_s) * gap9_s, 0.0),
+                )
+                sub_dst = m1d_sub_q if is_q_atk else m1d_sub_ctx
                 for ty_s in tgts_s:
                     r2_a1 = 0.0 if np.std(f_a1) < 1e-12 else float(np.corrcoef(f_a1, ty_s)[0, 1] ** 2)
                     r2_a2 = 0.0 if np.std(f_a2) < 1e-12 else float(np.corrcoef(f_a2, ty_s)[0, 1] ** 2)
@@ -1464,6 +1544,40 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     a1_acc.append(r2_a1)
                     a2_acc.append(r2_a2)
                     sld_acc.append(r2_sld)
+                    for sf_1d in sub_feats_1d:
+                        r2_sf = 0.0 if np.std(sf_1d) < 1e-12 else float(np.corrcoef(sf_1d, ty_s)[0, 1] ** 2)
+                        assert r2_sf <= (0.05 if not is_q_atk else 0.085), f"M1d proper-subset leak r^2={r2_sf:.4f} on {law.law_id} d={d} q={is_q_atk}"
+                        sub_dst.append(r2_sf)
+
+        # M1d: Verify BOTH Astra #1c 4-component proxies are annihilated by runtime digit_blind (0.0!) & value_randomized across ALL 36 draws!
+        st_db_d = dg.apply_r10_numeric_control(st_d, law_id=law.law_id, control_kind="digit_blind", draw_idx=d)
+        st_vr_d = dg.apply_r10_numeric_control(st_d, law_id=law.law_id, control_kind="value_randomized", draw_idx=d)
+        for is_q_ctrl, hs_db, hs_vr, tgts_ctrl, lim_vr, vr_dst in (
+            (False, st_db_d.histories_ctx, st_vr_d.histories_ctx, (tr_d.metadata["true_prop_ctx"], tr_d.metadata["true_y0_ctx"], tr_d.metadata["true_ite_ctx"]), 0.05, m1d_vr_ctx),
+            (True, st_db_d.histories_q, st_vr_d.histories_q, (tr_d.prop_q, tr_d.mu0_q, tr_d.cate_q), 0.085, m1d_vr_q),
+        ):
+            vdb, _ = _extract_slots(hs_db, is_q_ctrl)
+            assert np.all(vdb == 0.0)
+            vvr, uvr = _extract_slots(hs_vr, is_q_ctrl)
+            for j_vr in range(3):
+                de_v, dr_v = vvr[:, 2 * j_vr], vvr[:, 2 * j_vr + 1]
+                ue_v, ur_v = uvr[:, 2 * j_vr], uvr[:, 2 * j_vr + 1]
+                be_v, br_v = (de_v >= 10.0).astype(np.int64), (dr_v >= 10.0).astype(np.int64)
+                me_v, mr_v = np.where(be_v == 1, de_v / 10.0, de_v), np.where(br_v == 1, dr_v / 10.0, dr_v)
+                ce_v = (np.floor(me_v).astype(np.int64) - 1) % 3
+                cr_v = (np.floor(mr_v).astype(np.int64) - 1) % 3
+                km3_v = np.where((cr_v - ce_v) % 3 == 1, 1.0, np.where((cr_v - ce_v) % 3 == 2, -1.0, 0.0))
+                f_m3_vr = (ur_v - ue_v).astype(float) * np.where(be_v == br_v, 1.0, -1.0) * km3_v
+                se_v, sr_v = np.where(ue_v == 1, 1.0, -1.0), np.where(ur_v == 1, 1.0, -1.0)
+                tfw_v = 3.0 * (sr_v - se_v)
+                ss_r_v = (se_v * sr_v) * (dr_v - de_v)
+                ss_d_v = (se_v * sr_v) * (np.log(np.rint(mr_v * 100.0)) - np.log(np.rint(me_v * 100.0)))
+                f_mix_vr = np.where(tfw_v != 0.0, np.sign(tfw_v) * np.where(np.abs(ss_r_v) > 9.0, -1.0, 1.0) * np.sin(2.0 * math.pi * ss_d_v), 0.0)
+                for ty_c in tgts_ctrl:
+                    for fv_ctrl in (f_m3_vr, f_mix_vr):
+                        r2_c = 0.0 if np.std(fv_ctrl) < 1e-12 else float(np.corrcoef(fv_ctrl, ty_c)[0, 1] ** 2)
+                        assert r2_c <= lim_vr, f"M1d value_rand annihilation failed r^2={r2_c:.4f} on {law.law_id} d={d} q={is_q_ctrl}"
+                        vr_dst.append(r2_c)
 
         # P0-01 + P2 #1: Registered leading-digit + decimal-stripped + ordering + unit-agree checks on BOTH ctx AND q!
         for is_q_reg, hs_reg, tgts_reg, lim_reg, ld_acc, ds_acc, ord_acc in (
@@ -1501,6 +1615,8 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     assert float(np.mean(astra1_r2_ctx)) <= 0.006 and float(np.mean(astra1_r2_q)) <= 0.015
     assert float(np.mean(astra2_r2_ctx)) <= 0.006 and float(np.mean(astra2_r2_q)) <= 0.015
     assert float(np.mean(signed_ld_ctx)) <= 0.015 and float(np.mean(signed_ld_q)) <= 0.020
+    assert float(np.mean(m1d_sub_ctx)) <= 0.006 and float(np.mean(m1d_sub_q)) <= 0.015
+    assert float(np.mean(m1d_vr_ctx)) <= 0.008 and float(np.mean(m1d_vr_q)) <= 0.015
 
     # Verify split-agnostic apply_r10_numeric_control (P0-02 exact study_id!) + canonical SI >= 25% margin + ALL 5 Locks GBDT!
     st0, tr0 = law.sample_draw(0)
