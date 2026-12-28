@@ -625,12 +625,14 @@ def ols_calibration(
     *,
     outcome_scale: float,
     ctx_mu_ptp: float | None = None,
+    horizon: float | None = None,
 ) -> dict[str, Any]:
     """OLS slope & intercept of mu_star on [1, mu_hat] with R9-12 exact zero-range guard.
 
     Guards BOTH `np.ptp(mu_hat) == 0.0` (eliminating IEEE-754 float64 mean-subtraction
-    ULP noise that can otherwise fit a spurious finite slope on constant vectors) AND
-    optional `ctx_mu_ptp == 0.0` (e.g. collapsed constant KM-fallback RMST arms).
+    ULP noise that can otherwise fit a spurious finite slope on constant vectors),
+    optional `ctx_mu_ptp == 0.0` (e.g. collapsed constant KM-fallback RMST arms),
+    AND protocol R9-12 RMST horizon-relative range `ptp <= 1e-10 * horizon` (AUD10-M1-P1-03).
     """
     x = np.asarray(mu_hat, dtype=np.float64).reshape(-1)
     y = np.asarray(mu_star, dtype=np.float64).reshape(-1)
@@ -650,11 +652,25 @@ def ols_calibration(
     std_x = float(np.std(x))
     std_y = float(np.std(y))
     scale = max(float(outcome_scale), 1e-12)
+    rmst_ptp_floor = (
+        1e-10 * float(horizon)
+        if (horizon is not None and math.isfinite(float(horizon)) and float(horizon) > 0.0)
+        else 0.0
+    )
+    horizon_zero_range = bool(rmst_ptp_floor > 0.0 and ptp_x <= rmst_ptp_floor)
     ctx_zero_range = bool(
         ctx_mu_ptp is not None
-        and (not math.isfinite(float(ctx_mu_ptp)) or float(ctx_mu_ptp) <= 0.0)
+        and (
+            not math.isfinite(float(ctx_mu_ptp))
+            or float(ctx_mu_ptp) <= rmst_ptp_floor
+        )
     )
-    near_const_x = bool(ptp_x == 0.0 or std_x <= 1e-8 * scale or ctx_zero_range)
+    near_const_x = bool(
+        ptp_x == 0.0
+        or std_x <= 1e-8 * scale
+        or ctx_zero_range
+        or horizon_zero_range
+    )
     degenerate = bool(near_const_x and std_y > 0.02 * scale)
     if degenerate:
         return {
@@ -664,7 +680,13 @@ def ols_calibration(
             "ptp_x": ptp_x,
             "std_x": std_x,
         }
-    if ptp_x == 0.0 or std_x <= 1e-15 or ptp_x <= 1e-12 * scale or ctx_zero_range:
+    if (
+        ptp_x == 0.0
+        or std_x <= 1e-15
+        or ptp_x <= 1e-12 * scale
+        or ctx_zero_range
+        or horizon_zero_range
+    ):
         return {
             "slope": 1.0,
             "intercept": float(np.mean(y) - np.mean(x)),
@@ -1234,12 +1256,12 @@ def _evaluate_single_prediction(
                 }
             )
         elif law.outcome_type == "rmst" and horizon is not None:
-            # R9-12: Guard BOTH query-side zero-range AND ctx_mu_ptp == 0.0 on RMST arms!
+            # R9-12 + AUD10-M1-P1-03: Guard query-side & ctx_mu_ptp <= 1e-10 * H on RMST arms!
             cal0 = ols_calibration(
-                pred.mu0, truth.mu0_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu0_ptp
+                pred.mu0, truth.mu0_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu0_ptp, horizon=horizon
             )
             cal1 = ols_calibration(
-                pred.mu1, truth.mu1_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu1_ptp
+                pred.mu1, truth.mu1_q, outcome_scale=scale, ctx_mu_ptp=ctx_mu1_ptp, horizon=horizon
             )
             rmst_degen = bool(cal0["degenerate"] or cal1["degenerate"])
             ece0 = fractional_decile_ece(pred.mu0 / horizon, truth.mu0_q / horizon)
@@ -1669,6 +1691,33 @@ def _rel_improvement(base_val: float | None, cand_val: float | None, floor: floa
     return float((base_val - cand_val) / max(base_val, floor))
 
 
+def _baseline_legit_abstained_all(
+    cand_map: Mapping[str, Mapping[str, Any]],
+    base_map: Mapping[str, Mapping[str, Any]] | None,
+    keys: Sequence[str],
+) -> bool:
+    """AUD10-M1-P1-02: Fail-closed predicate for legitimate baseline all-abstained fallback.
+
+    Returns True ONLY when `keys` is non-empty, candidate has >=1 valid released record on `keys`,
+    and EVERY key in `keys` exists in `base_map` with `status == 'ok'` and `decision.abstained is True`.
+    Empty, missing, or errored baseline maps ALWAYS return False (fail closed!).
+    """
+    if base_map is None or not keys:
+        return False
+    if not any(k in cand_map and _is_valid_released(cand_map[k]) for k in keys):
+        return False
+    for k in keys:
+        rec = base_map.get(k)
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("status") != "ok"
+            or _is_valid_released(rec)
+            or _rec_dict(rec, "decision").get("abstained") is not True
+        ):
+            return False
+    return True
+
+
 def _paired_law_mean(
     cand_map: Mapping[str, Mapping[str, Any]],
     base_map: Mapping[str, Mapping[str, Any]] | None,
@@ -1703,7 +1752,7 @@ def _paired_law_mean(
     ]
     out["common_n_draws"] = len(common_keys)
     if not common_keys:
-        out["baseline_failed_all"] = True
+        out["baseline_failed_all"] = _baseline_legit_abstained_all(cand_map, base_map, keys)
         return out
     c_val, c_laws = _law_mean_metric([cand_map[k] for k in common_keys], metric_fn)
     b_val, _ = _law_mean_metric([base_map[k] for k in common_keys], metric_fn)
@@ -2117,7 +2166,10 @@ def score_records(
     ]
     overall_cov = float(np.mean(ident_cov_vals)) if ident_cov_vals else None
 
+    f4_base_legit_abstained_all = _baseline_legit_abstained_all(cand_all, base_all, f4_keys)
+    f4_r9_legit_abstained_all = _baseline_legit_abstained_all(cand_all, r9_base_all, f4_keys)
     g1_checks = {
+        "ident_complete_release_100pct": bool(cand_complete_ident),
         "ate_mae_rel_gain": (
             True
             if g1_ate["baseline_failed_all"]
@@ -2157,9 +2209,11 @@ def score_records(
         ),
         "f4_beats_base_pooled_rms": (
             True
-            if (not f4_laws or f4_cand_common is None or f4_base_common is None)
+            if (not f4_laws or f4_base_legit_abstained_all)
             else (
-                f4_cand_common["pooled_rms_eif_se"] is not None
+                f4_cand_common is not None
+                and f4_base_common is not None
+                and f4_cand_common["pooled_rms_eif_se"] is not None
                 and f4_base_common["pooled_rms_eif_se"] is not None
                 and f4_cand_common["pooled_rms_eif_se"] < f4_base_common["pooled_rms_eif_se"]
             )
@@ -2178,14 +2232,12 @@ def score_records(
                 and f4_cand_full["coverage"] >= thr["f4_ci_cov_min"] - 1e-12
                 and (
                     True
-                    if (
-                        base_all is None
-                        or f4_base_common is None
-                        or f4_cand_common is None
-                        or f4_base_common["coverage"] is None
-                    )
+                    if (base_all is None or f4_base_legit_abstained_all)
                     else (
-                        f4_cand_common["coverage"] is not None
+                        f4_base_common is not None
+                        and f4_cand_common is not None
+                        and f4_base_common["coverage"] is not None
+                        and f4_cand_common["coverage"] is not None
                         and f4_cand_common["coverage"]
                         >= min(thr["f4_ci_cov_base_cap"], f4_base_common["coverage"]) - 1e-12
                     )
@@ -2205,9 +2257,11 @@ def score_records(
         else None,
         "r9_f4_beats_r9_pooled_rms": (
             True
-            if (not f4_laws or f4_cand_common_r9 is None or f4_r9_common is None)
+            if (not f4_laws or f4_r9_legit_abstained_all)
             else (
-                f4_cand_common_r9["pooled_rms_eif_se"] is not None
+                f4_cand_common_r9 is not None
+                and f4_r9_common is not None
+                and f4_cand_common_r9["pooled_rms_eif_se"] is not None
                 and f4_r9_common["pooled_rms_eif_se"] is not None
                 and f4_cand_common_r9["pooled_rms_eif_se"] < f4_r9_common["pooled_rms_eif_se"]
             )
@@ -2312,6 +2366,7 @@ def score_records(
     )
 
     g2_checks = {
+        "ident_complete_release_100pct": bool(cand_complete_ident),
         "pehe_rel_gain": (
             True
             if (not powered_cate_keys or g2_pehe["baseline_failed_all"])
@@ -2587,7 +2642,9 @@ def score_records(
             and float(delta) <= nd_max + 1e-12
         )
 
+    f1_q14_base_legit_abstained_all = _baseline_legit_abstained_all(cand_all, base_all, f1_hetero_keys)
     g3_checks = {
+        "ident_complete_release_100pct": bool(cand_complete_ident),
         "hard_coherence_and_domain_100pct": released_hard_coherence_100pct,
         "query_ate_coherence": (
             True
@@ -2677,9 +2734,11 @@ def score_records(
         ),
         "cont_f1_q14_beats_base": (
             True
-            if (not f1_hetero_keys or f1_q14_cand_common is None or f1_q14_base_common is None)
+            if (not f1_hetero_keys or f1_q14_base_legit_abstained_all)
             else (
-                (not f1_q14_cand_common["degenerate"])
+                f1_q14_cand_common is not None
+                and f1_q14_base_common is not None
+                and (not f1_q14_cand_common["degenerate"])
                 and f1_q14_cand_common["value"] is not None
                 and f1_q14_base_common["value"] is not None
                 and f1_q14_cand_common["value"] < f1_q14_base_common["value"]
@@ -2916,7 +2975,22 @@ def score_records(
     )
     wall_sup_spec = float(wall_sup_tn / wall_sup_tot) if wall_sup_tot > 0 else None
 
+    r9_traps_complete = bool(
+        r9_base_all is not None
+        and all(
+            k in r9_base_all
+            and isinstance(r9_base_all[k], Mapping)
+            and r9_base_all[k].get("status") == "ok"
+            for k in trap_keys
+        )
+    )
     g4_checks = {
+        "factual_complete_and_valid": bool(
+            len(missing_factual) == 0
+            and len(error_factual) == 0
+            and n_errors_effective == 0
+            and len(invalid_state_factual) == 0
+        ),
         "exact_zero_false_ate_abstention": (
             len(false_ate_abstentions) == 0
             and len(missing_factual) == 0
@@ -2969,8 +3043,12 @@ def score_records(
         # Dual-baseline vs frozen round9_unified @ 5a8fd576
         "r9_trap_reason_recall_non_worse": (
             True
-            if (not trap_keys or r9_overall_trap_recall is None)
-            else (overall_trap_recall >= r9_overall_trap_recall - 1e-12)
+            if not trap_keys
+            else (
+                r9_traps_complete
+                and r9_overall_trap_recall is not None
+                and overall_trap_recall >= r9_overall_trap_recall - 1e-12
+            )
         )
         if r9_base_all is not None
         else None,
@@ -3141,6 +3219,7 @@ def score_records(
     )
 
     g5_checks = {
+        "ident_complete_release_100pct": bool(cand_complete_ident),
         "f2_mnar_ate_gain": (
             True
             if (not f2_mnar_keys or g5_f2_ate["baseline_failed_all"])
@@ -3806,6 +3885,8 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     lines.append("")
     for gname, gdict in (("Gate 1", g1), ("Gate 2", g2), ("Gate 3", g3), ("Gate 4", g4), ("Gate 5", g5)):
         failed = [k for k, v in gdict["checks"].items() if v is False]
+        if (not gdict["passed"]) and (not failed):
+            failed = ["gate_completeness_or_invariant_failed"]
         na = [k for k, v in gdict["checks"].items() if v is None]
         lines.append(
             f"- **{gname} (`{'PASS' if gdict['passed'] else 'FAIL'}`):** "

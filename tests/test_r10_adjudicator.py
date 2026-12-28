@@ -1114,3 +1114,105 @@ def test_dev_sweep_script_zero_forbidden_references() -> None:
         r"sealed|tier2|numeric_notes_eval|retired|power_eval", flags=re.IGNORECASE
     )
     assert forbidden_pat.search(src) is None
+
+
+# ---------------------------------------------------------------------------
+# 7. M1 Internal Audit #1 Regressions (AUD10-M1-P1-02, P1-03, P2-01)
+# ---------------------------------------------------------------------------
+
+
+def test_aud10_m1_p1_02_empty_missing_or_errored_baselines_fail_closed() -> None:
+    """AUD10-M1-P1-02: Empty, missing-key, or errored baseline maps must NEVER set baseline_failed_all=True."""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    # Deliberately degrade candidate ATE so it MUST fail if baseline comparison is enforced
+    bad_cand = json.loads(json.dumps(cand4))
+    for k, r in bad_cand.items():
+        if r["control_kind"] == "factual" and r["oracle"]["ate_feasible"]:
+            r["metrics"]["ate_abs_err_scaled"] = 99.0
+
+    # (a) Empty baseline dicts `{}` MUST fail closed across Gates 1, 2, 3, 5!
+    sc_empty = adj.score_records(bad_cand, {}, r9_base_all={}, laws=laws4, threshold_profile="dev")
+    for gk in ("gate1", "gate2", "gate3", "gate5"):
+        assert sc_empty["gates"][gk]["passed"] is False, f"{gk} unexpectedly passed with empty baselines"
+    assert sc_empty["gates"]["gate1"]["checks"]["ate_mae_rel_gain"] is False
+    assert sc_empty["gates"]["gate1"]["checks"]["r9_ate_mae_rel_gain"] is False
+    assert sc_empty["gates"]["gate1"]["checks"]["f4_beats_base_pooled_rms"] is False
+    assert sc_empty["gates"]["gate1"]["checks"]["r9_f4_beats_r9_pooled_rms"] is False
+    assert sc_empty["gates"]["gate2"]["checks"]["pehe_rel_gain"] is False
+    assert sc_empty["gates"]["gate2"]["checks"]["r9_pehe_rel_gain"] is False
+    assert sc_empty["gates"]["gate3"]["checks"]["cont_f1_q14_beats_base"] is False
+    assert sc_empty["gates"]["gate4"]["checks"]["r9_trap_reason_recall_non_worse"] is False
+
+    # (b) Errored baseline map (`status="error"`) MUST fail closed (`baseline_failed_all=False`)!
+    err_base = {
+        k: {"status": "error", "error": "boom", "variant": "v35_base", "commit_sha": "a" * 40}
+        for k in base4
+    }
+    err_r9 = {
+        k: {"status": "error", "error": "boom", "variant": "round9_unified", "commit_sha": "b" * 40}
+        for k in r9_4
+    }
+    sc_err = adj.score_records(bad_cand, err_base, r9_base_all=err_r9, laws=laws4, threshold_profile="dev")
+    assert sc_err["gates"]["gate1"]["ate_mae_ident"]["baseline_failed_all"] is False
+    assert sc_err["gates"]["gate1"]["checks"]["ate_mae_rel_gain"] is False
+    assert sc_err["gates"]["gate1"]["checks"]["r9_ate_mae_rel_gain"] is False
+
+    # (c) Legitimate all-abstained baseline (`status="ok"` + `decision.abstained=True` on EVERY key)
+    # sets `baseline_failed_all=True`, whereas deleting even ONE key fails closed (`False`)!
+    abstained_base = json.loads(json.dumps(base4))
+    for r in abstained_base.values():
+        r["status"] = "ok"
+        r["decision"]["abstained"] = True
+        r["validation"]["state"] = "S1"
+    ident_keys = [
+        f"{lw.law_id}__d{d}__factual"
+        for lw in laws4
+        if lw.ate_feasible
+        for d in lw.draws
+    ]
+    res_all_ab = adj._paired_law_mean(
+        cand4, abstained_base, ident_keys, lambda r: r["metrics"]["ate_abs_err_scaled"]
+    )
+    assert res_all_ab["baseline_failed_all"] is True
+    abstained_missing_one = dict(abstained_base)
+    abstained_missing_one.pop(ident_keys[0])
+    res_miss_one = adj._paired_law_mean(
+        cand4, abstained_missing_one, ident_keys, lambda r: r["metrics"]["ate_abs_err_scaled"]
+    )
+    assert res_miss_one["baseline_failed_all"] is False
+
+
+def test_aud10_m1_p1_03_rmst_horizon_ptp_guard_marks_degenerate() -> None:
+    """AUD10-M1-P1-03: R9-12 RMST ptp(mu_a) <= 1e-10 * H & ctx_mu_ptp <= 1e-10 * H guard."""
+    rng = np.random.default_rng(7)
+    y_true = np.linspace(100.0, 900.0, 200)
+    # Exact auditor counterexample: H=1000, scale=1, ptp_x = 5e-8 <= 1e-7 = 1e-10 * 1000
+    x_tiny = 500.0 + np.linspace(0.0, 5e-8, 200)
+    cal = adj.ols_calibration(x_tiny, y_true, outcome_scale=1.0, horizon=1000.0)
+    assert cal["degenerate"] is True
+    assert math.isnan(cal["slope"])
+
+    # Also guard ctx_mu_ptp <= 1e-10 * H even if query has slightly larger spread
+    x_ok = 500.0 + 0.5 * (y_true - 500.0) + rng.normal(0.0, 1.0, 200)
+    cal_ctx = adj.ols_calibration(x_ok, y_true, outcome_scale=1.0, ctx_mu_ptp=5e-8, horizon=1000.0)
+    assert cal_ctx["degenerate"] is True
+    assert math.isnan(cal_ctx["slope"])
+
+    # Normal RMST spread well above 1e-10 * H remains non-degenerate with accurate slope
+    cal_good = adj.ols_calibration(y_true, y_true, outcome_scale=100.0, ctx_mu_ptp=800.0, horizon=1000.0)
+    assert cal_good["degenerate"] is False
+    assert math.isclose(cal_good["slope"], 1.0, abs_tol=1e-9)
+
+
+def test_aud10_m1_p2_01_scorecard_markdown_never_prints_fail_with_empty_failed_list() -> None:
+    """AUD10-M1-P2-01: When cand_complete_ident=False, Gate 3 FAIL must list the failing check."""
+    laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
+    # Drop one identifiable draw so cand_complete_ident=False while released draws are coherent
+    first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws4 if lw.ate_feasible)
+    cand_incomp = {k: v for k, v in cand4.items() if k != first_ident}
+    sc = adj.score_records(cand_incomp, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
+    assert sc["gates"]["gate3"]["passed"] is False
+    assert sc["gates"]["gate3"]["checks"]["ident_complete_release_100pct"] is False
+    md = adj.render_scorecard_markdown(sc)
+    assert "**Gate 3 (`FAIL`):** failed=[]" not in md
+    assert "ident_complete_release_100pct" in md
