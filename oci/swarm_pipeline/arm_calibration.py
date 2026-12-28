@@ -39,6 +39,7 @@ class ArmCalibrationResult:
     params: dict[str, Any]
     cv_losses: dict[str, float]
     n_arm: int
+    transform_spec: dict[str, Any] | None = None
 
 
 def _robust_scale_relative(y: np.ndarray) -> tuple[float, float]:
@@ -549,16 +550,20 @@ def calibrate_arm_predictions(
     def _identity_result(reason: str) -> ArmCalibrationResult:
         if outcome_type == "binary":
             out_arrs = tuple(np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS) for e in eval_list)
+            t_spec: dict[str, Any] = {"kind": "identity", "clip_lo": _BIN_EPS, "clip_hi": 1.0 - _BIN_EPS}
         elif outcome_type == "rmst":
             out_arrs = tuple(np.clip(e, _RMST_EPS, 1.0 - _RMST_EPS) for e in eval_list)
+            t_spec = {"kind": "identity", "clip_lo": _RMST_EPS, "clip_hi": 1.0 - _RMST_EPS}
         else:
             out_arrs = tuple(e.copy() for e in eval_list)
+            t_spec = {"kind": "identity", "clip_lo": None, "clip_hi": None}
         return ArmCalibrationResult(
             chosen="identity",
             transformed=out_arrs,
             params={"reason": reason, "stage_a_ess": float(ess_a), "stage_a_weight_cap_used": False},
             cv_losses={},
             n_arm=n_a,
+            transform_spec=t_spec,
         )
 
     if outcome_type == "binary":
@@ -763,6 +768,14 @@ def calibrate_arm_predictions(
                     },
                     cv_losses=cv_losses,
                     n_arm=n_a,
+                    transform_spec={
+                        "kind": "clipped_isotonic",
+                        "x_thresholds": np.ascontiguousarray(iso_f.X_thresholds_, dtype=np.float64),
+                        "y_thresholds": np.ascontiguousarray(iso_f.y_thresholds_, dtype=np.float64),
+                        "logit_eps": _BIN_EPS,
+                        "clip_lo": eps_iso_f,
+                        "clip_hi": 1.0 - eps_iso_f,
+                    },
                 )
 
             if float(best_lam[0]) >= 1.0 - 1e-4:
@@ -777,6 +790,7 @@ def calibrate_arm_predictions(
                     },
                     cv_losses=cv_losses,
                     n_arm=n_a,
+                    transform_spec={"kind": "identity", "clip_lo": _BIN_EPS, "clip_hi": 1.0 - _BIN_EPS},
                 )
 
             w_fit, _ = _normalize_arm_weights(w_a, n_a, cap_quantile=best_cq)
@@ -793,11 +807,13 @@ def calibrate_arm_predictions(
             eval_clipped = [np.clip(e, _BIN_EPS, 1.0 - _BIN_EPS) for e in eval_list]
             eval_logits = [logit(ec) for ec in eval_clipped]
 
+            logodds_terms_spec: list[tuple[float, str, list[float]]] = []
             for idx_c, nm in enumerate(stack_names):
                 wc = float(active_w[idx_c])
                 if wc <= 0.0:
                     continue
                 if nm == "identity":
+                    logodds_terms_spec.append((wc, "identity", []))
                     for ei, el in enumerate(eval_logits):
                         eval_eta_acc[ei] += wc * el
                 elif nm == "temperature":
@@ -805,6 +821,7 @@ def calibrate_arm_predictions(
                         eta_a, y_a, w_fit, mode="temperature", lam_beta=lam_b_fit, beta_bounds=(0.50, 2.20)
                     )
                     comp_params["temperature"] = {"alpha": a_f, "beta": b_f, "eta_center": c_f}
+                    logodds_terms_spec.append((wc, "temperature", [float(a_f), float(b_f), float(c_f)]))
                     for ei, el in enumerate(eval_logits):
                         p_c = _apply_logit_cal(el, a_f, b_f, c_f, _BIN_EPS)
                         eval_eta_acc[ei] += wc * logit(p_c)
@@ -813,6 +830,7 @@ def calibrate_arm_predictions(
                         eta_a, y_a, w_fit, lam_beta=lam_b_fit, beta_bounds=(0.45, 2.20)
                     )
                     comp_params["platt"] = {"alpha": a_f, "beta": b_f, "eta_center": c_f}
+                    logodds_terms_spec.append((wc, "platt", [float(a_f), float(b_f), float(c_f)]))
                     for ei, el in enumerate(eval_logits):
                         p_c = _apply_logit_cal(el, a_f, b_f, c_f, _BIN_EPS)
                         eval_eta_acc[ei] += wc * logit(p_c)
@@ -826,6 +844,7 @@ def calibrate_arm_predictions(
                         slope_bounds=(0.35, 2.50),
                     )
                     comp_params["beta_cal"] = {"alpha": a_f, "b1": b1_f, "b2": b2_f}
+                    logodds_terms_spec.append((wc, "beta_cal", [float(a_f), float(b1_f), float(b2_f)]))
                     for ei, ec in enumerate(eval_clipped):
                         p_c = _apply_beta_cal_binary(ec, a_f, b1_f, b2_f)
                         eval_eta_acc[ei] += wc * logit(p_c)
@@ -846,6 +865,11 @@ def calibrate_arm_predictions(
                 },
                 cv_losses=cv_losses,
                 n_arm=n_a,
+                transform_spec={
+                    "kind": "logodds_stack",
+                    "logit_eps": _BIN_EPS,
+                    "logodds_terms": logodds_terms_spec,
+                },
             )
 
         best_key: tuple[str, float | None] = ("identity", None)
@@ -892,6 +916,7 @@ def calibrate_arm_predictions(
                 params={"stage_a_ess": float(ess_a), "stage_a_k_eff": float(k_eff), "stage_a_weight_cap_used": False},
                 cv_losses=cv_losses,
                 n_arm=n_a,
+                transform_spec={"kind": "identity", "clip_lo": _BIN_EPS, "clip_hi": 1.0 - _BIN_EPS},
             )
         w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
         wp_f, wn_f = w_fit[pos_m], w_fit[neg_m]
@@ -922,6 +947,13 @@ def calibrate_arm_predictions(
                 },
                 cv_losses=cv_losses,
                 n_arm=n_a,
+                transform_spec={
+                    "kind": "logit_affine",
+                    "a": float(a_f),
+                    "b": float(b_f),
+                    "z_center": float(c_f),
+                    "logit_eps": _BIN_EPS,
+                },
             )
         if chosen == "beta_cal":
             a_f, b1_f, b2_f = _fit_beta_calibration_binary(
@@ -946,6 +978,13 @@ def calibrate_arm_predictions(
                 },
                 cv_losses=cv_losses,
                 n_arm=n_a,
+                transform_spec={
+                    "kind": "beta_cal",
+                    "a": float(a_f),
+                    "b": float(b1_f),
+                    "b2": float(b2_f),
+                    "logit_eps": _BIN_EPS,
+                },
             )
         eps_iso_f = 0.5 / float(max(ess_fit, 1.0) + 1.0)
         iso_f = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(mu_ac, y_a, sample_weight=w_fit)
@@ -964,6 +1003,14 @@ def calibrate_arm_predictions(
             },
             cv_losses=cv_losses,
             n_arm=n_a,
+            transform_spec={
+                "kind": "clipped_isotonic",
+                "x_thresholds": np.ascontiguousarray(iso_f.X_thresholds_, dtype=np.float64),
+                "y_thresholds": np.ascontiguousarray(iso_f.y_thresholds_, dtype=np.float64),
+                "logit_eps": _BIN_EPS,
+                "clip_lo": eps_iso_f,
+                "clip_hi": 1.0 - eps_iso_f,
+            },
         )
 
     if outcome_type == "rmst":
@@ -1026,6 +1073,7 @@ def calibrate_arm_predictions(
                 params={"stage_a_ess": float(ess_a), "stage_a_weight_cap_used": False},
                 cv_losses=cv_losses,
                 n_arm=n_a,
+                transform_spec={"kind": "identity", "clip_lo": _RMST_EPS, "clip_hi": 1.0 - _RMST_EPS},
             )
         w_fit, _ = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
         fit_mode = "temperature" if chosen == "logit_temp" else "platt"
@@ -1046,6 +1094,13 @@ def calibrate_arm_predictions(
             },
             cv_losses=cv_losses,
             n_arm=n_a,
+            transform_spec={
+                "kind": "logit_affine",
+                "a": float(a_f),
+                "b": float(b_f),
+                "z_center": float(c_f),
+                "logit_eps": _RMST_EPS,
+            },
         )
 
     # Continuous outcome: strictly affine-equivariant working scale
@@ -1061,6 +1116,7 @@ def calibrate_arm_predictions(
             },
             cv_losses={},
             n_arm=n_a,
+            transform_spec={"kind": "const", "a": y_const},
         )
     if n_a < 30 or ess_a < 30.0:
         return _identity_result("insufficient_continuous_arm_support")
@@ -1144,6 +1200,7 @@ def calibrate_arm_predictions(
             params={"stage_a_ess": float(ess_a), "stage_a_weight_cap_used": False},
             cv_losses=cv_losses,
             n_arm=n_a,
+            transform_spec={"kind": "identity", "clip_lo": None, "clip_hi": None},
         )
     w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
     lam_c_fit = (1.0 / max(ess_fit, 5.0)) if (use_r10_low_ess_cont_ridge and ess_fit < 50.0) else 0.0
@@ -1157,6 +1214,7 @@ def calibrate_arm_predictions(
             params={"alpha_std": a_f, "beta": b_f, "stage_a_ess": float(ess_a), "stage_a_weight_cap_used": cap_used},
             cv_losses=cv_losses,
             n_arm=n_a,
+            transform_spec={"kind": "scaled_affine", "a": float(a_f), "b": float(b_f), "loc": float(loc_a), "scale": float(sc_a)},
         )
     if chosen == "heteroskedastic_gls_huber":
         a_f, b_f = _fit_continuous_heteroskedastic_gls_huber(
@@ -1169,6 +1227,7 @@ def calibrate_arm_predictions(
             params={"alpha_std": a_f, "beta": b_f, "stage_a_ess": float(ess_a), "stage_a_weight_cap_used": cap_used},
             cv_losses=cv_losses,
             n_arm=n_a,
+            transform_spec={"kind": "scaled_affine", "a": float(a_f), "b": float(b_f), "loc": float(loc_a), "scale": float(sc_a)},
         )
     iso_f = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(m_s, y_s, sample_weight=w_fit)
     out_arrs = tuple(
@@ -1181,6 +1240,13 @@ def calibrate_arm_predictions(
         params={"stage_a_ess": float(ess_a), "stage_a_weight_cap_used": cap_used},
         cv_losses=cv_losses,
         n_arm=n_a,
+        transform_spec={
+            "kind": "scaled_isotonic",
+            "x_thresholds": np.ascontiguousarray(iso_f.X_thresholds_, dtype=np.float64),
+            "y_thresholds": np.ascontiguousarray(iso_f.y_thresholds_, dtype=np.float64),
+            "loc": float(loc_a),
+            "scale": float(sc_a),
+        },
     )
 
 
@@ -1303,6 +1369,7 @@ def calibrate_continuous_midpoint_once(
     in_folds: np.ndarray | None,
     *,
     use_r10_low_ess_cont_ridge: bool = False,
+    spec_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Shared fold-local continuous midpoint GLS+Huber calibration (fixed across alphas; zero CATE distortion)."""
     bc_tr = np.asarray(b_tr, dtype=np.float64).reshape(-1)
@@ -1311,6 +1378,9 @@ def calibrate_continuous_midpoint_once(
     n_tr = int(len(bc_tr))
     if n_tr >= 1 and float(np.ptp(Y_tr)) == 0.0:
         y_const = float(np.asarray(Y_tr, dtype=np.float64).reshape(-1)[0])
+        if spec_out is not None:
+            spec_out.clear()
+            spec_out.update({"kind": "const", "a": y_const})
         return (
             np.full(len(bc_tr), y_const, dtype=np.float64),
             np.full(len(bc_va), y_const, dtype=np.float64),
@@ -1318,6 +1388,9 @@ def calibrate_continuous_midpoint_once(
             {"chosen": "constant_outcome", "constant_value": y_const},
         )
     if n_tr < 36 or float(np.std(bc_tr)) < 1e-8:
+        if spec_out is not None:
+            spec_out.clear()
+            spec_out.update({"kind": "identity", "clip_lo": None, "clip_hi": None})
         return bc_tr.copy(), bc_va.copy(), bc_q.copy(), {"chosen": "identity", "reason": "insufficient_cont_midpoint_support"}
 
     a_arr = np.asarray(A_tr, dtype=np.float64)
@@ -1334,6 +1407,9 @@ def calibrate_continuous_midpoint_once(
         outcome_type="continuous",
         use_r10_low_ess_cont_ridge=use_r10_low_ess_cont_ridge,
     )
+    if spec_out is not None and res.transform_spec is not None:
+        spec_out.clear()
+        spec_out.update(res.transform_spec)
     return (
         res.transformed[0],
         res.transformed[1],
@@ -1351,6 +1427,8 @@ def calibrate_rmst_midpoint_once(
     Y_tr_dr: np.ndarray,
     e_tr: np.ndarray,
     in_folds: np.ndarray | None,
+    *,
+    spec_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Shared fold-local DR quasi-binomial RMST midpoint calibration (fixed across alphas)."""
     bc_tr = np.clip(np.asarray(b_tr, dtype=np.float64), _RMST_EPS, 1.0 - _RMST_EPS)
@@ -1358,6 +1436,9 @@ def calibrate_rmst_midpoint_once(
     bc_q = np.clip(np.asarray(b_q, dtype=np.float64), _RMST_EPS, 1.0 - _RMST_EPS)
     n_tr = int(len(bc_tr))
     if n_tr < 36 or float(np.std(bc_tr)) < 1e-4 or float(np.std(Y_tr_dr)) < 1e-12:
+        if spec_out is not None:
+            spec_out.clear()
+            spec_out.update({"kind": "identity", "clip_lo": _RMST_EPS, "clip_hi": 1.0 - _RMST_EPS})
         return bc_tr, bc_va, bc_q, {"chosen": "identity", "reason": "insufficient_rmst_midpoint_support"}
 
     # Construct counterfactual midpoint DR target Y_mid = Y_dr - (A - 0.5) * tau_const
@@ -1377,6 +1458,9 @@ def calibrate_rmst_midpoint_once(
         mu_evals=(bc_tr, bc_va, bc_q),
         outcome_type="rmst",
     )
+    if spec_out is not None and res.transform_spec is not None:
+        spec_out.clear()
+        spec_out.update(res.transform_spec)
     return (
         res.transformed[0],
         res.transformed[1],
@@ -1397,6 +1481,7 @@ def calibrate_deployed_arm_pair(
     u1_evals: Sequence[np.ndarray],
     *,
     outcome_type: str,
+    spec_out: dict[str, Any] | None = None,
 ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...], dict[str, Any]]:
     """Stage-B joint swap-symmetric deployed-arm calibration with shared-slope regularization.
 
@@ -1630,6 +1715,10 @@ def calibrate_deployed_arm_pair(
 
         chosen, chosen_cap = chosen_key
         if chosen == "identity":
+            if spec_out is not None:
+                spec_out.clear()
+                spec_out["arm0"] = {"kind": "smooth_identity", "logit_eps": eps}
+                spec_out["arm1"] = {"kind": "smooth_identity", "logit_eps": eps}
             return (
                 tuple(_smooth_interior_prob(e, eps=eps) for e in e0_list),
                 tuple(_smooth_interior_prob(e, eps=eps) for e in e1_list),
@@ -1638,6 +1727,10 @@ def calibrate_deployed_arm_pair(
         w_fit = _arm_norm_subset(np.ones(n, dtype=bool), chosen_cap)
         a0_f, a1_f, b_f, d_f = _fit_joint_logit(eta_f, a_arr, y_arr, w_fit, allow_delta=(chosen == "joint_shrunk_delta"))
         b0_f, b1_f = b_f - 0.5 * d_f, b_f + 0.5 * d_f
+        if spec_out is not None:
+            spec_out.clear()
+            spec_out["arm0"] = {"kind": "smooth_logit_affine", "a": float(a0_f), "b": float(b0_f), "logit_eps": eps, "logit_cap": _LOGIT_CLIP}
+            spec_out["arm1"] = {"kind": "smooth_logit_affine", "a": float(a1_f), "b": float(b1_f), "logit_eps": eps, "logit_cap": _LOGIT_CLIP}
         out0 = tuple(
             np.clip(expit(np.clip(a0_f + b0_f * logit(_smooth_interior_prob(e, eps=eps)), -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
             for e in e0_list
@@ -1780,10 +1873,18 @@ def calibrate_deployed_arm_pair(
 
     chosen, chosen_cap = chosen_key
     if chosen == "identity":
+        if spec_out is not None:
+            spec_out.clear()
+            spec_out["arm0"] = {"kind": "identity", "clip_lo": None, "clip_hi": None}
+            spec_out["arm1"] = {"kind": "identity", "clip_lo": None, "clip_hi": None}
         return tuple(e.copy() for e in e0_list), tuple(e.copy() for e in e1_list), {"chosen": "identity", "cv_losses": cv_losses, "weight_cap_used": False}
     w_fit = _arm_norm_subset(np.ones(n, dtype=bool), chosen_cap)
     a0_f, a1_f, b_f, d_f = _fit_joint_cont(m_f, a_arr, y_s, w_fit, allow_delta=(chosen == "joint_shrunk_delta_gls"))
     b0_f, b1_f = float(np.clip(b_f - 0.5 * d_f, 0.25, 2.5)), float(np.clip(b_f + 0.5 * d_f, 0.25, 2.5))
+    if spec_out is not None:
+        spec_out.clear()
+        spec_out["arm0"] = {"kind": "scaled_affine", "a": float(a0_f), "b": float(b0_f), "loc": float(loc_y), "scale": float(sc_y)}
+        spec_out["arm1"] = {"kind": "scaled_affine", "a": float(a1_f), "b": float(b1_f), "loc": float(loc_y), "scale": float(sc_y)}
     out0 = tuple((a0_f + b0_f * ((e - loc_y) / sc_y)) * sc_y + loc_y for e in e0_list)
     out1 = tuple((a1_f + b1_f * ((e - loc_y) / sc_y)) * sc_y + loc_y for e in e1_list)
     return out0, out1, {

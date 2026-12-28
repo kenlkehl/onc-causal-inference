@@ -578,6 +578,30 @@ class _FoldRobustScalarScaler:
         Z = np.clip((u - self.loc2[None, :]) / self.scale2[None, :], -c, c)
         return np.ascontiguousarray(Z[:, self.keep_mask], dtype=np.float64)
 
+    def export_fitted_state(self) -> dict[str, Any]:
+        return {
+            "clip_value": float(self.clip_value),
+            "n_features": int(self.n_features),
+            "medians": self.medians.copy(),
+            "loc1": self.loc1.copy(),
+            "scale1": self.scale1.copy(),
+            "loc2": self.loc2.copy(),
+            "scale2": self.scale2.copy(),
+            "keep_mask": self.keep_mask.copy(),
+        }
+
+    @classmethod
+    def from_fitted_state(cls, state: Mapping[str, Any]) -> _FoldRobustScalarScaler:
+        obj = cls(clip_value=float(state["clip_value"]))
+        obj.n_features = int(state["n_features"])
+        obj.medians = np.ascontiguousarray(state["medians"], dtype=np.float64)
+        obj.loc1 = np.ascontiguousarray(state["loc1"], dtype=np.float64)
+        obj.scale1 = np.ascontiguousarray(state["scale1"], dtype=np.float64)
+        obj.loc2 = np.ascontiguousarray(state["loc2"], dtype=np.float64)
+        obj.scale2 = np.ascontiguousarray(state["scale2"], dtype=np.float64)
+        obj.keep_mask = np.ascontiguousarray(state["keep_mask"], dtype=bool)
+        return obj
+
 
 @dataclass(frozen=True)
 class PatientNeuralBatch:
@@ -2490,6 +2514,166 @@ class FrozenClinicalNoteEmbedder:
         Z_drift = np.hstack(drift_parts) if drift_parts else np.zeros((n, 0), dtype=np.float64)
 
         return self._pack_blocks(Z_sem, Z_drift)
+
+    def export_fitted_state(self) -> dict[str, Any]:
+        """Export pure-data fitted SVD/RMS/scaler state (zero model weights, zero patient lists)."""
+        if not self._fitted:
+            raise RuntimeError("FrozenClinicalNoteEmbedder must be fitted before export_fitted_state()")
+        return {
+            "provider_kind": "FrozenClinicalNoteEmbedder",
+            "config": {
+                "model_name_or_path": str(self.model_name_or_path),
+                "pooling": str(self.pooling),
+                "chunk_pooling": str(self.chunk_pooling),
+                "patient_pooling": str(self.patient_pooling),
+                "device": str(self.device),
+                "precision": str(self.precision),
+                "batch_size": int(self.batch_size),
+                "max_length": int(self.max_length),
+                "chunk_strategy": str(self.chunk_strategy),
+                "max_chunks_per_note": int(self.max_chunks_per_note),
+                "chunk_overlap": int(self.chunk_overlap),
+                "strip_markdown": bool(self.strip_markdown),
+                "recency_tau_days": float(self.recency_tau_days),
+                "semantic_mean_dim": int(self.semantic_mean_dim),
+                "semantic_max_dim": int(self.semantic_max_dim),
+                "semantic_recency_dim": int(self.semantic_recency_dim),
+                "drift_svd_dim": int(self.drift_svd_dim),
+                "novel_svd_dim": int(self.novel_svd_dim),
+                "enable_positional_chunk_pooling": bool(self.enable_positional_chunk_pooling),
+                "use_copy_forward_dedup": bool(self.use_copy_forward_dedup),
+                "semantic_chunk_late_dim": int(self.semantic_chunk_late_dim),
+                "drift_chunk_intra_dim": int(self.drift_chunk_intra_dim),
+                "clip_value": float(self.clip_value),
+                "semantic_block_name": str(self.semantic_block_name),
+                "drift_block_name": str(self.drift_block_name),
+                "use_global_cache": bool(self.use_global_cache),
+                "release_model_after_encode": bool(self.release_model_after_encode),
+                "encode_fn_id": self._encode_fn_id,
+            },
+            "fitted": True,
+            "active": bool(self._active),
+            "has_temporal": bool(self._has_temporal),
+            "has_multi": bool(self._has_multi),
+            "has_novel": bool(self._has_novel),
+            "has_long_notes": bool(self._has_long_notes),
+            "embed_dim": int(self._embed_dim),
+            "mean_mu": self._mean_mu.copy(),
+            "mean_proj": self._mean_proj.copy(),
+            "mean_s_mu": self._mean_s_mu.copy(),
+            "mean_s_rms": float(self._mean_s_rms),
+            "max_mu": self._max_mu.copy(),
+            "max_proj": self._max_proj.copy(),
+            "max_s_mu": self._max_s_mu.copy(),
+            "max_s_rms": float(self._max_s_rms),
+            "rec_mu": self._rec_mu.copy(),
+            "rec_proj": self._rec_proj.copy(),
+            "rec_s_mu": self._rec_s_mu.copy(),
+            "rec_s_rms": float(self._rec_s_rms),
+            "drift_mu": self._drift_mu.copy(),
+            "drift_proj": self._drift_proj.copy(),
+            "drift_s_mu": self._drift_s_mu.copy(),
+            "drift_s_rms": float(self._drift_s_rms),
+            "novel_mu": self._novel_mu.copy(),
+            "novel_proj": self._novel_proj.copy(),
+            "novel_s_mu": self._novel_s_mu.copy(),
+            "novel_s_rms": float(self._novel_s_rms),
+            "chunk_late_mu": self._chunk_late_mu.copy(),
+            "chunk_late_proj": self._chunk_late_proj.copy(),
+            "chunk_late_s_mu": self._chunk_late_s_mu.copy(),
+            "chunk_late_s_rms": float(self._chunk_late_s_rms),
+            "chunk_intra_mu": self._chunk_intra_mu.copy(),
+            "chunk_intra_proj": self._chunk_intra_proj.copy(),
+            "chunk_intra_s_mu": self._chunk_intra_s_mu.copy(),
+            "chunk_intra_s_rms": float(self._chunk_intra_s_rms),
+            "traj_scaler": self._traj_scaler.export_fitted_state(),
+            "sem_feat_names": list(self._sem_feat_names),
+            "drift_feat_names": list(self._drift_feat_names),
+        }
+
+    @classmethod
+    def from_fitted_state(
+        cls,
+        state: Mapping[str, Any],
+        *,
+        base_embedder: FrozenClinicalNoteEmbedder | None = None,
+    ) -> FrozenClinicalNoteEmbedder:
+        """Reconstruct a fitted compressor reusing an offline/custom ``base_embedder`` if provided."""
+        cfg = dict(state["config"])
+        if base_embedder is not None:
+            obj = base_embedder.clone()
+            obj.semantic_block_name = str(cfg["semantic_block_name"])
+            obj.drift_block_name = str(cfg["drift_block_name"])
+            obj.clip_value = float(cfg["clip_value"])
+        else:
+            obj = cls(
+                model_name_or_path=cfg["model_name_or_path"],
+                pooling=cfg["pooling"],
+                chunk_pooling=cfg["chunk_pooling"],
+                patient_pooling=cfg["patient_pooling"],
+                device=cfg["device"],
+                precision=cfg["precision"],
+                batch_size=int(cfg["batch_size"]),
+                max_length=int(cfg["max_length"]),
+                chunk_strategy=cfg["chunk_strategy"],
+                max_chunks_per_note=int(cfg["max_chunks_per_note"]),
+                chunk_overlap=int(cfg["chunk_overlap"]),
+                strip_markdown=bool(cfg["strip_markdown"]),
+                recency_tau_days=float(cfg["recency_tau_days"]),
+                semantic_mean_dim=int(cfg["semantic_mean_dim"]),
+                semantic_max_dim=int(cfg["semantic_max_dim"]),
+                semantic_recency_dim=int(cfg["semantic_recency_dim"]),
+                drift_svd_dim=int(cfg["drift_svd_dim"]),
+                novel_svd_dim=int(cfg["novel_svd_dim"]),
+                enable_positional_chunk_pooling=bool(cfg["enable_positional_chunk_pooling"]),
+                use_copy_forward_dedup=bool(cfg["use_copy_forward_dedup"]),
+                semantic_chunk_late_dim=int(cfg["semantic_chunk_late_dim"]),
+                drift_chunk_intra_dim=int(cfg["drift_chunk_intra_dim"]),
+                clip_value=float(cfg["clip_value"]),
+                semantic_block_name=str(cfg["semantic_block_name"]),
+                drift_block_name=str(cfg["drift_block_name"]),
+                use_global_cache=bool(cfg["use_global_cache"]),
+                release_model_after_encode=bool(cfg["release_model_after_encode"]),
+            )
+        obj._fitted = bool(state["fitted"])
+        obj._active = bool(state["active"])
+        obj._has_temporal = bool(state["has_temporal"])
+        obj._has_multi = bool(state["has_multi"])
+        obj._has_novel = bool(state["has_novel"])
+        obj._has_long_notes = bool(state["has_long_notes"])
+        obj._embed_dim = int(state["embed_dim"])
+        obj._mean_mu = np.ascontiguousarray(state["mean_mu"], dtype=np.float64)
+        obj._mean_proj = np.ascontiguousarray(state["mean_proj"], dtype=np.float64)
+        obj._mean_s_mu = np.ascontiguousarray(state["mean_s_mu"], dtype=np.float64)
+        obj._mean_s_rms = float(state["mean_s_rms"])
+        obj._max_mu = np.ascontiguousarray(state["max_mu"], dtype=np.float64)
+        obj._max_proj = np.ascontiguousarray(state["max_proj"], dtype=np.float64)
+        obj._max_s_mu = np.ascontiguousarray(state["max_s_mu"], dtype=np.float64)
+        obj._max_s_rms = float(state["max_s_rms"])
+        obj._rec_mu = np.ascontiguousarray(state["rec_mu"], dtype=np.float64)
+        obj._rec_proj = np.ascontiguousarray(state["rec_proj"], dtype=np.float64)
+        obj._rec_s_mu = np.ascontiguousarray(state["rec_s_mu"], dtype=np.float64)
+        obj._rec_s_rms = float(state["rec_s_rms"])
+        obj._drift_mu = np.ascontiguousarray(state["drift_mu"], dtype=np.float64)
+        obj._drift_proj = np.ascontiguousarray(state["drift_proj"], dtype=np.float64)
+        obj._drift_s_mu = np.ascontiguousarray(state["drift_s_mu"], dtype=np.float64)
+        obj._drift_s_rms = float(state["drift_s_rms"])
+        obj._novel_mu = np.ascontiguousarray(state["novel_mu"], dtype=np.float64)
+        obj._novel_proj = np.ascontiguousarray(state["novel_proj"], dtype=np.float64)
+        obj._novel_s_mu = np.ascontiguousarray(state["novel_s_mu"], dtype=np.float64)
+        obj._novel_s_rms = float(state["novel_s_rms"])
+        obj._chunk_late_mu = np.ascontiguousarray(state["chunk_late_mu"], dtype=np.float64)
+        obj._chunk_late_proj = np.ascontiguousarray(state["chunk_late_proj"], dtype=np.float64)
+        obj._chunk_late_s_mu = np.ascontiguousarray(state["chunk_late_s_mu"], dtype=np.float64)
+        obj._chunk_late_s_rms = float(state["chunk_late_s_rms"])
+        obj._chunk_intra_mu = np.ascontiguousarray(state["chunk_intra_mu"], dtype=np.float64)
+        obj._chunk_intra_proj = np.ascontiguousarray(state["chunk_intra_proj"], dtype=np.float64)
+        obj._chunk_intra_s_mu = np.ascontiguousarray(state["chunk_intra_s_mu"], dtype=np.float64)
+        obj._chunk_intra_s_rms = float(state["chunk_intra_s_rms"])
+        obj._traj_scaler = _FoldRobustScalarScaler.from_fitted_state(state["traj_scaler"])
+        obj._sem_feat_names = list(state["sem_feat_names"])
+        obj._drift_feat_names = list(state["drift_feat_names"])
+        return obj
 
     # ------------------------------------------------------------------
     # Study & Fold-Local Helpers (drop-in compatible with featurizer.py)

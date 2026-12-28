@@ -2132,6 +2132,38 @@ class NeuralNumericMentionEncoder:
             encode_stats=merged_stats,
         )
 
+    def encode_histories_split(self, histories: Sequence[Any] | None, *, n_fallback: int = 0) -> EncodedMentionSet:
+        """Parse and encode a single split of patient histories for standalone ``.predict()``."""
+        if histories is None or len(histories) == 0:
+            n_p = int(n_fallback) if histories is None else 0
+            return EncodedMentionSet(
+                unique_anchors=(),
+                unique_embs=np.zeros((0, 0), dtype=np.float64),
+                patient_ids=np.zeros(0, dtype=np.int64),
+                anchor_ids=np.zeros(0, dtype=np.int64),
+                values=np.zeros(0, dtype=np.float64),
+                note_days=np.zeros(0, dtype=np.float64),
+                note_pos=np.zeros(0, dtype=np.float64),
+                n_patients=n_p,
+                embed_dim=0,
+                n_unique_templates=0,
+            )
+        parsed = [
+            parse_patient_numeric_mentions(
+                h,
+                mask_token=self.mask_token,
+                strip_markdown=self.strip_markdown,
+                use_copy_forward_dedup=self.use_copy_forward_dedup,
+                use_paraphrase_numkm=self.use_paraphrase_numkm,
+            )
+            for h in histories
+        ]
+        tpls = sorted({m.template for ms in parsed for m in ms})
+        if not tpls:
+            return self._build_encoded_set(parsed, {})
+        tpl_map, _, _ = self.encode_templates(tpls)
+        return self._build_encoded_set(parsed, tpl_map)
+
 
 # ---------------------------------------------------------------------------
 # 3. Stage 2 — Strictly Fold-Local NumKM with 3-Stage Unit & Scale Vetoes
@@ -2727,6 +2759,7 @@ class FoldNumKMResult:
     eff_sim_threshold: float = 0.70
     eff_seed_stop_sim: float = 0.80
     eff_merge_sim: float = 0.72
+    fitted_model: Any = None
 
 
 def _transform_cluster_value(v: float, lo: float, hi: float, use_log1p: bool) -> float:
@@ -2858,8 +2891,11 @@ def _r10_build_ecdf_hinge_columns(
     col_names: Sequence[str],
     *,
     eligible_suffixes: tuple[str, ...] = ("__last", "__delta", "__log_ratio"),
+    specs_out: list[tuple[int, np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Round 10 T1b: strictly tr-fitted empirical-CDF rank u_c = 2*F_hat - 1 and 3 quantile hinges."""
+    if specs_out is not None:
+        specs_out.clear()
     n_tr, n_va, n_q = int(V_tr.shape[0]), int(V_va.shape[0]), int(V_q.shape[0])
     tr_cols: list[np.ndarray] = []
     va_cols: list[np.ndarray] = []
@@ -2877,6 +2913,8 @@ def _r10_build_ecdf_hinge_columns(
         if u_vals.size < 4:
             continue
         cdf_vals = (np.cumsum(u_cnts).astype(np.float64) - 0.5 * u_cnts.astype(np.float64)) / float(fin_t.size)
+        if specs_out is not None:
+            specs_out.append((int(j), np.ascontiguousarray(u_vals, dtype=np.float64), np.ascontiguousarray(cdf_vals, dtype=np.float64)))
 
         def _eval_u(vec: np.ndarray) -> np.ndarray:
             if vec.size == 0:
@@ -2936,6 +2974,7 @@ def fit_transform_fold_num_km(
     use_paraphrase_numkm: bool = False,
     use_copy_forward_dedup: bool = False,
     use_r10_scale_aware_numkm: bool = False,
+    return_model: bool = False,
 ) -> FoldNumKMResult:
     """Fit typed NumKM STRICTLY on ``tr_idx`` and project ``tr``, ``va``, and ``q`` independently.
 
@@ -3607,6 +3646,13 @@ def fit_transform_fold_num_km(
     Z_q = val_scaler.transform(V_q)
     val_names = [nm for nm, k_flag in zip(raw_val_names, val_scaler.keep_mask) if k_flag]
 
+    coarse_ecdf_specs_m: list[tuple[int, np.ndarray, np.ndarray]] = []
+    coarse_ec_scaler_m: _FoldNumericScaler | None = None
+    fine_cand_m: list[int] = []
+    fine_bounds_m: list[tuple[float, float, bool]] = []
+    fine_val_scaler_m: _FoldNumericScaler | None = None
+    fine_ecdf_specs_m: list[tuple[int, np.ndarray, np.ndarray]] = []
+    fine_ec_scaler_m: _FoldNumericScaler | None = None
     if r10_scale_aware:
         extra_tr_parts: list[np.ndarray] = []
         extra_va_parts: list[np.ndarray] = []
@@ -3614,13 +3660,16 @@ def fit_transform_fold_num_km(
         extra_names: list[str] = []
 
         # 1. Scale-aware fold-local ECDF rank + 3 quantile hinges for coarse clusters
-        E_tr, E_va, E_q, e_names = _r10_build_ecdf_hinge_columns(V_tr, V_va, V_q, raw_val_names)
+        E_tr, E_va, E_q, e_names = _r10_build_ecdf_hinge_columns(
+            V_tr, V_va, V_q, raw_val_names, specs_out=(coarse_ecdf_specs_m if return_model else None)
+        )
         if E_tr.shape[1] > 0:
             ec_scaler = _FoldNumericScaler(clip_value=10.0)
             Ze_tr = ec_scaler.fit_transform(E_tr)
             Ze_va = ec_scaler.transform(E_va)
             Ze_q = ec_scaler.transform(E_q)
             if Ze_tr.shape[1] > 0:
+                coarse_ec_scaler_m = ec_scaler
                 extra_tr_parts.append(Ze_tr)
                 extra_va_parts.append(Ze_va)
                 extra_q_parts.append(Ze_q)
@@ -3653,6 +3702,8 @@ def fit_transform_fold_num_km(
                 f_cand.append(fi)
                 f_bounds.append((lo_f, hi_f, ul_f))
             if f_cand:
+                fine_cand_m = list(f_cand)
+                fine_bounds_m = list(f_bounds)
                 agg_f_va = _route_and_collect_mentions(
                     va_set,
                     r10_fine_tcent,
@@ -3680,13 +3731,15 @@ def fit_transform_fold_num_km(
                 Zf_tr = f_scaler.fit_transform(Vf_tr)
                 Zf_va = f_scaler.transform(Vf_va)
                 Zf_q = f_scaler.transform(Vf_q)
+                fine_val_scaler_m = f_scaler
                 if Zf_tr.shape[1] > 0:
                     extra_tr_parts.append(Zf_tr)
                     extra_va_parts.append(Zf_va)
                     extra_q_parts.append(Zf_q)
                     extra_names.extend(nm for nm, k_f in zip(f_raw_names, f_scaler.keep_mask) if k_f)
                 Ef_tr, Ef_va, Ef_q, ef_names = _r10_build_ecdf_hinge_columns(
-                    Vf_tr, Vf_va, Vf_q, f_raw_names, eligible_suffixes=("__last",)
+                    Vf_tr, Vf_va, Vf_q, f_raw_names, eligible_suffixes=("__last",),
+                    specs_out=(fine_ecdf_specs_m if return_model else None),
                 )
                 if Ef_tr.shape[1] > 0:
                     efc_scaler = _FoldNumericScaler(clip_value=10.0)
@@ -3694,6 +3747,7 @@ def fit_transform_fold_num_km(
                     Zef_va = efc_scaler.transform(Ef_va)
                     Zef_q = efc_scaler.transform(Ef_q)
                     if Zef_tr.shape[1] > 0:
+                        fine_ec_scaler_m = efc_scaler
                         extra_tr_parts.append(Zef_tr)
                         extra_va_parts.append(Zef_va)
                         extra_q_parts.append(Zef_q)
@@ -3712,8 +3766,8 @@ def fit_transform_fold_num_km(
     cad_names = [nm for nm, k_flag in zip(raw_cad_names, cad_scaler.keep_mask) if k_flag]
 
     # Strictly tr-only collinearity deduplication (internal + vs lexical text_numeric)
+    keep_cols: list[int] = []
     if Z_tr.shape[1] > 0:
-        keep_cols: list[int] = []
         Z_norm = Z_tr - np.mean(Z_tr, axis=0, keepdims=True)
         norms = np.linalg.norm(Z_norm, axis=0)
         U_tr = np.divide(Z_norm, np.maximum(norms[None, :], 1e-12))
@@ -3759,6 +3813,61 @@ def fit_transform_fold_num_km(
             Z_q = np.zeros((n_q, 0), dtype=np.float64)
             val_names = []
 
+    fitted_model_out: Any = None
+    if return_model:
+        from .fitted_predict import FittedNumKMSpec, FoldScalerSpec
+
+        def _pack_sc(sc: _FoldNumericScaler) -> FoldScalerSpec:
+            return FoldScalerSpec(
+                n_in=int(sc.n_in),
+                clip_value=float(sc.clip_value),
+                medians=sc.medians.copy(),
+                loc1=sc.loc1.copy(),
+                scale1=sc.scale1.copy(),
+                loc2=sc.loc2.copy(),
+                scale2=sc.scale2.copy(),
+                keep_mask=sc.keep_mask.copy(),
+            )
+
+        fitted_model_out = FittedNumKMSpec(
+            active=True,
+            center_mu=None if center_mu is None else center_mu.copy(),
+            embs=np.ascontiguousarray(tcent.embs, dtype=np.float64),
+            unit_families=list(tcent.unit_families),
+            slog_meds=np.ascontiguousarray(tcent.slog_meds, dtype=np.float64),
+            slog_iqrs=np.ascontiguousarray(tcent.slog_iqrs, dtype=np.float64),
+            is_tight=list(tcent.is_tight) if tcent.is_tight is not None else [],
+            priors=None if tcent.priors is None else np.ascontiguousarray(tcent.priors, dtype=np.float64),
+            eff_sim_threshold=float(eff_sim_threshold),
+            use_vmf_bipartite=bool(use_para_routing),
+            use_copy_forward_dedup=bool(use_cf_route),
+            use_wide_unit_scale=bool(use_wide_unit),
+            use_r10_tight_scale=bool(r10_scale_aware),
+            cand_clusters=list(cand_clusters),
+            kept_multi=list(kept_multi),
+            kept_bounds=list(kept_bounds),
+            kept_pos_log_bounds=list(kept_pos_log_bounds),
+            val_scaler=_pack_sc(val_scaler),
+            cad_scaler=_pack_sc(cad_scaler),
+            r10_scale_aware=bool(r10_scale_aware),
+            coarse_ecdf_specs=list(coarse_ecdf_specs_m),
+            coarse_ec_scaler=None if coarse_ec_scaler_m is None else _pack_sc(coarse_ec_scaler_m),
+            fine_embs=None if r10_fine_tcent is None else np.ascontiguousarray(r10_fine_tcent.embs, dtype=np.float64),
+            fine_unit_families=[] if r10_fine_tcent is None else list(r10_fine_tcent.unit_families),
+            fine_slog_meds=None if r10_fine_tcent is None else np.ascontiguousarray(r10_fine_tcent.slog_meds, dtype=np.float64),
+            fine_slog_iqrs=None if r10_fine_tcent is None else np.ascontiguousarray(r10_fine_tcent.slog_iqrs, dtype=np.float64),
+            fine_is_tight=[] if (r10_fine_tcent is None or r10_fine_tcent.is_tight is None) else list(r10_fine_tcent.is_tight),
+            fine_priors=None if (r10_fine_tcent is None or r10_fine_tcent.priors is None) else np.ascontiguousarray(r10_fine_tcent.priors, dtype=np.float64),
+            fine_cand=list(fine_cand_m),
+            fine_bounds=list(fine_bounds_m),
+            fine_val_scaler=None if fine_val_scaler_m is None else _pack_sc(fine_val_scaler_m),
+            fine_ecdf_specs=list(fine_ecdf_specs_m),
+            fine_ec_scaler=None if fine_ec_scaler_m is None else _pack_sc(fine_ec_scaler_m),
+            keep_cols=list(keep_cols),
+            val_names=list(val_names),
+            cad_names=list(cad_names),
+        )
+
     return FoldNumKMResult(
         Z_tr=Z_tr,
         Z_va=Z_va,
@@ -3778,6 +3887,7 @@ def fit_transform_fold_num_km(
         eff_sim_threshold=float(eff_sim_threshold),
         eff_seed_stop_sim=float(eff_seed_stop_sim),
         eff_merge_sim=float(eff_merge_sim),
+        fitted_model=fitted_model_out,
     )
 
 

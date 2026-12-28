@@ -395,6 +395,37 @@ def prepare_sentence_set_cache(
     return SentenceSetStudyCache(ctx=ctx_split, q=q_split, active=True, encoder_fingerprint=fp)
 
 
+def encode_sentence_set_split(
+    histories: Sequence[Any] | None,
+    note_embedder: Any | None,
+    *,
+    use_copy_forward_dedup: bool = False,
+) -> SentenceSetSplit | None:
+    """Encode a single split's canonical sentences strictly row-independently for .predict()."""
+    if histories is None or note_embedder is None:
+        return None
+    u_q, pall_q, pnov_q, plate_q, pnovw_q, platew_q = _extract_canonical_sentences_split(
+        histories, return_weights=True, use_copy_forward_dedup=use_copy_forward_dedup
+    )
+    if u_q:
+        E_q = _encode_unique_sentences_fixed(u_q, note_embedder)
+        d = int(E_q.shape[1]) if E_q.ndim == 2 else 0
+    else:
+        E_q = np.zeros((0, 0), dtype=np.float64)
+        d = 0
+    return SentenceSetSplit(
+        unique_embeds=E_q,
+        pat_all=pall_q,
+        pat_novel=pnov_q,
+        n_rows=len(histories),
+        embed_dim=d,
+        active=bool(d > 0),
+        pat_late_intra=plate_q,
+        pat_novel_weights=pnovw_q,
+        pat_late_intra_weights=platew_q,
+    )
+
+
 SENTENCE_SET_MAX_EXACT_SENTENCES: int = 4096
 SENTENCE_SET_NYSTROM_LANDMARKS: int = 1536
 SENTENCE_SET_BLOCK_SIZE: int = 512
@@ -509,6 +540,7 @@ def compute_set_rbf_gram_cross(
     nystrom_landmarks: int = SENTENCE_SET_NYSTROM_LANDMARKS,
     block_size: int = SENTENCE_SET_BLOCK_SIZE,
     meta_out: dict[str, Any] | None = None,
+    state_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]] | None:
     """Compute memory-bounded multi-scale Sentence-Set RBF Gram matrices strictly calibrated on tr.
 
@@ -640,6 +672,18 @@ def compute_set_rbf_gram_cross(
                     else:
                         K_ev[i] = np.mean(B_ct[locs], axis=0)
             K_evs.append(K_ev)
+        if state_out is not None:
+            state_out.clear()
+            state_out.update(
+                {
+                    "nystrom_mode": False,
+                    "gammas": tuple(float(g) for g in gammas),
+                    "med_u": float(med_u),
+                    "tr_unique_embeds": np.ascontiguousarray(E_tr, dtype=np.float64),
+                    "P_tr_csr": P_tr_csr,
+                    "h_tr": has_tr.copy(),
+                }
+            )
         return K_tt, K_evs, has_tr, has_evs
 
     # Memory-bounded canonical training-only sentence Nystrom for m_tr > max_exact_sentences
@@ -743,6 +787,19 @@ def compute_set_rbf_gram_cross(
                 K_ev[i] = Z_pat_tr @ z_i
         K_evs.append(K_ev)
 
+    if state_out is not None:
+        state_out.clear()
+        state_out.update(
+            {
+                "nystrom_mode": True,
+                "gammas": tuple(float(g) for g in gammas),
+                "med_u": float(med_u),
+                "ny_landmarks": np.ascontiguousarray(E_L, dtype=np.float64),
+                "ny_W_L": np.ascontiguousarray(W_L, dtype=np.float64),
+                "ny_Z_pat_tr": np.ascontiguousarray(Z_pat_tr, dtype=np.float64),
+                "h_tr": has_tr.copy(),
+            }
+        )
     return K_tt, K_evs, has_tr, has_evs
 
 
@@ -751,6 +808,8 @@ def double_center_masked_kernel(
     K_evs: Sequence[np.ndarray],
     has_tr: np.ndarray | None = None,
     has_evs: Sequence[np.ndarray | None] | None = None,
+    *,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Double-center PSD kernel strictly on valid tr rows; map invalid rows cleanly to 0.0."""
     n_t = int(K_tt.shape[0])
@@ -789,6 +848,17 @@ def double_center_masked_kernel(
             ev_rm = np.mean(K_esub, axis=1, keepdims=True)
             Kc_ev[np.ix_(idx_e, idx_t)] = K_esub - ev_rm - col_m + tot_m
         Kc_evs.append(Kc_ev)
+    if stats_out is not None:
+        stats_out.clear()
+        full_col_m = np.zeros(n_t, dtype=np.float64)
+        full_col_m[idx_t] = col_m.ravel()
+        stats_out.update(
+            {
+                "tr_col_mean": full_col_m,
+                "tr_grand_mean": float(tot_m),
+                "h_tr": None if has_tr is None else h_t.copy(),
+            }
+        )
     return Kc_tt, Kc_evs
 
 
@@ -800,6 +870,7 @@ def spectral_features_from_centered_gram(
     max_rank: int = 48,
     max_nystrom: int = 1024,
     eigenvalues_out: list[float] | None = None,
+    proj_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Deterministic spectral feature map Phi from a double-centered PSD Gram matrix.
 
@@ -939,6 +1010,17 @@ def spectral_features_from_centered_gram(
             row_i = np.ascontiguousarray(K_pe[i], dtype=np.float64)
             P_e[i] = np.sum(inv_sq_t * row_i[None, :], axis=1) * s_fac
         Phi_evs.append(_cap(P_e))
+    if proj_out is not None:
+        proj_out.clear()
+        proj_out.update(
+            {
+                "lm_idx": None if lm is None else np.ascontiguousarray(lm, dtype=np.int64),
+                "inv_sq": np.ascontiguousarray(inv_sq, dtype=np.float64),
+                "s_fac": float(math.sqrt(scale_n) / rms),
+                "tied_blocks": [(int(lo), int(hi)) for lo, hi in tied],
+                "h_tr": h_t.copy(),
+            }
+        )
     return Phi_tr_n, Phi_evs
 
 
@@ -949,8 +1031,11 @@ def fit_transform_sentence_set_blocks(
     max_rank_all: int = 32,
     max_rank_novel: int = 16,
     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
+    model_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], list[str]]:
     """Build strictly tr-fitted ``text_embed_set`` spectral block (ALL + cross-visit NOVEL)."""
+    if model_out is not None:
+        model_out.clear()
     n_tr = 0 if tr_split is None else tr_split.n_rows
     n_evs = [0 if ev is None else ev.n_rows for ev in ev_splits]
     if tr_split is None or not tr_split.active:
@@ -963,29 +1048,127 @@ def fit_transform_sentence_set_blocks(
     parts_tr: list[np.ndarray] = []
     parts_ev: list[list[np.ndarray]] = [[] for _ in ev_splits]
     names: list[str] = []
+    axes_specs: list[Any] = []
 
-    res_all = compute_set_rbf_gram_cross(tr_split, ev_splits, use_novel=False, gammas=gammas, min_tr_with_notes=4)
+    def _build_axis_spec(
+        use_nov: bool,
+        use_li: bool,
+        g_st: dict[str, Any],
+        dc_st: dict[str, Any],
+        pr_st: dict[str, Any],
+        f_names: list[str],
+    ) -> Any:
+        from .fitted_predict import SentenceSetAxisSpec
+
+        h_t = np.asarray(g_st["h_tr"], dtype=bool)
+        idx_t = np.flatnonzero(h_t)
+        lm = pr_st["lm_idx"]
+        inv_sq = np.asarray(pr_st["inv_sq"], dtype=np.float64)
+        n_t_local = int(h_t.size)
+        r_dim = int(inv_sq.shape[1])
+        V_full = np.zeros((n_t_local, r_dim), dtype=np.float64)
+        if lm is None:
+            V_full[idx_t] = inv_sq[idx_t]
+        else:
+            V_full[lm] = inv_sq
+            V_full[~h_t] = 0.0
+        col_m = np.asarray(dc_st["tr_col_mean"], dtype=np.float64)
+        tot_m = float(dc_st["tr_grand_mean"])
+        offset_vec = np.ascontiguousarray((col_m - tot_m) @ V_full, dtype=np.float64)
+        sum_inv_sq = np.ascontiguousarray(np.sum(V_full[idx_t], axis=0), dtype=np.float64)
+        if bool(g_st["nystrom_mode"]):
+            Z_pat_tr = np.asarray(g_st["ny_Z_pat_tr"], dtype=np.float64)
+            ny_W_phi = np.ascontiguousarray(Z_pat_tr[idx_t].T @ V_full[idx_t], dtype=np.float64)
+            ny_phi_mean = np.ascontiguousarray(np.mean(Z_pat_tr[idx_t], axis=0), dtype=np.float64)
+            return SentenceSetAxisSpec(
+                use_novel=use_nov,
+                use_late_intra=use_li,
+                gammas=tuple(g_st["gammas"]),
+                med_u=float(g_st["med_u"]),
+                tr_unique_embeds=np.zeros((0, 0), dtype=np.float64),
+                W_sent=np.zeros((0, r_dim), dtype=np.float64),
+                w_tr_mean=np.zeros(0, dtype=np.float64),
+                offset_vec=offset_vec,
+                sum_inv_sq=sum_inv_sq,
+                s_fac=float(pr_st["s_fac"]),
+                tied_blocks=list(pr_st["tied_blocks"]),
+                feat_names=list(f_names),
+                nystrom_mode=True,
+                ny_landmarks=g_st["ny_landmarks"],
+                ny_W_L=g_st["ny_W_L"],
+                ny_W_phi=ny_W_phi,
+                ny_phi_mean=ny_phi_mean,
+            )
+        P_csr = g_st["P_tr_csr"]
+        P_val = P_csr[idx_t]
+        W_sent = np.ascontiguousarray(P_val.T @ V_full[idx_t], dtype=np.float64)
+        w_tr_mean = np.ascontiguousarray(np.asarray(P_val.mean(axis=0), dtype=np.float64).ravel(), dtype=np.float64)
+        return SentenceSetAxisSpec(
+            use_novel=use_nov,
+            use_late_intra=use_li,
+            gammas=tuple(g_st["gammas"]),
+            med_u=float(g_st["med_u"]),
+            tr_unique_embeds=g_st["tr_unique_embeds"],
+            W_sent=W_sent,
+            w_tr_mean=w_tr_mean,
+            offset_vec=offset_vec,
+            sum_inv_sq=sum_inv_sq,
+            s_fac=float(pr_st["s_fac"]),
+            tied_blocks=list(pr_st["tied_blocks"]),
+            feat_names=list(f_names),
+            nystrom_mode=False,
+        )
+
+    g_st_all: dict[str, Any] = {}
+    res_all = compute_set_rbf_gram_cross(
+        tr_split, ev_splits, use_novel=False, gammas=gammas, min_tr_with_notes=4,
+        state_out=(g_st_all if model_out is not None else None),
+    )
     if res_all is not None:
         K_tt, K_evs, h_tr, h_evs = res_all
-        Kc_tt, Kc_evs = double_center_masked_kernel(K_tt, K_evs, h_tr, h_evs)
-        pt, pe_list = spectral_features_from_centered_gram(Kc_tt, Kc_evs, has_tr=h_tr, max_rank=max_rank_all)
+        dc_st_all: dict[str, Any] = {}
+        pr_st_all: dict[str, Any] = {}
+        Kc_tt, Kc_evs = double_center_masked_kernel(
+            K_tt, K_evs, h_tr, h_evs, stats_out=(dc_st_all if model_out is not None else None)
+        )
+        pt, pe_list = spectral_features_from_centered_gram(
+            Kc_tt, Kc_evs, has_tr=h_tr, max_rank=max_rank_all,
+            proj_out=(pr_st_all if model_out is not None else None),
+        )
         if pt.shape[1] > 0:
             parts_tr.append(pt)
             for idx_e, pe in enumerate(pe_list):
                 parts_ev[idx_e].append(pe)
-            names.extend(f"tset_all__{j:02d}" for j in range(pt.shape[1]))
+            fn_all = [f"tset_all__{j:02d}" for j in range(pt.shape[1])]
+            names.extend(fn_all)
+            if model_out is not None:
+                axes_specs.append(_build_axis_spec(False, False, g_st_all, dc_st_all, pr_st_all, fn_all))
 
     if max_rank_novel > 0:
-        res_nov = compute_set_rbf_gram_cross(tr_split, ev_splits, use_novel=True, gammas=gammas, min_tr_with_notes=10)
+        g_st_nov: dict[str, Any] = {}
+        res_nov = compute_set_rbf_gram_cross(
+            tr_split, ev_splits, use_novel=True, gammas=gammas, min_tr_with_notes=10,
+            state_out=(g_st_nov if model_out is not None else None),
+        )
         if res_nov is not None:
             Kn_tt, Kn_evs, hn_tr, hn_evs = res_nov
-            Knc_tt, Knc_evs = double_center_masked_kernel(Kn_tt, Kn_evs, hn_tr, hn_evs)
-            pnt, pne_list = spectral_features_from_centered_gram(Knc_tt, Knc_evs, has_tr=hn_tr, max_rank=max_rank_novel)
+            dc_st_nov: dict[str, Any] = {}
+            pr_st_nov: dict[str, Any] = {}
+            Knc_tt, Knc_evs = double_center_masked_kernel(
+                Kn_tt, Kn_evs, hn_tr, hn_evs, stats_out=(dc_st_nov if model_out is not None else None)
+            )
+            pnt, pne_list = spectral_features_from_centered_gram(
+                Knc_tt, Knc_evs, has_tr=hn_tr, max_rank=max_rank_novel,
+                proj_out=(pr_st_nov if model_out is not None else None),
+            )
             if pnt.shape[1] > 0:
                 parts_tr.append(pnt)
                 for idx_e, pne in enumerate(pne_list):
                     parts_ev[idx_e].append(pne)
-                names.extend(f"tset_nov__{j:02d}" for j in range(pnt.shape[1]))
+                fn_nov = [f"tset_nov__{j:02d}" for j in range(pnt.shape[1])]
+                names.extend(fn_nov)
+                if model_out is not None:
+                    axes_specs.append(_build_axis_spec(True, False, g_st_nov, dc_st_nov, pr_st_nov, fn_nov))
         if tr_split.pat_late_intra is not None and sum(len(p) > 0 for p in tr_split.pat_late_intra) >= 10:
             tr_li = SentenceSetSplit(
                 unique_embeds=tr_split.unique_embeds,
@@ -1012,18 +1195,35 @@ def fit_transform_sentence_set_blocks(
                 )
                 for ev in ev_splits
             ]
-            res_li = compute_set_rbf_gram_cross(tr_li, ev_lis, use_novel=True, gammas=gammas, min_tr_with_notes=10)
+            g_st_li: dict[str, Any] = {}
+            res_li = compute_set_rbf_gram_cross(
+                tr_li, ev_lis, use_novel=True, gammas=gammas, min_tr_with_notes=10,
+                state_out=(g_st_li if model_out is not None else None),
+            )
             if res_li is not None:
                 Kl_tt, Kl_evs, hl_tr, hl_evs = res_li
-                Klc_tt, Klc_evs = double_center_masked_kernel(Kl_tt, Kl_evs, hl_tr, hl_evs)
+                dc_st_li: dict[str, Any] = {}
+                pr_st_li: dict[str, Any] = {}
+                Klc_tt, Klc_evs = double_center_masked_kernel(
+                    Kl_tt, Kl_evs, hl_tr, hl_evs, stats_out=(dc_st_li if model_out is not None else None)
+                )
                 plt, ple_list = spectral_features_from_centered_gram(
-                    Klc_tt, Klc_evs, has_tr=hl_tr, max_rank=min(12, max_rank_novel)
+                    Klc_tt, Klc_evs, has_tr=hl_tr, max_rank=min(12, max_rank_novel),
+                    proj_out=(pr_st_li if model_out is not None else None),
                 )
                 if plt.shape[1] > 0:
                     parts_tr.append(plt)
                     for idx_e, ple in enumerate(ple_list):
                         parts_ev[idx_e].append(ple)
-                    names.extend(f"tset_late__{j:02d}" for j in range(plt.shape[1]))
+                    fn_li = [f"tset_late__{j:02d}" for j in range(plt.shape[1])]
+                    names.extend(fn_li)
+                    if model_out is not None:
+                        axes_specs.append(_build_axis_spec(True, True, g_st_li, dc_st_li, pr_st_li, fn_li))
+
+    if model_out is not None:
+        from .fitted_predict import FittedSentenceSetSpec
+
+        model_out["spec"] = FittedSentenceSetSpec(axes=axes_specs)
 
     if not parts_tr:
         return (
@@ -1047,6 +1247,8 @@ def fit_transform_sentence_set_blocks(
 def _compute_structured_block_kernels(
     X_tr: np.ndarray,
     X_evs: Sequence[np.ndarray | None],
+    *,
+    spec_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray]] | None:
     """Compute strictly tr-calibrated linear + multi-scale RBF/Laplacian kernels for one block."""
     if X_tr.ndim != 2 or X_tr.shape[0] < 4 or X_tr.shape[1] == 0:
@@ -1107,6 +1309,19 @@ def _compute_structured_block_kernels(
         K_lin_evs.append(K_le)
         K_nl_evs.append(K_ne)
 
+    if spec_out is not None:
+        spec_out.clear()
+        spec_out.update(
+            {
+                "keep_mask": keep.copy(),
+                "mu": np.ascontiguousarray(mu.ravel(), dtype=np.float64),
+                "sd": np.ascontiguousarray(sd.ravel(), dtype=np.float64),
+                "Xt": np.ascontiguousarray(Xt, dtype=np.float64),
+                "a2_t": np.ascontiguousarray(a2_t.ravel(), dtype=np.float64),
+                "med_d2": float(med_d2),
+                "med_d": float(med_d),
+            }
+        )
     return K_lin_tt, K_lin_evs, K_nl_tt, K_nl_evs
 
 
@@ -1124,6 +1339,7 @@ def build_mkl_tensor_feature_dicts(
     gammas: tuple[float, ...] = (0.5, 2.0, 8.0),
     include_sem_and_struct_tensors: bool = False,
     include_r10_extended_blocks: bool = False,
+    model_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray]], dict[str, list[str]], tuple[str, ...]]:
     """Build per-modality clean structured + bounded K_T_set + Schur-product tensor blocks.
 
@@ -1137,8 +1353,15 @@ def build_mkl_tensor_feature_dicts(
     """
     if sentence_spectra_out is not None:
         sentence_spectra_out.clear()
+    if model_out is not None:
+        model_out.clear()
     b_tr: dict[str, np.ndarray] = {}
     b_evs: list[dict[str, np.ndarray]] = [{} for _ in blocks_evs]
+
+    mkl_struct_specs: dict[str, Any] = {}
+    mkl_text_struct_specs: dict[str, Any] = {}
+    mkl_sent_specs: dict[str, Any] = {}
+    mkl_gram_projs: list[Any] = []
 
     def _add_gram(
         nm: str,
@@ -1147,12 +1370,42 @@ def build_mkl_tensor_feature_dicts(
         rk: int,
         h_tr: np.ndarray | None = None,
         h_evs: Sequence[np.ndarray | None] | None = None,
+        *,
+        src_kind: str = "",
+        src_a: str = "",
+        src_b: str = "",
+        use_centered_left: bool = False,
     ) -> tuple[np.ndarray, list[np.ndarray]]:
-        Kc_tt, Kc_evs = double_center_masked_kernel(Ktt, Kevs, h_tr, h_evs)
+        dc_st: dict[str, Any] = {}
+        pr_st: dict[str, Any] = {}
+        Kc_tt, Kc_evs = double_center_masked_kernel(
+            Ktt, Kevs, h_tr, h_evs, stats_out=(dc_st if model_out is not None else None)
+        )
         spectrum = [] if sentence_spectra_out is not None and h_tr is not None else None
         ft, fe_l = spectral_features_from_centered_gram(
-            Kc_tt, Kc_evs, has_tr=h_tr, max_rank=rk, eigenvalues_out=spectrum
+            Kc_tt, Kc_evs, has_tr=h_tr, max_rank=rk, eigenvalues_out=spectrum,
+            proj_out=(pr_st if model_out is not None else None),
         )
+        if model_out is not None:
+            from .fitted_predict import MKLGramProjSpec
+
+            mkl_gram_projs.append(
+                MKLGramProjSpec(
+                    name=str(nm),
+                    src_kind=str(src_kind),
+                    src_a=str(src_a),
+                    src_b=str(src_b),
+                    use_centered_left=bool(use_centered_left),
+                    use_has_mask=(h_tr is not None),
+                    tr_col_mean=dc_st.get("tr_col_mean", np.zeros(Ktt.shape[0], dtype=np.float64)),
+                    tr_grand_mean=float(dc_st.get("tr_grand_mean", 0.0)),
+                    h_tr=dc_st.get("h_tr"),
+                    lm_idx=pr_st.get("lm_idx"),
+                    inv_sq=pr_st.get("inv_sq", np.zeros((0, 0), dtype=np.float64)),
+                    s_fac=float(pr_st.get("s_fac", 1.0)),
+                    tied_blocks=list(pr_st.get("tied_blocks", [])),
+                )
+            )
         if ft.shape[1] > 0:
             if spectrum is not None and sentence_spectra_out is not None:
                 sentence_spectra_out[nm] = spectrum
@@ -1173,32 +1426,87 @@ def build_mkl_tensor_feature_dicts(
                 (be[mnm] if (be is not None and mnm in be) else None)
                 for be in blocks_evs
             ]
-            res_k = _compute_structured_block_kernels(blocks_tr[mnm], ev_mats)
+            st_d: dict[str, Any] = {}
+            res_k = _compute_structured_block_kernels(
+                blocks_tr[mnm], ev_mats, spec_out=(st_d if model_out is not None else None)
+            )
             if res_k is not None:
                 struct_grams[mnm] = res_k
-                _add_gram(f"mkl_{mnm}_lin", res_k[0], res_k[1], min(24, max_rank_struct))
-                _add_gram(f"mkl_{mnm}_nl", res_k[2], res_k[3], max_rank_struct)
+                if model_out is not None:
+                    from .fitted_predict import MKLStructKernelSpec
+
+                    mkl_struct_specs[mnm] = MKLStructKernelSpec(block_name=mnm, **st_d)
+                _add_gram(f"mkl_{mnm}_lin", res_k[0], res_k[1], min(24, max_rank_struct), src_kind="struct_lin", src_a=mnm)
+                _add_gram(f"mkl_{mnm}_nl", res_k[2], res_k[3], max_rank_struct, src_kind="struct_nl", src_a=mnm)
 
     if sent_tr is not None and sent_tr.active:
         for kind, min_notes, text_rank, tensor_rank in (
             ("all", 4, max_rank_text, max_rank_tensor),
             ("nov", 10, min(32, max_rank_text), min(24, max_rank_tensor)),
         ):
+            sg_st: dict[str, Any] = {}
             text_gram = compute_set_rbf_gram_cross(
-                sent_tr, sent_evs, use_novel=(kind == "nov"), gammas=gammas, min_tr_with_notes=min_notes
+                sent_tr, sent_evs, use_novel=(kind == "nov"), gammas=gammas, min_tr_with_notes=min_notes,
+                state_out=(sg_st if model_out is not None else None),
             )
             if text_gram is None:
                 continue
             Kt, Kt_evs, has_tr, has_evs = text_gram
-            Ktc, Ktc_evs = _add_gram(f"mkl_tset_{kind}", Kt, Kt_evs, text_rank, has_tr, has_evs)
+            if model_out is not None:
+                from .fitted_predict import MKLSentenceKernelSpec
+
+                if bool(sg_st["nystrom_mode"]):
+                    mkl_sent_specs[kind] = MKLSentenceKernelSpec(
+                        kind=kind,
+                        gammas=tuple(sg_st["gammas"]),
+                        med_u=float(sg_st["med_u"]),
+                        tr_unique_embeds=np.zeros((0, 0), dtype=np.float64),
+                        tr_row_sent_weights=np.zeros((0, 0), dtype=np.float64),
+                        h_tr=sg_st["h_tr"],
+                        nystrom_mode=True,
+                        ny_landmarks=sg_st["ny_landmarks"],
+                        ny_W_L=sg_st["ny_W_L"],
+                        ny_Z_pat_tr=sg_st["ny_Z_pat_tr"],
+                    )
+                else:
+                    mkl_sent_specs[kind] = MKLSentenceKernelSpec(
+                        kind=kind,
+                        gammas=tuple(sg_st["gammas"]),
+                        med_u=float(sg_st["med_u"]),
+                        tr_unique_embeds=sg_st["tr_unique_embeds"],
+                        tr_row_sent_weights=np.ascontiguousarray(sg_st["P_tr_csr"].toarray(), dtype=np.float64),
+                        h_tr=sg_st["h_tr"],
+                        nystrom_mode=False,
+                    )
+            Ktc, Ktc_evs = _add_gram(f"mkl_tset_{kind}", Kt, Kt_evs, text_rank, has_tr, has_evs, src_kind="tset", src_a=kind)
             for mnm, (_, _, Ks, Ks_evs) in struct_grams.items():
-                if use_centered_tensor or include_r10_extended_blocks:
-                    Ks, Ks_evs = double_center_masked_kernel(Ks, Ks_evs, has_tr, has_evs)
+                use_cl = bool(use_centered_tensor or include_r10_extended_blocks)
+                if use_cl:
+                    pc_st: dict[str, Any] = {}
+                    Ks, Ks_evs = double_center_masked_kernel(
+                        Ks, Ks_evs, has_tr, has_evs, stats_out=(pc_st if model_out is not None else None)
+                    )
+                    if model_out is not None:
+                        from .fitted_predict import MKLGramProjSpec
+
+                        mkl_gram_projs.append(
+                            MKLGramProjSpec(
+                                name=f"_c_{mnm}_mkl_tset_{kind}",
+                                src_kind="pre_center_struct",
+                                src_a=mnm,
+                                src_b=f"mkl_tset_{kind}",
+                                use_has_mask=True,
+                                tr_col_mean=pc_st.get("tr_col_mean", np.zeros(Ks.shape[0], dtype=np.float64)),
+                                tr_grand_mean=float(pc_st.get("tr_grand_mean", 0.0)),
+                                h_tr=pc_st.get("h_tr"),
+                            )
+                        )
                 # Center the product too, since the two factors can be correlated.
                 _add_gram(
                     f"mkl_{mnm}_x_t{kind}", Ks * Ktc,
                     [s * t for s, t in zip(Ks_evs, Ktc_evs, strict=True)],
                     tensor_rank, has_tr, has_evs,
+                    src_kind="schur_tset", src_a=mnm, src_b=f"mkl_tset_{kind}", use_centered_left=use_cl,
                 )
 
     if include_sem_and_struct_tensors:
@@ -1216,19 +1524,41 @@ def build_mkl_tensor_feature_dicts(
                 (be[tkey] if (be is not None and tkey in be) else None)
                 for be in blocks_evs
             ]
+            lspec_lex: Any = None
             if tkey == "text_lexical":
-                tr_lex_s, evs_lex_s, _ = _r10_pool_ridge_whitened_svd(
+                tr_lex_s, evs_lex_s, lspec_lex = _r10_pool_ridge_whitened_svd(
                     blocks_tr[tkey], ev_t, max_rank=min(48, max(8, blocks_tr[tkey].shape[0] // 3))
                 )
                 if tr_lex_s.shape[1] == 0:
                     continue
-                res_t = _compute_structured_block_kernels(tr_lex_s, evs_lex_s)
+                st_t_d: dict[str, Any] = {}
+                res_t = _compute_structured_block_kernels(
+                    tr_lex_s, evs_lex_s, spec_out=(st_t_d if model_out is not None else None)
+                )
             else:
-                res_t = _compute_structured_block_kernels(blocks_tr[tkey], ev_t)
+                st_t_d = {}
+                res_t = _compute_structured_block_kernels(
+                    blocks_tr[tkey], ev_t, spec_out=(st_t_d if model_out is not None else None)
+                )
             if res_t is None:
                 continue
+            if model_out is not None:
+                from .fitted_predict import MKLStructKernelSpec
+
+                if lspec_lex is not None:
+                    mkl_text_struct_specs[ttag] = MKLStructKernelSpec(
+                        block_name=tkey,
+                        **st_t_d,
+                        lex_mu_raw=lspec_lex.mu_raw.copy(),
+                        lex_rms_row=float(lspec_lex.rms_row),
+                        lex_mu_z=lspec_lex.mu_z.copy(),
+                        lex_W_proj=lspec_lex.W_proj.copy(),
+                    )
+                else:
+                    mkl_text_struct_specs[ttag] = MKLStructKernelSpec(block_name=tkey, **st_t_d)
             Kt_nl, Kt_nl_evs = _add_gram(
-                f"mkl_{ttag}_nl", res_t[2], res_t[3], min(32, max_rank_text)
+                f"mkl_{ttag}_nl", res_t[2], res_t[3], min(32, max_rank_text),
+                src_kind="text_nl", src_a=ttag,
             )
             for mnm, (_, _, Ks, Ks_evs) in struct_grams.items():
                 Ksc, Ksc_evs = double_center_masked_kernel(Ks, Ks_evs, None, None)
@@ -1237,6 +1567,7 @@ def build_mkl_tensor_feature_dicts(
                     Ksc * Kt_nl,
                     [s * t for s, t in zip(Ksc_evs, Kt_nl_evs, strict=True)],
                     min(24, max_rank_tensor),
+                    src_kind="schur_centered", src_a=f"mkl_{mnm}_nl", src_b=f"mkl_{ttag}_nl",
                 )
         s_keys = sorted(struct_grams.keys())
         for i_s in range(len(s_keys)):
@@ -1252,9 +1583,20 @@ def build_mkl_tensor_feature_dicts(
                     K1c * K2c,
                     [a * b for a, b in zip(K1c_evs, K2c_evs, strict=True)],
                     min(24, max_rank_tensor),
+                    src_kind="schur_centered", src_a=f"mkl_{m1}_nl", src_b=f"mkl_{m2}_nl",
                 )
 
     order = tuple(b_tr.keys())
+    if model_out is not None:
+        from .fitted_predict import MKLTransformSpec
+
+        model_out["spec"] = MKLTransformSpec(
+            struct_specs=mkl_struct_specs,
+            text_struct_specs=mkl_text_struct_specs,
+            sent_specs=mkl_sent_specs,
+            gram_projs=mkl_gram_projs,
+            block_order=order,
+        )
     fnames = {k: [f"{k}__{j:02d}" for j in range(b_tr[k].shape[1])] for k in order}
     return b_tr, b_evs, fnames, order
 

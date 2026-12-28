@@ -2965,6 +2965,71 @@ class _MultivariateMARManualScaler:
             Z_out = np.hstack([Z_out, M_z])
         return np.ascontiguousarray(Z_out, dtype=np.float64)
 
+    def export_fitted_state(self) -> dict[str, Any]:
+        return {
+            "clip_value": float(self.clip_value),
+            "mar_impute": bool(self.mar_impute),
+            "mar_min_loo_r2": float(self.mar_min_loo_r2),
+            "mar_min_obs": int(self.mar_min_obs),
+            "mar_max_iter": int(self.mar_max_iter),
+            "mar_max_predictors": int(self.mar_max_predictors),
+            "n_features": int(self.n_features),
+            "is_binary": self.is_binary.copy(),
+            "is_low_card_ord": self.is_low_card_ord.copy(),
+            "non_const_obs": self.non_const_obs.copy(),
+            "non_const": self.non_const.copy(),
+            "loc1": self._loc1.copy(),
+            "scale1": self._scale1.copy(),
+            "loc1b": self._loc1b.copy(),
+            "scale1b": self._scale1b.copy(),
+            "jacobi_steps": [
+                (W_t.copy(), b0_t.copy(), active_t.copy()) for W_t, b0_t, active_t in self._jacobi_steps
+            ],
+            "mar_imputed_cols": list(self.mar_imputed_cols),
+            "mar_loo_r2": {str(k): float(v) for k, v in self.mar_loo_r2.items()},
+            "post_mean": self._post_mean.copy(),
+            "post_std": self._post_std.copy(),
+            "miss_cols": self._miss_cols.copy(),
+            "miss_mean": self._miss_mean.copy(),
+            "miss_std": self._miss_std.copy(),
+        }
+
+    @classmethod
+    def from_fitted_state(cls, state: Mapping[str, Any]) -> _MultivariateMARManualScaler:
+        obj = cls(
+            clip_value=float(state["clip_value"]),
+            mar_impute=bool(state["mar_impute"]),
+            mar_min_loo_r2=float(state["mar_min_loo_r2"]),
+            mar_min_obs=int(state["mar_min_obs"]),
+            mar_max_iter=int(state["mar_max_iter"]),
+            mar_max_predictors=int(state["mar_max_predictors"]),
+        )
+        obj.n_features = int(state["n_features"])
+        obj.is_binary = np.ascontiguousarray(state["is_binary"], dtype=bool)
+        obj.is_low_card_ord = np.ascontiguousarray(state["is_low_card_ord"], dtype=bool)
+        obj.non_const_obs = np.ascontiguousarray(state["non_const_obs"], dtype=bool)
+        obj.non_const = np.ascontiguousarray(state["non_const"], dtype=bool)
+        obj._loc1 = np.ascontiguousarray(state["loc1"], dtype=np.float64)
+        obj._scale1 = np.ascontiguousarray(state["scale1"], dtype=np.float64)
+        obj._loc1b = np.ascontiguousarray(state["loc1b"], dtype=np.float64)
+        obj._scale1b = np.ascontiguousarray(state["scale1b"], dtype=np.float64)
+        obj._jacobi_steps = [
+            (
+                np.ascontiguousarray(W_t, dtype=np.float64),
+                np.ascontiguousarray(b0_t, dtype=np.float64),
+                np.ascontiguousarray(active_t, dtype=bool),
+            )
+            for W_t, b0_t, active_t in state["jacobi_steps"]
+        ]
+        obj.mar_imputed_cols = tuple(int(c) for c in state["mar_imputed_cols"])
+        obj.mar_loo_r2 = {int(k): float(v) for k, v in state["mar_loo_r2"].items()}
+        obj._post_mean = np.ascontiguousarray(state["post_mean"], dtype=np.float64)
+        obj._post_std = np.ascontiguousarray(state["post_std"], dtype=np.float64)
+        obj._miss_cols = np.ascontiguousarray(state["miss_cols"], dtype=np.int64)
+        obj._miss_mean = np.ascontiguousarray(state["miss_mean"], dtype=np.float64)
+        obj._miss_std = np.ascontiguousarray(state["miss_std"], dtype=np.float64)
+        return obj
+
 
 class _AffineRobustScalerV2:
     """Fold-local robust scaler supporting upper-bound imputation for ``days_since_last`` cols."""
@@ -3093,6 +3158,34 @@ class _AffineRobustScalerV2:
         if Z.shape[1] == 0:
             return Z
         return np.ascontiguousarray(Z[:, self.keep_mask], dtype=np.float64)
+
+    def export_fitted_state(self) -> dict[str, Any]:
+        return {
+            "clip_value": float(self.clip_value),
+            "n_features": int(self.n_features),
+            "fill_values": self.fill_values.copy(),
+            "is_binary": self.is_binary.copy(),
+            "loc1": self.loc1.copy(),
+            "scale1": self.scale1.copy(),
+            "loc2": self.loc2.copy(),
+            "scale2": self.scale2.copy(),
+            "non_const": self.non_const.copy(),
+            "keep_mask": self.keep_mask.copy(),
+        }
+
+    @classmethod
+    def from_fitted_state(cls, state: Mapping[str, Any]) -> _AffineRobustScalerV2:
+        obj = cls(clip_value=float(state["clip_value"]))
+        obj.n_features = int(state["n_features"])
+        obj.fill_values = np.ascontiguousarray(state["fill_values"], dtype=np.float64)
+        obj.is_binary = np.ascontiguousarray(state["is_binary"], dtype=bool)
+        obj.loc1 = np.ascontiguousarray(state["loc1"], dtype=np.float64)
+        obj.scale1 = np.ascontiguousarray(state["scale1"], dtype=np.float64)
+        obj.loc2 = np.ascontiguousarray(state["loc2"], dtype=np.float64)
+        obj.scale2 = np.ascontiguousarray(state["scale2"], dtype=np.float64)
+        obj.non_const = np.ascontiguousarray(state["non_const"], dtype=bool)
+        obj.keep_mask = np.ascontiguousarray(state["keep_mask"], dtype=bool)
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -3719,6 +3812,79 @@ class _LightweightNoteEmbedAdapter:
         self._fitted = True
         return np.ascontiguousarray(Z_sem, dtype=np.float64), np.ascontiguousarray(Z_drift, dtype=np.float64)
 
+    def export_fitted_state(self) -> dict[str, Any]:
+        return {
+            "provider_kind": "LightweightNoteEmbedAdapter",
+            "recency_taus": [float(self.recency_taus[0]), float(self.recency_taus[1])],
+            "sem_mean_dim": int(self.sem_mean_dim),
+            "sem_rec_dim": int(self.sem_rec_dim),
+            "drift_svd_dim": int(self.drift_svd_dim),
+            "clip_value": float(self.clip_value),
+            "fitted": bool(self._fitted),
+            "active": bool(self._active),
+            "has_recency": bool(self._has_recency),
+            "has_temporal": bool(self._has_temporal),
+            "has_multi": bool(self._has_multi),
+            "embed_dim": int(self._embed_dim),
+            "mean_mu": self._mean_mu.copy(),
+            "mean_proj": self._mean_proj.copy(),
+            "mean_s_mu": self._mean_s_mu.copy(),
+            "mean_s_rms": float(self._mean_s_rms),
+            "rec30_mu": self._rec30_mu.copy(),
+            "rec30_proj": self._rec30_proj.copy(),
+            "rec30_s_mu": self._rec30_s_mu.copy(),
+            "rec30_s_rms": float(self._rec30_s_rms),
+            "rec180_mu": self._rec180_mu.copy(),
+            "rec180_proj": self._rec180_proj.copy(),
+            "rec180_s_mu": self._rec180_s_mu.copy(),
+            "rec180_s_rms": float(self._rec180_s_rms),
+            "drift_mu": self._drift_mu.copy(),
+            "drift_proj": self._drift_proj.copy(),
+            "drift_s_mu": self._drift_s_mu.copy(),
+            "drift_s_rms": float(self._drift_s_rms),
+            "traj_scaler": self._traj_scaler.export_fitted_state(),
+            "sem_feat_names": list(self.sem_feat_names),
+            "drift_feat_names": list(self.drift_feat_names),
+        }
+
+    @classmethod
+    def from_fitted_state(cls, state: Mapping[str, Any], *, encoder: Any) -> _LightweightNoteEmbedAdapter:
+        rt = state["recency_taus"]
+        obj = cls(
+            encoder,
+            recency_taus=(float(rt[0]), float(rt[1])),
+            sem_mean_dim=int(state["sem_mean_dim"]),
+            sem_rec_dim=int(state["sem_rec_dim"]),
+            drift_svd_dim=int(state["drift_svd_dim"]),
+            clip_value=float(state["clip_value"]),
+        )
+        obj._fitted = bool(state["fitted"])
+        obj._active = bool(state["active"])
+        obj._has_recency = bool(state["has_recency"])
+        obj._has_temporal = bool(state["has_temporal"])
+        obj._has_multi = bool(state["has_multi"])
+        obj._embed_dim = int(state["embed_dim"])
+        obj._mean_mu = np.ascontiguousarray(state["mean_mu"], dtype=np.float64)
+        obj._mean_proj = np.ascontiguousarray(state["mean_proj"], dtype=np.float64)
+        obj._mean_s_mu = np.ascontiguousarray(state["mean_s_mu"], dtype=np.float64)
+        obj._mean_s_rms = float(state["mean_s_rms"])
+        obj._rec30_mu = np.ascontiguousarray(state["rec30_mu"], dtype=np.float64)
+        obj._rec30_proj = np.ascontiguousarray(state["rec30_proj"], dtype=np.float64)
+        obj._rec30_s_mu = np.ascontiguousarray(state["rec30_s_mu"], dtype=np.float64)
+        obj._rec30_s_rms = float(state["rec30_s_rms"])
+        obj._rec180_mu = np.ascontiguousarray(state["rec180_mu"], dtype=np.float64)
+        obj._rec180_proj = np.ascontiguousarray(state["rec180_proj"], dtype=np.float64)
+        obj._rec180_s_mu = np.ascontiguousarray(state["rec180_s_mu"], dtype=np.float64)
+        obj._rec180_s_rms = float(state["rec180_s_rms"])
+        obj._drift_mu = np.ascontiguousarray(state["drift_mu"], dtype=np.float64)
+        obj._drift_proj = np.ascontiguousarray(state["drift_proj"], dtype=np.float64)
+        obj._drift_s_mu = np.ascontiguousarray(state["drift_s_mu"], dtype=np.float64)
+        obj._drift_s_rms = float(state["drift_s_rms"])
+        obj._traj_scaler = _AffineRobustScalerV2.from_fitted_state(state["traj_scaler"])
+        obj.sem_feat_names = list(state["sem_feat_names"])
+        obj.drift_feat_names = list(state["drift_feat_names"])
+        return obj
+
     def transform_batch(self, batch: _LightweightEmbedBatch) -> tuple[np.ndarray, np.ndarray]:
         if not self._fitted:
             raise RuntimeError("Lightweight note embed adapter not fitted")
@@ -3766,6 +3932,79 @@ class _LightweightNoteEmbedAdapter:
         Z_drift = np.hstack(drift_parts) if drift_parts else np.zeros((n, 0), dtype=np.float64)
 
         return np.ascontiguousarray(Z_sem, dtype=np.float64), np.ascontiguousarray(Z_drift, dtype=np.float64)
+
+    def export_fitted_state(self) -> dict[str, Any]:
+        return {
+            "provider_kind": "LightweightNoteEmbedAdapter",
+            "recency_taus": [float(self.recency_taus[0]), float(self.recency_taus[1])],
+            "sem_mean_dim": int(self.sem_mean_dim),
+            "sem_rec_dim": int(self.sem_rec_dim),
+            "drift_svd_dim": int(self.drift_svd_dim),
+            "clip_value": float(self.clip_value),
+            "fitted": bool(self._fitted),
+            "active": bool(self._active),
+            "has_recency": bool(self._has_recency),
+            "has_temporal": bool(self._has_temporal),
+            "has_multi": bool(self._has_multi),
+            "embed_dim": int(self._embed_dim),
+            "mean_mu": self._mean_mu.copy(),
+            "mean_proj": self._mean_proj.copy(),
+            "mean_s_mu": self._mean_s_mu.copy(),
+            "mean_s_rms": float(self._mean_s_rms),
+            "rec30_mu": self._rec30_mu.copy(),
+            "rec30_proj": self._rec30_proj.copy(),
+            "rec30_s_mu": self._rec30_s_mu.copy(),
+            "rec30_s_rms": float(self._rec30_s_rms),
+            "rec180_mu": self._rec180_mu.copy(),
+            "rec180_proj": self._rec180_proj.copy(),
+            "rec180_s_mu": self._rec180_s_mu.copy(),
+            "rec180_s_rms": float(self._rec180_s_rms),
+            "drift_mu": self._drift_mu.copy(),
+            "drift_proj": self._drift_proj.copy(),
+            "drift_s_mu": self._drift_s_mu.copy(),
+            "drift_s_rms": float(self._drift_s_rms),
+            "traj_scaler": self._traj_scaler.export_fitted_state(),
+            "sem_feat_names": list(self.sem_feat_names),
+            "drift_feat_names": list(self.drift_feat_names),
+        }
+
+    @classmethod
+    def from_fitted_state(cls, state: Mapping[str, Any], *, encoder: Any) -> _LightweightNoteEmbedAdapter:
+        rt = state["recency_taus"]
+        obj = cls(
+            encoder,
+            recency_taus=(float(rt[0]), float(rt[1])),
+            sem_mean_dim=int(state["sem_mean_dim"]),
+            sem_rec_dim=int(state["sem_rec_dim"]),
+            drift_svd_dim=int(state["drift_svd_dim"]),
+            clip_value=float(state["clip_value"]),
+        )
+        obj._fitted = bool(state["fitted"])
+        obj._active = bool(state["active"])
+        obj._has_recency = bool(state["has_recency"])
+        obj._has_temporal = bool(state["has_temporal"])
+        obj._has_multi = bool(state["has_multi"])
+        obj._embed_dim = int(state["embed_dim"])
+        obj._mean_mu = np.ascontiguousarray(state["mean_mu"], dtype=np.float64)
+        obj._mean_proj = np.ascontiguousarray(state["mean_proj"], dtype=np.float64)
+        obj._mean_s_mu = np.ascontiguousarray(state["mean_s_mu"], dtype=np.float64)
+        obj._mean_s_rms = float(state["mean_s_rms"])
+        obj._rec30_mu = np.ascontiguousarray(state["rec30_mu"], dtype=np.float64)
+        obj._rec30_proj = np.ascontiguousarray(state["rec30_proj"], dtype=np.float64)
+        obj._rec30_s_mu = np.ascontiguousarray(state["rec30_s_mu"], dtype=np.float64)
+        obj._rec30_s_rms = float(state["rec30_s_rms"])
+        obj._rec180_mu = np.ascontiguousarray(state["rec180_mu"], dtype=np.float64)
+        obj._rec180_proj = np.ascontiguousarray(state["rec180_proj"], dtype=np.float64)
+        obj._rec180_s_mu = np.ascontiguousarray(state["rec180_s_mu"], dtype=np.float64)
+        obj._rec180_s_rms = float(state["rec180_s_rms"])
+        obj._drift_mu = np.ascontiguousarray(state["drift_mu"], dtype=np.float64)
+        obj._drift_proj = np.ascontiguousarray(state["drift_proj"], dtype=np.float64)
+        obj._drift_s_mu = np.ascontiguousarray(state["drift_s_mu"], dtype=np.float64)
+        obj._drift_s_rms = float(state["drift_s_rms"])
+        obj._traj_scaler = _AffineRobustScalerV2.from_fitted_state(state["traj_scaler"])
+        obj.sem_feat_names = list(state["sem_feat_names"])
+        obj.drift_feat_names = list(state["drift_feat_names"])
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -5154,6 +5393,31 @@ class MultimodalLongitudinalFeaturizerV2:
         else:
             raise ValueError("At least one of X_manual or histories must be provided")
 
+        if n == 0:
+            if self._has_manual and Xm is None:
+                raise ValueError("Featurizer was fitted with X_manual, but X_manual=None in transform()")
+            if (self._ts_active or self._tn_active or self._text_active or self._cad_active) and (
+                _parsed is None and histories is None
+            ):
+                raise ValueError("Featurizer was fitted with histories, but histories=None in transform()")
+            z_sp = (
+                np.zeros((0, len(self._embed_sparse_feat_names)), dtype=np.float64)
+                if self._embed_sparse_block_name is not None
+                else None
+            )
+            return self._pack_blocks(
+                np.zeros((0, len(self._manual_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._ts_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._tn_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._embed_sem_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._embed_drift_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._svd_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._temp_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._lex_feat_names)), dtype=np.float64),
+                np.zeros((0, len(self._cad_feat_names)), dtype=np.float64),
+                Z_emb_sparse=z_sp,
+            )
+
         if self._has_manual:
             if Xm is None:
                 raise ValueError("Featurizer was fitted with X_manual, but X_manual=None in transform()")
@@ -5526,3 +5790,292 @@ class MultimodalLongitudinalFeaturizerV2:
         else:
             q_blocks = self.transform(study.X_manual_q, study.histories_q)
         return tr_blocks, va_blocks, q_blocks
+
+    def export_fitted_state(self) -> dict[str, Any]:
+        """Export pure-data fitted featurizer state (zero patient lists, zero pickle)."""
+        if not self._fitted:
+            raise RuntimeError("MultimodalLongitudinalFeaturizerV2 must be fitted before export_fitted_state()")
+        embed_provider_state: dict[str, Any] | None = None
+        if self._embed_fitted_provider is not None:
+            if not hasattr(self._embed_fitted_provider, "export_fitted_state"):
+                raise TypeError(
+                    f"Fitted note embedder provider {type(self._embed_fitted_provider).__name__} does not implement export_fitted_state()"
+                )
+            embed_provider_state = self._embed_fitted_provider.export_fitted_state()
+        elif self._embed_fitted_lightweight is not None:
+            embed_provider_state = self._embed_fitted_lightweight.export_fitted_state()
+
+        raw_slice = self._manual_metadata.get("manual_raw_slice", slice(0, 0))
+        miss_slice = self._manual_metadata.get("manual_missing_indicator_slice", slice(0, 0))
+        manual_meta_ser = {
+            "manual_n_raw": int(self._manual_metadata.get("manual_n_raw", 0)),
+            "manual_raw_slice": [int(raw_slice.start or 0), int(raw_slice.stop or 0)],
+            "manual_missing_indicator_slice": [int(miss_slice.start or 0), int(miss_slice.stop or 0)],
+            "manual_is_binary": [bool(v) for v in self._manual_metadata.get("manual_is_binary", ())],
+            "manual_binary_indices": [int(v) for v in self._manual_metadata.get("manual_binary_indices", ())],
+            "manual_continuous_indices": [int(v) for v in self._manual_metadata.get("manual_continuous_indices", ())],
+            "manual_low_cardinality_indices": [int(v) for v in self._manual_metadata.get("manual_low_cardinality_indices", ())],
+            "manual_missing_indicator_indices": [int(v) for v in self._manual_metadata.get("manual_missing_indicator_indices", ())],
+            "manual_missing_source_cols": [int(v) for v in self._manual_metadata.get("manual_missing_source_cols", ())],
+            "manual_mar_imputed_cols": [int(v) for v in self._manual_metadata.get("manual_mar_imputed_cols", ())],
+            "manual_mar_loo_r2": {str(k): float(v) for k, v in self._manual_metadata.get("manual_mar_loo_r2", {}).items()},
+        }
+        return {
+            "config": {
+                "max_svd_vocab": int(self.max_svd_vocab),
+                "svd_lexical_dim": int(self.svd_lexical_dim),
+                "svd_rec30_dim": int(self.svd_rec30_dim),
+                "svd_rec180_dim": int(self.svd_rec180_dim),
+                "svd_delta_dim": int(self.svd_delta_dim),
+                "svd_novel_dim": int(self.svd_novel_dim),
+                "max_lexical_features": int(self.max_lexical_features),
+                "max_temporal_rec30_features": int(self.max_temporal_rec30_features),
+                "max_temporal_rec180_features": int(self.max_temporal_rec180_features),
+                "max_temporal_delta_features": int(self.max_temporal_delta_features),
+                "max_temporal_novel_features": int(self.max_temporal_novel_features),
+                "max_temporal_peak_features": int(self.max_temporal_peak_features),
+                "max_numeric_keys": int(self.max_numeric_keys),
+                "min_numeric_key_fraction": float(self.min_numeric_key_fraction),
+                "max_note_types": int(self.max_note_types),
+                "min_df_fraction": float(self.min_df_fraction),
+                "max_df_fraction": float(self.max_df_fraction),
+                "recency_taus": [float(self.recency_taus[0]), float(self.recency_taus[1])],
+                "max_pre_scope": int(self.max_pre_scope),
+                "max_post_scope": int(self.max_post_scope),
+                "mar_impute_manual": bool(self.mar_impute_manual),
+                "mar_impute_ts": bool(self.mar_impute_ts),
+                "mar_min_loo_r2": float(self.mar_min_loo_r2),
+                "mar_min_obs": int(self.mar_min_obs),
+                "mar_max_iter": int(self.mar_max_iter),
+                "clip_value": float(self.clip_value),
+                "include_prefix_tokens": bool(self.include_prefix_tokens),
+                "embed_sem_mean_dim": int(self.embed_sem_mean_dim),
+                "embed_sem_rec_dim": int(self.embed_sem_rec_dim),
+                "embed_drift_svd_dim": int(self.embed_drift_svd_dim),
+                "use_copy_forward_dedup": bool(self.use_copy_forward_dedup),
+            },
+            "has_manual": bool(self._has_manual),
+            "has_histories": bool(self._has_histories),
+            "manual_scaler": self._manual_scaler.export_fitted_state(),
+            "manual_raw_names": list(self._manual_raw_names),
+            "manual_feat_names": list(self._manual_feat_names),
+            "manual_metadata": manual_meta_ser,
+            "ts_active": bool(self._ts_active),
+            "ts_channels": [[str(s), str(ch)] for s, ch in self._ts_channels],
+            "ts_val_scaler": self._ts_val_scaler.export_fitted_state(),
+            "ts_mar_active": bool(self._ts_mar_active),
+            "ts_mar_cols": [int(c) for c in self._ts_mar_cols],
+            "ts_mar_uses_manual": bool(self._ts_mar_uses_manual),
+            "ts_mar_scaler": self._ts_mar_scaler.export_fitted_state(),
+            "ts_rec_idx_keep": [[int(a), int(b)] for a, b in self._ts_rec_idx_keep],
+            "ts_feat_names": list(self._ts_feat_names),
+            "tn_active": bool(self._tn_active),
+            "text_num_keys": [[str(k), bool(m)] for k, m in self._text_num_keys],
+            "tn_val_scaler": self._tn_val_scaler.export_fitted_state(),
+            "tn_rec_idx_keep": [[int(a), int(b)] for a, b in self._tn_rec_idx_keep],
+            "tn_key_base_col": [int(x) for x in self._tn_key_base_col],
+            "tn_feat_names": list(self._tn_feat_names),
+            "embed_provider_state": embed_provider_state,
+            "embed_sem_feat_names": list(self._embed_sem_feat_names),
+            "embed_drift_feat_names": list(self._embed_drift_feat_names),
+            "embed_sparse_block_name": self._embed_sparse_block_name,
+            "embed_sparse_feat_names": list(self._embed_sparse_feat_names),
+            "text_active": bool(self._text_active),
+            "text_has_recency": bool(self._text_has_recency),
+            "text_has_temporal_span": bool(self._text_has_temporal_span),
+            "vocab_terms": list(self._vocab_terms),
+            "idf": self._idf.copy(),
+            "svd_lex_mu": self._svd_lex_mu.copy(),
+            "svd_lex_proj": self._svd_lex_proj.copy(),
+            "svd_lex_mean": self._svd_lex_mean.copy(),
+            "svd_lex_rms": float(self._svd_lex_rms),
+            "svd_rec30_mu": self._svd_rec30_mu.copy(),
+            "svd_rec30_proj": self._svd_rec30_proj.copy(),
+            "svd_rec30_mean": self._svd_rec30_mean.copy(),
+            "svd_rec30_rms": float(self._svd_rec30_rms),
+            "svd_rec180_mu": self._svd_rec180_mu.copy(),
+            "svd_rec180_proj": self._svd_rec180_proj.copy(),
+            "svd_rec180_mean": self._svd_rec180_mean.copy(),
+            "svd_rec180_rms": float(self._svd_rec180_rms),
+            "svd_delta_mu": self._svd_delta_mu.copy(),
+            "svd_delta_proj": self._svd_delta_proj.copy(),
+            "svd_delta_mean": self._svd_delta_mean.copy(),
+            "svd_delta_rms": float(self._svd_delta_rms),
+            "svd_novel_mu": self._svd_novel_mu.copy(),
+            "svd_novel_proj": self._svd_novel_proj.copy(),
+            "svd_novel_mean": self._svd_novel_mean.copy(),
+            "svd_novel_rms": float(self._svd_novel_rms),
+            "svd_feat_names": list(self._svd_feat_names),
+            "lex_col_idx": [int(x) for x in self._lex_col_idx],
+            "lex_mean": self._lex_mean.copy(),
+            "lex_scale": self._lex_scale.copy(),
+            "lex_feat_names": list(self._lex_feat_names),
+            "temp_rec30_idx": [int(x) for x in self._temp_rec30_idx],
+            "temp_rec180_idx": [int(x) for x in self._temp_rec180_idx],
+            "temp_delta_idx": [int(x) for x in self._temp_delta_idx],
+            "temp_novel_idx": [int(x) for x in self._temp_novel_idx],
+            "temp_peak_idx": [int(x) for x in self._temp_peak_idx],
+            "temp_mean": self._temp_mean.copy(),
+            "temp_scale": self._temp_scale.copy(),
+            "temp_feat_names": list(self._temp_feat_names),
+            "cad_active": bool(self._cad_active),
+            "cad_has_ts": bool(self._cad_has_ts),
+            "cad_has_notes": bool(self._cad_has_notes),
+            "note_types": list(self._note_types),
+            "cad_scaler": self._cad_scaler.export_fitted_state(),
+            "cad_feat_names": list(self._cad_feat_names),
+        }
+
+    @classmethod
+    def from_fitted_state(
+        cls,
+        state: Mapping[str, Any],
+        *,
+        note_embedder: Any | None = None,
+    ) -> MultimodalLongitudinalFeaturizerV2:
+        """Reconstruct a fitted featurizer strictly from pure-data state."""
+        cfg = dict(state["config"])
+        rt = cfg["recency_taus"]
+        obj = cls(
+            max_svd_vocab=int(cfg["max_svd_vocab"]),
+            svd_lexical_dim=int(cfg["svd_lexical_dim"]),
+            svd_rec30_dim=int(cfg["svd_rec30_dim"]),
+            svd_rec180_dim=int(cfg["svd_rec180_dim"]),
+            svd_delta_dim=int(cfg["svd_delta_dim"]),
+            svd_novel_dim=int(cfg["svd_novel_dim"]),
+            max_lexical_features=int(cfg["max_lexical_features"]),
+            max_temporal_rec30_features=int(cfg["max_temporal_rec30_features"]),
+            max_temporal_rec180_features=int(cfg["max_temporal_rec180_features"]),
+            max_temporal_delta_features=int(cfg["max_temporal_delta_features"]),
+            max_temporal_novel_features=int(cfg["max_temporal_novel_features"]),
+            max_temporal_peak_features=int(cfg["max_temporal_peak_features"]),
+            max_numeric_keys=int(cfg["max_numeric_keys"]),
+            min_numeric_key_fraction=float(cfg["min_numeric_key_fraction"]),
+            max_note_types=int(cfg["max_note_types"]),
+            min_df_fraction=float(cfg["min_df_fraction"]),
+            max_df_fraction=float(cfg["max_df_fraction"]),
+            recency_taus=(float(rt[0]), float(rt[1])),
+            max_pre_scope=int(cfg["max_pre_scope"]),
+            max_post_scope=int(cfg["max_post_scope"]),
+            mar_impute_manual=bool(cfg["mar_impute_manual"]),
+            mar_impute_ts=bool(cfg["mar_impute_ts"]),
+            mar_min_loo_r2=float(cfg["mar_min_loo_r2"]),
+            mar_min_obs=int(cfg["mar_min_obs"]),
+            mar_max_iter=int(cfg["mar_max_iter"]),
+            clip_value=float(cfg["clip_value"]),
+            include_prefix_tokens=bool(cfg["include_prefix_tokens"]),
+            note_embedder=note_embedder,
+            embed_sem_mean_dim=int(cfg["embed_sem_mean_dim"]),
+            embed_sem_rec_dim=int(cfg["embed_sem_rec_dim"]),
+            embed_drift_svd_dim=int(cfg["embed_drift_svd_dim"]),
+            use_copy_forward_dedup=bool(cfg["use_copy_forward_dedup"]),
+        )
+        obj._fitted = True
+        obj._has_manual = bool(state["has_manual"])
+        obj._has_histories = bool(state["has_histories"])
+        obj._manual_scaler = _MultivariateMARManualScaler.from_fitted_state(state["manual_scaler"])
+        obj._manual_raw_names = list(state["manual_raw_names"])
+        obj._manual_feat_names = list(state["manual_feat_names"])
+        mm = state["manual_metadata"]
+        rs = mm["manual_raw_slice"]
+        ms = mm["manual_missing_indicator_slice"]
+        obj._manual_metadata = {
+            "manual_n_raw": int(mm["manual_n_raw"]),
+            "manual_raw_slice": slice(int(rs[0]), int(rs[1])),
+            "manual_missing_indicator_slice": slice(int(ms[0]), int(ms[1])),
+            "manual_is_binary": tuple(bool(v) for v in mm["manual_is_binary"]),
+            "manual_binary_indices": tuple(int(v) for v in mm["manual_binary_indices"]),
+            "manual_continuous_indices": tuple(int(v) for v in mm["manual_continuous_indices"]),
+            "manual_low_cardinality_indices": tuple(int(v) for v in mm["manual_low_cardinality_indices"]),
+            "manual_missing_indicator_indices": tuple(int(v) for v in mm["manual_missing_indicator_indices"]),
+            "manual_missing_source_cols": tuple(int(v) for v in mm["manual_missing_source_cols"]),
+            "manual_mar_imputed_cols": tuple(int(v) for v in mm["manual_mar_imputed_cols"]),
+            "manual_mar_loo_r2": {int(k): float(v) for k, v in mm["manual_mar_loo_r2"].items()},
+        }
+        obj._ts_active = bool(state["ts_active"])
+        obj._ts_channels = [(str(s), str(ch)) for s, ch in state["ts_channels"]]
+        obj._ts_val_scaler = _AffineRobustScalerV2.from_fitted_state(state["ts_val_scaler"])
+        obj._ts_mar_active = bool(state["ts_mar_active"])
+        obj._ts_mar_cols = tuple(int(c) for c in state["ts_mar_cols"])
+        obj._ts_mar_uses_manual = bool(state["ts_mar_uses_manual"])
+        obj._ts_mar_scaler = _MultivariateMARManualScaler.from_fitted_state(state["ts_mar_scaler"])
+        obj._ts_rec_idx_keep = [(int(a), int(b)) for a, b in state["ts_rec_idx_keep"]]
+        obj._ts_feat_names = list(state["ts_feat_names"])
+        obj._tn_active = bool(state["tn_active"])
+        obj._text_num_keys = [(str(k), bool(m)) for k, m in state["text_num_keys"]]
+        obj._tn_val_scaler = _AffineRobustScalerV2.from_fitted_state(state["tn_val_scaler"])
+        obj._tn_rec_idx_keep = [(int(a), int(b)) for a, b in state["tn_rec_idx_keep"]]
+        obj._tn_key_base_col = [int(x) for x in state["tn_key_base_col"]]
+        obj._tn_feat_names = list(state["tn_feat_names"])
+
+        eps = state.get("embed_provider_state")
+        if eps is not None:
+            pk = eps.get("provider_kind")
+            if pk == "FrozenClinicalNoteEmbedder":
+                from .neural_text import FrozenClinicalNoteEmbedder
+
+                base_emb = note_embedder if isinstance(note_embedder, FrozenClinicalNoteEmbedder) else None
+                obj._embed_fitted_provider = FrozenClinicalNoteEmbedder.from_fitted_state(
+                    eps, base_embedder=base_emb
+                )
+            elif pk == "LightweightNoteEmbedAdapter":
+                if note_embedder is None:
+                    raise ValueError(
+                        "Saved model requires custom note_embedder for LightweightNoteEmbedAdapter; pass note_embedder= to load()"
+                    )
+                obj._embed_fitted_lightweight = _LightweightNoteEmbedAdapter.from_fitted_state(
+                    eps, encoder=note_embedder
+                )
+            else:
+                raise ValueError(f"Unsupported saved note embedder provider_kind={pk!r}")
+        obj._embed_sem_feat_names = list(state["embed_sem_feat_names"])
+        obj._embed_drift_feat_names = list(state["embed_drift_feat_names"])
+        obj._embed_sparse_block_name = state.get("embed_sparse_block_name")
+        obj._embed_sparse_feat_names = list(state["embed_sparse_feat_names"])
+
+        obj._text_active = bool(state["text_active"])
+        obj._text_has_recency = bool(state["text_has_recency"])
+        obj._text_has_temporal_span = bool(state["text_has_temporal_span"])
+        obj._vocab_terms = list(state["vocab_terms"])
+        obj._vocab = {t: j for j, t in enumerate(obj._vocab_terms)}
+        obj._idf = np.ascontiguousarray(state["idf"], dtype=np.float64)
+        obj._svd_lex_mu = np.ascontiguousarray(state["svd_lex_mu"], dtype=np.float64)
+        obj._svd_lex_proj = np.ascontiguousarray(state["svd_lex_proj"], dtype=np.float64)
+        obj._svd_lex_mean = np.ascontiguousarray(state["svd_lex_mean"], dtype=np.float64)
+        obj._svd_lex_rms = float(state["svd_lex_rms"])
+        obj._svd_rec30_mu = np.ascontiguousarray(state["svd_rec30_mu"], dtype=np.float64)
+        obj._svd_rec30_proj = np.ascontiguousarray(state["svd_rec30_proj"], dtype=np.float64)
+        obj._svd_rec30_mean = np.ascontiguousarray(state["svd_rec30_mean"], dtype=np.float64)
+        obj._svd_rec30_rms = float(state["svd_rec30_rms"])
+        obj._svd_rec180_mu = np.ascontiguousarray(state["svd_rec180_mu"], dtype=np.float64)
+        obj._svd_rec180_proj = np.ascontiguousarray(state["svd_rec180_proj"], dtype=np.float64)
+        obj._svd_rec180_mean = np.ascontiguousarray(state["svd_rec180_mean"], dtype=np.float64)
+        obj._svd_rec180_rms = float(state["svd_rec180_rms"])
+        obj._svd_delta_mu = np.ascontiguousarray(state["svd_delta_mu"], dtype=np.float64)
+        obj._svd_delta_proj = np.ascontiguousarray(state["svd_delta_proj"], dtype=np.float64)
+        obj._svd_delta_mean = np.ascontiguousarray(state["svd_delta_mean"], dtype=np.float64)
+        obj._svd_delta_rms = float(state["svd_delta_rms"])
+        obj._svd_novel_mu = np.ascontiguousarray(state["svd_novel_mu"], dtype=np.float64)
+        obj._svd_novel_proj = np.ascontiguousarray(state["svd_novel_proj"], dtype=np.float64)
+        obj._svd_novel_mean = np.ascontiguousarray(state["svd_novel_mean"], dtype=np.float64)
+        obj._svd_novel_rms = float(state["svd_novel_rms"])
+        obj._svd_feat_names = list(state["svd_feat_names"])
+        obj._lex_col_idx = [int(x) for x in state["lex_col_idx"]]
+        obj._lex_mean = np.ascontiguousarray(state["lex_mean"], dtype=np.float64)
+        obj._lex_scale = np.ascontiguousarray(state["lex_scale"], dtype=np.float64)
+        obj._lex_feat_names = list(state["lex_feat_names"])
+        obj._temp_rec30_idx = [int(x) for x in state["temp_rec30_idx"]]
+        obj._temp_rec180_idx = [int(x) for x in state["temp_rec180_idx"]]
+        obj._temp_delta_idx = [int(x) for x in state["temp_delta_idx"]]
+        obj._temp_novel_idx = [int(x) for x in state["temp_novel_idx"]]
+        obj._temp_peak_idx = [int(x) for x in state["temp_peak_idx"]]
+        obj._temp_mean = np.ascontiguousarray(state["temp_mean"], dtype=np.float64)
+        obj._temp_scale = np.ascontiguousarray(state["temp_scale"], dtype=np.float64)
+        obj._temp_feat_names = list(state["temp_feat_names"])
+        obj._cad_active = bool(state["cad_active"])
+        obj._cad_has_ts = bool(state["cad_has_ts"])
+        obj._cad_has_notes = bool(state["cad_has_notes"])
+        obj._note_types = list(state["note_types"])
+        obj._cad_scaler = _AffineRobustScalerV2.from_fitted_state(state["cad_scaler"])
+        obj._cad_feat_names = list(state["cad_feat_names"])
+        return obj

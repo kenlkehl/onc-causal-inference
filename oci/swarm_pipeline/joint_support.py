@@ -237,8 +237,13 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
     (including sign-reversed rank ties x_2 = -x_1!) as ONE indivisible rank-tied axis group
     whose query predicate is their conservative aligned intersection.
     """
-    by_sig: dict[tuple, list[tuple[int, bytes, int, str, np.ndarray, np.ndarray, np.ndarray]]] = {}
-    for source, x_raw, xq_raw in axes_iter:
+    by_sig: dict[tuple, list[tuple[int, bytes, int, str, np.ndarray, np.ndarray, np.ndarray, int | None]]] = {}
+    for item_ax in axes_iter:
+        if len(item_ax) == 4:
+            source, x_raw, xq_raw, col_idx_raw = item_ax
+        else:
+            source, x_raw, xq_raw = item_ax
+            col_idx_raw = None
         x = np.asarray(x_raw, dtype=float)
         xq = np.asarray(xq_raw, dtype=float)
         fin = np.isfinite(x)
@@ -261,6 +266,7 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
                     pres_x,
                     pres_q,
                     fin_p,
+                    col_idx_raw,
                 )
             )
         # 2. Continuous / ordinal axis when genuinely varying among finite rows
@@ -277,6 +283,7 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
                     x,
                     xq,
                     fin,
+                    col_idx_raw,
                 )
             )
 
@@ -288,7 +295,7 @@ def _build_dedup_univariate_axes(axes_iter, n, *, base_min_run):
         winners.sort(key=lambda t: (t[1], t[2], t[3]))
         best_lbl = winners[0][3]
         # Retain ALL winning-source columns sharing k_rank (incl. sign-reversed rank ties!)
-        members = [(t[4], t[5], t[6], int(t[2])) for t in winners]
+        members = [(t[4], t[5], t[6], int(t[2]), t[7]) for t in winners]
         pool.append((best_lbl, members, sig_key[1]))
     return pool
 
@@ -301,6 +308,7 @@ def _scan_monotone_axis_pool(
     e_oof=None,
     floor=0.08,
     level=0.025,
+    rules_spec_out=None,
 ):
     """Exact order-statistic FWER scan with closed-interval query rules & complete-tie fusion (M1f P1-D03)."""
     n = len(assignment)
@@ -341,9 +349,10 @@ def _scan_monotone_axis_pool(
     raw_preds: list[dict] = []
     meta_by_key: dict[tuple[int, float, int, str], dict] = {}
     amb_by_key: dict[tuple[int, float, int, str], np.ndarray] = {}
+    spec_by_key: dict[tuple[int, float, int, str], list[dict]] = {}
 
     for src_lbl, members, axis_hash in pool:
-        x_rep, _, fin_rep, ori_rep = members[0]
+        x_rep, _, fin_rep, ori_rep, _ = members[0]
         fin_idx = np.flatnonzero(fin_rep)
         order_rep = fin_idx[np.argsort(ori_rep * x_rep[fin_idx], kind="stable")]
         ctx_has_nan = bool(not fin_rep.all())
@@ -394,10 +403,14 @@ def _scan_monotone_axis_pool(
                 #   NaN query -> False (except finite-presence P_miss where pres_q=0.0 <= 0.0 -> True!)
                 q_hit = np.ones(n_query, dtype=bool)
                 q_amb = np.zeros(n_query, dtype=bool)
-                for x_g, xq_g, fin_g, ori_g in members:
+                member_specs: list[dict] = []
+                all_members_exportable = rules_spec_out is not None
+                for x_g, xq_g, fin_g, ori_g, col_idx_g in members:
                     q_fin = np.isfinite(xq_g)
                     if all_fin_empty_arm:
                         hit_j = q_fin.copy()
+                        s_g = 1
+                        last_val_g = 0.0
                     else:
                         s_g = scan_dir * ori_g
                         last_val_g = float(np.max((s_g * x_g)[keep]))
@@ -405,6 +418,22 @@ def _scan_monotone_axis_pool(
                     q_hit &= hit_j
                     if not ctx_has_nan:
                         q_amb |= ~q_fin
+                    if all_members_exportable:
+                        base_src = src_lbl.split(":")[0]
+                        is_fin_pres = src_lbl.endswith(":finite_present")
+                        if col_idx_g is not None and base_src in ("manual", "encounter"):
+                            member_specs.append(
+                                {
+                                    "source": base_src,
+                                    "col_idx": int(col_idx_g),
+                                    "finite_present": bool(is_fin_pres),
+                                    "sign": float(s_g),
+                                    "thr": float(last_val_g),
+                                    "all_fin": bool(all_fin_empty_arm),
+                                }
+                            )
+                        else:
+                            all_members_exportable = False
 
                 rule_id = f"uni:{src_lbl}:arm{missing_arm}:{'fin' if all_fin_empty_arm else f'd{scan_dir}'}"
                 m_hash = _position_preserving_mask_hash(keep)
@@ -420,6 +449,8 @@ def _scan_monotone_axis_pool(
                     }
                 )
                 ck = (int(missing_arm), float(p_hyp), -int(size), m_hash)
+                if all_members_exportable and member_specs:
+                    spec_by_key.setdefault(ck, []).extend(member_specs)
                 if ck not in meta_by_key:
                     meta_by_key[ck] = {
                         "n_cell": int(size),
@@ -445,6 +476,8 @@ def _scan_monotone_axis_pool(
         ck = (int(p["arm_missing"]), float(p["hypergeom_p"]), -int(p["k_count"]), str(p["mask_hash"]))
         if ck in amb_by_key:
             ambig |= amb_by_key[ck]
+        if rules_spec_out is not None and ck in spec_by_key:
+            rules_spec_out.append({"members": list(spec_by_key[ck])})
         rules.append(
             (
                 int(p["arm_missing"]),
@@ -487,6 +520,7 @@ def _univariate_monotone_scan(
     level=0.025,
     include_non_encounter=True,
     encounter_support_names=None,
+    rules_spec_out=None,
 ):
     """Non-circular, deduplicated univariate monotone-prefix scan (P0-10).
 
@@ -530,14 +564,17 @@ def _univariate_monotone_scan(
                     and _EXCLUDED_ENC_AXIS_RE.search(str(encounter_support_names[j])) is not None
                 ):
                     continue
-                enc_axes.append(("encounter", enc_ctx[:, j], enc_q[:, j]))
+                enc_axes.append(("encounter", enc_ctx[:, j], enc_q[:, j], int(j)))
 
     other_axes = []
     if include_non_encounter:
-        other_axes = [
-            (src, x, xq)
-            for src, x, xq in _axes(study, cache, encounter_support=None)
-        ]
+        m_idx_ctr = 0
+        for src, x, xq in _axes(study, cache, encounter_support=None):
+            if src == "manual":
+                other_axes.append((src, x, xq, m_idx_ctr))
+                m_idx_ctr += 1
+            else:
+                other_axes.append((src, x, xq, None))
 
     enc_pool = _build_dedup_univariate_axes(enc_axes, n, base_min_run=base_min_run) if enc_axes else []
     oth_pool = _build_dedup_univariate_axes(other_axes, n, base_min_run=base_min_run) if other_axes else []
@@ -556,7 +593,8 @@ def _univariate_monotone_scan(
 
     for pool in active_pools:
         g_res, g_w, g_amb, g_c0, g_c1 = _scan_monotone_axis_pool(
-            pool, assignment, n_query, e_oof=e_oof, floor=floor, level=sub_level
+            pool, assignment, n_query, e_oof=e_oof, floor=floor, level=sub_level,
+            rules_spec_out=rules_spec_out,
         )
         total_tests += int(g_res["tests"])
         total_axes += int(g_res["n_axes"])
@@ -1437,6 +1475,7 @@ def joint_assignment_screen(
     encounter_support_names=None,
     include_univariate_monotone=False,
     level=None,
+    query_rules_out=None,
 ):
     """Screen raw terms, recurrent-phrase axes, and untruncated monotone prefixes.
 
@@ -1479,6 +1518,7 @@ def joint_assignment_screen(
             level=0.025,
             include_non_encounter=bool(include_univariate_monotone),
             encounter_support_names=encounter_support_names,
+            rules_spec_out=query_rules_out,
         )
     else:
         w_uni = np.zeros(study.n_q, dtype=bool)
