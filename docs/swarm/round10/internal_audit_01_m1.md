@@ -601,6 +601,47 @@ Independent live hostile probe suite (`14/14` PASS against `/data1/ken/pcori_dev
   3. **Zero Custody Risk:** `adv_r10_sealed` remains hard-blocked by `PENDING_M3_FREEZE_COMMIT` + `--confirm-sealed-unseal` + `10/10` retired locks (`7f0c7e5f...`) + `.r10_sealed_one_shot_claims/` absent; M1l (`S` + `K` ONLY) proceeds in parallel to close all `5/5` Astra #1k shared-validator parity items (`AUD10-M1E-P1-01`) well before M3 Freeze.
 - **Binding M2 Guardrails:** Zero edits to locked `D`/`A`/`P`/`M`/`L`/`R`/`T` during M2; paired baselines MUST execute cleanly at `M1_DEV_LOCK_SHA = 52a7472c`; Gate 2 Mid-Dev Audit (`internal_audit_02_middev.md`) and M1l/Pre-Freeze Tri-Audit of `S` remain mandatory before M3 Freeze Lock.
 
+---
+
+## 16. M1l Re-Audit (`r10-freeze @ 8ff35cec17ce1db5158340f1b987e7f1cbc2dc8a`, 2026-12-28)
+
+- **Audited M1l Freeze Candidate Commit (`M1L_PINNED_SHA`):** `8ff35cec17ce1db5158340f1b987e7f1cbc2dc8a` (strict descendant of `M1_DEV_LOCK_SHA = 52a7472cb90bbc43e678b6459d8f6f8b6cbf9526`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 31eb13616b33472c0510144c0c185cc6ea1fd9b44d6250465383bbdcd35b0831`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/`, DGP, Protocol, Adjudicator Immutability & Sealed Lock:** `git diff 5a8fd576..8ff35cec -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse 8ff35cec:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`); `0` bytes diff vs `52a7472c` across ALL `8/8` unchanged core files (`D`, `A`, `P`, `M`, `L`, `R`, `T`, `J`); `31/31` `oci/swarm_pipeline/*.py` AST `0` violations; `10/10` retired sealed suites locked (`7f0c7e5f...`); **`0` `rmtree`, `0` `shutil`, `0` `full_digest_re`, `0` `pref_digest_re`, `0` `valid_run_nonces=None`** in `S`; `.r10_sealed_one_shot_claims/` absent; **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1l Re-Audit Verdict:** **`[APPROVED: R10_SEALED_RUNNER_PRE_M3]`** & **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `0` P2**
+  - **ALL `5/5` Astra #1k `AUD10-M1E-P1-01` Shared-Validator Parity Gaps CLOSED (`verify_sealed_run` parity):**
+    1. Authorized non-empty `valid_run_nonces` enforced across all `4/4` callers (via `_resolve_authorized_nonces_for_direct_publish` in `publish_sealed_job_artifacts`, wired from worker too); `_cleanup_uncommitted_stage_dir` fails closed whenever `expected_claim_id`, `valid_run_nonces`, or `expected_provenance` is absent/empty.
+    2. Exact key sets (`_EXACT_COMMITMENT_KEYS`, `_EXACT_PUBLICATION_BUNDLE_KEYS`, `_EXACT_PREDICTION_ARTIFACT_KEYS`), all `6` provenance commitments (`git_head`, `worktree_content_sha256`, `manifest_sha256`, `oci_tree_sha1`, `encoder_weights_sha256`, `encoder_tokenizer_bundle_sha256`, `encoder_tokenizer_json_sha256`), `overrides == {}`, frozen baseline `estimator_config_sha256`, and canonical `dev_adj._verify_record_checkpoint_config_sha256` enforced on staged `job.json`/`.job.json.tmp.*` & commitments.
+    3. Recomputed bit-exact `pred_npz.digest` / `extra_sha256` / `bundle_sha256` in `_verify_uncommitted_npz_entry`, `validation.digest_sha256 == pa["prediction_digest"]`, nested prefix `(prediction_digest, extra_sha256, bundle_sha256, n_q/k_prefix)` + `_evaluate_capture_shift_batch_independence` + scalar/array verification against staged NPZ, and `_strict_json_equal` across repeated readable job/commitment/bundle docs.
+    4. Exact RFC-8259 streaming truncation classifier (`_scan_json_string_prefix`, `_scan_json_number_prefix`, `_validate_truncated_json_object_prefix`) + `raw_decode` + `_check_partial_top_level_contradictions` rejecting trailing garbage, mid-stream syntax errors, mid-stream invalid UTF-8, and contradicting completed top-level fields even in truncated temps.
+    5. Recursive `_assert_all_json_numbers_finite` rejecting `1e500 -> inf` in both complete and truncated JSON temps.
+  - **Unlock Scope:** Joins `honesty-r10` (`#1387`) in clearing `[HOLD: R10_SEALED_RUNNER_PRE_M3]` upon External Astra M1l Re-Audit #1l (`0` P0/P1). **`[VETO/HOLD: R10_SEALED_UNSEAL]` (`adv_r10_sealed_runs: 0`) REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 16.1 Programmatically Verified M1l 64-Hex SHA-256 Registry (`r10-freeze @ 8ff35cec`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32` | Bit-identical to `52a7472c`; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin (`0` bytes diff) |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Bit-identical to `52a7472c`; `31/31` `oci/swarm_pipeline` AST `0` violations |
+| `docs/swarm/round10/protocol_r10.md` | `42ff8f5bc3038b306e980e1bfb34a28ffa1f831cd1eacc9b66e48e26e39e0fbc` | Bit-identical to `52a7472c` (`0` bytes diff) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `3cde5be3a806e25c6fcdd970adb9efc1710be8bd018266d8acc300cd0ed93649` | Bit-identical to `52a7472c`; all pins synced (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `58f234c713d668a997708959c330b60fd76f31db5f085a23508ab59f5eac224c` | Bit-identical to `52a7472c`; `PENDING_M3_FREEZE_COMMIT` active (`0` bytes diff) |
+| `scripts/swarm/run_r10_sealed_eval.py` | `e2fa44fdde9731fb75d25b264ff30ea88019cb06d399b7c781e2e3edf57b1642` | Updated for `5/5` Astra #1k `AUD10-M1E-P1-01` parity closures; **`0` `rmtree`/`shutil`/`full_digest_re`/`pref_digest_re`**; pins `5f430c3e...`, `8d3e77eb...`, `125cdf52...`, `PENDING_M3_FREEZE_COMMIT` |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `a0a7660c8f461b365dd9df3f2e1cf4965de3a67f7eb3206e7d1437f1c3f5d69b` | Bit-identical to `52a7472c` (`0` bytes diff) |
+| `tests/test_r10_adjudicator.py` | `df3b7109d2f6456554437c2be30f536c2b26fb299c7536499e495fe55454c3b9` | Bit-identical to `52a7472c` (`39/39` PASS) |
+| `tests/test_r10_sealed_runner.py` | `7a85ba49692da7b871bd5f7af3d3f23d31e4d230456dee14af171f0e0e8c7f48` | Isolated `-k "astra_m1l"`: **`1/1` PASS** (`234.57s`) unmodified in sandbox; full unmodified sandbox suite (`test_r10_sealed_runner.py` + `test_r10_adjudicator.py`): **`90/92` PASS** (`964.30s`) via `/tmp/r10_auditor_venv` (BOTH failures strictly sandbox-only `ModuleNotFoundError: No module named 'econml'` at `oci/swarm_pipeline/unified_v3.py:31`: `test_repo_wide_cleanliness_catches_root_untracked` + `test_astra_m1j` `L6965`) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c–M1k; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c–M1k; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`8ff35cec\|clean\|none`) | `31eb13616b33472c0510144c0c185cc6ea1fd9b44d6250465383bbdcd35b0831` | Clean spotless freeze worktree verified |
+
+### 16.2 Independent M1l Hostile Probe Verification (`15/15` PASS against `r10-freeze @ 8ff35cec`)
+
+- `4/4` missing/empty ownership prerequisites (`expected_claim_id=None`, `valid_run_nonces=None`, `valid_run_nonces=set()`, `expected_provenance=None`) -> refused & preserved.
+- `8/8` hostile JSON temp payloads (complete wrong-study JSON + trailing garbage, mid-stream syntax error `{bad_key: 1}`, `1e500` overflow in complete AND truncated JSON, truncated wrong-study / wrong-claim / wrong-nonce JSON prefixes, mid-stream invalid UTF-8) -> refused & preserved byte-for-byte.
+- `3/3` genuine truncated own-production JSON prefixes (empty `b""`, open-brace partial claim prefix, matching-field partial prefix) -> cleanly removed.
+
+
 
 
 
