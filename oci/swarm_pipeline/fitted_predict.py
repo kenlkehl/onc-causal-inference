@@ -4082,6 +4082,14 @@ def predict_from_fitted_state(
                 u0_sel = u0_0 + state.gamma_bag_deploy * (u0_sel - u0_0)
                 u1_sel = u1_0 + state.gamma_bag_deploy * (u1_sel - u1_0)
             assert state.stage4_projection is not None
+            if state.stage4_projection.pre_bin_recal is not None:
+                if state.selected_alpha <= 0.0:
+                    b_sel_cal = state.stage4_projection.pre_bin_recal.apply(0.5 * (u0_sel + u1_sel))
+                    u0_sel = b_sel_cal
+                    u1_sel = b_sel_cal
+                else:
+                    u0_sel = state.stage4_projection.pre_bin_recal.apply(u0_sel)
+                    u1_sel = state.stage4_projection.pre_bin_recal.apply(u1_sel)
             mu0_p, mu1_p, tau_p = state.stage4_projection.apply(u0_sel, u1_sel)
             fold_disp = float(
                 max(

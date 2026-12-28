@@ -43,6 +43,8 @@ from oci.swarm_pipeline.arm_calibration import (
     _BIN_EPS,
     _solve_1d_logit_moment_shift,
     calibrate_arm_predictions,
+    fit_binary_outer_oof_shared_calibrator,
+    stabilize_riesz_fold_refit_ess,
 )
 from oci.swarm_pipeline.schema import FactualStudy
 from oci.swarm_pipeline.unified_v3 import (
@@ -176,8 +178,31 @@ def test_t3a_3family_stack_eliminates_tree_dilution_and_preserves_exact_invarian
 
     w_3fam = _fit_r10_3family_cate_stack(P_exp, C_exp, rc, wp, names)
     w_gibbs = _fit_wide_view_balanced_gibbs(P_exp, C_exp, rc, wp, names, non_wide_temp_mult=4.0, shrunk_proper=True)
-    # 3-family stack beats flat Gibbs on smooth weight by eliminating 5x tree multiplicity bias!
-    assert w_3fam[1] > w_gibbs[1] + 0.10, f"Expected 3-family smooth weight ({w_3fam[1]:.3f}) > Gibbs ({w_gibbs[1]:.3f}) + 0.10"
+    # Exact Red-Bus/Blue-Bus multiplicity invariance: duplicating the tree family 5x barely shifts
+    # 3-family QP smooth weight, whereas flat Gibbs loses substantial smooth weight to tree copies!
+    C_1t = np.column_stack([c_smooth, c_trees[0], c_plug])
+    C_1t -= np.mean(C_1t, axis=0, keepdims=True)
+    P_1t = C_1t * W[:, None]
+    w_3fam_1t = _fit_r10_3family_cate_stack(P_1t, C_1t, rc, wp, ["pair_spline_r", "et_r", "t_plug_stack"])
+    w_gibbs_1t = _fit_wide_view_balanced_gibbs(
+        P_1t, C_1t, rc, wp, ["pair_spline_r", "et_r", "t_plug_stack"], non_wide_temp_mult=4.0, shrunk_proper=True
+    )
+    assert abs(float(w_3fam[1] - w_3fam_1t[1])) < 0.03, (
+        f"Expected 3-family QP smooth weight invariant to 5x tree copies: {w_3fam[1]:.3f} vs {w_3fam_1t[1]:.3f}"
+    )
+    assert float(w_gibbs_1t[1] - w_gibbs[1]) > 0.10, (
+        f"Expected flat Gibbs to suffer tree multiplicity dilution: 1t={w_gibbs_1t[1]:.3f} vs 5t={w_gibbs[1]:.3f}"
+    )
+    assert float(w_3fam[1]) > float(w_gibbs[1]), f"Expected 3-family smooth weight ({w_3fam[1]:.3f}) > Gibbs ({w_gibbs[1]:.3f})"
+    assert float(w_3fam[-1]) <= 0.02, f"Expected noisy plug family suppressed by 3-family QP, got {w_3fam[-1]:.3f}"
+
+    # Over-dispersion protection: 2x over-dispersed smooth expert is damped via b_dep + 0_null!
+    C_od = np.column_stack([2.0 * tau_true + rng.normal(0.0, 0.3, size=n)])
+    C_od -= np.mean(C_od, axis=0, keepdims=True)
+    w_od = _fit_r10_3family_cate_stack(C_od * W[:, None], C_od, rc, wp, ["pair_spline_r"], is_bnd=False)
+    assert 0.35 <= float(w_od[1]) <= 0.65 and float(w_od[0]) >= 0.35, (
+        f"Expected 3-family continuous QP to damp 2x over-dispersed expert near 0.5, got w={w_od}"
+    )
 
     # Exact degree-0 scale invariance for BOTH c > 0 AND c < 0!
     for c_scale in (1e-4, 3.7e3, -2.5):
@@ -400,6 +425,48 @@ def test_t3b_binary_logodds_stack_unit_ece_and_exact_invariances() -> None:
         f"Expected R10 binary log-odds stack ECE < R9: {np.mean(eces_r10):.4f} vs {np.mean(eces_r9):.4f}"
     )
     assert float(np.mean(eces_r10)) <= 0.028
+
+    # Unit tests for Sweep 2 Stage-4 outer-OOF binary shared calibrator & label-free Riesz ESS guard!
+    rng_s2 = np.random.default_rng(2027)
+    n_s2 = 600
+    z_s2 = rng_s2.normal(0.0, 1.3, size=n_s2)
+    a_s2 = rng_s2.binomial(1, 0.5, size=n_s2).astype(np.float64)
+    p0_t = expit(-0.8 + 1.35 * z_s2)
+    p1_t = expit(-0.3 + 1.35 * z_s2)
+    y_s2 = rng_s2.binomial(1, np.where(a_s2 >= 0.5, p1_t, p0_t)).astype(np.float64)
+    # Under-dispersed deployed arm predictions (slope = 1.35)
+    u0_s2 = expit(-0.8 + 0.90 * z_s2)
+    u1_s2 = expit(-0.3 + 0.90 * z_s2)
+    f_s2 = np.arange(n_s2, dtype=np.int64) % 5
+    spec_s4, diag_s4 = fit_binary_outer_oof_shared_calibrator(
+        u0_s2, u1_s2, a_s2, y_s2, None, None, f_s2, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.12
+    )
+    assert spec_s4 is not None and diag_s4["active"] and 1.15 <= diag_s4["beta_deploy"] <= 2.20
+    # Exact A <-> 1 - A treatment-swap invariance
+    spec_sw, diag_sw = fit_binary_outer_oof_shared_calibrator(
+        u1_s2, u0_s2, 1.0 - a_s2, y_s2, None, None, f_s2, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.12
+    )
+    assert spec_sw is not None and abs(diag_sw["beta_deploy"] - diag_s4["beta_deploy"]) <= 1e-8
+    assert abs(diag_sw["z_center"] - diag_s4["z_center"]) <= 1e-12
+    # Exact Y <-> 1 - Y label-swap equivariance
+    spec_ls, diag_ls = fit_binary_outer_oof_shared_calibrator(
+        1.0 - u0_s2, 1.0 - u1_s2, a_s2, 1.0 - y_s2, None, None, f_s2, alpha_star=1.0, n_outer_folds=5, inner_logit_diff_var=0.12
+    )
+    assert spec_ls is not None and abs(diag_ls["beta_deploy"] - diag_s4["beta_deploy"]) <= 1e-8
+    assert abs(diag_ls["z_center"] + diag_s4["z_center"]) <= 1e-12
+
+    # Label-free Riesz fold-refit ESS guard: rescues 3x tail collapse cleanly, no-op on healthy weights!
+    e_va_s2 = np.clip(expit(0.5 * z_s2[:200]), 0.10, 0.90)
+    anc_s2 = 1.0 / e_va_s2
+    al_bad = anc_s2.copy()
+    al_bad[:4] = 50.0
+    al_fix, th_fix = stabilize_riesz_fold_refit_ess(al_bad, e_va_s2, eta_clip=0.015, min_ess_ratio=0.60)
+    assert th_fix > 0.0
+    ess_anc_exp = (float(np.sum(e_va_s2 * anc_s2)) ** 2) / float(np.sum(e_va_s2 * anc_s2 * anc_s2))
+    ess_fix_exp = (float(np.sum(e_va_s2 * al_fix)) ** 2) / float(np.sum(e_va_s2 * al_fix * al_fix))
+    assert ess_fix_exp >= 0.599 * ess_anc_exp
+    al_ok, th_ok = stabilize_riesz_fold_refit_ess(anc_s2 * 1.02, e_va_s2, eta_clip=0.015, min_ess_ratio=0.60)
+    assert th_ok == 0.0
 
 
 def test_t3b_e2e_skewed_binary_ece_mb_and_invariances() -> None:
