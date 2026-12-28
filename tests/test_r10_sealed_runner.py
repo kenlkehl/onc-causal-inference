@@ -8496,9 +8496,922 @@ def test_astra_m1l_shared_validator_parity_nonce_provenance_and_strict_truncatio
             hp2.release()
 
 
+def test_astra_m1m_receipt_history_partial_fields_and_exact_rfc_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AUD10-M1E-P1-01 (M1m): Closes ALL 3 final External Astra Audit #1l edge cases across ALL 6 routes:
+    1. Authoritative publication-nonce history (`_resolve_authorized_nonces_for_direct_publish`):
+       invokes canonical `_validate_known_run_nonces_for_claim` AND reconciles against the
+       authoritative external claim & ledger_head (`_reconcile_external_progress_anchors`); refuses
+       fail-closed (preserving bytes, inode, and mtime_ns across repeated attempts) on inconsistent
+       `known_run_nonces`, self-consistent forged mirror receipts, and corrupt/mismatched receipts
+       for all 3 JSON roles x {ordinary, prefix}, while preserving clean turnover recovery.
+    2. Complete partial-JSON field validation (`_validate_truncated_json_object_prefix`,
+       `_check_partial_json_contradictions`, `_partial_json_matches_complete`): validates ALL
+       completed top-level & nested fields (including `checkpoint_config_sha256`,
+       `estimator_config_sha256`, `validation.digest_sha256`, container-typed `claim_id: {}` and
+       still-open `{"claim_id": {`, `capture_shift_batch_indep.prefix_artifact.*`, `metrics.*`,
+       `arrays.*`, fixed-schema unknown keys, and truncated-vs-finalized sibling contradictions),
+       including genuine unedited interrupted-writer confirmation, while accepting 100% of proper
+       character prefixes of actual production-writer JSON outputs.
+    3. Exact RFC-3629 1..3-byte incomplete UTF-8 tail check (`_is_valid_incomplete_utf8_tail`) +
+       escape-position guard + strict RFC-8259 trailing whitespace ` \\t\\r\\n` ONLY: refuses invalid
+       terminal UTF-8 (`0xFF`, `0x80`, `0xC0`, `0xED 0xA0`, `0xF0 0x80`, `0xF4 0x90`, `\\` + `0xC3`)
+       and non-RFC whitespace (`\\x0b`, `\\x0c`, `\\x1c`, `\\x85`, `\\xa0`, `\\u2000`, `\\u3000`), while
+       recovering genuine truncated multibyte UTF-8 strings and valid RFC-8259 trailing whitespace.
+    """
+    import subprocess
+    import sys
+    import textwrap
+    import benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps as dgps_mod
 
+    # --- UNIT PROOFS: Exact RFC-3629 incomplete UTF-8 tail + escape position + strict ASCII digits ---
+    for good_tail in (
+        b"\xc2", b"\xc3", b"\xdf", b"\xe0", b"\xe2", b"\xed", b"\xef", b"\xf0", b"\xf1", b"\xf4",
+        b"\xe0\xa0", b"\xe0\xbf", b"\xe2\x80", b"\xed\x80", b"\xed\x9f",
+        b"\xf0\x90", b"\xf0\xbf", b"\xf1\x80", b"\xf4\x80", b"\xf4\x8f",
+        b"\xf0\x90\x80", b"\xf1\x80\xbf", b"\xf4\x8f\xbf",
+    ):
+        assert mod._is_valid_incomplete_utf8_tail(good_tail) is True, f"Valid tail rejected: {good_tail!r}"
+    for bad_tail in (
+        b"", b"\x00", b"\x7f", b"\x80", b"\xbf", b"\xc0", b"\xc1", b"\xf5", b"\xff",
+        b"\xc2\x80", b"\xe0\x80", b"\xe0\x9f", b"\xed\xa0", b"\xed\xbf",
+        b"\xf0\x80", b"\xf0\x8f", b"\xf4\x90", b"\xf4\xbf", b"\xf0\x90\x80\x80",
+    ):
+        assert mod._is_valid_incomplete_utf8_tail(bad_tail) is False, f"Invalid tail accepted: {bad_tail!r}"
+    assert mod._validate_truncated_json_object_prefix('{"a": "ok', require_open_string_at_eof=True)[0] is True
+    assert mod._validate_truncated_json_object_prefix('{"a": "\\', require_open_string_at_eof=True)[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": "\\u00', require_open_string_at_eof=True)[0] is False
+    assert mod._validate_truncated_json_object_prefix('{"a": 1\u0660')[0] is False
+    ok_ct, p_ct = mod._validate_truncated_json_object_prefix('{"claim_id": {}, "x": 1')
+    assert ok_ct is True and p_ct is not None and p_ct.completed["claim_id"] == {}
+    ok_open, p_open = mod._validate_truncated_json_object_prefix('{"claim_id": {')
+    assert ok_open is True and p_open is not None and p_open.incomplete_key == "claim_id" and p_open.incomplete_value_kind == "obj"
 
+    prov = _mock_clean_provenance()
+    law_id, draw_idx, ctrl = "law_m1m", 0, "factual"
+    job_key = f"{law_id}__d{draw_idx}__{ctrl}"
+    sid = f"r10_mock_{law_id}_{draw_idx}"
+    k_pref = 2
+    study = FactualStudy(
+        study_id=sid, outcome_type="binary", modality="tabular_only",
+        A_ctx=np.array([0, 1] * 4, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 4, dtype=np.float64),
+        n_q=4,
+        X_manual_ctx=np.zeros((8, 2), dtype=np.float64),
+        X_manual_q=np.zeros((4, 2), dtype=np.float64),
+    )
+    sdig = study.input_digest()
+    pref_dig = dev_adj._slice_study_query_prefix(study, k_pref).input_digest()
 
+    def _make_variant_pred(variant: str) -> CausalPrediction:
+        if variant in mod.STRICT_V3_VARIANTS:
+            return _mock_pred("S3")
+        return CausalPrediction(
+            mu0=np.full(4, 0.35), mu1=np.full(4, 0.45), cate=np.full(4, 0.10),
+            propensity_q=np.full(4, 0.5), ate=0.10, ate_se=0.05,
+            ate_ci_low=0.0, ate_ci_high=0.20, extra={"abstained": False},
+        )
 
+    def _make_pred_and_pref(with_prefix: bool) -> tuple[CausalPrediction, CausalPrediction | None]:
+        pf = _mock_pred("S3")
+        if not with_prefix:
+            return pf, None
+        ex_p = json.loads(json.dumps(pf.extra))
+        ex_p["query_structural_supported"] = list(pf.extra["query_structural_supported"][:k_pref])
+        ex_p["capture_state_shift"]["unseen_modality_capture_query_mask"] = [False] * k_pref
+        ex_p["capture_state_shift"]["unseen_joint_pattern_query_mask"] = [False] * k_pref
+        pp = CausalPrediction(
+            mu0=np.asarray(pf.mu0[:k_pref], dtype=np.float64),
+            mu1=np.asarray(pf.mu1[:k_pref], dtype=np.float64),
+            cate=np.asarray(pf.cate[:k_pref], dtype=np.float64),
+            propensity_q=np.asarray(pf.propensity_q[:k_pref], dtype=np.float64),
+            ate=float(pf.ate), ate_se=float(pf.ate_se),
+            ate_ci_low=float(pf.ate_ci_low), ate_ci_high=float(pf.ate_ci_high),
+            extra=ex_p,
+        )
+        return pf, pp
 
+    def _make_record(
+        variant: str, pred_obj: CausalPrediction, *, claim_id: str, claim_nonce: str,
+        with_prefix: bool, ckpt_override: str | None = None,
+    ) -> dict[str, Any]:
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        rec = {
+            "job_key": job_key, "suite": mod.SUITE_NAME, "status": "ok",
+            "error": None, "traceback": None, "variant": variant, "seed": 0,
+            "law_id": law_id, "draw_idx": draw_idx, "control_kind": ctrl,
+            "study_id": sid, "study_input_digest": sdig,
+            "commit_sha": prov["git_head"], "worktree_content_sha256": prov["worktree_content_sha256"],
+            "claim_id": claim_id, "claim_nonce": claim_nonce,
+            "outcome_type": "binary", "has_ctx_notes": False, "runtime_sec": 1.0,
+            "oracle": ({"horizon": None, "has_unseen_capture_shift": True} if with_prefix else {"horizon": None}),
+            "validation": {
+                "validate_ok": True, "full_arg_validated": is_strict,
+                "strict_digest_ok": True if is_strict else None,
+                "digest_sha256": str(pred_obj.digest(sid, variant, version=("v3" if is_strict else "v1"), strict=is_strict)),
+                "state": "S3" if is_strict else "S2",
+            },
+            "decision": {"abstained": False},
+            "metrics": {
+                "ate_pred": float(pred_obj.ate), "ate_se": float(pred_obj.ate_se),
+                "ate_ci_low": float(pred_obj.ate_ci_low), "ate_ci_high": float(pred_obj.ate_ci_high),
+            },
+            "arrays": {
+                "mu0_pred": pred_obj.mu0.tolist(), "mu1_pred": pred_obj.mu1.tolist(),
+                "cate_pred": pred_obj.cate.tolist(),
+            },
+            "diagnostics": {"abstained": False},
+        }
+        _stamp_mock_sealed_job_prov(
+            rec, prov=prov, variant=variant, law_id=law_id, draw_idx=draw_idx,
+            control_kind=ctrl, study_digest=sdig,
+            prefix_digest=(pref_dig if (with_prefix and variant == "round10_unified") else ""),
+        )
+        if ckpt_override is not None:
+            rec["checkpoint_config_sha256"] = ckpt_override
+        return rec
+
+    def _snap(stage_d: Path) -> dict[str, tuple[int, int, bytes]]:
+        out_s: dict[str, tuple[int, int, bytes]] = {}
+        for p in sorted(stage_d.iterdir()):
+            st_i = p.stat()
+            out_s[p.name] = (st_i.st_ino, st_i.st_mtime_ns, p.read_bytes())
+        return out_s
+
+    def _seed_stage_npzs(run_d: Path, *, with_prefix: bool) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
+        pf_s, pp_s = _make_pred_and_pref(with_prefix)
+        stage_d = run_d / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+        stage_d.mkdir(parents=True, exist_ok=True)
+        art_f = mod.save_r10_prediction_npz(
+            pf_s, stage_d, suite=mod.SUITE_NAME, variant="round10_unified",
+            law_id=law_id, draw_idx=draw_idx, control_kind=ctrl, study_id=sid,
+            seed=0, study_input_digest=sdig, require_v3_strict=True,
+        )
+        art_p = None
+        if with_prefix and pp_s is not None:
+            art_p = mod.save_r10_prediction_npz(
+                pp_s, stage_d, suite=mod.SUITE_NAME, variant="round10_unified",
+                law_id=law_id, draw_idx=draw_idx, control_kind="capture_shift_prefix", study_id=sid,
+                seed=0, study_input_digest=pref_dig, require_v3_strict=True,
+            )
+        return stage_d, art_f, art_p
+
+    def _build_matching_docs(
+        stage_d: Path, *, claim_id: str, claim_nonce: str, with_prefix: bool,
+        art_f: dict[str, Any], art_p: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        pf_s, pp_s = _make_pred_and_pref(with_prefix)
+        rec = _make_record("round10_unified", pf_s, claim_id=claim_id, claim_nonce=claim_nonce, with_prefix=with_prefix)
+        rec["prediction_artifact"] = dict(art_f)
+        if with_prefix and pp_s is not None and art_p is not None:
+            bi_r = dev_adj._evaluate_capture_shift_batch_independence(
+                pf_s, pp_s, k_prefix=k_pref, full_study_input_digest=sdig, prefix_study_input_digest=pref_dig
+            )
+            bi_r["prefix_artifact"] = dict(art_p)
+            rec["capture_shift_batch_indep"] = bi_r
+        comm = mod.make_emission_commitment(
+            art_f, suite=mod.SUITE_NAME, provenance=prov, claim_id=claim_id, claim_nonce=claim_nonce, runtime_sec=1.0
+        )
+        j_bytes = (json.dumps(rec, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        c_bytes = (json.dumps(comm, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        bnd = mod._expected_publication_bundle_fields(
+            variant="round10_unified", law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+            claim_id=claim_id, claim_nonce=claim_nonce, provenance=prov, study_id=sid,
+            study_input_digest=sdig, npz_file=art_f["npz_file"], npz_file_sha256=art_f["npz_file_sha256"],
+            prefix_npz_file=(art_p["npz_file"] if art_p is not None else None),
+            prefix_npz_file_sha256=(art_p["npz_file_sha256"] if art_p is not None else None),
+            job_file_sha256=mod._sha256_bytes(j_bytes), commit_file_sha256=mod._sha256_bytes(c_bytes),
+            prediction_digest=art_f["prediction_digest"], extra_sha256=art_f["extra_sha256"],
+            bundle_sha256=art_f["bundle_sha256"], runtime_sec=1.0,
+        )
+        bnd["staged_utc"] = mod._utc_now_iso()
+        return rec, comm, bnd
+
+    def _finish_and_verify(run_d: Path, reg_d: Path, handle: Any, *, with_prefix: bool) -> None:
+        commitments: dict[str, dict[str, Any]] = {}
+        pf_full, pp_full = _make_pred_and_pref(with_prefix)
+        for rem_var in ("round10_unified", "v35_base", "round9_unified"):
+            is_strict = rem_var in mod.STRICT_V3_VARIANTS
+            pred_v = pf_full if rem_var == "round10_unified" else _make_variant_pred(rem_var)
+            rec_v = _make_record(rem_var, pred_v, claim_id=handle.claim_id, claim_nonce=handle.run_nonce, with_prefix=with_prefix)
+            jp_v = run_d / "jobs" / rem_var / f"{job_key}.json"
+            cp_v = run_d / "commitments" / f"{rem_var}__{job_key}.json"
+            use_pref = bool(with_prefix and rem_var == "round10_unified")
+            _, comm_v, _ = mod.publish_sealed_job_artifacts(
+                pred=pred_v, record=rec_v, provenance=prov,
+                claim_id=handle.claim_id, claim_nonce=handle.run_nonce,
+                suite=mod.SUITE_NAME, variant=rem_var, law_id=law_id, draw_idx=draw_idx,
+                control_kind=ctrl, study_id=sid, seed=0, study_input_digest=sdig,
+                require_v3_strict=is_strict, runtime_sec=1.0,
+                predictions_dir=run_d / "predictions", job_path=jp_v, commit_path=cp_v,
+                pred_pref=(pp_full if use_pref else None),
+                prefix_study_id=(sid if use_pref else None),
+                prefix_study_input_digest=(pref_dig if use_pref else None),
+                prefix_k=(k_pref if use_pref else None),
+            )
+            mod._record_completed_job_in_ledger(
+                handle, job_path=jp_v, commit_path=cp_v, predictions_dir=run_d / "predictions", comm=comm_v
+            )
+            commitments[rem_var] = comm_v
+        mod._finalize_archive_cleanliness_before_scoring(run_d)
+        comm_list = sorted(commitments.values(), key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]))
+        comm_path = run_d / "emission_commitments.jsonl"
+        comm_path.write_text(
+            "\n".join(json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False) for c in comm_list) + "\n",
+            encoding="utf-8",
+        )
+        comm_sha = mod._sha256_file(comm_path)
+        now_iso = mod._utc_now_iso()
+        meta_p = run_d / "run_meta.json"
+        mod._durable_atomic_write_json(meta_p, {
+            "schema_version": mod.SEALED_RUN_SCHEMA_VERSION, "suite": mod.SUITE_NAME,
+            "blind_sealed_status": "ACTIVE", "seed": 0, "n_laws": 1, "n_draws": 1,
+            "n_jobs_expected": 3, "n_jobs_committed": 3, "n_resumed": 0, "n_errors": 0, "workers": 1,
+            "run_start_utc": now_iso, "run_end_utc": now_iso, "calendar_wall_time_sec": 0.1,
+            "sum_job_wall_time_sec": round(sum(float(c["runtime_sec"]) for c in comm_list), 2),
+            "emission_commitments_sha256": comm_sha, "code_provenance": prov,
+        })
+        meta_sha = mod._sha256_file(meta_p)
+        mod._lock_one_shot_claim_for_scoring(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None,
+        )
+        sc_p = run_d / "scorecard_d8_strict.json"
+        mod._durable_atomic_write_json(sc_p, {
+            "suite": mod.SUITE_NAME, "generated_utc": now_iso,
+            "gates": {f"gate{i}": {"passed": True, "checks": {}} for i in range(1, 6)},
+        })
+        sc_sha = mod._sha256_file(sc_p)
+        claim_sha = mod._complete_one_shot_execution_claim(
+            handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+            text_controls_sha256=None, gate6_probes_sha256=None, scorecard_sha256=sc_sha,
+        )
+        handle.release()
+        exp_keys = {(v, law_id, draw_idx, ctrl) for v in ("round10_unified", "v35_base", "round9_unified")}
+        lw_obj = types.SimpleNamespace(
+            law_id=law_id, has_unseen_capture_shift=bool(with_prefix),
+            outcome_type="binary", draws=(0,), has_numeric_notes=False,
+        )
+        hooks = _make_mock_rescore_hooks({(law_id, draw_idx, ctrl): (lw_obj, study, None)})
+        if with_prefix:
+            orig_eval = hooks["evaluator_fn"]
+
+            def _eval_cap(**kw: Any) -> dict[str, Any]:
+                out_e = orig_eval(**kw)
+                out_e["oracle"]["has_unseen_capture_shift"] = True
+                return out_e
+
+            hooks["evaluator_fn"] = _eval_cap
+        vkw = dict(
+            expected_git_head=_MOCK_HEAD, expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=_MOCK_GENERATOR, expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+            expected_commitments_sha256=comm_sha, expected_claim_sha256=claim_sha,
+            expected_job_keys=exp_keys, expected_total_jobs=3,
+            require_text_controls=False, _claim_root_override=reg_d,
+        )
+        assert mod.verify_sealed_run(run_d, recompute_scorecard=False, **vkw)["structural_integrity_verified"] is True
+        assert mod.verify_sealed_run(run_d, recompute_scorecard=True, **hooks, **vkw)["oracle_rescore_verified"] is True
+
+    truth_m = types.SimpleNamespace(tier=mod.SUITE_NAME, ate_pop=0.10, outcome_scale=1.0, eif_se_n=0.05, horizon=None)
+    all_six_routes = (
+        "direct_publish",
+        "worker_resume",
+        "pre_pub_exception",
+        "parent_adopt_with_identity",
+        "parent_adopt_prod_resolver",
+        "parent_adopt_digest_only",
+    )
+
+    for with_prefix in (False, True):
+        mode = "pref" if with_prefix else "ord"
+        pf_m, pp_m = _make_pred_and_pref(with_prefix)
+        synth_lw = types.SimpleNamespace(
+            law_id=law_id, family_id="mock_fam",
+            stress_family=("F2" if with_prefix else "F1"),
+            evaluation_group=("missingness_shift" if with_prefix else "calibration_hte"),
+            outcome_type="binary", modality="tabular_only",
+            structurally_identified=True, ate_feasible=True, ate_infeasibility_kind=None,
+            cate_feasible=True, cate_is_null_or_underpowered=False,
+            has_unseen_capture_shift=bool(with_prefix), draws=(0,), has_numeric_notes=False,
+            sample_draw=lambda _di, _st=study, _tr=truth_m: (_st, _tr),
+        )
+        monkeypatch.setattr(dgps_mod, "get_adversarial_healthcare_r10_sealed_eval_laws", lambda _lw=synth_lw: [_lw])
+        monkeypatch.setattr(mod, "apply_paired_numeric_control", lambda st, **kw: st)
+        id_res_explicit = (
+            (lambda lid, di, ck: (sid, sid, True, pref_dig))
+            if with_prefix
+            else (lambda lid, di, ck: (sid, None, False, None))
+        )
+
+        # Actual nested production-style study identity & digest resolvers
+        sealed_by_id_m = {law_id: synth_lw}
+        st_cache_m: dict[tuple[str, int, str], Any] = {}
+
+        def _prod_resolve_obj(lid: str, di: int, ck: str) -> Any:
+            k_o = (lid, int(di), ck)
+            if k_o not in st_cache_m:
+                st_b, _ = sealed_by_id_m[lid].sample_draw(int(di))
+                st_cache_m[k_o] = mod.apply_paired_numeric_control(st_b, control_kind=ck)
+            return st_cache_m[k_o]
+
+        def _prod_resolve_dig(lid: str, di: int, ck: str) -> str:
+            return _prod_resolve_obj(lid, di, ck).input_digest()
+
+        def _prod_resolve_id(lid: str, di: int, ck: str) -> tuple[str, str | None, bool, str | None]:
+            st_c = _prod_resolve_obj(lid, di, ck)
+            lw_c = sealed_by_id_m[lid]
+            has_p = bool(bool(getattr(lw_c, "has_unseen_capture_shift", False)) and ck == "factual" and st_c.n_q >= 2)
+            if has_p:
+                st_p = dev_adj._slice_study_query_prefix(st_c, max(1, int(st_c.n_q) // 2))
+                return str(st_c.study_id), str(st_p.study_id), True, st_p.input_digest()
+            return str(st_c.study_id), None, False, None
+
+        # --- EXHAUSTIVE PROPER-PREFIX ACCEPTANCE: 100% of character prefixes on ALL 3 writer roles ---
+        ex_run = tmp_path / f"m1m_exhaustive_{mode}"
+        ex_reg = tmp_path / f"reg_m1m_exhaustive_{mode}"
+        hex_h = mod._acquire_one_shot_execution_claim(
+            ex_run, provenance=prov, resume_interrupted_run=False, _claim_root_override=ex_reg
+        )
+        try:
+            ex_st, ex_af, ex_ap = _seed_stage_npzs(ex_run, with_prefix=with_prefix)
+            ex_jdoc, ex_cdoc, ex_bdoc = _build_matching_docs(
+                ex_st, claim_id=hex_h.claim_id, claim_nonce=hex_h.run_nonce,
+                with_prefix=with_prefix, art_f=ex_af, art_p=ex_ap,
+            )
+            full_nm = str(ex_af["npz_file"])
+            pref_nm = str(ex_ap["npz_file"]) if ex_ap is not None else None
+            for role_e, doc_e, excl_e in (
+                ("job", ex_jdoc, frozenset()),
+                ("commitment", ex_cdoc, frozenset({"emitted_utc"})),
+                ("publication_bundle", ex_bdoc, frozenset({"staged_utc"})),
+            ):
+                ser_e = json.dumps(doc_e, indent=2, sort_keys=True, allow_nan=False)
+                for cut_i in range(1, len(ser_e)):
+                    ok_e, pobj_e = mod._validate_truncated_json_object_prefix(ser_e[:cut_i])
+                    assert ok_e is True and pobj_e is not None, f"{mode}/{role_e} cut={cut_i} rejected"
+                    mod._check_partial_json_contradictions(
+                        pobj_e, json_role=role_e, variant="round10_unified",
+                        law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                        study_id=sid, expected_study_digest=sdig, allow_prefix=with_prefix,
+                        prefix_study_id=(sid if with_prefix else None),
+                        expected_prefix_study_digest=(pref_dig if with_prefix else None),
+                        full_exact_name=full_nm, pref_exact_name=pref_nm,
+                        expected_claim_id=hex_h.claim_id, valid_run_nonces={hex_h.run_nonce},
+                        expected_provenance=prov, entry_name=f".{role_e}.json.tmp.1.1", stage_dir=ex_st,
+                    )
+                    assert mod._partial_json_matches_complete(pobj_e, doc_e, exclude_top_keys=excl_e) is True
+        finally:
+            hex_h.release()
+
+        def _assert_all_6_routes_refuse_twice(
+            *, tag: str, setup_stage_fn: Any, routes: tuple[str, ...] = all_six_routes
+        ) -> None:
+            for route in routes:
+                run_r = tmp_path / f"m1m_{mode}_{tag}_{route}"
+                reg_r = tmp_path / f"reg_m1m_{mode}_{tag}_{route}"
+                hr = mod._acquire_one_shot_execution_claim(
+                    run_r, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_r
+                )
+                jp_r = run_r / "jobs" / "round10_unified" / f"{job_key}.json"
+                cp_r = run_r / "commitments" / f"round10_unified__{job_key}.json"
+                try:
+                    if route == "pre_pub_exception":
+                        snap_box: list[tuple[Path, dict[str, tuple[int, int, bytes]]]] = []
+
+                        def _boom_m(_v: str) -> Any:
+                            st_loc = setup_stage_fn(run_r, hr.claim_id, hr.run_nonce)
+                            snap_box.append((st_loc, _snap(st_loc)))
+                            raise RuntimeError("m1m_pre_pub_boom")
+
+                        with monkeypatch.context() as mp:
+                            mp.setattr(mod, "_build_r10_estimator", _boom_m)
+                            res_e = mod._worker_run_sealed_estimator_job({
+                                "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                "control_kind": ctrl, "seed": 0, "provenance": prov,
+                                "job_path": str(jp_r), "commit_path": str(cp_r),
+                                "predictions_dir": str(run_r / "predictions"), "allow_resume": False,
+                                "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                                "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                            })
+                        assert len(snap_box) == 1
+                        st_exc, snap_exc = snap_box[0]
+                        assert res_e["status"] == "error" and res_e["error_phase"] == "pre_publication"
+                        assert res_e["committed_publication_preserved"] is False
+                        assert _snap(st_exc) == snap_exc, f"{tag}/{route}: evidence modified on exception attempt 1!"
+                        # Second attempt against the EXACT retained staging dir (after clearing error record):
+                        # both fresh-execution guard and resumed-worker cleanup refuse & preserve bytes/ino/mtime_ns!
+                        if jp_r.exists():
+                            jp_r.unlink()
+                        with pytest.raises(RuntimeError, match="Refusing fresh execution"):
+                            mod._worker_run_sealed_estimator_job({
+                                "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                "control_kind": ctrl, "seed": 0, "provenance": prov,
+                                "job_path": str(jp_r), "commit_path": str(cp_r),
+                                "predictions_dir": str(run_r / "predictions"), "allow_resume": False,
+                                "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                                "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                            })
+                        assert _snap(st_exc) == snap_exc
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod._worker_run_sealed_estimator_job({
+                                "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                "control_kind": ctrl, "seed": 0, "provenance": prov,
+                                "job_path": str(jp_r), "commit_path": str(cp_r),
+                                "predictions_dir": str(run_r / "predictions"), "allow_resume": True,
+                                "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                                "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                            })
+                        assert _snap(st_exc) == snap_exc
+                        continue
+
+                    stage_r = setup_stage_fn(run_r, hr.claim_id, hr.run_nonce)
+                    snap_before = _snap(stage_r)
+                    for _attempt in range(2):
+                        if route == "direct_publish":
+                            rec_r = _make_record("round10_unified", pf_m, claim_id=hr.claim_id, claim_nonce=hr.run_nonce, with_prefix=with_prefix)
+                            with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                                mod.publish_sealed_job_artifacts(
+                                    pred=pf_m, record=rec_r, provenance=prov,
+                                    claim_id=hr.claim_id, claim_nonce=hr.run_nonce,
+                                    suite=mod.SUITE_NAME, variant="round10_unified",
+                                    law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                                    study_id=sid, seed=0, study_input_digest=sdig,
+                                    require_v3_strict=True, runtime_sec=1.0,
+                                    predictions_dir=run_r / "predictions", job_path=jp_r, commit_path=cp_r,
+                                    pred_pref=pp_m,
+                                    prefix_study_id=(sid if with_prefix else None),
+                                    prefix_study_input_digest=(pref_dig if with_prefix else None),
+                                    prefix_k=(k_pref if with_prefix else None),
+                                )
+                        elif route == "worker_resume":
+                            with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                                mod._worker_run_sealed_estimator_job({
+                                    "variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                    "control_kind": ctrl, "seed": 0, "provenance": prov,
+                                    "job_path": str(jp_r), "commit_path": str(cp_r),
+                                    "predictions_dir": str(run_r / "predictions"), "allow_resume": True,
+                                    "claim_id": hr.claim_id, "claim_nonce": hr.run_nonce,
+                                    "valid_run_nonces": [hr.run_nonce], "expected_ledger_entry": None,
+                                })
+                        elif route == "parent_adopt_with_identity":
+                            with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                                mod._adopt_unrecorded_prior_checkpoints(
+                                    [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                      "control_kind": ctrl, "job_path": str(jp_r), "commit_path": str(cp_r)}],
+                                    claim_handle=hr, ext_ledger={}, predictions_dir=run_r / "predictions",
+                                    provenance=prov,
+                                    study_digest_resolver=lambda lid, di, ck: sdig,
+                                    study_identity_resolver=id_res_explicit,
+                                )
+                        elif route == "parent_adopt_prod_resolver":
+                            with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                                mod._adopt_unrecorded_prior_checkpoints(
+                                    [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                      "control_kind": ctrl, "job_path": str(jp_r), "commit_path": str(cp_r)}],
+                                    claim_handle=hr, ext_ledger={}, predictions_dir=run_r / "predictions",
+                                    provenance=prov,
+                                    study_digest_resolver=_prod_resolve_dig,
+                                    study_identity_resolver=_prod_resolve_id,
+                                )
+                        else:  # parent_adopt_digest_only
+                            with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                                mod._adopt_unrecorded_prior_checkpoints(
+                                    [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                                      "control_kind": ctrl, "job_path": str(jp_r), "commit_path": str(cp_r)}],
+                                    claim_handle=hr, ext_ledger={}, predictions_dir=run_r / "predictions",
+                                    provenance=prov,
+                                    study_digest_resolver=lambda lid, di, ck: sdig,
+                                )
+                        assert _snap(stage_r) == snap_before, f"{tag}/{route}: evidence modified on attempt {_attempt}!"
+                finally:
+                    hr.release()
+
+        # =====================================================================
+        # ITEM (a): Inconsistent & forged mirror receipt history (6/6 + 6/6)
+        # =====================================================================
+        for receipt_mode in ("known_only_tamper", "forged_self_consistent_mirror"):
+            for role_a, tmp_a in (
+                ("job", ".job.json.tmp.101.1"),
+                ("commitment", ".commitment.json.tmp.101.2"),
+                ("publication_bundle", ".publication_bundle.json.tmp.101.3"),
+            ):
+                run_a = tmp_path / f"m1m_rcpt_{mode}_{receipt_mode}_{role_a}"
+                reg_a = tmp_path / f"reg_m1m_rcpt_{mode}_{receipt_mode}_{role_a}"
+                ha1 = mod._acquire_one_shot_execution_claim(
+                    run_a, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_a
+                )
+                mod._mark_one_shot_claim_interrupted(ha1, reason="m1m_receipt_turnover")
+                ha1.release()
+                ha2 = mod._acquire_one_shot_execution_claim(
+                    run_a, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_a
+                )
+                try:
+                    rogue_nonce = "a" * 32 if ha2.run_nonce != "a" * 32 and ha1.run_nonce != "a" * 32 else "b" * 32
+                    st_a, af_a, ap_a = _seed_stage_npzs(run_a, with_prefix=with_prefix)
+                    jd_a, cd_a, bd_a = _build_matching_docs(
+                        st_a, claim_id=ha2.claim_id, claim_nonce=rogue_nonce,
+                        with_prefix=with_prefix, art_f=af_a, art_p=ap_a,
+                    )
+                    doc_role = {"job": jd_a, "commitment": cd_a, "publication_bundle": bd_a}[role_a]
+                    (st_a / tmp_a).write_text(
+                        json.dumps(doc_role, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    # Tamper ONLY the output-dir mirror receipt while external claim & ledger_head stay intact!
+                    rcpt_p = run_a / mod.ONE_SHOT_CLAIM_FILENAME
+                    rdoc_t = json.loads(rcpt_p.read_text(encoding="utf-8"))
+                    if receipt_mode == "known_only_tamper":
+                        rdoc_t["known_run_nonces"] = [ha1.run_nonce, rogue_nonce, ha2.run_nonce]
+                        with pytest.raises(ValueError):
+                            mod._validate_known_run_nonces_for_claim(rdoc_t)
+                    else:
+                        rdoc_t["known_run_nonces"] = [ha1.run_nonce, rogue_nonce, ha2.run_nonce]
+                        rdoc_t["recovery_history"] = list(rdoc_t["recovery_history"]) + [{
+                            "prior_run_nonce": rogue_nonce,
+                            "prior_pid": 99999,
+                            "evidence": "explicit_interrupted",
+                            "recovered_utc": mod._utc_now_iso(),
+                        }]
+                        rdoc_t["recovery_count"] = len(rdoc_t["recovery_history"])
+                        assert mod._validate_known_run_nonces_for_claim(rdoc_t) == [
+                            ha1.run_nonce, rogue_nonce, ha2.run_nonce
+                        ]
+                    rcpt_p.write_text(json.dumps(rdoc_t, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+                    snap_a = _snap(st_a)
+                    rec_pub = _make_record("round10_unified", pf_m, claim_id=ha2.claim_id, claim_nonce=ha2.run_nonce, with_prefix=with_prefix)
+                    for _attempt in range(2):
+                        with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                            mod.publish_sealed_job_artifacts(
+                                pred=pf_m, record=rec_pub, provenance=prov,
+                                claim_id=ha2.claim_id, claim_nonce=ha2.run_nonce,
+                                suite=mod.SUITE_NAME, variant="round10_unified",
+                                law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                                study_id=sid, seed=0, study_input_digest=sdig,
+                                require_v3_strict=True, runtime_sec=1.0,
+                                predictions_dir=run_a / "predictions",
+                                job_path=run_a / "jobs" / "round10_unified" / f"{job_key}.json",
+                                commit_path=run_a / "commitments" / f"round10_unified__{job_key}.json",
+                                pred_pref=pp_m,
+                                prefix_study_id=(sid if with_prefix else None),
+                                prefix_study_input_digest=(pref_dig if with_prefix else None),
+                                prefix_k=(k_pref if with_prefix else None),
+                            )
+                        assert _snap(st_a) == snap_a
+                finally:
+                    ha2.release()
+
+        # A3: Corrupt / provenance-mismatched receipt refuses fail-closed even for a valid active-nonce temp!
+        run_a3 = tmp_path / f"m1m_rcpt_corrupt_{mode}"
+        reg_a3 = tmp_path / f"reg_m1m_rcpt_corrupt_{mode}"
+        ha3 = mod._acquire_one_shot_execution_claim(
+            run_a3, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_a3
+        )
+        try:
+            st_a3, _, _ = _seed_stage_npzs(run_a3, with_prefix=with_prefix)
+            (st_a3 / ".job.json.tmp.105.1").write_bytes(b"")
+            rcpt_a3 = run_a3 / mod.ONE_SHOT_CLAIM_FILENAME
+            rdoc_a3 = json.loads(rcpt_a3.read_text(encoding="utf-8"))
+            rdoc_a3["manifest_sha256"] = "0" * 64
+            rcpt_a3.write_text(json.dumps(rdoc_a3, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            snap_a3 = _snap(st_a3)
+            rec_a3 = _make_record("round10_unified", pf_m, claim_id=ha3.claim_id, claim_nonce=ha3.run_nonce, with_prefix=with_prefix)
+            for _attempt in range(2):
+                with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                    mod.publish_sealed_job_artifacts(
+                        pred=pf_m, record=rec_a3, provenance=prov,
+                        claim_id=ha3.claim_id, claim_nonce=ha3.run_nonce,
+                        suite=mod.SUITE_NAME, variant="round10_unified",
+                        law_id=law_id, draw_idx=draw_idx, control_kind=ctrl,
+                        study_id=sid, seed=0, study_input_digest=sdig,
+                        require_v3_strict=True, runtime_sec=1.0,
+                        predictions_dir=run_a3 / "predictions",
+                        job_path=run_a3 / "jobs" / "round10_unified" / f"{job_key}.json",
+                        commit_path=run_a3 / "commitments" / f"round10_unified__{job_key}.json",
+                        pred_pref=pp_m,
+                        prefix_study_id=(sid if with_prefix else None),
+                        prefix_study_input_digest=(pref_dig if with_prefix else None),
+                        prefix_k=(k_pref if with_prefix else None),
+                    )
+                assert _snap(st_a3) == snap_a3
+        finally:
+            ha3.release()
+
+        # =====================================================================
+        # ITEM (b): Completed & still-open contradictions inside truncated JSON
+        # =====================================================================
+        trunc_cases: list[tuple[str, Any, bool]] = [
+            # (tag, mutator(jdoc) -> raw_bytes, include_finalized_job)
+            (
+                "trunc_ckpt_only",
+                lambda d: (json.dumps({**d, "checkpoint_config_sha256": "0" * 64}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                False,
+            ),
+            (
+                "trunc_ckpt_with_final",
+                lambda d: (json.dumps({**d, "checkpoint_config_sha256": "0" * 64}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                True,
+            ),
+            (
+                "trunc_val_digest_only",
+                lambda d: (json.dumps({**d, "validation": {**d["validation"], "digest_sha256": "0" * 64}}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                False,
+            ),
+            (
+                "trunc_val_digest_with_final",
+                lambda d: (json.dumps({**d, "validation": {**d["validation"], "digest_sha256": "0" * 64}}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                True,
+            ),
+            (
+                "trunc_claim_id_obj",
+                lambda d: (json.dumps({**d, "claim_id": {}}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                False,
+            ),
+            (
+                "trunc_claim_id_open_obj",
+                lambda _d: b'{"claim_id": {"nested": 1',
+                False,
+            ),
+            (
+                "trunc_est_cfg_with_final",
+                lambda d: (json.dumps({**d, "estimator_config_sha256": "f" * 64}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                True,
+            ),
+            (
+                "trunc_metrics_ate_only",
+                lambda d: (json.dumps({**d, "metrics": {**d["metrics"], "ate_pred": 9.99}}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                False,
+            ),
+            (
+                "trunc_partial_array_cate",
+                lambda _d: b'{"arrays": {"cate_pred": [9.99, 0.1',
+                False,
+            ),
+        ]
+        if with_prefix:
+            trunc_cases.extend([
+                (
+                    "trunc_pref_digest_only",
+                    lambda d: (json.dumps({
+                        **d,
+                        "capture_shift_batch_indep": {
+                            **d["capture_shift_batch_indep"],
+                            "prefix_artifact": {**d["capture_shift_batch_indep"]["prefix_artifact"], "prediction_digest": "0" * 64},
+                        },
+                    }, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                    False,
+                ),
+                (
+                    "trunc_pref_kprefix_only",
+                    lambda d: (json.dumps({
+                        **d,
+                        "capture_shift_batch_indep": {
+                            **d["capture_shift_batch_indep"],
+                            "k_prefix": 1,
+                            "prefix_artifact": {**d["capture_shift_batch_indep"]["prefix_artifact"], "n_q": 1},
+                        },
+                    }, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
+                    False,
+                ),
+            ])
+
+        for ttag, tfn, with_final_j in trunc_cases:
+            def _setup_trunc_b(
+                run_d: Path, cid: str, cnonce: str,
+                _wp: bool = with_prefix, _tfn: Any = tfn, _wfj: bool = with_final_j,
+            ) -> Path:
+                st_b, af_b, ap_b = _seed_stage_npzs(run_d, with_prefix=_wp)
+                jd_b, _, _ = _build_matching_docs(
+                    st_b, claim_id=cid, claim_nonce=cnonce, with_prefix=_wp, art_f=af_b, art_p=ap_b
+                )
+                if _wfj:
+                    (st_b / "job.json").write_text(
+                        json.dumps(jd_b, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+                    )
+                (st_b / ".job.json.tmp.202.1").write_bytes(_tfn(jd_b))
+                return st_b
+
+            _assert_all_6_routes_refuse_twice(tag=ttag, setup_stage_fn=_setup_trunc_b)
+
+        # Truncated commitment with unknown extra key & invalid timestamp
+        for ctag, craw in (
+            ("trunc_commit_extra_key", b'{"rogue_extra": 1'),
+            ("trunc_commit_bad_ts", b'{"emitted_utc": "2026-01-01 00:00:00+00:75", "seed": 0'),
+        ):
+            def _setup_trunc_c(
+                run_d: Path, cid: str, cnonce: str, _wp: bool = with_prefix, _cr: bytes = craw
+            ) -> Path:
+                st_c, _, _ = _seed_stage_npzs(run_d, with_prefix=_wp)
+                (st_c / ".commitment.json.tmp.203.1").write_bytes(_cr)
+                return st_c
+
+            _assert_all_6_routes_refuse_twice(
+                tag=ctag, setup_stage_fn=_setup_trunc_c,
+                routes=("direct_publish", "worker_resume", "parent_adopt_prod_resolver"),
+            )
+
+        # Genuine interrupted-writer confirmation for contradictory checkpoint_config_sha256 (unedited writer bytes!)
+        run_iw = tmp_path / f"m1m_intwriter_ckpt_{mode}"
+        reg_iw = tmp_path / f"reg_m1m_intwriter_ckpt_{mode}"
+        hiw1 = mod._acquire_one_shot_execution_claim(
+            run_iw, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_iw
+        )
+        rec_bad_ckpt = _make_record(
+            "round10_unified", pf_m, claim_id=hiw1.claim_id, claim_nonce=hiw1.run_nonce,
+            with_prefix=with_prefix, ckpt_override="0" * 64,
+        )
+        iw_script = textwrap.dedent(
+            """\
+            import json, os, sys
+            from pathlib import Path
+            import numpy as np
+            from scripts.swarm import run_r10_sealed_eval as mod
+            from oci.swarm_pipeline.schema import CausalPrediction
+
+            cfg = json.loads(sys.argv[1])
+            run_d = Path(cfg["run_d"])
+            with_prefix = bool(cfg["with_prefix"])
+            pf = CausalPrediction(
+                mu0=np.asarray(cfg["pf_mu0"], dtype=np.float64),
+                mu1=np.asarray(cfg["pf_mu1"], dtype=np.float64),
+                cate=np.asarray(cfg["pf_cate"], dtype=np.float64),
+                propensity_q=np.asarray(cfg["pf_prop"], dtype=np.float64),
+                ate=float(cfg["pf_ate"]), ate_se=float(cfg["pf_ate_se"]),
+                ate_ci_low=float(cfg["pf_ci_lo"]), ate_ci_high=float(cfg["pf_ci_hi"]),
+                extra=cfg["pf_extra"],
+            )
+            pp = None
+            if with_prefix:
+                pp = CausalPrediction(
+                    mu0=np.asarray(cfg["pp_mu0"], dtype=np.float64),
+                    mu1=np.asarray(cfg["pp_mu1"], dtype=np.float64),
+                    cate=np.asarray(cfg["pp_cate"], dtype=np.float64),
+                    propensity_q=np.asarray(cfg["pp_prop"], dtype=np.float64),
+                    ate=float(cfg["pp_ate"]), ate_se=float(cfg["pp_ate_se"]),
+                    ate_ci_low=float(cfg["pp_ci_lo"]), ate_ci_high=float(cfg["pp_ci_hi"]),
+                    extra=cfg["pp_extra"],
+                )
+            orig_write_fn = mod._durable_atomic_write_json
+
+            def _interrupt_mid_job_write(path, payload, *, sanitize=True):
+                p = Path(path)
+                if p.name == "job.json":
+                    tmp = p.parent / f".{p.name}.tmp.{os.getpid()}.999"
+                    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\\n").encode("utf-8")
+                    # Interrupt before final closing brace + newline!
+                    tmp.write_bytes(raw[:-2])
+                    os._exit(137)
+                return orig_write_fn(path, payload, sanitize=sanitize)
+
+            mod._durable_atomic_write_json = _interrupt_mid_job_write
+            mod.publish_sealed_job_artifacts(
+                pred=pf, record=cfg["rec"], provenance=cfg["prov"],
+                claim_id=cfg["claim_id"], claim_nonce=cfg["claim_nonce"],
+                suite=mod.SUITE_NAME, variant="round10_unified",
+                law_id=cfg["law_id"], draw_idx=int(cfg["draw_idx"]), control_kind=cfg["ctrl"],
+                study_id=cfg["sid"], seed=0, study_input_digest=cfg["sdig"],
+                require_v3_strict=True, runtime_sec=1.0,
+                predictions_dir=run_d / "predictions",
+                job_path=run_d / "jobs" / "round10_unified" / f"{cfg['job_key']}.json",
+                commit_path=run_d / "commitments" / f"round10_unified__{cfg['job_key']}.json",
+                pred_pref=pp,
+                prefix_study_id=(cfg["sid"] if with_prefix else None),
+                prefix_study_input_digest=(cfg["pref_dig"] if with_prefix else None),
+                prefix_k=(int(cfg["k_pref"]) if with_prefix else None),
+            )
+            """
+        )
+        iw_cfg = json.dumps({
+            "run_d": str(run_iw), "with_prefix": bool(with_prefix),
+            "law_id": law_id, "draw_idx": draw_idx, "ctrl": ctrl, "job_key": job_key,
+            "sid": sid, "sdig": sdig, "pref_dig": pref_dig, "k_pref": k_pref,
+            "prov": dict(prov), "claim_id": hiw1.claim_id, "claim_nonce": hiw1.run_nonce,
+            "pf_extra": pf_m.extra, "pp_extra": (pp_m.extra if pp_m is not None else None),
+            "pf_mu0": pf_m.mu0.tolist(), "pf_mu1": pf_m.mu1.tolist(),
+            "pf_cate": pf_m.cate.tolist(), "pf_prop": pf_m.propensity_q.tolist(),
+            "pf_ate": float(pf_m.ate), "pf_ate_se": float(pf_m.ate_se),
+            "pf_ci_lo": float(pf_m.ate_ci_low), "pf_ci_hi": float(pf_m.ate_ci_high),
+            "pp_mu0": (pp_m.mu0.tolist() if pp_m is not None else None),
+            "pp_mu1": (pp_m.mu1.tolist() if pp_m is not None else None),
+            "pp_cate": (pp_m.cate.tolist() if pp_m is not None else None),
+            "pp_prop": (pp_m.propensity_q.tolist() if pp_m is not None else None),
+            "pp_ate": (float(pp_m.ate) if pp_m is not None else None),
+            "pp_ate_se": (float(pp_m.ate_se) if pp_m is not None else None),
+            "pp_ci_lo": (float(pp_m.ate_ci_low) if pp_m is not None else None),
+            "pp_ci_hi": (float(pp_m.ate_ci_high) if pp_m is not None else None),
+            "rec": rec_bad_ckpt,
+        })
+        iw_env = dict(os.environ)
+        iw_env["PYTHONPATH"] = str(REPO_ROOT)
+        iw_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        p_iw = subprocess.Popen(
+            [sys.executable, "-c", iw_script, iw_cfg],
+            cwd=str(REPO_ROOT), env=iw_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        _, iw_err = p_iw.communicate(timeout=30)
+        assert p_iw.returncode == 137, f"expected 137, got {p_iw.returncode}; stderr={iw_err[-400:]}"
+        mod._mark_one_shot_claim_interrupted(hiw1, reason="m1m_iw_ckpt")
+        hiw1.release()
+        hiw2 = mod._acquire_one_shot_execution_claim(
+            run_iw, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_iw
+        )
+        try:
+            st_iw = run_iw / mod.JOB_PUBLICATION_STAGING_DIRNAME / f"round10_unified__{job_key}"
+            snap_iw = _snap(st_iw)
+            for _attempt in range(2):
+                with pytest.raises(RuntimeError, match="Refusing uncommitted staging cleanup"):
+                    mod._adopt_unrecorded_prior_checkpoints(
+                        [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                          "control_kind": ctrl,
+                          "job_path": str(run_iw / "jobs" / "round10_unified" / f"{job_key}.json"),
+                          "commit_path": str(run_iw / "commitments" / f"round10_unified__{job_key}.json")}],
+                        claim_handle=hiw2, ext_ledger={}, predictions_dir=run_iw / "predictions",
+                        provenance=prov,
+                        study_digest_resolver=_prod_resolve_dig,
+                        study_identity_resolver=_prod_resolve_id,
+                    )
+                assert _snap(st_iw) == snap_iw
+        finally:
+            hiw2.release()
+
+        # =====================================================================
+        # ITEM (c): Invalid terminal UTF-8 & non-RFC-8259 trailing whitespace
+        # =====================================================================
+        for u_tag, bad_tail_b in (
+            ("utf8_ff", b'{"diagnostics": {"note": "x\xff'),
+            ("utf8_cont80", b'{"diagnostics": {"note": "x\x80'),
+            ("utf8_overlong_c0", b'{"diagnostics": {"note": "x\xc0'),
+            ("utf8_surrogate_ed_a0", b'{"diagnostics": {"note": "x\xed\xa0'),
+            ("utf8_overlong_f0_80", b'{"diagnostics": {"note": "x\xf0\x80'),
+            ("utf8_after_backslash", b'{"diagnostics": {"note": "x\\\xc3'),
+        ):
+            def _setup_bad_utf8(
+                run_d: Path, cid: str, cnonce: str, _wp: bool = with_prefix, _bt: bytes = bad_tail_b
+            ) -> Path:
+                st_u, _, _ = _seed_stage_npzs(run_d, with_prefix=_wp)
+                (st_u / ".job.json.tmp.301.1").write_bytes(_bt)
+                return st_u
+
+            _assert_all_6_routes_refuse_twice(tag=u_tag, setup_stage_fn=_setup_bad_utf8)
+
+        for ws_tag, ws_suf in (
+            ("ws_vtab_0b", "\x0b"),
+            ("ws_ff_0c", "\x0c"),
+            ("ws_nel_85", "\x85"),
+            ("ws_nbsp_a0", "\xa0"),
+            ("ws_unicode_2000", "\u2000"),
+        ):
+            def _setup_non_rfc_ws(
+                run_d: Path, cid: str, cnonce: str, _wp: bool = with_prefix, _ws: str = ws_suf
+            ) -> Path:
+                st_w, af_w, ap_w = _seed_stage_npzs(run_d, with_prefix=_wp)
+                jd_w, _, _ = _build_matching_docs(
+                    st_w, claim_id=cid, claim_nonce=cnonce, with_prefix=_wp, art_f=af_w, art_p=ap_w
+                )
+                raw_w = json.dumps(jd_w, indent=2, sort_keys=True, allow_nan=False) + _ws
+                (st_w / ".job.json.tmp.302.1").write_text(raw_w, encoding="utf-8")
+                return st_w
+
+            _assert_all_6_routes_refuse_twice(tag=ws_tag, setup_stage_fn=_setup_non_rfc_ws)
+
+        # --- POSITIVE CONTROLS: Valid truncated UTF-8 multibyte tail + valid RFC-8259 trailing ws + clean turnover ---
+        for pos_tag, pos_bytes_fn in (
+            ("valid_utf8_1b", lambda _d: b'{"diagnostics": {"note": "ok\xc3'),
+            ("valid_utf8_2b", lambda _d: b'{"diagnostics": {"note": "ok\xe2\x80'),
+            ("valid_utf8_3b", lambda _d: b'{"diagnostics": {"note": "ok\xf0\x9f\x98'),
+            ("valid_rfc_ws", lambda d: (json.dumps(d, indent=2, sort_keys=True, allow_nan=False) + " \t\r\n").encode("utf-8")),
+        ):
+            run_p = tmp_path / f"m1m_pos_{mode}_{pos_tag}"
+            reg_p = tmp_path / f"reg_m1m_pos_{mode}_{pos_tag}"
+            hp1 = mod._acquire_one_shot_execution_claim(
+                run_p, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_p
+            )
+            st_p, af_p, ap_p = _seed_stage_npzs(run_p, with_prefix=with_prefix)
+            jd_p, _, _ = _build_matching_docs(
+                st_p, claim_id=hp1.claim_id, claim_nonce=hp1.run_nonce,
+                with_prefix=with_prefix, art_f=af_p, art_p=ap_p,
+            )
+            (st_p / ".job.json.tmp.401.1").write_bytes(pos_bytes_fn(jd_p))
+            mod._mark_one_shot_claim_interrupted(hp1, reason=f"m1m_pos_{pos_tag}")
+            hp1.release()
+            hp2 = mod._acquire_one_shot_execution_claim(
+                run_p, provenance=prov, resume_interrupted_run=True, _claim_root_override=reg_p
+            )
+            try:
+                # Authenticated parent adoption cleans genuine partial UTF-8 / RFC-ws temp, then 3-variant archive verifies!
+                rem_t, _, n_ad, _ = mod._adopt_unrecorded_prior_checkpoints(
+                    [{"variant": "round10_unified", "law_id": law_id, "draw_idx": draw_idx,
+                      "control_kind": ctrl,
+                      "job_path": str(run_p / "jobs" / "round10_unified" / f"{job_key}.json"),
+                      "commit_path": str(run_p / "commitments" / f"round10_unified__{job_key}.json")}],
+                    claim_handle=hp2, ext_ledger={}, predictions_dir=run_p / "predictions",
+                    provenance=prov,
+                    study_digest_resolver=_prod_resolve_dig,
+                    study_identity_resolver=_prod_resolve_id,
+                )
+                assert n_ad == 0 and len(rem_t) == 1 and not st_p.exists()
+                _finish_and_verify(run_p, reg_p, hp2, with_prefix=with_prefix)
+            finally:
+                hp2.release()
 

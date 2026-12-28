@@ -1780,9 +1780,81 @@ def _assert_all_json_numbers_finite(obj: Any) -> None:
             _assert_all_json_numbers_finite(v)
 
 
+class _IncompleteJsonObject:
+    """Partial RFC-8259 JSON object parsed up to EOF before its closing `}`."""
+
+    __slots__ = ("completed", "seen_keys", "incomplete_key", "incomplete_value", "incomplete_value_kind")
+
+    def __init__(
+        self,
+        completed: dict[str, Any],
+        seen_keys: set[str],
+        incomplete_key: str | None = None,
+        incomplete_value: Any = None,
+        incomplete_value_kind: str | None = None,
+    ) -> None:
+        self.completed = completed
+        self.seen_keys = seen_keys
+        self.incomplete_key = incomplete_key
+        self.incomplete_value = incomplete_value
+        self.incomplete_value_kind = incomplete_value_kind
+
+
+class _IncompleteJsonArray:
+    """Partial RFC-8259 JSON array parsed up to EOF before its closing `]`."""
+
+    __slots__ = ("completed", "has_incomplete_tail")
+
+    def __init__(self, completed: list[Any], has_incomplete_tail: bool = False) -> None:
+        self.completed = completed
+        self.has_incomplete_tail = has_incomplete_tail
+
+
+def _is_valid_incomplete_utf8_tail(tail: bytes) -> bool:
+    """Return True iff `tail` (1..3 bytes) is a strictly valid proper prefix of one RFC-3629 UTF-8 codepoint."""
+    n = len(tail)
+    if n < 1 or n > 3:
+        return False
+    b0 = tail[0]
+    if n == 1:
+        return (0xC2 <= b0 <= 0xDF) or (0xE0 <= b0 <= 0xF4)
+    b1 = tail[1]
+    if n == 2:
+        if b0 == 0xE0:
+            return 0xA0 <= b1 <= 0xBF
+        if (0xE1 <= b0 <= 0xEC) or (0xEE <= b0 <= 0xEF):
+            return 0x80 <= b1 <= 0xBF
+        if b0 == 0xED:
+            return 0x80 <= b1 <= 0x9F
+        if b0 == 0xF0:
+            return 0x90 <= b1 <= 0xBF
+        if 0xF1 <= b0 <= 0xF3:
+            return 0x80 <= b1 <= 0xBF
+        if b0 == 0xF4:
+            return 0x80 <= b1 <= 0x8F
+        return False
+    b2 = tail[2]
+    if not (0x80 <= b2 <= 0xBF):
+        return False
+    if b0 == 0xF0:
+        return 0x90 <= b1 <= 0xBF
+    if 0xF1 <= b0 <= 0xF3:
+        return 0x80 <= b1 <= 0xBF
+    if b0 == 0xF4:
+        return 0x80 <= b1 <= 0x8F
+    return False
+
+
+_ASCII_DIGITS = "0123456789"
+
+
 def _scan_json_string_prefix(s: str, i: int) -> tuple[str, str | None, int]:
     """Scan a JSON string starting at `s[i] == '"'`.
-    Returns ("COMPLETE", decoded_str, next_idx), ("TRUNCATED", None, len(s)), or ("INVALID", None, i).
+    Returns:
+      - ("COMPLETE", decoded_str, next_idx)
+      - ("TRUNCATED_BODY", None, len(s)) when interrupted at normal string-body position
+      - ("TRUNCATED_ESC", None, len(s)) when interrupted right after `\\` or inside `\\uXXXX`
+      - ("INVALID", None, i)
     """
     n = len(s)
     j = i + 1
@@ -1792,7 +1864,7 @@ def _scan_json_string_prefix(s: str, i: int) -> tuple[str, str | None, int]:
             return "INVALID", None, j
         if ch == "\\":
             if j + 1 >= n:
-                return "TRUNCATED", None, n
+                return "TRUNCATED_ESC", None, n
             esc = s[j + 1]
             if esc in '"\\/bfnrt':
                 j += 2
@@ -1801,7 +1873,7 @@ def _scan_json_string_prefix(s: str, i: int) -> tuple[str, str | None, int]:
                 if not all(c in "0123456789abcdefABCDEF" for c in hex_part):
                     return "INVALID", None, j
                 if len(hex_part) < 4:
-                    return "TRUNCATED", None, n
+                    return "TRUNCATED_ESC", None, n
                 j += 6
             else:
                 return "INVALID", None, j
@@ -1813,7 +1885,7 @@ def _scan_json_string_prefix(s: str, i: int) -> tuple[str, str | None, int]:
             return "COMPLETE", str(decoded), j + 1
         else:
             j += 1
-    return "TRUNCATED", None, n
+    return "TRUNCATED_BODY", None, n
 
 
 def _scan_json_number_prefix(s: str, i: int) -> tuple[str, int | float | None, int]:
@@ -1830,10 +1902,10 @@ def _scan_json_number_prefix(s: str, i: int) -> tuple[str, int | float | None, i
         return "INVALID", None, i
     if s[j] == "0":
         j += 1
-        if j < n and s[j].isdigit():
+        if j < n and s[j] in _ASCII_DIGITS:
             return "INVALID", None, j
     elif s[j] in "123456789":
-        while j < n and s[j].isdigit():
+        while j < n and s[j] in _ASCII_DIGITS:
             j += 1
     else:
         return "INVALID", None, j
@@ -1842,9 +1914,9 @@ def _scan_json_number_prefix(s: str, i: int) -> tuple[str, int | float | None, i
         j += 1
         if j == n:
             return "TRUNCATED", None, n
-        if not s[j].isdigit():
+        if s[j] not in _ASCII_DIGITS:
             return "INVALID", None, j
-        while j < n and s[j].isdigit():
+        while j < n and s[j] in _ASCII_DIGITS:
             j += 1
 
     if j < n and s[j] in "eE":
@@ -1855,9 +1927,9 @@ def _scan_json_number_prefix(s: str, i: int) -> tuple[str, int | float | None, i
             j += 1
             if j == n:
                 return "TRUNCATED", None, n
-        if not s[j].isdigit():
+        if s[j] not in _ASCII_DIGITS:
             return "INVALID", None, j
-        while j < n and s[j].isdigit():
+        while j < n and s[j] in _ASCII_DIGITS:
             j += 1
 
     tok = s[i:j]
@@ -1877,22 +1949,31 @@ def _scan_json_number_prefix(s: str, i: int) -> tuple[str, int | float | None, i
 
 def _validate_truncated_json_object_prefix(
     s: str, *, require_open_string_at_eof: bool = False
-) -> tuple[bool, dict[str, Any]]:
+) -> tuple[bool, _IncompleteJsonObject | None]:
     """Verify `s` is a valid proper truncated RFC-8259 prefix of a JSON object (no duplicate keys,
-    no NaN/Inf/overflow floats, no trailing bytes, no mid-stream syntax errors). Also returns any
-    top-level scalar `"key": value` pairs already completed before EOF for affirmative-contradiction checks.
+    no NaN/Inf/overflow floats, no trailing bytes, no mid-stream syntax errors). Returns a full
+    recursive `_IncompleteJsonObject` preserving ALL completed top-level & nested fields (including
+    containers) plus any still-open nested container or value kind for exhaustive contradiction checks.
     """
     n = len(s)
     i = 0
     while i < n and s[i] in " \t\r\n":
         i += 1
     if i >= n or s[i] != "{":
-        return False, {}
-    # Stack frames: [kind ("obj"|"arr"), substate, obj_keys_set_or_None, obj_cur_key_or_None]
-    stack: list[list[Any]] = [["obj", "KEY_OR_END", set(), None]]
-    top_level_vals: dict[str, Any] = {}
+        return False, None
+    # Stack frames: [kind ("obj"|"arr"), substate, obj_keys_set_or_None, obj_cur_key_or_None, completed_container]
+    stack: list[list[Any]] = [["obj", "KEY_OR_END", set(), None, {}]]
     i += 1
-    ended_in_string = False
+    ended_in_string_body = False
+    eof_scalar_kind: str | None = None
+
+    def _attach_closed(closed_val: Any) -> None:
+        parent = stack[-1]
+        if parent[0] == "obj":
+            parent[4][str(parent[3])] = closed_val
+            parent[3] = None
+        else:
+            parent[4].append(closed_val)
 
     while i < n:
         while i < n and s[i] in " \t\r\n":
@@ -1901,27 +1982,29 @@ def _validate_truncated_json_object_prefix(
             break
         if not stack:
             # Non-whitespace trailing garbage after root JSON object closed!
-            return False, {}
+            return False, None
         top = stack[-1]
         kind, state = top[0], top[1]
 
         if kind == "obj" and state in ("KEY_OR_END", "KEY_ONLY"):
             if state == "KEY_OR_END" and s[i] == "}":
-                stack.pop()
+                popped = stack.pop()
+                if stack:
+                    _attach_closed(popped[4])
                 i += 1
                 continue
             if s[i] != '"':
-                return False, {}
+                return False, None
             status, kval, next_i = _scan_json_string_prefix(s, i)
             if status == "INVALID":
-                return False, {}
-            if status == "TRUNCATED":
-                ended_in_string = True
+                return False, None
+            if status in ("TRUNCATED_BODY", "TRUNCATED_ESC"):
+                ended_in_string_body = status == "TRUNCATED_BODY"
                 i = next_i
                 break
             assert kval is not None
             if kval in top[2]:
-                return False, {}
+                return False, None
             top[2].add(kval)
             top[3] = kval
             top[1] = "COLON"
@@ -1930,7 +2013,7 @@ def _validate_truncated_json_object_prefix(
 
         if kind == "obj" and state == "COLON":
             if s[i] != ":":
-                return False, {}
+                return False, None
             top[1] = "VALUE"
             i += 1
             continue
@@ -1941,10 +2024,12 @@ def _validate_truncated_json_object_prefix(
                 i += 1
                 continue
             if s[i] == "}":
-                stack.pop()
+                popped = stack.pop()
+                if stack:
+                    _attach_closed(popped[4])
                 i += 1
                 continue
-            return False, {}
+            return False, None
 
         if kind == "arr" and state == "COMMA_OR_END":
             if s[i] == ",":
@@ -1952,47 +2037,63 @@ def _validate_truncated_json_object_prefix(
                 i += 1
                 continue
             if s[i] == "]":
-                stack.pop()
+                popped = stack.pop()
+                if stack:
+                    _attach_closed(popped[4])
                 i += 1
                 continue
-            return False, {}
+            return False, None
 
         # Expecting a JSON value (either obj VALUE or arr VAL_OR_END / VAL_ONLY)
         if kind == "arr" and state == "VAL_OR_END" and s[i] == "]":
-            stack.pop()
+            popped = stack.pop()
+            if stack:
+                _attach_closed(popped[4])
             i += 1
             continue
 
         ch = s[i]
         if ch == "{":
+            if len(stack) >= 64:
+                return False, None
             top[1] = "COMMA_OR_END"
-            stack.append(["obj", "KEY_OR_END", set(), None])
+            stack.append(["obj", "KEY_OR_END", set(), None, {}])
             i += 1
         elif ch == "[":
+            if len(stack) >= 64:
+                return False, None
             top[1] = "COMMA_OR_END"
-            stack.append(["arr", "VAL_OR_END", None, None])
+            stack.append(["arr", "VAL_OR_END", None, None, []])
             i += 1
         elif ch == '"':
             status, sval, next_i = _scan_json_string_prefix(s, i)
             if status == "INVALID":
-                return False, {}
-            if status == "TRUNCATED":
-                ended_in_string = True
+                return False, None
+            if status in ("TRUNCATED_BODY", "TRUNCATED_ESC"):
+                ended_in_string_body = status == "TRUNCATED_BODY"
+                eof_scalar_kind = "str"
                 i = next_i
                 break
-            if len(stack) == 1 and kind == "obj":
-                top_level_vals[str(top[3])] = sval
+            if kind == "obj":
+                top[4][str(top[3])] = sval
+                top[3] = None
+            else:
+                top[4].append(sval)
             top[1] = "COMMA_OR_END"
             i = next_i
         elif ch in "-0123456789":
             status, nval, next_i = _scan_json_number_prefix(s, i)
             if status == "INVALID":
-                return False, {}
+                return False, None
             if status == "TRUNCATED":
+                eof_scalar_kind = "num"
                 i = next_i
                 break
-            if len(stack) == 1 and kind == "obj":
-                top_level_vals[str(top[3])] = nval
+            if kind == "obj":
+                top[4][str(top[3])] = nval
+                top[3] = None
+            else:
+                top[4].append(nval)
             top[1] = "COMMA_OR_END"
             i = next_i
         elif ch in "tfn":
@@ -2001,26 +2102,53 @@ def _validate_truncated_json_object_prefix(
             rem = s[i:]
             if len(rem) < len(lit_str):
                 if lit_str.startswith(rem):
+                    eof_scalar_kind = lit_str
                     i = n
                     break
-                return False, {}
+                return False, None
             if not s.startswith(lit_str, i):
-                return False, {}
+                return False, None
             end_lit = i + len(lit_str)
             if end_lit < n and s[end_lit] not in " \t\r\n,}]":
-                return False, {}
-            if len(stack) == 1 and kind == "obj":
-                top_level_vals[str(top[3])] = lit_val
+                return False, None
+            if kind == "obj":
+                top[4][str(top[3])] = lit_val
+                top[3] = None
+            else:
+                top[4].append(lit_val)
             top[1] = "COMMA_OR_END"
             i = end_lit
         else:
-            return False, {}
+            return False, None
 
     if not stack:
-        return False, {}
-    if require_open_string_at_eof and not ended_in_string:
-        return False, {}
-    return True, top_level_vals
+        return False, None
+    if require_open_string_at_eof and not ended_in_string_body:
+        return False, None
+
+    child_inc: Any = None
+    child_kind: str | None = eof_scalar_kind
+    for idx_f in range(len(stack) - 1, -1, -1):
+        f_kind, f_state, f_keys, f_cur_key, f_vals = stack[idx_f]
+        if f_kind == "obj":
+            inc_obj = _IncompleteJsonObject(
+                completed=f_vals,
+                seen_keys=set(f_keys),
+                incomplete_key=(str(f_cur_key) if f_cur_key is not None else None),
+                incomplete_value=(child_inc if f_cur_key is not None else None),
+                incomplete_value_kind=(child_kind if f_cur_key is not None else None),
+            )
+            child_inc = inc_obj
+            child_kind = "obj"
+        else:
+            inc_arr = _IncompleteJsonArray(
+                completed=f_vals,
+                has_incomplete_tail=bool(child_inc is not None or child_kind is not None or f_state == "VAL_ONLY"),
+            )
+            child_inc = inc_arr
+            child_kind = "arr"
+    assert isinstance(child_inc, _IncompleteJsonObject)
+    return True, child_inc
 
 
 def _verify_uncommitted_npz_entry(
@@ -2135,8 +2263,119 @@ _EXACT_PREDICTION_ARTIFACT_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _check_partial_top_level_contradictions(
-    partial_top: Mapping[str, Any],
+def _json_value_matches_kind(val: Any, kind: str) -> bool:
+    if kind == "str":
+        return isinstance(val, str)
+    if kind == "obj":
+        return isinstance(val, Mapping)
+    if kind == "arr":
+        return isinstance(val, list)
+    if kind == "num":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if kind == "true":
+        return val is True
+    if kind == "false":
+        return val is False
+    if kind == "null":
+        return val is None
+    return False
+
+
+def _partial_json_matches_complete(
+    partial: Any,
+    complete: Any,
+    *,
+    exclude_top_keys: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True iff every completed field/key and incomplete container/value-kind in `partial`
+    is strictly consistent with the complete JSON value `complete`."""
+    if isinstance(partial, _IncompleteJsonObject):
+        if not isinstance(complete, Mapping):
+            return False
+        for k, v in partial.completed.items():
+            if k in exclude_top_keys:
+                continue
+            if k not in complete or not _strict_json_equal(v, complete[k]):
+                return False
+        for k in partial.seen_keys:
+            if k in exclude_top_keys:
+                continue
+            if k not in complete:
+                return False
+        ik = partial.incomplete_key
+        if ik is not None and ik not in exclude_top_keys:
+            if ik not in complete:
+                return False
+            if partial.incomplete_value is not None:
+                return _partial_json_matches_complete(partial.incomplete_value, complete[ik])
+            if partial.incomplete_value_kind is not None:
+                return _json_value_matches_kind(complete[ik], partial.incomplete_value_kind)
+        return True
+    if isinstance(partial, _IncompleteJsonArray):
+        if not isinstance(complete, list):
+            return False
+        n_comp = len(partial.completed)
+        if n_comp > len(complete):
+            return False
+        if partial.has_incomplete_tail and n_comp >= len(complete):
+            return False
+        for idx in range(n_comp):
+            if not _strict_json_equal(partial.completed[idx], complete[idx]):
+                return False
+        return True
+    return _strict_json_equal(partial, complete)
+
+
+def _partial_json_pair_consistent(
+    p1: Any,
+    p2: Any,
+    *,
+    exclude_top_keys: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True iff two partial JSON structures have ZERO affirmative contradictions on overlapping fields."""
+    if isinstance(p1, _IncompleteJsonObject) and isinstance(p2, _IncompleteJsonObject):
+        for k in p1.completed.keys() & p2.completed.keys():
+            if k in exclude_top_keys:
+                continue
+            if not _strict_json_equal(p1.completed[k], p2.completed[k]):
+                return False
+        for src, dst in ((p1, p2), (p2, p1)):
+            ik = src.incomplete_key
+            if ik is not None and ik not in exclude_top_keys and ik in dst.completed:
+                if src.incomplete_value is not None:
+                    if not _partial_json_matches_complete(src.incomplete_value, dst.completed[ik]):
+                        return False
+                elif src.incomplete_value_kind is not None:
+                    if not _json_value_matches_kind(dst.completed[ik], src.incomplete_value_kind):
+                        return False
+        if (
+            p1.incomplete_key is not None
+            and p1.incomplete_key == p2.incomplete_key
+            and p1.incomplete_key not in exclude_top_keys
+        ):
+            if p1.incomplete_value is not None and p2.incomplete_value is not None:
+                return _partial_json_pair_consistent(p1.incomplete_value, p2.incomplete_value)
+            if p1.incomplete_value_kind is not None and p2.incomplete_value_kind is not None:
+                return p1.incomplete_value_kind == p2.incomplete_value_kind
+        return True
+    if isinstance(p1, _IncompleteJsonArray) and isinstance(p2, _IncompleteJsonArray):
+        for idx in range(min(len(p1.completed), len(p2.completed))):
+            if not _strict_json_equal(p1.completed[idx], p2.completed[idx]):
+                return False
+        return True
+    if isinstance(p1, (_IncompleteJsonObject, _IncompleteJsonArray)) and not isinstance(
+        p2, (_IncompleteJsonObject, _IncompleteJsonArray)
+    ):
+        return _partial_json_matches_complete(p1, p2)
+    if isinstance(p2, (_IncompleteJsonObject, _IncompleteJsonArray)) and not isinstance(
+        p1, (_IncompleteJsonObject, _IncompleteJsonArray)
+    ):
+        return _partial_json_matches_complete(p2, p1)
+    return _strict_json_equal(p1, p2)
+
+
+def _check_partial_json_contradictions(
+    partial_obj: _IncompleteJsonObject,
     *,
     json_role: str,
     variant: str,
@@ -2146,6 +2385,8 @@ def _check_partial_top_level_contradictions(
     study_id: str,
     expected_study_digest: str,
     allow_prefix: bool,
+    prefix_study_id: str | None,
+    expected_prefix_study_digest: str | None,
     full_exact_name: str,
     pref_exact_name: str | None,
     expected_claim_id: str,
@@ -2154,8 +2395,105 @@ def _check_partial_top_level_contradictions(
     entry_name: str,
     stage_dir: Path,
 ) -> None:
-    """Reject a truncated JSON temporary if ANY already-completed top-level identity/provenance field contradicts ownership."""
+    """AUD10-M1E-P1-01 (M1m): Exhaustively validate ALL completed top-level & nested fields (and
+    deterministic wrong-type incomplete fields) inside a genuinely truncated JSON temporary."""
+    from scripts.swarm import run_r10_dev_sweep as _dev_ck_p
+
+    def _fail(msg: str) -> None:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: truncated JSON temp {entry_name!r} {msg}"
+        )
+
+    def _check_incomplete_kind(obj: _IncompleteJsonObject, kind_map: Mapping[str, tuple[str, ...]], ctx: str) -> None:
+        ik = obj.incomplete_key
+        ikind = obj.incomplete_value_kind
+        if ik is not None and ikind is not None and ik in kind_map:
+            if ikind not in kind_map[ik]:
+                _fail(f"has incompatible JSON value type {ikind!r} for {ctx}{ik!r}")
+
+    def _validate_prediction_artifact_obj(
+        art_obj: Any,
+        *,
+        ctx: str,
+        exp_ctrl: str,
+        exp_sid_a: str,
+        exp_sdig_a: str,
+        exp_npz_a: str,
+        exp_dver_a: str,
+        exp_nq_a: int | None = None,
+    ) -> dict[str, Any]:
+        is_inc = isinstance(art_obj, _IncompleteJsonObject)
+        if not is_inc and not isinstance(art_obj, Mapping):
+            _fail(f"has non-object {ctx}")
+        comp = art_obj.completed if is_inc else art_obj
+        seen = art_obj.seen_keys if is_inc else set(art_obj.keys())
+        if is_inc:
+            extra_k = seen - _EXACT_PREDICTION_ARTIFACT_KEYS
+            if extra_k:
+                _fail(f"has unexpected key(s) {sorted(extra_k)!r} in {ctx}")
+            _check_incomplete_kind(
+                art_obj,
+                {
+                    "npz_file": ("str",),
+                    "npz_file_sha256": ("str",),
+                    "prediction_digest": ("str",),
+                    "digest_version": ("str",),
+                    "extra_sha256": ("str",),
+                    "bundle_sha256": ("str",),
+                    "abstained": ("true", "false"),
+                    "n_q": ("num",),
+                    "study_id": ("str",),
+                    "variant": ("str",),
+                    "law_id": ("str",),
+                    "draw_idx": ("num",),
+                    "control_kind": ("str",),
+                    "seed": ("num",),
+                    "study_input_digest": ("str",),
+                },
+                f"{ctx}.",
+            )
+        else:
+            if seen != _EXACT_PREDICTION_ARTIFACT_KEYS:
+                _fail(f"has incompatible key set in {ctx}")
+        for ak, aev in (
+            ("variant", variant),
+            ("law_id", law_id),
+            ("control_kind", exp_ctrl),
+            ("study_id", exp_sid_a),
+            ("study_input_digest", exp_sdig_a),
+            ("npz_file", exp_npz_a),
+            ("digest_version", exp_dver_a),
+        ):
+            if ak in comp and not _strict_json_equal(comp[ak], aev):
+                _fail(f"contradicts {ctx}.{ak!r}")
+        if "draw_idx" in comp and (not _is_strict_int(comp["draw_idx"]) or int(comp["draw_idx"]) != int(draw_idx)):
+            _fail(f"contradicts {ctx}.'draw_idx'")
+        if "seed" in comp and (not _is_strict_int(comp["seed"]) or int(comp["seed"]) != EXPECTED_SEED):
+            _fail(f"contradicts {ctx}.'seed'")
+        if "abstained" in comp and type(comp["abstained"]) is not bool:
+            _fail(f"has non-boolean {ctx}.'abstained'")
+        if "n_q" in comp:
+            if not _is_strict_int(comp["n_q"]) or int(comp["n_q"]) < 1:
+                _fail(f"has invalid {ctx}.'n_q'")
+            if exp_nq_a is not None and int(comp["n_q"]) != int(exp_nq_a):
+                _fail(f"contradicts {ctx}.'n_q'")
+        for hk in ("npz_file_sha256", "prediction_digest", "extra_sha256", "bundle_sha256"):
+            if hk in comp and (not isinstance(comp[hk], str) or not _HEX64_RE.match(comp[hk])):
+                _fail(f"has invalid 64-hex {ctx}.{hk!r}")
+        if (
+            "prediction_digest" in comp
+            and "extra_sha256" in comp
+            and "bundle_sha256" in comp
+            and comp["bundle_sha256"] != _prediction_bundle_sha256(comp["prediction_digest"], comp["extra_sha256"])
+        ):
+            _fail(f"has inconsistent bundle_sha256 in {ctx}")
+        return dict(comp)
+
+    comp = partial_obj.completed
+    seen_top = partial_obj.seen_keys
     exp_job_key = f"{law_id}__d{int(draw_idx)}__{control_kind}"
+    is_strict = variant in STRICT_V3_VARIANTS
+    exp_dver = "v3" if is_strict else "v1"
     exp_head = str(expected_provenance["git_head"])
     exp_wt = str(expected_provenance["worktree_content_sha256"])
     exp_man = str(expected_provenance.get("adv_r10_sealed_manifest_sha256") or "")
@@ -2164,6 +2502,74 @@ def _check_partial_top_level_contradictions(
     exp_enc_w = str(enc_p.get("weights_sha256") or "")
     exp_enc_tok_b = str(enc_p.get("tokenizer_bundle_sha256") or "")
     exp_enc_tok_j = str(enc_p.get("tokenizer_json_sha256") or "")
+
+    if json_role == "commitment":
+        extra_top = seen_top - _EXACT_COMMITMENT_KEYS
+        if extra_top:
+            _fail(f"has unexpected commitment key(s) {sorted(extra_top)!r}")
+    elif json_role == "publication_bundle":
+        extra_top = seen_top - _EXACT_PUBLICATION_BUNDLE_KEYS
+        if extra_top:
+            _fail(f"has unexpected marker key(s) {sorted(extra_top)!r}")
+
+    top_kinds: dict[str, tuple[str, ...]] = {
+        "suite": ("str",),
+        "variant": ("str",),
+        "law_id": ("str",),
+        "draw_idx": ("num",),
+        "control_kind": ("str",),
+        "seed": ("num",),
+        "study_id": ("str",),
+        "study_input_digest": ("str",),
+        "claim_id": ("str",),
+        "claim_nonce": ("str",),
+        "runtime_sec": ("num",),
+        "job_key": ("str",),
+        "full_key": ("str",),
+        "npz_file": ("str",),
+        "git_head": ("str",),
+        "commit_sha": ("str",),
+        "worktree_content_sha256": ("str",),
+        "manifest_sha256": ("str",),
+        "oci_tree_sha1": ("str",),
+        "estimator_config_sha256": ("str",),
+        "checkpoint_config_sha256": ("str",),
+        "encoder_weights_sha256": ("str",),
+        "encoder_tokenizer_bundle_sha256": ("str",),
+        "encoder_tokenizer_json_sha256": ("str",),
+        "schema_version": ("str",),
+        "digest_version": ("str",),
+        "npz_file_sha256": ("str",),
+        "prediction_digest": ("str",),
+        "extra_sha256": ("str",),
+        "bundle_sha256": ("str",),
+        "job_file_sha256": ("str",),
+        "commit_file_sha256": ("str",),
+        "emitted_utc": ("str",),
+        "staged_utc": ("str",),
+        "abstained": ("true", "false"),
+        "n_q": ("num",),
+        "prefix_npz_file": (("str",) if allow_prefix else ("null",)),
+        "prefix_npz_file_sha256": (("str",) if allow_prefix else ("null",)),
+    }
+    if json_role == "job":
+        top_kinds.update(
+            {
+                "status": ("str",),
+                "error": ("null",),
+                "traceback": ("null",),
+                "has_ctx_notes": ("true", "false"),
+                "overrides": ("obj",),
+                "prediction_artifact": ("obj",),
+                "validation": ("obj",),
+                "decision": ("obj",),
+                "oracle": ("obj",),
+                "metrics": ("obj",),
+                "arrays": ("obj",),
+                "capture_shift_batch_indep": (("obj",) if allow_prefix else ("null",)),
+            }
+        )
+    _check_incomplete_kind(partial_obj, top_kinds, "")
 
     exact_checks: dict[str, Any] = {
         "suite": SUITE_NAME,
@@ -2188,32 +2594,325 @@ def _check_partial_top_level_contradictions(
     }
     if json_role == "commitment":
         exact_checks["schema_version"] = EMISSION_COMMITMENT_SCHEMA_VERSION
+        exact_checks["digest_version"] = exp_dver
     elif json_role == "publication_bundle":
         exact_checks["schema_version"] = JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION
+    elif json_role == "job":
+        exact_checks["status"] = "ok"
+        exact_checks["error"] = None
+        exact_checks["traceback"] = None
 
     for fk, exp_v in exact_checks.items():
-        if fk in partial_top and not _strict_json_equal(partial_top[fk], exp_v):
-            raise RuntimeError(
-                f"Refusing uncommitted staging cleanup at {stage_dir}: truncated JSON temp {entry_name!r} contradicts {fk!r}"
+        if fk in comp and not _strict_json_equal(comp[fk], exp_v):
+            _fail(f"contradicts {fk!r}")
+    if "draw_idx" in comp and (not _is_strict_int(comp["draw_idx"]) or int(comp["draw_idx"]) != int(draw_idx)):
+        _fail("contradicts 'draw_idx'")
+    if "seed" in comp and (not _is_strict_int(comp["seed"]) or int(comp["seed"]) != EXPECTED_SEED):
+        _fail("contradicts 'seed'")
+    if "claim_nonce" in comp and (not isinstance(comp["claim_nonce"], str) or comp["claim_nonce"] not in valid_run_nonces):
+        _fail("has unauthorized 'claim_nonce'")
+    if "runtime_sec" in comp:
+        rt_p = comp["runtime_sec"]
+        if (
+            rt_p is None
+            or isinstance(rt_p, bool)
+            or not isinstance(rt_p, (int, float))
+            or not math.isfinite(float(rt_p))
+            or float(rt_p) < 0.0
+        ):
+            _fail("has invalid 'runtime_sec'")
+
+    if json_role == "job":
+        if "metrics" in comp and not isinstance(comp["metrics"], Mapping):
+            _fail("has non-object 'metrics'")
+        if "arrays" in comp and not isinstance(comp["arrays"], Mapping):
+            _fail("has non-object 'arrays'")
+        if "has_ctx_notes" in comp and type(comp["has_ctx_notes"]) is not bool:
+            _fail("has non-boolean 'has_ctx_notes'")
+        if "overrides" in comp and not _strict_json_equal(comp["overrides"], {}):
+            _fail("contradicts 'overrides'")
+        if partial_obj.incomplete_key == "overrides" and isinstance(partial_obj.incomplete_value, _IncompleteJsonObject):
+            if partial_obj.incomplete_value.seen_keys:
+                _fail("has non-empty 'overrides'")
+        if "estimator_config_sha256" in comp:
+            ecfg = comp["estimator_config_sha256"]
+            if not isinstance(ecfg, str) or not _HEX64_RE.match(ecfg):
+                _fail("has invalid 'estimator_config_sha256'")
+            if variant == "v35_base" and ecfg != FROZEN_V35_DEFAULT_CONFIG_SHA256:
+                _fail("contradicts v35_base 'estimator_config_sha256'")
+            if variant == "round9_unified" and ecfg != FROZEN_R9_DEFAULT_CONFIG_SHA256:
+                _fail("contradicts round9_unified 'estimator_config_sha256'")
+        if "checkpoint_config_sha256" in comp:
+            ckpt = comp["checkpoint_config_sha256"]
+            if not isinstance(ckpt, str) or not _HEX64_RE.match(ckpt):
+                _fail("has invalid 'checkpoint_config_sha256'")
+            est_cfg_eff: str | None = None
+            if variant == "v35_base":
+                est_cfg_eff = FROZEN_V35_DEFAULT_CONFIG_SHA256
+            elif variant == "round9_unified":
+                est_cfg_eff = FROZEN_R9_DEFAULT_CONFIG_SHA256
+            elif isinstance(comp.get("estimator_config_sha256"), str) and _HEX64_RE.match(
+                comp["estimator_config_sha256"]
+            ):
+                est_cfg_eff = str(comp["estimator_config_sha256"])
+            if est_cfg_eff is not None:
+                rebuilt_ckpt = _dev_ck_p._compute_checkpoint_config_sha256(
+                    suite=SUITE_NAME,
+                    variant=variant,
+                    overrides={},
+                    law_id=law_id,
+                    draw_idx=int(draw_idx),
+                    control_kind=control_kind,
+                    seed=EXPECTED_SEED,
+                    commit_sha=exp_head,
+                    study_input_digest=expected_study_digest,
+                    manifest_sha256=exp_man,
+                    estimator_config_sha256=est_cfg_eff,
+                    oci_tree_sha1=exp_oci_tree,
+                    prefix_study_input_digest=(str(expected_prefix_study_digest) if allow_prefix else ""),
+                )
+                if ckpt != rebuilt_ckpt:
+                    _fail("contradicts canonical 'checkpoint_config_sha256'")
+
+        pa_comp: dict[str, Any] = {}
+        pa_raw = (
+            comp["prediction_artifact"]
+            if "prediction_artifact" in comp
+            else (partial_obj.incomplete_value if partial_obj.incomplete_key == "prediction_artifact" else None)
+        )
+        if "prediction_artifact" in comp or (
+            partial_obj.incomplete_key == "prediction_artifact" and pa_raw is not None
+        ):
+            pa_comp = _validate_prediction_artifact_obj(
+                pa_raw,
+                ctx="prediction_artifact",
+                exp_ctrl=control_kind,
+                exp_sid_a=study_id,
+                exp_sdig_a=expected_study_digest,
+                exp_npz_a=full_exact_name,
+                exp_dver_a=exp_dver,
             )
-    if "draw_idx" in partial_top and (
-        not _is_strict_int(partial_top["draw_idx"]) or int(partial_top["draw_idx"]) != int(draw_idx)
-    ):
-        raise RuntimeError(
-            f"Refusing uncommitted staging cleanup at {stage_dir}: truncated JSON temp {entry_name!r} contradicts 'draw_idx'"
+
+        val_raw = (
+            comp["validation"]
+            if "validation" in comp
+            else (partial_obj.incomplete_value if partial_obj.incomplete_key == "validation" else None)
         )
-    if "seed" in partial_top and (
-        not _is_strict_int(partial_top["seed"]) or int(partial_top["seed"]) != EXPECTED_SEED
-    ):
-        raise RuntimeError(
-            f"Refusing uncommitted staging cleanup at {stage_dir}: truncated JSON temp {entry_name!r} contradicts 'seed'"
+        if "validation" in comp or (partial_obj.incomplete_key == "validation" and val_raw is not None):
+            val_is_inc = isinstance(val_raw, _IncompleteJsonObject)
+            if not val_is_inc and not isinstance(val_raw, Mapping):
+                _fail("has non-object 'validation'")
+            val_c = val_raw.completed if val_is_inc else val_raw
+            if val_is_inc:
+                val_kind_map: dict[str, tuple[str, ...]] = {
+                    "validate_ok": (("true",) if is_strict else ("true", "false")),
+                    "full_arg_validated": (("true",) if is_strict else ("true", "false")),
+                    "strict_digest_ok": (("true",) if is_strict else ("true", "false", "null")),
+                    "state": ("str",),
+                    "digest_sha256": (("str",) if is_strict else ("str", "null")),
+                }
+                _check_incomplete_kind(val_raw, val_kind_map, "validation.")
+            if is_strict:
+                if not val_is_inc:
+                    if (
+                        val_c.get("validate_ok") is not True
+                        or val_c.get("full_arg_validated") is not True
+                        or val_c.get("strict_digest_ok") is not True
+                        or val_c.get("state") not in ("S1", "S2", "S3")
+                        or not isinstance(val_c.get("digest_sha256"), str)
+                        or not _HEX64_RE.match(val_c["digest_sha256"])
+                    ):
+                        _fail("has incompatible completed 'validation' block")
+                else:
+                    if "validate_ok" in val_c and val_c["validate_ok"] is not True:
+                        _fail("contradicts validation.'validate_ok'")
+                    if "full_arg_validated" in val_c and val_c["full_arg_validated"] is not True:
+                        _fail("contradicts validation.'full_arg_validated'")
+                    if "strict_digest_ok" in val_c and val_c["strict_digest_ok"] is not True:
+                        _fail("contradicts validation.'strict_digest_ok'")
+                    if "state" in val_c and val_c["state"] not in ("S1", "S2", "S3"):
+                        _fail("contradicts validation.'state'")
+                    if "digest_sha256" in val_c and (
+                        not isinstance(val_c["digest_sha256"], str)
+                        or not _HEX64_RE.match(val_c["digest_sha256"])
+                    ):
+                        _fail("has invalid validation.'digest_sha256'")
+            elif "digest_sha256" in val_c and val_c["digest_sha256"] is not None:
+                if not isinstance(val_c["digest_sha256"], str) or not _HEX64_RE.match(val_c["digest_sha256"]):
+                    _fail("has invalid validation.'digest_sha256'")
+            if (
+                "digest_sha256" in val_c
+                and val_c["digest_sha256"] is not None
+                and "prediction_digest" in pa_comp
+                and val_c["digest_sha256"] != pa_comp["prediction_digest"]
+            ):
+                _fail("contradicts validation.'digest_sha256' vs prediction_artifact.'prediction_digest'")
+
+        dec_raw = (
+            comp["decision"]
+            if "decision" in comp
+            else (partial_obj.incomplete_value if partial_obj.incomplete_key == "decision" else None)
         )
-    if "claim_nonce" in partial_top and (
-        not isinstance(partial_top["claim_nonce"], str) or partial_top["claim_nonce"] not in valid_run_nonces
-    ):
-        raise RuntimeError(
-            f"Refusing uncommitted staging cleanup at {stage_dir}: truncated JSON temp {entry_name!r} has unauthorized 'claim_nonce'"
+        if "decision" in comp or (partial_obj.incomplete_key == "decision" and dec_raw is not None):
+            dec_is_inc = isinstance(dec_raw, _IncompleteJsonObject)
+            if not dec_is_inc and not isinstance(dec_raw, Mapping):
+                _fail("has non-object 'decision'")
+            dec_c = dec_raw.completed if dec_is_inc else dec_raw
+            if dec_is_inc:
+                _check_incomplete_kind(dec_raw, {"abstained": ("true", "false")}, "decision.")
+            elif type(dec_c.get("abstained")) is not bool:
+                _fail("has missing/non-boolean decision.'abstained'")
+            if "abstained" in dec_c:
+                if type(dec_c["abstained"]) is not bool:
+                    _fail("has non-boolean decision.'abstained'")
+                if "abstained" in pa_comp and dec_c["abstained"] is not pa_comp["abstained"]:
+                    _fail("contradicts decision.'abstained' vs prediction_artifact.'abstained'")
+
+        ora_raw = (
+            comp["oracle"]
+            if "oracle" in comp
+            else (partial_obj.incomplete_value if partial_obj.incomplete_key == "oracle" else None)
         )
+        if "oracle" in comp or (partial_obj.incomplete_key == "oracle" and ora_raw is not None):
+            ora_is_inc = isinstance(ora_raw, _IncompleteJsonObject)
+            if not ora_is_inc and not isinstance(ora_raw, Mapping):
+                _fail("has non-object 'oracle'")
+            ora_c = ora_raw.completed if ora_is_inc else ora_raw
+            if "has_unseen_capture_shift" in ora_c:
+                if (
+                    not allow_prefix
+                    and variant == "round10_unified"
+                    and control_kind == "factual"
+                    and bool(ora_c["has_unseen_capture_shift"])
+                ):
+                    _fail("contradicts oracle.'has_unseen_capture_shift' on non-prefix job")
+                if allow_prefix and ora_c["has_unseen_capture_shift"] is not True:
+                    _fail("contradicts oracle.'has_unseen_capture_shift' on prefix job")
+
+        bi_raw = (
+            comp["capture_shift_batch_indep"]
+            if "capture_shift_batch_indep" in comp
+            else (partial_obj.incomplete_value if partial_obj.incomplete_key == "capture_shift_batch_indep" else None)
+        )
+        if "capture_shift_batch_indep" in comp or (
+            partial_obj.incomplete_key == "capture_shift_batch_indep" and bi_raw is not None
+        ):
+            if not allow_prefix:
+                if bi_raw is not None:
+                    _fail("has unexpected 'capture_shift_batch_indep' on non-prefix job")
+            else:
+                bi_is_inc = isinstance(bi_raw, _IncompleteJsonObject)
+                if not bi_is_inc and not isinstance(bi_raw, Mapping):
+                    _fail("has non-object 'capture_shift_batch_indep'")
+                bi_c = bi_raw.completed if bi_is_inc else bi_raw
+                if bi_is_inc:
+                    _check_incomplete_kind(
+                        bi_raw,
+                        {
+                            "full_study_input_digest": ("str",),
+                            "prefix_study_input_digest": ("str",),
+                            "k_prefix": ("num",),
+                            "prefix_artifact": ("obj",),
+                        },
+                        "capture_shift_batch_indep.",
+                    )
+                if "full_study_input_digest" in bi_c and not _strict_json_equal(
+                    bi_c["full_study_input_digest"], expected_study_digest
+                ):
+                    _fail("contradicts capture_shift_batch_indep.'full_study_input_digest'")
+                if "prefix_study_input_digest" in bi_c and not _strict_json_equal(
+                    bi_c["prefix_study_input_digest"], expected_prefix_study_digest
+                ):
+                    _fail("contradicts capture_shift_batch_indep.'prefix_study_input_digest'")
+                exp_k_p: int | None = (
+                    max(1, int(pa_comp["n_q"]) // 2) if "n_q" in pa_comp else None
+                )
+                if "k_prefix" in bi_c:
+                    if not _is_strict_int(bi_c["k_prefix"]) or int(bi_c["k_prefix"]) < 1:
+                        _fail("has invalid capture_shift_batch_indep.'k_prefix'")
+                    if exp_k_p is not None and int(bi_c["k_prefix"]) != exp_k_p:
+                        _fail("contradicts capture_shift_batch_indep.'k_prefix'")
+                    exp_k_p = int(bi_c["k_prefix"])
+                elif not bi_is_inc:
+                    _fail("missing capture_shift_batch_indep.'k_prefix'")
+                if not bi_is_inc:
+                    if (
+                        "full_study_input_digest" not in bi_c
+                        or "prefix_study_input_digest" not in bi_c
+                        or "prefix_artifact" not in bi_c
+                    ):
+                        _fail("has incomplete completed 'capture_shift_batch_indep' block")
+                pa_p_raw = (
+                    bi_c["prefix_artifact"]
+                    if "prefix_artifact" in bi_c
+                    else (bi_raw.incomplete_value if bi_is_inc and bi_raw.incomplete_key == "prefix_artifact" else None)
+                )
+                if "prefix_artifact" in bi_c or (
+                    bi_is_inc and bi_raw.incomplete_key == "prefix_artifact" and pa_p_raw is not None
+                ):
+                    assert prefix_study_id is not None and expected_prefix_study_digest is not None and pref_exact_name is not None
+                    _validate_prediction_artifact_obj(
+                        pa_p_raw,
+                        ctx="capture_shift_batch_indep.prefix_artifact",
+                        exp_ctrl="capture_shift_prefix",
+                        exp_sid_a=prefix_study_id,
+                        exp_sdig_a=expected_prefix_study_digest,
+                        exp_npz_a=pref_exact_name,
+                        exp_dver_a="v3",
+                        exp_nq_a=exp_k_p,
+                    )
+
+    elif json_role == "commitment":
+        if "abstained" in comp and type(comp["abstained"]) is not bool:
+            _fail("has non-boolean 'abstained'")
+        if "n_q" in comp and (not _is_strict_int(comp["n_q"]) or int(comp["n_q"]) < 1):
+            _fail("has invalid 'n_q'")
+        for hk in ("npz_file_sha256", "prediction_digest", "extra_sha256", "bundle_sha256"):
+            if hk in comp and (not isinstance(comp[hk], str) or not _HEX64_RE.match(comp[hk])):
+                _fail(f"has invalid 64-hex {hk!r}")
+        if (
+            "prediction_digest" in comp
+            and "extra_sha256" in comp
+            and "bundle_sha256" in comp
+            and comp["bundle_sha256"] != _prediction_bundle_sha256(comp["prediction_digest"], comp["extra_sha256"])
+        ):
+            _fail("has inconsistent 'bundle_sha256'")
+        if "emitted_utc" in comp:
+            try:
+                parse_canonical_utc_timestamp(comp["emitted_utc"], label=f"{entry_name}.emitted_utc")
+            except ValueError:
+                _fail("has invalid 'emitted_utc'")
+
+    elif json_role == "publication_bundle":
+        for hk in (
+            "npz_file_sha256",
+            "job_file_sha256",
+            "commit_file_sha256",
+            "prediction_digest",
+            "extra_sha256",
+            "bundle_sha256",
+        ):
+            if hk in comp and (not isinstance(comp[hk], str) or not _HEX64_RE.match(comp[hk])):
+                _fail(f"has invalid 64-hex {hk!r}")
+        if (
+            "prediction_digest" in comp
+            and "extra_sha256" in comp
+            and "bundle_sha256" in comp
+            and comp["bundle_sha256"] != _prediction_bundle_sha256(comp["prediction_digest"], comp["extra_sha256"])
+        ):
+            _fail("has inconsistent 'bundle_sha256'")
+        if "prefix_npz_file_sha256" in comp:
+            psha = comp["prefix_npz_file_sha256"]
+            if allow_prefix:
+                if not isinstance(psha, str) or not _HEX64_RE.match(psha):
+                    _fail("has invalid 'prefix_npz_file_sha256'")
+            elif psha is not None:
+                _fail("has unexpected 'prefix_npz_file_sha256' on non-prefix job")
+        if "staged_utc" in comp:
+            try:
+                parse_canonical_utc_timestamp(comp["staged_utc"], label=f"{entry_name}.staged_utc")
+            except ValueError:
+                _fail("has invalid 'staged_utc'")
 
 
 def _verify_uncommitted_json_entry(
@@ -2236,15 +2935,18 @@ def _verify_uncommitted_json_entry(
     valid_run_nonces: set[str],
     expected_provenance: Mapping[str, Any],
     stage_dir: Path,
-) -> tuple[dict[str, Any], str] | None:
+) -> tuple[str, Any, str | None] | None:
     """AUD10-M1E-P1-01: Strictly authenticate a staged JSON file OR readable `.tmp.*` JSON temporary
     at 100% shared-validator parity with `verify_sealed_run`!
 
-    ONLY an empty 0-byte temp or a verified proper RFC-8259 truncated prefix of an unclosed JSON
-    object (with ZERO trailing garbage, ZERO mid-stream syntax errors, ZERO nonfinite floats,
-    ZERO duplicate keys, and ZERO contradicting completed top-level fields) returns None on a
-    matched `.tmp.*` temporary. Every complete JSON document MUST satisfy complete job/commitment/
-    bundle schema, provenance, claim/nonce, checkpoint-config, and prefix authentication!
+    Returns:
+      - `None` ONLY for an empty 0-byte temp.
+      - `("PARTIAL", partial_obj, None)` ONLY for a verified proper RFC-8259 truncated prefix of an
+        unclosed JSON object (with exact RFC-3629 1..3-byte incomplete UTF-8 tail check, ZERO
+        trailing garbage, ZERO mid-stream syntax errors, ZERO nonfinite floats, ZERO duplicate keys,
+        and ZERO contradicting completed/incomplete top-level or nested fields), which then ALSO
+        participates in cross-entry consistency validation against staged NPZs & sibling JSONs!
+      - `("COMPLETE", jdoc, sha256)` for complete JSON documents passing full shared-validator parity.
     """
     from scripts.swarm import run_r10_dev_sweep as _dev_ck_u
 
@@ -2265,14 +2967,19 @@ def _verify_uncommitted_json_entry(
     try:
         raw_text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as ude:
-        if is_temp and ude.end == len(raw_bytes):
+        tail_bytes = raw_bytes[ude.start :]
+        if (
+            is_temp
+            and ude.end == len(raw_bytes)
+            and _is_valid_incomplete_utf8_tail(tail_bytes)
+        ):
             prefix_text = raw_bytes[: ude.start].decode("utf-8")
-            ok_pref, partial_top = _validate_truncated_json_object_prefix(
+            ok_pref, partial_obj = _validate_truncated_json_object_prefix(
                 prefix_text, require_open_string_at_eof=True
             )
-            if ok_pref:
-                _check_partial_top_level_contradictions(
-                    partial_top,
+            if ok_pref and partial_obj is not None:
+                _check_partial_json_contradictions(
+                    partial_obj,
                     json_role=json_role,
                     variant=variant,
                     law_id=law_id,
@@ -2281,6 +2988,8 @@ def _verify_uncommitted_json_entry(
                     study_id=study_id,
                     expected_study_digest=expected_study_digest,
                     allow_prefix=allow_prefix,
+                    prefix_study_id=prefix_study_id,
+                    expected_prefix_study_digest=expected_prefix_study_digest,
                     full_exact_name=full_exact_name,
                     pref_exact_name=pref_exact_name,
                     expected_claim_id=expected_claim_id,
@@ -2289,7 +2998,7 @@ def _verify_uncommitted_json_entry(
                     entry_name=entry.name,
                     stage_dir=stage_dir,
                 )
-                return None
+                return "PARTIAL", partial_obj, None
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {stage_dir}: invalid UTF-8 in staged JSON {entry.name!r} ({ude})"
         ) from ude
@@ -2308,10 +3017,10 @@ def _verify_uncommitted_json_entry(
         jdoc, end_idx = decoder.raw_decode(stripped)
     except json.JSONDecodeError as jde:
         if is_temp:
-            ok_pref, partial_top = _validate_truncated_json_object_prefix(stripped)
-            if ok_pref:
-                _check_partial_top_level_contradictions(
-                    partial_top,
+            ok_pref, partial_obj = _validate_truncated_json_object_prefix(stripped)
+            if ok_pref and partial_obj is not None:
+                _check_partial_json_contradictions(
+                    partial_obj,
                     json_role=json_role,
                     variant=variant,
                     law_id=law_id,
@@ -2320,6 +3029,8 @@ def _verify_uncommitted_json_entry(
                     study_id=study_id,
                     expected_study_digest=expected_study_digest,
                     allow_prefix=allow_prefix,
+                    prefix_study_id=prefix_study_id,
+                    expected_prefix_study_digest=expected_prefix_study_digest,
                     full_exact_name=full_exact_name,
                     pref_exact_name=pref_exact_name,
                     expected_claim_id=expected_claim_id,
@@ -2328,7 +3039,7 @@ def _verify_uncommitted_json_entry(
                     entry_name=entry.name,
                     stage_dir=stage_dir,
                 )
-                return None
+                return "PARTIAL", partial_obj, None
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {stage_dir}: malformed staged JSON {entry.name!r} ({jde})"
         ) from jde
@@ -2337,8 +3048,8 @@ def _verify_uncommitted_json_entry(
             f"Refusing uncommitted staging cleanup at {stage_dir}: invalid staged JSON {entry.name!r} ({exc})"
         ) from exc
 
-    # Reject complete JSON object followed by ANY trailing non-whitespace bytes (even on temps!)
-    if stripped[end_idx:].strip() != "":
+    # Reject complete JSON object followed by ANY bytes outside RFC-8259 whitespace ` \t\r\n` (even on temps!)
+    if stripped[end_idx:].strip(" \t\r\n") != "":
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {stage_dir}: trailing content after JSON object in {entry.name!r}"
         )
@@ -2644,7 +3355,7 @@ def _verify_uncommitted_json_entry(
     else:
         raise RuntimeError(f"Unknown staged JSON role {json_role!r}")
 
-    return jdoc, _sha256_bytes(raw_bytes)
+    return "COMPLETE", jdoc, _sha256_bytes(raw_bytes)
 
 
 def _resolve_authorized_nonces_for_direct_publish(
@@ -2653,8 +3364,15 @@ def _resolve_authorized_nonces_for_direct_publish(
     claim_id: str,
     claim_nonce: str,
     valid_run_nonces: Sequence[str] | set[str] | None,
+    expected_provenance: Mapping[str, Any] | None = None,
 ) -> set[str]:
-    """AUD10-M1E-P1-01: Derive non-empty authorized run-nonce set for direct publication uncommitted cleanup."""
+    """AUD10-M1E-P1-01 (M1m): Derive non-empty authenticated run-nonce set for direct publication uncommitted cleanup.
+
+    When `valid_run_nonces` is omitted and an output-directory claim receipt exists, requires BOTH
+    canonical claim-history validation (`_validate_known_run_nonces_for_claim`) AND authoritative
+    external claim/ledger_head reconciliation (`_reconcile_external_progress_anchors`); refuses
+    fail-closed on any inconsistent, corrupt, unanchored, or provenance-mismatched receipt!
+    """
     if not isinstance(claim_id, str) or not _HEX32_RE.match(claim_id):
         raise ValueError(f"Invalid 32-hex claim_id={claim_id!r}")
     if not isinstance(claim_nonce, str) or not _HEX32_RE.match(claim_nonce):
@@ -2670,24 +3388,165 @@ def _resolve_authorized_nonces_for_direct_publish(
                 f"valid_run_nonces must be non-empty and include active claim_nonce={claim_nonce!r}"
             )
         return out
-    receipt_path = output_dir / ONE_SHOT_CLAIM_FILENAME
-    if receipt_path.is_file() and not receipt_path.is_symlink():
+
+    output_dir_res = Path(output_dir).resolve()
+    receipt_path = output_dir_res / ONE_SHOT_CLAIM_FILENAME
+    if not receipt_path.exists() and not receipt_path.is_symlink():
+        return {claim_nonce}
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup: invalid one-shot claim receipt at {receipt_path}"
+        )
+
+    def _load_strict_json_obj(p: Path, label: str) -> dict[str, Any]:
         try:
-            rdoc = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except Exception:
-            rdoc = None
+            raw_t = p.read_text(encoding="utf-8")
+            obj = json.loads(
+                raw_t,
+                parse_constant=_reject_nonfinite_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+            _assert_all_json_numbers_finite(obj)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup: unreadable/corrupt {label} at {p} ({exc})"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup: non-object {label} at {p}"
+            )
+        return obj
+
+    def _validate_claim_doc_history_and_prov(doc: Mapping[str, Any], label: str) -> list[str]:
         if (
-            isinstance(rdoc, Mapping)
-            and rdoc.get("schema_version") == ONE_SHOT_CLAIM_SCHEMA_VERSION
-            and rdoc.get("claim_id") == claim_id
-            and isinstance(rdoc.get("known_run_nonces"), list)
+            doc.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION
+            or doc.get("suite") != SUITE_NAME
+            or doc.get("status") not in ("in_progress", "interrupted")
+            or doc.get("claim_id") != claim_id
+            or str(doc.get("output_dir") or "") != str(output_dir_res)
         ):
-            r_nonces = [
-                nc for nc in rdoc["known_run_nonces"] if isinstance(nc, str) and _HEX32_RE.match(nc)
-            ]
-            if len(r_nonces) == len(rdoc["known_run_nonces"]) and claim_nonce in r_nonces:
-                return set(r_nonces)
-    return {claim_nonce}
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup: {label} metadata/claim_id/output_dir mismatch"
+            )
+        try:
+            known = _validate_known_run_nonces_for_claim(doc)
+            t_claimed = parse_canonical_utc_timestamp(doc.get("claimed_utc"), label=f"{label}.claimed_utc")
+            _extract_progress_anchor(doc, label=label)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup: {label} failed canonical claim-history validation ({exc})"
+            ) from exc
+        rec_cnt = doc.get("recovery_count")
+        rec_hist = doc.get("recovery_history")
+        if (
+            not _is_strict_int(rec_cnt)
+            or int(rec_cnt) < 0
+            or not isinstance(rec_hist, list)
+            or len(rec_hist) != int(rec_cnt)
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup: {label} recovery_count/recovery_history mismatch"
+            )
+        allowed_ev = {"explicit_interrupted", "prior_pid_dead", "host_rebooted"}
+        for idx_r, rent in enumerate(rec_hist):
+            if not isinstance(rent, Mapping):
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup: {label}.recovery_history[{idx_r}] must be mapping"
+                )
+            try:
+                t_rec = parse_canonical_utc_timestamp(
+                    rent.get("recovered_utc"), label=f"{label}.recovery_history[{idx_r}].recovered_utc"
+                )
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup: invalid {label}.recovery_history[{idx_r}].recovered_utc ({exc})"
+                ) from exc
+            if t_rec < t_claimed:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup: {label}.recovery_history[{idx_r}].recovered_utc precedes claimed_utc"
+                )
+            if not _is_strict_int(rent.get("prior_pid")) or int(rent["prior_pid"]) <= 0:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup: invalid {label}.recovery_history[{idx_r}].prior_pid"
+                )
+            if rent.get("evidence") not in allowed_ev:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup: invalid {label}.recovery_history[{idx_r}].evidence"
+                )
+        if expected_provenance is not None:
+            enc_p = expected_provenance.get("clinical_encoder_provenance") or {}
+            for pk, pv in (
+                ("git_head", str(expected_provenance.get("git_head") or "")),
+                ("worktree_content_sha256", str(expected_provenance.get("worktree_content_sha256") or "")),
+                ("manifest_sha256", str(expected_provenance.get("adv_r10_sealed_manifest_sha256") or "")),
+                ("encoder_weights_sha256", str(enc_p.get("weights_sha256") or "")),
+                ("encoder_tokenizer_bundle_sha256", str(enc_p.get("tokenizer_bundle_sha256") or "")),
+                ("encoder_tokenizer_json_sha256", str(enc_p.get("tokenizer_json_sha256") or "")),
+            ):
+                if pv and str(doc.get(pk) or "") != pv:
+                    raise RuntimeError(
+                        f"Refusing uncommitted staging cleanup: {label} provenance mismatch on {pk!r}"
+                    )
+        return known
+
+    rdoc = _load_strict_json_obj(receipt_path, "one-shot claim receipt")
+    _validate_claim_doc_history_and_prov(rdoc, "one-shot claim receipt")
+
+    claim_reg_raw = rdoc.get("claim_registry_path")
+    ledger_head_raw = rdoc.get("ledger_head_path")
+    if (
+        not isinstance(claim_reg_raw, str)
+        or not claim_reg_raw.strip()
+        or not isinstance(ledger_head_raw, str)
+        or not ledger_head_raw.strip()
+    ):
+        raise RuntimeError(
+            "Refusing uncommitted staging cleanup: one-shot claim receipt missing external registry/ledger_head path"
+        )
+    claim_path = Path(claim_reg_raw)
+    head_path = Path(ledger_head_raw)
+    if (
+        claim_path.name != f"{SUITE_NAME}.claim.json"
+        or head_path.name != f"{SUITE_NAME}.ledger_head.json"
+        or head_path.parent != claim_path.parent
+        or _is_path_inside(claim_path, output_dir_res)
+        or _is_path_inside(output_dir_res, claim_path.parent)
+        or _is_path_inside(head_path, output_dir_res)
+        or claim_path.is_symlink()
+        or head_path.is_symlink()
+        or not claim_path.is_file()
+        or not head_path.is_file()
+    ):
+        raise RuntimeError(
+            "Refusing uncommitted staging cleanup: one-shot claim receipt external claim/ledger_head path invalid or absent"
+        )
+    claim_doc = _load_strict_json_obj(claim_path, "external one-shot claim")
+    head_doc = _load_strict_json_obj(head_path, "external ledger_head")
+    _validate_claim_doc_history_and_prov(claim_doc, "external one-shot claim")
+    if (
+        str(claim_doc.get("claim_registry_path") or "") != str(claim_path)
+        or str(claim_doc.get("ledger_head_path") or "") != str(head_path)
+    ):
+        raise RuntimeError(
+            "Refusing uncommitted staging cleanup: external one-shot claim path self-binding mismatch"
+        )
+    try:
+        _, effective_known, _, _ = _reconcile_external_progress_anchors(
+            claim_doc=claim_doc,
+            head_doc=head_doc,
+            mirror_doc=rdoc,
+            claim_id=claim_id,
+            allow_pending_nonce_turnover=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup: claim receipt disagrees with authoritative external claim history ({exc})"
+        ) from exc
+    if not effective_known or claim_nonce not in effective_known or claim_nonce != effective_known[-1]:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup: active claim_nonce={claim_nonce!r} is not the authoritative current nonce"
+        )
+    return set(effective_known)
 
 
 def _cleanup_uncommitted_stage_dir(
@@ -2794,14 +3653,67 @@ def _cleanup_uncommitted_stage_dir(
     readable_jobs: list[dict[str, Any]] = []
     readable_commits: list[dict[str, Any]] = []
     readable_bundles: list[dict[str, Any]] = []
+    partial_jobs: list[_IncompleteJsonObject] = []
+    partial_commits: list[_IncompleteJsonObject] = []
+    partial_bundles: list[_IncompleteJsonObject] = []
     seen_full_pred_digests: set[tuple[str, str, str]] = set()
     seen_pref_pred_digests: set[tuple[str, str, str, int]] = set()
+    seen_full_pred_dig: set[str] = set()
+    seen_full_extra_sha: set[str] = set()
+    seen_full_bundle_sha: set[str] = set()
+    seen_full_nq: set[int] = set()
+    seen_full_abstained: set[bool] = set()
+    seen_pref_pred_dig: set[str] = set()
+    seen_pref_extra_sha: set[str] = set()
+    seen_pref_bundle_sha: set[str] = set()
+    seen_pref_nq: set[int] = set()
+    seen_pref_abstained: set[bool] = set()
+    seen_est_cfg_shas: set[str] = set()
+    seen_ckpt_cfg_shas: set[str] = set()
+    if variant == "v35_base":
+        seen_est_cfg_shas.add(FROZEN_V35_DEFAULT_CONFIG_SHA256)
+    elif variant == "round9_unified":
+        seen_est_cfg_shas.add(FROZEN_R9_DEFAULT_CONFIG_SHA256)
     seen_json_full_npz_shas: set[str] = set()
     seen_json_pref_npz_shas: set[str] = set()
     seen_bundle_job_shas: set[str] = set()
     seen_bundle_commit_shas: set[str] = set()
     seen_claim_pairs: set[tuple[str, str]] = set()
     seen_runtimes: list[float] = []
+
+    def _record_partial_art_fields(art_raw: Any, *, is_prefix_art: bool) -> None:
+        if isinstance(art_raw, _IncompleteJsonObject):
+            ac = art_raw.completed
+        elif isinstance(art_raw, Mapping):
+            ac = art_raw
+        else:
+            return
+        if is_prefix_art:
+            if "prediction_digest" in ac:
+                seen_pref_pred_dig.add(str(ac["prediction_digest"]))
+            if "extra_sha256" in ac:
+                seen_pref_extra_sha.add(str(ac["extra_sha256"]))
+            if "bundle_sha256" in ac:
+                seen_pref_bundle_sha.add(str(ac["bundle_sha256"]))
+            if "n_q" in ac:
+                seen_pref_nq.add(int(ac["n_q"]))
+            if "abstained" in ac:
+                seen_pref_abstained.add(bool(ac["abstained"]))
+            if "npz_file_sha256" in ac:
+                seen_json_pref_npz_shas.add(str(ac["npz_file_sha256"]))
+        else:
+            if "prediction_digest" in ac:
+                seen_full_pred_dig.add(str(ac["prediction_digest"]))
+            if "extra_sha256" in ac:
+                seen_full_extra_sha.add(str(ac["extra_sha256"]))
+            if "bundle_sha256" in ac:
+                seen_full_bundle_sha.add(str(ac["bundle_sha256"]))
+            if "n_q" in ac:
+                seen_full_nq.add(int(ac["n_q"]))
+            if "abstained" in ac:
+                seen_full_abstained.add(bool(ac["abstained"]))
+            if "npz_file_sha256" in ac:
+                seen_json_full_npz_shas.add(str(ac["npz_file_sha256"]))
 
     for entry in sorted(job_stage_dir.iterdir()):
         if entry.is_symlink() or not entry.is_file():
@@ -2849,95 +3761,195 @@ def _cleanup_uncommitted_stage_dir(
                 stage_dir=job_stage_dir,
             )
             if j_res is not None:
-                jdoc, jsha = j_res
-                seen_claim_pairs.add((str(jdoc["claim_id"]), str(jdoc["claim_nonce"])))
-                seen_runtimes.append(float(jdoc["runtime_sec"]))
-                if json_role == "job":
-                    readable_jobs.append(jdoc)
-                    if not json_is_temp:
-                        final_job_sha = jsha
-                    pa = jdoc["prediction_artifact"]
-                    full_meta_sigs.add(
-                        (
-                            str(pa["study_id"]),
-                            str(pa["study_input_digest"]),
-                            int(pa["n_q"]),
-                            bool(pa["abstained"]),
-                            str(pa["digest_version"]),
-                            str(pa["prediction_digest"]),
-                            str(pa["extra_sha256"]),
-                            str(pa["bundle_sha256"]),
-                        )
-                    )
-                    seen_full_pred_digests.add(
-                        (
-                            str(pa["prediction_digest"]),
-                            str(pa["extra_sha256"]),
-                            str(pa["bundle_sha256"]),
-                        )
-                    )
-                    seen_json_full_npz_shas.add(str(pa["npz_file_sha256"]))
-                    if eff_allow_pref:
-                        pa_p = jdoc["capture_shift_batch_indep"]["prefix_artifact"]
-                        pref_meta_sigs.add(
+                j_kind, j_payload, jsha = j_res
+                if j_kind == "COMPLETE":
+                    jdoc = j_payload
+                    assert jsha is not None
+                    seen_claim_pairs.add((str(jdoc["claim_id"]), str(jdoc["claim_nonce"])))
+                    seen_runtimes.append(float(jdoc["runtime_sec"]))
+                    if json_role == "job":
+                        readable_jobs.append(jdoc)
+                        if not json_is_temp:
+                            final_job_sha = jsha
+                        seen_est_cfg_shas.add(str(jdoc["estimator_config_sha256"]))
+                        seen_ckpt_cfg_shas.add(str(jdoc["checkpoint_config_sha256"]))
+                        pa = jdoc["prediction_artifact"]
+                        full_meta_sigs.add(
                             (
-                                str(pa_p["study_id"]),
-                                str(pa_p["study_input_digest"]),
-                                int(pa_p["n_q"]),
-                                bool(pa_p["abstained"]),
-                                str(pa_p["digest_version"]),
-                                str(pa_p["prediction_digest"]),
-                                str(pa_p["extra_sha256"]),
-                                str(pa_p["bundle_sha256"]),
+                                str(pa["study_id"]),
+                                str(pa["study_input_digest"]),
+                                int(pa["n_q"]),
+                                bool(pa["abstained"]),
+                                str(pa["digest_version"]),
+                                str(pa["prediction_digest"]),
+                                str(pa["extra_sha256"]),
+                                str(pa["bundle_sha256"]),
                             )
                         )
-                        seen_pref_pred_digests.add(
+                        seen_full_pred_digests.add(
                             (
-                                str(pa_p["prediction_digest"]),
-                                str(pa_p["extra_sha256"]),
-                                str(pa_p["bundle_sha256"]),
-                                int(pa_p["n_q"]),
+                                str(pa["prediction_digest"]),
+                                str(pa["extra_sha256"]),
+                                str(pa["bundle_sha256"]),
                             )
                         )
-                        seen_json_pref_npz_shas.add(str(pa_p["npz_file_sha256"]))
-                elif json_role == "commitment":
-                    readable_commits.append(jdoc)
-                    if not json_is_temp:
-                        final_commit_sha = jsha
-                    full_meta_sigs.add(
-                        (
-                            str(jdoc["study_id"]),
-                            str(jdoc["study_input_digest"]),
-                            int(jdoc["n_q"]),
-                            bool(jdoc["abstained"]),
-                            str(jdoc["digest_version"]),
-                            str(jdoc["prediction_digest"]),
-                            str(jdoc["extra_sha256"]),
-                            str(jdoc["bundle_sha256"]),
+                        seen_full_pred_dig.add(str(pa["prediction_digest"]))
+                        seen_full_extra_sha.add(str(pa["extra_sha256"]))
+                        seen_full_bundle_sha.add(str(pa["bundle_sha256"]))
+                        seen_full_nq.add(int(pa["n_q"]))
+                        seen_full_abstained.add(bool(pa["abstained"]))
+                        seen_json_full_npz_shas.add(str(pa["npz_file_sha256"]))
+                        if eff_allow_pref:
+                            pa_p = jdoc["capture_shift_batch_indep"]["prefix_artifact"]
+                            pref_meta_sigs.add(
+                                (
+                                    str(pa_p["study_id"]),
+                                    str(pa_p["study_input_digest"]),
+                                    int(pa_p["n_q"]),
+                                    bool(pa_p["abstained"]),
+                                    str(pa_p["digest_version"]),
+                                    str(pa_p["prediction_digest"]),
+                                    str(pa_p["extra_sha256"]),
+                                    str(pa_p["bundle_sha256"]),
+                                )
+                            )
+                            seen_pref_pred_digests.add(
+                                (
+                                    str(pa_p["prediction_digest"]),
+                                    str(pa_p["extra_sha256"]),
+                                    str(pa_p["bundle_sha256"]),
+                                    int(pa_p["n_q"]),
+                                )
+                            )
+                            seen_pref_pred_dig.add(str(pa_p["prediction_digest"]))
+                            seen_pref_extra_sha.add(str(pa_p["extra_sha256"]))
+                            seen_pref_bundle_sha.add(str(pa_p["bundle_sha256"]))
+                            seen_pref_nq.add(int(pa_p["n_q"]))
+                            seen_pref_abstained.add(bool(pa_p["abstained"]))
+                            seen_json_pref_npz_shas.add(str(pa_p["npz_file_sha256"]))
+                    elif json_role == "commitment":
+                        readable_commits.append(jdoc)
+                        if not json_is_temp:
+                            final_commit_sha = jsha
+                        full_meta_sigs.add(
+                            (
+                                str(jdoc["study_id"]),
+                                str(jdoc["study_input_digest"]),
+                                int(jdoc["n_q"]),
+                                bool(jdoc["abstained"]),
+                                str(jdoc["digest_version"]),
+                                str(jdoc["prediction_digest"]),
+                                str(jdoc["extra_sha256"]),
+                                str(jdoc["bundle_sha256"]),
+                            )
                         )
-                    )
-                    seen_full_pred_digests.add(
-                        (
-                            str(jdoc["prediction_digest"]),
-                            str(jdoc["extra_sha256"]),
-                            str(jdoc["bundle_sha256"]),
+                        seen_full_pred_digests.add(
+                            (
+                                str(jdoc["prediction_digest"]),
+                                str(jdoc["extra_sha256"]),
+                                str(jdoc["bundle_sha256"]),
+                            )
                         )
-                    )
-                    seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
-                elif json_role == "publication_bundle":
-                    readable_bundles.append(jdoc)
-                    seen_full_pred_digests.add(
-                        (
-                            str(jdoc["prediction_digest"]),
-                            str(jdoc["extra_sha256"]),
-                            str(jdoc["bundle_sha256"]),
+                        seen_full_pred_dig.add(str(jdoc["prediction_digest"]))
+                        seen_full_extra_sha.add(str(jdoc["extra_sha256"]))
+                        seen_full_bundle_sha.add(str(jdoc["bundle_sha256"]))
+                        seen_full_nq.add(int(jdoc["n_q"]))
+                        seen_full_abstained.add(bool(jdoc["abstained"]))
+                        seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
+                    elif json_role == "publication_bundle":
+                        readable_bundles.append(jdoc)
+                        seen_full_pred_digests.add(
+                            (
+                                str(jdoc["prediction_digest"]),
+                                str(jdoc["extra_sha256"]),
+                                str(jdoc["bundle_sha256"]),
+                            )
                         )
-                    )
-                    seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
-                    if eff_allow_pref and jdoc.get("prefix_npz_file_sha256"):
-                        seen_json_pref_npz_shas.add(str(jdoc["prefix_npz_file_sha256"]))
-                    seen_bundle_job_shas.add(str(jdoc["job_file_sha256"]))
-                    seen_bundle_commit_shas.add(str(jdoc["commit_file_sha256"]))
+                        seen_full_pred_dig.add(str(jdoc["prediction_digest"]))
+                        seen_full_extra_sha.add(str(jdoc["extra_sha256"]))
+                        seen_full_bundle_sha.add(str(jdoc["bundle_sha256"]))
+                        seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
+                        if eff_allow_pref and jdoc.get("prefix_npz_file_sha256"):
+                            seen_json_pref_npz_shas.add(str(jdoc["prefix_npz_file_sha256"]))
+                        seen_bundle_job_shas.add(str(jdoc["job_file_sha256"]))
+                        seen_bundle_commit_shas.add(str(jdoc["commit_file_sha256"]))
+                elif j_kind == "PARTIAL":
+                    pobj = j_payload
+                    assert isinstance(pobj, _IncompleteJsonObject)
+                    pc = pobj.completed
+                    if "claim_nonce" in pc:
+                        seen_claim_pairs.add((expected_claim_id, str(pc["claim_nonce"])))
+                    if "runtime_sec" in pc:
+                        seen_runtimes.append(float(pc["runtime_sec"]))
+                    if json_role == "job":
+                        partial_jobs.append(pobj)
+                        if "estimator_config_sha256" in pc:
+                            seen_est_cfg_shas.add(str(pc["estimator_config_sha256"]))
+                        if "checkpoint_config_sha256" in pc:
+                            seen_ckpt_cfg_shas.add(str(pc["checkpoint_config_sha256"]))
+                        pa_p0 = (
+                            pc["prediction_artifact"]
+                            if "prediction_artifact" in pc
+                            else (pobj.incomplete_value if pobj.incomplete_key == "prediction_artifact" else None)
+                        )
+                        if pa_p0 is not None:
+                            _record_partial_art_fields(pa_p0, is_prefix_art=False)
+                        val_p0 = (
+                            pc["validation"]
+                            if "validation" in pc
+                            else (pobj.incomplete_value if pobj.incomplete_key == "validation" else None)
+                        )
+                        val_p0_c = val_p0.completed if isinstance(val_p0, _IncompleteJsonObject) else (val_p0 if isinstance(val_p0, Mapping) else {})
+                        if "digest_sha256" in val_p0_c and val_p0_c["digest_sha256"] is not None:
+                            seen_full_pred_dig.add(str(val_p0_c["digest_sha256"]))
+                        dec_p0 = (
+                            pc["decision"]
+                            if "decision" in pc
+                            else (pobj.incomplete_value if pobj.incomplete_key == "decision" else None)
+                        )
+                        dec_p0_c = dec_p0.completed if isinstance(dec_p0, _IncompleteJsonObject) else (dec_p0 if isinstance(dec_p0, Mapping) else {})
+                        if "abstained" in dec_p0_c:
+                            seen_full_abstained.add(bool(dec_p0_c["abstained"]))
+                        if eff_allow_pref:
+                            bi_p0 = (
+                                pc["capture_shift_batch_indep"]
+                                if "capture_shift_batch_indep" in pc
+                                else (pobj.incomplete_value if pobj.incomplete_key == "capture_shift_batch_indep" else None)
+                            )
+                            if bi_p0 is not None:
+                                bi_p0_c = bi_p0.completed if isinstance(bi_p0, _IncompleteJsonObject) else (bi_p0 if isinstance(bi_p0, Mapping) else {})
+                                if "k_prefix" in bi_p0_c:
+                                    seen_pref_nq.add(int(bi_p0_c["k_prefix"]))
+                                pa_pref0 = (
+                                    bi_p0_c["prefix_artifact"]
+                                    if "prefix_artifact" in bi_p0_c
+                                    else (
+                                        bi_p0.incomplete_value
+                                        if isinstance(bi_p0, _IncompleteJsonObject) and bi_p0.incomplete_key == "prefix_artifact"
+                                        else None
+                                    )
+                                )
+                                if pa_pref0 is not None:
+                                    _record_partial_art_fields(pa_pref0, is_prefix_art=True)
+                    elif json_role == "commitment":
+                        partial_commits.append(pobj)
+                        _record_partial_art_fields(pobj, is_prefix_art=False)
+                    elif json_role == "publication_bundle":
+                        partial_bundles.append(pobj)
+                        if "prediction_digest" in pc:
+                            seen_full_pred_dig.add(str(pc["prediction_digest"]))
+                        if "extra_sha256" in pc:
+                            seen_full_extra_sha.add(str(pc["extra_sha256"]))
+                        if "bundle_sha256" in pc:
+                            seen_full_bundle_sha.add(str(pc["bundle_sha256"]))
+                        if "npz_file_sha256" in pc:
+                            seen_json_full_npz_shas.add(str(pc["npz_file_sha256"]))
+                        if eff_allow_pref and pc.get("prefix_npz_file_sha256"):
+                            seen_json_pref_npz_shas.add(str(pc["prefix_npz_file_sha256"]))
+                        if "job_file_sha256" in pc:
+                            seen_bundle_job_shas.add(str(pc["job_file_sha256"]))
+                        if "commit_file_sha256" in pc:
+                            seen_bundle_commit_shas.add(str(pc["commit_file_sha256"]))
             to_unlink.append(entry)
             continue
 
@@ -2976,6 +3988,11 @@ def _cleanup_uncommitted_stage_dir(
                         str(meta_f["bundle_sha256"]),
                     )
                 )
+                seen_full_pred_dig.add(str(meta_f["prediction_digest"]))
+                seen_full_extra_sha.add(str(meta_f["extra_sha256"]))
+                seen_full_bundle_sha.add(str(meta_f["bundle_sha256"]))
+                seen_full_nq.add(int(meta_f["n_q"]))
+                seen_full_abstained.add(bool(meta_f["abstained"]))
                 if full_pred_obj is None or not is_t:
                     full_pred_obj = pred_f
                 if not is_t:
@@ -3026,6 +4043,11 @@ def _cleanup_uncommitted_stage_dir(
                         int(meta_p["n_q"]),
                     )
                 )
+                seen_pref_pred_dig.add(str(meta_p["prediction_digest"]))
+                seen_pref_extra_sha.add(str(meta_p["extra_sha256"]))
+                seen_pref_bundle_sha.add(str(meta_p["bundle_sha256"]))
+                seen_pref_nq.add(int(meta_p["n_q"]))
+                seen_pref_abstained.add(bool(meta_p["abstained"]))
                 if pref_pred_obj is None or not is_tp:
                     pref_pred_obj = pred_p
                 if not is_tp:
@@ -3044,6 +4066,19 @@ def _cleanup_uncommitted_stage_dir(
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory readable staged job documents"
             )
+    if readable_jobs and partial_jobs:
+        ref_j = readable_jobs[0]
+        if any(not _partial_json_matches_complete(pj, ref_j) for pj in partial_jobs):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job temporary contradicts staged job document"
+            )
+    if len(partial_jobs) > 1:
+        for i_pj in range(len(partial_jobs)):
+            for j_pj in range(i_pj + 1, len(partial_jobs)):
+                if not _partial_json_pair_consistent(partial_jobs[i_pj], partial_jobs[j_pj]):
+                    raise RuntimeError(
+                        f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory truncated job temporaries"
+                    )
     if len(readable_commits) > 1:
         ref_c = readable_commits[0]
         if any(
@@ -3056,6 +4091,26 @@ def _cleanup_uncommitted_stage_dir(
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory readable staged commitment documents"
             )
+    if readable_commits and partial_commits:
+        ref_c = readable_commits[0]
+        if any(
+            not _partial_json_matches_complete(pc, ref_c, exclude_top_keys=frozenset({"emitted_utc"}))
+            for pc in partial_commits
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated commitment temporary contradicts staged commitment document"
+            )
+    if len(partial_commits) > 1:
+        for i_pc in range(len(partial_commits)):
+            for j_pc in range(i_pc + 1, len(partial_commits)):
+                if not _partial_json_pair_consistent(
+                    partial_commits[i_pc],
+                    partial_commits[j_pc],
+                    exclude_top_keys=frozenset({"emitted_utc"}),
+                ):
+                    raise RuntimeError(
+                        f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory truncated commitment temporaries"
+                    )
     if len(readable_bundles) > 1:
         ref_b = readable_bundles[0]
         if any(
@@ -3068,14 +4123,72 @@ def _cleanup_uncommitted_stage_dir(
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory readable staged marker temporaries"
             )
+    if readable_bundles and partial_bundles:
+        ref_b = readable_bundles[0]
+        if any(
+            not _partial_json_matches_complete(pb, ref_b, exclude_top_keys=frozenset({"staged_utc"}))
+            for pb in partial_bundles
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated marker temporary contradicts staged marker document"
+            )
+    if len(partial_bundles) > 1:
+        for i_pb in range(len(partial_bundles)):
+            for j_pb in range(i_pb + 1, len(partial_bundles)):
+                if not _partial_json_pair_consistent(
+                    partial_bundles[i_pb],
+                    partial_bundles[j_pb],
+                    exclude_top_keys=frozenset({"staged_utc"}),
+                ):
+                    raise RuntimeError(
+                        f"Refusing uncommitted staging cleanup at {job_stage_dir}: contradictory truncated marker temporaries"
+                    )
     if len(full_meta_sigs) > 1 or len(pref_meta_sigs) > 1:
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting readable predictions for the same role"
         )
-    if len(seen_full_pred_digests) > 1 or len(seen_pref_pred_digests) > 1:
+    if (
+        len(seen_full_pred_digests) > 1
+        or len(seen_pref_pred_digests) > 1
+        or len(seen_full_pred_dig) > 1
+        or len(seen_full_extra_sha) > 1
+        or len(seen_full_bundle_sha) > 1
+        or len(seen_full_nq) > 1
+        or len(seen_full_abstained) > 1
+        or len(seen_pref_pred_dig) > 1
+        or len(seen_pref_extra_sha) > 1
+        or len(seen_pref_bundle_sha) > 1
+        or len(seen_pref_nq) > 1
+        or len(seen_pref_abstained) > 1
+    ):
         raise RuntimeError(
-            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting prediction digests across staged entries"
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting prediction digests/metadata across staged entries"
         )
+    if len(seen_est_cfg_shas) > 1 or len(seen_ckpt_cfg_shas) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting estimator/checkpoint config commitments across staged entries"
+        )
+    if seen_est_cfg_shas and seen_ckpt_cfg_shas:
+        est_cfg_cross = next(iter(seen_est_cfg_shas))
+        rebuilt_cross_ckpt = _dev_bi_u._compute_checkpoint_config_sha256(
+            suite=SUITE_NAME,
+            variant=variant,
+            overrides={},
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind=control_kind,
+            seed=EXPECTED_SEED,
+            commit_sha=str(expected_provenance["git_head"]),
+            study_input_digest=eff_sdig,
+            manifest_sha256=str(expected_provenance.get("adv_r10_sealed_manifest_sha256") or ""),
+            estimator_config_sha256=est_cfg_cross,
+            oci_tree_sha1=str(expected_provenance.get("oci_tree_sha1") or ""),
+            prefix_study_input_digest=(str(eff_pref_dig) if eff_allow_pref and eff_pref_dig else ""),
+        )
+        if seen_ckpt_cfg_shas != {rebuilt_cross_ckpt}:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: checkpoint_config_sha256 contradicts canonical reconstruction"
+            )
     if len(seen_claim_pairs) > 1:
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting claim_id/claim_nonce across staged JSON entries"
@@ -3106,9 +4219,9 @@ def _cleanup_uncommitted_stage_dir(
         raise RuntimeError(
             f"Refusing uncommitted staging cleanup at {job_stage_dir}: marker temp commit_file_sha256 disagrees with staged commitment.json"
         )
-    if full_meta_sigs and pref_meta_sigs:
-        full_nq_sig = next(iter(full_meta_sigs))[2]
-        pref_nq_sig = next(iter(pref_meta_sigs))[2]
+    if seen_full_nq and seen_pref_nq:
+        full_nq_sig = next(iter(seen_full_nq))
+        pref_nq_sig = next(iter(seen_pref_nq))
         if full_nq_sig < 2 or pref_nq_sig != max(1, full_nq_sig // 2):
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {job_stage_dir}: incompatible full vs prefix n_q ({full_nq_sig} vs {pref_nq_sig})"
@@ -3170,6 +4283,104 @@ def _cleanup_uncommitted_stage_dir(
                 raise RuntimeError(
                     f"Refusing uncommitted staging cleanup at {job_stage_dir}: staged job batch-indep mismatch ({msg_bi})"
                 )
+    if full_pred_obj is not None and partial_jobs:
+        ab_npz_p = bool(full_pred_obj.extra.get("abstained", False))
+        for pj in partial_jobs:
+            pjc = pj.completed
+            if not ab_npz_p:
+                met_p = (
+                    pjc["metrics"]
+                    if "metrics" in pjc
+                    else (pj.incomplete_value if pj.incomplete_key == "metrics" else None)
+                )
+                if met_p is not None:
+                    met_is_inc = isinstance(met_p, _IncompleteJsonObject)
+                    met_c = met_p.completed if met_is_inc else (met_p if isinstance(met_p, Mapping) else {})
+                    for rk, nv in (
+                        ("ate_pred", float(full_pred_obj.ate)),
+                        ("ate_se", float(full_pred_obj.ate_se)),
+                        ("ate_ci_low", float(full_pred_obj.ate_ci_low)),
+                        ("ate_ci_high", float(full_pred_obj.ate_ci_high)),
+                    ):
+                        if rk in met_c or not met_is_inc:
+                            rv = met_c.get(rk)
+                            if (
+                                rv is None
+                                or isinstance(rv, bool)
+                                or not isinstance(rv, (int, float))
+                                or not math.isfinite(float(rv))
+                                or not math.isclose(float(rv), nv, rel_tol=1e-9, abs_tol=1e-9)
+                            ):
+                                raise RuntimeError(
+                                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job scalar {rk!r} disagrees with staged NPZ"
+                                )
+                arr_p = (
+                    pjc["arrays"]
+                    if "arrays" in pjc
+                    else (pj.incomplete_value if pj.incomplete_key == "arrays" else None)
+                )
+                if arr_p is not None:
+                    arr_is_inc = isinstance(arr_p, _IncompleteJsonObject)
+                    arr_c = arr_p.completed if arr_is_inc else (arr_p if isinstance(arr_p, Mapping) else {})
+                    for ak, na in (
+                        ("mu0_pred", full_pred_obj.mu0),
+                        ("mu1_pred", full_pred_obj.mu1),
+                        ("cate_pred", full_pred_obj.cate),
+                    ):
+                        exp_list = [float(x) for x in np.asarray(na, dtype=np.float64).reshape(-1).tolist()]
+                        if ak in arr_c and arr_c[ak] is not None:
+                            ok_a, msg_a = _json_values_match(
+                                arr_c[ak], exp_list, path=f"truncated_job.arrays.{ak}", tol=1e-9
+                            )
+                            if not ok_a:
+                                raise RuntimeError(
+                                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job array mismatch ({msg_a})"
+                                )
+                        elif arr_is_inc and arr_p.incomplete_key == ak and isinstance(arr_p.incomplete_value, _IncompleteJsonArray):
+                            inc_a = arr_p.incomplete_value
+                            n_ac = len(inc_a.completed)
+                            if n_ac > len(exp_list) or (inc_a.has_incomplete_tail and n_ac >= len(exp_list)):
+                                raise RuntimeError(
+                                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job array {ak!r} length exceeds NPZ"
+                                )
+                            ok_a, msg_a = _json_values_match(
+                                inc_a.completed, exp_list[:n_ac], path=f"truncated_job.arrays.{ak}", tol=1e-9
+                            )
+                            if not ok_a:
+                                raise RuntimeError(
+                                    f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job array prefix mismatch ({msg_a})"
+                                )
+            if eff_allow_pref and pref_pred_obj is not None and eff_pref_dig is not None:
+                bi_p = (
+                    pjc["capture_shift_batch_indep"]
+                    if "capture_shift_batch_indep" in pjc
+                    else (pj.incomplete_value if pj.incomplete_key == "capture_shift_batch_indep" else None)
+                )
+                if bi_p is not None:
+                    bi_is_inc = isinstance(bi_p, _IncompleteJsonObject)
+                    bi_c = bi_p.completed if bi_is_inc else (bi_p if isinstance(bi_p, Mapping) else {})
+                    exp_kp_p = len(pref_pred_obj.cate)
+                    fresh_bi_p = _dev_bi_u._evaluate_capture_shift_batch_independence(
+                        full_pred_obj,
+                        pref_pred_obj,
+                        k_prefix=exp_kp_p,
+                        full_study_input_digest=eff_sdig,
+                        prefix_study_input_digest=eff_pref_dig,
+                    )
+                    for bk, bv in bi_c.items():
+                        if bk == "prefix_artifact":
+                            continue
+                        if bk not in fresh_bi_p:
+                            raise RuntimeError(
+                                f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job unexpected batch-indep field {bk!r}"
+                            )
+                        ok_bk, msg_bk = _json_values_match(
+                            bv, fresh_bi_p[bk], path=f"truncated_job.capture_shift_batch_indep.{bk}", tol=1e-9
+                        )
+                        if not ok_bk:
+                            raise RuntimeError(
+                                f"Refusing uncommitted staging cleanup at {job_stage_dir}: truncated job batch-indep mismatch ({msg_bk})"
+                            )
 
     for p in to_unlink:
         os.unlink(p)
@@ -3493,6 +4704,7 @@ def publish_sealed_job_artifacts(
                 claim_id=claim_id,
                 claim_nonce=claim_nonce,
                 valid_run_nonces=valid_run_nonces,
+                expected_provenance=provenance,
             )
             _cleanup_uncommitted_stage_dir(
                 job_stage_dir,
