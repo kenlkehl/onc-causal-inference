@@ -147,6 +147,7 @@ _COMPACT_SET: frozenset[str] = frozenset(
         "neural_mil",
         "encounter",
         "modality_presence",
+        "r10_prop_xmodal",
     }
 )
 _CADENCE_NAME_TOKENS: tuple[str, ...] = (
@@ -1403,6 +1404,27 @@ class CrossModalBilinearSpec:
                     z_ss, _ = self.sent_pool_spec.transform(sent_split, n)
                     if z_ss.shape[1] > 0:
                         mats.append(z_ss)
+                elif "::" in bk:
+                    blk_nm, pfx = bk.split("::", 1)
+                    if blk_nm in bf.blocks and bf.blocks[blk_nm].ndim == 2 and bf.blocks[blk_nm].shape[1] > 0:
+                        arr_b = bf.blocks[blk_nm]
+                        nms_b = bf.feature_names.get(blk_nm, [])
+                        if pfx == "__other__":
+                            idx_b = [
+                                j for j in range(arr_b.shape[1])
+                                if not (
+                                    j < len(nms_b)
+                                    and (
+                                        nms_b[j].startswith("ts__labs__")
+                                        or nms_b[j].startswith("ts__vitals__")
+                                        or nms_b[j].startswith("ts__pros__")
+                                    )
+                                )
+                            ]
+                        else:
+                            idx_b = [j for j in range(min(arr_b.shape[1], len(nms_b))) if nms_b[j].startswith(pfx)]
+                        if idx_b:
+                            mats.append(np.ascontiguousarray(arr_b[:, idx_b], dtype=np.float64))
                 elif bk in bf.blocks and bf.blocks[bk].ndim == 2 and bf.blocks[bk].shape[1] > 0:
                     mats.append(bf.blocks[bk])
             if mats:
@@ -1845,10 +1867,16 @@ class FittedNumKMSpec:
     kept_pos_log_bounds: list[tuple[float, float] | None]
     val_scaler: FoldScalerSpec
     cad_scaler: FoldScalerSpec
-    # Optional R10 scale-aware ECDF + fine clusters
+    # Optional R10 scale-aware multi-prototype, constant-sink, positive-log, ECDF & 1D-RBF specs
     r10_scale_aware: bool = False
+    is_pos_scale: list[bool] = field(default_factory=list)
+    is_const_sink: list[bool] = field(default_factory=list)
+    proto_embs: np.ndarray | None = None
+    proto_cluster_ids: np.ndarray | None = None
     coarse_ecdf_specs: list[tuple[int, np.ndarray, np.ndarray]] = field(default_factory=list)
     coarse_ec_scaler: FoldScalerSpec | None = None
+    coarse_rbf_specs: list[tuple[int, np.ndarray, np.ndarray, list[float], list[float]]] = field(default_factory=list)
+    coarse_rbf_scaler: FoldScalerSpec | None = None
     fine_embs: np.ndarray | None = None
     fine_unit_families: list[str] = field(default_factory=list)
     fine_slog_meds: np.ndarray | None = None
@@ -1888,6 +1916,10 @@ class FittedNumKMSpec:
             slog_iqrs=self.slog_iqrs,
             is_tight=self.is_tight,
             priors=self.priors,
+            is_pos_scale=(self.is_pos_scale if self.is_pos_scale else None),
+            is_const_sink=(self.is_const_sink if self.is_const_sink else None),
+            proto_embs=self.proto_embs,
+            proto_cluster_ids=self.proto_cluster_ids,
         )
         agg_q = _route_and_collect_mentions(
             qm,
@@ -1904,6 +1936,7 @@ class FittedNumKMSpec:
             self.kept_multi,
             self.kept_bounds,
             pos_log_bounds=self.kept_pos_log_bounds,
+            use_r10_log_stats=self.r10_scale_aware,
         )
         Z_q = self.val_scaler.transform(V_q)
 
@@ -1924,6 +1957,22 @@ class FittedNumKMSpec:
                 Ze_q = self.coarse_ec_scaler.transform(E_q)
                 if Ze_q.shape[1] > 0:
                     extra_parts.append(Ze_q)
+
+            if self.coarse_rbf_specs and self.coarse_rbf_scaler is not None:
+                r_cols: list[np.ndarray] = []
+                for j_col, u_vals, cdf_vals, knots, bws in self.coarse_rbf_specs:
+                    vec = V_q[:, j_col]
+                    fin_m = np.isfinite(vec)
+                    u_f = np.interp(np.where(fin_m, vec, 0.0), u_vals, cdf_vals, left=0.0, right=1.0)
+                    for bw in bws:
+                        inv_2s2 = 0.5 / (float(bw) * float(bw))
+                        for kt in knots:
+                            diff = u_f - float(kt)
+                            r_cols.append(np.ascontiguousarray(np.where(fin_m, np.exp(-(diff * diff) * inv_2s2), np.nan), dtype=np.float64))
+                R_q = np.ascontiguousarray(np.column_stack(r_cols), dtype=np.float64)
+                Zr_q = self.coarse_rbf_scaler.transform(R_q)
+                if Zr_q.shape[1] > 0:
+                    extra_parts.append(Zr_q)
 
             if self.fine_embs is not None and self.fine_cand and self.fine_val_scaler is not None:
                 fcent = _TypedCentroidSet(
@@ -2872,8 +2921,9 @@ class FittedFoldState:
     y_loc_k: float = 0.0
     y_scale_k: float = 1.0
     eta_clip_k: float = 0.01
-    # Propensity stack
+    # Propensity stack & optional (X, A)-only propensity cross-modal bilinear factors propagated to outcomes
     prop_stack: CandidateStackSpec | None = None
+    prop_xmodal_spec: CrossModalBilinearSpec | None = None
     # Outcome stacks (non-RMST) or RMST predictors (RMST)
     arm0_stack: CandidateStackSpec | None = None
     arm1_stack: CandidateStackSpec | None = None
@@ -3704,15 +3754,24 @@ def _eval_fold_predictions(
     if abstained:
         return e_k, {}
 
-    # Arm outcome predictions
+    # Arm outcome predictions (receive fold-local (X, A)-only r10_prop_xmodal if present)
+    bf_out = bf
+    if fold.prop_xmodal_spec is not None and fold.prop_xmodal_spec.hit_specs:
+        z_px, _ = fold.prop_xmodal_spec.transform_bundle(bf, sent_split=sent_split)
+        if z_px.shape[1] > 0:
+            bf_out = bf.with_extra_block(
+                "r10_prop_xmodal",
+                np.ascontiguousarray(np.where(np.isfinite(z_px), z_px, 0.0), dtype=np.float64),
+                [f"r10_pxb__{j:02d}" for j in range(z_px.shape[1])],
+            )
     if fold.is_rmst:
         assert fold.rmst_arm0 is not None and fold.rmst_arm1 is not None
-        mu0_s = fold.rmst_arm0.predict_mu(bf, sent_split=sent_split)
-        mu1_s = fold.rmst_arm1.predict_mu(bf, sent_split=sent_split)
+        mu0_s = fold.rmst_arm0.predict_mu(bf_out, sent_split=sent_split)
+        mu1_s = fold.rmst_arm1.predict_mu(bf_out, sent_split=sent_split)
     else:
         assert fold.arm0_stack is not None and fold.arm1_stack is not None
         # Pooled S-learner predictions (shared across arm0 & arm1)
-        bf_pool = bf
+        bf_pool = bf_out
         if fold.pooled_s_sent_set_spec is not None and (fold.arm0_pool_models or fold.arm1_pool_models):
             z_pss, nms_pss = fold.pooled_s_sent_set_spec.transform(sent_split, n_rows)
             if z_pss.shape[1] > 0:
@@ -3725,8 +3784,8 @@ def _eval_fold_predictions(
             nm: m.predict_arm(bf_pool, 1, sent_split=sent_split) * fold.arm1_stack.sc_m + fold.arm1_stack.loc_m
             for nm, m in fold.arm1_pool_models.items()
         }
-        mu0_s = _eval_stack_spec(fold.arm0_stack, bf, sent_split=sent_split, extra_preds=pool0_preds, apply_scale_loc=True)
-        mu1_s = _eval_stack_spec(fold.arm1_stack, bf, sent_split=sent_split, extra_preds=pool1_preds, apply_scale_loc=True)
+        mu0_s = _eval_stack_spec(fold.arm0_stack, bf_out, sent_split=sent_split, extra_preds=pool0_preds, apply_scale_loc=True)
+        mu1_s = _eval_stack_spec(fold.arm1_stack, bf_out, sent_split=sent_split, extra_preds=pool1_preds, apply_scale_loc=True)
 
     if fold.arm0_cal is not None:
         mu0_s = fold.arm0_cal.apply(mu0_s)

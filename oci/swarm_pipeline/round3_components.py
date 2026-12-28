@@ -2489,6 +2489,9 @@ class CrossModalBilinearModel:
                 if zae is None or zbe is None:
                     z_cols.append(np.zeros(n_rows, dtype=np.float64))
                     continue
+                if vtag == "sp_tanh":
+                    zae = np.tanh(zae)
+                    zbe = np.tanh(zbe)
                 q0_raw = np.zeros(n_rows, dtype=np.float64)
                 for (ii, jj), wt in zip(sp0, wsp0, strict=True):
                     q0_raw += wt * (zae[:, ii] * zbe[:, jj])
@@ -2682,6 +2685,11 @@ def _r10_pool_sym2_spectral(
     return Fq_tr, Fq_evs, spec
 
 
+_R10_COORD_ALIGNED_POOLS: frozenset[str] = frozenset(
+    {"tab", "mod", "ts_labs", "ts_vitals", "ts_pros", "enc", "tnum", "txt_temp", "txt_lex"}
+)
+
+
 def _r10_is_sparse_coord_pool(nm: str, Xt0: np.ndarray) -> bool:
     """Detect genuinely sparse coordinate pools (lexical/indicator blocks) so dense rotated pools stay exact O(d)-invariant."""
     if nm in ("txt_lex", "text_lexical"):
@@ -2699,7 +2707,7 @@ def fit_crossfit_xmodal_bilinear_features(
     pools_evs: Sequence[Sequence[tuple[str, np.ndarray]]],
     target_vecs: Sequence[np.ndarray],
     *,
-    max_lin_rank: int = 48,
+    max_lin_rank: int = 24,
     max_rbf_rank: int = 20,
     max_rbf_landmarks: int = 160,
     max_sparse_scan: int = 256,
@@ -2786,27 +2794,26 @@ def fit_crossfit_xmodal_bilinear_features(
     d_cap_lin = min(int(max_lin_rank), max(4, n_val_min // 6))
     d_cap_quad = min(int(max_rbf_rank), max(6, n_val_min // 7))
 
-    lin_pools: list[tuple[str, np.ndarray, list[np.ndarray]]] = []
-    quad_pools: dict[str, tuple[np.ndarray, list[np.ndarray]]] = {}
-    sp_pools: list[tuple[str, np.ndarray, list[np.ndarray], int, bool]] = []
+    lin_pools: list[tuple[str, np.ndarray]] = []
+    quad_pools: dict[str, np.ndarray] = {}
+    sp_pools: list[tuple[str, np.ndarray, int, bool, bool]] = []
     lin_specs: dict[str, _R10LinearPoolSpec] = {}
     quad_specs: dict[str, _R10QuadPoolSpec] = {}
     sp_specs: dict[str, _R10SparsePoolSpec] = {}
 
     for nm in pool_names:
         X_t = np.hstack(tr_by_nm[nm])
-        X_es = [np.hstack(evs_by_nm[ei][nm]) for ei in range(n_evs)]
-        Fl_t, Fl_es, lspec = _r10_pool_ridge_whitened_svd(X_t, X_es, max_rank=d_cap_lin, max_quad_base=8)
+        Fl_t, _, lspec = _r10_pool_ridge_whitened_svd(X_t, [], max_rank=d_cap_lin, max_quad_base=8)
         if Fl_t.shape[1] == 0 or lspec is None:
             continue
-        lin_pools.append((nm, Fl_t, Fl_es))
+        lin_pools.append((nm, Fl_t))
         lin_specs[nm] = lspec
         if include_rbf and lspec.top_r2 > 0:
-            Fq_t, Fq_es, qspec = _r10_pool_sym2_spectral(
-                Fl_t, Fl_es, lspec.top_r2, max_rank=d_cap_quad
+            Fq_t, _, qspec = _r10_pool_sym2_spectral(
+                Fl_t, [], lspec.top_r2, max_rank=d_cap_quad
             )
             if Fq_t.shape[1] > 0 and qspec is not None:
-                quad_pools[nm] = (Fq_t, Fq_es)
+                quad_pools[nm] = Fq_t
                 quad_specs[nm] = qspec
         if include_sparse:
             Xt0 = np.where(np.isfinite(X_t), X_t, 0.0)
@@ -2829,37 +2836,41 @@ def fit_crossfit_xmodal_bilinear_features(
                 else:
                     ord_sp = sorted(range(p_k), key=lambda jj: keys_k[jj])
                 Zt_sp = np.ascontiguousarray(Zt_k[:, ord_sp], dtype=np.float64)
-                Zes_sp = []
-                for xe in X_es:
-                    if xe.shape[0] == 0:
-                        Zes_sp.append(np.zeros((0, len(ord_sp)), dtype=np.float64))
-                    else:
-                        xe0 = np.where(np.isfinite(xe), xe, 0.0)[:, keep0]
-                        Zes_sp.append(np.ascontiguousarray(np.clip((xe0 - mu0) / sd_k, -6.0, 6.0)[:, ord_sp], dtype=np.float64))
-                sp_pools.append((nm, Zt_sp, Zes_sp, p_k, is_sp_p))
+                sp_pools.append((nm, Zt_sp, p_k, is_sp_p, bool(nm in _R10_COORD_ALIGNED_POOLS)))
                 sp_specs[nm] = _R10SparsePoolSpec(keep_mask=keep0, mu0=mu0, sd_k=sd_k, ord_sp=ord_sp)
 
     if len(lin_pools) < 2:
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
 
-    def _residualize_on_val(
-        q_val: np.ndarray,
-        q_evs: Sequence[np.ndarray],
-        H_val: np.ndarray,
-        H_evs: Sequence[np.ndarray],
-    ) -> tuple[np.ndarray, list[np.ndarray], float, np.ndarray] | None:
+    _svd_h_cache: dict[tuple[str, str, str, int], tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
+
+    def _svd_of_h(
+        H_val: np.ndarray, cache_key: tuple[str, str, str, int] | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        if cache_key is not None and cache_key in _svd_h_cache:
+            return _svd_h_cache[cache_key]
+        res_svd: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         try:
             U_h, s_h, Vt_h = np.linalg.svd(H_val, full_matrices=False)
+            if s_h.size > 0 and math.isfinite(float(s_h[0])) and float(s_h[0]) > 1e-10:
+                keep_h = s_h > max(1e-7 * float(s_h[0]), 1e-10)
+                if np.any(keep_h):
+                    res_svd = (U_h[:, keep_h], s_h[keep_h], Vt_h[keep_h, :])
         except np.linalg.LinAlgError:
+            res_svd = None
+        if cache_key is not None:
+            _svd_h_cache[cache_key] = res_svd
+        return res_svd
+
+    def _residualize_on_val_tr(
+        q_val: np.ndarray,
+        H_val: np.ndarray,
+        cache_key: tuple[str, str, str, int] | None = None,
+    ) -> tuple[np.ndarray, float, np.ndarray] | None:
+        svd_h = _svd_of_h(H_val, cache_key=cache_key)
+        if svd_h is None:
             return None
-        if s_h.size == 0 or not math.isfinite(float(s_h[0])) or float(s_h[0]) <= 1e-10:
-            return None
-        keep_h = s_h > max(1e-7 * float(s_h[0]), 1e-10)
-        if not np.any(keep_h):
-            return None
-        U_hk = U_h[:, keep_h]
-        s_hk = s_h[keep_h]
-        Vt_hk = Vt_h[keep_h, :]
+        U_hk, s_hk, Vt_hk = svd_h
         utq = U_hk.T @ q_val
         q_v_perp = q_val - U_hk @ utq
         w_h = Vt_hk.T @ (utq / s_hk)
@@ -2867,27 +2878,18 @@ def fit_crossfit_xmodal_bilinear_features(
         sd_v = float(np.std(q_v_perp))
         if not math.isfinite(sd_v) or sd_v <= 1e-8:
             return None
-        q_evs_perp: list[np.ndarray] = []
-        for qe, He in zip(q_evs, H_evs, strict=True):
-            if qe.shape[0] == 0:
-                q_evs_perp.append(np.zeros(0, dtype=np.float64))
-            else:
-                q_evs_perp.append(qe - _r10_row_matvec_proj(He, w_h[:, None])[:, 0])
-        return q_v_perp, q_evs_perp, sd_v, np.ascontiguousarray(w_h, dtype=np.float64)
+        return q_v_perp, sd_v, np.ascontiguousarray(w_h, dtype=np.float64)
 
     def _score_dense_pair(
         vtag: str,
         nm_a: str,
         nm_b: str,
         Za_t: np.ndarray,
-        Za_es: Sequence[np.ndarray],
         Zb_t: np.ndarray,
-        Zb_es: Sequence[np.ndarray],
         t_u: np.ndarray,
-    ) -> tuple[float, np.ndarray, list[np.ndarray], tuple[Any, ...], tuple[Any, ...] | None] | None:
+    ) -> tuple[float, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None] | None:
         z_halves = [0.0, 0.0]
         q_val_h: list[np.ndarray] = []
-        q_evs_h: list[list[np.ndarray]] = []
         M_h_list: list[np.ndarray] = []
         w_h_list: list[np.ndarray] = []
         s_h_list = [1.0, 1.0]
@@ -2953,43 +2955,33 @@ def fit_crossfit_xmodal_bilinear_features(
             Za_v = Za_t[idx_val]
             Zb_v = Zb_t[idx_val]
             q_v_raw = np.sum((Za_v @ M_h) * Zb_v, axis=1)
-            q_es_raw = [
-                (np.sum(_r10_row_matvec_proj(zae, M_h) * zbe, axis=1) if zae.shape[0] > 0 else np.zeros(0, dtype=np.float64))
-                for zae, zbe in zip(Za_es, Zb_es, strict=True)
-            ]
             H_v = np.hstack([np.ones((int(idx_val.size), 1), dtype=np.float64), Za_v, Zb_v])
-            H_es = [
-                (np.hstack([np.ones((int(zae.shape[0]), 1), dtype=np.float64), zae, zbe]) if zae.shape[0] > 0 else np.zeros((0, H_v.shape[1]), dtype=np.float64))
-                for zae, zbe in zip(Za_es, Zb_es, strict=True)
-            ]
-            res_v = _residualize_on_val(q_v_raw, q_es_raw, H_v, H_es)
+            res_v = _residualize_on_val_tr(q_v_raw, H_v, cache_key=(vtag, nm_a, nm_b, h_idx))
             if res_v is None:
                 return None
-            qv_p, qes_p, sd_v, w_h = res_v
+            qv_p, sd_v, w_h = res_v
             tv = t_u[idx_val] - float(np.mean(t_u[idx_val]))
             tvn = float(np.linalg.norm(tv))
             qvn = float(np.linalg.norm(qv_p))
             if tvn <= 1e-12 or qvn <= 1e-12:
                 return None
-            z_halves[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
+            zh = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
+            if not math.isfinite(zh) or zh <= -1.0:
+                return None
+            z_halves[h_idx] = zh
             q_val_h.append(qv_p / sd_v)
-            q_evs_h.append([qe / sd_v for qe in qes_p])
             M_h_list.append(M_h)
             w_h_list.append(w_h)
             s_h_list[h_idx] = sd_v
 
         z_cf = (z_halves[0] + z_halves[1]) / math.sqrt(2.0)
-        if not math.isfinite(z_cf) or z_cf <= 0.0 or min(z_halves[0], z_halves[1]) <= -1.0:
+        if not math.isfinite(z_cf) or z_cf <= 0.0:
             return None
         q_cf_tr = np.zeros(n_tr, dtype=np.float64)
         q_cf_tr[I0] = q_val_h[0]
         q_cf_tr[I1] = q_val_h[1]
-        q_cf_evs = [
-            0.5 * (q_evs_h[0][ei] + q_evs_h[1][ei]) for ei in range(n_evs)
-        ]
         sgn = _r10_canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn * q_cf_tr, -6.0, 6.0)
-        q_cf_evs = [np.clip(sgn * qe, -6.0, 6.0) for qe in q_cf_evs]
         h_spec = (
             vtag, nm_a, nm_b,
             M_h_list[0], w_h_list[0], s_h_list[0],
@@ -3020,35 +3012,29 @@ def fit_crossfit_xmodal_bilinear_features(
                 ub_tr = np.clip(sb * (ub_tr - mu_b) / sd_b, -6.0, 6.0)
                 u_avg = np.ascontiguousarray(0.5 * (u1_halves[0] + fl_a * u1_halves[1]), dtype=np.float64)
                 v_avg = np.ascontiguousarray(0.5 * (v1_halves[0] + fl_b * v1_halves[1]), dtype=np.float64)
-                ua_evs = [
-                    (np.clip(sa * (_r10_row_matvec_proj(zae, u_avg[:, None])[:, 0] - mu_a) / sd_a, -6.0, 6.0) if zae.shape[0] > 0 else np.zeros(0, dtype=np.float64))
-                    for zae in Za_es
-                ]
-                ub_evs = [
-                    (np.clip(sb * (_r10_row_matvec_proj(zbe, v_avg[:, None])[:, 0] - mu_b) / sd_b, -6.0, 6.0) if zbe.shape[0] > 0 else np.zeros(0, dtype=np.float64))
-                    for zbe in Zb_es
-                ]
                 parent_out = (
-                    ua_tr, ua_evs, (nm_a, u_avg, mu_a, sd_a, sa),
-                    ub_tr, ub_evs, (nm_b, v_avg, mu_b, sd_b, sb),
+                    ua_tr, (nm_a, u_avg, mu_a, sd_a, sa),
+                    ub_tr, (nm_b, v_avg, mu_b, sd_b, sb),
                 )
-        return z_cf, q_cf_tr, q_cf_evs, h_spec, parent_out
+        return z_cf, q_cf_tr, h_spec, parent_out
 
     def _score_sparse_pair(
         nm_a: str,
         nm_b: str,
         Za_t: np.ndarray,
-        Za_es: Sequence[np.ndarray],
         Zb_t: np.ndarray,
-        Zb_es: Sequence[np.ndarray],
         t_u: np.ndarray,
-    ) -> tuple[float, np.ndarray, list[np.ndarray], tuple[Any, ...]] | None:
+        *,
+        vtag: str = "sp",
+    ) -> tuple[float, np.ndarray, tuple[Any, ...]] | None:
         da, db = int(Za_t.shape[1]), int(Zb_t.shape[1])
         if da == 0 or db == 0:
             return None
+        if vtag == "sp_tanh":
+            Za_t = np.tanh(Za_t)
+            Zb_t = np.tanh(Zb_t)
         z_halves = [0.0, 0.0]
         q_val_h: list[np.ndarray] = []
-        q_evs_h: list[list[np.ndarray]] = []
         sp_meta: list[tuple[list[tuple[int, int]], np.ndarray, list[int], list[int], np.ndarray, float]] = []
         thr_sp = math.sqrt(max(6.63, 2.0 * math.log(float(max(da * db, 2)))))
         for h_idx, (idx_val, idx_fit) in enumerate(((I0, I1), (I1, I0))):
@@ -3101,54 +3087,42 @@ def fit_crossfit_xmodal_bilinear_features(
             Za_v = Za_t[idx_val]
             Zb_v = Zb_t[idx_val]
             q_v_raw = np.zeros(int(idx_val.size), dtype=np.float64)
-            q_es_raw = [np.zeros(int(zae.shape[0]), dtype=np.float64) for zae in Za_es]
             act_a = sorted({ii for ii, _ in chosen_sp})
             act_b = sorted({jj for _, jj in chosen_sp})
             for (ii, jj), wt in zip(chosen_sp, weights_sp, strict=True):
                 q_v_raw += wt * (Za_v[:, ii] * Zb_v[:, jj])
-                for ei in range(n_evs):
-                    if Za_es[ei].shape[0] > 0:
-                        q_es_raw[ei] += wt * (Za_es[ei][:, ii] * Zb_es[ei][:, jj])
             H_v = np.hstack([np.ones((int(idx_val.size), 1), dtype=np.float64), Za_v[:, act_a], Zb_v[:, act_b]])
-            H_es = [
-                (
-                    np.hstack([np.ones((int(zae.shape[0]), 1), dtype=np.float64), zae[:, act_a], zbe[:, act_b]])
-                    if zae.shape[0] > 0
-                    else np.zeros((0, H_v.shape[1]), dtype=np.float64)
-                )
-                for zae, zbe in zip(Za_es, Zb_es, strict=True)
-            ]
-            res_v = _residualize_on_val(q_v_raw, q_es_raw, H_v, H_es)
+            res_v = _residualize_on_val_tr(q_v_raw, H_v)
             if res_v is None:
                 return None
-            qv_p, qes_p, sd_v, w_h = res_v
+            qv_p, sd_v, w_h = res_v
             tv = t_u[idx_val] - float(np.mean(t_u[idx_val]))
             tvn = float(np.linalg.norm(tv))
             qvn = float(np.linalg.norm(qv_p))
             if tvn <= 1e-12 or qvn <= 1e-12:
                 return None
-            z_halves[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
+            zh = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
+            if not math.isfinite(zh) or zh <= -1.0:
+                return None
+            z_halves[h_idx] = zh
             q_val_h.append(qv_p / sd_v)
-            q_evs_h.append([qe / sd_v for qe in qes_p])
             sp_meta.append((chosen_sp, weights_sp, act_a, act_b, w_h, sd_v))
 
         z_cf = (z_halves[0] + z_halves[1]) / math.sqrt(2.0)
-        if not math.isfinite(z_cf) or z_cf <= 0.0 or min(z_halves[0], z_halves[1]) <= -1.0:
+        if not math.isfinite(z_cf) or z_cf <= 0.0:
             return None
         q_cf_tr = np.zeros(n_tr, dtype=np.float64)
         q_cf_tr[I0] = q_val_h[0]
         q_cf_tr[I1] = q_val_h[1]
-        q_cf_evs = [0.5 * (q_evs_h[0][ei] + q_evs_h[1][ei]) for ei in range(n_evs)]
         sgn = _r10_canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn * q_cf_tr, -6.0, 6.0)
-        q_cf_evs = [np.clip(sgn * qe, -6.0, 6.0) for qe in q_cf_evs]
         h_spec = (
-            "sp", nm_a, nm_b,
+            vtag, nm_a, nm_b,
             *sp_meta[0],
             *sp_meta[1],
             sgn,
         )
-        return z_cf, q_cf_tr, q_cf_evs, h_spec
+        return z_cf, q_cf_tr, h_spec
 
     # Count total pair-view tests up front for exact Bonferroni denominator
     n_lin_p = len(lin_pools)
@@ -3169,79 +3143,80 @@ def fit_crossfit_xmodal_bilinear_features(
                 if has_qa and has_qb:
                     n_nl_pairs += 1
     n_sp_pairs = sum(
-        1
+        2
         for i in range(n_sp_p)
         for j in range(i + 1, n_sp_p)
-        if (sp_pools[i][4] or sp_pools[j][4]) and (sp_pools[i][3] > d_cap_lin or sp_pools[j][3] > d_cap_lin)
+        if (sp_pools[i][3] or sp_pools[j][3]) or (sp_pools[i][4] and sp_pools[j][4])
     ) if include_sparse else 0
     n_pair_views = max(n_lin_pairs + n_nl_pairs + n_sp_pairs, 1)
     p_cut = min(0.01, float(alpha_fwer) / float(n_pair_views))
 
-    hits: list[tuple[float, str, str, str, np.ndarray, list[np.ndarray], tuple[Any, ...], tuple[Any, ...] | None]] = []
+    hits: list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]] = []
     max_z_seen = 0.0
 
     for i_a in range(n_lin_p):
-        nm_a, Za_t, Za_es = lin_pools[i_a]
-        qa_pair = quad_pools.get(nm_a)
+        nm_a, Za_t = lin_pools[i_a]
+        qa_t = quad_pools.get(nm_a)
         for i_b in range(i_a + 1, n_lin_p):
-            nm_b, Zb_t, Zb_es = lin_pools[i_b]
-            qb_pair = quad_pools.get(nm_b)
+            nm_b, Zb_t = lin_pools[i_b]
+            qb_t = quad_pools.get(nm_b)
 
             # 1) lin_a x lin_b
             best_pair = None
             for t_u in clean_targets:
-                res_p = _score_dense_pair("lin", nm_a, nm_b, Za_t, Za_es, Zb_t, Zb_es, t_u)
+                res_p = _score_dense_pair("lin", nm_a, nm_b, Za_t, Zb_t, t_u)
                 if res_p is not None and (best_pair is None or res_p[0] > best_pair[0]):
                     best_pair = res_p
             if best_pair is not None:
-                z_cf, qt, qes, hsp, par = best_pair
+                z_cf, qt, hsp, par = best_pair
                 max_z_seen = max(max_z_seen, z_cf)
                 p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
                 if p_adj <= p_cut:
-                    hits.append((z_cf, "lin", nm_a, nm_b, qt, qes, hsp, par))
+                    hits.append((z_cf, "lin", nm_a, nm_b, qt, hsp, par))
 
             # 2) O(d)-equivariant nonlinear Sym^2 cross-modal views: lin x nl, nl x lin, nl x nl
             if include_rbf:
-                nl_views: list[tuple[str, np.ndarray, Sequence[np.ndarray], np.ndarray, Sequence[np.ndarray]]] = []
-                if qb_pair is not None:
-                    nl_views.append(("lin_nl", Za_t, Za_es, qb_pair[0], qb_pair[1]))
-                if qa_pair is not None:
-                    nl_views.append(("nl_lin", qa_pair[0], qa_pair[1], Zb_t, Zb_es))
-                if qa_pair is not None and qb_pair is not None:
-                    nl_views.append(("nl_nl", qa_pair[0], qa_pair[1], qb_pair[0], qb_pair[1]))
-                for vtag_nl, U_t, U_es, V_t, V_es in nl_views:
+                nl_views: list[tuple[str, np.ndarray, np.ndarray]] = []
+                if qb_t is not None:
+                    nl_views.append(("lin_nl", Za_t, qb_t))
+                if qa_t is not None:
+                    nl_views.append(("nl_lin", qa_t, Zb_t))
+                if qa_t is not None and qb_t is not None:
+                    nl_views.append(("nl_nl", qa_t, qb_t))
+                for vtag_nl, U_t, V_t in nl_views:
                     best_nl = None
                     for t_u in clean_targets:
-                        res_nl = _score_dense_pair(vtag_nl, nm_a, nm_b, U_t, U_es, V_t, V_es, t_u)
+                        res_nl = _score_dense_pair(vtag_nl, nm_a, nm_b, U_t, V_t, t_u)
                         if res_nl is not None and (best_nl is None or res_nl[0] > best_nl[0]):
                             best_nl = res_nl
                     if best_nl is not None:
-                        z_cf, qt, qes, hsp, _ = best_nl
+                        z_cf, qt, hsp, _ = best_nl
                         max_z_seen = max(max_z_seen, z_cf)
                         p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
                         if p_adj <= p_cut:
-                            hits.append((z_cf, vtag_nl, nm_a, nm_b, qt, qes, hsp, None))
+                            hits.append((z_cf, vtag_nl, nm_a, nm_b, qt, hsp, None))
 
     if include_sparse and n_sp_p >= 2:
         for i_a in range(n_sp_p):
-            nm_a, Za_t, Za_es, da_raw, is_sa = sp_pools[i_a]
+            nm_a, Za_t, _da_raw, is_sa, is_ca = sp_pools[i_a]
             for i_b in range(i_a + 1, n_sp_p):
-                nm_b, Zb_t, Zb_es, db_raw, is_sb = sp_pools[i_b]
-                if not (is_sa or is_sb):
+                nm_b, Zb_t, _db_raw, is_sb, is_cb = sp_pools[i_b]
+                if not ((is_sa or is_sb) or (is_ca and is_cb)):
                     continue
-                if da_raw <= d_cap_lin and db_raw <= d_cap_lin:
-                    continue
-                best_sp = None
-                for t_u in clean_targets:
-                    res_sp = _score_sparse_pair(nm_a, nm_b, Za_t, Za_es, Zb_t, Zb_es, t_u)
-                    if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
-                        best_sp = res_sp
-                if best_sp is not None:
-                    z_cf, qt, qes, hsp = best_sp
-                    max_z_seen = max(max_z_seen, z_cf)
-                    p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                    if p_adj <= p_cut:
-                        hits.append((z_cf, "sp", nm_a, nm_b, qt, qes, hsp, None))
+                for vtag_sp in ("sp", "sp_tanh"):
+                    best_sp = None
+                    for t_u in clean_targets:
+                        res_sp = _score_sparse_pair(
+                            nm_a, nm_b, Za_t, Zb_t, t_u, vtag=vtag_sp
+                        )
+                        if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
+                            best_sp = res_sp
+                    if best_sp is not None:
+                        z_cf, qt, hsp = best_sp
+                        max_z_seen = max(max_z_seen, z_cf)
+                        p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                        if p_adj <= p_cut:
+                            hits.append((z_cf, vtag_sp, nm_a, nm_b, qt, hsp, None))
 
     diag_out: dict[str, Any] = {
         "n_pools": len(lin_pools),
@@ -3258,19 +3233,15 @@ def fit_crossfit_xmodal_bilinear_features(
 
     hits.sort(key=lambda item: (-round(float(item[0]), 7), item[1], item[2], item[3]))
     kept_tr: list[np.ndarray] = []
-    kept_evs: list[list[np.ndarray]] = [[] for _ in range(n_evs)]
     kept_u: list[np.ndarray] = []
     kept_specs: list[tuple[Any, ...]] = []
     par_tr: list[np.ndarray] = []
-    par_evs: list[list[np.ndarray]] = [[] for _ in range(n_evs)]
     par_u: list[np.ndarray] = []
     par_specs: list[tuple[str, np.ndarray, float, float, float]] = []
 
-    def _dedup_append(
+    def _dedup_append_tr(
         v_tr: np.ndarray,
-        v_evs: Sequence[np.ndarray],
         dest_tr: list[np.ndarray],
-        dest_evs: list[list[np.ndarray]],
         dest_u: list[np.ndarray],
         cap: int,
     ) -> bool:
@@ -3284,13 +3255,11 @@ def fit_crossfit_xmodal_bilinear_features(
         if any(abs(float(np.dot(vu, prev))) >= 0.985 for prev in dest_u):
             return False
         dest_tr.append(v_tr)
-        for ei in range(n_evs):
-            dest_evs[ei].append(v_evs[ei])
         dest_u.append(vu)
         return True
 
-    for _, vtag, _, _, qt, qes, hsp, par in hits:
-        if _dedup_append(qt, qes, kept_tr, kept_evs, kept_u, int(max_out_features)):
+    for _, vtag, _, _, qt, hsp, par in hits:
+        if _dedup_append_tr(qt, kept_tr, kept_u, int(max_out_features)):
             kept_specs.append(hsp)
             diag_out["n_passed"] += 1
             if vtag == "lin":
@@ -3300,22 +3269,14 @@ def fit_crossfit_xmodal_bilinear_features(
             else:
                 diag_out["n_sp_pass"] += 1
             if return_parents and par is not None and len(par_tr) < 8:
-                if _dedup_append(par[0], par[1], par_tr, par_evs, par_u, 8):
-                    par_specs.append(par[2])
-                if _dedup_append(par[3], par[4], par_tr, par_evs, par_u, 8):
-                    par_specs.append(par[5])
+                if _dedup_append_tr(par[0], par_tr, par_u, 8):
+                    par_specs.append(par[1])
+                if _dedup_append_tr(par[2], par_tr, par_u, 8):
+                    par_specs.append(par[3])
 
     Z_tr_out = np.ascontiguousarray(np.column_stack(kept_tr), dtype=np.float64) if kept_tr else empty_z_tr
-    Z_evs_out = [
-        (np.ascontiguousarray(np.column_stack(kept_evs[ei]), dtype=np.float64) if kept_tr else empty_z_evs[ei])
-        for ei in range(n_evs)
-    ]
     P_tr_out = np.ascontiguousarray(np.column_stack(par_tr), dtype=np.float64) if par_tr else empty_z_tr
-    P_evs_out = [
-        (np.ascontiguousarray(np.column_stack(par_evs[ei]), dtype=np.float64) if par_tr else empty_z_evs[ei].copy())
-        for ei in range(n_evs)
-    ]
-    diag_out["model"] = CrossModalBilinearModel(
+    model_out = CrossModalBilinearModel(
         lin_specs=lin_specs,
         quad_specs=quad_specs,
         sp_specs=sp_specs,
@@ -3324,6 +3285,17 @@ def fit_crossfit_xmodal_bilinear_features(
         Z_tr_cf=Z_tr_out,
         P_tr_cf=P_tr_out,
     )
+    diag_out["model"] = model_out
+    Z_evs_out: list[np.ndarray] = []
+    P_evs_out: list[np.ndarray] = []
+    for ei in range(n_evs):
+        if kept_specs or par_specs:
+            z_ei, p_ei = model_out.transform(pools_evs[ei])
+            Z_evs_out.append(z_ei)
+            P_evs_out.append(p_ei)
+        else:
+            Z_evs_out.append(empty_z_evs[ei])
+            P_evs_out.append(empty_z_evs[ei].copy())
     return Z_tr_out, Z_evs_out, P_tr_out, P_evs_out, diag_out
 
 
@@ -5019,7 +4991,7 @@ def _build_multipool_cross_modal_riesz_blocks(
             bilin_pools_tr,
             [bilin_pools_ev],
             bilin_targets,
-            max_lin_rank=48,
+            max_lin_rank=24,
             max_rbf_rank=24,
             max_sparse_scan=256,
             max_out_features=12,

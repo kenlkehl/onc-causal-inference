@@ -113,7 +113,7 @@ _V3_BLOCK_ORDER: tuple[str, ...] = (
 )
 _BLOCK_PRIORITY: Mapping[str, int] = {nm: i for i, nm in enumerate(_V3_BLOCK_ORDER)}
 _COMPACT_SET: frozenset[str] = frozenset(COMPACT_BLOCKS_V2) | frozenset(
-    {"text_num_neural", "neural_mil", "encounter", "modality_presence"}
+    {"text_num_neural", "neural_mil", "encounter", "modality_presence", "r10_prop_xmodal"}
 )
 
 # Process-local memoization cache for model directory SHA-256 provenance hashing
@@ -8106,23 +8106,47 @@ class _ClippedBreslowCoefficients:
 _R10_XMODAL_POOL_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tab", ("manual",)),
     ("mod", ("modality_presence",)),
-    ("ts", ("longitudinal_ts",)),
+    ("ts_labs", ("longitudinal_ts::ts__labs__",)),
+    ("ts_vitals", ("longitudinal_ts::ts__vitals__",)),
+    ("ts_pros", ("longitudinal_ts::ts__pros__",)),
+    ("ts", ("longitudinal_ts::__other__",)),
     ("enc", ("encounter",)),
     ("tnum", ("text_num_neural", "text_numeric")),
+    ("txt_temp", ("text_temporal",)),
     ("txt_sem", ("text_embed_sem", "text_embed_drift", "text_svd")),
     ("txt_lex", ("text_lexical",)),
 )
 
 
 def _extract_r10_xmodal_pools_single(bf: _BlockBundle) -> list[tuple[str, np.ndarray]]:
-    """Extract modality-partitioned pools from one _BlockBundle (zero MIL/cadence/arm blocks)."""
+    """Extract modality-partitioned pools from one _BlockBundle (zero MIL/cadence/arm/prop-xmodal blocks)."""
     out: list[tuple[str, np.ndarray]] = []
     for p_nm, b_keys in _R10_XMODAL_POOL_SPECS:
-        mats = [
-            bf.blocks[bk]
-            for bk in b_keys
-            if bk in bf.blocks and bf.blocks[bk].ndim == 2 and bf.blocks[bk].shape[1] > 0
-        ]
+        mats: list[np.ndarray] = []
+        for bk in b_keys:
+            if "::" in bk:
+                blk_nm, pfx = bk.split("::", 1)
+                if blk_nm in bf.blocks and bf.blocks[blk_nm].ndim == 2 and bf.blocks[blk_nm].shape[1] > 0:
+                    arr_b = bf.blocks[blk_nm]
+                    nms_b = bf.feature_names.get(blk_nm, [])
+                    if pfx == "__other__":
+                        idx_b = [
+                            j for j in range(arr_b.shape[1])
+                            if not (
+                                j < len(nms_b)
+                                and (
+                                    nms_b[j].startswith("ts__labs__")
+                                    or nms_b[j].startswith("ts__vitals__")
+                                    or nms_b[j].startswith("ts__pros__")
+                                )
+                            )
+                        ]
+                    else:
+                        idx_b = [j for j in range(min(arr_b.shape[1], len(nms_b))) if nms_b[j].startswith(pfx)]
+                    if idx_b:
+                        mats.append(np.ascontiguousarray(arr_b[:, idx_b], dtype=np.float64))
+            elif bk in bf.blocks and bf.blocks[bk].ndim == 2 and bf.blocks[bk].shape[1] > 0:
+                mats.append(bf.blocks[bk])
         if mats:
             out.append((p_nm, np.hstack(mats) if len(mats) > 1 else mats[0]))
     return out
@@ -12243,6 +12267,7 @@ class _OuterFoldResult:
     arm_cal_diag: dict[str, Any] = field(default_factory=dict)
     cate_bag_var_va: np.ndarray | None = None
     fitted_fold_state: Any = None
+    prop_xb_va: np.ndarray | None = None
 
 
 def _attach_text_embed_set_if_active(
@@ -12312,6 +12337,7 @@ def _fit_propensity_models_set(
     use_r10_xmodal_bilin: bool = False,
     use_r10_prop_null_cand: bool = False,
     recorder: dict[str, Any] | None = None,
+    prop_xb_out: dict[str, Any] | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
@@ -12493,6 +12519,12 @@ def _fit_propensity_models_set(
                 xmodal_spec_rec = _export_xmodal_spec(d_xb_e.get("model"), sent_pool_spec=xb_ss_out.get("spec"))
             Z_xb_va = Z_xb_evs[0]
             Z_xb_q = Z_xb_evs[1] if bf_q is not None else None
+            if prop_xb_out is not None:
+                prop_xb_out["Z_tr"] = Z_xb_tr
+                prop_xb_out["Z_va"] = Z_xb_va
+                prop_xb_out["Z_q"] = Z_xb_q
+                if recorder is not None:
+                    prop_xb_out["spec"] = xmodal_spec_rec
             z_nms = [f"r10_xb__{j:02d}" for j in range(Z_xb_tr.shape[1])]
             bf_xb_tr = _attach_single_mil_block(bf_tr, Z_xb_tr, z_nms, block_name="r10_xmodal_bilin")
             bf_xb_va = _attach_single_mil_block(bf_va, Z_xb_va, z_nms, block_name="r10_xmodal_bilin")
@@ -16441,12 +16473,16 @@ def _fit_outer_fold_universe(
 
     e_in_base: dict[str, np.ndarray] = {}
     e_va_in_base: dict[int, dict[str, np.ndarray]] = {}
+    prop_xb_in: dict[int, dict[str, Any]] = {}
+    prop_xb_single: dict[int, dict[str, Any]] = {}
+    prop_xb_sub: dict[tuple[int, int], dict[str, Any]] = {}
     writes_e = np.zeros(n_tr, dtype=np.int64)
     for m in uniq_in:
         itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
         writes_e[iva] += 1
         bf_itr_m, bf_iva_m = _get_inner_bundles(int(m), itr, iva)
         bf_va_m_ext, _ = _get_inner_va_bundle(int(m), itr)
+        pxb_m: dict[str, Any] = {}
         res_em = _fit_propensity_models_set(
             bf_itr_m, bf_iva_m, bf_va_m_ext,
             A_prop_tr[itr], _screen_outcome(itr), None,
@@ -16458,7 +16494,10 @@ def _fit_outer_fold_universe(
             use_r10_prop_null_cand=use_r10_prop_null_cand,
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
+            prop_xb_out=(pxb_m if use_r10_xmodal_bilin else None),
         )
+        if pxb_m:
+            prop_xb_in[int(m)] = pxb_m
         if phrase_data is not None:
             res_em["e_phrase"] = (_orient_prop_pred(_phrase_fit(itr, iva).propensity), None)
         if sparse_data is not None:
@@ -16498,6 +16537,7 @@ def _fit_outer_fold_universe(
                 ia = np.where(in_folds == a_f)[0]
                 oth = np.where(in_folds != a_f)[0]
                 bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
+                pxb_sg: dict[str, Any] = {}
                 res_s = _fit_propensity_models_set(
                     bf_ia_s, bf_oth_s, None,
                     A_prop_tr[ia], _screen_outcome(ia), None,
@@ -16509,7 +16549,10 @@ def _fit_outer_fold_universe(
                     use_r10_prop_null_cand=use_r10_prop_null_cand,
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
+                    prop_xb_out=(pxb_sg if use_r10_xmodal_bilin else None),
                 )
+                if pxb_sg:
+                    prop_xb_single[int(a_f)] = pxb_sg
                 if phrase_data is not None:
                     res_s["e_phrase"] = (_orient_prop_pred(_phrase_fit(ia, oth).propensity), None)
                 if sparse_data is not None:
@@ -16601,6 +16644,7 @@ def _fit_outer_fold_universe(
                         loc_va = np.where(sf == s_k)[0]
                         s_tr = idx_mj[loc_tr]
                         bf_st, bf_sv = _subpair(bf_mj_j, loc_tr, loc_va, idx_mj)
+                        pxb_sub: dict[str, Any] = {}
                         r_s = _fit_propensity_models_set(
                             bf_st, bf_sv, None,
                             A_prop_tr[s_tr], _screen_outcome(s_tr), None,
@@ -16612,7 +16656,12 @@ def _fit_outer_fold_universe(
                             use_r10_prop_null_cand=use_r10_prop_null_cand,
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
+                            prop_xb_out=(pxb_sub if use_r10_xmodal_bilin else None),
                         )
+                        if pxb_sub:
+                            pxb_sub["s_tr"] = s_tr
+                            pxb_sub["s_va"] = idx_mj[loc_va]
+                            prop_xb_sub[(int(j_f), int(s_k))] = pxb_sub
                         if phrase_data is not None:
                             pred = _phrase_fit(s_tr, idx_mj[loc_va])
                             r_s["e_phrase"] = (_orient_prop_pred(pred.propensity), None)
@@ -16676,6 +16725,7 @@ def _fit_outer_fold_universe(
     # Refit propensity models once on ALL of tr -> predict ONCE onto va & q
     ref_cv = in_folds if mode == "full" else None
     prop_rec: dict[str, Any] | None = {} if capture_fitted_state else None
+    prop_xb_ref: dict[str, Any] = {}
     e_ref = _fit_propensity_models_set(
         bf_tr, bf_va, bf_q_use, A_prop_tr, _screen_outcome(slice(None)), ref_cv,
         mode=mode, is_refit=True, seed=seed + 353 + fold_k * 17,
@@ -16687,6 +16737,7 @@ def _fit_outer_fold_universe(
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q_use,
         recorder=prop_rec,
+        prop_xb_out=(prop_xb_ref if use_r10_xmodal_bilin else None),
     )
     phrase_basis: dict[str, Any] = {}
     if phrase_data is not None:
@@ -16790,7 +16841,34 @@ def _fit_outer_fold_universe(
                 extra_riesz_va = [("txt_lex", tl_va)]
 
         def _riesz_pool_slices_of(bundle: _BlockBundle) -> list[tuple[str, int, int]]:
-            return [(_riesz_pool_map.get(b_nm, b_nm), s0, s1) for b_nm, s0, s1 in bundle.compact_block_slices()]
+            out_sl: list[tuple[str, int, int]] = []
+            for b_nm, s0, s1 in bundle.compact_block_slices():
+                if use_r10_xmodal_bilin and b_nm == "longitudinal_ts" and (s1 - s0) > 0:
+                    fnames_ts = bundle.feature_names.get("longitudinal_ts", [])
+                    if len(fnames_ts) == (s1 - s0):
+                        cur_tag: str | None = None
+                        cur_start = s0
+                        for off, fn_ts in enumerate(fnames_ts):
+                            if fn_ts.startswith("ts__labs__"):
+                                tag_j = "ts_labs"
+                            elif fn_ts.startswith("ts__vitals__"):
+                                tag_j = "ts_vitals"
+                            elif fn_ts.startswith("ts__pros__"):
+                                tag_j = "ts_pros"
+                            else:
+                                tag_j = "ts"
+                            if cur_tag is None:
+                                cur_tag = tag_j
+                                cur_start = s0 + off
+                            elif tag_j != cur_tag:
+                                out_sl.append((cur_tag, cur_start, s0 + off))
+                                cur_tag = tag_j
+                                cur_start = s0 + off
+                        if cur_tag is not None:
+                            out_sl.append((cur_tag, cur_start, s1))
+                        continue
+                out_sl.append((_riesz_pool_map.get(b_nm, b_nm), s0, s1))
+            return out_sl
 
         riesz_pools_outer = _riesz_pool_slices_of(bf_xa_tr_r)
 
@@ -16898,6 +16976,20 @@ def _fit_outer_fold_universe(
         )
 
     # 3. Arm Outcomes (Binary / Continuous / Unclipped RMST): strictly inner M-fold CV -> refit on tr
+    #    Propagate fold-local (X, A)-only propensity cross-modal bilinear factors strictly per split
+    #    (exact A <-> 1-A, affine-Y, and 0.0 inner/outer/query isolation).
+    def _with_prop_xb(bf_b: _BlockBundle | None, z_px: np.ndarray | None) -> _BlockBundle | None:
+        if bf_b is None or z_px is None or z_px.shape[1] == 0:
+            return bf_b
+        return _attach_single_mil_block(
+            bf_b, z_px, [f"r10_pxb__{j:02d}" for j in range(z_px.shape[1])], block_name="r10_prop_xmodal"
+        )
+
+    bf_tr_out = _with_prop_xb(bf_tr, prop_xb_ref.get("Z_tr"))
+    bf_va_out = _with_prop_xb(bf_va, prop_xb_ref.get("Z_va"))
+    bf_q_out = _with_prop_xb(bf_q_use, prop_xb_ref.get("Z_q")) if bf_q_use is not None else None
+    assert bf_tr_out is not None and bf_va_out is not None
+
     rmst_models_k: tuple[Any, Any] | None = None
     mu_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     if is_rmst:
@@ -16912,8 +17004,12 @@ def _fit_outer_fold_universe(
             for m in uniq_in:
                 itr, iva = np.where(in_folds != m)[0], np.where(in_folds == m)[0]
                 bf_itr_m, bf_iva = _get_inner_bundles(int(m), itr, iva)
+                px_m = prop_xb_in.get(int(m), {})
+                bf_itr_r = _with_prop_xb(bf_itr_m, px_m.get("Z_tr"))
+                bf_iva_r = _with_prop_xb(bf_iva, px_m.get("Z_va"))
+                assert bf_itr_r is not None and bf_iva_r is not None
                 s0_i, s1_i = _fit_rmst_arm_pair_v34(
-                    bf_itr_m, A_tr[itr], t_tr_norm[itr], ev_tr[itr], None,
+                    bf_itr_r, A_tr[itr], t_tr_norm[itr], ev_tr[itr], None,
                     max_times=rmst_max_t, seed=seed + 401 + fold_k * 19 + int(m),
                     v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
                     v35_enhanced=v35_enhanced,
@@ -16921,14 +17017,14 @@ def _fit_outer_fold_universe(
                     use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                     use_r10_small_n_rmst=use_r10_small_n_rmst,
                 )
-                mu0_in[iva] = s0_i.predict_mu_and_pseudo(bf_iva)[0]
-                mu1_in[iva] = s1_i.predict_mu_and_pseudo(bf_iva)[0]
+                mu0_in[iva] = s0_i.predict_mu_and_pseudo(bf_iva_r)[0]
+                mu1_in[iva] = s1_i.predict_mu_and_pseudo(bf_iva_r)[0]
                 for arm_v, sm in ((0, s0_i), (1, s1_i)):
                     vm = (A_tr[iva] < 0.5) if arm_v == 0 else (A_tr[iva] >= 0.5)
                     if np.any(vm):
                         vi = iva[vm]
                         _, yrr_i, _ = sm.predict_mu_and_pseudo(
-                            bf_iva.slice_rows(np.where(vm)[0]), t_tr_norm[vi], ev_tr[vi]
+                            bf_iva_r.slice_rows(np.where(vm)[0]), t_tr_norm[vi], ev_tr[vi]
                         )
                         assert yrr_i is not None
                         Y_in_eff[vi] = yrr_i
@@ -16967,8 +17063,12 @@ def _fit_outer_fold_universe(
                         ia = np.where(in_folds == a_f)[0]
                         oth = np.where(in_folds != a_f)[0]
                         bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
-                        sm0, sm1 = _auxiliary_rmst_pair(bf_ia_s, ia, seed + 409 + fold_k * 19 + int(a_f))
-                        rmst_single[int(a_f)] = (sm0, sm1, oth, bf_oth_s)
+                        px_sg = prop_xb_single.get(int(a_f), {})
+                        bf_ia_r = _with_prop_xb(bf_ia_s, px_sg.get("Z_tr"))
+                        bf_oth_r = _with_prop_xb(bf_oth_s, px_sg.get("Z_va"))
+                        assert bf_ia_r is not None and bf_oth_r is not None
+                        sm0, sm1 = _auxiliary_rmst_pair(bf_ia_r, ia, seed + 409 + fold_k * 19 + int(a_f))
+                        rmst_single[int(a_f)] = (sm0, sm1, oth, bf_oth_r)
                     for j_f in uniq_in:
                         a_f, b_f = [int(u) for u in uniq_in if u != j_f]
                         idx_a = np.where(in_folds == a_f)[0]
@@ -17016,23 +17116,32 @@ def _fit_outer_fold_universe(
                             s_tr = idx_mj[loc_tr]
                             s_va = idx_mj[loc_va]
                             bf_st, bf_sv = _subpair(bf_mj_j, loc_tr, loc_va, idx_mj)
-                            sm0, sm1 = _auxiliary_rmst_pair(
-                                bf_st, s_tr, seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k
+                            px_sb = prop_xb_sub.get((int(j_f), int(s_k)), {})
+                            sb_ok = (
+                                px_sb
+                                and np.array_equal(px_sb.get("s_tr"), s_tr)
+                                and np.array_equal(px_sb.get("s_va"), s_va)
                             )
-                            mu0_mj[loc_va] = sm0.predict_mu_and_pseudo(bf_sv)[0]
-                            mu1_mj[loc_va] = sm1.predict_mu_and_pseudo(bf_sv)[0]
+                            bf_st_r = _with_prop_xb(bf_st, px_sb.get("Z_tr") if sb_ok else None)
+                            bf_sv_r = _with_prop_xb(bf_sv, px_sb.get("Z_va") if sb_ok else None)
+                            assert bf_st_r is not None and bf_sv_r is not None
+                            sm0, sm1 = _auxiliary_rmst_pair(
+                                bf_st_r, s_tr, seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k
+                            )
+                            mu0_mj[loc_va] = sm0.predict_mu_and_pseudo(bf_sv_r)[0]
+                            mu1_mj[loc_va] = sm1.predict_mu_and_pseudo(bf_sv_r)[0]
                             for arm_v, sm in ((0, sm0), (1, sm1)):
                                 vm = (A_tr[s_va] < 0.5) if arm_v == 0 else (A_tr[s_va] >= 0.5)
                                 if np.any(vm):
                                     vi = s_va[vm]
                                     _, yrr_p, _ = sm.predict_mu_and_pseudo(
-                                        bf_sv.slice_rows(np.where(vm)[0]), t_tr_norm[vi], ev_tr[vi]
+                                        bf_sv_r.slice_rows(np.where(vm)[0]), t_tr_norm[vi], ev_tr[vi]
                                     )
                                     assert yrr_p is not None
                                     ye_mj[loc_va[vm]] = yrr_p
                         mu_mj_by_fold[int(j_f)] = (idx_mj, mu0_mj, mu1_mj, ye_mj)
             s0_k, s1_k = _fit_rmst_arm_pair_v34(
-                bf_tr, A_tr, t_tr_norm, ev_tr, in_folds,
+                bf_tr_out, A_tr, t_tr_norm, ev_tr, in_folds,
                 max_times=rmst_max_t, seed=seed + 433 + fold_k * 19,
                 v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
                 v35_enhanced=v35_enhanced,
@@ -17077,10 +17186,10 @@ def _fit_outer_fold_universe(
             s1_k = _RMSTArmModel(edges_k, bin_locs_k, use_lgb=(mode == "full"), seed=seed + 433 + fold_k * 19).fit(
                 bf_tr.slice_rows(i1_all), t_tr_norm[i1_all], ev_tr[i1_all], in_folds[i1_all]
             )
-        mu0_va_s = s0_k.predict_mu_and_pseudo(bf_va)[0]
-        mu1_va_s = s1_k.predict_mu_and_pseudo(bf_va)[0]
-        mu0_q_s = s0_k.predict_mu_and_pseudo(bf_q)[0] if n_q > 0 else np.zeros(0, dtype=np.float64)
-        mu1_q_s = s1_k.predict_mu_and_pseudo(bf_q)[0] if n_q > 0 else np.zeros(0, dtype=np.float64)
+        mu0_va_s = s0_k.predict_mu_and_pseudo(bf_va_out)[0]
+        mu1_va_s = s1_k.predict_mu_and_pseudo(bf_va_out)[0]
+        mu0_q_s = s0_k.predict_mu_and_pseudo(bf_q_out)[0] if (n_q > 0 and bf_q_out is not None) else np.zeros(0, dtype=np.float64)
+        mu1_q_s = s1_k.predict_mu_and_pseudo(bf_q_out)[0] if (n_q > 0 and bf_q_out is not None) else np.zeros(0, dtype=np.float64)
         rmst_models_k = (s0_k, s1_k)
         arm0_rec: dict[str, Any] | None = None
         arm1_rec: dict[str, Any] | None = None
@@ -17226,12 +17335,17 @@ def _fit_outer_fold_universe(
             writes_m[iva] += 1
             bf_itr_m, bf_iva = _get_inner_bundles(int(m), itr, iva)
             bf_va_m_ext, _ = _get_inner_va_bundle(int(m), itr)
+            px_m = prop_xb_in.get(int(m), {})
+            bf_itr_mo = _with_prop_xb(bf_itr_m, px_m.get("Z_tr"))
+            bf_iva_mo = _with_prop_xb(bf_iva, px_m.get("Z_va"))
+            bf_va_ext_mo = _with_prop_xb(bf_va_m_ext, px_m.get("Z_q")) if bf_va_m_ext is not None else None
+            assert bf_itr_mo is not None and bf_iva_mo is not None
             if v33_deep:
                 cv_itr = in_folds[itr] if (mode == "full" and len(uniq_in) >= 3) else None
                 r0_m, r1_m = _fit_arm_pair_v33(
-                    itr, bf_iva, bf_va_m_ext, cv_override=cv_itr, is_ref=False,
+                    itr, bf_iva_mo, bf_va_ext_mo, cv_override=cv_itr, is_ref=False,
                     run_seed=seed + 401 + fold_k * 19 + int(m), lbl=f"fold{fold_k}_in{int(m)}",
-                    bf_sub=bf_itr_m, sent_eval=_slice_sent(iva), phrase_eval_idx=iva,
+                    bf_sub=bf_itr_mo, sent_eval=_slice_sent(iva), phrase_eval_idx=iva,
                 )
             else:
                 loc_itr0 = np.where(A_tr[itr] < 0.5)[0]
@@ -17392,10 +17506,14 @@ def _fit_outer_fold_universe(
                     ia = np.where(in_folds == a_f)[0]
                     oth = np.where(in_folds != a_f)[0]
                     bf_ia_s, bf_oth_s = _get_single_bundles(int(a_f), ia, oth)
+                    px_sg = prop_xb_single.get(int(a_f), {})
+                    bf_ia_so = _with_prop_xb(bf_ia_s, px_sg.get("Z_tr"))
+                    bf_oth_so = _with_prop_xb(bf_oth_s, px_sg.get("Z_va"))
+                    assert bf_ia_so is not None and bf_oth_so is not None
                     r0_s, r1_s = _fit_arm_pair_v33(
-                        ia, bf_oth_s, None, cv_override=None, is_ref=False,
+                        ia, bf_oth_so, None, cv_override=None, is_ref=False,
                         run_seed=seed + 409 + fold_k * 19 + int(a_f), lbl=f"fold{fold_k}_s{int(a_f)}",
-                        bf_sub=bf_ia_s, sent_eval=_slice_sent(oth), phrase_eval_idx=oth,
+                        bf_sub=bf_ia_so, sent_eval=_slice_sent(oth), phrase_eval_idx=oth,
                     )
                     m0_s_map = {nm: r0_s[nm][0] for nm in r0_s}
                     m1_s_map = {nm: r1_s[nm][0] for nm in r1_s}
@@ -17482,11 +17600,20 @@ def _fit_outer_fold_universe(
                             loc_va = np.where(sf == s_k)[0]
                             s_tr = idx_mj[loc_tr]
                             bf_st, bf_sv = _subpair(bf_mj_j, loc_tr, loc_va, idx_mj)
+                            px_sb = prop_xb_sub.get((int(j_f), int(s_k)), {})
+                            sb_ok = (
+                                px_sb
+                                and np.array_equal(px_sb.get("s_tr"), s_tr)
+                                and np.array_equal(px_sb.get("s_va"), idx_mj[loc_va])
+                            )
+                            bf_st_o = _with_prop_xb(bf_st, px_sb.get("Z_tr") if sb_ok else None)
+                            bf_sv_o = _with_prop_xb(bf_sv, px_sb.get("Z_va") if sb_ok else None)
+                            assert bf_st_o is not None and bf_sv_o is not None
                             r0_s, r1_s = _fit_arm_pair_v33(
-                                s_tr, bf_sv, None, cv_override=None, is_ref=False,
+                                s_tr, bf_sv_o, None, cv_override=None, is_ref=False,
                                 run_seed=seed + 421 + fold_k * 19 + int(j_f) * 3 + s_k,
                                 lbl=f"fold{fold_k}_sub{int(j_f)}_{s_k}",
-                                bf_sub=bf_st, sent_eval=_slice_sent(idx_mj[loc_va]),
+                                bf_sub=bf_st_o, sent_eval=_slice_sent(idx_mj[loc_va]),
                                 phrase_eval_idx=idx_mj[loc_va],
                             )
                             for nm in r0_s:
@@ -17570,10 +17697,10 @@ def _fit_outer_fold_universe(
                 M0_in, M1_in, A_tr, Y_tr_s, w0_obs=w0_ref_obs, w1_obs=w1_ref_obs
             )
             r0_f, r1_f = _fit_arm_pair_v33(
-                np.arange(n_tr, dtype=np.int64), bf_va, bf_q_use,
+                np.arange(n_tr, dtype=np.int64), bf_va_out, bf_q_out,
                 cv_override=in_folds if mode == "full" else None,
                 is_ref=True, run_seed=seed + 433 + fold_k * 19, lbl=f"fold{fold_k}_refit",
-                sent_eval=sent_va, sent_q_eval=sent_q_use, phrase_eval_idx=None,
+                bf_sub=bf_tr_out, sent_eval=sent_va, sent_q_eval=sent_q_use, phrase_eval_idx=None,
                 rec0=arm0_rec, rec1=arm1_rec, rec_pool=pool_rec, scale_out=arm_scale_rec,
             )
             if mil_sl_active and mil_va_p is not None and mil_q_p is not None:
@@ -19191,6 +19318,7 @@ def _fit_outer_fold_universe(
             y_scale_k=float(y_scale_k),
             eta_clip_k=float(eta_clip_k),
             prop_stack=prop_stack_k,
+            prop_xmodal_spec=prop_xb_ref.get("spec"),
             arm0_stack=arm0_stack_k,
             arm1_stack=arm1_stack_k,
             arm0_pool_models=arm0_pool_k,
@@ -19259,6 +19387,7 @@ def _fit_outer_fold_universe(
         arm_cal_diag=arm_cal_diag_k,
         cate_bag_var_va=cate_bag_var_va_k,
         fitted_fold_state=fitted_fold_state_k,
+        prop_xb_va=prop_xb_ref.get("Z_va"),
     )
 
 
@@ -22009,11 +22138,21 @@ class _OutsideInCausalPipelineBase:
             if is_rmst:
                 assert fk.rmst_models is not None and t_norm_ctx is not None and ev_ctx is not None
                 s0_k, s1_k = fk.rmst_models
+                bf_va_rmst = (
+                    _attach_single_mil_block(
+                        bf_va,
+                        fk.prop_xb_va,
+                        [f"r10_pxb__{j:02d}" for j in range(fk.prop_xb_va.shape[1])],
+                        block_name="r10_prop_xmodal",
+                    )
+                    if (fk.prop_xb_va is not None and fk.prop_xb_va.shape[1] > 0)
+                    else bf_va
+                )
                 for arm_v, sm in ((0, s0_k), (1, s1_k)):
                     vm = (A[va] < 0.5) if arm_v == 0 else (A[va] >= 0.5)
                     if np.any(vm):
                         vi = va[vm]
-                        bf_va_arm = bf_va.slice_rows(np.where(vm)[0])
+                        bf_va_arm = bf_va_rmst.slice_rows(np.where(vm)[0])
                         _, yrr_va, fl_r = sm.predict_mu_and_pseudo(
                             bf_va_arm, t_norm_ctx[vi], ev_ctx[vi]
                         )

@@ -777,3 +777,156 @@ def test_t1b_end_to_end_steep_binary_numeric_threshold_and_logit_dina() -> None:
         assert float(np.max(np.abs(q_o + q_a))) < 1e-6, f"{k_d} query A-swap asymmetry: {np.max(np.abs(q_o + q_a))}"
         assert float(np.max(np.abs(v_o + v_y))) < 1e-6, f"{k_d} Y-flip asymmetry: {np.max(np.abs(v_o + v_y))}"
         assert float(np.max(np.abs(q_o + q_y))) < 1e-6, f"{k_d} query Y-flip asymmetry: {np.max(np.abs(q_o + q_y))}"
+
+
+def test_r10_sweep2_si_compositional_sink_rbf_and_xmodal_sp_tanh(tmp_path: Path) -> None:
+    """Verify Sweep 2 A1b (compositional SI, natural-log tiny scale, constant sink, 1D RBF) & A1a (sp_tanh + split TS)."""
+    from oci.swarm_pipeline.neural_numeric import _parse_trailing_unit
+    from oci.swarm_pipeline.fitted_predict import CrossModalBilinearSpec, EvalBlockBundle
+    from oci.swarm_pipeline.persistence import _ArrayStoreWriter, _dec_num_km, _dec_xmodal, _enc_num_km, _enc_xmodal
+
+    # 1. Compositional SI physical unit canonicalization (including fixed [:24] mEq/L, mmol/L, umol/L, mmHg + unseen SI)
+    cases = [
+        (" 1000 umol/L", "molar_conc", 1.0, 1e-3),
+        (" 1 mmol/L", "molar_conc", 1.0, 1.0),
+        (" 1000 nmol/L", "molar_conc", 1e-3, 1e-6),
+        (" 1000 pmol/L", "molar_conc", 1e-6, 1e-9),
+        (" 1000 pg/mL", "mass_conc", 1e-7, 1e-10),
+        (" 1 ng/mL", "mass_conc", 1e-7, 1e-7),
+        (" 1 ug/L", "mass_conc", 1e-7, 1e-7),
+        (" 1000 fg/mL", "mass_conc", 1e-10, 1e-13),
+        (" 1 mIU/mL", "activity_per_vol", 1.0, 1.0),
+        (" 1 ukat/L", "activity_per_vol", 60.0, 60.0),
+        (" 140 mEq/L", "equiv_conc", 140.0, 1.0),
+        (" 120 mmHg", "pressure", 120.0, 1.0),
+        (" 13.3322368421 kPa", "pressure", 100.0, 1000.0 / 133.32236842105263),
+        (" 1000 fL", "volume", 1e-9, 1e-12),
+    ]
+    for s_raw, exp_fam, _exp_prod, exp_mult in cases:
+        num_str, tail_start = s_raw.strip().split(" ", 1)
+        tail = " " + tail_start
+        end_p, fam, mult, _canon = _parse_trailing_unit(tail, 0, extended_units=True)
+        assert end_p > 0 and fam == exp_fam, f"Unit parse mismatch for {s_raw!r}: got ({fam}, {mult})"
+        assert abs(mult - exp_mult) / max(abs(exp_mult), 1e-30) < 1e-9, f"Mult mismatch for {s_raw!r}: {mult} vs {exp_mult}"
+        assert abs(float(num_str) * mult - _exp_prod) / max(abs(_exp_prod), 1e-30) < 1e-6
+
+    # 2. Tiny positive SI scale (1e-11..1e-8) + tr-only constant sink + 1D RBF + FittedNumKMSpec persistence parity
+    rng = np.random.default_rng(1099)
+    n_ctx, n_q = 160, 16
+    n_tot = n_ctx + n_q
+    d_emb = 64
+    cone = rng.normal(size=d_emb); cone /= float(np.linalg.norm(cone))
+    dirs = _rand_orthogonal(rng, d_emb)
+    # 2 clinical paraphrases (anchors 0,1) + 1 constant calibration sink (anchor 2) on ctx; unseen query templates (3,4)
+    e0 = 0.85 * cone + 0.48 * dirs[0] + 0.20 * dirs[1]; e0 /= float(np.linalg.norm(e0))
+    e1 = 0.85 * cone + 0.44 * dirs[0] - 0.24 * dirs[1]; e1 /= float(np.linalg.norm(e1))
+    e_sink = 0.85 * cone + 0.50 * dirs[2]; e_sink /= float(np.linalg.norm(e_sink))
+    e_q_clin = 0.85 * cone + 0.47 * dirs[0] + 0.19 * dirs[1]; e_q_clin /= float(np.linalg.norm(e_q_clin))
+    e_q_sink = 0.85 * cone + 0.49 * dirs[2] + 0.10 * dirs[3]; e_q_sink /= float(np.linalg.norm(e_q_sink))
+    # Add 3 other dummy unit anchors so anisotropy centering triggers (n_pool >= 6)
+    e_aux = []
+    for k in range(3):
+        v = 0.85 * cone + 0.50 * dirs[4 + k]; v /= float(np.linalg.norm(v))
+        e_aux.append(v)
+
+    ctx_anchors = (
+        ("trace peptide assay [MASK]", 0, "mass"),
+        ("venous peptide tally [MASK]", 0, "mass"),
+        ("calibration check vial [MASK]", 0, "mass"),
+        ("aux pressure [MASK]", 0, "pressure"),
+        ("aux length [MASK]", 0, "length"),
+        ("aux vol [MASK]", 0, "volume"),
+    )
+    ctx_embs = np.ascontiguousarray(np.stack([e0, e1, e_sink, *e_aux], axis=0), dtype=np.float64)
+    q_anchors = (
+        ("unseen peptide measure [MASK]", 0, "mass"),
+        ("unseen calibration tube [MASK]", 0, "mass"),
+    )
+    q_embs = np.ascontiguousarray(np.stack([e_q_clin, e_q_sink], axis=0), dtype=np.float64)
+
+    p_c, a_c, v_c, d_c, s_c = [], [], [], [], []
+    for p in range(n_ctx):
+        v1 = float(np.exp(rng.uniform(-25.0, -19.0)))  # ~1e-11..5e-9 g (tiny SI!)
+        v2 = float(v1 * np.exp(rng.normal(0.0, 1.2)))
+        p_c.extend([p, p, p, p, p, p])
+        a_c.extend([0, 1, 2, 3, 4, 5])
+        v_c.extend([v1, v2, 8.5e-9, float(rng.normal(120, 10)), float(rng.normal(3.0, 0.5)), float(rng.normal(50, 8))])
+        d_c.extend([-20.0, -5.0, -12.0, -10.0, -8.0, -6.0])
+        s_c.extend([0.2, 0.8, 0.5, 0.5, 0.5, 0.5])
+
+    p_q, a_q, v_q, d_q, s_q = [], [], [], [], []
+    for p in range(n_q):
+        v1 = float(np.exp(rng.uniform(-25.0, -19.0)))
+        v2 = float(v1 * np.exp(rng.normal(0.0, 1.2)))
+        p_q.extend([p, p, p])
+        a_q.extend([0, 0, 1])
+        v_q.extend([v1, v2, 9.0e-9])
+        d_q.extend([-20.0, -5.0, -12.0])
+        s_q.extend([0.2, 0.8, 0.5])
+
+    ctx_m = EncodedMentionSet(ctx_anchors, ctx_embs, np.asarray(p_c, dtype=np.int64), np.asarray(a_c, dtype=np.int64),
+                              np.asarray(v_c, dtype=np.float64), np.asarray(d_c, dtype=np.float64), np.asarray(s_c, dtype=np.float64),
+                              n_ctx, d_emb, len(ctx_anchors))
+    q_m = EncodedMentionSet(q_anchors, q_embs, np.asarray(p_q, dtype=np.int64), np.asarray(a_q, dtype=np.int64),
+                            np.asarray(v_q, dtype=np.float64), np.asarray(d_q, dtype=np.float64), np.asarray(s_q, dtype=np.float64),
+                            n_q, d_emb, len(q_anchors))
+    tr_idx = np.arange(0, 120, dtype=np.int64)
+    va_idx = np.arange(120, n_ctx, dtype=np.int64)
+    res = fit_transform_fold_num_km(
+        ctx_m, q_m, tr_idx, va_idx, use_paraphrase_numkm=True, use_r10_scale_aware_numkm=True, return_model=True
+    )
+    assert res.n_clusters_kept == 4, f"Expected 1 merged mass cluster + 3 aux (constant sink discarded!), got {res.n_clusters_kept}"
+    assert any("__abs_log_ratio" in nm for nm in res.val_names), f"Missing abs_log_ratio: {res.val_names}"
+    assert any("__rbf_" in nm for nm in res.val_names), f"Missing 1D RBF basis: {res.val_names}"
+    assert res.fitted_model is not None
+    # Persistence round-trip & exact 0.0 parity with eager Z_q + exact 0.0 query-batch independence!
+    aw = _ArrayStoreWriter()
+    enc_nk = _enc_num_km(res.fitted_model, aw)
+    dec_nk = _dec_num_km(enc_nk, aw.arrays)
+    assert dec_nk is not None
+    Zq_rt, nms_rt, cq_rt, _ = dec_nk.transform(q_m, n_q)
+    assert nms_rt == res.val_names
+    assert float(np.max(np.abs(Zq_rt - res.Z_q))) == 0.0
+    assert cq_rt.shape == res.cad_q.shape and (cq_rt.size == 0 or float(np.max(np.abs(cq_rt - res.cad_q))) == 0.0)
+    Zq_1, _, _, _ = dec_nk.transform(q_m.subset_patients(np.array([0], dtype=np.int64)), 1)
+    assert float(np.max(np.abs(Zq_1 - res.Z_q[:1]))) == 0.0
+
+    # 3. A1a sp_tanh on split ts_labs x enc with exact col_perm, A-swap, and persistence round-trip parity!
+    n_tr2, n_va2 = 420, 120
+    n2 = n_tr2 + n_va2
+    X_labs = rng.standard_t(df=4, size=(n2, 18))  # heavy-tailed labs -> tanh beats raw linear!
+    X_enc = rng.poisson(0.8, size=(n2, 12)).astype(np.float64)
+    sig_th = np.tanh(X_labs[:, 7]) * np.tanh((X_enc[:, 4] - float(np.mean(X_enc[:, 4]))) / max(float(np.std(X_enc[:, 4])), 1e-6))
+    A2 = (rng.uniform(size=n2) < expit(2.8 * sig_th)).astype(np.float64)
+    t2 = A2[:n_tr2] - float(np.mean(A2[:n_tr2]))
+    p_tr2 = [("ts_labs", X_labs[:n_tr2]), ("enc", X_enc[:n_tr2])]
+    p_va2 = [("ts_labs", X_labs[n_tr2:]), ("enc", X_enc[n_tr2:])]
+    Z_t2, [Z_v2], _, _, d2 = fit_crossfit_xmodal_bilinear_features(p_tr2, [p_va2], [t2])
+    assert d2["n_passed"] >= 1 and d2["n_sp_pass"] >= 1, f"Expected sp/sp_tanh hit on ts_labs x enc: {d2}"
+    assert abs(float(np.corrcoef(Z_v2[:, 0], sig_th[n_tr2:])[0, 1])) >= 0.75
+    # Exact col_perm & target sign-flip invariance
+    pl, pe = rng.permutation(18), rng.permutation(12)
+    Z_t2p, [Z_v2p], _, _, _ = fit_crossfit_xmodal_bilinear_features(
+        [("ts_labs", X_labs[:n_tr2][:, pl]), ("enc", X_enc[:n_tr2][:, pe])],
+        [[("ts_labs", X_labs[n_tr2:][:, pl]), ("enc", X_enc[n_tr2:][:, pe])]],
+        [-t2],
+    )
+    assert float(np.max(np.abs(Z_t2p - Z_t2))) < 1e-10
+    assert float(np.max(np.abs(Z_v2p - Z_v2))) < 1e-10
+    # CrossModalBilinearSpec prefix-split + sp_tanh persistence round-trip!
+    pool_map = {"ts_labs": ["longitudinal_ts::ts__labs__"], "enc": ["encounter"]}
+    xm_spec = CrossModalBilinearSpec.from_model(d2["model"], pool_map)
+    aw2 = _ArrayStoreWriter()
+    xm_dec = _dec_xmodal(_enc_xmodal(xm_spec, aw2), aw2.arrays)
+    assert xm_dec is not None
+    bf_ev2 = EvalBlockBundle(
+        blocks={"longitudinal_ts": np.hstack([X_labs[n_tr2:], rng.normal(size=(n_va2, 4))]), "encounter": X_enc[n_tr2:]},
+        feature_names={
+            "longitudinal_ts": [f"ts__labs__l{j}__last" for j in range(18)] + [f"ts__vitals__v{j}__last" for j in range(4)],
+            "encounter": [f"enc__{j}" for j in range(12)],
+        },
+        block_order=("longitudinal_ts", "encounter"),
+    )
+    Z_v2_rt, _ = xm_dec.transform_bundle(bf_ev2)
+    assert float(np.max(np.abs(Z_v2_rt - Z_v2))) == 0.0
+

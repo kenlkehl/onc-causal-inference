@@ -467,7 +467,7 @@ def _enc_xmodal(xm: CrossModalBilinearSpec | None, aw: _ArrayStoreWriter) -> dic
             _, nm_a, nm_b, sp0, wsp0, aa0, ab0, wh0, sd0, sp1, wsp1, aa1, ab1, wh1, sd1, sgn = sp
             enc_hits.append(
                 {
-                    "vtag": "sp",
+                    "vtag": vtag,
                     "nm_a": str(nm_a),
                     "nm_b": str(nm_b),
                     "sp0": [[int(ii), int(jj)] for ii, jj in sp0],
@@ -594,7 +594,7 @@ def _dec_xmodal(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> 
         else:
             hit_specs.append(
                 (
-                    "sp",
+                    vtag,
                     str(h["nm_a"]),
                     str(h["nm_b"]),
                     [(int(ii), int(jj)) for ii, jj in h["sp0"]],
@@ -1633,8 +1633,17 @@ def _enc_num_km(nk: FittedNumKMSpec | None, aw: _ArrayStoreWriter) -> dict[str, 
         "val_scaler": _enc_fold_scaler(nk.val_scaler, aw),
         "cad_scaler": _enc_fold_scaler(nk.cad_scaler, aw),
         "r10_scale_aware": bool(nk.r10_scale_aware),
+        "is_pos_scale": [bool(x) for x in nk.is_pos_scale],
+        "is_const_sink": [bool(x) for x in nk.is_const_sink],
+        "proto_embs": aw.put(nk.proto_embs),
+        "proto_cluster_ids": aw.put(nk.proto_cluster_ids),
         "coarse_ecdf_specs": [[int(j), aw.put(u), aw.put(c)] for j, u, c in nk.coarse_ecdf_specs],
         "coarse_ec_scaler": _enc_fold_scaler(nk.coarse_ec_scaler, aw),
+        "coarse_rbf_specs": [
+            [int(j), aw.put(u), aw.put(c), [float(x) for x in ks], [float(x) for x in bws]]
+            for j, u, c, ks, bws in nk.coarse_rbf_specs
+        ],
+        "coarse_rbf_scaler": _enc_fold_scaler(nk.coarse_rbf_scaler, aw),
         "fine_embs": aw.put(nk.fine_embs),
         "fine_unit_families": list(nk.fine_unit_families),
         "fine_slog_meds": aw.put(nk.fine_slog_meds),
@@ -1680,11 +1689,20 @@ def _dec_num_km(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> 
         val_scaler=_dec_fold_scaler(d["val_scaler"], arrs),  # type: ignore[arg-type]
         cad_scaler=_dec_fold_scaler(d["cad_scaler"], arrs),  # type: ignore[arg-type]
         r10_scale_aware=bool(d["r10_scale_aware"]),
+        is_pos_scale=[bool(x) for x in d.get("is_pos_scale", [])],
+        is_const_sink=[bool(x) for x in d.get("is_const_sink", [])],
+        proto_embs=_get_arr(arrs, d.get("proto_embs")),
+        proto_cluster_ids=_get_arr(arrs, d.get("proto_cluster_ids")),
         coarse_ecdf_specs=[
             (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck))  # type: ignore[misc]
             for j, uk, ck in d.get("coarse_ecdf_specs", [])
         ],
         coarse_ec_scaler=_dec_fold_scaler(d.get("coarse_ec_scaler"), arrs),
+        coarse_rbf_specs=[
+            (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck), [float(x) for x in ks], [float(x) for x in bws])  # type: ignore[misc]
+            for j, uk, ck, ks, bws in d.get("coarse_rbf_specs", [])
+        ],
+        coarse_rbf_scaler=_dec_fold_scaler(d.get("coarse_rbf_scaler"), arrs),
         fine_embs=_get_arr(arrs, d.get("fine_embs")),
         fine_unit_families=[str(s) for s in d.get("fine_unit_families", [])],
         fine_slog_meds=_get_arr(arrs, d.get("fine_slog_meds")),
@@ -1831,6 +1849,7 @@ def _enc_fold(fold: FittedFoldState, aw: _ArrayStoreWriter, lw: _LGBStoreWriter)
         "y_scale_k": float(fold.y_scale_k),
         "eta_clip_k": float(fold.eta_clip_k),
         "prop_stack": _enc_stack(fold.prop_stack, aw, lw),
+        "prop_xmodal_spec": _enc_xmodal(fold.prop_xmodal_spec, aw),
         "arm0_stack": _enc_stack(fold.arm0_stack, aw, lw),
         "arm1_stack": _enc_stack(fold.arm1_stack, aw, lw),
         "arm0_pool_models": {nm: _enc_predictor(m, aw, lw) for nm, m in fold.arm0_pool_models.items()},
@@ -1879,6 +1898,7 @@ def _dec_fold(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: Mappin
         y_scale_k=float(d["y_scale_k"]),
         eta_clip_k=float(d["eta_clip_k"]),
         prop_stack=_dec_stack(d.get("prop_stack"), arrs, lgbs),
+        prop_xmodal_spec=_dec_xmodal(d.get("prop_xmodal_spec"), arrs),
         arm0_stack=_dec_stack(d.get("arm0_stack"), arrs, lgbs),
         arm1_stack=_dec_stack(d.get("arm1_stack"), arrs, lgbs),
         arm0_pool_models={str(nm): _dec_predictor(md, arrs, lgbs) for nm, md in d.get("arm0_pool_models", {}).items()},
