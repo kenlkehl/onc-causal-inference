@@ -1670,8 +1670,24 @@ def test_anti_cheating_blocks_all_r10_law_ids_symbols_metadata_and_preserves_pri
         "cate_structure",
     ):
         assert sym in FORBIDDEN_IDENTIFIERS
-    for s in ("adv_r10_dev", "adv_r10_sealed", "apply_r10_numeric_control", "R10Law", "numeric_control_family", "cate_structure"):
+    for s in ("adv_r10_dev", "adv_r10_sealed", "apply_r10_numeric_control", "R10Law", "numeric_control_family", "cate_structure", "_LAWS_BY_ID"):
         assert s in FORBIDDEN_EXACT_STRINGS
+
+    # 2b. Verify 100% of top-level private functions & constants in adversarial_healthcare_r10_dgps.py are blocked!
+    gen_tree = ast.parse(Path(dg.__file__).read_text(encoding="utf-8"))
+    for node in gen_tree.body:
+        names_n: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names_n.append(node.name)
+        elif isinstance(node, ast.Assign):
+            names_n.extend(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names_n.append(node.target.id)
+        for nm in names_n:
+            if nm in ("__all__", "SplitType"):
+                continue
+            assert nm in FORBIDDEN_IDENTIFIERS or nm.startswith(("R10_DEV_", "R10_SEALED_")), f"Unblocked identifier {nm}"
+            assert nm in FORBIDDEN_EXACT_STRINGS or any(b in nm for b in FORBIDDEN_STRING_SUBSTRINGS), f"Unblocked string {nm}"
 
     # 3. Negative fixtures: block ALL 60 R10 law IDs + case variants + imports + metadata keys!
     for law in ALL_LAWS:
