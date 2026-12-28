@@ -4505,6 +4505,304 @@ def _fit_wide_view_balanced_gibbs(
     return w_out
 
 
+_R10_CATE_TREE_EXPERTS: frozenset[str] = frozenset(
+    {"et_r", "lgb_r", "lgb_d5_r", "causal_forest", "dina_gbdt_bin"}
+)
+_R10_CATE_PLUG_EXPERTS: frozenset[str] = frozenset({"t_plug_stack"})
+
+
+def _fit_r10_3family_cate_stack(
+    P_exp: np.ndarray,
+    C_exp: np.ndarray,
+    rc: np.ndarray,
+    wp: np.ndarray,
+    active_names: Sequence[str],
+    *,
+    shrunk_proper: bool = True,
+) -> np.ndarray:
+    """Round 10 T3a: 2-Family Smooth-vs-Tree Zero-Null-Anchor Leung-Barron Gibbs CATE Stack.
+
+    Eliminates BOTH Red-Bus/Blue-Bus tree/smooth family dilution AND inner-fold ``null_anchor``
+    amplitude double-shrinkage (since full-n outer-OOF ``alpha_grid`` handles ``[0, 1]`` shrinkage):
+      1. Partitions surviving experts (``num > 0.10 * den``) into disjoint ``smooth`` and
+         ``tree`` families.
+      2. Within each non-empty family, scores experts on damped proper R-loss ``l_sc`` (using
+         ``b_dep = 2*b_o / (1 + b_o^2)`` strictly for scoring so over-dispersed noisy experts are
+         downweighted without shrinking calibrated consensus into ``null_anchor``!) and forms ONE
+         unit-sum family consensus via Leung-Barron Gibbs at ``T_in = 4 / n``.
+      3. Compares the <=2 full-amplitude family consensuses ``(p_smooth, p_tree)`` on proper
+         orthogonal R-loss via Leung-Barron Gibbs at ``T_fam = 2 / n`` (crisp 2-family selection
+         with O(1/n) stability and zero 1-DOF OLS overfitting!).
+    Exact degree-0 signed scale invariant under ``Y -> cY + d, c != 0`` and exact
+    ``A <-> 1 - A`` swap invariant.
+    """
+    n_exp = int(P_exp.shape[1])
+    w_out = np.zeros(n_exp + 1, dtype=np.float64)
+    if n_exp == 0 or len(rc) < 4:
+        w_out[0] = 1.0
+        return w_out
+    wp_sum = float(np.sum(wp))
+    if (not math.isfinite(wp_sum)) or wp_sum <= 0.0:
+        w_out[0] = 1.0
+        return w_out
+    l0_raw = float(np.sum(wp * (rc * rc))) / wp_sum
+    if (not math.isfinite(l0_raw)) or l0_raw <= 0.0:
+        w_out[0] = 1.0
+        return w_out
+
+    s_rc = math.sqrt(l0_raw)
+    rc_s = rc / s_rc
+    P_s = P_exp / s_rc
+    C_s = C_exp / s_rc
+    l0 = 1.0
+
+    num = (wp * rc_s) @ P_s
+    den = wp @ (P_s * P_s)
+    l_raw = l0 - (2.0 * num - den) / wp_sum
+    valid = (
+        np.isfinite(num)
+        & np.isfinite(den)
+        & np.isfinite(l_raw)
+        & (den > 1e-18 * wp_sum)
+        & (np.std(C_s, axis=0) > 1e-8)
+    )
+    surv = np.flatnonzero(valid & (num > 0.10 * den + 1e-12 * wp_sum))
+    if surv.size == 0:
+        w_out[0] = 1.0
+        return w_out
+
+    fam_buckets: dict[str, list[int]] = {"smooth": [], "tree": []}
+    for j_raw in surv:
+        j = int(j_raw)
+        nm = str(active_names[j])
+        if nm in _R10_CATE_TREE_EXPERTS:
+            fam_buckets["tree"].append(j)
+        else:
+            fam_buckets["smooth"].append(j)
+
+    n_rows = float(max(len(rc_s), 1))
+    t_in = max(4.0 / n_rows, 1e-12)
+    t_fam = max(2.0 / n_rows, 1e-12)
+
+    fam_indices: list[np.ndarray] = []
+    fam_weights: list[np.ndarray] = []
+    fam_vecs: list[np.ndarray] = []
+    for fam_key in ("smooth", "tree"):
+        idx_l = fam_buckets[fam_key]
+        if not idx_l:
+            continue
+        idx_arr = np.asarray(idx_l, dtype=np.int64)
+        if shrunk_proper:
+            b_o = np.clip(num[idx_arr] / np.maximum(den[idx_arr], 1e-18 * wp_sum), 0.0, 1.0)
+            b_dep = (2.0 * b_o) / (1.0 + b_o * b_o)
+            l_sc = l0 - (2.0 * b_dep * num[idx_arr] - (b_dep * b_dep) * den[idx_arr]) / wp_sum
+        else:
+            l_sc = l_raw[idx_arr]
+        dl_f = l_sc - float(np.min(l_sc))
+        gw_f = np.exp(-np.clip(dl_f / t_in, 0.0, 50.0))
+        gw_f /= max(float(np.sum(gw_f)), 1e-12)
+        # Keep full unit-sum amplitude inside each family (zero inner-fold null_anchor double-shrinkage!)
+        pf = P_s[:, idx_arr] @ gw_f
+        fam_indices.append(idx_arr)
+        fam_weights.append(gw_f)
+        fam_vecs.append(pf)
+
+    if not fam_vecs:
+        w_out[0] = 1.0
+        return w_out
+
+    if len(fam_vecs) == 1:
+        w_g = np.array([1.0], dtype=np.float64)
+    else:
+        P_fam = np.column_stack(fam_vecs)
+        num_g = (wp * rc_s) @ P_fam
+        den_g = wp @ (P_fam * P_fam)
+        l_g = l0 - (2.0 * num_g - den_g) / wp_sum
+        dl_g = l_g - float(np.min(l_g))
+        w_g = np.exp(-np.clip(dl_g / t_fam, 0.0, 50.0))
+        w_g /= max(float(np.sum(w_g)), 1e-12)
+
+    for g_i, (idx_arr, wf) in enumerate(zip(fam_indices, fam_weights, strict=True)):
+        w_out[idx_arr + 1] = float(w_g[g_i]) * wf
+
+    w_out[0] = 0.0
+    w_sum_f = float(np.sum(w_out[1:]))
+    if (not math.isfinite(w_sum_f)) or w_sum_f <= 1e-12:
+        w_out[:] = 0.0
+        w_out[0] = 1.0
+        return w_out
+    w_out[1:] /= w_sum_f
+    return w_out
+
+
+def _eb_bagged_cate_scale_oof(
+    d_oof: np.ndarray,
+    W_orth: np.ndarray,
+    R0_orth: np.ndarray,
+    *,
+    cate_bag_var_oof: np.ndarray | None = None,
+    gamma_max: float = 1.60,
+    c_up: float = 2.0,
+    max_amb_frac: float = 0.40,
+) -> tuple[float, float, float]:
+    """Round 10 T3a: Full-n outer-OOF Krogh-Vedelsby Bagged Unit-Prior James-Stein EB scale.
+
+    Invoked strictly POST-GATE when ``alpha_star == 1.0`` on continuous outcomes (zero impact on
+    NullFPR when ``alpha_star == 0.0``!). Uses all n untouched outer-OOF rows + strictly
+    ``itr_m``-isolated Krogh-Vedelsby bagging variance ``V_bag`` to invert K-fold bagging &
+    convex-ensemble amplitude attenuation:
+        den_bag = max(sum(W^2 * d^2) - min(sum(W^2 * V_bag), max_amb_frac * den_1), (1 - max_amb_frac) * den_1)
+        gamma_bag = sum(W * R0 * d) / den_bag
+        gamma_deploy = clip(1.0 + (gamma_bag - 1)_+ * t_up^2 / (t_up^2 + c_up), 1.0, gamma_max)
+    Exact degree-0 signed scale invariant under ``Y -> cY + d, c != 0``, exact ``A <-> 1 - A``
+    swap invariant, and exact 0.0 query-batch independent (context-only scalar).
+    """
+    d_arr = np.asarray(d_oof, dtype=np.float64).reshape(-1)
+    n_obs = int(d_arr.size)
+    if n_obs < 12 or not np.all(np.isfinite(d_arr)):
+        return 1.0, 1.0, 0.0
+    d_c = d_arr - float(np.mean(d_arr))
+    sd_d = float(np.std(d_c))
+    if (not math.isfinite(sd_d)) or sd_d <= 1e-12:
+        return 1.0, 1.0, 0.0
+    w_arr = np.asarray(W_orth, dtype=np.float64).reshape(-1)
+    r0_arr = np.asarray(R0_orth, dtype=np.float64).reshape(-1)
+    if not (np.all(np.isfinite(w_arr)) and np.all(np.isfinite(r0_arr))):
+        return 1.0, 1.0, 0.0
+
+    r0_spread = max(_robust_spread(r0_arr), float(np.std(r0_arr)))
+    max_sd = 2.5 * r0_spread if (math.isfinite(r0_spread) and r0_spread > 0.0) else 0.0
+    sd_cap = max_sd / max(sd_d, 1e-12) if max_sd > 0.0 else 1.0
+
+    u = w_arr * d_c
+    w2 = w_arr * w_arr
+    den_1 = float(np.sum(u * u))
+    if (not math.isfinite(den_1)) or den_1 <= 1e-18:
+        return 1.0, 1.0, 0.0
+    num = float(np.sum(r0_arr * u))
+    if (not math.isfinite(num)) or num <= 0.0:
+        return 1.0, 1.0, 0.0
+
+    v_bag_eff = np.zeros(n_obs, dtype=np.float64)
+    amb_sum = 0.0
+    if (
+        cate_bag_var_oof is not None
+        and len(cate_bag_var_oof) == n_obs
+        and np.all(np.isfinite(cate_bag_var_oof))
+    ):
+        v_raw = np.maximum(np.asarray(cate_bag_var_oof, dtype=np.float64).reshape(-1), 0.0)
+        amb_raw = float(np.sum(w2 * v_raw))
+        if math.isfinite(amb_raw) and amb_raw > 0.0:
+            cap_amb = float(max_amb_frac) * den_1
+            if amb_raw > cap_amb:
+                v_bag_eff = v_raw * (cap_amb / amb_raw)
+                amb_sum = cap_amb
+            else:
+                v_bag_eff = v_raw
+                amb_sum = amb_raw
+
+    den_bag = max(den_1 - amb_sum, (1.0 - float(max_amb_frac)) * den_1)
+    gamma_bag = num / den_bag
+    if (not math.isfinite(gamma_bag)) or gamma_bag <= 1.0:
+        return 1.0, float(gamma_bag) if math.isfinite(gamma_bag) else 1.0, 0.0
+
+    # Exact HC1 SE for the bagged Robinson BLP estimating equation
+    denom_i = u * u - w2 * v_bag_eff
+    psi_i = r0_arr * u - gamma_bag * denom_i
+    hc1_mult = float(n_obs) / float(max(n_obs - 1, 1))
+    var_num = hc1_mult * float(np.sum(psi_i * psi_i))
+    se_gamma = math.sqrt(max(var_num, 0.0)) / den_bag
+    if (not math.isfinite(se_gamma)) or se_gamma <= 1e-15:
+        return 1.0, float(gamma_bag), 0.0
+
+    excess = gamma_bag - 1.0
+    t_up = excess / se_gamma
+    t_up2 = t_up * t_up
+    gamma_raw = 1.0 + excess * (t_up2 / (t_up2 + float(c_up)))
+    gamma_deploy = float(np.clip(min(gamma_raw, max(1.0, sd_cap)), 1.0, float(gamma_max)))
+    return gamma_deploy, float(gamma_bag), float(t_up)
+
+
+def _eb_stein_cate_scale(
+    d_vec: np.ndarray,
+    W_vec: np.ndarray,
+    rc_vec: np.ndarray,
+    wp_vec: np.ndarray,
+    *,
+    is_bnd: bool,
+    gamma_max: float = 1.50,
+    c_up: float = 4.0,
+    preserve_unit_on_wide: bool = False,
+) -> tuple[float, float, float]:
+    """Round 10 T3a: Strictly nested inner-OOF Unit-Prior Empirical-Bayes James-Stein scale.
+
+    Returns ``(gamma_eb, gamma_ols, t_het)`` using the exact weighted Robinson orthogonal
+    BLP slope and HC1 sandwich SE evaluated strictly on held-out inner-OOF predictions
+    ``d_vec``.
+      - All down-scaling in ``[0, 1]`` is already performed at full-n sample size by outer-OOF
+        ``alpha_grid`` (so per-fold scale stays cleanly anchored at ``1.0`` whenever
+        ``gamma_ols <= 1.0`` and ``t_het > 0``, preventing per-fold amplitude variance blowup
+        on Probe 6!).
+      - Upscaling above ``1.0`` uses exact James-Stein shrinkage around the unit-scale prior
+        ``gamma_0 = 1.0``: ``1.0 + (gamma_ols - 1)_+ * t_up^2 / (t_up^2 + c_up)`` where
+        ``t_up = (gamma_ols - 1)_+ / SE_HC1(gamma_ols)`` tests genuine convex-ensemble
+        over-damping ``H0: gamma* <= 1`` without amplifying sampling noise!
+    Exact degree-0 scale invariant under ``Y -> cY + d`` for BOTH ``c > 0`` and ``c < 0``,
+    and exact ``A <-> 1 - A`` swap invariant.
+    """
+    d_arr = np.asarray(d_vec, dtype=np.float64).reshape(-1)
+    n_obs = int(d_arr.size)
+    if n_obs < 6 or not np.all(np.isfinite(d_arr)):
+        return (1.0 if preserve_unit_on_wide else 0.0), 0.0, 0.0
+    d_c = d_arr - float(np.mean(d_arr))
+    sd_d = float(np.std(d_c))
+    if (not math.isfinite(sd_d)) or sd_d <= 1e-12:
+        return (1.0 if preserve_unit_on_wide else 0.0), 0.0, 0.0
+
+    w_arr = np.asarray(W_vec, dtype=np.float64).reshape(-1)
+    rc_arr = np.asarray(rc_vec, dtype=np.float64).reshape(-1)
+    wp_arr = np.asarray(wp_vec, dtype=np.float64).reshape(-1)
+    if is_bnd:
+        max_sd = 0.45
+    else:
+        rc_spread = max(_robust_spread(rc_arr), float(np.std(rc_arr)))
+        max_sd = 2.5 * rc_spread if (math.isfinite(rc_spread) and rc_spread > 0.0) else 0.0
+    sd_cap = max_sd / max(sd_d, 1e-12) if max_sd > 0.0 else 0.0
+    unit_fallback = min(1.0, sd_cap) if preserve_unit_on_wide else 0.0
+
+    u = w_arr * d_c
+    den = float(np.sum(wp_arr * (u * u)))
+    if (not math.isfinite(den)) or den <= 1e-18:
+        return unit_fallback, 0.0, 0.0
+    num = float(np.sum(wp_arr * rc_arr * u))
+    if (not math.isfinite(num)) or num <= 0.0:
+        return unit_fallback, 0.0, 0.0
+    gamma_ols = num / den
+    if (not math.isfinite(gamma_ols)) or gamma_ols <= 0.0:
+        return unit_fallback, 0.0, 0.0
+
+    resid = rc_arr - gamma_ols * u
+    psi_i = wp_arr * resid * u
+    hc1_mult = float(n_obs) / float(max(n_obs - 1, 1))
+    var_num = hc1_mult * float(np.sum(psi_i * psi_i))
+    se_gamma = math.sqrt(max(var_num, 0.0)) / den
+    if (not math.isfinite(se_gamma)) or se_gamma <= 1e-15:
+        return unit_fallback, float(gamma_ols), 0.0
+    t_het = gamma_ols / se_gamma
+    if (not math.isfinite(t_het)) or t_het <= 0.0:
+        return unit_fallback, float(gamma_ols), 0.0
+
+    excess = max(gamma_ols - 1.0, 0.0)
+    if excess > 0.0:
+        t_up = excess / se_gamma
+        t_up2 = t_up * t_up
+        gamma_raw = 1.0 + excess * (t_up2 / (t_up2 + float(c_up)))
+    else:
+        gamma_raw = 1.0
+    gamma_eb = float(np.clip(min(gamma_raw, sd_cap), 0.0, float(gamma_max)))
+    return gamma_eb, float(gamma_ols), float(t_het)
+
+
 def _solve_simplex_mse_core(
     P: np.ndarray,
     y: np.ndarray,
@@ -10888,6 +11186,7 @@ def _fit_propensity_models_set(
     use_centered_tensor: bool = False,
     use_r9_nonlinear_screen: bool = False,
     use_r10_xmodal_bilin: bool = False,
+    use_r10_prop_null_cand: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
@@ -10924,6 +11223,8 @@ def _fit_propensity_models_set(
             keys_expected = (*keys_expected, "e_xmodal_bilin")
     else:
         keys_expected = ("e_block", "e_l1", "e_pair_spline", "e_ard_kernel", "e_iso_rbf", "e_et", "e_lgb")
+    if use_r10_prop_null_cand:
+        keys_expected = (*keys_expected, "e_null")
     if len(A_tr) < 10 or float(np.std(A_tr)) < 1e-12:
         const_pair = (np.full(n_va, pb), np.full(n_q, pb) if bf_q is not None else None)
         return {k: const_pair for k in keys_expected}
@@ -11158,6 +11459,11 @@ def _fit_propensity_models_set(
                 Xc_tr, Xc_va, Xc_q, A_tr, inner_cv_folds, is_binary=True,
                 rel_scores=rel_e_gam, swap_symmetrize=True,
             )[1:]
+    if use_r10_prop_null_cand:
+        out["e_null"] = (
+            np.full(n_va, pb, dtype=np.float64),
+            np.full(n_q, pb, dtype=np.float64) if bf_q is not None else None,
+        )
     return out
 
 
@@ -13696,6 +14002,9 @@ def _fit_outer_fold_universe(
     use_r10_xmodal_bilin: bool = False,
     use_r10_logit_dina_cate: bool = False,
     use_r10_small_n_rmst: bool = False,
+    use_r10_cate_family_eb: bool = False,
+    use_r10_bin_logodds_cal: bool = False,
+    use_r10_prop_null_cand: bool = False,
     raw_manual_va: np.ndarray | None = None,
     n_outer_folds: int = 5,
 ) -> _OuterFoldResult:
@@ -14062,10 +14371,12 @@ def _fit_outer_fold_universe(
             fitted = _fit_propensity_models_set(
                 train_sf, ev_sf, None, A_prop_tr[rows], y, None,
                 mode="small", is_refit=False, seed=run_seed + offset, screen_highdim=True,
+                use_r10_prop_null_cand=use_r10_prop_null_cand,
                 fallbacks=prop_fb, stage_label=f"{label}_e_{suffix}",
             )
             if small_n_r9:
-                low_fit = {nm: v[0] for nm, v in fitted.items() if nm in ("e_block", "e_l1")}
+                _e_aux_allow = ("e_block", "e_l1", "e_null") if use_r10_prop_null_cand else ("e_block", "e_l1")
+                low_fit = {nm: v[0] for nm, v in fitted.items() if nm in _e_aux_allow}
                 if low_fit:
                     return low_fit
             return {nm: v[0] for nm, v in fitted.items()}
@@ -14149,7 +14460,7 @@ def _fit_outer_fold_universe(
         v34_hardened
         and use_wide_two_tier_cate
         and (not is_rmst)
-        and (outer_wide_keep is not None)
+        and (outer_wide_keep is not None or use_r10_cate_family_eb)
         and (set(bf_va.blocks.keys()) <= {"manual"})
         and len(uniq_in) >= 2
         and (phrase_data is None or not (use_sparse_effect or use_sparse_prior))
@@ -14193,6 +14504,7 @@ def _fit_outer_fold_universe(
             use_centered_tensor=use_centered_tensor,
             use_r9_nonlinear_screen=use_r9_nonlinear_screen,
             use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+            use_r10_prop_null_cand=use_r10_prop_null_cand,
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
@@ -14216,7 +14528,8 @@ def _fit_outer_fold_universe(
         raise RuntimeError(f"[fold {fold_k}] Propensity inner-CV write count violation")
     e_names = sorted(e_in_base)
     if small_n_r9:
-        _e_low_dof = [nm for nm in e_names if nm in ("e_block", "e_l1")]
+        _e_low_allow = ("e_block", "e_l1", "e_null") if use_r10_prop_null_cand else ("e_block", "e_l1")
+        _e_low_dof = [nm for nm in e_names if nm in _e_low_allow]
         if _e_low_dof:
             e_names = _e_low_dof
     _assert_complete_fold_dict(e_in_base, e_names, n_tr, stage=f"fold{fold_k}_prop_in")
@@ -14242,6 +14555,7 @@ def _fit_outer_fold_universe(
                     use_centered_tensor=use_centered_tensor,
                     use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                     use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+                    use_r10_prop_null_cand=use_r10_prop_null_cand,
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
@@ -14344,6 +14658,7 @@ def _fit_outer_fold_universe(
                             use_centered_tensor=use_centered_tensor,
                             use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                             use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+                            use_r10_prop_null_cand=use_r10_prop_null_cand,
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
                         )
@@ -14416,6 +14731,7 @@ def _fit_outer_fold_universe(
         use_centered_tensor=use_centered_tensor,
         use_r9_nonlinear_screen=use_r9_nonlinear_screen,
         use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+        use_r10_prop_null_cand=use_r10_prop_null_cand,
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
@@ -15348,6 +15664,8 @@ def _fit_outer_fold_universe(
             in_folds,
             (mu0_va_s, mu0_q_s),
             outcome_type=outcome_type,
+            use_r10_logodds_stack=use_r10_bin_logodds_cal,
+            use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
         )
         cal_ref_1 = calibrate_arm_predictions(
             mu1_in_pre,
@@ -15357,6 +15675,8 @@ def _fit_outer_fold_universe(
             in_folds,
             (mu1_va_s, mu1_q_s),
             outcome_type=outcome_type,
+            use_r10_logodds_stack=use_r10_bin_logodds_cal,
+            use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
         )
         mu0_va_s, mu0_q_s = cal_ref_0.transformed
         mu1_va_s, mu1_q_s = cal_ref_1.transformed
@@ -15401,6 +15721,8 @@ def _fit_outer_fold_universe(
                     sub_f_cal,
                     evals_0,
                     outcome_type=outcome_type,
+                    use_r10_logodds_stack=use_r10_bin_logodds_cal,
+                    use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
                 )
                 c1_m = calibrate_arm_predictions(
                     m1_mj,
@@ -15410,6 +15732,8 @@ def _fit_outer_fold_universe(
                     sub_f_cal,
                     evals_1,
                     outcome_type=outcome_type,
+                    use_r10_logodds_stack=use_r10_bin_logodds_cal,
+                    use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
                 )
                 mu0_in_cal[iva_f] = c0_m.transformed[0]
                 mu1_in_cal[iva_f] = c1_m.transformed[0]
@@ -15903,7 +16227,9 @@ def _fit_outer_fold_universe(
                         bf_ltr, bf_lva, None,
                         A_s[l_tr], y_surr_s[l_tr], None,
                         mode="small", is_refit=False, seed=run_seed + 53 + sk * 5,
-                        v33_deep=False, screen_highdim=True, fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_s{sk}",
+                        v33_deep=False, screen_highdim=True,
+                        use_r10_prop_null_cand=use_r10_prop_null_cand,
+                        fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_s{sk}",
                     )
                     for nm_e, (pv_e, _) in re_sk.items():
                         if nm_e not in e_ss:
@@ -15912,7 +16238,9 @@ def _fit_outer_fold_universe(
                 re_sf = _fit_propensity_models_set(
                     bf_s_tr, bf_s_va, None, A_s, y_surr_s, None,
                     mode="small", is_refit=False, seed=run_seed + 67,
-                    v33_deep=False, screen_highdim=True, fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_ref",
+                    v33_deep=False, screen_highdim=True,
+                    use_r10_prop_null_cand=use_r10_prop_null_cand,
+                    fallbacks=prop_fb, stage_label=f"{lbl_prefix}_e_ref",
                 )
                 en_ss = sorted(
                     nm_e
@@ -16145,6 +16473,14 @@ def _fit_outer_fold_universe(
                     c_names,
                     non_wide_temp_mult=8.0,
                 )
+            elif use_r10_cate_family_eb:
+                w_m = _fit_r10_3family_cate_stack(
+                    C_itr_m[:, 1:] * W_m_a[:, None],
+                    C_itr_m[:, 1:],
+                    rc_m_a,
+                    wp_m_a,
+                    c_names,
+                )
             elif use_wide_two_tier_cate and (not is_bin) and (not is_rmst):
                 # Smooth zero-magic-constant Shrunk-Proper Leung-Barron Gibbs (T = 4*l0/n,
                 # b_dep = 2*b_o / (1 + b_o^2)) on non-wide continuous: preserves full amplitude on
@@ -16200,7 +16536,7 @@ def _fit_outer_fold_universe(
             if cols_va_ext is not None:
                 C_va_ext_m = np.column_stack(cols_va_ext)
                 d_va_ext_c = (C_va_ext_m @ w_m) - mu_d_m
-                if has_wide_2tier_m:
+                if has_wide_2tier_m or use_r10_cate_family_eb:
                     g_bag_m = (
                         (min(1.0, max_sd_m / max(sd_d_m, 1e-8)) if sd_d_m > 1e-8 else 1.0)
                         if float(np.sum(w_m[1:])) > 1e-6
@@ -16240,6 +16576,14 @@ def _fit_outer_fold_universe(
                 wp_sub,
                 active_c,
                 non_wide_temp_mult=8.0,
+            )
+        if use_r10_cate_family_eb:
+            return _fit_r10_3family_cate_stack(
+                P_r[:, 1:],
+                C_sub[:, 1:],
+                rc_sub,
+                wp_sub,
+                active_c,
             )
         if use_wide_two_tier_cate and (not is_bin) and (not is_rmst):
             return _fit_wide_view_balanced_gibbs(
@@ -16286,9 +16630,9 @@ def _fit_outer_fold_universe(
         d_va_raw = C_va_full @ w_cate_k
         d_q_raw = _row_indep_matvec(C_q_full, w_cate_k)
 
-        # Pure convex-simplex CATE direction strictly from tr (null_anchor in simplex
-        # provides fold-local shrinkage; full-n outer-OOF deployed-rule selection provides
-        # the exact attenuation gate — zero double/triple shrinkage and zero 1/sd explosion!)
+        # Pure convex-simplex CATE direction strictly from tr (full-n outer-OOF deployed-rule
+        # selection + post-gate Krogh-Vedelsby bagged EB scale handle amplitude calibration cleanly
+        # with zero per-fold inner-split noise!).
         d_in_for_eb = d_in_nested - float(np.mean(d_in_nested))
         u_in = W_in * d_in_for_eb
         s_i = w_prec_in * r_const_in * u_in
@@ -16512,7 +16856,15 @@ def _fit_outer_fold_universe(
             arm_cal_diag_k["rmst_midpoint"] = rmst_mid_diag
         elif (not is_bnd) and use_arm_calibration:
             bc0_in, bc0_va, bc0_q, cont_mid_diag = calibrate_continuous_midpoint_once(
-                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds
+                b0_in,
+                b0_va,
+                b0_q,
+                tau_const_tr,
+                A_tr,
+                Y_in_eff,
+                e_in,
+                in_folds,
+                use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
             )
             arm_cal_diag_k["continuous_midpoint"] = cont_mid_diag
         else:
@@ -18369,6 +18721,9 @@ class _OutsideInCausalPipelineBase:
                     "use_r10_xmodal_bilin": bool(getattr(self, "use_r10_xmodal_bilin", False)),
                     "use_r10_logit_dina_cate": bool(getattr(self, "use_r10_logit_dina_cate", False)),
                     "use_r10_small_n_rmst": bool(getattr(self, "use_r10_small_n_rmst", False)),
+                    "use_r10_cate_family_eb": bool(getattr(self, "use_r10_cate_family_eb", False)),
+                    "use_r10_bin_logodds_cal": bool(getattr(self, "use_r10_bin_logodds_cal", False)),
+                    "use_r10_prop_null_cand": bool(getattr(self, "use_r10_prop_null_cand", False)),
                     "raw_manual_va": (
                         np.asarray(study.X_manual_ctx[va], dtype=np.float64)
                         if (wide_inner is not None and study.X_manual_ctx is not None)
@@ -20269,7 +20624,9 @@ class _OutsideInCausalPipelineBase:
                 return project_constant_contrast_box_and_moments(
                     u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
                 )
-            if bool(getattr(self, "use_arm_calibration", False)) and a_sel > 0.0 and is_rmst:
+            if bool(getattr(self, "use_arm_calibration", False)) and a_sel > 0.0 and (
+                is_rmst or (ot == "binary" and bool(getattr(self, "use_r10_bin_logodds_cal", False)))
+            ):
                 return project_logit_moment_arms(
                     u0_c, u1_c, u0_e, u1_e, psi0, psi1
                 )
@@ -20294,6 +20651,37 @@ class _OutsideInCausalPipelineBase:
         u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
         u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
         u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
+
+        # Round 10 T3a: Full-n post-gate Krogh-Vedelsby bagged Unit-Prior EB amplitude recovery!
+        # Fires ONLY on continuous outcomes AFTER alpha_star == 1.0 passed the unmodified outer-OOF
+        # null gate (zero NullFPR impact, exact degree-0 signed affine & A<->1-A swap equivariance,
+        # exact 0.0 query-batch independence, preserves observational mean & selected_alpha in [0,1]).
+        gamma_bag_deploy = 1.0
+        if (
+            bool(getattr(self, "use_r10_cate_family_eb", False))
+            and ot == "continuous"
+            and alpha_star >= 1.0 - 1e-12
+            and 0.0 in deployed_oof
+        ):
+            u0_0_ctx, u1_0_ctx = deployed_oof[0.0]
+            tau_0_ctx = u1_0_ctx - u0_0_ctx
+            d_1_ctx = (u1_ctx_sel - u0_ctx_sel) - tau_0_ctx
+            m0_marg_ctx = (1.0 - e_oof) * u0_0_ctx + e_oof * u1_0_ctx
+            W_orth_ctx = A - e_oof
+            R0_orth_ctx = (Y_eval_oof - m0_marg_ctx) - W_orth_ctx * tau_0_ctx
+            gamma_bag_deploy, g_bag_raw, t_bag_up = _eb_bagged_cate_scale_oof(
+                d_1_ctx,
+                W_orth_ctx,
+                R0_orth_ctx,
+                cate_bag_var_oof=(cate_bag_var_oof if np.all(np.isfinite(cate_bag_var_oof)) else None),
+            )
+            if gamma_bag_deploy > 1.0 + 1e-9:
+                u0_0_q = np.mean(deployed_qf[0.0][0], axis=0)
+                u1_0_q = np.mean(deployed_qf[0.0][1], axis=0)
+                u0_ctx_sel = u0_0_ctx + gamma_bag_deploy * (u0_ctx_sel - u0_0_ctx)
+                u1_ctx_sel = u1_0_ctx + gamma_bag_deploy * (u1_ctx_sel - u1_0_ctx)
+                u0_q_sel = u0_0_q + gamma_bag_deploy * (u0_q_sel - u0_0_q)
+                u1_q_sel = u1_0_q + gamma_bag_deploy * (u1_q_sel - u1_0_q)
 
         mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
             u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
@@ -20572,7 +20960,7 @@ class _OutsideInCausalPipelineBase:
                     if alpha_star <= 0.0
                     else (
                         "logit_moment"
-                        if is_rmst
+                        if (is_rmst or (ot == "binary" and bool(getattr(self, "use_r10_bin_logodds_cal", False))))
                         else ("midpoint_preserving" if is_bnd else "affine_moment")
                     )
                 ),
@@ -20692,7 +21080,7 @@ class _OutsideInCausalPipelineBase:
                 "max_std_mean_diff_linear": bal_diag["max_std_mean_diff_linear"],
                 "max_std_mean_diff_nonlinear": bal_diag["max_std_mean_diff_nonlinear"],
                 "selected_alpha": alpha_star,
-                "gamma_eb_mean": float(np.mean(fold_gamma_eb)),
+                "gamma_eb_mean": float(np.mean(fold_gamma_eb)) * float(gamma_bag_deploy),
                 "gamma_star": float(alpha_star * float(np.mean(fold_gamma_eb))),
                 "t_het_mean": float(np.mean(fold_t_het)),
                 "prop_weights": mean_prop_w,
@@ -21254,6 +21642,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_r10_followup_wall: bool = False,
         use_r10_min_complement_mass: bool = False,
         use_r10_small_n_rmst: bool = False,
+        use_r10_cate_family_eb: bool = False,
+        use_r10_bin_logodds_cal: bool = False,
+        use_r10_prop_null_cand: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -21281,6 +21672,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_r10_followup_wall = bool(use_r10_followup_wall)
         self.use_r10_min_complement_mass = bool(use_r10_min_complement_mass)
         self.use_r10_small_n_rmst = bool(use_r10_small_n_rmst)
+        self.use_r10_cate_family_eb = bool(use_r10_cate_family_eb)
+        self.use_r10_bin_logodds_cal = bool(use_r10_bin_logodds_cal)
+        self.use_r10_prop_null_cand = bool(use_r10_prop_null_cand)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -21377,7 +21771,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
 
     @classmethod
     def round10_unified(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
-        """Round 10 unified entrypoint branched directly atop round9_unified with opt-in R10 upgrades."""
+        """Round 10 unified entrypoint branched directly atop round9_unified with all opt-in R10 upgrades."""
         defaults: dict[str, Any] = {
             "use_r10_xmodal_bilin": True,
             "use_r10_scale_aware_numkm": True,
@@ -21386,6 +21780,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r10_followup_wall": True,
             "use_r10_min_complement_mass": True,
             "use_r10_small_n_rmst": True,
+            "use_r10_cate_family_eb": True,
+            "use_r10_bin_logodds_cal": True,
+            "use_r10_prop_null_cand": True,
         }
         defaults.update(overrides)
         return cls.round9_unified(**defaults)
