@@ -531,11 +531,21 @@ def _core(
     remaining = np.cumsum(observed[idx])
     end = np.r_[np.diff(p[idx]) != 0, True]
     if prevalence_calibrated:
-        # Prefer the largest pure zero-residual prefix (stopping cleanly at the wall
-        # boundary before stepping past observed complement survivors into non-wall rows).
+        # Prefer the largest pure zero-residual prefix for the detection core so Signature 2
+        # exhaustion and interior corroboration remain survivor-free on narrow walls; fall back
+        # to cap_use=0.10 when boundary noise prevents an exact remaining==0 prefix.
         ok_pure = end & ((n - remaining) >= int(min_count)) & (remaining == 0)
         if ok_pure.any():
             return float(p[idx[ok_pure][-1]])
+        cap_use = max(float(frac_cap), 0.10)
+        g_cap = max(_G_FLOOR, cap_use)
+        ok = (
+            end
+            & ((n - remaining) >= int(min_count))
+            & (remaining <= np.maximum(1, cap_use * n))
+            & (remaining <= g_cap * n)
+        )
+        return float(p[idx[ok][-1]]) if ok.any() else None
     ok = (
         end
         & ((n - remaining) >= int(min_count))
@@ -543,6 +553,55 @@ def _core(
         & (remaining <= _G_FLOOR * n)
     )
     return float(p[idx[ok][-1]]) if ok.any() else None
+
+
+def _bayes_wall_boundary_cut(
+    p_in: np.ndarray,
+    w_tr: np.ndarray,
+    o_tr: np.ndarray,
+    core_cut: float,
+    *,
+    beta: float = 0.50,
+) -> float:
+    """Strictly training-local Bayes posterior wall boundary cut below a detected core cut.
+
+    Given an inner-OOF withdrawal probability vector ``p_in`` on training rows ``D_{-k}``
+    and a high-purity core cut ``core_cut``, estimates the complement withdrawal rate
+    ``q_comp`` on ``p_in < 0.5`` and scans downward along sorted eligible rows down to
+    the Bayes posterior midpoint ``tau_min = max(0.55, q_comp + beta * (1 - q_comp))``,
+    stopping at the natural phase transition where a local 14-row window's observed rate
+    exceeds ``0.45 * (1 - q_comp)`` or cumulative observed rate exceeds
+    ``min(0.22, 0.30 * (1 - q_comp))``. Never raises the cut above ``core_cut``.
+    """
+    elig = w_tr | o_tr
+    if not np.any(elig):
+        return float(core_cut)
+    below = elig & (p_in < 0.5)
+    q_comp = float(w_tr[below].mean()) if int(below.sum()) >= 10 else float(w_tr[elig].mean())
+    tau_min = max(0.55, q_comp + float(beta) * (1.0 - q_comp))
+    if float(core_cut) <= tau_min:
+        return float(core_cut)
+    idx = np.flatnonzero(elig & (p_in >= tau_min))
+    if len(idx) == 0:
+        return float(core_cut)
+    idx = idx[np.argsort(-p_in[idx])]
+    obs_seq = o_tr[idx].astype(np.float64)
+    max_loc_obs = 0.45 * (1.0 - q_comp)
+    w_len = 14
+    stop_pos = len(idx)
+    if len(idx) >= w_len:
+        win_obs = np.convolve(obs_seq, np.ones(w_len, dtype=np.float64), mode="valid") / float(w_len)
+        bad = np.flatnonzero(win_obs > max_loc_obs)
+        if len(bad):
+            stop_pos = int(bad[0]) + w_len // 2
+    n_seq = np.arange(1, len(idx) + 1, dtype=np.float64)
+    cum_obs = np.cumsum(obs_seq) / n_seq
+    max_cum = min(0.18, 0.28 * (1.0 - q_comp))
+    end = np.r_[np.diff(p_in[idx]) != 0, True]
+    ok = end & (np.arange(len(idx)) < stop_pos) & (cum_obs <= max_cum)
+    if not ok.any():
+        return float(core_cut)
+    return float(min(float(core_cut), float(p_in[idx[ok][-1]])))
 
 
 def _oof_group_for_hit(
@@ -1025,7 +1084,7 @@ def _fit_eval_fold_linear_candidate(
     frac_cap: float = 0.04,
     min_count: int = _MIN_COUNT,
     prevalence_calibrated: bool = False,
-) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None]:
+) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
     """Strictly training-fitted screened ridge + inner-5-fold cut_k for fold f."""
     n_tr = len(f.train)
     n_va = len(f.valid)
@@ -1038,6 +1097,7 @@ def _fit_eval_fold_linear_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
             None,
         )
     in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
@@ -1080,6 +1140,7 @@ def _fit_eval_fold_linear_candidate(
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             None,
+            None,
         )
     in_core_mask = (p_in >= float(cut_k)) & elig_tr
     if np.any(in_core_mask):
@@ -1087,6 +1148,11 @@ def _fit_eval_fold_linear_candidate(
         core_cut_k = float(np.quantile(p_in_sel, 0.25 if prevalence_calibrated else 0.50))
     else:
         core_cut_k = float(cut_k)
+    bound_cut_k = (
+        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+        if prevalence_calibrated
+        else float(cut_k)
+    )
     if d_tot > 128:
         sel, _ = _screen_block_cols(f.x_train, elig_tr, w_tr, 128)
     else:
@@ -1103,7 +1169,7 @@ def _fit_eval_fold_linear_candidate(
             core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
     p_va_k = expit(np.einsum("ij,j->i", x_va_s, b_full[1:], optimize=False) + b_full[0]).round(10)
     if n_q == 0:
-        return cut_k, p_tr_k, p_va_k, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), core_cut_k
+        return bound_cut_k, p_tr_k, p_va_k, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), core_cut_k, float(cut_k)
     q_lin = np.einsum("ij,j->i", x_q_s, b_full[1:], optimize=False) + b_full[0]
     lo, hi = q_lin.copy(), q_lin.copy()
     sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
@@ -1124,7 +1190,7 @@ def _fit_eval_fold_linear_candidate(
                 contrib = blk_x_tr @ w_miss
                 lo[rows] += min(0.0, float(contrib.min()))
                 hi[rows] += max(0.0, float(contrib.max()))
-    return cut_k, p_tr_k, p_va_k, expit(lo).round(10), expit(hi).round(10), core_cut_k
+    return bound_cut_k, p_tr_k, p_va_k, expit(lo).round(10), expit(hi).round(10), core_cut_k, float(cut_k)
 
 
 def _fit_bagged_depth2_gbdt(
@@ -1424,7 +1490,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
     min_count: int = _MIN_COUNT,
     prevalence_calibrated: bool = False,
     use_r10_followup_wall: bool = False,
-) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None]:
+) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
     """Strictly training-fitted symmetric block-index stacked depth-2/3 GBDT + leak-free cut_k."""
     n_tr = len(f.train)
     n_va = len(f.valid)
@@ -1439,6 +1505,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
             None,
         )
 
@@ -1497,6 +1564,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             None,
+            None,
         )
     in_core_mask = (p_in >= float(cut_k)) & elig_tr
     if np.any(in_core_mask):
@@ -1504,6 +1572,11 @@ def _fit_eval_fold_block_index_gbdt_candidate(
         core_cut_k = float(np.quantile(p_in_sel, 0.25 if use_r10_followup_wall else 0.50))
     else:
         core_cut_k = float(cut_k)
+    bound_cut_k = (
+        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+        if use_r10_followup_wall
+        else float(cut_k)
+    )
 
     Z_fit, [Z_tr_all, Z_va, Z_q], F_q_lo, F_q_hi = _build_block_index_matrices(
         f, elig_tr, w_tr, [f.x_train, f.x_valid, f.x_query], eval_query_brackets=True
@@ -1515,6 +1588,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
             None,
         )
     models_full = _fit_bagged_depth2_gbdt(
@@ -1532,7 +1606,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
     p_va_k = _predict_bagged_gbdt(models_full, Z_va)
     p_q_lo_k, p_q_hi_k = _bracket_gbdt_queries(models_full, Z_q, F_q_lo, F_q_hi)
-    return cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k
+    return bound_cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, float(cut_k)
 
 
 def _evaluate_fold_local_family(
@@ -1567,6 +1641,7 @@ def _evaluate_fold_local_family(
 
     inside_by_fold: list[np.ndarray] = []
     group = np.zeros(n_tot, dtype=bool)
+    detect_group = np.zeros(n_tot, dtype=bool)
     core_group = np.zeros(n_tot, dtype=bool)
     oof_score = np.zeros(n_tot, dtype=np.float64)
     q_lo_votes = np.zeros(n_q, dtype=np.int64)
@@ -1583,7 +1658,7 @@ def _evaluate_fold_local_family(
         o_tr = observed[f.train]
         elig_tr = eligible[f.train]
         if family_name == "linear":
-            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k = _fit_eval_fold_linear_candidate(
+            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, det_cut_k = _fit_eval_fold_linear_candidate(
                 f,
                 w_tr,
                 o_tr,
@@ -1593,7 +1668,7 @@ def _evaluate_fold_local_family(
                 prevalence_calibrated=use_r10_followup_wall,
             )
         else:
-            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k = _fit_eval_fold_block_index_gbdt_candidate(
+            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, det_cut_k = _fit_eval_fold_block_index_gbdt_candidate(
                 f,
                 w_tr,
                 o_tr,
@@ -1620,6 +1695,8 @@ def _evaluate_fold_local_family(
             u_tr_k = p_tr_k >= float(cut_k)
             inside_va = p_va_k >= float(cut_k)
             group[f.valid] = inside_va
+            if det_cut_k is not None:
+                detect_group[f.valid] = p_va_k >= float(det_cut_k)
             if core_cut_k is not None:
                 core_group[f.valid] = p_va_k >= float(core_cut_k)
             oof_score[f.valid] = p_va_k
@@ -1667,18 +1744,19 @@ def _evaluate_fold_local_family(
         sig1_hit = bool(sig1_sufficient and p_adj_sig1 < 0.5 * _ALPHA)
         p_rev_raw, rev_tails = _rev_logrank_p_fold_local(data, inside_by_fold, ma, t, event, v)
         comp = ma & ~group
+        det_cell = (detect_group & ma) if np.any(detect_group & ma) else cell
         core_cell = core_group & ma
         sig2_hit, p_adj_sig2, sig2_info = _eval_signature2_exhaustion(
             p_rev_lr=p_rev_raw,
             family_size=family_size,
-            t_arm_cell=t[cell],
-            ev_arm_cell=event[cell],
+            t_arm_cell=t[det_cell],
+            ev_arm_cell=event[det_cell],
             t_arm_core=t[core_cell],
             ev_arm_core=event[core_cell],
             t_arm_comp=t[comp],
             ev_arm_comp=event[comp],
-            n_elig_cell=int((eligible & cell).sum()),
-            k_obs_cell=int((observed & cell).sum()),
+            n_elig_cell=int((eligible & det_cell).sum()),
+            k_obs_cell=int((observed & det_cell).sum()),
             n_elig_comp=int((eligible & comp).sum()),
             k_obs_comp=int((observed & comp).sum()),
             fraction=fraction,
@@ -1708,7 +1786,12 @@ def _evaluate_fold_local_family(
             evidence["trigger_signature"] = "none"
             sufficient = False
 
-    g = km_censor_survival_at(t[cell], event[cell], fraction)
+    g_cell = km_censor_survival_at(t[cell], event[cell], fraction)
+    g = (
+        km_censor_survival_at(t[core_group & ma], event[core_group & ma], fraction)
+        if (use_r10_followup_wall and np.any(core_group & ma))
+        else g_cell
+    )
     width = float(np.mean(censored[cell] * (1.0 - t[cell])))
     summary = {
         **evidence,
@@ -1720,8 +1803,10 @@ def _evaluate_fold_local_family(
         "n_withdrawn_by_landmark": int(np.sum(withdrawn & group)),
         "n_at_risk_after_landmark": int(np.sum(observed & group)),
         "censor_survival_at_landmark": g,
+        "censor_survival_at_landmark_wall": g_cell,
         "target_impact_fraction": mass * width,
         "_sufficient": bool(sufficient),
+        "_core_group": (core_group.copy() if use_r10_followup_wall else None),
     }
     q_possible = q_hi_votes >= required
     q_definite = q_lo_votes >= required
@@ -1899,7 +1984,7 @@ def _fit_fold_local_arm_partition(
 
             if not inner_ok:
                 continue
-            cut_in = _core(
+            cut_core_in = _core(
                 p_in,
                 w_tr,
                 o_tr,
@@ -1907,17 +1992,38 @@ def _fit_fold_local_arm_partition(
                 min_count=(min_cnt_tr if use_r10_followup_wall else _MIN_COUNT),
                 prevalence_calibrated=use_r10_followup_wall,
             )
-            if cut_in is None:
+            if cut_core_in is None:
                 continue
             if fam_name == "linear":
                 lin_had_cand = True
+            cut_in = (
+                _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_core_in), beta=0.50)
+                if use_r10_followup_wall
+                else float(cut_core_in)
+            )
             grp_in = p_in >= float(cut_in)
             cell_in = grp_in & ma_tr
             if int(np.sum(w_tr & grp_in)) < min_cnt_tr or not np.any(cell_in):
                 continue
             mass_in = float(grp_in.mean())
-            int_cut = float(np.median(p_in[grp_in & elig_tr]))
-            interior_in = cell_in & (p_in >= int_cut)
+            if use_r10_followup_wall:
+                core_elig_in = (p_in >= float(cut_core_in)) & elig_tr
+                core_cut_in = (
+                    float(np.quantile(p_in[core_elig_in], 0.25))
+                    if int(core_elig_in.sum()) >= 6
+                    else float(cut_core_in)
+                )
+                core_in = cell_in & (p_in >= core_cut_in)
+                int_cut = (
+                    float(np.median(p_in[core_in]))
+                    if int(core_in.sum()) >= 20
+                    else float(core_cut_in)
+                )
+                interior_in = core_in & (p_in >= int_cut)
+            else:
+                int_cut = float(np.median(p_in[grp_in & elig_tr]))
+                interior_in = cell_in & (p_in >= int_cut)
+                core_in = interior_in
             if not use_r10_followup_wall:
                 if tied_tr:
                     assert recent_tr is not None
@@ -1946,19 +2052,19 @@ def _fit_fold_local_arm_partition(
                     sig1_ok_in = p_adj_s1_in < 0.5 * _ALPHA
                 p_rev_in = _inner_rev_logrank_p_from_oof(in5, p_in, float(cut_in), ma_tr, t_c, ev_c, v, n_inner=5)
                 comp_in = ma_tr & ~grp_in
-                core_cut_in = float(np.quantile(p_in[grp_in & elig_tr], 0.25))
-                core_in = cell_in & (p_in >= core_cut_in)
+                det_in = cell_in & (p_in >= float(cut_core_in))
+                det_use = det_in if np.any(det_in) else cell_in
                 sig2_ok_in, p_adj_s2_in, _ = _eval_signature2_exhaustion(
                     p_rev_lr=p_rev_in,
                     family_size=fam_size,
-                    t_arm_cell=t_c[cell_in],
-                    ev_arm_cell=ev_c[cell_in],
+                    t_arm_cell=t_c[det_use],
+                    ev_arm_cell=ev_c[det_use],
                     t_arm_core=t_c[core_in],
                     ev_arm_core=ev_c[core_in],
                     t_arm_comp=t_c[comp_in],
                     ev_arm_comp=ev_c[comp_in],
-                    n_elig_cell=int((elig_tr & cell_in).sum()),
-                    k_obs_cell=int((o_tr & cell_in).sum()),
+                    n_elig_cell=int((elig_tr & det_use).sum()),
+                    k_obs_cell=int((o_tr & det_use).sum()),
                     n_elig_comp=int((elig_tr & comp_in).sum()),
                     k_obs_comp=int((o_tr & comp_in).sum()),
                     fraction=fraction,
@@ -1974,7 +2080,11 @@ def _fit_fold_local_arm_partition(
                     2.0 * min(p_adj_s1_in if sig1_ok_in else 1.0, p_adj_s2_in if sig2_ok_in else 1.0),
                 )
 
-            g_in = km_censor_survival_at(t_c[cell_in], ev_c[cell_in], fraction)
+            g_in = (
+                km_censor_survival_at(t_c[core_in], ev_c[core_in], fraction)
+                if (use_r10_followup_wall and np.any(core_in))
+                else km_censor_survival_at(t_c[cell_in], ev_c[cell_in], fraction)
+            )
             width_in = float(np.mean(cens_tr[cell_in] * (1.0 - t_c[cell_in])))
             if p_adj_in >= _ALPHA or g_in >= _G_FLOOR or (mass_in * width_in) < min_imp_tr:
                 continue
@@ -1991,19 +2101,22 @@ def _fit_fold_local_arm_partition(
                     and _is_horizon_exhausted_sub(t_c[interior_in], ev_c[interior_in], min_cens=5)
                 )
             )
-            cand_key = (p_adj_in, fraction, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
+            imp_in = float(mass_in * width_in)
+            rank_p_in = 0.0 if (use_r10_followup_wall and p_adj_in < 1e-4) else float(p_adj_in)
+            tie_in = -round(imp_in, 6) if use_r10_followup_wall else float(fam_idx)
+            cand_key = (rank_p_in, float(fraction), tie_in, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
             if withhold_in:
-                if best_corrob is None or cand_key[:3] < best_corrob[:3]:
+                if best_corrob is None or cand_key[:4] < best_corrob[:4]:
                     best_corrob = cand_key
             else:
-                if best_uncorrob is None or cand_key[:3] < best_uncorrob[:3]:
+                if best_uncorrob is None or cand_key[:4] < best_uncorrob[:4]:
                     best_uncorrob = cand_key
 
     chosen = best_corrob if best_corrob is not None else best_uncorrob
     if chosen is None:
         return z_tr, z_va, meta_none
 
-    _, win_frac, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
+    _, win_frac, _, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
     if win_fam == "linear":
         if d_tot > 128:
             sel, _ = _screen_block_cols(f.x_train, win_elig_tr, win_w_tr, 128)
@@ -2037,7 +2150,7 @@ def _fit_fold_local_arm_partition(
     u_va_out = (p_va_w >= float(win_cut)).astype(bool)
     return u_tr_out, u_va_out, {
         "selected_family": win_fam,
-        "selected_landmark": float(win_frac),
+        "selected_landmark": (None if win_frac is None else float(win_frac)),
         "cut": float(win_cut),
         "withhold": bool(best_corrob is not None),
     }
@@ -2412,6 +2525,7 @@ def screen_followup_support(
                         lin_had_cand = True
                     summary, group, margin, q_possible, q_definite, f_parts, g_oof = cand
                     sufficient = bool(summary.pop("_sufficient"))
+                    c_core_grp = summary.pop("_core_group", None)
                     p_adj = float(summary["adjusted_timing_p"])
                     g = float(summary["censor_survival_at_landmark"])
                     impact_tot = float(summary["target_impact_fraction"])
@@ -2437,14 +2551,20 @@ def screen_followup_support(
                         q_definite,
                         f_parts,
                         g_oof,
+                        c_core_grp,
                     )
                     if r10_active:
                         # Prefer corroborated landmarks over uncorroborated earlier landmarks
                         # (matching _fit_fold_local_arm_partition) so an early partial cutoff
                         # never masks a later horizon-exhausted landmark.
                         c_cell = group & ma
-                        c_int_cut = float(np.median(margin[group & (withdrawn | observed)]))
-                        c_int = c_cell & (margin >= c_int_cut)
+                        if c_core_grp is not None and np.any(c_core_grp & ma):
+                            c_int = c_cell & c_core_grp
+                            if int(c_int.sum()) >= 20:
+                                c_int = c_int & (margin >= float(np.median(margin[c_int])))
+                        else:
+                            c_int_cut = float(np.median(margin[group & (withdrawn | observed)]))
+                            c_int = c_cell & (margin >= c_int_cut)
                         c_rem = c_int & observed
                         c_res = c_rem & ((event == 1) | (t == 1.0))
                         c_gend = km_censor_survival_at(t[c_int], event[c_int], 1.0)
@@ -2456,37 +2576,73 @@ def screen_followup_support(
                                 and _is_horizon_exhausted_sub(t[c_int], event[c_int], min_cens=5)
                             )
                         )
+                        c_rank = (
+                            0.0 if p_adj < 1e-4 else p_adj,
+                            -round(impact_tot, 6),
+                        )
                         if strongest is None:
                             strongest = cand_tuple
                             strongest_wh = c_wh
                         elif c_wh and not strongest_wh:
                             strongest = cand_tuple
                             strongest_wh = True
-                        elif c_wh == strongest_wh and p_adj < strongest[0]["adjusted_timing_p"]:
-                            strongest = cand_tuple
+                        elif c_wh == strongest_wh:
+                            s_p = float(strongest[0]["adjusted_timing_p"])
+                            s_imp = float(strongest[0]["target_impact_fraction"])
+                            s_rank = (0.0 if s_p < 1e-4 else s_p, -round(s_imp, 6))
+                            if c_rank < s_rank:
+                                strongest = cand_tuple
                     elif strongest is None or p_adj < strongest[0]["adjusted_timing_p"]:
                         strongest = cand_tuple
 
         if strongest is None:
             continue
-        (
-            summary,
-            group,
-            score_for_interior,
-            withdrawn,
-            observed,
-            possible,
-            definite_hit,
-            direct_f_parts,
-            direct_g_oof,
-        ) = strongest
+        if len(strongest) == 10:
+            (
+                summary,
+                group,
+                score_for_interior,
+                withdrawn,
+                observed,
+                possible,
+                definite_hit,
+                direct_f_parts,
+                direct_g_oof,
+                core_grp_win,
+            ) = strongest
+        else:
+            (
+                summary,
+                group,
+                score_for_interior,
+                withdrawn,
+                observed,
+                possible,
+                definite_hit,
+                direct_f_parts,
+                direct_g_oof,
+            ) = strongest
+            core_grp_win = None
         cell = group & ma
         # Corroborate the loss in the higher-risk half, away from the score
         # boundary. One person cannot supply an empirical tail variance. A
         # single observed post-landmark restricted outcome vetoes withholding.
         # This is an empirical precaution, not a second calibrated test.
-        interior_cut = float(np.median(score_for_interior[group & (withdrawn | observed)]))
-        interior = cell & (score_for_interior >= interior_cut)
+        if r10_active and core_grp_win is not None and np.any(core_grp_win & ma):
+            interior = cell & core_grp_win
+            if int(interior.sum()) >= 20:
+                interior_cut = float(np.median(score_for_interior[interior]))
+                interior = interior & (score_for_interior >= interior_cut)
+            else:
+                core_elig_w = core_grp_win & (withdrawn | observed)
+                interior_cut = (
+                    float(np.min(score_for_interior[core_elig_w]))
+                    if np.any(core_elig_w)
+                    else float(np.median(score_for_interior[group & (withdrawn | observed)]))
+                )
+        else:
+            interior_cut = float(np.median(score_for_interior[group & (withdrawn | observed)]))
+            interior = cell & (score_for_interior >= interior_cut)
         remaining = interior & observed
         resolved = remaining & ((event == 1) | (t == 1.0))
         g_end = km_censor_survival_at(t[interior], event[interior], 1.0)

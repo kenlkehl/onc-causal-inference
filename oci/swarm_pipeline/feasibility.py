@@ -1160,6 +1160,391 @@ def compute_fold_local_confounder_screened_propensity(
     }
 
 
+def _weighted_smd_sq_1d(
+    x: np.ndarray,
+    a_int: np.ndarray,
+    al0: np.ndarray,
+    al1: np.ndarray,
+) -> float:
+    """Scale-invariant squared Hajek-weighted standardized mean difference (swap & sign invariant)."""
+    m0 = a_int == 0
+    m1 = a_int == 1
+    if not np.any(m0) or not np.any(m1):
+        return 0.0
+    xf = np.asarray(x, dtype=np.float64)
+    sd_x = float(np.std(xf, ddof=0))
+    if (not math.isfinite(sd_x)) or sd_x <= 1e-12 * max(1.0, float(np.max(np.abs(xf)))):
+        return 0.0
+    w0 = np.maximum(np.asarray(al0[m0], dtype=np.float64), 0.0)
+    w1 = np.maximum(np.asarray(al1[m1], dtype=np.float64), 0.0)
+    s0 = float(np.sum(w0))
+    s1 = float(np.sum(w1))
+    if s0 <= 1e-12 or s1 <= 1e-12:
+        return 0.0
+    mu0_w = float(np.dot(w0, xf[m0])) / s0
+    mu1_w = float(np.dot(w1, xf[m1])) / s1
+    d = (mu1_w - mu0_w) / sd_x
+    return float(d * d) if math.isfinite(d) else 0.0
+
+
+def _fit_arm_sym_oal_weights(
+    Z_sub: np.ndarray,
+    a_sub: np.ndarray,
+    y_sub: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Arm-symmetric, affine-Y-invariant (c>0 & c<0) Shortreed-Ertefaie ridge outcome weights.
+
+    Standardizes ``y_sub`` strictly on the supplied training split, fits L2 ridge outcome
+    regressions separately in arm 0 and arm 1, and returns
+    ``(omega_raw, r2_lin_oof_proxy)`` with ``omega_raw[j] = 0.5 * (|beta0_j| + |beta1_j|)``.
+    """
+    n_s, p = Z_sub.shape
+    if n_s < 8 or p == 0:
+        return np.zeros(p, dtype=np.float64), 0.0
+    yf = np.asarray(y_sub, dtype=np.float64)
+    y_mu = float(np.mean(yf))
+    y_sd = float(np.std(yf - y_mu, ddof=0))
+    if (not math.isfinite(y_sd)) or y_sd <= 1e-12:
+        return np.zeros(p, dtype=np.float64), 0.0
+    y_std = (yf - y_mu) / y_sd
+
+    betas: list[np.ndarray] = []
+    r2s: list[float] = []
+    for arm_v in (0, 1):
+        ma = a_sub == arm_v
+        na = int(np.sum(ma))
+        if na < 4:
+            betas.append(np.zeros(p, dtype=np.float64))
+            r2s.append(0.0)
+            continue
+        Za = Z_sub[ma]
+        ya = y_std[ma]
+        ya_c = ya - float(np.mean(ya))
+        if float(np.std(ya_c, ddof=0)) <= 1e-12:
+            betas.append(np.zeros(p, dtype=np.float64))
+            r2s.append(0.0)
+            continue
+        Za_c = Za - np.mean(Za, axis=0, keepdims=True)
+        U, s, Vt = np.linalg.svd(Za_c, full_matrices=False)
+        s_max = float(s[0]) if s.size > 0 else 0.0
+        if (not math.isfinite(s_max)) or s_max <= 1e-12:
+            betas.append(np.zeros(p, dtype=np.float64))
+            r2s.append(0.0)
+            continue
+        keep = s > float(max(na, p)) * float(np.finfo(np.float64).eps) * s_max
+        if not np.any(keep):
+            betas.append(np.zeros(p, dtype=np.float64))
+            r2s.append(0.0)
+            continue
+        U_k, s_k, Vt_k = U[:, keep], s[keep], Vt[keep, :]
+        s2 = s_k * s_k
+        uty = U_k.T @ ya_c
+        ss_a = float(np.dot(ya_c, ya_c))
+        scale_l = float(max(p, 1)) / float(max(na, 1))
+        best_gcv = float("inf")
+        best_lam = 20.0 * max(scale_l, 1.0)
+        best_r2 = 0.0
+        for mult in (0.5, 2.0, 10.0, 40.0):
+            lam = max(float(mult) * max(scale_l, 1.0), 1e-3)
+            filt = s2 / (s2 + lam)
+            res = ya_c - (U_k @ (filt * uty))
+            dof = float(np.sum(filt)) + 1.0
+            den = max(1.0 - dof / float(na), 0.15)
+            gcv = (float(np.dot(res, res)) / float(na)) / (den * den)
+            r2_g = max(0.0, 1.0 - gcv / max(ss_a / float(na), 1e-12))
+            if gcv < best_gcv:
+                best_gcv = gcv
+                best_lam = lam
+                best_r2 = r2_g
+        w_a = Vt_k.T @ ((s_k / (s2 + best_lam)) * uty)
+        betas.append(np.abs(w_a))
+        r2s.append(float(best_r2))
+    omega = 0.5 * (betas[0] + betas[1])
+    return omega, float(0.5 * (r2s[0] + r2s[1]))
+
+
+def fit_fold_local_oal_propensity_blend(
+    *,
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    a_tr_int: np.ndarray,
+    y_tr: np.ndarray,
+    e_in: np.ndarray,
+    e_va: np.ndarray,
+    alpha0_in: np.ndarray | None,
+    alpha1_in: np.ndarray | None,
+    alpha0_va: np.ndarray | None,
+    alpha1_va: np.ndarray | None,
+    mu0_in: np.ndarray,
+    mu1_in: np.ndarray,
+    in_folds: np.ndarray,
+    eta_clip: float,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]:
+    """Strictly D_{-k}-local Shortreed-Ertefaie outcome-adaptive L2 propensity & Riesz blend (R10 B1+).
+
+    Prevents pure high-dimensional instruments from inflating deployed TMLE/AIPW ATE
+    variance while leaving (X,A)-only propensity, Gate I4 positivity, stratified bounds,
+    and true-confounder / nonlinear-confounder draws untouched.
+
+    Invariances (exact):
+      - Strictly D_{-k}-local: ZERO contact with validation (Y_va, A_va) or query rows.
+      - Exact treatment-swap (A <-> 1-A) symmetry via arm-symmetrized outcome weights,
+        swap-symmetrized L2 logistic regression, and swap-invariant objective J(tau).
+      - Exact affine-Y (c > 0 and c < 0) invariance via inner-train unit-SD Y standardization
+        and scale-normalized AIPW variance + squared prognostic SMD balance penalty.
+      - Exact column-permutation invariance via sign-canonicalized column sorting.
+    """
+    e_va_arr = np.asarray(e_va, dtype=np.float64)
+    a0_va_out = None if alpha0_va is None else np.asarray(alpha0_va, dtype=np.float64)
+    a1_va_out = None if alpha1_va is None else np.asarray(alpha1_va, dtype=np.float64)
+    diag: dict[str, Any] = {"active": False, "tau": 0.0, "lam": None}
+
+    a_tr = np.asarray(a_tr_int, dtype=np.int64).reshape(-1)
+    y_arr = np.asarray(y_tr, dtype=np.float64).reshape(-1)
+    f_in = np.asarray(in_folds, dtype=np.int64).reshape(-1)
+    n_tr = int(a_tr.size)
+    if (
+        X_tr.ndim != 2
+        or X_va.ndim != 2
+        or X_tr.shape[0] != n_tr
+        or X_tr.shape[1] < 4
+        or X_tr.shape[1] != X_va.shape[1]
+        or n_tr < 24
+        or f_in.size != n_tr
+    ):
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    m0_tr = a_tr == 0
+    m1_tr = a_tr == 1
+    n0_tr = int(np.sum(m0_tr))
+    n1_tr = int(np.sum(m1_tr))
+    uniq_in = np.unique(f_in)
+    if min(n0_tr, n1_tr) < 8 or uniq_in.size < 2:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    eta_c = max(float(eta_clip), 1e-4)
+    a_max = min(1.0 / eta_c, 50.0)
+    e_in_c = np.clip(np.asarray(e_in, dtype=np.float64), eta_c, 1.0 - eta_c)
+    al0_in_c = (
+        np.clip(np.asarray(alpha0_in, dtype=np.float64), 1.0, a_max)
+        if (alpha0_in is not None and np.all(np.isfinite(alpha0_in)))
+        else np.clip(1.0 / (1.0 - e_in_c), 1.0, a_max)
+    )
+    al1_in_c = (
+        np.clip(np.asarray(alpha1_in, dtype=np.float64), 1.0, a_max)
+        if (alpha1_in is not None and np.all(np.isfinite(alpha1_in)))
+        else np.clip(1.0 / e_in_c, 1.0, a_max)
+    )
+
+    # Short-circuit with exact 0.0 ULP no-op whenever existing weights already have healthy ESS.
+    _, ess_r0_in, _ = _within_arm_ess_and_leverage(al0_in_c[m0_tr])
+    _, ess_r1_in, _ = _within_arm_ess_and_leverage(al1_in_c[m1_tr])
+    if min(ess_r0_in, ess_r1_in) >= 0.80:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    sd_y_tr = float(np.std(y_arr - float(np.mean(y_arr)), ddof=0))
+    if (not math.isfinite(sd_y_tr)) or sd_y_tr <= 1e-12:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    # 1. Strictly D_{-k}-local standardization + canonical column sorting (exact col_perm invariance)
+    tr_cols: list[np.ndarray] = []
+    va_cols: list[np.ndarray] = []
+    col_keys: list[bytes] = []
+    for j in range(X_tr.shape[1]):
+        c_tr = X_tr[:, j]
+        fin_tr = np.isfinite(c_tr)
+        if int(np.sum(fin_tr)) < 4:
+            continue
+        med_j = float(np.median(np.sort(c_tr[fin_tr])))
+        x_tr_i = np.where(fin_tr, c_tr, med_j)
+        max_a = float(np.max(np.abs(x_tr_i)))
+        if (not math.isfinite(max_a)) or max_a <= 0.0:
+            continue
+        x_tr_s = x_tr_i / max_a
+        mu_s = float(np.mean(x_tr_s))
+        xc_s = x_tr_s - mu_s
+        sd_s = math.sqrt(float(np.mean(xc_s * xc_s)))
+        if (not math.isfinite(sd_s)) or sd_s <= 1e-12:
+            continue
+        z_tr_j = np.clip(xc_s / sd_s, -8.0, 8.0)
+        c_va = X_va[:, j]
+        x_va_i = np.where(np.isfinite(c_va), c_va, med_j)
+        z_va_j = np.clip(((x_va_i / max_a) - mu_s) / sd_s, -8.0, 8.0)
+        tr_cols.append(z_tr_j)
+        va_cols.append(z_va_j)
+        b_pos = np.round(z_tr_j, 9).tobytes()
+        b_neg = np.round(-z_tr_j, 9).tobytes()
+        col_keys.append(b_pos if b_pos <= b_neg else b_neg)
+
+    if len(tr_cols) < 4:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    ord_cols = sorted(range(len(tr_cols)), key=lambda idx: col_keys[idx])
+    Z_tr = np.column_stack([tr_cols[idx] for idx in ord_cols])
+    Z_va = np.column_stack([va_cols[idx] for idx in ord_cols])
+    p_dim = int(Z_tr.shape[1])
+
+    # 2. Inner-OOF Shortreed-Ertefaie outcome-adaptive L2 logistic propensity across penalty grid
+    lam_grid = (1.0, 8.0, 64.0, 250.0)
+    e_oal_in_by_lam: dict[float, np.ndarray] = {
+        lam: np.full(n_tr, float(np.clip(np.mean(a_tr), eta_c, 1.0 - eta_c)), dtype=np.float64)
+        for lam in lam_grid
+    }
+    omega_folds: list[np.ndarray] = []
+    r2_lin_folds: list[float] = []
+    eps_oal = 1e-3
+    max_oal_cols = 48
+
+    def _oal_scaled_subset(omega_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        w_max_v = float(np.max(omega_v)) if omega_v.size > 0 else 0.0
+        if w_max_v <= 1e-12:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+        w_norm_v = omega_v / w_max_v
+        if p_dim > max_oal_cols:
+            # Columns with tiny omega_v have s_j ~ 1e-3 (1e6x penalty); keep top-48 canonically.
+            # Z_tr columns are already in canonical col_keys order, so stable descending sort is exact col_perm invariant!
+            top_idx = sorted(range(p_dim), key=lambda j: (-round(float(w_norm_v[j]), 10), j))[:max_oal_cols]
+            top_idx.sort()
+            sel_v = np.asarray(top_idx, dtype=np.int64)
+        else:
+            sel_v = np.arange(p_dim, dtype=np.int64)
+        s_v = np.sqrt((w_norm_v[sel_v] ** 4) + eps_oal * eps_oal)
+        return sel_v, s_v
+
+    for m_f in uniq_in:
+        itr = np.flatnonzero(f_in != m_f)
+        iva = np.flatnonzero(f_in == m_f)
+        if itr.size < 8 or iva.size == 0:
+            continue
+        if int(np.sum(a_tr[itr] == 0)) < 3 or int(np.sum(a_tr[itr] == 1)) < 3:
+            continue
+        omega_m, r2_m = _fit_arm_sym_oal_weights(Z_tr[itr], a_tr[itr], y_arr[itr])
+        omega_folds.append(omega_m)
+        r2_lin_folds.append(r2_m)
+        sel_m, s_m = _oal_scaled_subset(omega_m)
+        if sel_m.size == 0:
+            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_c, 1.0 - eta_c))
+            for lam in lam_grid:
+                e_oal_in_by_lam[lam][iva] = p_bar_m
+            continue
+        Zs_itr = Z_tr[itr][:, sel_m] * s_m[None, :]
+        Zs_iva = Z_tr[iva][:, sel_m] * s_m[None, :]
+        for lam in lam_grid:
+            p_iva = _fit_swap_sym_l2_logistic_diag(Zs_itr, a_tr[itr], Zs_iva, lam=lam)
+            e_oal_in_by_lam[lam][iva] = np.clip(p_iva, eta_c, 1.0 - eta_c)
+
+    if not omega_folds:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    omega_bar = np.mean(np.vstack(omega_folds), axis=0)
+    w_bar_max = float(np.max(omega_bar)) if omega_bar.size > 0 else 0.0
+    w_bar_sq = ((omega_bar / w_bar_max) ** 2) if w_bar_max > 1e-12 else np.zeros(p_dim, dtype=np.float64)
+    w_bar_sq_sum = float(np.sum(w_bar_sq))
+    r2_lin_bar = max(0.0, min(1.0, float(np.mean(r2_lin_folds))))
+
+    # Prognostic R^2 proxy for mu0_in / mu1_in (scale & swap invariant)
+    a_f = a_tr.astype(np.float64)
+    mu0_arr = np.asarray(mu0_in, dtype=np.float64).reshape(-1)
+    mu1_arr = np.asarray(mu1_in, dtype=np.float64).reshape(-1)
+    r2_mu_arms: list[float] = []
+    for arm_v, mu_a in ((0, mu0_arr), (1, mu1_arr)):
+        ma = a_tr == arm_v
+        va_y = float(np.var(y_arr[ma]))
+        if va_y > 1e-12:
+            mse_a = float(np.mean((y_arr[ma] - mu_a[ma]) ** 2))
+            r2_mu_arms.append(max(0.0, min(1.0, 1.0 - mse_a / va_y)))
+    r2_mu_bar = max(0.05, float(np.mean(r2_mu_arms)) if r2_mu_arms else 0.05)
+
+    def _eval_j(al0_cand: np.ndarray, al1_cand: np.ndarray) -> tuple[float, float]:
+        phi = (
+            (mu1_arr - mu0_arr)
+            + a_f * al1_cand * (y_arr - mu1_arr)
+            - (1.0 - a_f) * al0_cand * (y_arr - mu0_arr)
+        ) / sd_y_tr
+        var_aipw = float(np.var(phi, ddof=1)) / float(max(n_tr, 2))
+        # Prognostic score imbalance (catches nonlinear & orthogonal confounding!)
+        bal_mu = 0.5 * (
+            _weighted_smd_sq_1d(mu0_arr, a_tr, al0_cand, al1_cand)
+            + _weighted_smd_sq_1d(mu1_arr, a_tr, al0_cand, al1_cand)
+        )
+        # Outcome-weighted linear covariate imbalance (vectorized)
+        bal_x = 0.0
+        if w_bar_sq_sum > 1e-12 and r2_lin_bar > 1e-4:
+            w0_n = al0_cand[m0_tr] / max(float(np.sum(al0_cand[m0_tr])), 1e-12)
+            w1_n = al1_cand[m1_tr] / max(float(np.sum(al1_cand[m1_tr])), 1e-12)
+            diff_z = (w1_n @ Z_tr[m1_tr]) - (w0_n @ Z_tr[m0_tr])
+            bal_x = float(np.dot(w_bar_sq, diff_z * diff_z)) / w_bar_sq_sum
+        # Dimensionless MSE = Var(ATE)/Var(Y) + 2 * (Bias^2 proxy / Var(Y))
+        j_val = var_aipw + 2.0 * (r2_mu_bar * bal_mu + r2_lin_bar * bal_x)
+        return float(j_val), float(var_aipw)
+
+    j_base, var_base = _eval_j(al0_in_c, al1_in_c)
+    best_lam: float | None = None
+    best_tau = 0.0
+    best_j = j_base
+    best_var = var_base
+    tau_grid = (0.25, 0.50, 0.75, 1.0)
+    for lam in lam_grid:
+        e_o_in = e_oal_in_by_lam[lam]
+        al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max)
+        al1_o = np.clip(1.0 / e_o_in, 1.0, a_max)
+        for tau in tau_grid:
+            al0_t = (1.0 - tau) * al0_in_c + tau * al0_o
+            al1_t = (1.0 - tau) * al1_in_c + tau * al1_o
+            j_t, v_t = _eval_j(al0_t, al1_t)
+            if j_t < best_j - 1e-12:
+                best_j = j_t
+                best_var = v_t
+                best_tau = float(tau)
+                best_lam = float(lam)
+
+    # Require meaningful variance AND MSE reduction before blending away from full (X,A) weights
+    if best_lam is None or best_tau <= 0.0 or best_j >= 0.90 * j_base or best_var >= 0.85 * var_base:
+        diag.update({"j_base": j_base, "j_best": best_j, "var_base": var_base, "var_best": best_var})
+        return e_va_arr, a0_va_out, a1_va_out, diag
+
+    # 3. Refit winning Shortreed-Ertefaie OAL logistic model ONCE on all of D_{-k} -> predict Z_va
+    omega_full, _ = _fit_arm_sym_oal_weights(Z_tr, a_tr, y_arr)
+    sel_f, s_full = _oal_scaled_subset(omega_full)
+    if sel_f.size == 0:
+        e_oal_va = np.full(Z_va.shape[0], float(np.clip(np.mean(a_tr), eta_c, 1.0 - eta_c)), dtype=np.float64)
+    else:
+        e_oal_va = np.clip(
+            _fit_swap_sym_l2_logistic_diag(
+                Z_tr[:, sel_f] * s_full[None, :], a_tr, Z_va[:, sel_f] * s_full[None, :], lam=best_lam
+            ),
+            eta_c,
+            1.0 - eta_c,
+        )
+
+    e_va_blend = np.clip((1.0 - best_tau) * e_va_arr + best_tau * e_oal_va, eta_c, 1.0 - eta_c)
+    al0_oal_va = np.clip(1.0 / (1.0 - e_oal_va), 1.0, a_max)
+    al1_oal_va = np.clip(1.0 / e_oal_va, 1.0, a_max)
+    a0_blend = (
+        np.clip((1.0 - best_tau) * np.clip(a0_va_out, 1.0, a_max) + best_tau * al0_oal_va, 1.0, a_max)
+        if a0_va_out is not None
+        else None
+    )
+    a1_blend = (
+        np.clip((1.0 - best_tau) * np.clip(a1_va_out, 1.0, a_max) + best_tau * al1_oal_va, 1.0, a_max)
+        if a1_va_out is not None
+        else None
+    )
+    diag.update(
+        {
+            "active": True,
+            "tau": float(best_tau),
+            "lam": float(best_lam),
+            "j_base": float(j_base),
+            "j_best": float(best_j),
+            "var_base": float(var_base),
+            "var_best": float(best_var),
+            "ess_r_in_min": float(min(ess_r0_in, ess_r1_in)),
+        }
+    )
+    return e_va_blend, a0_blend, a1_blend, diag
+
+
 def _propensity_outcome_coupling_z(
     e_oof_raw: np.ndarray,
     a_int: np.ndarray,
@@ -1993,5 +2378,6 @@ __all__ = [
     "evaluate_cate_feasibility_and_blp",
     "evaluate_postfit_ate_feasibility",
     "evaluate_prefit_feasibility",
+    "fit_fold_local_oal_propensity_blend",
     "infer_empirical_support_status",
 ]

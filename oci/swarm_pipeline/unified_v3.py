@@ -9155,11 +9155,14 @@ class _ExactTimeRMSTArmModel:
         if small_n_arm:
             # Round 10 Track B3 (T2d): regularized small-n RMST stack competing ONLY
             # {km, ph_small, pool_cox} via 2-fold interval-density NLL CV (no nph/lgb/cox_inter).
+            # Event-count-scaled ridge (lambda ~ n_events) matches Breslow Fisher information.
             fit_compact_sm = partial(self._fit_breslow_beta_compact, preserve_clipping=self.v35_enhanced)
             cv_f_sm = loc_folds % 2
             uniq_sm = np.unique(cv_f_sm)
-            lam_sm_grid = (80.0, 24.0)
-            best_sm_lam = 80.0
+            lam_hi_sm = max(12.0, 3.0 * float(max(n_events, 1)))
+            lam_lo_sm = max(4.0, 1.0 * float(max(n_events, 1)))
+            lam_sm_grid = (lam_hi_sm, lam_lo_sm)
+            best_sm_lam = lam_hi_sm
             allow_ph_sm = bool(bf_a.n_rows >= 8 and n_events >= 4)
             oof_l_km_sm = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
             oof_l_ph_sm = {lam: np.full(bf_a.n_rows, np.nan, dtype=np.float64) for lam in lam_sm_grid}
@@ -9287,35 +9290,36 @@ class _ExactTimeRMSTArmModel:
                         w_sm[slot_i] = float(w_fit_sm[pos_s])
                 # Empirical-Bayes minimum-dispersion safeguard: if covariates vary and
                 # highest-ridge pool_cox or ph_small is within 0.005 NLL of constant KM,
-                # preserve >= 0.15 regularized covariate weight (zero constant collapse!).
-                if has_varying_cov and (float(w_sm[1]) + float(w_sm[5])) < 0.15:
-                    nll_ph80 = (
-                        -float(np.mean(np.log(np.maximum(oof_l_ph_sm[80.0][mask_sm], 1e-6))))
-                        if (ph_ok_sm and ph_cols_full.size > 0 and np.all(np.isfinite(oof_l_ph_sm[80.0][mask_sm])))
+                # preserve >= 0.35 regularized covariate weight (zero constant/extreme-slope collapse!).
+                if has_varying_cov and (float(w_sm[1]) + float(w_sm[5])) < 0.35:
+                    nll_ph_hi = (
+                        -float(np.mean(np.log(np.maximum(oof_l_ph_sm[lam_hi_sm][mask_sm], 1e-6))))
+                        if (ph_ok_sm and ph_cols_full.size > 0 and np.all(np.isfinite(oof_l_ph_sm[lam_hi_sm][mask_sm])))
                         else float("inf")
                     )
                     pref_slot = -1
                     if has_pool_ref_sm and math.isfinite(nll_pcox_sm) and nll_pcox_sm <= nll_km_sm + 0.005:
                         pref_slot = 5
-                    elif ph_cols_full.size > 0 and math.isfinite(nll_ph80) and nll_ph80 <= nll_km_sm + 0.005:
+                    elif ph_cols_full.size > 0 and math.isfinite(nll_ph_hi) and nll_ph_hi <= nll_km_sm + 0.005:
                         pref_slot = 1
-                        best_sm_lam = 80.0
+                        best_sm_lam = lam_hi_sm
                     elif ph_cols_full.size > 0 and math.isfinite(best_ph_nll_sm) and best_ph_nll_sm <= nll_km_sm + 0.005:
                         pref_slot = 1
                     if pref_slot >= 0:
-                        w_sm = 0.85 * w_sm
-                        w_sm[pref_slot] += 0.15
+                        w_sm = 0.65 * w_sm
+                        w_sm[pref_slot] += 0.35
                     elif has_pool_ref_sm and (not pcox_ok_sm) and (not allow_ph_sm):
-                        # Ultra-low-event small-n arm (e.g. ev_tot=4..6, arm_ev<4): inherit 20%
-                        # heavily-regularized (lambda=80) swap-symmetric pooled Cox curve.
-                        w_sm = 0.80 * w_sm
-                        w_sm[5] += 0.20
+                        # Ultra-low-event small-n arm (e.g. ev_tot=4..6, arm_ev<4): inherit
+                        # event-count-regularized swap-symmetric pooled Cox curve without
+                        # double-shrinking dispersion into slope >> 1.
+                        w_sm = 0.25 * w_sm
+                        w_sm[5] += 0.75
             elif has_varying_cov:
                 if has_pool_ref_sm:
-                    w_sm = np.array([0.75, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0], dtype=np.float64)
+                    w_sm = np.array([0.25, 0.0, 0.0, 0.0, 0.0, 0.75, 0.0], dtype=np.float64)
                 elif ph_cols_full.size > 0:
-                    w_sm = np.array([0.80, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
-                    best_sm_lam = 80.0
+                    w_sm = np.array([0.50, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+                    best_sm_lam = lam_hi_sm
 
             if ph_cols_full.size > 0 and float(w_sm[1]) > 1e-6:
                 l0_ph_sm, c_ph_sm = fit_compact_sm(
@@ -10455,10 +10459,11 @@ class _PooledRMSTCensorModel:
         # Breslow L2 partial likelihood is algebraically exact-symmetric under s -> -s;
         # LGB trees (and event Cox) are symmetrized across (+s, -s) for bit-exact symmetry.
         if r10_small_ev:
-            # Strictly A-swap-symmetric inner 2-fold interval-density NLL CV over strong ridges
-            # when n_ev_tot >= 8, or fixed heavy ridge lambda=80.0 when 2 <= n_ev_tot < 8
+            # Strictly A-swap-symmetric inner 2-fold interval-density NLL CV over event-count-scaled
+            # ridges (lambda ~ n_ev_tot matching Breslow Fisher information) when n_ev_tot >= 8,
+            # or fixed event-scaled ridge lambda = max(4.0, 1.5 * n_ev_tot) when 2 <= n_ev_tot < 8
             # (disable LightGBM in small-n/low-event regime to prevent tree overfitting).
-            cox_lam = 80.0
+            cox_lam = max(4.0, 1.5 * float(max(n_ev_tot, 1)))
             if n_ev_tot >= 8:
                 cv2 = np.zeros(n, dtype=np.int64)
                 for arm_v in (0, 1):
@@ -10470,7 +10475,11 @@ class _PooledRMSTCensorModel:
                         )
                         for pos_r, r_i in enumerate(ord_a):
                             cv2[r_i] = pos_r % 2
-                lam_cands = (80.0, 24.0, 8.0)
+                lam_cands = (
+                    max(16.0, 4.0 * float(n_ev_tot)),
+                    max(6.0, 1.5 * float(n_ev_tot)),
+                    max(2.0, 0.5 * float(n_ev_tot)),
+                )
                 best_nll_p = float("inf")
                 for lam_c in lam_cands:
                     oof_lik = np.full(n, np.nan, dtype=np.float64)
@@ -12240,6 +12249,10 @@ class _OuterFoldResult:
     inner_encounter_maps: int = 0
     inner_encounter_widths: tuple[dict[str, int], ...] = ()
     e_va_raw: np.ndarray | None = None
+    e_ate_va: np.ndarray | None = None
+    alpha0_ate_va: np.ndarray | None = None
+    alpha1_ate_va: np.ndarray | None = None
+    oal_diag: dict[str, Any] = field(default_factory=dict)
     arm_cal_diag: dict[str, Any] = field(default_factory=dict)
     cate_bag_var_va: np.ndarray | None = None
     fitted_fold_state: Any = None
@@ -15953,6 +15966,7 @@ def _fit_outer_fold_universe(
     use_r10_cate_family_eb: bool = False,
     use_r10_bin_logodds_cal: bool = False,
     use_r10_prop_null_cand: bool = False,
+    use_r10_oal_propensity: bool = False,
     raw_manual_va: np.ndarray | None = None,
     n_outer_folds: int = 5,
     capture_fitted_state: bool = False,
@@ -16755,6 +16769,8 @@ def _fit_outer_fold_universe(
     riesz_w1_k: dict[str, float] = {}
     riesz_ess0_k = 0.0
     riesz_ess1_k = 0.0
+    X_tr_xa_r: np.ndarray | None = None
+    X_va_xa_r: np.ndarray | None = None
     if v35_enhanced and mode == "full":
         bf_xa_tr_r = _drop_mil_blocks_from_bundle(bf_tr_base if bf_tr_base is not None else bf_tr)
         bf_xa_va_r = _drop_mil_blocks_from_bundle(bf_va)
@@ -17766,6 +17782,39 @@ def _fit_outer_fold_universe(
             "stage_a_arm0_params": cal_ref_0.params,
             "stage_a_arm1_params": cal_ref_1.params,
         }
+
+    # 3b. Round 10 Track B1+: Strictly D_{-k}-local Shortreed-Ertefaie outcome-adaptive L2
+    #     propensity & Riesz blend for deployed TMLE ATE ONLY (keeps (X,A)-only e_va/e_q,
+    #     Gate I4 positivity, stratified bounds, and .fit()/.predict()/.save()/.load() untouched!).
+    e_ate_va_k: np.ndarray | None = None
+    alpha0_ate_va_k: np.ndarray | None = None
+    alpha1_ate_va_k: np.ndarray | None = None
+    oal_diag_k: dict[str, Any] = {}
+    if (
+        use_r10_oal_propensity
+        and v35_enhanced
+        and mode == "full"
+        and X_tr_xa_r is not None
+        and X_va_xa_r is not None
+    ):
+        from .feasibility import fit_fold_local_oal_propensity_blend
+
+        e_ate_va_k, alpha0_ate_va_k, alpha1_ate_va_k, oal_diag_k = fit_fold_local_oal_propensity_blend(
+            X_tr=X_tr_xa_r,
+            X_va=X_va_xa_r,
+            a_tr_int=A_tr_int,
+            y_tr=Y_in_eff,
+            e_in=e_in,
+            e_va=e_va,
+            alpha0_in=alpha0_in_k,
+            alpha1_in=alpha1_in_k,
+            alpha0_va=alpha0_va_k,
+            alpha1_va=alpha1_va_k,
+            mu0_in=mu0_in,
+            mu1_in=mu1_in,
+            in_folds=in_folds,
+            eta_clip=eta_clip_k,
+        )
 
     # 4. Inner-OOF TMLE & Orthogonal Residuals strictly inside tr (ZERO va contact!)
     mu0_in_raw = mu0_in.copy()
@@ -19226,6 +19275,10 @@ def _fit_outer_fold_universe(
         e_va=e_va,
         e_q=e_q,
         e_va_raw=e_va_unclipped,
+        e_ate_va=e_ate_va_k,
+        alpha0_ate_va=alpha0_ate_va_k,
+        alpha1_ate_va=alpha1_ate_va_k,
+        oal_diag=oal_diag_k,
         mu0_va=mu0_va_s * y_scale_k + y_loc_k,
         mu1_va=mu1_va_s * y_scale_k + y_loc_k,
         mu0_q=mu0_q_s * y_scale_k + y_loc_k,
@@ -21559,9 +21612,12 @@ class _OutsideInCausalPipelineBase:
         # Initialize ALL outer-fold arrays with NaN sentinels + write-once counters (ZERO np.empty!)
         e_oof = np.full(n, np.nan, dtype=np.float64)
         e_oof_raw = np.full(n, np.nan, dtype=np.float64)
+        e_ate_oof = np.full(n, np.nan, dtype=np.float64)
         g_at_t_oof: np.ndarray | None = np.full(n, np.nan, dtype=np.float64) if is_rmst else None
         alpha0_oof = np.full(n, np.nan, dtype=np.float64)
         alpha1_oof = np.full(n, np.nan, dtype=np.float64)
+        alpha0_ate_oof = np.full(n, np.nan, dtype=np.float64)
+        alpha1_ate_oof = np.full(n, np.nan, dtype=np.float64)
         mu0_oof = np.full(n, np.nan, dtype=np.float64)
         mu1_oof = np.full(n, np.nan, dtype=np.float64)
         delta_oof = np.full(n, np.nan, dtype=np.float64)
@@ -21921,6 +21977,7 @@ class _OutsideInCausalPipelineBase:
                     "use_r10_cate_family_eb": bool(getattr(self, "use_r10_cate_family_eb", False)),
                     "use_r10_bin_logodds_cal": bool(getattr(self, "use_r10_bin_logodds_cal", False)),
                     "use_r10_prop_null_cand": bool(getattr(self, "use_r10_prop_null_cand", False)),
+                    "use_r10_oal_propensity": bool(getattr(self, "use_r10_iv_gate_i3", False)),
                     "raw_manual_va": (
                         np.asarray(study.X_manual_ctx[va], dtype=np.float64)
                         if (wide_inner is not None and study.X_manual_ctx is not None)
@@ -21969,9 +22026,16 @@ class _OutsideInCausalPipelineBase:
         for (k, va, bf_va), fk in zip(fold_meta, fold_results, strict=True):
             e_oof[va], e_qf[k] = fk.e_va, fk.e_q
             e_oof_raw[va] = fk.e_va_raw if fk.e_va_raw is not None else fk.e_va
+            e_ate_oof[va] = fk.e_ate_va if fk.e_ate_va is not None else fk.e_va
             if fk.alpha0_va is not None and fk.alpha1_va is not None:
                 alpha0_oof[va] = fk.alpha0_va
                 alpha1_oof[va] = fk.alpha1_va
+            if fk.alpha0_ate_va is not None and fk.alpha1_ate_va is not None:
+                alpha0_ate_oof[va] = fk.alpha0_ate_va
+                alpha1_ate_oof[va] = fk.alpha1_ate_va
+            elif fk.alpha0_va is not None and fk.alpha1_va is not None:
+                alpha0_ate_oof[va] = fk.alpha0_va
+                alpha1_ate_oof[va] = fk.alpha1_va
             mu0_oof[va], mu0_qf[k] = fk.mu0_va, fk.mu0_q
             mu1_oof[va], mu1_qf[k] = fk.mu1_va, fk.mu1_q
             delta_oof[va], delta_qf[k] = fk.delta_va, fk.delta_q
@@ -23842,12 +23906,12 @@ class _OutsideInCausalPipelineBase:
 
         # Stage 2: Exact cross-fitted TMLE ATE + boundary-aware variance on untouched outer-OOF predictions
         has_riesz_oof = bool(
-            self._v35_enhanced and np.all(np.isfinite(alpha0_oof)) and np.all(np.isfinite(alpha1_oof))
+            self._v35_enhanced and np.all(np.isfinite(alpha0_ate_oof)) and np.all(np.isfinite(alpha1_ate_oof))
         )
         ate_res = _honest_tmle_ate_and_ci(
             A,
             Y_eval_oof,
-            e_oof,
+            e_ate_oof,
             mu0_oof,
             mu1_oof,
             folds,
@@ -23858,8 +23922,8 @@ class _OutsideInCausalPipelineBase:
             t_norm_ctx=t_norm_ctx,
             ev_ctx=ev_ctx,
             use_rmst_boundary_floor=self._v34_hardened,
-            alpha0_oof=alpha0_oof if has_riesz_oof else None,
-            alpha1_oof=alpha1_oof if has_riesz_oof else None,
+            alpha0_oof=alpha0_ate_oof if has_riesz_oof else None,
+            alpha1_oof=alpha1_ate_oof if has_riesz_oof else None,
             relative_continuous=self._v35_enhanced,
             report_target_sensitivity=self._v35_enhanced,
             v35_enhanced=self._v35_enhanced,
