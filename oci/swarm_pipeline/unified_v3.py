@@ -58,12 +58,14 @@ from oci.swarm_pipeline.phrase_adjustment import (
 from oci.swarm_pipeline.round3_components import (
     SENTENCE_SET_MAX_EXACT_SENTENCES,
     CalibrationFolds,
+    CrossModalBilinearModel,
     SentenceSetSplit,
     SentenceSetStudyCache,
     build_mkl_tensor_feature_dicts,
     effective_supported_horizon,
     eval_g3_weibull4_wall_gate,
     fit_calibrated_riesz_sl_arm,
+    fit_crossfit_xmodal_bilinear_features,
     fit_transform_sentence_set_blocks,
     group_km_times,
     km_censor_survival_at,
@@ -1089,6 +1091,7 @@ class _CanonicalFeatureAdapter:
         self.keep_idx = np.zeros(0, dtype=np.int64)
         self.col_order = np.zeros(0, dtype=np.int64)
         self.flip_mask = np.zeros(0, dtype=np.float64)
+        self._r10_xmodal_model: CrossModalBilinearModel | None = None
 
     def fit_transform(self, X: np.ndarray, scores: np.ndarray | None = None) -> np.ndarray:
         n, p = X.shape
@@ -6840,6 +6843,58 @@ class _ClippedBreslowCoefficients:
         return eta
 
 
+_R10_XMODAL_POOL_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tab", ("manual",)),
+    ("mod", ("modality_presence",)),
+    ("ts", ("longitudinal_ts",)),
+    ("enc", ("encounter",)),
+    ("tnum", ("text_num_neural", "text_numeric")),
+    ("txt_sem", ("text_embed_sem", "text_embed_drift", "text_svd")),
+    ("txt_lex", ("text_lexical",)),
+)
+
+
+def _extract_r10_xmodal_pools_single(bf: _BlockBundle) -> list[tuple[str, np.ndarray]]:
+    """Extract modality-partitioned pools from one _BlockBundle (zero MIL/cadence/arm blocks)."""
+    out: list[tuple[str, np.ndarray]] = []
+    for p_nm, b_keys in _R10_XMODAL_POOL_SPECS:
+        mats = [
+            bf.blocks[bk]
+            for bk in b_keys
+            if bk in bf.blocks and bf.blocks[bk].ndim == 2 and bf.blocks[bk].shape[1] > 0
+        ]
+        if mats:
+            out.append((p_nm, np.hstack(mats) if len(mats) > 1 else mats[0]))
+    return out
+
+
+def _build_r10_xmodal_pools_multi(
+    bf_tr: _BlockBundle,
+    bf_evs: Sequence[_BlockBundle | None],
+    *,
+    sent_tr: SentenceSetSplit | None = None,
+    sent_evs: Sequence[SentenceSetSplit | None] | None = None,
+) -> tuple[list[tuple[str, np.ndarray]], list[list[tuple[str, np.ndarray]]]]:
+    """Build aligned training & evaluation modality pools for T1a cross-modal bilinear discovery."""
+    pools_tr = _extract_r10_xmodal_pools_single(bf_tr)
+    pools_evs: list[list[tuple[str, np.ndarray]]] = [
+        (_extract_r10_xmodal_pools_single(be) if be is not None else [])
+        for be in bf_evs
+    ]
+    if sent_tr is not None and sent_tr.active:
+        s_evs_use = list(sent_evs) if sent_evs is not None else [None] * len(bf_evs)
+        if all((be is None) or (se is not None) for be, se in zip(bf_evs, s_evs_use, strict=True)):
+            st_tr, st_evs = fit_transform_sentence_set_blocks(sent_tr, s_evs_use, max_rank=16)
+            if st_tr.shape[1] > 0:
+                pools_tr.append(("txt_sent", st_tr))
+                for ei, be in enumerate(bf_evs):
+                    if be is not None and st_evs[ei].shape[1] == st_tr.shape[1]:
+                        pools_evs[ei].append(("txt_sent", st_evs[ei]))
+    if len(pools_tr) < 2:
+        return [], [[] for _ in bf_evs]
+    return pools_tr, pools_evs
+
+
 class _ExactTimeRMSTArmModel:
     """V3.3/V3.4 exact-event-time non-PH Breslow-cloglog survival model + continuous-time martingale AIPCW."""
 
@@ -6853,6 +6908,7 @@ class _ExactTimeRMSTArmModel:
         fast_subfold: bool = False,
         v35_enhanced: bool = False,
         use_r9_nonlinear_screen: bool = False,
+        use_r10_xmodal_bilin: bool = False,
     ) -> None:
         self.eta_g = float(eta_g)
         self.max_times = max(32, int(max_times))
@@ -6861,6 +6917,7 @@ class _ExactTimeRMSTArmModel:
         self.fast_subfold = bool(fast_subfold)
         self.v35_enhanced = bool(v35_enhanced)
         self.use_r9_nonlinear_screen = bool(use_r9_nonlinear_screen)
+        self.use_r10_xmodal_bilin = bool(use_r10_xmodal_bilin)
         self.jb_t: ExactJointBlockRidgeModel | None = None
         self.jb_ev: ExactJointBlockRidgeModel | None = None
         self.adapter = _CanonicalFeatureAdapter(
@@ -7016,6 +7073,16 @@ class _ExactTimeRMSTArmModel:
             ad.fit_transform(Xc, scores=sc_use)
         else:
             ad.fit_transform(Xc, scores=sc)
+        if self.use_r10_xmodal_bilin and float(np.std(M_1)) > 1e-12:
+            pools_rmst = _extract_r10_xmodal_pools_single(bf)
+            if len(pools_rmst) >= 2:
+                tvecs_r = [M_1, M_2] if float(np.std(M_2)) > 1e-12 else [M_1]
+                z_xb_r, _, _, _, d_xb_r = fit_crossfit_xmodal_bilinear_features(
+                    pools_rmst, [], tvecs_r,
+                    max_out_features=6, alpha_fwer=0.10, return_parents=False,
+                )
+                if z_xb_r.shape[1] > 0:
+                    ad._r10_xmodal_model = d_xb_r.get("model")
         return jb_1, jb_2, ad
 
     @staticmethod
@@ -7036,7 +7103,18 @@ class _ExactTimeRMSTArmModel:
             s_e = jb_ev.train_loo_pred[:, None]
         else:
             s_e = jb_ev.predict(bf)[:, None]
-        return np.hstack([s_t, s_e, Zc]) if Zc.shape[1] else np.hstack([s_t, s_e])
+        parts_z: list[np.ndarray] = [s_t, s_e]
+        if Zc.shape[1]:
+            parts_z.append(Zc)
+        xm_mod = getattr(ad, "_r10_xmodal_model", None)
+        if xm_mod is not None and xm_mod.hit_specs:
+            if is_train and xm_mod.Z_tr_cf.shape[0] == bf.n_rows:
+                z_xb = xm_mod.Z_tr_cf
+            else:
+                z_xb = xm_mod.transform(_extract_r10_xmodal_pools_single(bf))[0]
+            if z_xb.shape[1] > 0:
+                parts_z.append(z_xb)
+        return np.hstack(parts_z)
 
     def _extract_exact_grid(self, t_a: np.ndarray, ev_a: np.ndarray, *, is_censor: bool) -> np.ndarray:
         t_lo = (t_a >= 0.0) if self.v34_exact_rmst else (t_a > 0.0)
@@ -8729,10 +8807,12 @@ class _PooledRMSTCensorModel:
         v35_enhanced: bool = False,
         is_censor: bool = True,
         use_r9_nonlinear_screen: bool = False,
+        use_r10_xmodal_bilin: bool = False,
     ) -> None:
         self.v35_enhanced = bool(v35_enhanced)
         self.is_censor = bool(is_censor)
         self.use_r9_nonlinear_screen = bool(use_r9_nonlinear_screen)
+        self.use_r10_xmodal_bilin = bool(use_r10_xmodal_bilin)
         self.max_times = max(32, int(max_times))
         self.seed = int(seed)
         self.z_proj: tuple[ExactJointBlockRidgeModel, ExactJointBlockRidgeModel, _CanonicalFeatureAdapter] | None = None
@@ -8767,6 +8847,7 @@ class _PooledRMSTCensorModel:
             seed=self.seed,
             v34_exact_rmst=True,
             use_r9_nonlinear_screen=self.use_r9_nonlinear_screen,
+            use_r10_xmodal_bilin=self.use_r10_xmodal_bilin,
         )
         grid = helper._extract_exact_grid(t_norm, ev, is_censor=self.is_censor)
         if len(grid) == 0:
@@ -8970,6 +9051,7 @@ def _fit_rmst_arm_pair_v34(
     use_pooled_ce: bool = True,
     v35_enhanced: bool = False,
     use_r9_nonlinear_screen: bool = False,
+    use_r10_xmodal_bilin: bool = False,
 ) -> tuple[_ExactTimeRMSTArmModel, _ExactTimeRMSTArmModel]:
     """Fit arm-0 and arm-1 exact-time RMST models with optional swap-symmetric pooled censoring."""
     a_arr = np.asarray(a_fit, dtype=np.float64)
@@ -8995,14 +9077,16 @@ def _fit_rmst_arm_pair_v34(
             itr_p = np.where(cv_all != ik)[0]
             if len(itr_p) >= 36:
                 pm_ik = _PooledRMSTCensorModel(
-                    max_times=max_times, seed=seed + 613 + ik * 7, v35_enhanced=v35_enhanced
+                    max_times=max_times, seed=seed + 613 + ik * 7, v35_enhanced=v35_enhanced,
+                    use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                 ).fit(
                     bf_fit.slice_rows(itr_p), a_arr[itr_p], t_fit[itr_p], ev_fit[itr_p]
                 )
                 if pm_ik.has_cox or pm_ik.has_lgb:
                     oof_models[ik] = pm_ik
         pm_ref = _PooledRMSTCensorModel(
-            max_times=max_times, seed=seed + 641, v35_enhanced=v35_enhanced
+            max_times=max_times, seed=seed + 641, v35_enhanced=v35_enhanced,
+            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
         ).fit(
             bf_fit, a_arr, t_fit, ev_fit
         )
@@ -9021,6 +9105,7 @@ def _fit_rmst_arm_pair_v34(
                         v35_enhanced=v35_enhanced,
                         is_censor=False,
                         use_r9_nonlinear_screen=True,
+                        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                     ).fit(bf_fit.slice_rows(itr_p), a_arr[itr_p], t_fit[itr_p], ev_fit[itr_p])
                     if pev_ik.has_cox or pev_ik.has_lgb:
                         oof_ev_models[ik] = pev_ik
@@ -9030,6 +9115,7 @@ def _fit_rmst_arm_pair_v34(
                 v35_enhanced=v35_enhanced,
                 is_censor=False,
                 use_r9_nonlinear_screen=True,
+                use_r10_xmodal_bilin=use_r10_xmodal_bilin,
             ).fit(bf_fit, a_arr, t_fit, ev_fit)
             if oof_ev_models and (pev_ref.has_cox or pev_ref.has_lgb):
                 ev0_ctx = {"oof_models": oof_ev_models, "refit_model": pev_ref, "arm_sign": -1.0}
@@ -9038,10 +9124,12 @@ def _fit_rmst_arm_pair_v34(
     s0 = _ExactTimeRMSTArmModel(
         max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce,
         v35_enhanced=v35_enhanced, use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
     ).fit(bf_fit.slice_rows(loc0), t_fit[loc0], ev_fit[loc0], f0, pooled_ce_ctx=p0_ctx, pooled_ev_ctx=ev0_ctx)
     s1 = _ExactTimeRMSTArmModel(
         max_times=max_times, seed=seed, v34_exact_rmst=v34_exact_rmst, fast_subfold=not use_pooled_ce,
         v35_enhanced=v35_enhanced, use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
     ).fit(bf_fit.slice_rows(loc1), t_fit[loc1], ev_fit[loc1], f1, pooled_ce_ctx=p1_ctx, pooled_ev_ctx=ev1_ctx)
     return s0, s1
 
@@ -10445,6 +10533,7 @@ def _fit_propensity_models_set(
     sent_q: SentenceSetSplit | None = None,
     use_centered_tensor: bool = False,
     use_r9_nonlinear_screen: bool = False,
+    use_r10_xmodal_bilin: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit propensity candidate library strictly on bf_tr with complete key coverage."""
     cad_w = _outcome_adaptive_cadence_weights(bf_tr, A_tr, y_surr_tr)
@@ -10477,6 +10566,8 @@ def _fit_propensity_models_set(
         )
         if use_r9_nonlinear_screen and mode == "full":
             keys_expected = (*keys_expected, "e_add_gam")
+        if use_r10_xmodal_bilin and mode == "full":
+            keys_expected = (*keys_expected, "e_xmodal_bilin")
     else:
         keys_expected = ("e_block", "e_l1", "e_pair_spline", "e_ard_kernel", "e_iso_rbf", "e_et", "e_lgb")
     if len(A_tr) < 10 or float(np.std(A_tr)) < 1e-12:
@@ -10559,6 +10650,64 @@ def _fit_propensity_models_set(
     out["e_block"] = _fit_joint_block_logistic(
         bf_tr, bf_va, bf_q, A_tr, inner_cv_folds, swap_symmetrize=False
     )[:2]
+
+    # Round 10 T1a: strictly (X, A)-only 2-fold internal cross-fitted cross-modal bilinear learner
+    if use_r10_xmodal_bilin and mode == "full" and v33_deep:
+        bf_evs_xb: list[_BlockBundle | None] = [bf_va] + ([bf_q] if bf_q is not None else [])
+        sent_evs_xb: list[SentenceSetSplit | None] = [sent_va] + ([sent_q] if bf_q is not None else [])
+        p_tr_xb, p_evs_xb = _build_r10_xmodal_pools_multi(
+            bf_tr, bf_evs_xb, sent_tr=sent_tr, sent_evs=sent_evs_xb
+        )
+        if p_tr_xb:
+            Z_xb_tr, Z_xb_evs, P_xb_tr, P_xb_evs, _ = fit_crossfit_xmodal_bilinear_features(
+                p_tr_xb, p_evs_xb, [A_tr - float(np.mean(A_tr))],
+                max_out_features=12, alpha_fwer=0.10, return_parents=True,
+            )
+        else:
+            Z_xb_tr = np.zeros((bf_tr.n_rows, 0), dtype=np.float64)
+            Z_xb_evs = [np.zeros((n_va, 0), dtype=np.float64)] + ([np.zeros((n_q, 0), dtype=np.float64)] if bf_q is not None else [])
+            P_xb_tr = np.zeros((bf_tr.n_rows, 0), dtype=np.float64)
+            P_xb_evs = [np.zeros((n_va, 0), dtype=np.float64)] + ([np.zeros((n_q, 0), dtype=np.float64)] if bf_q is not None else [])
+        if Z_xb_tr.shape[1] > 0:
+            Z_xb_va = Z_xb_evs[0]
+            Z_xb_q = Z_xb_evs[1] if bf_q is not None else None
+            z_nms = [f"r10_xb__{j:02d}" for j in range(Z_xb_tr.shape[1])]
+            bf_xb_tr = _attach_single_mil_block(bf_tr, Z_xb_tr, z_nms, block_name="r10_xmodal_bilin")
+            bf_xb_va = _attach_single_mil_block(bf_va, Z_xb_va, z_nms, block_name="r10_xmodal_bilin")
+            bf_xb_q = _attach_single_mil_block(bf_q, Z_xb_q, z_nms, block_name="r10_xmodal_bilin") if (bf_q is not None and Z_xb_q is not None) else None
+            aug_tr = Z_xb_tr
+            aug_va = Z_xb_va
+            aug_q = Z_xb_q
+            if P_xb_tr.shape[1] > 0:
+                P_xb_va = P_xb_evs[0]
+                P_xb_q = P_xb_evs[1] if bf_q is not None else None
+                p_nms = [f"r10_xp__{j:02d}" for j in range(P_xb_tr.shape[1])]
+                bf_xb_tr = _attach_single_mil_block(bf_xb_tr, P_xb_tr, p_nms, block_name="r10_xmodal_parents")
+                bf_xb_va = _attach_single_mil_block(bf_xb_va, P_xb_va, p_nms, block_name="r10_xmodal_parents")
+                if bf_xb_q is not None and P_xb_q is not None:
+                    bf_xb_q = _attach_single_mil_block(bf_xb_q, P_xb_q, p_nms, block_name="r10_xmodal_parents")
+                aug_tr = np.hstack([Z_xb_tr, P_xb_tr])
+                aug_va = np.hstack([Z_xb_va, P_xb_va])
+                aug_q = np.hstack([Z_xb_q, P_xb_q]) if (Z_xb_q is not None and P_xb_q is not None) else None
+            out["e_xmodal_bilin"] = _fit_joint_block_logistic(
+                bf_xb_tr, bf_xb_va, bf_xb_q, A_tr, inner_cv_folds if is_refit else None, swap_symmetrize=True
+            )[:2]
+            # Expose discovered cross-modal bilinear factors to tree & nonlinear propensity learners
+            Xt_tr_w = np.hstack([Xt_tr_w, aug_tr]) if Xt_tr_w.shape[1] else aug_tr
+            Xt_va_w = np.hstack([Xt_va_w, aug_va]) if Xt_va_w.shape[1] else aug_va
+            Xt_q_w = (np.hstack([Xt_q_w, aug_q]) if Xt_q_w.shape[1] else aug_q) if (Xt_q_w is not None and aug_q is not None) else Xt_q_w
+            Xc_tr_w = np.hstack([Xc_tr_w, aug_tr]) if Xc_tr_w.shape[1] else aug_tr
+            Xc_va_w = np.hstack([Xc_va_w, aug_va]) if Xc_va_w.shape[1] else aug_va
+            Xc_q_w = (np.hstack([Xc_q_w, aug_q]) if Xc_q_w.shape[1] else aug_q) if (Xc_q_w is not None and aug_q is not None) else Xc_q_w
+            Xc_tr_nl = np.hstack([Xc_tr_nl, aug_tr]) if Xc_tr_nl.shape[1] else aug_tr
+            Xc_va_nl = np.hstack([Xc_va_nl, aug_va]) if Xc_va_nl.shape[1] else aug_va
+            Xc_q_nl = (np.hstack([Xc_q_nl, aug_q]) if Xc_q_nl.shape[1] else aug_q) if (Xc_q_nl is not None and aug_q is not None) else Xc_q_nl
+            boost_nl = (float(np.max(rel_nl)) if rel_nl.size else 1.0) + 2.0
+            boost_w = (float(np.max(rel_w)) if rel_w.size else 1.0) + 2.0
+            rel_nl = np.concatenate([rel_nl, np.full(aug_tr.shape[1], boost_nl, dtype=np.float64)])
+            rel_w = np.concatenate([rel_w, np.full(aug_tr.shape[1], boost_w, dtype=np.float64)])
+        else:
+            out["e_xmodal_bilin"] = out["e_block"]
     out["e_lgb"] = _fit_lgb_binary(Xt_tr, Xt_va, Xt_q, A_tr, n_estimators=n_lgb, seed=seed, swap_symmetrize=True)
     if use_d5:
         if use_r9_nonlinear_screen:
@@ -10584,6 +10733,7 @@ def _fit_propensity_models_set(
             max_rank_struct=32, max_rank_text=48, max_rank_tensor=32,
             use_centered_tensor=use_centered_tensor,
             include_sem_and_struct_tensors=use_r9_nonlinear_screen,
+            include_r10_extended_blocks=use_r10_xmodal_bilin,
         )
         if kord_e:
             bf_mkl_tr = _BlockBundle(kb_tr_e, kfn_e, kord_e)
@@ -10679,6 +10829,7 @@ def _fit_arm_outcome_models_set(
     sent_q: SentenceSetSplit | None = None,
     use_r9_nonlinear_screen: bool = False,
     use_r9_anti_sym: bool = False,
+    use_r10_xmodal_bilin: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit arm outcome candidate library strictly on bf_a with 100% complete keys (declared fallback)."""
     use_d5 = bool(enable_d5_lgb and mode == "full" and v33_deep)
@@ -10702,6 +10853,8 @@ def _fit_arm_outcome_models_set(
             )
             if use_r9_nonlinear_screen and mode == "full":
                 keys_expected = (*keys_expected, "m_add_gam")
+            if use_r10_xmodal_bilin and mode == "full":
+                keys_expected = (*keys_expected, "m_xmodal_bilin")
         else:
             keys_expected = ("m_block", "m_l1", "m_pair_spline", "m_ard_kernel", "m_iso_rbf", "m_et", "m_lgb")
     else:
@@ -10719,7 +10872,12 @@ def _fit_arm_outcome_models_set(
                 "m_mr_huber_lin",
                 "m_mr_huber_lgb",
             )
-            keys_expected = base_c + (("m_lgb_d5",) if use_d5 else ()) + (("m_add_gam",) if (use_r9_nonlinear_screen and mode == "full") else ())
+            keys_expected = (
+                base_c
+                + (("m_lgb_d5",) if use_d5 else ())
+                + (("m_add_gam",) if (use_r9_nonlinear_screen and mode == "full") else ())
+                + (("m_xmodal_bilin",) if (use_r10_xmodal_bilin and mode == "full") else ())
+            )
         else:
             keys_expected = (
                 "m_block",
@@ -10817,8 +10975,67 @@ def _fit_arm_outcome_models_set(
         n_lgb_d5 = n_lgb
     out: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
+    # Round 10 T1a: within-arm cross-fitted cross-modal bilinear outcome learner (exact affine/swap invariance)
+    bf_xb_arm_t: _BlockBundle | None = None
+    bf_xb_arm_v: _BlockBundle | None = None
+    bf_xb_arm_q: _BlockBundle | None = None
+    if use_r10_xmodal_bilin and mode == "full" and v33_deep:
+        bf_evs_xa: list[_BlockBundle | None] = [bf_va] + ([bf_q] if bf_q is not None else [])
+        sent_evs_xa: list[SentenceSetSplit | None] = [sent_va] + ([sent_q] if bf_q is not None else [])
+        p_tr_xa, p_evs_xa = _build_r10_xmodal_pools_multi(
+            bf_a, bf_evs_xa, sent_tr=sent_a, sent_evs=sent_evs_xa
+        )
+        if p_tr_xa:
+            Z_xa_tr, Z_xa_evs, P_xa_tr, P_xa_evs, _ = fit_crossfit_xmodal_bilinear_features(
+                p_tr_xa, p_evs_xa, [y_a - float(np.mean(y_a))],
+                max_out_features=12, alpha_fwer=0.10, return_parents=True,
+            )
+            if Z_xa_tr.shape[1] > 0:
+                Z_xa_va = Z_xa_evs[0]
+                Z_xa_q = Z_xa_evs[1] if bf_q is not None else None
+                z_nms_a = [f"r10_xb__{j:02d}" for j in range(Z_xa_tr.shape[1])]
+                bf_xb_arm_t = _attach_single_mil_block(bf_a, Z_xa_tr, z_nms_a, block_name="r10_xmodal_bilin")
+                bf_xb_arm_v = _attach_single_mil_block(bf_va, Z_xa_va, z_nms_a, block_name="r10_xmodal_bilin")
+                bf_xb_arm_q = (
+                    _attach_single_mil_block(bf_q, Z_xa_q, z_nms_a, block_name="r10_xmodal_bilin")
+                    if (bf_q is not None and Z_xa_q is not None)
+                    else None
+                )
+                aug_a_t, aug_a_v, aug_a_q = Z_xa_tr, Z_xa_va, Z_xa_q
+                if P_xa_tr.shape[1] > 0:
+                    P_xa_va = P_xa_evs[0]
+                    P_xa_q = P_xa_evs[1] if bf_q is not None else None
+                    p_nms_a = [f"r10_xp__{j:02d}" for j in range(P_xa_tr.shape[1])]
+                    bf_xb_arm_t = _attach_single_mil_block(bf_xb_arm_t, P_xa_tr, p_nms_a, block_name="r10_xmodal_parents")
+                    bf_xb_arm_v = _attach_single_mil_block(bf_xb_arm_v, P_xa_va, p_nms_a, block_name="r10_xmodal_parents")
+                    if bf_xb_arm_q is not None and P_xa_q is not None:
+                        bf_xb_arm_q = _attach_single_mil_block(bf_xb_arm_q, P_xa_q, p_nms_a, block_name="r10_xmodal_parents")
+                    aug_a_t = np.hstack([Z_xa_tr, P_xa_tr])
+                    aug_a_v = np.hstack([Z_xa_va, P_xa_va])
+                    aug_a_q = np.hstack([Z_xa_q, P_xa_q]) if (Z_xa_q is not None and P_xa_q is not None) else None
+                Xt_a_w = np.hstack([Xt_a_w, aug_a_t]) if Xt_a_w.shape[1] else aug_a_t
+                Xt_v_w = np.hstack([Xt_v_w, aug_a_v]) if Xt_v_w.shape[1] else aug_a_v
+                Xt_q_w = (np.hstack([Xt_q_w, aug_a_q]) if Xt_q_w.shape[1] else aug_a_q) if (Xt_q_w is not None and aug_a_q is not None) else Xt_q_w
+                Xc_a_w = np.hstack([Xc_a_w, aug_a_t]) if Xc_a_w.shape[1] else aug_a_t
+                Xc_v_w = np.hstack([Xc_v_w, aug_a_v]) if Xc_v_w.shape[1] else aug_a_v
+                Xc_q_w = (np.hstack([Xc_q_w, aug_a_q]) if Xc_q_w.shape[1] else aug_a_q) if (Xc_q_w is not None and aug_a_q is not None) else Xc_q_w
+                Xc_a_nl = np.hstack([Xc_a_nl, aug_a_t]) if Xc_a_nl.shape[1] else aug_a_t
+                Xc_v_nl = np.hstack([Xc_v_nl, aug_a_v]) if Xc_v_nl.shape[1] else aug_a_v
+                Xc_q_nl = (np.hstack([Xc_q_nl, aug_a_q]) if Xc_q_nl.shape[1] else aug_a_q) if (Xc_q_nl is not None and aug_a_q is not None) else Xc_q_nl
+                b_anl = (float(np.max(rel_nl)) if rel_nl.size else 1.0) + 2.0
+                b_aw = (float(np.max(rel_w)) if rel_w.size else 1.0) + 2.0
+                rel_nl = np.concatenate([rel_nl, np.full(aug_a_t.shape[1], b_anl, dtype=np.float64)])
+                rel_w = np.concatenate([rel_w, np.full(aug_a_t.shape[1], b_aw, dtype=np.float64)])
+
     if is_binary:
         out["m_block"] = _fit_joint_block_logistic(bf_a, bf_va, bf_q, y_a, inner_cv_folds)[:2]
+        if use_r10_xmodal_bilin and mode == "full" and v33_deep:
+            if bf_xb_arm_t is not None and bf_xb_arm_v is not None:
+                out["m_xmodal_bilin"] = _fit_joint_block_logistic(
+                    bf_xb_arm_t, bf_xb_arm_v, bf_xb_arm_q, y_a, inner_cv_folds if is_refit else None, swap_symmetrize=True
+                )[:2]
+            else:
+                out["m_xmodal_bilin"] = out["m_block"]
         out["m_lgb"] = _fit_lgb_binary(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed)
         if use_d5:
             out["m_lgb_d5"] = _fit_lgb_binary(
@@ -10870,6 +11087,12 @@ def _fit_arm_outcome_models_set(
 
     jb_m = _fit_joint_block_ridge(bf_a, y_a, allow_null_primary=True)
     out["m_block"] = (jb_m.predict(bf_va), jb_m.predict(bf_q) if bf_q is not None else None)
+    if use_r10_xmodal_bilin and mode == "full" and v33_deep:
+        if bf_xb_arm_t is not None and bf_xb_arm_v is not None:
+            jb_xb = _fit_joint_block_ridge(bf_xb_arm_t, y_a, allow_null_primary=True)
+            out["m_xmodal_bilin"] = (jb_xb.predict(bf_xb_arm_v), jb_xb.predict(bf_xb_arm_q) if bf_xb_arm_q is not None else None)
+        else:
+            out["m_xmodal_bilin"] = out["m_block"]
     _, lgb_v, lgb_q = _fit_lgb_reg(Xt_a, Xt_v, Xt_q, y_a, n_estimators=n_lgb, seed=seed)
     out["m_lgb"] = (lgb_v, lgb_q)
     if use_d5:
@@ -10939,6 +11162,7 @@ def _fit_pooled_s_outcome_candidates(
     use_centered_tensor: bool = False,
     use_mkl_signed_interactions: bool | None = None,
     use_r9_nonlinear_screen: bool = False,
+    use_r10_xmodal_bilin: bool = False,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray | None]], dict[str, tuple[np.ndarray, np.ndarray | None]]]:
     """Swap-symmetric pooled S-learner outcome candidates (m_block_pool, m_lgb_pool, m_mkl_tensor_pool) on full n_sub.
 
@@ -10970,6 +11194,9 @@ def _fit_pooled_s_outcome_candidates(
             d0_fb["m_ard_pool"] = c0
             d1_fb["m_et_pool"] = c1
             d1_fb["m_ard_pool"] = c1
+        if use_r10_xmodal_bilin:
+            d0_fb["m_xmodal_bilin_pool"] = c0
+            d1_fb["m_xmodal_bilin_pool"] = c1
         return d0_fb, d1_fb
 
     if sent_sub is not None and sent_sub.active:
@@ -11087,6 +11314,80 @@ def _fit_pooled_s_outcome_candidates(
 
     n_lgb_p = 55 if is_refit else 35
     mc_p = max(15, int(round(0.03 * float(n_sub))))
+
+    # Round 10 T1a: swap- & affine-invariant pooled cross-modal bilinear S-learner
+    xb_pool_0: tuple[np.ndarray, np.ndarray | None] | None = None
+    xb_pool_1: tuple[np.ndarray, np.ndarray | None] | None = None
+    if use_r10_xmodal_bilin:
+        bf_evs_xp: list[_BlockBundle | None] = [bf_va] + ([bf_q] if bf_q is not None else [])
+        sent_evs_xp: list[SentenceSetSplit | None] = [sent_va] + ([sent_q] if bf_q is not None else [])
+        p_tr_xp, p_evs_xp = _build_r10_xmodal_pools_multi(
+            bf_sub, bf_evs_xp, sent_tr=sent_sub, sent_evs=sent_evs_xp
+        )
+        if p_tr_xp:
+            yc_p = y_sub - float(np.mean(y_sub))
+            Z_xp_tr, Z_xp_evs, P_xp_tr, P_xp_evs, _ = fit_crossfit_xmodal_bilinear_features(
+                p_tr_xp, p_evs_xp, [yc_p, s_sub * yc_p],
+                max_out_features=12, alpha_fwer=0.10, return_parents=True,
+            )
+            if Z_xp_tr.shape[1] > 0:
+                Z_xp_va = Z_xp_evs[0]
+                Z_xp_q = Z_xp_evs[1] if bf_q is not None else None
+                z_nms_p = [f"r10_xb__{j:02d}" for j in range(Z_xp_tr.shape[1])]
+                bf_xp_sub = _attach_single_mil_block(bf_sub, Z_xp_tr, z_nms_p, block_name="r10_xmodal_bilin")
+                bf_xp_va = _attach_single_mil_block(bf_va, Z_xp_va, z_nms_p, block_name="r10_xmodal_bilin")
+                bf_xp_q = (
+                    _attach_single_mil_block(bf_q, Z_xp_q, z_nms_p, block_name="r10_xmodal_bilin")
+                    if (bf_q is not None and Z_xp_q is not None)
+                    else None
+                )
+                aug_p_t, aug_p_v, aug_p_q = Z_xp_tr, Z_xp_va, Z_xp_q
+                if P_xp_tr.shape[1] > 0:
+                    P_xp_va = P_xp_evs[0]
+                    P_xp_q = P_xp_evs[1] if bf_q is not None else None
+                    p_nms_p = [f"r10_xp__{j:02d}" for j in range(P_xp_tr.shape[1])]
+                    bf_xp_sub = _attach_single_mil_block(bf_xp_sub, P_xp_tr, p_nms_p, block_name="r10_xmodal_parents")
+                    bf_xp_va = _attach_single_mil_block(bf_xp_va, P_xp_va, p_nms_p, block_name="r10_xmodal_parents")
+                    if bf_xp_q is not None and P_xp_q is not None:
+                        bf_xp_q = _attach_single_mil_block(bf_xp_q, P_xp_q, p_nms_p, block_name="r10_xmodal_parents")
+                    aug_p_t = np.hstack([Z_xp_tr, P_xp_tr])
+                    aug_p_v = np.hstack([Z_xp_va, P_xp_va])
+                    aug_p_q = np.hstack([Z_xp_q, P_xp_q]) if (Z_xp_q is not None and P_xp_q is not None) else None
+                Zi_xp_sub = np.hstack([Zi_sub, Z_xp_tr]) if Zi_sub.shape[1] else Z_xp_tr
+                Zi_xp_va = np.hstack([Zi_va, Z_xp_va]) if Zi_va.shape[1] else Z_xp_va
+                Zi_xp_q = (np.hstack([Zi_q, Z_xp_q]) if Zi_q.shape[1] else Z_xp_q) if (Zi_q is not None and Z_xp_q is not None) else None
+                bf_xp_s = _with_s(bf_xp_sub, Zi_xp_sub, s_sub)
+                bf_xp_v0 = _with_s(bf_xp_va, Zi_xp_va, s_va_neg)
+                bf_xp_v1 = _with_s(bf_xp_va, Zi_xp_va, s_va_pos)
+                bf_xp_q0 = _with_s(bf_xp_q, Zi_xp_q, s_q_neg) if (bf_xp_q is not None and Zi_xp_q is not None) else None
+                bf_xp_q1 = _with_s(bf_xp_q, Zi_xp_q, s_q_pos) if (bf_xp_q is not None and Zi_xp_q is not None) else None
+                jb_xp = _fit_joint_block_ridge(bf_xp_s, y_sub, allow_null_primary=True)
+                if is_binary:
+                    X_tr_xp, lr_xp = jb_xp.build_scaled_matrix(bf_xp_s)
+                    X_v0_xp, _ = jb_xp.build_scaled_matrix(bf_xp_v0)
+                    X_v1_xp, _ = jb_xp.build_scaled_matrix(bf_xp_v1)
+                    X_q0_xp = jb_xp.build_scaled_matrix(bf_xp_q0)[0] if bf_xp_q0 is not None else None
+                    X_q1_xp = jb_xp.build_scaled_matrix(bf_xp_q1)[0] if bf_xp_q1 is not None else None
+                    base_xp = float(np.clip(lr_xp * 0.25, 0.25, 80.0))
+                    grid_xp = (base_xp * 8.0, base_xp * 2.0, base_xp * 0.5, base_xp * 0.15)
+                    b0_xp, w_xp = _fit_l2_logistic_cv(X_tr_xp, y_sub, inner_cv_folds if is_refit else None, lam_grid=grid_xp)
+                    xb_pool_0 = (
+                        np.clip(expit(np.clip(b0_xp + X_v0_xp @ w_xp, -30.0, 30.0)), _EPS, 1.0 - _EPS),
+                        np.clip(expit(np.clip(b0_xp + _row_indep_matvec(X_q0_xp, w_xp), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q0_xp is not None else None,
+                    )
+                    xb_pool_1 = (
+                        np.clip(expit(np.clip(b0_xp + X_v1_xp @ w_xp, -30.0, 30.0)), _EPS, 1.0 - _EPS),
+                        np.clip(expit(np.clip(b0_xp + _row_indep_matvec(X_q1_xp, w_xp), -30.0, 30.0)), _EPS, 1.0 - _EPS) if X_q1_xp is not None else None,
+                    )
+                else:
+                    xb_pool_0 = (jb_xp.predict(bf_xp_v0), jb_xp.predict(bf_xp_q0) if bf_xp_q0 is not None else None)
+                    xb_pool_1 = (jb_xp.predict(bf_xp_v1), jb_xp.predict(bf_xp_q1) if bf_xp_q1 is not None else None)
+                Xt_sub = np.hstack([Xt_sub, aug_p_t]) if Xt_sub.shape[1] else aug_p_t
+                Xt_va = np.hstack([Xt_va, aug_p_v]) if Xt_va.shape[1] else aug_p_v
+                Xt_q = (np.hstack([Xt_q, aug_p_q]) if Xt_q.shape[1] else aug_p_q) if (Xt_q is not None and aug_p_q is not None) else Xt_q
+                rel_p_w = np.concatenate([rel_p_w, np.full(aug_p_t.shape[1], (float(np.max(rel_p_w)) if rel_p_w.size else 1.0) + 2.0, dtype=np.float64)])
+        if xb_pool_0 is None or xb_pool_1 is None:
+            xb_pool_0, xb_pool_1 = blk_0, blk_1
 
     def _fit_one_lgb_s(sign_flip: float) -> tuple[tuple[np.ndarray, np.ndarray | None], tuple[np.ndarray, np.ndarray | None]]:
         X_tr_p = np.column_stack([Xt_sub, sign_flip * s_sub])
@@ -11210,6 +11511,7 @@ def _fit_pooled_s_outcome_candidates(
         use_centered_tensor=use_centered_tensor,
         sentence_spectra_out=sentence_spectra if use_mkl_signed_interactions else None,
         include_sem_and_struct_tensors=use_r9_nonlinear_screen,
+        include_r10_extended_blocks=use_r10_xmodal_bilin,
     )
     if kord_m:
         bf_mkl_sub = _BlockBundle(kb_tr_m, kfn_m, kord_m)
@@ -11269,6 +11571,9 @@ def _fit_pooled_s_outcome_candidates(
 
     out0_pool = {"m_block_pool": blk_0, "m_lgb_pool": lgb_0, "m_kernel_pool": ker_0, "m_ps_pool": ps_0, "m_mkl_tensor_pool": mkl_0}
     out1_pool = {"m_block_pool": blk_1, "m_lgb_pool": lgb_1, "m_kernel_pool": ker_1, "m_ps_pool": ps_1, "m_mkl_tensor_pool": mkl_1}
+    if use_r10_xmodal_bilin and xb_pool_0 is not None and xb_pool_1 is not None:
+        out0_pool["m_xmodal_bilin_pool"] = xb_pool_0
+        out1_pool["m_xmodal_bilin_pool"] = xb_pool_1
     if use_r9_nonlinear_screen and is_binary:
         # Exact (+s, -s) swap-symmetrized pooled ExtraTrees & ARD-Kernel S-learners for binary
         # outcomes: eliminates arm-split regularization-induced confounding on skewed/RIC binary laws.
@@ -11588,6 +11893,7 @@ def _fit_cate_experts_set(
     v33_deep: bool = False,
     v35_enhanced: bool = False,
     use_r9_nonlinear_screen: bool = False,
+    use_r10_logit_dina_cate: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fit CATE expert library strictly on bf_tr, returning fold-centered predictions (complete keys)."""
     is_bin = outcome_type == "binary"
@@ -11637,6 +11943,8 @@ def _fit_cate_experts_set(
         expected = (*expected, "wide_2tier_r")
     if use_r9_nonlinear_screen and mode == "full" and v33_deep:
         expected = (*expected, "lgb_d5_r", "add_gam_r")
+    if use_r10_logit_dina_cate and is_bin and mode == "full" and v33_deep:
+        expected = (*expected, "dina_spline_bin", "dina_gbdt_bin")
     zeros_pair = (np.zeros(n_va, dtype=np.float64), np.zeros(n_q, dtype=np.float64) if bf_q is not None else None)
     if n_tr < 12 or float(np.sum(W_tr * W_tr)) < 1e-8 or float(np.std(R_tr)) < 1e-12:
         fallbacks.append({"stage": stage_label, "candidate": "all_cate_experts", "reason": "insufficient_signal_or_n"})
@@ -11895,15 +12203,19 @@ def _fit_cate_experts_set(
         Xd_tr, _ = jb_r.build_scaled_matrix(bf_tr)
         Xd_va, _ = jb_r.build_scaled_matrix(bf_va)
         Xd_q = jb_r.build_scaled_matrix(bf_q)[0] if bf_q is not None else None
-        if Xd_tr.shape[1] > 0 and n_tr >= 24 and float(np.std(Y_tr)) > 1e-12:
+        dn_tr: dict[str, np.ndarray] | None = None
+        dn_va: dict[str, np.ndarray] | None = None
+        dn_q: dict[str, np.ndarray] | None = None
+        if n_tr >= 24 and float(np.std(Y_tr)) > 1e-12:
+            dn_tr = dina_mod.nuisances(e_tr, mu0_tr, mu1_tr)
+            dn_va = dina_mod.nuisances(e_va, mu0_va, mu1_va)
+            dn_q = dina_mod.nuisances(e_q, mu0_q, mu1_q) if (e_q is not None and mu0_q is not None and mu1_q is not None) else None
+        if Xd_tr.shape[1] > 0 and dn_tr is not None and dn_va is not None:
             if Xd_tr.shape[1] > 80:
                 ad_d = _CanonicalFeatureAdapter(max_cols=80)
                 Xd_tr = ad_d.fit_transform(Xd_tr, scores=_cate_rao_scores(Xd_tr, W_tr, R_tr, w_prec_tr))
                 Xd_va = ad_d.transform(Xd_va)
                 Xd_q = ad_d.transform(Xd_q) if Xd_q is not None else None
-            dn_tr = dina_mod.nuisances(e_tr, mu0_tr, mu1_tr)
-            dn_va = dina_mod.nuisances(e_va, mu0_va, mu1_va)
-            dn_q = dina_mod.nuisances(e_q, mu0_q, mu1_q) if (e_q is not None and mu0_q is not None and mu1_q is not None) else None
             a_t, nu_t = dn_tr["a"], dn_tr["nu"]
             best_r = 0.12
             if inner_cv_folds is not None and len(np.unique(inner_cv_folds)) >= 2 and n_tr >= 36:
@@ -11938,6 +12250,217 @@ def _fit_cate_experts_set(
         else:
             fallbacks.append({"stage": stage_label, "candidate": "dina_bin", "reason": "insufficient_support"})
             out["dina_bin"] = zeros_pair
+
+        # Round 10 T1b: nonlinear logit-scale binary CATE experts (dina_spline_bin, dina_gbdt_bin)
+        if use_r10_logit_dina_cate and mode == "full" and v33_deep:
+            if dn_tr is not None and dn_va is not None and Xc_tr.shape[1] > 0:
+                a_t, nu_t = dn_tr["a"], dn_tr["nu"]
+                # 1) dina_spline_bin: fold-local ECDF rank + 3 quantile hinges + top-8 screened interactions
+                try:
+                    ck_ds = _canonical_col_keys(Xc_tr, sign_canonicalize=True)
+                    top_ds = sorted(
+                        (j for j in range(Xc_tr.shape[1]) if float(np.std(Xc_tr[:, j])) > 1e-8),
+                        key=lambda j: (-round(float(rao_int[j]), 7), ck_ds[j]),
+                    )[:16]
+                    if top_ds:
+                        Xds_t = Xc_tr[:, top_ds]
+                        Xds_v = Xc_va[:, top_ds]
+                        Xds_q = Xc_q[:, top_ds] if Xc_q is not None else None
+                        mu_ds = np.mean(Xds_t, axis=0, keepdims=True)
+                        sd_ds = np.maximum(np.std(Xds_t - mu_ds, axis=0, keepdims=True), 1e-8)
+                        Zds_t = np.clip((Xds_t - mu_ds) / sd_ds, -6.0, 6.0)
+                        Zds_v = np.clip((Xds_v - mu_ds) / sd_ds, -6.0, 6.0)
+                        Zds_q = np.clip((Xds_q - mu_ds) / sd_ds, -6.0, 6.0) if Xds_q is not None else None
+                        phi_t_cols: list[np.ndarray] = [Zds_t]
+                        phi_v_cols: list[np.ndarray] = [Zds_v]
+                        phi_q_cols: list[np.ndarray] = [Zds_q] if Zds_q is not None else []
+                        for j_loc in range(Zds_t.shape[1]):
+                            col_j = Xds_t[:, j_loc]
+                            u_vals, u_cnts = np.unique(np.sort(col_j), return_counts=True)
+                            if u_vals.size < 4:
+                                continue
+                            cdf_v = (np.cumsum(u_cnts).astype(np.float64) - 0.5 * u_cnts.astype(np.float64)) / float(n_tr)
+                            ut = 2.0 * np.interp(col_j, u_vals, cdf_v, left=0.0, right=1.0) - 1.0
+                            uv = 2.0 * np.interp(Xds_v[:, j_loc], u_vals, cdf_v, left=0.0, right=1.0) - 1.0
+                            uq = (2.0 * np.interp(Xds_q[:, j_loc], u_vals, cdf_v, left=0.0, right=1.0) - 1.0) if Xds_q is not None else None
+                            for raw_t, raw_v, raw_q in (
+                                (ut, uv, uq),
+                                (np.maximum(ut + 0.5, 0.0), np.maximum(uv + 0.5, 0.0), np.maximum(uq + 0.5, 0.0) if uq is not None else None),
+                                (np.maximum(ut, 0.0), np.maximum(uv, 0.0), np.maximum(uq, 0.0) if uq is not None else None),
+                                (np.maximum(ut - 0.5, 0.0), np.maximum(uv - 0.5, 0.0), np.maximum(uq - 0.5, 0.0) if uq is not None else None),
+                            ):
+                                m_b, s_b = float(np.mean(raw_t)), float(np.std(raw_t))
+                                if s_b > 1e-8:
+                                    phi_t_cols.append(np.clip((raw_t - m_b) / s_b, -6.0, 6.0)[:, None])
+                                    phi_v_cols.append(np.clip((raw_v - m_b) / s_b, -6.0, 6.0)[:, None])
+                                    if raw_q is not None:
+                                        phi_q_cols.append(np.clip((raw_q - m_b) / s_b, -6.0, 6.0)[:, None])
+                        # Top-8 screened 2-way products among top-6 CATE features (exact swap/flip invariance via abs corr!)
+                        k_p2 = min(6, Zds_t.shape[1])
+                        if k_p2 >= 2:
+                            sv_c = score_vec_tr - float(np.mean(score_vec_tr))
+                            sv_n = max(float(np.linalg.norm(sv_c)), 1e-12)
+                            pair_cands: list[tuple[float, int, int]] = []
+                            for ii in range(k_p2):
+                                for jj in range(ii + 1, k_p2):
+                                    pr = Zds_t[:, ii] * Zds_t[:, jj]
+                                    prc = pr - float(np.mean(pr))
+                                    prn = float(np.linalg.norm(prc))
+                                    if prn > 1e-8:
+                                        pair_cands.append((-round(abs(float(np.dot(prc, sv_c))) / (prn * sv_n), 7), ii, jj))
+                            pair_cands.sort()
+                            for _, ii, jj in pair_cands[:8]:
+                                pr_t = Zds_t[:, ii] * Zds_t[:, jj]
+                                pr_v = Zds_v[:, ii] * Zds_v[:, jj]
+                                pr_q = (Zds_q[:, ii] * Zds_q[:, jj]) if Zds_q is not None else None
+                                m_p, s_p = float(np.mean(pr_t)), float(np.std(pr_t))
+                                if s_p > 1e-8:
+                                    phi_t_cols.append(np.clip((pr_t - m_p) / s_p, -6.0, 6.0)[:, None])
+                                    phi_v_cols.append(np.clip((pr_v - m_p) / s_p, -6.0, 6.0)[:, None])
+                                    if pr_q is not None:
+                                        phi_q_cols.append(np.clip((pr_q - m_p) / s_p, -6.0, 6.0)[:, None])
+                        Phi_tr = np.ascontiguousarray(np.hstack(phi_t_cols), dtype=np.float64)
+                        Phi_va = np.ascontiguousarray(np.hstack(phi_v_cols), dtype=np.float64)
+                        Phi_q = np.ascontiguousarray(np.hstack(phi_q_cols), dtype=np.float64) if (Zds_q is not None and phi_q_cols) else None
+                        best_rs = 0.25
+                        if inner_cv_folds is not None and len(np.unique(inner_cv_folds)) >= 2 and n_tr >= 36:
+                            best_ls = float("inf")
+                            for rv in (1.0, 0.25, 0.06):
+                                ls_s: list[float] = []
+                                for ik in np.unique(inner_cv_folds):
+                                    itr, iva = inner_cv_folds != ik, inner_cv_folds == ik
+                                    try:
+                                        dms_p = dina_mod.fit(Phi_tr[itr], Y_tr[itr], A_tr[itr], a_t[itr], nu_t[itr], regularization=rv, max_iter=150, tolerance=1e-5)
+                                        dms_n = dina_mod.fit(Phi_tr[itr], Y_tr[itr], 1.0 - A_tr[itr], 1.0 - a_t[itr], nu_t[itr], regularization=rv, max_iter=150, tolerance=1e-5)
+                                        th_iva = 0.5 * (dms_p.predict(Phi_tr[iva]) - dms_n.predict(Phi_tr[iva]))
+                                        ls_s.append(float(np.mean(dina_mod.loss(Y_tr[iva], A_tr[iva], a_t[iva], nu_t[iva], th_iva))))
+                                    except Exception:
+                                        ls_s = []
+                                        break
+                                if ls_s and float(np.mean(ls_s)) < best_ls:
+                                    best_ls, best_rs = float(np.mean(ls_s)), rv
+                        dm_sp = dina_mod.fit(Phi_tr, Y_tr, A_tr, a_t, nu_t, regularization=best_rs, max_iter=250, tolerance=1e-5)
+                        dm_sn = dina_mod.fit(Phi_tr, Y_tr, 1.0 - A_tr, 1.0 - a_t, nu_t, regularization=best_rs, max_iter=250, tolerance=1e-5)
+                        th_st = 0.5 * (dm_sp.predict(Phi_tr) - dm_sn.predict(Phi_tr))
+                        th_sv = 0.5 * (dm_sp.predict(Phi_va) - dm_sn.predict(Phi_va))
+                        p0_st, p1_st = dina_mod.counterfactuals(th_st, a_t, nu_t)
+                        p0_sv, p1_sv = dina_mod.counterfactuals(th_sv, dn_va["a"], dn_va["nu"])
+                        if Phi_q is not None and dn_q is not None:
+                            th_sq_p = _row_indep_matvec(Phi_q, dm_sp.coefficients) + float(dm_sp.intercept)
+                            th_sq_n = _row_indep_matvec(Phi_q, dm_sn.coefficients) + float(dm_sn.intercept)
+                            p0_sq, p1_sq = dina_mod.counterfactuals(0.5 * (th_sq_p - th_sq_n), dn_q["a"], dn_q["nu"])
+                            dq_s = p1_sq - p0_sq
+                        else:
+                            dq_s = None
+                        _center_store("dina_spline_bin", p1_st - p0_st, p1_sv - p0_sv, dq_s)
+                    else:
+                        out["dina_spline_bin"] = zeros_pair
+                except Exception as exc:
+                    fallbacks.append({"stage": stage_label, "candidate": "dina_spline_bin", "reason": f"exception:{type(exc).__name__}"})
+                    out["dina_spline_bin"] = zeros_pair
+
+                # 2) dina_gbdt_bin: damped Newton IRLS LightGBM on exact Gao-Hastie DINA log-odds objective
+                try:
+                    if Xt_tr.shape[1] > 0:
+                        def _dina_gbdt_trace(
+                            Xf: np.ndarray, Xv: np.ndarray, Xq_in: np.ndarray | None,
+                            Yf: np.ndarray, Af: np.ndarray, af: np.ndarray, nuf: np.ndarray,
+                            n_est: int, s_seed: int,
+                        ) -> tuple[float, list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]]:
+                            th0 = dina_mod.constant_effect(Yf, Af, af, nuf)
+                            th_cur_f = np.full(len(Yf), th0, dtype=np.float64)
+                            steps_out: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+                            uf = Af - af
+                            mc_dg = max(12, int(round(0.03 * float(len(Yf)))))
+                            for st_i in range(2):
+                                pf = expit(np.clip(nuf + uf * th_cur_f, -15.0, 15.0))
+                                gf = uf * (pf - Yf)
+                                hf = np.maximum(uf * uf * pf * (1.0 - pf), 1e-4)
+                                dzf = np.clip(-gf / np.maximum(hf, 1e-3), -5.0, 5.0)
+                                dtf, dtv, dtq = _fit_lgb_reg(
+                                    Xf, Xv, Xq_in, dzf, sample_weight=hf, is_cate=True,
+                                    n_estimators=n_est, max_depth=3, num_leaves=7,
+                                    min_child_samples=mc_dg, reg_lambda_mult=1.5,
+                                    seed=s_seed + st_i * 17, anti_symmetrize=True,
+                                )
+                                steps_out.append((dtf, dtv, dtq))
+                                th_cur_f = np.clip(th_cur_f + 0.5 * dtf, -12.0, 12.0)
+                            return th0, steps_out
+
+                        best_cfg = (1, 0.5)
+                        if inner_cv_folds is not None and len(np.unique(inner_cv_folds)) >= 2 and n_tr >= 36:
+                            cfgs = ((0, 0.0), (1, 0.4), (1, 0.8), (2, 0.4), (2, 0.7))
+                            cfg_losses: dict[tuple[int, float], list[float]] = {c: [] for c in cfgs}
+                            for ik in np.unique(inner_cv_folds):
+                                itr, iva = inner_cv_folds != ik, inner_cv_folds == ik
+                                try:
+                                    th0_i, st_i = _dina_gbdt_trace(
+                                        Xt_tr[itr], Xt_tr[iva], None,
+                                        Y_tr[itr], A_tr[itr], a_t[itr], nu_t[itr],
+                                        n_est=22, s_seed=seed + 241,
+                                    )
+                                except Exception:
+                                    cfg_losses = {}
+                                    break
+                                d1_v = st_i[0][1]
+                                d2_v = st_i[1][1]
+                                for n_st, eta_s in cfgs:
+                                    if n_st == 0:
+                                        th_iv = np.full(int(np.sum(iva)), th0_i, dtype=np.float64)
+                                    elif n_st == 1:
+                                        th_iv = np.clip(th0_i + eta_s * d1_v, -12.0, 12.0)
+                                    else:
+                                        th_iv = np.clip(th0_i + 0.5 * d1_v + eta_s * d2_v, -12.0, 12.0)
+                                    cfg_losses[(n_st, eta_s)].append(
+                                        float(np.mean(dina_mod.loss(Y_tr[iva], A_tr[iva], a_t[iva], nu_t[iva], th_iv)))
+                                    )
+                            if cfg_losses:
+                                best_l_dg = float("inf")
+                                for cfg_k in cfgs:
+                                    vals_c = cfg_losses[cfg_k]
+                                    if vals_c and float(np.mean(vals_c)) < best_l_dg:
+                                        best_l_dg = float(np.mean(vals_c))
+                                        best_cfg = cfg_k
+                        n_st_b, eta_b = best_cfg
+                        n_est_dg = 35 if is_refit else 22
+                        th0_f, st_f = _dina_gbdt_trace(
+                            Xt_tr, Xt_va, Xt_q, Y_tr, A_tr, a_t, nu_t,
+                            n_est=n_est_dg, s_seed=seed + 241,
+                        )
+                        if n_st_b == 0:
+                            th_gt = np.full(n_tr, th0_f, dtype=np.float64)
+                            th_gv = np.full(n_va, th0_f, dtype=np.float64)
+                            th_gq = np.full(n_q, th0_f, dtype=np.float64) if Xt_q is not None else None
+                        elif n_st_b == 1:
+                            th_gt = np.clip(th0_f + eta_b * st_f[0][0], -12.0, 12.0)
+                            th_gv = np.clip(th0_f + eta_b * st_f[0][1], -12.0, 12.0)
+                            th_gq = np.clip(th0_f + eta_b * st_f[0][2], -12.0, 12.0) if (Xt_q is not None and st_f[0][2] is not None) else None
+                        else:
+                            th_gt = np.clip(th0_f + 0.5 * st_f[0][0] + eta_b * st_f[1][0], -12.0, 12.0)
+                            th_gv = np.clip(th0_f + 0.5 * st_f[0][1] + eta_b * st_f[1][1], -12.0, 12.0)
+                            th_gq = (
+                                np.clip(th0_f + 0.5 * st_f[0][2] + eta_b * st_f[1][2], -12.0, 12.0)
+                                if (Xt_q is not None and st_f[0][2] is not None and st_f[1][2] is not None)
+                                else None
+                            )
+                        p0_gt, p1_gt = dina_mod.counterfactuals(th_gt, a_t, nu_t)
+                        p0_gv, p1_gv = dina_mod.counterfactuals(th_gv, dn_va["a"], dn_va["nu"])
+                        if th_gq is not None and dn_q is not None:
+                            p0_gq, p1_gq = dina_mod.counterfactuals(th_gq, dn_q["a"], dn_q["nu"])
+                            dq_g = p1_gq - p0_gq
+                        else:
+                            dq_g = None
+                        _center_store("dina_gbdt_bin", p1_gt - p0_gt, p1_gv - p0_gv, dq_g)
+                    else:
+                        out["dina_gbdt_bin"] = zeros_pair
+                except Exception as exc:
+                    fallbacks.append({"stage": stage_label, "candidate": "dina_gbdt_bin", "reason": f"exception:{type(exc).__name__}"})
+                    out["dina_gbdt_bin"] = zeros_pair
+            else:
+                fallbacks.append({"stage": stage_label, "candidate": "dina_spline_bin", "reason": "insufficient_support"})
+                fallbacks.append({"stage": stage_label, "candidate": "dina_gbdt_bin", "reason": "insufficient_support"})
+                out["dina_spline_bin"] = zeros_pair
+                out["dina_gbdt_bin"] = zeros_pair
     else:
         ht, hv, hq = _fit_huber_r_learner(jb_r, bf_tr, bf_va, bf_q, W_tr, R_tr, inner_cv_folds)
         _center_store("huber_r", ht, hv, hq)
@@ -12816,6 +13339,8 @@ def _fit_outer_fold_universe(
     use_cross_modal_riesz: bool = False,
     use_arm_calibration: bool = False,
     use_r9_nonlinear_screen: bool = False,
+    use_r10_xmodal_bilin: bool = False,
+    use_r10_logit_dina_cate: bool = False,
     raw_manual_va: np.ndarray | None = None,
     n_outer_folds: int = 5,
 ) -> _OuterFoldResult:
@@ -12837,6 +13362,10 @@ def _fit_outer_fold_universe(
     is_rmst = outcome_type == "rmst"
     is_bnd = is_bin or is_rmst
     crossfit_aux = v35_enhanced and v34_hardened and v33_deep
+    # Exact 0.0 no-op on single-modality tabular_only studies (e.g., Probe 6): never add duplicate
+    # xmodal_bilin columns to SuperLearner simplexes when fewer than 2 modality pools exist!
+    if use_r10_xmodal_bilin and len(_extract_r10_xmodal_pools_single(bf_tr)) < 2 and not (sent_tr is not None and sent_tr.active):
+        use_r10_xmodal_bilin = False
 
     # 1. Strictly fold-k-local outcome scaling (ZERO leakage from va!; on v33_deep continuous
     #    nuisances scale strictly inside each subset fit so inner folds I_j stay 0.0-decoupled!)
@@ -13308,6 +13837,7 @@ def _fit_outer_fold_universe(
             v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
             use_centered_tensor=use_centered_tensor,
             use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
             fallbacks=prop_fb, stage_label=f"fold{fold_k}_in{int(m)}_prop",
             sent_tr=_slice_sent(itr), sent_va=_slice_sent(iva),
         )
@@ -13356,6 +13886,7 @@ def _fit_outer_fold_universe(
                     v33_deep=True, enable_d5_lgb=v35_enhanced,
                     use_centered_tensor=use_centered_tensor,
                     use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                    use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                     fallbacks=prop_fb, stage_label=f"fold{fold_k}_s{int(a_f)}_prop",
                     sent_tr=_slice_sent(ia), sent_va=_slice_sent(oth),
                 )
@@ -13457,6 +13988,7 @@ def _fit_outer_fold_universe(
                             v33_deep=True, enable_d5_lgb=v35_enhanced,
                             use_centered_tensor=use_centered_tensor,
                             use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                             fallbacks=prop_fb, stage_label=f"fold{fold_k}_sub{int(j_f)}_{s_k}_prop",
                             sent_tr=_slice_sent(s_tr), sent_va=_slice_sent(idx_mj[loc_va]),
                         )
@@ -13528,6 +14060,7 @@ def _fit_outer_fold_universe(
         v33_deep=v33_deep, enable_d5_lgb=v35_enhanced,
         use_centered_tensor=use_centered_tensor,
         use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
         fallbacks=prop_fb, stage_label=f"fold{fold_k}_refit_prop",
         sent_tr=sent_tr, sent_va=sent_va, sent_q=sent_q,
     )
@@ -13607,7 +14140,7 @@ def _fit_outer_fold_universe(
         X_va_xa_r = bf_xa_va_r.compact_matrix()
         _riesz_pool_map = {
             "manual": "tab",
-            "modality_presence": "tab",
+            "modality_presence": ("mod" if use_r10_xmodal_bilin else "tab"),
             "longitudinal_ts": "ts",
             "text_numeric": "tnum",
             "text_num_neural": "tnum",
@@ -13616,6 +14149,14 @@ def _fit_outer_fold_universe(
             "text_embed_drift": "txt",
             "text_svd": "txt",
         }
+        extra_riesz_tr: list[tuple[str, np.ndarray]] | None = None
+        extra_riesz_va: list[tuple[str, np.ndarray]] | None = None
+        if use_r10_xmodal_bilin:
+            tl_tr = bf_xa_tr_r.blocks.get("text_lexical")
+            tl_va = bf_xa_va_r.blocks.get("text_lexical")
+            if tl_tr is not None and tl_va is not None and tl_tr.shape[1] > 0 and tl_va.shape[1] == tl_tr.shape[1]:
+                extra_riesz_tr = [("txt_lex", tl_tr)]
+                extra_riesz_va = [("txt_lex", tl_va)]
 
         def _riesz_pool_slices_of(bundle: _BlockBundle) -> list[tuple[str, int, int]]:
             return [(_riesz_pool_map.get(b_nm, b_nm), s0, s1) for b_nm, s0, s1 in bundle.compact_block_slices()]
@@ -13690,6 +14231,9 @@ def _fit_outer_fold_universe(
             eta_clip_by_fold=eta_mj_by_fold or None,
             sub_calibration=sub_cal_arm1,
             include_cross_modal_interactions=use_cross_modal_riesz,
+            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+            extra_pools_tr=extra_riesz_tr,
+            extra_pools_va=extra_riesz_va,
             **phys_kw,
         )
         alpha0_va_k, alpha0_in_k, riesz_w0_k, riesz_ess0_k = fit_calibrated_riesz_sl_arm(
@@ -13716,6 +14260,9 @@ def _fit_outer_fold_universe(
             eta_clip_by_fold=eta_mj_by_fold or None,
             sub_calibration=sub_cal_arm0,
             include_cross_modal_interactions=use_cross_modal_riesz,
+            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+            extra_pools_tr=extra_riesz_tr,
+            extra_pools_va=extra_riesz_va,
             **phys_kw,
         )
 
@@ -13740,6 +14287,7 @@ def _fit_outer_fold_universe(
                     v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
                     v35_enhanced=v35_enhanced,
                     use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                    use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                 )
                 mu0_in[iva] = s0_i.predict_mu_and_pseudo(bf_iva)[0]
                 mu1_in[iva] = s1_i.predict_mu_and_pseudo(bf_iva)[0]
@@ -13768,7 +14316,8 @@ def _fit_outer_fold_universe(
                             "reason": "single_arm_source", "n_source": int(len(src)),
                         })
                         pooled = _ExactTimeRMSTArmModel(
-                            max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, v35_enhanced=v35_enhanced
+                            max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, v35_enhanced=v35_enhanced,
+                            use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                         ).fit(bf_source, t_tr_norm[src], ev_tr[src], np.arange(len(src)) % 2)
                         return pooled, pooled
                     return _fit_rmst_arm_pair_v34(
@@ -13776,6 +14325,7 @@ def _fit_outer_fold_universe(
                         max_times=rmst_max_t, seed=run_seed, v34_exact_rmst=True, use_pooled_ce=True,
                         v35_enhanced=v35_enhanced,
                         use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                     )
 
                 if len(uniq_in) == 3:
@@ -13854,6 +14404,7 @@ def _fit_outer_fold_universe(
                 v34_exact_rmst=v34_hardened, use_pooled_ce=v34_hardened,
                 v35_enhanced=v35_enhanced,
                 use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                use_r10_xmodal_bilin=use_r10_xmodal_bilin,
             )
         else:
             edges_k, bin_locs_k = _build_fold_rmst_grid_and_locs(
@@ -13939,6 +14490,7 @@ def _fit_outer_fold_universe(
                 sent_a=sent_sub_0, sent_va=sent_eval, sent_q=sent_q_eval,
                 use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 use_r9_anti_sym=bool(use_r9_nonlinear_screen or use_arm_calibration or use_cross_modal_riesz),
+                use_r10_xmodal_bilin=use_r10_xmodal_bilin,
             ) if len(i0_loc) or not crossfit_aux else {}
             r1 = _fit_arm_outcome_models_set(
                 bf_src_1, bf_eval, bf_q_eval, y_sub[i1_loc], cv1,
@@ -13948,6 +14500,7 @@ def _fit_outer_fold_universe(
                 sent_a=sent_sub_1, sent_va=sent_eval, sent_q=sent_q_eval,
                 use_r9_nonlinear_screen=use_r9_nonlinear_screen,
                 use_r9_anti_sym=bool(use_r9_nonlinear_screen or use_arm_calibration or use_cross_modal_riesz),
+                use_r10_xmodal_bilin=use_r10_xmodal_bilin,
             ) if len(i1_loc) or not crossfit_aux else {}
             if crossfit_aux and (not len(i0_loc) or not len(i1_loc)):
                 # A fixed partition can lose one arm in a training source.
@@ -13973,6 +14526,7 @@ def _fit_outer_fold_universe(
                     use_centered_tensor=use_centered_tensor,
                     use_mkl_signed_interactions=use_mkl_signed_interactions,
                     use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                    use_r10_xmodal_bilin=use_r10_xmodal_bilin,
                 )
                 r0.update(rp0)
                 r1.update(rp1)
@@ -14664,6 +15218,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                use_r10_logit_dina_cate=use_r10_logit_dina_cate,
                 sparse_view=_sparse_view(itr, iva),
                 wide_cate_view=wcv_m,
             )
@@ -14699,6 +15254,7 @@ def _fit_outer_fold_universe(
                 fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{int(m)}_cate",
                 v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                 use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                use_r10_logit_dina_cate=use_r10_logit_dina_cate,
                 sparse_view=_sparse_view(itr, iva),
                 wide_cate_view=_wide_cate_view(itr, iva),
             )
@@ -14726,6 +15282,7 @@ def _fit_outer_fold_universe(
         fallbacks=fallbacks, stage_label=f"fold{fold_k}_refit_cate",
         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
         use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+        use_r10_logit_dina_cate=use_r10_logit_dina_cate,
         sparse_view=_sparse_view(np.arange(n_tr, dtype=np.int64), None),
         wide_cate_view=_wide_cate_view(np.arange(n_tr, dtype=np.int64), None),
     )
@@ -15144,6 +15701,7 @@ def _fit_outer_fold_universe(
                         fallbacks=fallbacks, stage_label=f"fold{fold_k}_in{mi}_sub{s_pos}_cate",
                         v33_deep=v33_deep, v35_enhanced=v35_enhanced, use_sparse_effect=use_sparse_effect, use_sparse_prior=use_sparse_prior,
                         use_r9_nonlinear_screen=use_r9_nonlinear_screen,
+                        use_r10_logit_dina_cate=use_r10_logit_dina_cate,
                         sparse_view=_sparse_view(s_tr_glob, s_va_glob),
                         wide_cate_view=_wide_cate_view(s_tr_glob, s_va_glob),
                     )
@@ -16797,6 +17355,7 @@ class _OutsideInCausalPipelineBase:
             r9_num_syntax = bool(
                 getattr(self, "use_copy_forward_dedup", False)
                 or getattr(self, "use_paraphrase_numkm", False)
+                or getattr(self, "use_r10_scale_aware_numkm", False)
             )
             study_feat = canonicalize_study_notes_units(
                 study_feat,
@@ -17260,6 +17819,7 @@ class _OutsideInCausalPipelineBase:
                     preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                     use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                     use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                    use_r10_scale_aware_numkm=bool(getattr(self, "use_r10_scale_aware_numkm", False)),
                 )
                 bf_tr, bf_va, bf_q = _attach_fold_num_km_to_bundles(
                     bf_tr, bf_va, bf_q, fn_res, include_cadence=(not excl_cad)
@@ -17418,6 +17978,8 @@ class _OutsideInCausalPipelineBase:
                     "use_cross_modal_riesz": bool(getattr(self, "use_cross_modal_riesz", False)),
                     "use_arm_calibration": bool(getattr(self, "use_arm_calibration", False)),
                     "use_r9_nonlinear_screen": bool(getattr(self, "use_r9_nonlinear_screen", False)),
+                    "use_r10_xmodal_bilin": bool(getattr(self, "use_r10_xmodal_bilin", False)),
+                    "use_r10_logit_dina_cate": bool(getattr(self, "use_r10_logit_dina_cate", False)),
                     "raw_manual_va": (
                         np.asarray(study.X_manual_ctx[va], dtype=np.float64)
                         if (wide_inner is not None and study.X_manual_ctx is not None)
@@ -18688,6 +19250,7 @@ class _OutsideInCausalPipelineBase:
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                         use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                     use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                        use_r10_scale_aware_numkm=bool(getattr(self, "use_r10_scale_aware_numkm", False)),
                     )
                     bf_d, _, _ = _attach_fold_num_km_to_bundles(
                         bf_d, bf_d.slice_rows(all_idx_f[:1]), bf_d_q,
@@ -18906,6 +19469,7 @@ class _OutsideInCausalPipelineBase:
                                     ),
                                     use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                                     use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                                    use_r10_scale_aware_numkm=bool(getattr(self, "use_r10_scale_aware_numkm", False)),
                                 )
                                 bf_tr_p, bf_va_p, _ = _attach_fold_num_km_to_bundles(
                                     bf_tr_p, bf_va_p, bf_q_p, fn_kp, include_cadence=(not excl_cad)
@@ -19308,6 +19872,7 @@ class _OutsideInCausalPipelineBase:
                         preserve_nominal_thresholds=bool(getattr(self, "num_km_preserve_nominal_thresholds", False)),
                         use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
                     use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
+                        use_r10_scale_aware_numkm=bool(getattr(self, "use_r10_scale_aware_numkm", False)),
                     )
                     bf_diag, _, _ = _attach_fold_num_km_to_bundles(
                         bf_diag, bf_diag.slice_rows(all_idx[:1]), bf_diag_q,
@@ -19875,7 +20440,10 @@ class UnifiedCausalPipelineV32(UnifiedCausalPipelineV31):
                     device=self.neural_device,
                     use_global_cache=True,
                     use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
-                    use_paraphrase_numkm=bool(getattr(self, "use_paraphrase_numkm", False)),
+                    use_paraphrase_numkm=bool(
+                        getattr(self, "use_paraphrase_numkm", False)
+                        or getattr(self, "use_r10_scale_aware_numkm", False)
+                    ),
                 )
             enc = self._cached_numeric_encoder
         return enc.prepare_study_cache(study)
@@ -20167,6 +20735,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_copy_forward_dedup: bool = False,
         use_paraphrase_numkm: bool = False,
         use_r9_nonlinear_screen: bool = False,
+        use_r10_xmodal_bilin: bool = False,
+        use_r10_scale_aware_numkm: bool = False,
+        use_r10_logit_dina_cate: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -20187,6 +20758,9 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
         self.use_paraphrase_numkm = bool(use_paraphrase_numkm)
         self.use_r9_nonlinear_screen = bool(use_r9_nonlinear_screen)
+        self.use_r10_xmodal_bilin = bool(use_r10_xmodal_bilin)
+        self.use_r10_scale_aware_numkm = bool(use_r10_scale_aware_numkm)
+        self.use_r10_logit_dina_cate = bool(use_r10_logit_dina_cate)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -20275,6 +20849,34 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_stratified_bounds": True,
             "use_joint_support": True,
             "use_followup_support": True,
+        }
+        defaults.update(overrides)
+        if defaults.get("exclude_cadence") and "encounter_mode" not in overrides:
+            defaults["encounter_mode"] = "off"
+        return cls(**defaults)
+
+    @classmethod
+    def round10_unified(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
+        """Round 10 unified entrypoint branched directly atop round9_unified with opt-in R10 upgrades."""
+        defaults: dict[str, Any] = {
+            "use_arm_calibration": True,
+            "use_modality_presence": True,
+            "encounter_mode": "sequence",
+            "encounter_rich_features": True,
+            "use_cross_modal_riesz": True,
+            "use_wide_screen": True,
+            "use_long_note_pos_pooling": True,
+            "use_copy_forward_dedup": True,
+            "use_paraphrase_numkm": True,
+            "use_r9_nonlinear_screen": True,
+            "note_max_chunks_per_note": 20,
+            "use_feasibility_gates": True,
+            "use_stratified_bounds": True,
+            "use_joint_support": True,
+            "use_followup_support": True,
+            "use_r10_xmodal_bilin": True,
+            "use_r10_scale_aware_numkm": True,
+            "use_r10_logit_dina_cate": True,
         }
         defaults.update(overrides)
         if defaults.get("exclude_cadence") and "encounter_mode" not in overrides:

@@ -1,0 +1,764 @@
+"""Standalone synthetic unit & end-to-end tests for Round 10 Track A1 (T1a Cross-Modal RIC & T1b Scale-Aware Numeric/DINA)."""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+
+import numpy as np
+from scipy.special import expit
+
+from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
+from oci.swarm_pipeline.neural_numeric import (
+    EncodedMentionSet,
+    fit_transform_fold_num_km,
+)
+from oci.swarm_pipeline.round3_components import (
+    fit_calibrated_riesz_sl_arm,
+    fit_crossfit_xmodal_bilinear_features,
+)
+from oci.swarm_pipeline.schema import (
+    FactualStudy,
+    PatientEncounter,
+    PatientHistory,
+    PatientNote,
+)
+from oci.swarm_pipeline.unified_v3 import (
+    UnifiedCausalPipelineV35,
+    _marginal_relevance_scores,
+    _solve_simplex_slsqp,
+)
+
+
+def _rand_orthogonal(rng: np.random.Generator, d: int) -> np.ndarray:
+    Q, R = np.linalg.qr(rng.normal(size=(d, d)))
+    s = np.sign(np.diag(R))
+    s[s == 0.0] = 1.0
+    return np.ascontiguousarray(Q * s[None, :], dtype=np.float64)
+
+
+def _auroc_binary(y: np.ndarray, scores: np.ndarray) -> float:
+    y_b = np.asarray(y, dtype=np.float64) >= 0.5
+    pos = scores[y_b]
+    neg = scores[~y_b]
+    if pos.size == 0 or neg.size == 0:
+        return 0.5
+    cmp = (pos[:, None] > neg[None, :]).astype(np.float64) + 0.5 * (pos[:, None] == neg[None, :]).astype(np.float64)
+    return float(np.mean(cmp))
+
+
+# ---------------------------------------------------------------------------
+# 1. Hygiene, Backward Parity, Entrypoint Contract, & Probe-6 Exact No-Op
+# ---------------------------------------------------------------------------
+
+
+def test_r10_track_a1_hygiene_and_backward_parity() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    # 1. Full swarm_pipeline AST lint: 0 violations in round3_components/neural_numeric/all other files;
+    #    in unified_v3.py, allow ONLY the 2 pre-registration _FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES
+    #    lines (fk.mu0_q / fk.mu1_q) until @honesty-r10 registers the merged R10 AST SHA-256 tuple!
+    rep = audit_estimator_source([str(repo / "oci" / "swarm_pipeline")])
+    unexpected_v = [
+        v for v in rep.violations
+        if not (
+            str(v.get("file", "")).endswith("unified_v3.py")
+            and v.get("kind") == "forbidden_attribute"
+            and v.get("symbol") in ("mu0_q", "mu1_q")
+        )
+    ]
+    assert unexpected_v == [], f"Unexpected AST violations: {unexpected_v}"
+    rep_a1 = audit_estimator_source([
+        str(repo / "oci" / "swarm_pipeline" / "round3_components.py"),
+        str(repo / "oci" / "swarm_pipeline" / "neural_numeric.py"),
+    ])
+    assert rep_a1.passed and rep_a1.violations == [], f"AST violations in A1 modules: {rep_a1.violations}"
+
+    for rel in (
+        "oci/swarm_pipeline/round3_components.py",
+        "oci/swarm_pipeline/neural_numeric.py",
+        "oci/swarm_pipeline/unified_v3.py",
+    ):
+        src = (repo / rel).read_text(encoding="utf-8")
+        assert "np.empty(" not in src, f"Forbidden np.empty( in {rel}"
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("benchmarks"), f"Forbidden benchmarks import in {rel}"
+            elif isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("benchmarks"), f"Forbidden benchmarks import in {rel}"
+
+    # 2. Entrypoint flag parity: V35_BASE and round9_unified strictly untouched
+    base = UnifiedCausalPipelineV35()
+    assert base.use_r10_xmodal_bilin is False
+    assert base.use_r10_scale_aware_numkm is False
+    assert base.use_r10_logit_dina_cate is False
+
+    r9 = UnifiedCausalPipelineV35.round9_unified()
+    assert r9.use_r10_xmodal_bilin is False
+    assert r9.use_r10_scale_aware_numkm is False
+    assert r9.use_r10_logit_dina_cate is False
+
+    r10 = UnifiedCausalPipelineV35.round10_unified()
+    assert r10.use_r10_xmodal_bilin is True
+    assert r10.use_r10_scale_aware_numkm is True
+    assert r10.use_r10_logit_dina_cate is True
+    # Inherits all Round 9 flags cleanly
+    assert r10.use_arm_calibration is True
+    assert r10.use_modality_presence is True
+    assert r10.encounter_mode == "sequence"
+    assert r10.use_cross_modal_riesz is True
+    assert r10.use_paraphrase_numkm is True
+    assert r10.use_r9_nonlinear_screen is True
+    assert r10.use_feasibility_gates is True
+
+    r10_nocad = UnifiedCausalPipelineV35.round10_unified(exclude_cadence=True)
+    assert r10_nocad.exclude_cadence is True
+    assert r10_nocad.encounter_mode == "off"
+
+    # 3. Probe-6 style single-modality tabular_only continuous control:
+    #    Track A1 MUST be an exact mathematical no-op (bit-exact parity with round9_unified)!
+    rng = np.random.default_rng(1006)
+    n_ctx, n_q = 150, 12
+    X = rng.normal(size=(n_ctx + n_q, 10))
+    A = (rng.uniform(size=n_ctx) < expit(0.5 * X[:n_ctx, 0] - 0.4 * X[:n_ctx, 1])).astype(np.int8)
+    Y = 1.2 + 0.8 * X[:n_ctx, 0] - 0.6 * X[:n_ctx, 1] + A * (0.4 + 0.5 * X[:n_ctx, 2]) + rng.normal(0.0, 0.7, size=n_ctx)
+    st_tab = FactualStudy(
+        "r10_probe6_clean_parity",
+        "continuous",
+        "tabular_only",
+        A,
+        Y,
+        n_q,
+        X[:n_ctx],
+        X[n_ctx:],
+    )
+    kw = dict(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu")
+    p_r9 = UnifiedCausalPipelineV35.round9_unified(**kw).fit_predict(st_tab, seed=0)
+    p_r10 = UnifiedCausalPipelineV35.round10_unified(**kw).fit_predict(st_tab, seed=0)
+    p_r10.validate(n_q, "continuous")
+    assert abs(float(p_r10.ate) - float(p_r9.ate)) == 0.0
+    assert float(np.max(np.abs(p_r10.cate - p_r9.cate))) == 0.0
+    assert float(np.max(np.abs(p_r10.mu0 - p_r9.mu0))) == 0.0
+    assert float(np.max(np.abs(p_r10.mu1 - p_r9.mu1))) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. T1a Unit Tests: 4 Hard Zero-Marginal Cross-Modal Regimes + Invariances
+# ---------------------------------------------------------------------------
+
+
+def test_t1a_crossfit_bilinear_four_hard_regimes_and_exact_invariances() -> None:
+    rng = np.random.default_rng(1010)
+    n_tr, n_va, n_q = 520, 200, 16
+    n = n_tr + n_va + n_q
+
+    # --- Regime (i): Dense rotated concept buried in PCs 9..20 (invisible to top-5 PCs!) ---
+    # 8 huge-variance decoys (sd=3.5) + unit-variance latent u on axis 9; Pool B has 4 huge decoys + v on axis 5
+    Xa_raw = np.hstack([3.5 * rng.normal(size=(n, 8)), rng.normal(size=(n, 16))])
+    Xb_raw = np.hstack([3.5 * rng.normal(size=(n, 4)), rng.normal(size=(n, 8))])
+    u_lat = rng.choice([-1.0, 1.0], size=n)
+    v_lat = rng.choice([-1.0, 1.0], size=n)
+    Xa_raw[:, 9] = u_lat
+    Xb_raw[:, 5] = v_lat
+    Qa = _rand_orthogonal(rng, 24)
+    Qb = _rand_orthogonal(rng, 12)
+    Xa = Xa_raw @ Qa
+    Xb = Xb_raw @ Qb
+    true_uv = u_lat * v_lat
+    A = (rng.uniform(size=n) < expit(2.2 * true_uv)).astype(np.float64)
+    t_tr = A[:n_tr] - float(np.mean(A[:n_tr]))
+
+    pools_tr = [("txt_sem", Xa[:n_tr]), ("ts", Xb[:n_tr])]
+    pools_va = [("txt_sem", Xa[n_tr : n_tr + n_va]), ("ts", Xb[n_tr : n_tr + n_va])]
+    pools_q = [("txt_sem", Xa[n_tr + n_va :]), ("ts", Xb[n_tr + n_va :])]
+    Z_tr, [Z_va, Z_q], P_tr, [P_va, P_q], diag = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, [pools_va, pools_q], [t_tr], return_parents=True
+    )
+    assert diag["n_passed"] >= 1 and diag["n_lin_pass"] >= 1, f"Failed dense rotated regime: {diag}"
+    corr_va = abs(float(np.corrcoef(Z_va[:, 0], true_uv[n_tr : n_tr + n_va])[0, 1]))
+    assert corr_va >= 0.72, f"Expected strong held-out recovery on buried rotated concept, got r={corr_va:.3f}"
+
+    # Frozen model transform matches eager evaluation bit-close & satisfies exact 0.0 query-batch independence
+    mod = diag["model"]
+    Z_va_m, P_va_m = mod.transform(pools_va)
+    Z_q_m, P_q_m = mod.transform(pools_q)
+    assert float(np.max(np.abs(Z_va_m - Z_va))) < 1e-12
+    assert float(np.max(np.abs(Z_q_m - Z_q))) < 1e-12
+    if P_tr.shape[1] > 0:
+        assert float(np.max(np.abs(P_va_m - P_va))) < 1e-12
+        assert float(np.max(np.abs(P_q_m - P_q))) < 1e-12
+    Z_q_one, _ = mod.transform([("txt_sem", Xa[n_tr + n_va : n_tr + n_va + 1]), ("ts", Xb[n_tr + n_va : n_tr + n_va + 1])])
+    assert float(np.max(np.abs(Z_q_one - Z_q[:1]))) == 0.0
+
+    # Exact O(d_a) x O(d_b) orthogonal-rotation invariance!
+    Qa2 = _rand_orthogonal(rng, 24)
+    Qb2 = _rand_orthogonal(rng, 12)
+    Z_tr_rot, [Z_va_rot], _, _, d_rot = fit_crossfit_xmodal_bilinear_features(
+        [("txt_sem", Xa[:n_tr] @ Qa2), ("ts", Xb[:n_tr] @ Qb2)],
+        [[("txt_sem", Xa[n_tr : n_tr + n_va] @ Qa2), ("ts", Xb[n_tr : n_tr + n_va] @ Qb2)]],
+        [t_tr],
+    )
+    assert d_rot["n_passed"] == diag["n_passed"]
+    assert float(np.max(np.abs(Z_tr_rot - Z_tr))) < 1e-9
+    assert float(np.max(np.abs(Z_va_rot - Z_va))) < 1e-9
+
+    # Exact column-permutation invariance!
+    pa = rng.permutation(24)
+    pb = rng.permutation(12)
+    Z_tr_pm, [Z_va_pm], _, _, _ = fit_crossfit_xmodal_bilinear_features(
+        [("txt_sem", Xa[:n_tr][:, pa]), ("ts", Xb[:n_tr][:, pb])],
+        [[("txt_sem", Xa[n_tr : n_tr + n_va][:, pa]), ("ts", Xb[n_tr : n_tr + n_va][:, pb])]],
+        [t_tr],
+    )
+    assert float(np.max(np.abs(Z_tr_pm - Z_tr))) < 1e-9
+    assert float(np.max(np.abs(Z_va_pm - Z_va))) < 1e-9
+
+    # Exact A <-> 1 - A / target sign-flip invariance!
+    Z_tr_sw, [Z_va_sw], _, _, _ = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, [pools_va], [-t_tr]
+    )
+    assert float(np.max(np.abs(Z_tr_sw - Z_tr))) < 1e-12
+    assert float(np.max(np.abs(Z_va_sw - Z_va))) < 1e-12
+
+    # --- Regime (ii): Sparse rare lexical token x lab ---
+    X_lex = (rng.uniform(size=(n, 140)) < 0.15).astype(np.float64)
+    X_lab = rng.normal(size=(n, 8))
+    sp_sig = (X_lex[:, 97] - float(np.mean(X_lex[:, 97]))) * X_lab[:, 3]
+    A_sp = (rng.uniform(size=n) < expit(3.0 * sp_sig)).astype(np.float64)
+    _, [Z_va_sp], _, _, d_sp = fit_crossfit_xmodal_bilinear_features(
+        [("txt_lex", X_lex[:n_tr]), ("ts", X_lab[:n_tr])],
+        [[("txt_lex", X_lex[n_tr : n_tr + n_va]), ("ts", X_lab[n_tr : n_tr + n_va])]],
+        [A_sp[:n_tr] - float(np.mean(A_sp[:n_tr]))],
+    )
+    assert d_sp["n_sp_pass"] >= 1, f"Sparse lexical x lab must fire sparse view: {d_sp}"
+    assert abs(float(np.corrcoef(Z_va_sp[:, 0], sp_sig[n_tr : n_tr + n_va])[0, 1])) >= 0.70
+
+    # --- Regime (iii): Nonlinear symmetric threshold (|L_0| > 0.85) * g_note (zero linear cov!) ---
+    Xn_nl = rng.normal(size=(n, 8))
+    Xl_nl = rng.normal(size=(n, 6))
+    g_n = Xn_nl[:, 0]
+    g_l = ((np.abs(Xl_nl[:, 0]) > 0.85).astype(np.float64) - 0.395) * 2.0  # symmetric in L_0 -> E[L_0 * g_l] == 0!
+    A_nl = (rng.uniform(size=n) < expit(2.0 * g_n * g_l)).astype(np.float64)
+    _, [Z_va_nl], _, _, d_nl = fit_crossfit_xmodal_bilinear_features(
+        [("txt_sem", Xn_nl[:n_tr]), ("ts", Xl_nl[:n_tr])],
+        [[("txt_sem", Xn_nl[n_tr : n_tr + n_va]), ("ts", Xl_nl[n_tr : n_tr + n_va])]],
+        [A_nl[:n_tr] - float(np.mean(A_nl[:n_tr]))],
+    )
+    assert d_nl["n_rbf_pass"] >= 1, f"Nonlinear symmetric lab threshold must fire nonlinear Sym^2 view: {d_nl}"
+    assert abs(float(np.corrcoef(Z_va_nl[:, 0], (g_n * g_l)[n_tr : n_tr + n_va])[0, 1])) >= 0.50
+    # Verify exact O(d_a) x O(d_b) rotation invariance on the nonlinear Sym^2 view too!
+    Qn_nl = _rand_orthogonal(rng, 8)
+    Ql_nl = _rand_orthogonal(rng, 6)
+    _, [Z_va_nl_rot], _, _, d_nl_rot = fit_crossfit_xmodal_bilinear_features(
+        [("txt_sem", Xn_nl[:n_tr] @ Qn_nl), ("ts", Xl_nl[:n_tr] @ Ql_nl)],
+        [[("txt_sem", Xn_nl[n_tr : n_tr + n_va] @ Qn_nl), ("ts", Xl_nl[n_tr : n_tr + n_va] @ Ql_nl)]],
+        [A_nl[:n_tr] - float(np.mean(A_nl[:n_tr]))],
+    )
+    assert d_nl_rot["n_rbf_pass"] == d_nl["n_rbf_pass"]
+    assert float(np.max(np.abs(Z_va_nl_rot - Z_va_nl))) < 1e-9
+
+    # --- Regime (iv): modality_presence x lab ---
+    X_mod = (rng.uniform(size=(n, 4)) < 0.5).astype(np.float64)
+    X_tsm = rng.normal(size=(n, 6))
+    mod_int = (2.0 * X_mod[:, 1] - 1.0) * X_tsm[:, 2]
+    A_mod = (rng.uniform(size=n) < expit(2.0 * mod_int)).astype(np.float64)
+    _, [Z_va_mod], _, _, d_mod = fit_crossfit_xmodal_bilinear_features(
+        [("mod", X_mod[:n_tr]), ("ts", X_tsm[:n_tr])],
+        [[("mod", X_mod[n_tr : n_tr + n_va]), ("ts", X_tsm[n_tr : n_tr + n_va])]],
+        [A_mod[:n_tr] - float(np.mean(A_mod[:n_tr]))],
+    )
+    assert d_mod["n_passed"] >= 1
+    assert abs(float(np.corrcoef(Z_va_mod[:, 0], mod_int[n_tr : n_tr + n_va])[0, 1])) >= 0.70
+
+    # --- Additive null control: ZERO spurious cross-modal features fired ---
+    A_add = (rng.uniform(size=n) < expit(1.0 * Xa_raw[:, 0] / 3.5 - 1.0 * Xb_raw[:, 0] / 3.5)).astype(np.float64)
+    _, _, _, _, d_add = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, [pools_va], [A_add[:n_tr] - float(np.mean(A_add[:n_tr]))]
+    )
+    assert d_add["n_passed"] == 0, f"Spurious cross-modal feature fired on additive control: {d_add}"
+
+    # --- Calibrated Riesz SL with use_r10_xmodal_bilin=True on buried rotated Regime (i) ---
+    X_comb = np.hstack([Xa, Xb])
+    p_slices = [("txt", 0, 24), ("ts", 24, 36)]
+    e_null = np.full(n_tr + n_va, float(np.mean(A[:n_tr])), dtype=np.float64)
+    in_f = np.arange(n_tr, dtype=np.int64) % 3
+
+    a_r9, _, _, _ = fit_calibrated_riesz_sl_arm(
+        X_comb[:n_tr], X_comb[n_tr : n_tr + n_va], e_null[:n_tr], e_null[n_tr:], A[:n_tr], in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=p_slices, use_r10_xmodal_bilin=False,
+    )
+    a_r10, a_in_r10, w_r10, _ = fit_calibrated_riesz_sl_arm(
+        X_comb[:n_tr], X_comb[n_tr : n_tr + n_va], e_null[:n_tr], e_null[n_tr:], A[:n_tr], in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=p_slices, use_r10_xmodal_bilin=True,
+    )
+    uv_va = true_uv[n_tr : n_tr + n_va] - float(np.mean(true_uv[n_tr : n_tr + n_va]))
+    bal_r9 = abs(float(np.mean(A[n_tr : n_tr + n_va] * a_r9 * uv_va)))
+    bal_r10 = abs(float(np.mean(A[n_tr : n_tr + n_va] * a_r10 * uv_va)))
+    assert "riesz_cal_cross" in w_r10 and w_r10["riesz_cal_cross"] > 0.25, f"Expected R10 cross weight: {w_r10}"
+    assert bal_r10 < 0.55 * bal_r9, f"Expected R10 Riesz to slash buried rotated RIC imbalance: {bal_r10:.4f} vs {bal_r9:.4f}"
+
+    # Exact 0.0 inner-fold I_m isolation on R10 Riesz!
+    A_pert = A[:n_tr].copy()
+    A_pert[in_f == 0] = 1.0 - A_pert[in_f == 0]
+    _, a_in_pert, _, _ = fit_calibrated_riesz_sl_arm(
+        X_comb[:n_tr], X_comb[n_tr : n_tr + n_va], e_null[:n_tr], e_null[n_tr:], A_pert, in_f,
+        eta_clip=0.02, solve_simplex_fn=_solve_simplex_slsqp, marg_scores_fn=_marginal_relevance_scores,
+        include_cross_modal_interactions=True, pool_slices=p_slices, use_r10_xmodal_bilin=True,
+    )
+    assert float(np.max(np.abs(a_in_r10[in_f == 0] - a_in_pert[in_f == 0]))) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. T1a End-to-End Hard Zero-Marginal Note x Lab RIC (Binary, Continuous, RMST)
+# ---------------------------------------------------------------------------
+
+
+def _make_hard_orthog_ric_study(
+    outcome_type: str,
+    *,
+    seed: int = 1020,
+    n_ctx: int = 420,
+    n_q: int = 12,
+) -> tuple[FactualStudy, np.ndarray]:
+    """Fresh synthetic multimodal study with pure zero-marginal note x lab RIC buried behind 8 high-variance topics."""
+    rng = np.random.default_rng(seed)
+    n = n_ctx + n_q
+
+    # 10 independent Rademacher note topics (topics 0..7 are high-frequency distractors; topic 8 is the subtle RIC factor!)
+    topics = rng.choice([-1.0, 1.0], size=(n, 10))
+    g_note = topics[:, 8]  # orthogonal to dominant PCs 0..7!
+    # 8 lab channels; lab 0..4 are noisy distractors, lab 5 is the zero-marginal RIC partner!
+    labs_z = rng.normal(size=(n, 8))
+    g_lab = np.where(labs_z[:, 5] >= 0.0, 1.0, -1.0)
+    inter = g_note * g_lab  # E[inter | note] == 0, E[inter | lab] == 0!
+
+    # Pure zero-marginal confounding in BOTH A and Y (true ATE == 0.0!)
+    A = (rng.uniform(size=n) < expit(1.9 * inter)).astype(np.int8)
+    X_man = rng.normal(size=(n, 6))
+
+    # Build rich multi-topic notes so the RIC lexical marker sits outside top-5 SVD components
+    topic_vocab = [
+        ("ambulatory clinic visit review routine stable", "inpatient consultation telemetry monitoring observation"),
+        ("cardiopulmonary auscultation clear bilateral lungs", "musculoskeletal joint examination mobility preserved"),
+        ("gastrointestinal appetite normal weight maintained", "neurologic cranial nerves intact alert oriented"),
+        ("dermatologic skin integrity normal without rash", "endocrine metabolic screening routine follow up"),
+        ("hematologic peripheral smear morphology unremarkable", "renal electrolyte balance hydration adequate"),
+        ("nutritional counseling dietary fiber intake discussed", "preventive vaccination immunization schedule reviewed"),
+        ("ophthalmologic visual acuity baseline unchanged", "audiologic auditory screening normal bilateral"),
+        ("rehabilitation physical therapy exercise tolerance", "sleep hygiene circadian routine restorative"),
+        ("sentinel_alpha_phenotype concordant marker present", "sentinel_beta_phenotype discordant marker absent"),
+        ("social support family caregiver transportation confirmed", "medication adherence pharmacy refill verified"),
+    ]
+    hists: list[PatientHistory] = []
+    for i in range(n):
+        clauses = []
+        # Repeat distractor topics 0..7 heavily (dominating top-8 SVD / lexical variance!)
+        for t_j in range(8):
+            phrase = topic_vocab[t_j][0] if topics[i, t_j] > 0 else topic_vocab[t_j][1]
+            rep = 3 if t_j < 4 else 2
+            clauses.extend([phrase] * rep)
+        # Single subtle mention of the true RIC note concept (topic 8) + distractor topic 9
+        clauses.append(topic_vocab[8][0] if topics[i, 8] > 0 else topic_vocab[8][1])
+        clauses.append(topic_vocab[9][0] if topics[i, 9] > 0 else topic_vocab[9][1])
+        txt = ". ".join(clauses) + "."
+        labs_d = {f"lab_{j}": ((-5.0, float(10.0 + 2.0 * labs_z[i, j])),) for j in range(8)}
+        hists.append(PatientHistory(notes=(PatientNote(-4.0, "progress", txt),), labs=labs_d))
+    hists_t = tuple(hists)
+    mnames = tuple(f"m{j}" for j in range(6))
+
+    if outcome_type == "binary":
+        p_y = expit(2.0 * inter)  # pure null ATE = 0.0, huge confounding bias ~ +0.34 if inter is missed!
+        Y = (rng.uniform(size=n_ctx) < p_y[:n_ctx]).astype(np.float64)
+        st = FactualStudy(
+            f"r10_orthog_ric_bin_{seed}", "binary", "multimodal",
+            A[:n_ctx], Y, n_q, X_man[:n_ctx], X_man[n_ctx:],
+            histories_ctx=hists_t[:n_ctx], histories_q=hists_t[n_ctx:],
+            manual_feature_names=mnames,
+        )
+        return st, inter[:n_ctx]
+    if outcome_type == "continuous":
+        Y = 2.0 * inter[:n_ctx] + rng.normal(0.0, 0.7, size=n_ctx)  # true ATE = 0.0!
+        st = FactualStudy(
+            f"r10_orthog_ric_cont_{seed}", "continuous", "multimodal",
+            A[:n_ctx], Y, n_q, X_man[:n_ctx], X_man[n_ctx:],
+            histories_ctx=hists_t[:n_ctx], histories_q=hists_t[n_ctx:],
+            manual_feature_names=mnames,
+        )
+        return st, inter[:n_ctx]
+
+    H = 180.0
+    lam_ev = 0.0055 * np.exp(1.15 * inter[:n_ctx])  # true ATE = 0.0!
+    lam_ce = np.full(n_ctx, 0.0012, dtype=np.float64)
+    t_ev = rng.exponential(1.0 / lam_ev)
+    t_ce = rng.exponential(1.0 / lam_ce)
+    t_obs = np.minimum(t_ev, t_ce)
+    ev = (t_ev <= t_ce).astype(np.int8)
+    st = FactualStudy(
+        f"r10_orthog_ric_rmst_{seed}", "rmst", "multimodal",
+        A[:n_ctx], np.minimum(t_obs, H), n_q, X_man[:n_ctx], X_man[n_ctx:],
+        histories_ctx=hists_t[:n_ctx], histories_q=hists_t[n_ctx:],
+        manual_feature_names=mnames,
+        event_time_ctx=t_obs, event_indicator_ctx=ev, rmst_horizon=H,
+    )
+    return st, inter[:n_ctx]
+
+
+def test_t1a_end_to_end_orthog_ric_binary_continuous_rmst_and_gate6() -> None:
+    fast_kw = dict(
+        n_folds=3,
+        n_fold_jobs=3,
+        use_neural_text=False,
+        use_neural_numeric=False,
+        neural_device="cpu",
+        cf_trees=40,
+    )
+
+    # 1. Binary hard zero-marginal note x lab RIC: R10 breaks R9's 0.50 AUROC / ~0.34 bias wall!
+    st_bin, _ = _make_hard_orthog_ric_study("binary", seed=1021, n_ctx=390, n_q=10)
+    pred_r9_b = UnifiedCausalPipelineV35.round9_unified(**fast_kw).fit_predict(st_bin, seed=0)
+    pred_r10_b = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_bin, seed=0)
+    pred_r10_b.validate(st_bin.n_q, "binary")
+    assert pred_r10_b.digest(st_bin.study_id, "round10_unified", version="v3", strict=True)
+
+    e_oof_r9_b = np.asarray(pred_r9_b.extra["_oof_audit_arrays"]["e_oof"], dtype=np.float64)
+    e_oof_r10_b = np.asarray(pred_r10_b.extra["_oof_audit_arrays"]["e_oof"], dtype=np.float64)
+    auroc_r9 = _auroc_binary(st_bin.A_ctx, e_oof_r9_b)
+    auroc_r10 = _auroc_binary(st_bin.A_ctx, e_oof_r10_b)
+    print(
+        f"\n[A1a Binary Hard RIC] R9: auroc={auroc_r9:.3f} ate={pred_r9_b.ate:.4f} (se={pred_r9_b.ate_se:.4f}) | "
+        f"R10: auroc={auroc_r10:.3f} ate={pred_r10_b.ate:.4f} (se={pred_r10_b.ate_se:.4f})",
+        flush=True,
+    )
+    assert auroc_r10 >= 0.72, f"Expected R10 OOF propensity AUROC >= 0.72 on hard zero-marginal RIC, got {auroc_r10:.3f} (R9={auroc_r9:.3f})"
+    assert abs(float(pred_r10_b.ate)) < max(0.09, 2.5 * float(pred_r10_b.ate_se)), (
+        f"Expected R10 near-zero binary RIC ATE, got {pred_r10_b.ate:.4f} (SE={pred_r10_b.ate_se:.4f}, R9={pred_r9_b.ate:.4f})"
+    )
+    assert abs(float(pred_r10_b.ate)) < 0.55 * abs(float(pred_r9_b.ate)) + 0.03
+
+    # Gate 6 invariance checks on binary multimodal R10:
+    # (a) Exact 0.0 query-batch independence
+    st_bin_1q = FactualStudy(
+        st_bin.study_id, st_bin.outcome_type, st_bin.modality,
+        st_bin.A_ctx, st_bin.Y_ctx, 1,
+        st_bin.X_manual_ctx, st_bin.X_manual_q[:1],
+        histories_ctx=st_bin.histories_ctx, histories_q=st_bin.histories_q[:1],
+        manual_feature_names=st_bin.manual_feature_names,
+    )
+    pred_r10_1q = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_bin_1q, seed=0)
+    assert float(np.max(np.abs(pred_r10_1q.mu0 - pred_r10_b.mu0[:1]))) == 0.0
+    assert float(np.max(np.abs(pred_r10_1q.mu1 - pred_r10_b.mu1[:1]))) == 0.0
+    assert float(np.max(np.abs(pred_r10_1q.cate - pred_r10_b.cate[:1]))) == 0.0
+
+    # (b) Exact A <-> 1 - A treatment-swap equivariance
+    st_bin_sw = FactualStudy(
+        st_bin.study_id, st_bin.outcome_type, st_bin.modality,
+        (1 - st_bin.A_ctx).astype(np.int8), st_bin.Y_ctx, st_bin.n_q,
+        st_bin.X_manual_ctx, st_bin.X_manual_q,
+        histories_ctx=st_bin.histories_ctx, histories_q=st_bin.histories_q,
+        manual_feature_names=st_bin.manual_feature_names,
+    )
+    pred_r10_sw = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_bin_sw, seed=0)
+    assert abs(float(pred_r10_sw.ate) + float(pred_r10_b.ate)) < 1e-4, (
+        f"Binary swap asymmetry: {pred_r10_b.ate:.6f} vs {pred_r10_sw.ate:.6f}"
+    )
+
+    # 2. Continuous hard zero-marginal note x lab RIC + exact affine (c < 0!) equivariance
+    st_cont, _ = _make_hard_orthog_ric_study("continuous", seed=1022, n_ctx=330, n_q=8)
+    pred_r10_c = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_cont, seed=0)
+    pred_r10_c.validate(st_cont.n_q, "continuous")
+    e_oof_r10_c = np.asarray(pred_r10_c.extra["_oof_audit_arrays"]["e_oof"], dtype=np.float64)
+    auroc_r10_c = _auroc_binary(st_cont.A_ctx, e_oof_r10_c)
+    print(f"[A1a Cont Hard RIC] R10: auroc={auroc_r10_c:.3f} ate={pred_r10_c.ate:.4f} (se={pred_r10_c.ate_se:.4f})", flush=True)
+    assert auroc_r10_c >= 0.72
+    assert abs(float(pred_r10_c.ate)) < max(0.18, 2.5 * float(pred_r10_c.ate_se))
+
+    # Negative affine scale Y -> -1.7 * Y + 5.0
+    st_cont_neg = FactualStudy(
+        st_cont.study_id, st_cont.outcome_type, st_cont.modality,
+        st_cont.A_ctx, -1.7 * st_cont.Y_ctx + 5.0, st_cont.n_q,
+        st_cont.X_manual_ctx, st_cont.X_manual_q,
+        histories_ctx=st_cont.histories_ctx, histories_q=st_cont.histories_q,
+        manual_feature_names=st_cont.manual_feature_names,
+    )
+    pred_r10_cn = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_cont_neg, seed=0)
+    assert abs(float(pred_r10_cn.ate) - (-1.7 * float(pred_r10_c.ate))) < 5e-3, (
+        f"Negative affine asymmetry: {pred_r10_cn.ate:.5f} vs {-1.7 * pred_r10_c.ate:.5f}"
+    )
+
+    # 3. RMST hard zero-marginal note x lab RIC + exact horizon-scale equivariance
+    st_rmst, _ = _make_hard_orthog_ric_study("rmst", seed=1023, n_ctx=330, n_q=8)
+    pred_r10_r = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_rmst, seed=0)
+    pred_r10_r.validate(st_rmst.n_q, "rmst", horizon=st_rmst.rmst_horizon)
+    e_oof_r10_r = np.asarray(pred_r10_r.extra["_oof_audit_arrays"]["e_oof"], dtype=np.float64)
+    auroc_r10_r = _auroc_binary(st_rmst.A_ctx, e_oof_r10_r)
+    print(f"[A1a RMST Hard RIC] R10: auroc={auroc_r10_r:.3f} ate={pred_r10_r.ate:.4f} (se={pred_r10_r.ate_se:.4f})", flush=True)
+    assert auroc_r10_r >= 0.72
+    assert abs(float(pred_r10_r.ate)) < max(12.0, 2.5 * float(pred_r10_r.ate_se))
+
+    st_rmst_2x = FactualStudy(
+        st_rmst.study_id, st_rmst.outcome_type, st_rmst.modality,
+        st_rmst.A_ctx, 2.0 * st_rmst.Y_ctx, st_rmst.n_q,
+        st_rmst.X_manual_ctx, st_rmst.X_manual_q,
+        histories_ctx=st_rmst.histories_ctx, histories_q=st_rmst.histories_q,
+        manual_feature_names=st_rmst.manual_feature_names,
+        event_time_ctx=2.0 * st_rmst.event_time_ctx,
+        event_indicator_ctx=st_rmst.event_indicator_ctx,
+        rmst_horizon=2.0 * float(st_rmst.rmst_horizon),
+    )
+    pred_r10_r2 = UnifiedCausalPipelineV35.round10_unified(**fast_kw).fit_predict(st_rmst_2x, seed=0)
+    assert abs(float(pred_r10_r2.ate) - 2.0 * float(pred_r10_r.ate)) < 1e-3
+
+
+# ---------------------------------------------------------------------------
+# 4. T1b Unit + End-to-End: Scale-Aware NumKM Purity, ECDF Hinges, & Logit DINA
+# ---------------------------------------------------------------------------
+
+
+def test_t1b_scale_aware_numkm_purity_ecdf_and_leakage() -> None:
+    """8 distinct same-unit-family biomarkers with non-co-occurring notes must NOT collapse under R10."""
+    rng = np.random.default_rng(1040)
+    n_ctx, n_q = 180, 12
+    n_tot = n_ctx + n_q
+    d_emb = 64
+
+    # Anisotropic BERT-like cone: shared mean direction with ||mu|| ~ 0.88 + distinct concept axes
+    cone = rng.normal(size=d_emb)
+    cone /= float(np.linalg.norm(cone))
+    # 8 distinct concepts, concept 0 has a genuine cross-visit paraphrase with matching distribution!
+    concept_scales = [
+        (0.5, 0.12),
+        (3.5, 0.6),
+        (14.0, 2.0),
+        (55.0, 10.0),
+        (220.0, 40.0),
+        (900.0, 150.0),
+        (4200.0, 700.0),
+        (28000.0, 5000.0),
+    ]
+    base_dirs = _rand_orthogonal(rng, d_emb)[:8]
+    # Anchor 0..7 are 8 distinct biomarkers; Anchor 8 is a close paraphrase of Anchor 0!
+    raw_vecs = []
+    anchors = []
+    for k in range(8):
+        # Mix cone + mild shared bias so raw cosines are > 0.78 and centered cosines between distinct concepts ~ 0.15
+        v = 0.88 * cone + 0.14 * base_dirs[0] + 0.44 * base_dirs[k]
+        v /= float(np.linalg.norm(v))
+        raw_vecs.append(v)
+        anchors.append((f"marker_{k:02d} value [MASK]", 0, "concentration"))
+    # Anchor 8: genuine paraphrase of Anchor 0 (high centered cosine ~ 0.78, SAME value distribution)
+    v_para = 0.88 * cone + 0.50 * base_dirs[0] + 0.18 * base_dirs[1]
+    v_para /= float(np.linalg.norm(v_para))
+    raw_vecs.append(v_para)
+    anchors.append(("marker_00_alt assay [MASK]", 0, "concentration"))
+    U_embs = np.ascontiguousarray(np.stack(raw_vecs, axis=0), dtype=np.float64)
+
+    # Deliberately emit each biomarker on a DIFFERENT day so same-note co-occurrence veto is blind!
+    p_ids: list[int] = []
+    a_ids: list[int] = []
+    vals: list[float] = []
+    days: list[float] = []
+    npos: list[float] = []
+    for p in range(n_tot):
+        for k, (mu_k, sd_k) in enumerate(concept_scales):
+            v_pk = float(max(mu_k * 0.2, rng.normal(mu_k, sd_k)))
+            # Concept 0 alternates between Anchor 0 (day -20) and Paraphrase Anchor 8 (day -5)
+            if k == 0:
+                p_ids.extend([p, p])
+                a_ids.extend([0, 8])
+                vals.extend([v_pk, float(max(0.1, v_pk + rng.normal(0.0, 0.04)))])
+                days.extend([-20.0, -5.0])
+                npos.extend([0.2, 0.9])
+            else:
+                p_ids.append(p)
+                a_ids.append(k)
+                vals.append(v_pk)
+                days.append(-float(10 + 3 * k))
+                npos.append(0.5)
+
+    ctx_m = EncodedMentionSet(
+        unique_anchors=tuple(anchors),
+        unique_embs=U_embs,
+        patient_ids=np.asarray([p for p in p_ids if p < n_ctx], dtype=np.int64),
+        anchor_ids=np.asarray([a for p, a in zip(p_ids, a_ids, strict=True) if p < n_ctx], dtype=np.int64),
+        values=np.asarray([v for p, v in zip(p_ids, vals, strict=True) if p < n_ctx], dtype=np.float64),
+        note_days=np.asarray([d for p, d in zip(p_ids, days, strict=True) if p < n_ctx], dtype=np.float64),
+        note_pos=np.asarray([s for p, s in zip(p_ids, npos, strict=True) if p < n_ctx], dtype=np.float64),
+        n_patients=n_ctx,
+        embed_dim=d_emb,
+        n_unique_templates=len(anchors),
+    )
+    q_m = EncodedMentionSet(
+        unique_anchors=tuple(anchors),
+        unique_embs=U_embs,
+        patient_ids=np.asarray([p - n_ctx for p in p_ids if p >= n_ctx], dtype=np.int64),
+        anchor_ids=np.asarray([a for p, a in zip(p_ids, a_ids, strict=True) if p >= n_ctx], dtype=np.int64),
+        values=np.asarray([v for p, v in zip(p_ids, vals, strict=True) if p >= n_ctx], dtype=np.float64),
+        note_days=np.asarray([d for p, d in zip(p_ids, days, strict=True) if p >= n_ctx], dtype=np.float64),
+        note_pos=np.asarray([s for p, s in zip(p_ids, npos, strict=True) if p >= n_ctx], dtype=np.float64),
+        n_patients=n_q,
+        embed_dim=d_emb,
+        n_unique_templates=len(anchors),
+    )
+    tr_idx = np.arange(0, 140, dtype=np.int64)
+    va_idx = np.arange(140, n_ctx, dtype=np.int64)
+
+    res_r9 = fit_transform_fold_num_km(
+        ctx_m, q_m, tr_idx, va_idx, use_paraphrase_numkm=True, use_r10_scale_aware_numkm=False
+    )
+    res_r10 = fit_transform_fold_num_km(
+        ctx_m, q_m, tr_idx, va_idx, use_paraphrase_numkm=True, use_r10_scale_aware_numkm=True
+    )
+    # R9's loose sim_c>=0.05 + s_min_tol=4.5 over-merges distinct concentration scales; R10 keeps all 8 distinct biomarkers
+    # while STILL merging genuine cross-visit paraphrase Anchor 0 + Anchor 8 into 1 cluster (so exactly 8)!
+    assert res_r9.n_clusters_kept < 8, f"Expected R9 baseline collapse on non-co-occurring same-unit scales, got {res_r9.n_clusters_kept}"
+    assert res_r10.n_clusters_kept == 8, f"Expected R10 to preserve all 8 concepts & merge paraphrase, got {res_r10.n_clusters_kept}"
+    assert any("__ecdf" in nm for nm in res_r10.val_names), f"Missing ECDF rank cols: {res_r10.val_names}"
+    assert any("__hinge_q50" in nm for nm in res_r10.val_names), f"Missing quantile hinge cols: {res_r10.val_names}"
+
+    # Exact 0.0 query-batch independence & exact 0.0 va/q leakage into Z_tr!
+    q_m_one = q_m.subset_patients(np.array([0], dtype=np.int64))
+    res_r10_one = fit_transform_fold_num_km(
+        ctx_m, q_m_one, tr_idx, va_idx, use_paraphrase_numkm=True, use_r10_scale_aware_numkm=True
+    )
+    assert float(np.max(np.abs(res_r10_one.Z_tr - res_r10.Z_tr))) == 0.0
+    assert float(np.max(np.abs(res_r10_one.Z_q - res_r10.Z_q[:1]))) == 0.0
+
+
+def test_t1b_end_to_end_steep_binary_numeric_threshold_and_logit_dina() -> None:
+    """Steep binary numeric-threshold prose: R10 activates dina_spline_bin/dina_gbdt_bin, beats digit-blind, & keeps exact swap/Y-flip symmetry."""
+    rng = np.random.default_rng(1050)
+    n_ctx, n_q = 360, 24
+    n = n_ctx + n_q
+
+    # Continuous biomarker v0 drives a sharp binary logit-scale threshold CATE at v0 > 45.0 mg/dL!
+    v0 = np.exp(rng.normal(np.log(45.0), 0.55, size=n))
+    v1 = rng.normal(12.0, 2.0, size=n)
+    X_man = rng.normal(size=(n, 4))
+
+    z_hi = (v0 > 45.0).astype(np.float64)
+    e_true = expit(0.45 * X_man[:, 0] + 0.65 * (z_hi - 0.5))
+    A = (rng.uniform(size=n) < e_true).astype(np.int8)
+    # Sharp binary log-odds threshold CATE: +2.6 log-OR above threshold, -1.8 below threshold!
+    mu0_true = expit(-0.4 + 0.6 * X_man[:, 0] + 0.9 * (z_hi - 0.5))
+    mu1_true = expit(-0.4 + 0.6 * X_man[:, 0] + 0.9 * (z_hi - 0.5) + np.where(v0 > 45.0, 2.6, -1.8))
+    cate_true = mu1_true - mu0_true
+    Y = (rng.uniform(size=n_ctx) < np.where(A[:n_ctx] == 1, mu1_true[:n_ctx], mu0_true[:n_ctx])).astype(np.float64)
+
+    def _build_study(values_0: np.ndarray, *, mask_digits: bool = False) -> FactualStudy:
+        hists: list[PatientHistory] = []
+        for i in range(n):
+            if mask_digits:
+                txt = "Biomarker assay concentration measured mg/dL. Baseline panel level recorded g/dL."
+            else:
+                txt = f"Biomarker assay concentration {values_0[i]:.1f} mg/dL. Baseline panel level {v1[i]:.1f} g/dL."
+            hists.append(PatientHistory(notes=(PatientNote(-3.0, "clinic", txt),)))
+        return FactualStudy(
+            "r10_steep_num_bin",
+            "binary",
+            "multimodal",
+            A[:n_ctx],
+            Y,
+            n_q,
+            X_man[:n_ctx],
+            X_man[n_ctx:],
+            histories_ctx=tuple(hists[:n_ctx]),
+            histories_q=tuple(hists[n_ctx:]),
+        )
+
+    st_fact = _build_study(v0, mask_digits=False)
+    st_blind = _build_study(v0, mask_digits=True)
+    v0_shuf = rng.permutation(v0)
+    st_rand = _build_study(v0_shuf, mask_digits=False)
+
+    fast_kw = dict(
+        n_folds=3,
+        n_fold_jobs=3,
+        use_neural_text=False,
+        use_neural_numeric=False,
+        neural_device="cpu",
+        cf_trees=40,
+    )
+    est = UnifiedCausalPipelineV35.round10_unified(**fast_kw)
+    p_fact = est.fit_predict(st_fact, seed=0)
+    p_blind = est.fit_predict(st_blind, seed=0)
+    p_rand = est.fit_predict(st_rand, seed=0)
+    p_fact.validate(n_q, "binary")
+
+    # Verify new logit-scale DINA experts ran & produced finite predictions
+    cate_w = p_fact.extra.get("cate_weights", {})
+    assert "dina_spline_bin" in cate_w and "dina_gbdt_bin" in cate_w, f"Missing R10 DINA experts in cate_weights: {cate_w}"
+
+    pehe_fact = float(np.sqrt(np.mean((p_fact.cate - cate_true[n_ctx:]) ** 2)))
+    pehe_blind = float(np.sqrt(np.mean((p_blind.cate - cate_true[n_ctx:]) ** 2)))
+    pehe_rand = float(np.sqrt(np.mean((p_rand.cate - cate_true[n_ctx:]) ** 2)))
+    print(
+        f"\n[A1b Steep Num Bin] PEHE fact={pehe_fact:.4f} vs blind={pehe_blind:.4f} vs rand={pehe_rand:.4f} | "
+        f"dina_spline_w={cate_w.get('dina_spline_bin', 0.0):.3f} dina_gbdt_w={cate_w.get('dina_gbdt_bin', 0.0):.3f}",
+        flush=True,
+    )
+    assert pehe_fact < 0.78 * pehe_blind, f"Factual should crush digit-blind on steep threshold: {pehe_fact:.4f} vs {pehe_blind:.4f}"
+    assert pehe_fact < 0.78 * pehe_rand, f"Factual should crush value-randomized on steep threshold: {pehe_fact:.4f} vs {pehe_rand:.4f}"
+
+    # Verify exact A <-> 1 - A treatment-swap equivariance end-to-end & close Y <-> 1 - Y symmetry!
+    st_sw = FactualStudy(
+        st_fact.study_id, "binary", "multimodal",
+        (1 - A[:n_ctx]).astype(np.int8), Y, n_q,
+        X_man[:n_ctx], X_man[n_ctx:],
+        histories_ctx=st_fact.histories_ctx, histories_q=st_fact.histories_q,
+    )
+    p_sw = est.fit_predict(st_sw, seed=0)
+    assert abs(float(p_sw.ate) + float(p_fact.ate)) < 1e-4
+    assert float(np.max(np.abs(p_sw.cate + p_fact.cate))) < 2e-3
+
+    # Exact 0.0 query-batch independence on steep binary threshold study!
+    st_1q = FactualStudy(
+        st_fact.study_id, "binary", "multimodal",
+        A[:n_ctx], Y, 1,
+        X_man[:n_ctx], X_man[n_ctx : n_ctx + 1],
+        histories_ctx=st_fact.histories_ctx, histories_q=st_fact.histories_q[:1],
+    )
+    p_1q = est.fit_predict(st_1q, seed=0)
+    assert float(np.max(np.abs(p_1q.cate - p_fact.cate[:1]))) == 0.0
+    assert float(np.max(np.abs(p_1q.mu0 - p_fact.mu0[:1]))) == 0.0
+    assert float(np.max(np.abs(p_1q.mu1 - p_fact.mu1[:1]))) == 0.0
+
+    # Direct expert-level exact A <-> 1 - A AND Y <-> 1 - Y equivariance of dina_spline_bin & dina_gbdt_bin!
+    from oci.swarm_pipeline.unified_v3 import _BlockBundle, _fit_cate_experts_set
+
+    bf_tr_u = _BlockBundle({"manual": np.column_stack([X_man[:n_ctx], np.log(v0[:n_ctx])])}, {"manual": ["x0", "x1", "x2", "x3", "lv0"]}, ("manual",))
+    bf_va_u = _BlockBundle({"manual": np.column_stack([X_man[n_ctx:], np.log(v0[n_ctx:])])}, {"manual": ["x0", "x1", "x2", "x3", "lv0"]}, ("manual",))
+    e_tr_u = np.clip(e_true[:n_ctx], 0.05, 0.95)
+    e_va_u = np.clip(e_true[n_ctx:], 0.05, 0.95)
+    m0_t, m1_t = np.clip(mu0_true[:n_ctx], 0.02, 0.98), np.clip(mu1_true[:n_ctx], 0.02, 0.98)
+    m0_v, m1_v = np.clip(mu0_true[n_ctx:], 0.02, 0.98), np.clip(mu1_true[n_ctx:], 0.02, 0.98)
+    in_f_u = np.arange(n_ctx, dtype=np.int64) % 3
+
+    def _run_dina_experts(a_arr: np.ndarray, y_arr: np.ndarray, et: np.ndarray, ev: np.ndarray, u0t: np.ndarray, u1t: np.ndarray, u0v: np.ndarray, u1v: np.ndarray) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+        mt = (1.0 - et) * u0t + et * u1t
+        wt = a_arr - et
+        rt = y_arr - mt
+        wp = 1.0 / np.clip(mt * (1.0 - mt), 0.025, 0.25)
+        wp /= float(np.mean(wp))
+        phi = (u1t - u0t) + (a_arr / et) * (y_arr - u1t) - ((1.0 - a_arr) / (1.0 - et)) * (y_arr - u0t)
+        return _fit_cate_experts_set(
+            bf_tr_u, bf_va_u, bf_va_u, a_arr, y_arr, et, ev, ev, u0t, u1t, u0v, u1v, u0v, u1v,
+            wt, rt, wp, phi, in_f_u, outcome_type="binary", mode="full", is_refit=True, cf_trees=20,
+            seed=17, fallbacks=[], stage_label="unit_dina", v33_deep=True, v35_enhanced=True,
+            use_r9_nonlinear_screen=True, use_r10_logit_dina_cate=True,
+        )
+
+    res_orig = _run_dina_experts(A[:n_ctx].astype(float), Y, e_tr_u, e_va_u, m0_t, m1_t, m0_v, m1_v)
+    res_asw = _run_dina_experts(1.0 - A[:n_ctx].astype(float), Y, 1.0 - e_tr_u, 1.0 - e_va_u, m1_t, m0_t, m1_v, m0_v)
+    res_yfl = _run_dina_experts(A[:n_ctx].astype(float), 1.0 - Y, e_tr_u, e_va_u, 1.0 - m0_t, 1.0 - m1_t, 1.0 - m0_v, 1.0 - m1_v)
+    for k_d in ("dina_spline_bin", "dina_gbdt_bin"):
+        v_o, q_o = res_orig[k_d]
+        v_a, q_a = res_asw[k_d]
+        v_y, q_y = res_yfl[k_d]
+        assert q_o is not None and q_a is not None and q_y is not None
+        assert float(np.max(np.abs(v_o + v_a))) < 1e-6, f"{k_d} A-swap asymmetry: {np.max(np.abs(v_o + v_a))}"
+        assert float(np.max(np.abs(q_o + q_a))) < 1e-6, f"{k_d} query A-swap asymmetry: {np.max(np.abs(q_o + q_a))}"
+        assert float(np.max(np.abs(v_o + v_y))) < 1e-6, f"{k_d} Y-flip asymmetry: {np.max(np.abs(v_o + v_y))}"
+        assert float(np.max(np.abs(q_o + q_y))) < 1e-6, f"{k_d} query Y-flip asymmetry: {np.max(np.abs(q_o + q_y))}"
