@@ -2319,25 +2319,22 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
     the globally C^infinity compactly supported odd-cubic kernel ``psi_j(u) = tanh(gamma * w * (w^2 - c*^2)) *
     exp(-alpha * (1 / (1 - 4*u^2) - 1))`` on ``|u| < 0.50`` (zero ``|u|``, zero ``clip``, zero interior joins!):
       - Globally C^infinity steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
-      - Exact algebraic 0.0 joint Bayes R^2 on the discrete displayed-rounded grid under ALL 6 locks:
-        (1) strictly decimal-blind `(M, ld, strip_dec, 1{M_r>M_e}, U_e, U_r, unit_agree)`,
-        (2) unit-blind + decimal-parsed `1{D_r>D_e}` + `unit_agree` + ALL 22 same-sign 58-family features JOINTLY,
-        (3) digit-blind `(B_e, B_r, U_e, U_r, unit_agree)` across ALL odd nonlinear heads with exact discrete-grid
-            zero mean and zero skewness (`M_e <-> M_r` exact measure-preserving involution!),
-        (4) ALL 36 additive 58-family features JOINTLY (incl. `(tf_width_raw, tf_raw_raw, tf_raw_sq)` unordered-gap
-            reconstruction) AND ALL pure-equality surface interactions `(label_r - label_e) * eq_dot_pos * eq_first_digit`
-            (`sigma_disp`: `D_e <-> D_r` at fixed `(U_e, U_r)`),
-        (5) single-visit canonical-SI oracle (`C_r` alone OR `C_e` alone),
-        (6) neutral same-unit baseline (`U_e == U_r`).
-        (Formal invariant-sigma-algebra boundary: the 6 excluded classes are defined strictly as the
-        fixed-point sigma-algebras F_1..F_6 of exact multi-role discrete-grid involutions negating
-        (r_1, r_2, r_3) -> (-r_1, -r_2, -r_3), giving exact algebraic conditional-mean Bayes R^2 === 0.0.
-        Statistics outside F_1..F_6 — including Q_1 leading-significand truncation proxies such as cyclic
-        mod-3 transitions, many-to-one mixed-feature recoveries, and reduced-column multi-cue proxies such
-        as F_raw = sign(tf_width_raw) * sign(tf_ss_raw_lin) * 1{|tf_ss_raw_lin| < 1} — are explicitly
-        permitted; the tested scalar interaction diagnostics collapse to constant 0.0 under runtime
-        `digit_blind` (while raw `tf_width_raw` stays inside Lock-3 F_3) and to <= 0.001 at N=250k /
-        finite-draw screening limits under runtime `value_randomized`.)
+      - Exact algebraic 0.0 joint conditional-mean Bayes R^2 on the discrete displayed-rounded grid under the
+        five complete simultaneous fixed-point sigma-algebras I(tau) := {E in B(Omega) : tau^{-1}(E) = E} of
+        T = {tau_{dec,r}, tau_{dec,e}, tau_{unit}, tau_{dig}, tilde_tau_{disp}} (negating (r_1, r_2, r_3)),
+        which strictly contain the observable generating subfields G_m:
+        (1) G_1 (decimal-blind) strict-subset I(tau_{dec,r}) (shared with G_5^(e); witness W_1 = B_{1,e}),
+        (2) G_2 (unit-direction-blind + all 66 same-sign features) strict-subset I(tau_{unit}) (witness W_2 = 1{U_{1,e}=U_{2,e}}),
+        (3) G_3^punct strict-subset G_3 (mathematical digit-blind) strict-subset I(tau_{dig}) (exact discrete-grid
+            zero mean & zero skewness; witness W_3 = 1{(M_{1,r}-M_{1,e})(M_{2,r}-M_{2,e}) > 0}),
+        (4) G_4^add (all 108 additive features) & G_4^sym (symmetric-digit contrasts) strict-subset I(tilde_tau_{disp}),
+        (5) G_5^(r) strict-subset I(tau_{dec,e}) and G_5^(e) strict-subset I(tau_{dec,r}) (single-visit subfields),
+        plus the conditional neutral-subspace theorem on A_same := {forall j, U_{j,e} == U_{j,r}} where r_j === 0.
+        Statistics outside all five complete fixed-point fields I(tau) (and not supported solely on A_same) —
+        including Q_1 leading-significand truncation proxies (cyclic mod-3 transitions), many-to-one mixed-feature
+        recoveries, and reduced-column multi-cue proxies (F_raw) — are formally permitted; the tested scalar
+        interaction diagnostics collapse to constant 0.0 under runtime `digit_blind` (while raw `tf_width_raw`
+        stays inside excluded I(tau_{dig})) and to <= 0.001 at N=250k / finite-draw limits under `value_randomized`;
       - High canonical-SI learnability (`R2_SI >= 0.80`) AND strong noisy learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """

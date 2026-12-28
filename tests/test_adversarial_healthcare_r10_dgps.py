@@ -1268,15 +1268,18 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
         mix_no_width_p = np.where(nz_p, gap9_p * sin_dint_p, 0.0)
         mix_no_gap_p = np.where(nz_p, np.sign(tfw_p) * sin_dint_p, 0.0)
         mix_no_dint_p = np.where(nz_p, np.sign(tfw_p) * gap9_p, 0.0)
-        # M1e P0-01 (§4.6 & §4.8 #5): Astra #1d 2-column reduced-column multi-cue proxy F_raw + exact F_2 / F_4 symmetry ablations
-        # + systematic pairwise retained-column interactions strictly inside F_1..F_5!
+        # M1e/M1f P0-01 (§4.6 & L228): Astra #1d 2-column proxy F_raw + exact I(tau) symmetry ablations
+        # + complete Class 1..5 registered pairwise retained-column battery (ALL 5 classes covered explicitly!)
         f_raw_p = np.sign(tfw_p) * np.sign(ss_raw_p) * (np.abs(ss_raw_p) < 1.0).astype(float)
-        f_raw_no_width_p = np.where(nz_p, np.sign(ss_raw_p) * (np.abs(ss_raw_p) < 1.0).astype(float), 0.0)  # in F_2!
-        f_raw_no_sign_p = np.sign(tfw_p) * (np.abs(ss_raw_p) < 1.0).astype(float)  # in F_4!
-        pair_f2_raw_dint_p = np.sign(ss_raw_p) * sin_dint_p  # in F_2 (all same-sign!)
-        pair_f4_w_raw_p = np.sign(tfw_p) * pop_feats["tf_raw_raw"]  # in F_4 (all additive!)
-        pair_f4_w_dint_p = np.sign(tfw_p) * pop_feats["tf_log_dint_raw"]  # in F_4 (all additive!)
-        pair_f1_ld_dint_p = du_p * (ldr_p - lde_p) * np.abs(ss_dint_p)  # in F_1 (strictly decimal-blind!)
+        f_raw_no_width_p = np.where(nz_p, np.sign(ss_raw_p) * (np.abs(ss_raw_p) < 1.0).astype(float), 0.0)  # in I(tau_unit)!
+        f_raw_no_sign_p = np.sign(tfw_p) * (np.abs(ss_raw_p) < 1.0).astype(float)  # in I(tilde_tau_disp)!
+        pair_g1_ld_dint_p = du_p * (ldr_p - lde_p) * np.abs(ss_dint_p)  # Class 1: G_1 < I(tau_{dec,r})
+        pair_g2_raw_dint_p = np.sign(ss_raw_p) * sin_dint_p  # Class 2: G_2 < I(tau_unit)
+        pair_g3_punct_unit_p = (be_p * br_p).astype(float) * du_p  # Class 3: G_3^punct < I(tau_dig)
+        pair_g4_w_raw_p = np.sign(tfw_p) * pop_feats["tf_raw_raw"]  # Class 4: G_4^add < I(tilde_tau_disp)
+        pair_g4_w_dint_p = np.sign(tfw_p) * pop_feats["tf_log_dint_raw"]  # Class 4: G_4^add < I(tilde_tau_disp)
+        pair_g5r_cr_ur_p = np.log10(np.maximum(canon_pop[:, 2 * j + 1], 1e-12)) * (ur_p.astype(float) - 0.5)  # Class 5r: G_5^(r) < I(tau_{dec,e})
+        pair_g5e_ce_ue_p = np.log10(np.maximum(canon_pop[:, 2 * j], 1e-12)) * (ue_p.astype(float) - 0.5)  # Class 5e: G_5^(e) < I(tau_{dec,r})
         # Within-unit permutation annihilation of ALL 3 tested permitted scalar diagnostics at N=250,000:
         rng_vr_pop = np.random.default_rng(20261228 + law.stream * 10 + j)
         de_vr_p = de_p.copy()
@@ -1317,12 +1320,15 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 ("mix_no_width", mix_no_width_p),
                 ("mix_no_gap", mix_no_gap_p),
                 ("mix_no_dint", mix_no_dint_p),
-                ("f_raw_no_width_F2", f_raw_no_width_p),
-                ("f_raw_no_sign_F4", f_raw_no_sign_p),
-                ("pair_F2_raw_dint", pair_f2_raw_dint_p),
-                ("pair_F4_w_raw", pair_f4_w_raw_p),
-                ("pair_F4_w_dint", pair_f4_w_dint_p),
-                ("pair_F1_ld_dint", pair_f1_ld_dint_p),
+                ("f_raw_no_width_I_unit", f_raw_no_width_p),
+                ("f_raw_no_sign_I_disp", f_raw_no_sign_p),
+                ("pair_G1_ld_dint", pair_g1_ld_dint_p),
+                ("pair_G2_raw_dint", pair_g2_raw_dint_p),
+                ("pair_G3_punct_unit", pair_g3_punct_unit_p),
+                ("pair_G4_w_raw", pair_g4_w_raw_p),
+                ("pair_G4_w_dint", pair_g4_w_dint_p),
+                ("pair_G5r_cr_ur", pair_g5r_cr_ur_p),
+                ("pair_G5e_ce_ue", pair_g5e_ce_ue_p),
                 ("mod3_val_rand", mod3_vr_p),
                 ("mix_val_rand", mix_vr_p),
                 ("f_raw_val_rand", f_raw_vr_p),
@@ -1387,6 +1393,70 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 np.testing.assert_allclose(f_t2[fk], f_orig[fk], atol=1e-12)
             else:
                 np.testing.assert_allclose(f_t4[fk], f_orig[fk], atol=1e-12)
+
+    # M1f (§4.6 #4): Explicit 3 finite-state strict-inclusion witnesses W_1, W_2, W_3 (G_m strict-subset I(tau_m))
+    # + conditional neutral-subspace verification on A_same = {forall j, U_{j,e} == U_{j,r}}!
+    b0_w = bounds[0][0]
+    b1_w = bounds[1][0]
+    b2_w = bounds[2][0]
+    h0_w = bounds[0][1]
+    h1_w = bounds[1][1]
+    h2_w = bounds[2][1]
+    # Base multi-role state omega: distinct mantissas on roles 0,1,2, mixed units, B_e=(0,0,0), B_r=(0,0,0)
+    m_base = np.array([b0_w, h0_w, b1_w, h1_w, b2_w, h2_w], dtype=np.float64)
+    b_base = np.array([0, 0, 0, 0, 0, 0], dtype=np.int64)
+    u_base = np.array([0, 1, 0, 1, 0, 1], dtype=np.int64)
+
+    def _eval_state(m_vec: np.ndarray, b_vec: np.ndarray, u_vec: np.ndarray) -> tuple[float, float, float]:
+        d_vec = np.where(b_vec == 0, m_vec, np.round(10.0 * m_vec, 1)).reshape(1, 6)
+        c_vec = dg._canonicalize_numeric_batch(law.split, d_vec, u_vec.reshape(1, 6))
+        ev, a0v, a1v = dg._eval_numeric_law(law, c_vec)
+        return float(ev[0]), float(a0v.mu[0]), float(a1v.mu[0] - a0v.mu[0])
+
+    base_neu = (float(e_n_i[0]), float(a0_n_i.mu[0]), float(a1_n_i.mu[0] - a0_n_i.mu[0]))
+
+    # Witness W_1 := B_{1,e} in I(tau_{dec,r}) \ G_1:
+    b_w1_alt = b_base.copy()
+    b_w1_alt[0] = 1  # flip B_{1,e} while keeping all (M, U) in G_1 identical!
+    assert b_base[0] != b_w1_alt[0]  # W_1(omega) != W_1(omega')
+    b_tau_decr = b_base.copy()
+    b_tau_decr[[1, 3, 5]] = 1 - b_tau_decr[[1, 3, 5]]
+    assert b_tau_decr[0] == b_base[0]  # W_1 o tau_{dec,r} == W_1
+    t_orig_1 = _eval_state(m_base, b_base, u_base)
+    t_inv_1 = _eval_state(m_base, b_tau_decr, u_base)
+    for tv_o, tv_i, bv in zip(t_orig_1, t_inv_1, base_neu):
+        assert abs(0.5 * (tv_o + tv_i) - bv) <= 1e-11
+
+    # Witness W_2 := 1{U_{1,e} == U_{2,e}} in I(tau_unit) \ G_2:
+    u_w2_alt = np.array([0, 1, 1, 0, 0, 1], dtype=np.int64)  # same within-role 1{U_{j,e}==U_{j,r}} == (0,0,0), same (D,B)!
+    assert (u_base[0] == u_base[2]) != (u_w2_alt[0] == u_w2_alt[2])  # W_2(omega) != W_2(omega')
+    assert np.array_equal(u_base[[0, 2, 4]] == u_base[[1, 3, 5]], u_w2_alt[[0, 2, 4]] == u_w2_alt[[1, 3, 5]])  # identical G_2!
+    u_tau_unit = 1 - u_base
+    assert (u_tau_unit[0] == u_tau_unit[2]) == (u_base[0] == u_base[2])  # W_2 o tau_unit == W_2
+    t_inv_2 = _eval_state(m_base, b_base, u_tau_unit)
+    for tv_o, tv_i, bv in zip(t_orig_1, t_inv_2, base_neu):
+        assert abs(0.5 * (tv_o + tv_i) - bv) <= 1e-11
+
+    # Witness W_3 := 1{(M_{1,r} - M_{1,e}) * (M_{2,r} - M_{2,e}) > 0} in I(tau_dig) \ G_3:
+    m_w3_alt = np.array([b0_w, h0_w, h1_w, b1_w, b2_w, h2_w], dtype=np.float64)  # same unordered {M_{j,e}, M_{j,r}} & (B, U)!
+    w3_orig = ((m_base[1] - m_base[0]) * (m_base[3] - m_base[2])) > 0.0
+    w3_alt = ((m_w3_alt[1] - m_w3_alt[0]) * (m_w3_alt[3] - m_w3_alt[2])) > 0.0
+    assert w3_orig != w3_alt  # W_3(omega) != W_3(omega')
+    for j_w3 in range(3):
+        assert sorted((m_base[2 * j_w3], m_base[2 * j_w3 + 1])) == sorted((m_w3_alt[2 * j_w3], m_w3_alt[2 * j_w3 + 1]))  # identical G_3!
+    m_tau_dig = np.array([m_base[1], m_base[0], m_base[3], m_base[2], m_base[5], m_base[4]], dtype=np.float64)
+    w3_tau = ((m_tau_dig[1] - m_tau_dig[0]) * (m_tau_dig[3] - m_tau_dig[2])) > 0.0
+    assert w3_tau == w3_orig  # W_3 o tau_dig == W_3
+    t_inv_3 = _eval_state(m_tau_dig, b_base, u_base)
+    for tv_o, tv_i, bv in zip(t_orig_1, t_inv_3, base_neu):
+        assert abs(0.5 * (tv_o + tv_i) - bv) <= 1e-11
+
+    # Conditional neutral-subspace theorem on A_same = {forall j, U_{j,e} == U_{j,r}}:
+    a_same_mask = (uf_i[:, 0] == uf_i[:, 1]) & (uf_i[:, 2] == uf_i[:, 3]) & (uf_i[:, 4] == uf_i[:, 5])
+    assert int(np.sum(a_same_mask)) > 0
+    np.testing.assert_allclose(e_i[a_same_mask], base_neu[0], atol=1e-12)
+    np.testing.assert_allclose(a0_i.mu[a_same_mask], base_neu[1], atol=1e-12)
+    np.testing.assert_allclose((a1_i.mu - a0_i.mu)[a_same_mask], base_neu[2], atol=1e-12)
 
     # Exact discrete-grid Lock-3 zero mean AND zero skewness verification (mswap symmetry!)
     for j, ((lo_b, hi_b, dec), (_, f0, _, f1)) in enumerate(zip(bounds, uspecs)):
@@ -1598,6 +1668,8 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                 ss_dint_s = (se_s * sr_s) * (np.log(np.maximum(dint_r_s, 1.0)) - np.log(np.maximum(dint_e_s, 1.0)))
                 gap9_s = np.where(np.abs(ss_raw_s) > 9.0, -1.0, 1.0)
                 sin_dint_s = np.sin(2.0 * math.pi * ss_dint_s)
+                be_s_i = (dot_e == 2).astype(float)
+                br_s_i = (dot_r == 2).astype(float)
                 sub_feats_1d = (
                     (lbl_r - lbl_e) * k_m3_s,
                     uag_s * eq_dot_s * k_m3_s,
@@ -1607,6 +1679,9 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
                     np.where(nz_s, np.sign(tfw_s) * gap9_s, 0.0),
                     np.where(nz_s, np.sign(ss_raw_s) * (np.abs(ss_raw_s) < 1.0).astype(float), 0.0),
                     np.sign(tfw_s) * (np.abs(ss_raw_s) < 1.0).astype(float),
+                    (be_s_i * br_s_i) * (lbl_r - lbl_e),  # Class 3: G_3^punct < I(tau_dig)
+                    np.log10(np.maximum(rv_r, 1e-12)) * (lbl_r - 0.5),  # Class 5r: G_5^(r) < I(tau_{dec,e})
+                    np.log10(np.maximum(rv_e, 1e-12)) * (lbl_e - 0.5),  # Class 5e: G_5^(e) < I(tau_{dec,r})
                 )
                 sub_dst = m1d_sub_q if is_q_atk else m1d_sub_ctx
                 for ty_s in tgts_s:
