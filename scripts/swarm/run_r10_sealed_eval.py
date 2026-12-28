@@ -53,6 +53,7 @@ for _env_k, _env_v in (
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import contextlib
 import csv
 from dataclasses import dataclass, field
 import datetime as dt
@@ -64,14 +65,16 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import re
-import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 import traceback
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
+import zipfile
+import zlib
 
 import numpy as np
 
@@ -131,6 +134,10 @@ _LEDGER_HEAD_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
+class SealedExecutionError(RuntimeError):
+    """AUD10-M1G-P1-01: Fail-closed execution/quiescence error preserving archive evidence untouched."""
+
+
 class SealedVerificationError(ValueError):
     """P1-07: Fail-closed verification exception carrying exact reconciled failure/missing/error counts."""
 
@@ -175,6 +182,7 @@ FROZEN_TEXT_CONTROLS_SCHEMA_VERSION = "r10_frozen_text_controls_v1"
 VERIFICATION_REPORT_SCHEMA_VERSION = "r10_sealed_verification_v1"
 JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION = "r10_sealed_job_publication_bundle_v1"
 JOB_PUBLICATION_STAGING_DIRNAME = ".job_publication_staging"
+PUBLISHER_QUIESCENCE_LOCK_FILENAME = ".publisher_quiescence.lock"
 OPERATIONAL_ERRORS_DIRNAME = "operational_errors"
 ONE_SHOT_CLAIM_FILENAME = "one_shot_execution_claim.json"
 
@@ -309,6 +317,9 @@ def _durable_append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
     _fsync_directory(path.parent)
 
 
+_INSTALL_TMP_FILENAME_RE = re.compile(r"^\..+\.tmp\.(\d+)\.(\d+)(?:\.npz)?$")
+
+
 def _durable_atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> None:
     """Crash-durable atomic JSON write: O_CREAT|O_EXCL temp + fsync(file) + os.replace + fsync(dir)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,14 +328,23 @@ def _durable_atomic_write_json(path: Path, payload: Any, *, sanitize: bool = Tru
     raw = (json.dumps(body, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
-        view = memoryview(raw)
-        written = 0
-        while written < len(raw):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(raw):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                os.unlink(tmp)
+                _fsync_directory(path.parent)
+        except OSError:
+            pass
+        raise
     _fsync_directory(path.parent)
 
 
@@ -358,14 +378,23 @@ def _durable_install_file(src: Path, dst: Path, *, expected_sha256: str) -> None
     tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{time.time_ns()}"
     fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
-        view = memoryview(raw)
-        written = 0
-        while written < len(raw):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, dst)
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(raw):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if tmp.exists():
+                os.unlink(tmp)
+                _fsync_directory(dst.parent)
+        except OSError:
+            pass
+        raise
     _fsync_directory(dst.parent)
 
 
@@ -409,10 +438,408 @@ def _atomic_write_json(path: Path, payload: Any, *, sanitize: bool = True) -> No
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}"
     body = _json_safe(payload) if sanitize else payload
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(body, fh, indent=2, sort_keys=True, allow_nan=False)
-        fh.write("\n")
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            json.dump(body, fh, indent=2, sort_keys=True, allow_nan=False)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                os.unlink(tmp)
+                _fsync_directory(path.parent)
+        except OSError:
+            pass
+        raise
+
+
+_HELD_QUIESCENCE_EX_LOCKS: dict[Path, tuple[int, int]] = {}
+_ACTIVE_CLEANUP_EXPECTATIONS: dict[
+    Path, tuple[Mapping[str, str], Mapping[str, Any] | None, str | None]
+] = {}
+
+
+def _install_parent_death_signal_if_linux(expected_ppid: int | None) -> None:
+    """AUD10-M1G-P1-01: Best-effort Linux PR_SET_PDEATHSIG(SIGKILL) for spawned pool workers."""
+    if sys.platform != "linux" or expected_ppid is None or int(expected_ppid) <= 0:
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, int(signal.SIGKILL), 0, 0, 0)
+        if os.getppid() != int(expected_ppid):
+            os._exit(137)
+    except Exception:
+        pass
+
+
+def _init_sealed_worker_pdeathsig(parent_pid: int) -> None:
+    """ProcessPoolExecutor initializer enforcing PR_SET_PDEATHSIG(SIGKILL) on Linux."""
+    _install_parent_death_signal_if_linux(parent_pid)
+
+
+@contextlib.contextmanager
+def _publisher_shared_guard(output_dir: Path) -> Iterator[None]:
+    """AUD10-M1G-P1-01: Acquire & hold shared LOCK_SH across a publisher's entire active lifetime.
+
+    Uses POSIX inode-verified `flock(LOCK_SH | LOCK_NB)` on `<output_dir>/.publisher_quiescence.lock`
+    so recovery (`LOCK_EX | LOCK_NB`) is OS-guaranteed to fail closed while ANY publisher from a
+    current or abruptly terminated parent attempt remains alive.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / PUBLISHER_QUIESCENCE_LOCK_FILENAME
+    fd = -1
+    while True:
+        cand_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(cand_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(cand_fd)
+            raise SealedExecutionError(
+                f"Refusing publisher start: exclusive quiescence/recovery lock is held on {lock_path}"
+            ) from exc
+        except BaseException:
+            os.close(cand_fd)
+            raise
+        try:
+            st_fd = os.fstat(cand_fd)
+            st_path = os.stat(lock_path)
+        except FileNotFoundError:
+            os.close(cand_fd)
+            continue
+        if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
+            fd = cand_fd
+            break
+        os.close(cand_fd)
+    try:
+        yield
+    finally:
+        if fd >= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _publisher_quiescence_exclusive_guard(
+    output_dir: Path, *, remove_lockfile_on_exit: bool = False
+) -> Iterator[None]:
+    """AUD10-M1G-P1-01: Require verified cross-attempt publisher quiescence via non-blocking LOCK_EX.
+
+    Re-entrant within the same parent process; fails closed immediately with `SealedExecutionError`
+    if ANY publisher in another process still holds `LOCK_SH`, preserving ALL staging directories
+    and active temporary files untouched.
+    """
+    out_dir_res = Path(output_dir).resolve()
+    if not out_dir_res.is_dir():
+        raise SealedExecutionError(
+            f"Refusing publisher-quiescence lock: archive directory does not exist at {out_dir_res}"
+        )
+    held = _HELD_QUIESCENCE_EX_LOCKS.get(out_dir_res)
+    if held is not None:
+        fd_existing, depth = held
+        _HELD_QUIESCENCE_EX_LOCKS[out_dir_res] = (fd_existing, depth + 1)
+        try:
+            yield
+        finally:
+            cur_fd, cur_depth = _HELD_QUIESCENCE_EX_LOCKS[out_dir_res]
+            _HELD_QUIESCENCE_EX_LOCKS[out_dir_res] = (cur_fd, cur_depth - 1)
+        return
+
+    lock_path = out_dir_res / PUBLISHER_QUIESCENCE_LOCK_FILENAME
+    fd = -1
+    while True:
+        cand_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(cand_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(cand_fd)
+            raise SealedExecutionError(
+                f"Refusing recovery/cleanup: active publisher(s) still hold {lock_path} "
+                "(cross-attempt publisher quiescence is NOT established; staging and temp files preserved)."
+            ) from exc
+        except BaseException:
+            os.close(cand_fd)
+            raise
+        try:
+            st_fd = os.fstat(cand_fd)
+            st_path = os.stat(lock_path)
+        except FileNotFoundError:
+            os.close(cand_fd)
+            continue
+        if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
+            fd = cand_fd
+            break
+        os.close(cand_fd)
+
+    _HELD_QUIESCENCE_EX_LOCKS[out_dir_res] = (fd, 1)
+    clean_exit = False
+    try:
+        yield
+        clean_exit = True
+    finally:
+        _HELD_QUIESCENCE_EX_LOCKS.pop(out_dir_res, None)
+        try:
+            if remove_lockfile_on_exit and clean_exit:
+                try:
+                    os.unlink(lock_path)
+                    _fsync_directory(out_dir_res)
+                except FileNotFoundError:
+                    pass
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _cleanup_abandoned_install_temp_files(output_dir: Path) -> int:
+    """AUD10-M1G-P2-01 + AUD10-M1G-P1-01: Parent-owned cleanup of abandoned atomic installation temp files.
+
+    Requires verified exclusive publisher quiescence (`LOCK_EX | LOCK_NB`) so active installation
+    temp files owned by a surviving publisher can NEVER be deleted prematurely. Removes ONLY
+    regular files matching `_INSTALL_TMP_FILENAME_RE` outside staging; NEVER modifies
+    `.job_publication_staging`, `one_shot_execution_claim.json`, or `operational_errors/*.error.json`.
+    """
+    output_dir = Path(output_dir)
+    if not output_dir.is_dir():
+        return 0
+    with _publisher_quiescence_exclusive_guard(output_dir, remove_lockfile_on_exit=False):
+        scan_dirs: list[Path] = [output_dir]
+        for sub in (
+            "predictions",
+            "batch_indep_predictions",
+            "jobs",
+            "commitments",
+            OPERATIONAL_ERRORS_DIRNAME,
+        ):
+            sd = output_dir / sub
+            if sd.is_dir():
+                scan_dirs.append(sd)
+                if sub == "jobs":
+                    for vdir in sorted(sd.iterdir()):
+                        if vdir.is_dir() and not vdir.name.startswith("."):
+                            scan_dirs.append(vdir)
+        removed = 0
+        for d in scan_dirs:
+            removed_here = False
+            for entry in sorted(d.iterdir()):
+                if (
+                    not entry.is_symlink()
+                    and entry.is_file()
+                    and _INSTALL_TMP_FILENAME_RE.match(entry.name)
+                ):
+                    os.unlink(entry)
+                    removed += 1
+                    removed_here = True
+            if removed_here:
+                _fsync_directory(d)
+        return removed
+
+
+def _is_temp_like_filename(name: str) -> bool:
+    """Return True for any hidden or visible temporary-file naming form (`*.tmp*`)."""
+    return bool(".tmp" in name.lower())
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """AUD10-M1G-P2-01: Exact type-preserving JSON equality (rejects bool/int conflation like 0 == False)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return math.isfinite(a) and math.isfinite(b) and a == b
+    return bool(a == b)
+
+
+def _verify_archive_cleanliness(
+    output_dir: Path,
+    *,
+    allow_missing_core_dirs: bool = False,
+    allow_active_quiescence_lock: bool = False,
+) -> None:
+    """AUD10-M1G-P2-01: Enforce completed-archive cleanliness (reject empty/non-empty staging,
+    hidden files, and visible/hidden temporary files across root and all artifact directories).
+
+    Preserves `one_shot_execution_claim.json` (canonical non-hidden receipt) and keeps
+    `operational_errors/*.error.json` explicitly distinct as supplementary operational diagnostics.
+    """
+    output_dir = Path(output_dir)
+    staging_dir_chk = output_dir / JOB_PUBLICATION_STAGING_DIRNAME
+    if staging_dir_chk.exists():
+        leftover_stage = (
+            sorted(p.name for p in staging_dir_chk.iterdir())
+            if staging_dir_chk.is_dir()
+            else [staging_dir_chk.name]
+        )
+        raise ValueError(
+            f"Leftover uncommitted job publication staging directory found in archive: "
+            f"{staging_dir_chk.name!r} (entries={leftover_stage[:4]})"
+        )
+    if output_dir.is_dir():
+        bad_root: list[str] = []
+        for p in sorted(output_dir.iterdir()):
+            if allow_active_quiescence_lock and p.name == PUBLISHER_QUIESCENCE_LOCK_FILENAME and p.is_file():
+                continue
+            if p.name.startswith(".") or p.is_symlink() or _is_temp_like_filename(p.name):
+                bad_root.append(p.name)
+        if bad_root:
+            raise ValueError(
+                f"Abandoned temporary or unexpected hidden entries in archive root: {bad_root[:4]}"
+            )
+
+    preds_dir = output_dir / "predictions"
+    if preds_dir.exists() or not allow_missing_core_dirs:
+        if not preds_dir.is_dir():
+            raise ValueError(f"Missing required predictions directory at {preds_dir}")
+        bad_pred = sorted(
+            p.name
+            for p in preds_dir.iterdir()
+            if (
+                p.name.startswith(".")
+                or p.is_symlink()
+                or not p.is_file()
+                or not p.name.endswith(".npz")
+                or _is_temp_like_filename(p.name)
+            )
+        )
+        if bad_pred:
+            raise ValueError(
+                f"Abandoned temporary or unexpected entries in predictions/: {bad_pred[:4]}"
+            )
+
+    batch_dir = output_dir / "batch_indep_predictions"
+    if batch_dir.exists():
+        if not batch_dir.is_dir():
+            raise ValueError(f"Expected directory at {batch_dir}")
+        bad_batch = sorted(
+            p.name
+            for p in batch_dir.iterdir()
+            if (
+                p.name.startswith(".")
+                or p.is_symlink()
+                or not p.is_file()
+                or not p.name.endswith(".npz")
+                or _is_temp_like_filename(p.name)
+            )
+        )
+        if bad_batch:
+            raise ValueError(
+                f"Abandoned temporary or unexpected entries in batch_indep_predictions/: {bad_batch[:4]}"
+            )
+
+    jobs_root = output_dir / "jobs"
+    if jobs_root.exists() or not allow_missing_core_dirs:
+        if not jobs_root.is_dir():
+            raise ValueError(f"Missing required jobs directory at {jobs_root}")
+        bad_jobs: list[str] = []
+        for entry in sorted(jobs_root.iterdir()):
+            if (
+                entry.name.startswith(".")
+                or entry.is_symlink()
+                or not entry.is_dir()
+                or _is_temp_like_filename(entry.name)
+            ):
+                bad_jobs.append(entry.name)
+                continue
+            for jfile in sorted(entry.iterdir()):
+                if (
+                    jfile.name.startswith(".")
+                    or jfile.is_symlink()
+                    or not jfile.is_file()
+                    or not jfile.name.endswith(".json")
+                    or _is_temp_like_filename(jfile.name)
+                ):
+                    bad_jobs.append(f"{entry.name}/{jfile.name}")
+        if bad_jobs:
+            raise ValueError(
+                f"Abandoned temporary or unexpected entries in jobs/: {bad_jobs[:4]}"
+            )
+
+    commits_dir = output_dir / "commitments"
+    if commits_dir.exists():
+        if not commits_dir.is_dir():
+            raise ValueError(f"Expected directory at {commits_dir}")
+        bad_commits = sorted(
+            p.name
+            for p in commits_dir.iterdir()
+            if (
+                p.name.startswith(".")
+                or p.is_symlink()
+                or not p.is_file()
+                or not p.name.endswith(".json")
+                or _is_temp_like_filename(p.name)
+            )
+        )
+        if bad_commits:
+            raise ValueError(
+                f"Abandoned temporary or unexpected entries in commitments/: {bad_commits[:4]}"
+            )
+
+    op_err_dir = output_dir / OPERATIONAL_ERRORS_DIRNAME
+    if op_err_dir.exists():
+        if not op_err_dir.is_dir():
+            raise ValueError(f"Expected directory at {op_err_dir}")
+        bad_op = sorted(
+            p.name
+            for p in op_err_dir.iterdir()
+            if (
+                p.name.startswith(".")
+                or p.is_symlink()
+                or not p.is_file()
+                or not p.name.endswith(".error.json")
+                or _is_temp_like_filename(p.name)
+            )
+        )
+        if bad_op:
+            raise ValueError(
+                f"Abandoned temporary or unexpected entries in {OPERATIONAL_ERRORS_DIRNAME}/: {bad_op[:4]}"
+            )
+
+
+def _finalize_archive_cleanliness_before_scoring(output_dir: Path) -> None:
+    """AUD10-M1G-P1-01 + AUD10-M1G-P2-01: Parent-owned quiescent archive cleanliness finalizer.
+
+    Acquires exclusive non-blocking `LOCK_EX` publisher quiescence before clearing abandoned
+    production-shaped installation temp files, retiring an empty `.job_publication_staging` root
+    (refusing if ANY staging entry remains), verifying complete archive cleanliness, and removing
+    `.publisher_quiescence.lock` while still holding `LOCK_EX`.
+    """
+    output_dir = Path(output_dir)
+    if not output_dir.is_dir():
+        return
+    with _publisher_quiescence_exclusive_guard(output_dir, remove_lockfile_on_exit=True):
+        _cleanup_abandoned_install_temp_files(output_dir)
+        staging_root = output_dir / JOB_PUBLICATION_STAGING_DIRNAME
+        if staging_root.exists():
+            if staging_root.is_symlink() or not staging_root.is_dir():
+                raise RuntimeError(
+                    f"Refusing archive finalization: expected staging directory at {staging_root}"
+                )
+            leftover = sorted(p.name for p in staging_root.iterdir())
+            if leftover:
+                raise RuntimeError(
+                    f"Refusing archive finalization: leftover uncommitted job publication staging entries: {leftover[:4]}"
+                )
+            os.rmdir(staging_root)
+            _fsync_directory(output_dir)
+        try:
+            _verify_archive_cleanliness(
+                output_dir,
+                allow_missing_core_dirs=True,
+                allow_active_quiescence_lock=True,
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"Refusing archive finalization: {exc}") from exc
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -1020,32 +1447,41 @@ def save_r10_prediction_npz(
     meta_str = json.dumps(meta, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     tmp_path = predictions_dir / f".{safe_name}.tmp.{os.getpid()}.{time.time_ns()}.npz"
-    np.savez_compressed(
-        tmp_path,
-        mu0=np.asarray(pred.mu0, dtype=np.float64),
-        mu1=np.asarray(pred.mu1, dtype=np.float64),
-        cate=np.asarray(pred.cate, dtype=np.float64),
-        propensity_q=(
-            np.asarray(pred.propensity_q, dtype=np.float64)
-            if has_prop
-            else np.zeros(0, dtype=np.float64)
-        ),
-        has_propensity_q=np.asarray([1 if has_prop else 0], dtype=np.int8),
-        scalars=np.asarray(
-            [
-                float(pred.ate),
-                float(pred.ate_se),
-                float(pred.ate_ci_low),
-                float(pred.ate_ci_high),
-            ],
-            dtype=np.float64,
-        ),
-        extra_json=np.asarray(extra_str),
-        meta_json=np.asarray(meta_str),
-    )
-    with tmp_path.open("rb") as _fh_npz:
-        os.fsync(_fh_npz.fileno())
-    os.replace(tmp_path, npz_path)
+    try:
+        np.savez_compressed(
+            tmp_path,
+            mu0=np.asarray(pred.mu0, dtype=np.float64),
+            mu1=np.asarray(pred.mu1, dtype=np.float64),
+            cate=np.asarray(pred.cate, dtype=np.float64),
+            propensity_q=(
+                np.asarray(pred.propensity_q, dtype=np.float64)
+                if has_prop
+                else np.zeros(0, dtype=np.float64)
+            ),
+            has_propensity_q=np.asarray([1 if has_prop else 0], dtype=np.int8),
+            scalars=np.asarray(
+                [
+                    float(pred.ate),
+                    float(pred.ate_se),
+                    float(pred.ate_ci_low),
+                    float(pred.ate_ci_high),
+                ],
+                dtype=np.float64,
+            ),
+            extra_json=np.asarray(extra_str),
+            meta_json=np.asarray(meta_str),
+        )
+        with tmp_path.open("rb") as _fh_npz:
+            os.fsync(_fh_npz.fileno())
+        os.replace(tmp_path, npz_path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                os.unlink(tmp_path)
+                _fsync_directory(predictions_dir)
+        except OSError:
+            pass
+        raise
     _fsync_directory(predictions_dir)
 
     # Mandatory immediate round-trip verification from disk!
@@ -1171,57 +1607,868 @@ def make_emission_commitment(
     }
 
 
+def _validate_publication_bundle_doc(
+    bundle_path: Path,
+    *,
+    expected_bundle: Mapping[str, Any],
+    expected_bundle_sha256: str | None = None,
+    stage_label: str | Path = "",
+) -> None:
+    """AUD10-M1E-P1-01: Strictly authenticate `publication_bundle.json` bytes, schema, and every field."""
+    if bundle_path.is_symlink() or not bundle_path.is_file():
+        raise RuntimeError(
+            f"Refusing recovery cleanup at {stage_label}: invalid publication_bundle.json"
+        )
+    if expected_bundle_sha256 is not None and _sha256_file(bundle_path) != expected_bundle_sha256:
+        raise RuntimeError(
+            f"Refusing staging cleanup at {stage_label}: publication_bundle.json bytes mutated post-install"
+        )
+    try:
+        raw_b = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refusing recovery cleanup at {stage_label}: malformed publication_bundle.json ({exc})"
+        ) from exc
+    if not isinstance(raw_b, Mapping):
+        raise RuntimeError(
+            f"Refusing recovery cleanup at {stage_label}: malformed publication_bundle.json"
+        )
+    exp_keys = set(expected_bundle.keys()) | {"staged_utc"}
+    if set(raw_b.keys()) != exp_keys:
+        raise RuntimeError(
+            f"Refusing recovery cleanup at {stage_label}: publication_bundle.json key mismatch"
+        )
+    parse_canonical_utc_timestamp(
+        raw_b.get("staged_utc"), label=f"{Path(stage_label).name}.staged_utc"
+    )
+    for k_b, exp_v in expected_bundle.items():
+        got_v = raw_b.get(k_b)
+        if k_b in ("draw_idx", "seed"):
+            if not _is_strict_int(got_v) or int(got_v) != int(exp_v):
+                raise RuntimeError(
+                    f"Refusing recovery cleanup at {stage_label}: contradicting publication_bundle.json field {k_b!r}"
+                )
+        elif k_b == "runtime_sec":
+            if (
+                got_v is None
+                or isinstance(got_v, bool)
+                or not isinstance(got_v, (int, float))
+                or not math.isfinite(float(got_v))
+                or not math.isclose(float(got_v), float(exp_v), rel_tol=1e-9, abs_tol=1e-9)
+            ):
+                raise RuntimeError(
+                    f"Refusing recovery cleanup at {stage_label}: contradicting publication_bundle.json field {k_b!r}"
+                )
+        else:
+            if got_v != exp_v:
+                raise RuntimeError(
+                    f"Refusing recovery cleanup at {stage_label}: contradicting publication_bundle.json field {k_b!r}"
+                )
+
+
 def _ordered_cleanup_committed_stage_dir(
     job_stage_dir: Path,
     *,
     payload_names: Sequence[str],
 ) -> None:
-    """AUD10-M1E-P1-01: Deterministic ordered cleanup AFTER all live destinations are authenticated.
+    """AUD10-M1E-P1-01 + AUD10-M1G-P1-01: Deterministic ordered per-job staging cleanup.
 
-    Unlinks staged payload copies FIRST, unlinks `publication_bundle.json` LAST, then removes the
-    empty `job_stage_dir` via `os.rmdir` (never swallowing foreign/unexpected staging entries!).
-    Interruptible after ANY individual unlink or rmdir with 100% deterministic recovery.
+    Verifies EVERY entry name, file type, AND (when active cleanup expectations are bound)
+    actual staged payload & `publication_bundle.json` SHA-256 bytes immediately BEFORE each unlink!
+    Unlinks staged payload copies FIRST, unlinks `publication_bundle.json` LAST, then removes ONLY
+    the empty per-job `job_stage_dir` via `os.rmdir` (NEVER removing the shared staging root!).
     """
     if not job_stage_dir.exists():
         return
-    if not job_stage_dir.is_dir():
+    if job_stage_dir.is_symlink() or not job_stage_dir.is_dir():
         raise RuntimeError(f"Expected staging directory at {job_stage_dir}, found non-directory")
     allowed = set(payload_names) | {"publication_bundle.json"}
-    unexpected = sorted(p.name for p in job_stage_dir.iterdir() if p.name not in allowed)
+    unexpected = sorted(
+        p.name
+        for p in job_stage_dir.iterdir()
+        if p.name not in allowed or p.is_symlink() or not p.is_file()
+    )
     if unexpected:
         raise RuntimeError(
             f"Refusing staging cleanup at {job_stage_dir}: unexpected foreign entries {unexpected[:4]}"
         )
+    exp_ctx = _ACTIVE_CLEANUP_EXPECTATIONS.get(job_stage_dir.resolve())
+    exp_hashes: Mapping[str, str] | None = exp_ctx[0] if exp_ctx is not None else None
+    exp_bundle: Mapping[str, Any] | None = exp_ctx[1] if exp_ctx is not None else None
+    exp_bundle_sha: str | None = exp_ctx[2] if exp_ctx is not None else None
+
+    # Pre-check EVERY present staged file BEFORE performing the first destructive unlink so any
+    # post-install staging mutation fails closed with ALL conflicting staging files preserved!
+    if exp_hashes is not None:
+        for pname in payload_names:
+            p = job_stage_dir / pname
+            if p.exists():
+                if p.is_symlink() or not p.is_file() or pname not in exp_hashes or _sha256_file(p) != exp_hashes[pname]:
+                    raise RuntimeError(
+                        f"Refusing staging cleanup at {job_stage_dir}: staged payload {pname!r} bytes mutated post-install"
+                    )
+    bundle_p = job_stage_dir / "publication_bundle.json"
+    if bundle_p.exists() and (exp_bundle is not None or exp_bundle_sha is not None):
+        if exp_bundle is not None:
+            _validate_publication_bundle_doc(
+                bundle_p,
+                expected_bundle=exp_bundle,
+                expected_bundle_sha256=exp_bundle_sha,
+                stage_label=job_stage_dir,
+            )
+        elif exp_bundle_sha is not None and (
+            bundle_p.is_symlink() or not bundle_p.is_file() or _sha256_file(bundle_p) != exp_bundle_sha
+        ):
+            raise RuntimeError(
+                f"Refusing staging cleanup at {job_stage_dir}: publication_bundle.json bytes mutated post-install"
+            )
+
     for pname in payload_names:
         p = job_stage_dir / pname
         if p.exists():
+            if p.is_symlink() or not p.is_file():
+                raise RuntimeError(f"Refusing staging cleanup at {job_stage_dir}: invalid entry {pname!r}")
+            if exp_hashes is not None and (pname not in exp_hashes or _sha256_file(p) != exp_hashes[pname]):
+                raise RuntimeError(
+                    f"Refusing staging cleanup at {job_stage_dir}: staged payload {pname!r} bytes mutated before unlink"
+                )
             os.unlink(p)
             _fsync_directory(job_stage_dir)
-    bundle_p = job_stage_dir / "publication_bundle.json"
     if bundle_p.exists():
+        if exp_bundle is not None:
+            _validate_publication_bundle_doc(
+                bundle_p,
+                expected_bundle=exp_bundle,
+                expected_bundle_sha256=exp_bundle_sha,
+                stage_label=job_stage_dir,
+            )
+        elif exp_bundle_sha is not None and (
+            bundle_p.is_symlink() or not bundle_p.is_file() or _sha256_file(bundle_p) != exp_bundle_sha
+        ):
+            raise RuntimeError(
+                f"Refusing staging cleanup at {job_stage_dir}: publication_bundle.json bytes mutated before unlink"
+            )
         os.unlink(bundle_p)
         _fsync_directory(job_stage_dir)
     os.rmdir(job_stage_dir)
     _fsync_directory(job_stage_dir.parent)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON object key {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite_json_constant(tok: str) -> Any:
+    raise ValueError(f"Disallowed nonfinite JSON constant {tok!r}")
+
+
+def _verify_uncommitted_npz_entry(
+    entry: Path,
+    *,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    expected_study_id: str,
+    expected_study_digest: str,
+    is_temp: bool,
+    stage_dir: Path,
+) -> tuple[Mapping[str, Any], str] | None:
+    """Authenticate an uncommitted staged `.npz` (or readable `.tmp.*.npz`) against exact job/study identity."""
+    if is_temp:
+        try:
+            with entry.open("rb") as _fh_head:
+                raw_head = _fh_head.read(4)
+            is_complete_zip = zipfile.is_zipfile(entry)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: cannot inspect {entry.name!r} ({exc})"
+            ) from exc
+        if not is_complete_zip:
+            if len(raw_head) == 0 or b"PK\x03\x04".startswith(raw_head) or raw_head == b"PK\x03\x04":
+                # Genuinely truncated partial write of an exact-study NPZ temp before ZIP finalization
+                return None
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: non-NPZ content in prediction temp {entry.name!r}"
+            )
     try:
-        os.rmdir(job_stage_dir.parent)
-    except OSError:
-        pass
+        _, meta_npz, _ = load_r10_prediction_npz(entry)
+    except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
+        if is_temp:
+            # Genuinely truncated partial write of an exact-study NPZ temp inside ZIP stream
+            return None
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: unreadable prediction entry {entry.name!r} ({exc})"
+        ) from exc
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: invalid prediction entry {entry.name!r} ({exc})"
+        ) from exc
+    meta_sid = str(meta_npz.get("study_id") or "")
+    if (
+        meta_npz.get("suite") != SUITE_NAME
+        or meta_npz.get("variant") != variant
+        or meta_npz.get("law_id") != law_id
+        or not _is_strict_int(meta_npz.get("draw_idx"))
+        or int(meta_npz["draw_idx"]) != int(draw_idx)
+        or meta_npz.get("control_kind") != control_kind
+        or not _is_strict_int(meta_npz.get("seed"))
+        or int(meta_npz["seed"]) != EXPECTED_SEED
+        or meta_sid != expected_study_id
+        or str(meta_npz.get("study_input_digest") or "") != expected_study_digest
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: foreign/wrong-study prediction entry {entry.name!r}"
+        )
+    return meta_npz, _sha256_file(entry)
 
 
-def _cleanup_verified_remnant_stage_dir(
+def _verify_uncommitted_json_entry(
+    entry: Path,
+    *,
+    json_role: str,
+    is_temp: bool,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    study_id: str,
+    expected_study_digest: str,
+    allow_prefix: bool,
+    prefix_study_id: str | None,
+    expected_prefix_study_digest: str | None,
+    full_exact_name: str,
+    pref_exact_name: str | None,
+    expected_claim_id: str | None,
+    valid_run_nonces: set[str] | None,
+    expected_provenance: Mapping[str, Any] | None,
+    stage_dir: Path,
+) -> tuple[dict[str, Any], str] | None:
+    """AUD10-M1E-P1-01: Strictly authenticate a staged JSON file OR readable `.tmp.*` JSON temporary.
+
+    ONLY a genuinely truncated partial JSON object write (empty or `{...` raising JSONDecodeError /
+    UnicodeDecodeError) on a matched `.tmp.*` temporary returns None. Every parsable JSON document
+    (whether finalized or temporary) MUST be a JSON object matching exact job, study, digest, claim,
+    provenance, and prefix identity!
+    """
+    try:
+        raw_bytes = entry.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: cannot read {entry.name!r} ({exc})"
+        ) from exc
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        jdoc = json.loads(
+            raw_text,
+            parse_constant=_reject_nonfinite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if is_temp and (len(raw_bytes) == 0 or raw_bytes.lstrip().startswith(b"{")):
+            # Genuine truncated partial write of an own-production JSON object temporary
+            return None
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: malformed staged JSON {entry.name!r} ({exc})"
+        ) from exc
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: invalid staged JSON {entry.name!r} ({exc})"
+        ) from exc
+
+    if not isinstance(jdoc, dict):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: non-object staged JSON {entry.name!r}"
+        )
+
+    # Common strict identity checks required on ALL staged JSON objects (job, commitment, publication_bundle)
+    if (
+        jdoc.get("suite") != SUITE_NAME
+        or jdoc.get("variant") != variant
+        or jdoc.get("law_id") != law_id
+        or not _is_strict_int(jdoc.get("draw_idx"))
+        or int(jdoc["draw_idx"]) != int(draw_idx)
+        or jdoc.get("control_kind") != control_kind
+        or not _is_strict_int(jdoc.get("seed"))
+        or int(jdoc["seed"]) != EXPECTED_SEED
+        or jdoc.get("study_id") != study_id
+        or jdoc.get("study_input_digest") != expected_study_digest
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: wrong-study or wrong-job staged JSON {entry.name!r}"
+        )
+
+    cid_j = jdoc.get("claim_id")
+    cn_j = jdoc.get("claim_nonce")
+    if not isinstance(cid_j, str) or not _HEX32_RE.match(cid_j):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: missing/invalid claim_id in {entry.name!r}"
+        )
+    if expected_claim_id is not None and cid_j != expected_claim_id:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: wrong claim_id in {entry.name!r}"
+        )
+    if not isinstance(cn_j, str) or not _HEX32_RE.match(cn_j):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: missing/invalid claim_nonce in {entry.name!r}"
+        )
+    if valid_run_nonces is not None and cn_j not in valid_run_nonces:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {stage_dir}: unauthorized claim_nonce in {entry.name!r}"
+        )
+
+    exp_job_key = f"{law_id}__d{int(draw_idx)}__{control_kind}"
+    exp_head = str(expected_provenance["git_head"]) if expected_provenance is not None else None
+    exp_wt = str(expected_provenance["worktree_content_sha256"]) if expected_provenance is not None else None
+    exp_man = (
+        str(expected_provenance.get("adv_r10_sealed_manifest_sha256") or "")
+        if expected_provenance is not None
+        else None
+    )
+
+    if json_role == "job":
+        if "job_key" in jdoc and jdoc.get("job_key") != exp_job_key:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: wrong job_key in {entry.name!r}"
+            )
+        pa = jdoc.get("prediction_artifact")
+        if (
+            not isinstance(pa, Mapping)
+            or pa.get("variant") != variant
+            or pa.get("law_id") != law_id
+            or not _is_strict_int(pa.get("draw_idx"))
+            or int(pa["draw_idx"]) != int(draw_idx)
+            or pa.get("control_kind") != control_kind
+            or not _is_strict_int(pa.get("seed"))
+            or int(pa["seed"]) != EXPECTED_SEED
+            or pa.get("study_id") != study_id
+            or pa.get("study_input_digest") != expected_study_digest
+            or pa.get("npz_file") != full_exact_name
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: incompatible prediction_artifact in {entry.name!r}"
+            )
+        bi = jdoc.get("capture_shift_batch_indep")
+        if allow_prefix:
+            if not isinstance(bi, Mapping):
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: missing capture_shift_batch_indep in {entry.name!r}"
+                )
+            pa_p = bi.get("prefix_artifact")
+            if (
+                bi.get("full_study_input_digest") != expected_study_digest
+                or bi.get("prefix_study_input_digest") != expected_prefix_study_digest
+                or not isinstance(pa_p, Mapping)
+                or pa_p.get("variant") != variant
+                or pa_p.get("law_id") != law_id
+                or not _is_strict_int(pa_p.get("draw_idx"))
+                or int(pa_p["draw_idx"]) != int(draw_idx)
+                or pa_p.get("control_kind") != "capture_shift_prefix"
+                or not _is_strict_int(pa_p.get("seed"))
+                or int(pa_p["seed"]) != EXPECTED_SEED
+                or pa_p.get("study_id") != prefix_study_id
+                or pa_p.get("study_input_digest") != expected_prefix_study_digest
+                or pa_p.get("npz_file") != pref_exact_name
+            ):
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: incompatible prefix metadata in {entry.name!r}"
+                )
+        elif bi is not None:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: unexpected prefix metadata in {entry.name!r}"
+            )
+        if expected_provenance is not None:
+            if "commit_sha" in jdoc and jdoc.get("commit_sha") != exp_head:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: wrong commit_sha in {entry.name!r}"
+                )
+            if "worktree_content_sha256" in jdoc and jdoc.get("worktree_content_sha256") != exp_wt:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: wrong worktree_content_sha256 in {entry.name!r}"
+                )
+            if "manifest_sha256" in jdoc and exp_man and jdoc.get("manifest_sha256") != exp_man:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: wrong manifest_sha256 in {entry.name!r}"
+                )
+    elif json_role == "commitment":
+        if (
+            jdoc.get("schema_version") != EMISSION_COMMITMENT_SCHEMA_VERSION
+            or jdoc.get("npz_file") != full_exact_name
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: incompatible commitment metadata in {entry.name!r}"
+            )
+        if expected_provenance is not None and (
+            jdoc.get("git_head") != exp_head
+            or jdoc.get("worktree_content_sha256") != exp_wt
+            or str(jdoc.get("manifest_sha256") or "") != exp_man
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: wrong provenance in {entry.name!r}"
+            )
+    elif json_role == "publication_bundle":
+        exp_bundle_keys = {
+            "schema_version", "suite", "full_key", "job_key", "variant", "law_id", "draw_idx",
+            "control_kind", "study_id", "seed", "study_input_digest", "claim_id", "claim_nonce",
+            "git_head", "worktree_content_sha256", "manifest_sha256", "npz_file", "npz_file_sha256",
+            "prefix_npz_file", "prefix_npz_file_sha256", "job_file_sha256", "commit_file_sha256",
+            "prediction_digest", "extra_sha256", "bundle_sha256", "runtime_sec", "staged_utc",
+        }
+        if (
+            set(jdoc.keys()) != exp_bundle_keys
+            or jdoc.get("schema_version") != JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION
+            or jdoc.get("job_key") != exp_job_key
+            or jdoc.get("full_key") != f"{variant}__{exp_job_key}"
+            or jdoc.get("npz_file") != full_exact_name
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: incompatible marker temp metadata in {entry.name!r}"
+            )
+        if allow_prefix:
+            p_sha = jdoc.get("prefix_npz_file_sha256")
+            if (
+                jdoc.get("prefix_npz_file") != pref_exact_name
+                or not isinstance(p_sha, str)
+                or not _HEX64_RE.match(p_sha)
+            ):
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: incompatible prefix in marker temp {entry.name!r}"
+                )
+        else:
+            if jdoc.get("prefix_npz_file") is not None or jdoc.get("prefix_npz_file_sha256") is not None:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: unexpected prefix in marker temp {entry.name!r}"
+                )
+        if expected_provenance is not None and (
+            jdoc.get("git_head") != exp_head
+            or jdoc.get("worktree_content_sha256") != exp_wt
+            or str(jdoc.get("manifest_sha256") or "") != exp_man
+        ):
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: wrong provenance in marker temp {entry.name!r}"
+            )
+        if "staged_utc" in jdoc:
+            try:
+                parse_canonical_utc_timestamp(jdoc.get("staged_utc"), label=f"{entry.name}.staged_utc")
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Refusing uncommitted staging cleanup at {stage_dir}: invalid staged_utc in marker temp {entry.name!r}"
+                ) from exc
+    else:
+        raise RuntimeError(f"Unknown staged JSON role {json_role!r}")
+
+    return jdoc, _sha256_bytes(raw_bytes)
+
+
+def _cleanup_uncommitted_stage_dir(
+    job_stage_dir: Path,
+    *,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    study_id: str | None = None,
+    prefix_study_id: str | None = None,
+    allow_prefix: bool | None = None,
+    expected_study_digest: str | None = None,
+    expected_prefix_study_digest: str | None = None,
+    expected_claim_id: str | None = None,
+    valid_run_nonces: set[str] | None = None,
+    expected_provenance: Mapping[str, Any] | None = None,
+) -> None:
+    """AUD10-M1E-P1-01: Strictly study-authenticated bounded cleanup of an uncommitted Phase-1 staging directory.
+
+    Bounded non-recursive cleanup with ZERO wildcard study-name fallbacks. Requires exact independent
+    full-study ID, full study_input_digest, explicit boolean allow_prefix, and (when allow_prefix=True)
+    exact prefix_study_id and expected_prefix_study_digest before ANY destructive action. Validates
+    EVERY entry (including readable JSON & NPZ temporaries!) and cross-entry cryptographic invariants
+    read-only FIRST; preserves ALL files untouched on ANY mismatch, unknown entry, or missing ownership.
+    """
+    if not job_stage_dir.exists():
+        return
+    if job_stage_dir.is_symlink() or not job_stage_dir.is_dir():
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: expected directory"
+        )
+    # Fail closed immediately whenever independent study/prefix ownership cannot be established!
+    if (
+        not isinstance(study_id, str)
+        or not study_id.strip()
+        or not isinstance(expected_study_digest, str)
+        or not expected_study_digest.strip()
+        or type(allow_prefix) is not bool
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: "
+            f"insufficient independent study identity/digest metadata to authenticate ownership"
+        )
+    if allow_prefix and (
+        not isinstance(prefix_study_id, str)
+        or not prefix_study_id.strip()
+        or not isinstance(expected_prefix_study_digest, str)
+        or not expected_prefix_study_digest.strip()
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: "
+            f"insufficient independent prefix study identity/digest metadata to authenticate ownership"
+        )
+
+    eff_sid = study_id.strip()
+    eff_sdig = expected_study_digest.strip()
+    eff_allow_pref = bool(allow_prefix)
+    eff_pref_sid = prefix_study_id.strip() if eff_allow_pref and isinstance(prefix_study_id, str) else None
+    eff_pref_dig = (
+        expected_prefix_study_digest.strip()
+        if eff_allow_pref and isinstance(expected_prefix_study_digest, str)
+        else None
+    )
+
+    safe_base = f"{variant}__{law_id}__d{int(draw_idx)}__{control_kind}".replace("/", "_")
+    pref_base = f"{variant}__{law_id}__d{int(draw_idx)}__capture_shift_prefix".replace("/", "_")
+    json_tmp_re = re.compile(r"\A\.(?P<role>job|commitment|publication_bundle)\.json\.tmp\.\d+\.\d+\Z")
+
+    full_exact_name = f"{safe_base}__{eff_sid}__s{EXPECTED_SEED}.npz".replace("/", "_")
+    full_exact_tmp_re = re.compile(rf"\A\.{re.escape(full_exact_name)}\.tmp\.\d+\.\d+\.npz\Z")
+
+    pref_exact_name = (
+        f"{pref_base}__{eff_pref_sid}__s{EXPECTED_SEED}.npz".replace("/", "_")
+        if (eff_allow_pref and eff_pref_sid is not None)
+        else None
+    )
+    pref_exact_tmp_re = (
+        re.compile(rf"\A\.{re.escape(pref_exact_name)}\.tmp\.\d+\.\d+\.npz\Z")
+        if pref_exact_name is not None
+        else None
+    )
+
+    to_unlink: list[Path] = []
+    full_meta_sigs: set[tuple[str, str, int, str, str, str]] = set()
+    pref_meta_sigs: set[tuple[str, str, int, str, str, str]] = set()
+    final_full_sha: str | None = None
+    final_pref_sha: str | None = None
+    final_job_sha: str | None = None
+    final_commit_sha: str | None = None
+    seen_full_pred_digests: set[tuple[str, str, str]] = set()
+    seen_json_full_npz_shas: set[str] = set()
+    seen_json_pref_npz_shas: set[str] = set()
+    seen_bundle_job_shas: set[str] = set()
+    seen_bundle_commit_shas: set[str] = set()
+    seen_claim_pairs: set[tuple[str, str]] = set()
+
+    for entry in sorted(job_stage_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry {entry.name!r}"
+            )
+        nm = entry.name
+        if nm == "publication_bundle.json":
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry 'publication_bundle.json'"
+            )
+
+        # Finalized staged JSON (`job.json`, `commitment.json`) or JSON temp (`.job.json.tmp.*`, etc.)
+        json_role: str | None = None
+        json_is_temp = False
+        if nm == "job.json":
+            json_role = "job"
+        elif nm == "commitment.json":
+            json_role = "commitment"
+        else:
+            m_jt = json_tmp_re.match(nm)
+            if m_jt is not None:
+                json_role = str(m_jt.group("role"))
+                json_is_temp = True
+
+        if json_role is not None:
+            j_res = _verify_uncommitted_json_entry(
+                entry,
+                json_role=json_role,
+                is_temp=json_is_temp,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind=control_kind,
+                study_id=eff_sid,
+                expected_study_digest=eff_sdig,
+                allow_prefix=eff_allow_pref,
+                prefix_study_id=eff_pref_sid,
+                expected_prefix_study_digest=eff_pref_dig,
+                full_exact_name=full_exact_name,
+                pref_exact_name=pref_exact_name,
+                expected_claim_id=expected_claim_id,
+                valid_run_nonces=valid_run_nonces,
+                expected_provenance=expected_provenance,
+                stage_dir=job_stage_dir,
+            )
+            if j_res is not None:
+                jdoc, jsha = j_res
+                seen_claim_pairs.add((str(jdoc["claim_id"]), str(jdoc["claim_nonce"])))
+                if json_role == "job":
+                    if not json_is_temp:
+                        final_job_sha = jsha
+                    pa = jdoc["prediction_artifact"]
+                    seen_full_pred_digests.add(
+                        (
+                            str(pa.get("prediction_digest") or ""),
+                            str(pa.get("extra_sha256") or ""),
+                            str(pa.get("bundle_sha256") or ""),
+                        )
+                    )
+                    if pa.get("npz_file_sha256"):
+                        seen_json_full_npz_shas.add(str(pa["npz_file_sha256"]))
+                    if eff_allow_pref:
+                        pa_p = jdoc["capture_shift_batch_indep"]["prefix_artifact"]
+                        if pa_p.get("npz_file_sha256"):
+                            seen_json_pref_npz_shas.add(str(pa_p["npz_file_sha256"]))
+                elif json_role == "commitment":
+                    if not json_is_temp:
+                        final_commit_sha = jsha
+                    seen_full_pred_digests.add(
+                        (
+                            str(jdoc.get("prediction_digest") or ""),
+                            str(jdoc.get("extra_sha256") or ""),
+                            str(jdoc.get("bundle_sha256") or ""),
+                        )
+                    )
+                    if jdoc.get("npz_file_sha256"):
+                        seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
+                elif json_role == "publication_bundle":
+                    seen_full_pred_digests.add(
+                        (
+                            str(jdoc.get("prediction_digest") or ""),
+                            str(jdoc.get("extra_sha256") or ""),
+                            str(jdoc.get("bundle_sha256") or ""),
+                        )
+                    )
+                    if jdoc.get("npz_file_sha256"):
+                        seen_json_full_npz_shas.add(str(jdoc["npz_file_sha256"]))
+                    if eff_allow_pref and jdoc.get("prefix_npz_file_sha256"):
+                        seen_json_pref_npz_shas.add(str(jdoc["prefix_npz_file_sha256"]))
+                    if jdoc.get("job_file_sha256"):
+                        seen_bundle_job_shas.add(str(jdoc["job_file_sha256"]))
+                    if jdoc.get("commit_file_sha256"):
+                        seen_bundle_commit_shas.add(str(jdoc["commit_file_sha256"]))
+            to_unlink.append(entry)
+            continue
+
+        # Exact full prediction NPZ (or its exact atomic temp)
+        if nm == full_exact_name or full_exact_tmp_re.match(nm):
+            is_t = nm != full_exact_name
+            f_res = _verify_uncommitted_npz_entry(
+                entry,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind=control_kind,
+                expected_study_id=eff_sid,
+                expected_study_digest=eff_sdig,
+                is_temp=is_t,
+                stage_dir=job_stage_dir,
+            )
+            if f_res is not None:
+                meta_f, fsha = f_res
+                full_meta_sigs.add(
+                    (
+                        str(meta_f["study_id"]),
+                        str(meta_f["study_input_digest"]),
+                        int(meta_f.get("n_q", -1)),
+                        str(meta_f.get("prediction_digest") or ""),
+                        str(meta_f.get("extra_sha256") or ""),
+                        str(meta_f.get("bundle_sha256") or ""),
+                    )
+                )
+                seen_full_pred_digests.add(
+                    (
+                        str(meta_f.get("prediction_digest") or ""),
+                        str(meta_f.get("extra_sha256") or ""),
+                        str(meta_f.get("bundle_sha256") or ""),
+                    )
+                )
+                if not is_t:
+                    final_full_sha = fsha
+            to_unlink.append(entry)
+            continue
+
+        # Exact capture-shift prefix prediction NPZ (or its exact atomic temp), ONLY when allow_prefix=True
+        if (
+            eff_allow_pref
+            and pref_exact_name is not None
+            and pref_exact_tmp_re is not None
+            and eff_pref_sid is not None
+            and eff_pref_dig is not None
+            and (nm == pref_exact_name or pref_exact_tmp_re.match(nm))
+        ):
+            is_tp = nm != pref_exact_name
+            p_res = _verify_uncommitted_npz_entry(
+                entry,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind="capture_shift_prefix",
+                expected_study_id=eff_pref_sid,
+                expected_study_digest=eff_pref_dig,
+                is_temp=is_tp,
+                stage_dir=job_stage_dir,
+            )
+            if p_res is not None:
+                meta_p, psha = p_res
+                pref_meta_sigs.add(
+                    (
+                        str(meta_p["study_id"]),
+                        str(meta_p["study_input_digest"]),
+                        int(meta_p.get("n_q", -1)),
+                        str(meta_p.get("prediction_digest") or ""),
+                        str(meta_p.get("extra_sha256") or ""),
+                        str(meta_p.get("bundle_sha256") or ""),
+                    )
+                )
+                if not is_tp:
+                    final_pref_sha = psha
+            to_unlink.append(entry)
+            continue
+
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: unexpected foreign entry {nm!r}"
+        )
+
+    # Cross-entry cryptographic consistency invariants (read-only BEFORE any unlink!)
+    if len(full_meta_sigs) > 1 or len(pref_meta_sigs) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting readable predictions for the same role"
+        )
+    if len(seen_full_pred_digests) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting prediction digests across staged entries"
+        )
+    if len(seen_claim_pairs) > 1:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: conflicting claim_id/claim_nonce across staged JSON entries"
+        )
+    if len(seen_json_full_npz_shas) > 1 or (
+        final_full_sha is not None and seen_json_full_npz_shas and seen_json_full_npz_shas != {final_full_sha}
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: staged JSON full NPZ SHA-256 disagrees with staged NPZ"
+        )
+    if len(seen_json_pref_npz_shas) > 1 or (
+        final_pref_sha is not None and seen_json_pref_npz_shas and seen_json_pref_npz_shas != {final_pref_sha}
+    ):
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: staged JSON prefix NPZ SHA-256 disagrees with staged prefix NPZ"
+        )
+    if final_job_sha is not None and seen_bundle_job_shas and seen_bundle_job_shas != {final_job_sha}:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: marker temp job_file_sha256 disagrees with staged job.json"
+        )
+    if final_commit_sha is not None and seen_bundle_commit_shas and seen_bundle_commit_shas != {final_commit_sha}:
+        raise RuntimeError(
+            f"Refusing uncommitted staging cleanup at {job_stage_dir}: marker temp commit_file_sha256 disagrees with staged commitment.json"
+        )
+
+    for p in to_unlink:
+        os.unlink(p)
+        _fsync_directory(job_stage_dir)
+    os.rmdir(job_stage_dir)
+    _fsync_directory(job_stage_dir.parent)
+
+
+def _expected_publication_bundle_fields(
+    *,
+    variant: str,
+    law_id: str,
+    draw_idx: int,
+    control_kind: str,
+    claim_id: str,
+    claim_nonce: str,
+    provenance: Mapping[str, Any],
+    study_id: str,
+    study_input_digest: str,
+    npz_file: str,
+    npz_file_sha256: str,
+    prefix_npz_file: str | None,
+    prefix_npz_file_sha256: str | None,
+    job_file_sha256: str,
+    commit_file_sha256: str,
+    prediction_digest: str,
+    extra_sha256: str,
+    bundle_sha256: str,
+    runtime_sec: float,
+) -> dict[str, Any]:
+    """Build exact expected `publication_bundle.json` field mapping (excluding canonical `staged_utc`)."""
+    job_key = f"{law_id}__d{int(draw_idx)}__{control_kind}"
+    full_key = f"{variant}__{job_key}"
+    return {
+        "schema_version": JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION,
+        "suite": SUITE_NAME,
+        "full_key": full_key,
+        "job_key": job_key,
+        "variant": str(variant),
+        "law_id": str(law_id),
+        "draw_idx": int(draw_idx),
+        "control_kind": str(control_kind),
+        "study_id": str(study_id),
+        "seed": EXPECTED_SEED,
+        "study_input_digest": str(study_input_digest),
+        "claim_id": str(claim_id),
+        "claim_nonce": str(claim_nonce),
+        "git_head": str(provenance["git_head"]),
+        "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
+        "manifest_sha256": str(provenance.get("adv_r10_sealed_manifest_sha256") or ""),
+        "npz_file": str(npz_file),
+        "npz_file_sha256": str(npz_file_sha256),
+        "prefix_npz_file": str(prefix_npz_file) if prefix_npz_file is not None else None,
+        "prefix_npz_file_sha256": (
+            str(prefix_npz_file_sha256) if prefix_npz_file_sha256 is not None else None
+        ),
+        "job_file_sha256": str(job_file_sha256),
+        "commit_file_sha256": str(commit_file_sha256),
+        "prediction_digest": str(prediction_digest),
+        "extra_sha256": str(extra_sha256),
+        "bundle_sha256": str(bundle_sha256),
+        "runtime_sec": float(runtime_sec),
+    }
+
+
+def _validate_remnant_stage_dir(
     job_stage_dir: Path,
     *,
     expected_staged_hashes: Mapping[str, str],
-) -> None:
-    """AUD10-M1E-P1-01: Safely clean an empty or payload-matching remnant stage dir after live install."""
+    expected_bundle: Mapping[str, Any] | None = None,
+    expected_bundle_sha256: str | None = None,
+) -> list[str]:
+    """AUD10-M1E-P1-01: Read-only strict authentication of EVERY entry in a remnant staging directory.
+
+    Fails closed and preserves ALL conflicting evidence on disk whenever ANY foreign entry,
+    differing staged payload copy, or contradicting/unexpected `publication_bundle.json` is present.
+    """
     if not job_stage_dir.exists():
-        return
-    if not job_stage_dir.is_dir():
+        return []
+    if job_stage_dir.is_symlink() or not job_stage_dir.is_dir():
         raise RuntimeError(f"Expected staging directory at {job_stage_dir}, found non-directory")
     payload_order: list[str] = []
     for entry in sorted(job_stage_dir.iterdir()):
-        if entry.name not in expected_staged_hashes or not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
+            raise RuntimeError(
+                f"Refusing recovery cleanup at {job_stage_dir}: unexpected remnant entry {entry.name!r}"
+            )
+        if entry.name == "publication_bundle.json":
+            if expected_bundle is None:
+                raise RuntimeError(
+                    f"Refusing recovery cleanup at {job_stage_dir}: unexpected remnant entry 'publication_bundle.json'"
+                )
+            _validate_publication_bundle_doc(
+                entry,
+                expected_bundle=expected_bundle,
+                expected_bundle_sha256=expected_bundle_sha256,
+                stage_label=job_stage_dir,
+            )
+            continue
+        if entry.name not in expected_staged_hashes:
             raise RuntimeError(
                 f"Refusing recovery cleanup at {job_stage_dir}: unexpected remnant entry {entry.name!r}"
             )
@@ -1230,7 +2477,35 @@ def _cleanup_verified_remnant_stage_dir(
                 f"Refusing recovery cleanup at {job_stage_dir}: conflicting remnant file {entry.name!r}"
             )
         payload_order.append(entry.name)
-    _ordered_cleanup_committed_stage_dir(job_stage_dir, payload_names=payload_order)
+    return payload_order
+
+
+def _cleanup_verified_remnant_stage_dir(
+    job_stage_dir: Path,
+    *,
+    expected_staged_hashes: Mapping[str, str],
+    expected_bundle: Mapping[str, Any] | None = None,
+    expected_bundle_sha256: str | None = None,
+) -> None:
+    """AUD10-M1E-P1-01: Safely clean an empty or fully authenticated remnant stage dir after live install."""
+    if not job_stage_dir.exists():
+        return
+    payload_order = _validate_remnant_stage_dir(
+        job_stage_dir,
+        expected_staged_hashes=expected_staged_hashes,
+        expected_bundle=expected_bundle,
+        expected_bundle_sha256=expected_bundle_sha256,
+    )
+    stage_key = job_stage_dir.resolve()
+    bundle_p = job_stage_dir / "publication_bundle.json"
+    eff_b_sha = expected_bundle_sha256
+    if eff_b_sha is None and bundle_p.is_file():
+        eff_b_sha = _sha256_file(bundle_p)
+    _ACTIVE_CLEANUP_EXPECTATIONS[stage_key] = (expected_staged_hashes, expected_bundle, eff_b_sha)
+    try:
+        _ordered_cleanup_committed_stage_dir(job_stage_dir, payload_names=payload_order)
+    finally:
+        _ACTIVE_CLEANUP_EXPECTATIONS.pop(stage_key, None)
 
 
 def _install_committed_publication_bundle(
@@ -1241,8 +2516,11 @@ def _install_committed_publication_bundle(
     batch_indep_dir: Path,
     job_path: Path,
     commit_path: Path,
+    expected_bundle: Mapping[str, Any] | None = None,
+    expected_bundle_sha256: str | None = None,
 ) -> None:
-    """AUD10-M1E-P1-01: Idempotently install & verify all committed live artifacts, then ordered cleanup."""
+    """AUD10-M1E-P1-01: Idempotently install & verify all committed live artifacts, re-authenticate
+    staged payloads & marker bytes immediately prior to retirement, then run ordered cleanup."""
     npz_name = _safe_artifact_filename(bundle.get("npz_file"), label="bundle.npz_file")
     npz_sha = str(bundle.get("npz_file_sha256") or "")
     live_npz = predictions_dir / npz_name
@@ -1253,6 +2531,7 @@ def _install_committed_publication_bundle(
     )
     payload_names: list[str] = [npz_name]
     live_checks: list[tuple[Path, str, str]] = [(live_npz, npz_sha, "live_npz")]
+    expected_staged_hashes: dict[str, str] = {npz_name: npz_sha}
 
     pref_name_raw = bundle.get("prefix_npz_file")
     if pref_name_raw is not None:
@@ -1266,6 +2545,7 @@ def _install_committed_publication_bundle(
         )
         payload_names.append(pref_name)
         live_checks.append((live_pref, pref_sha, "live_prefix_npz"))
+        expected_staged_hashes[pref_name] = pref_sha
 
     job_sha = str(bundle.get("job_file_sha256") or "")
     commit_sha = str(bundle.get("commit_file_sha256") or "")
@@ -1286,6 +2566,8 @@ def _install_committed_publication_bundle(
             (commit_path, commit_sha, "live_commitment"),
         ]
     )
+    expected_staged_hashes["job.json"] = job_sha
+    expected_staged_hashes["commitment.json"] = commit_sha
 
     # Authenticate EVERY installed live destination against bundle commitment BEFORE retiring staging!
     for lp, exp_h, lbl in live_checks:
@@ -1294,7 +2576,28 @@ def _install_committed_publication_bundle(
                 f"Refusing staging retirement: installed {lbl} at {lp} failed SHA-256 verification"
             )
 
-    _ordered_cleanup_committed_stage_dir(job_stage_dir, payload_names=payload_names)
+    eff_exp_bundle: Mapping[str, Any] = (
+        expected_bundle
+        if expected_bundle is not None
+        else {k: v for k, v in bundle.items() if k != "staged_utc"}
+    )
+    # Re-authenticate EVERY present staged payload & publication_bundle.json immediately before cleanup!
+    _validate_remnant_stage_dir(
+        job_stage_dir,
+        expected_staged_hashes=expected_staged_hashes,
+        expected_bundle=eff_exp_bundle,
+        expected_bundle_sha256=expected_bundle_sha256,
+    )
+    stage_key = job_stage_dir.resolve()
+    _ACTIVE_CLEANUP_EXPECTATIONS[stage_key] = (
+        expected_staged_hashes,
+        eff_exp_bundle,
+        expected_bundle_sha256,
+    )
+    try:
+        _ordered_cleanup_committed_stage_dir(job_stage_dir, payload_names=payload_names)
+    finally:
+        _ACTIVE_CLEANUP_EXPECTATIONS.pop(stage_key, None)
 
 
 def publish_sealed_job_artifacts(
@@ -1351,138 +2654,156 @@ def publish_sealed_job_artifacts(
     job_stage_dir = eff_staging_root / full_key
     bundle_path = job_stage_dir / "publication_bundle.json"
 
-    existing_npzs = _find_existing_prediction_npzs(
-        predictions_dir,
-        variant=variant,
-        law_id=law_id,
-        draw_idx=int(draw_idx),
-        control_kind=control_kind,
-    )
-    existing_pref_npzs = (
-        _find_existing_prediction_npzs(
-            eff_batch_dir,
+    eff_output_dir = predictions_dir.parent
+    with _publisher_shared_guard(eff_output_dir):
+        existing_npzs = _find_existing_prediction_npzs(
+            predictions_dir,
             variant=variant,
             law_id=law_id,
             draw_idx=int(draw_idx),
-            control_kind="capture_shift_prefix",
+            control_kind=control_kind,
         )
-        if pred_pref is not None
-        else []
-    )
-    if (
-        job_path.exists()
-        or commit_path.exists()
-        or existing_npzs
-        or existing_pref_npzs
-        or bundle_path.exists()
-    ):
-        raise RuntimeError(
-            f"Refusing fresh publication for {full_key}: pre-existing artifact(s) already exist on disk"
-        )
-    if job_stage_dir.exists():
-        shutil.rmtree(job_stage_dir)
-    job_stage_dir.mkdir(parents=True, exist_ok=True)
-
-    art = save_r10_prediction_npz(
-        pred,
-        job_stage_dir,
-        suite=suite,
-        variant=variant,
-        law_id=law_id,
-        draw_idx=int(draw_idx),
-        control_kind=control_kind,
-        study_id=study_id,
-        seed=int(seed),
-        study_input_digest=study_input_digest,
-        require_v3_strict=require_v3_strict,
-    )
-    record["prediction_artifact"] = art
-
-    pref_art: dict[str, Any] | None = None
-    if pred_pref is not None:
-        if not prefix_study_id or not prefix_study_input_digest or prefix_k is None:
-            raise ValueError(
-                f"Incomplete capture-shift prefix arguments for {full_key}"
+        existing_pref_npzs = (
+            _find_existing_prediction_npzs(
+                eff_batch_dir,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=int(draw_idx),
+                control_kind="capture_shift_prefix",
             )
-        pref_art = save_r10_prediction_npz(
-            pred_pref,
+            if pred_pref is not None
+            else []
+        )
+        if (
+            job_path.exists()
+            or commit_path.exists()
+            or existing_npzs
+            or existing_pref_npzs
+            or bundle_path.exists()
+        ):
+            raise RuntimeError(
+                f"Refusing fresh publication for {full_key}: pre-existing artifact(s) already exist on disk"
+            )
+        eff_staging_root.mkdir(parents=True, exist_ok=True)
+        if job_stage_dir.exists():
+            _cleanup_uncommitted_stage_dir(
+                job_stage_dir,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=int(draw_idx),
+                control_kind=control_kind,
+                study_id=study_id,
+                prefix_study_id=(str(prefix_study_id) if pred_pref is not None and prefix_study_id else None),
+                allow_prefix=(pred_pref is not None),
+                expected_study_digest=study_input_digest,
+                expected_prefix_study_digest=(
+                    str(prefix_study_input_digest) if pred_pref is not None and prefix_study_input_digest else None
+                ),
+                expected_claim_id=claim_id,
+                valid_run_nonces=None,
+                expected_provenance=provenance,
+            )
+        job_stage_dir.mkdir(parents=False, exist_ok=True)
+
+        art = save_r10_prediction_npz(
+            pred,
             job_stage_dir,
             suite=suite,
             variant=variant,
             law_id=law_id,
             draw_idx=int(draw_idx),
-            control_kind="capture_shift_prefix",
-            study_id=str(prefix_study_id),
+            control_kind=control_kind,
+            study_id=study_id,
             seed=int(seed),
-            study_input_digest=str(prefix_study_input_digest),
+            study_input_digest=study_input_digest,
             require_v3_strict=require_v3_strict,
         )
-        bi_rec = _dev_pub._evaluate_capture_shift_batch_independence(
-            pred,
-            pred_pref,
-            k_prefix=int(prefix_k),
-            full_study_input_digest=study_input_digest,
-            prefix_study_input_digest=str(prefix_study_input_digest),
+        record["prediction_artifact"] = art
+
+        pref_art: dict[str, Any] | None = None
+        if pred_pref is not None:
+            if not prefix_study_id or not prefix_study_input_digest or prefix_k is None:
+                raise ValueError(
+                    f"Incomplete capture-shift prefix arguments for {full_key}"
+                )
+            pref_art = save_r10_prediction_npz(
+                pred_pref,
+                job_stage_dir,
+                suite=suite,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=int(draw_idx),
+                control_kind="capture_shift_prefix",
+                study_id=str(prefix_study_id),
+                seed=int(seed),
+                study_input_digest=str(prefix_study_input_digest),
+                require_v3_strict=require_v3_strict,
+            )
+            bi_rec = _dev_pub._evaluate_capture_shift_batch_independence(
+                pred,
+                pred_pref,
+                k_prefix=int(prefix_k),
+                full_study_input_digest=study_input_digest,
+                prefix_study_input_digest=str(prefix_study_input_digest),
+            )
+            bi_rec["prefix_artifact"] = pref_art
+            record["capture_shift_batch_indep"] = bi_rec
+
+        comm = make_emission_commitment(
+            art,
+            suite=suite,
+            provenance=provenance,
+            claim_id=claim_id,
+            claim_nonce=claim_nonce,
+            runtime_sec=float(runtime_sec),
         )
-        bi_rec["prefix_artifact"] = pref_art
-        record["capture_shift_batch_indep"] = bi_rec
 
-    comm = make_emission_commitment(
-        art,
-        suite=suite,
-        provenance=provenance,
-        claim_id=claim_id,
-        claim_nonce=claim_nonce,
-        runtime_sec=float(runtime_sec),
-    )
+        staged_job_path = job_stage_dir / "job.json"
+        staged_commit_path = job_stage_dir / "commitment.json"
+        _durable_atomic_write_json(staged_job_path, record)
+        _durable_atomic_write_json(staged_commit_path, comm, sanitize=False)
+        job_file_sha = _sha256_file(staged_job_path)
+        commit_file_sha = _sha256_file(staged_commit_path)
 
-    staged_job_path = job_stage_dir / "job.json"
-    staged_commit_path = job_stage_dir / "commitment.json"
-    _durable_atomic_write_json(staged_job_path, record)
-    _durable_atomic_write_json(staged_commit_path, comm, sanitize=False)
-    job_file_sha = _sha256_file(staged_job_path)
-    commit_file_sha = _sha256_file(staged_commit_path)
-
-    bundle: dict[str, Any] = {
-        "schema_version": JOB_PUBLICATION_BUNDLE_SCHEMA_VERSION,
-        "suite": str(suite),
-        "full_key": full_key,
-        "job_key": job_key,
-        "variant": str(variant),
-        "law_id": str(law_id),
-        "draw_idx": int(draw_idx),
-        "control_kind": str(control_kind),
-        "study_id": str(art["study_id"]),
-        "seed": int(seed),
-        "study_input_digest": str(study_input_digest),
-        "claim_id": str(claim_id),
-        "claim_nonce": str(claim_nonce),
-        "git_head": str(provenance["git_head"]),
-        "worktree_content_sha256": str(provenance["worktree_content_sha256"]),
-        "manifest_sha256": str(provenance.get("adv_r10_sealed_manifest_sha256") or ""),
-        "npz_file": str(art["npz_file"]),
-        "npz_file_sha256": str(art["npz_file_sha256"]),
-        "prefix_npz_file": str(pref_art["npz_file"]) if pref_art is not None else None,
-        "prefix_npz_file_sha256": str(pref_art["npz_file_sha256"]) if pref_art is not None else None,
-        "job_file_sha256": job_file_sha,
-        "commit_file_sha256": commit_file_sha,
-        "prediction_digest": str(art["prediction_digest"]),
-        "extra_sha256": str(art["extra_sha256"]),
-        "bundle_sha256": str(art["bundle_sha256"]),
-        "runtime_sec": float(comm["runtime_sec"]),
-        "staged_utc": _utc_now_iso(),
-    }
-    # Commit point: once publication_bundle.json is atomically replaced, recovery completes deterministically!
-    _durable_atomic_write_json(bundle_path, bundle, sanitize=False)
-    _install_committed_publication_bundle(
-        bundle=bundle,
-        job_stage_dir=job_stage_dir,
-        predictions_dir=predictions_dir,
-        batch_indep_dir=eff_batch_dir,
-        job_path=job_path,
-        commit_path=commit_path,
-    )
-    return record, comm, art
+        exp_bundle_fields = _expected_publication_bundle_fields(
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind=control_kind,
+            claim_id=claim_id,
+            claim_nonce=claim_nonce,
+            provenance=provenance,
+            study_id=str(art["study_id"]),
+            study_input_digest=study_input_digest,
+            npz_file=str(art["npz_file"]),
+            npz_file_sha256=str(art["npz_file_sha256"]),
+            prefix_npz_file=str(pref_art["npz_file"]) if pref_art is not None else None,
+            prefix_npz_file_sha256=str(pref_art["npz_file_sha256"]) if pref_art is not None else None,
+            job_file_sha256=job_file_sha,
+            commit_file_sha256=commit_file_sha,
+            prediction_digest=str(art["prediction_digest"]),
+            extra_sha256=str(art["extra_sha256"]),
+            bundle_sha256=str(art["bundle_sha256"]),
+            runtime_sec=float(comm["runtime_sec"]),
+        )
+        bundle: dict[str, Any] = dict(exp_bundle_fields)
+        bundle["suite"] = str(suite)
+        bundle["seed"] = int(seed)
+        bundle["staged_utc"] = _utc_now_iso()
+        # Commit point: once publication_bundle.json is atomically replaced, recovery completes deterministically!
+        _durable_atomic_write_json(bundle_path, bundle, sanitize=False)
+        bundle_file_sha = _sha256_file(bundle_path)
+        _install_committed_publication_bundle(
+            bundle=bundle,
+            job_stage_dir=job_stage_dir,
+            predictions_dir=predictions_dir,
+            batch_indep_dir=eff_batch_dir,
+            job_path=job_path,
+            commit_path=commit_path,
+            expected_bundle={k: v for k, v in bundle.items() if k != "staged_utc"},
+            expected_bundle_sha256=bundle_file_sha,
+        )
+        return record, comm, art
 
 
 def _verify_npz_matches_artifact(
@@ -1630,6 +2951,9 @@ def _authenticate_and_complete_staged_bundle(
     staged_comm = json.loads(eff_comm_p.read_text(encoding="utf-8"))
     if not isinstance(staged_job, dict) or not isinstance(staged_comm, dict):
         raise RuntimeError(f"Refusing recovery for {full_key}: malformed job/commitment JSON")
+    exp_man_bundle = str(provenance.get("adv_r10_sealed_manifest_sha256") or "")
+    rt_job_st = staged_job.get("runtime_sec")
+    rt_comm_st = staged_comm.get("runtime_sec")
     if (
         staged_job.get("status") != "ok"
         or staged_job.get("claim_id") != expected_claim_id
@@ -1644,6 +2968,10 @@ def _authenticate_and_complete_staged_bundle(
         or staged_job.get("commit_sha") != provenance["git_head"]
         or staged_job.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
         or staged_job.get("study_input_digest") != expected_study_digest
+        or str(staged_job.get("study_id") or "") != str(staged_comm.get("study_id") or "")
+        or not str(staged_comm.get("study_id") or "")
+        or str(staged_job.get("manifest_sha256") or "") != exp_man_bundle
+        or str(staged_comm.get("manifest_sha256") or "") != exp_man_bundle
         or staged_comm.get("variant") != variant
         or staged_comm.get("law_id") != law_id
         or not _is_strict_int(staged_comm.get("draw_idx"))
@@ -1657,6 +2985,17 @@ def _authenticate_and_complete_staged_bundle(
         or staged_comm.get("prediction_digest") != raw_bundle.get("prediction_digest")
         or staged_comm.get("extra_sha256") != raw_bundle.get("extra_sha256")
         or staged_comm.get("bundle_sha256") != raw_bundle.get("bundle_sha256")
+        or rt_job_st is None
+        or isinstance(rt_job_st, bool)
+        or not isinstance(rt_job_st, (int, float))
+        or not math.isfinite(float(rt_job_st))
+        or float(rt_job_st) < 0.0
+        or rt_comm_st is None
+        or isinstance(rt_comm_st, bool)
+        or not isinstance(rt_comm_st, (int, float))
+        or not math.isfinite(float(rt_comm_st))
+        or float(rt_comm_st) < 0.0
+        or not math.isclose(float(rt_job_st), float(rt_comm_st), rel_tol=1e-9, abs_tol=1e-9)
     ):
         raise RuntimeError(
             f"Refusing recovery for {full_key}: job/commitment disagrees with publication bundle"
@@ -1676,6 +3015,17 @@ def _authenticate_and_complete_staged_bundle(
     )
 
     pref_name_raw = raw_bundle.get("prefix_npz_file")
+    exp_pref_name_b: str | None = None
+    exp_pref_sha_b: str | None = None
+    bi_st_check = staged_job.get("capture_shift_batch_indep")
+    has_cap_shift_b = bool(
+        variant == "round10_unified"
+        and control_kind == "factual"
+        and (
+            bool((staged_job.get("oracle") or {}).get("has_unseen_capture_shift", False))
+            or bi_st_check is not None
+        )
+    )
     if pref_name_raw is not None:
         pref_name = _safe_artifact_filename(pref_name_raw, label=f"{full_key}.prefix_npz_file")
         exp_pref_sha = str(raw_bundle.get("prefix_npz_file_sha256") or "")
@@ -1700,10 +3050,17 @@ def _authenticate_and_complete_staged_bundle(
                 raise RuntimeError(
                     f"Refusing recovery for {full_key}: conflicting pre-existing prefix NPZ {ep}"
                 )
-    elif existing_pref_npzs:
-        raise RuntimeError(
-            f"Refusing recovery for {full_key}: unexpected pre-existing prefix NPZ {existing_pref_npzs[0]}"
-        )
+        exp_pref_name_b = pref_name
+        exp_pref_sha_b = exp_pref_sha
+    else:
+        if has_cap_shift_b:
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: capture-shift publication bundle missing prefix_npz_file"
+            )
+        if existing_pref_npzs:
+            raise RuntimeError(
+                f"Refusing recovery for {full_key}: unexpected pre-existing prefix NPZ {existing_pref_npzs[0]}"
+            )
 
     final_npz_p = live_npz.resolve()
     for ep in existing_npzs:
@@ -1712,6 +3069,44 @@ def _authenticate_and_complete_staged_bundle(
                 f"Refusing recovery for {full_key}: conflicting pre-existing prediction NPZ {ep}"
             )
 
+    # AUD10-M1E-P1-01: Enforce the EXACT SAME complete publication_bundle.json schema & field set
+    # (exact keys, manifest_sha256, study_id, runtime_sec, claim, provenance, hashes) AND zero
+    # foreign entries in `job_stage_dir` READ-ONLY BEFORE installing or deleting a single file!
+    exp_staged_hashes_b: dict[str, str] = {
+        npz_name: exp_npz_sha,
+        "job.json": exp_job_sha,
+        "commitment.json": exp_comm_sha,
+    }
+    if exp_pref_name_b is not None and exp_pref_sha_b is not None:
+        exp_staged_hashes_b[exp_pref_name_b] = exp_pref_sha_b
+    exp_bundle_b = _expected_publication_bundle_fields(
+        variant=variant,
+        law_id=law_id,
+        draw_idx=int(draw_idx),
+        control_kind=control_kind,
+        claim_id=expected_claim_id,
+        claim_nonce=b_nonce,
+        provenance=provenance,
+        study_id=str(staged_comm["study_id"]),
+        study_input_digest=expected_study_digest,
+        npz_file=npz_name,
+        npz_file_sha256=exp_npz_sha,
+        prefix_npz_file=exp_pref_name_b,
+        prefix_npz_file_sha256=exp_pref_sha_b,
+        job_file_sha256=exp_job_sha,
+        commit_file_sha256=exp_comm_sha,
+        prediction_digest=str(staged_comm["prediction_digest"]),
+        extra_sha256=str(staged_comm["extra_sha256"]),
+        bundle_sha256=str(staged_comm["bundle_sha256"]),
+        runtime_sec=float(staged_comm["runtime_sec"]),
+    )
+    _validate_remnant_stage_dir(
+        job_stage_dir,
+        expected_staged_hashes=exp_staged_hashes_b,
+        expected_bundle=exp_bundle_b,
+    )
+    bundle_file_sha_b = _sha256_file(bundle_path)
+
     _install_committed_publication_bundle(
         bundle=raw_bundle,
         job_stage_dir=job_stage_dir,
@@ -1719,6 +3114,8 @@ def _authenticate_and_complete_staged_bundle(
         batch_indep_dir=batch_indep_dir,
         job_path=job_path,
         commit_path=commit_path,
+        expected_bundle=exp_bundle_b,
+        expected_bundle_sha256=bundle_file_sha_b,
     )
     return staged_job, staged_comm, b_nonce
 
@@ -1808,6 +3205,8 @@ def _reconstruct_commitment_from_unrecorded_job(
             or bi_rec is not None
         )
     )
+    pref_name_rec: str | None = None
+    pref_sha_rec: str | None = None
     if has_cap_shift:
         if not isinstance(bi_rec, Mapping) or not isinstance(bi_rec.get("prefix_artifact"), Mapping):
             raise RuntimeError(
@@ -1829,6 +3228,8 @@ def _reconstruct_commitment_from_unrecorded_job(
             control_kind="capture_shift_prefix",
             label=f"{full_key}.prefix_npz",
         )
+        pref_name_rec = pref_name
+        pref_sha_rec = str(pref_art["npz_file_sha256"])
     elif existing_pref_npzs:
         raise RuntimeError(
             f"Refusing recovery for {full_key}: unexpected pre-existing prefix NPZ {existing_pref_npzs[0]}"
@@ -1848,9 +3249,113 @@ def _reconstruct_commitment_from_unrecorded_job(
         claim_nonce=j_nonce,
         runtime_sec=float(rt_val),
     )
+    rem_hashes_rec: dict[str, str] = {
+        npz_name: str(art["npz_file_sha256"]),
+        "job.json": _sha256_file(job_path),
+    }
+    if pref_name_rec is not None and pref_sha_rec is not None:
+        rem_hashes_rec[pref_name_rec] = pref_sha_rec
+    exp_bundle_rec: dict[str, Any] | None = None
+    if job_stage_dir.exists():
+        staged_comm_p = job_stage_dir / "commitment.json"
+        if staged_comm_p.exists():
+            if staged_comm_p.is_symlink() or not staged_comm_p.is_file():
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: invalid staged commitment.json at {staged_comm_p}"
+                )
+            try:
+                staged_comm_obj = json.loads(staged_comm_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: malformed staged commitment.json ({exc})"
+                ) from exc
+            if (
+                not isinstance(staged_comm_obj, dict)
+                or set(staged_comm_obj.keys()) != set(comm.keys())
+            ):
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: staged commitment.json schema mismatch"
+                )
+            parse_canonical_utc_timestamp(
+                staged_comm_obj.get("emitted_utc"), label=f"{full_key}.staged_commitment.emitted_utc"
+            )
+            for ck_k, ck_exp in comm.items():
+                if ck_k == "emitted_utc":
+                    continue
+                ck_got = staged_comm_obj.get(ck_k)
+                if ck_k == "runtime_sec":
+                    if (
+                        ck_got is None
+                        or isinstance(ck_got, bool)
+                        or not isinstance(ck_got, (int, float))
+                        or not math.isfinite(float(ck_got))
+                        or not math.isclose(float(ck_got), float(ck_exp), rel_tol=1e-9, abs_tol=1e-9)
+                    ):
+                        raise RuntimeError(
+                            f"Refusing recovery for {full_key}: conflicting staged commitment.json field {ck_k!r}"
+                        )
+                elif ck_k in ("draw_idx", "seed", "n_q"):
+                    if not _is_strict_int(ck_got) or int(ck_got) != int(ck_exp):
+                        raise RuntimeError(
+                            f"Refusing recovery for {full_key}: conflicting staged commitment.json field {ck_k!r}"
+                        )
+                elif ck_k == "abstained":
+                    if type(ck_got) is not bool or ck_got is not bool(ck_exp):
+                        raise RuntimeError(
+                            f"Refusing recovery for {full_key}: conflicting staged commitment.json field {ck_k!r}"
+                        )
+                elif ck_got != ck_exp:
+                    raise RuntimeError(
+                        f"Refusing recovery for {full_key}: conflicting staged commitment.json field {ck_k!r}"
+                    )
+            comm = staged_comm_obj
+            comm_canon_sha = _sha256_bytes(
+                (json.dumps(comm, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            )
+            if _sha256_file(staged_comm_p) != comm_canon_sha:
+                raise RuntimeError(
+                    f"Refusing recovery for {full_key}: non-canonical staged commitment.json bytes"
+                )
+            rem_hashes_rec["commitment.json"] = comm_canon_sha
+        else:
+            comm_canon_sha = _sha256_bytes(
+                (json.dumps(comm, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            )
+        exp_bundle_rec = _expected_publication_bundle_fields(
+            variant=variant,
+            law_id=law_id,
+            draw_idx=int(draw_idx),
+            control_kind=control_kind,
+            claim_id=expected_claim_id,
+            claim_nonce=j_nonce,
+            provenance=provenance,
+            study_id=str(comm["study_id"]),
+            study_input_digest=expected_study_digest,
+            npz_file=npz_name,
+            npz_file_sha256=str(art["npz_file_sha256"]),
+            prefix_npz_file=pref_name_rec,
+            prefix_npz_file_sha256=pref_sha_rec,
+            job_file_sha256=rem_hashes_rec["job.json"],
+            commit_file_sha256=comm_canon_sha,
+            prediction_digest=str(comm["prediction_digest"]),
+            extra_sha256=str(comm["extra_sha256"]),
+            bundle_sha256=str(comm["bundle_sha256"]),
+            runtime_sec=float(comm["runtime_sec"]),
+        )
+        # Validate remnant staging directory READ-ONLY BEFORE creating commit_path so any foreign or
+        # contradictory evidence fails closed and remains preserved untouched on disk!
+        _validate_remnant_stage_dir(
+            job_stage_dir,
+            expected_staged_hashes=rem_hashes_rec,
+            expected_bundle=exp_bundle_rec,
+        )
     _durable_atomic_write_json(commit_path, comm, sanitize=False)
     if job_stage_dir.exists():
-        shutil.rmtree(job_stage_dir)
+        _cleanup_verified_remnant_stage_dir(
+            job_stage_dir,
+            expected_staged_hashes=rem_hashes_rec,
+            expected_bundle=exp_bundle_rec,
+        )
     return existing_job, comm, j_nonce
 
 
@@ -2109,6 +3614,14 @@ def _build_r10_estimator(variant: str, *, verify_default_config: bool = True) ->
 
 def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
     """Execute one sealed (law, draw, variant, control) job in a single-threaded worker."""
+    _install_parent_death_signal_if_linux(task.get("parent_pid"))
+    predictions_dir = Path(task["predictions_dir"])
+    with _publisher_shared_guard(predictions_dir.parent):
+        return _worker_run_sealed_estimator_job_locked(task)
+
+
+def _worker_run_sealed_estimator_job_locked(task: dict[str, Any]) -> dict[str, Any]:
+    """Body of `_worker_run_sealed_estimator_job` executing under active `LOCK_SH` publisher guard."""
     try:
         import torch
 
@@ -2151,6 +3664,18 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
         draw_idx=draw_idx,
     )
     study_digest = study.input_digest()
+    expects_prefix_w = bool(
+        variant == "round10_unified"
+        and bool(getattr(law, "has_unseen_capture_shift", False))
+        and control_kind == "factual"
+        and study.n_q >= 2
+    )
+    exp_prefix_study_id_w: str | None = None
+    exp_prefix_digest_w: str | None = None
+    if expects_prefix_w:
+        _st_pref_w = dev_adj._slice_study_query_prefix(study, max(1, int(study.n_q) // 2))
+        exp_prefix_study_id_w = str(_st_pref_w.study_id)
+        exp_prefix_digest_w = _st_pref_w.input_digest()
     job_key = f"{law_id}__d{draw_idx}__{control_kind}"
     full_key = f"{variant}__{job_key}"
     require_v3_strict = variant in STRICT_V3_VARIANTS
@@ -2232,6 +3757,57 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
             ):
                 raise RuntimeError(
                     f"Refusing recovery for {full_key}: externally recorded checkpoint provenance mismatch."
+                )
+            if job_stage_dir.exists():
+                rem_hashes_led: dict[str, str] = {
+                    str(existing_comm["npz_file"]): str(expected_ledger_entry["npz_file_sha256"]),
+                    "job.json": str(expected_ledger_entry["job_file_sha256"]),
+                    "commitment.json": str(expected_ledger_entry["commit_file_sha256"]),
+                }
+                pref_name_led: str | None = None
+                pref_sha_led: str | None = None
+                bi_led = existing_job.get("capture_shift_batch_indep")
+                if isinstance(bi_led, Mapping) and isinstance(bi_led.get("prefix_artifact"), Mapping):
+                    pa_led = bi_led["prefix_artifact"]
+                    pref_name_led = _safe_artifact_filename(
+                        pa_led.get("npz_file"), label=f"{full_key}.prefix_npz"
+                    )
+                    pref_sha_led = str(pa_led.get("npz_file_sha256") or "")
+                    pref_p_led = (batch_indep_dir / pref_name_led).resolve()
+                    if (
+                        not pref_p_led.is_file()
+                        or _sha256_file(pref_p_led) != pref_sha_led
+                        or [p.resolve() for p in existing_pref_npzs] != [pref_p_led]
+                    ):
+                        raise RuntimeError(
+                            f"Refusing recovery for {full_key}: capture-shift prefix NPZ missing/tampered"
+                        )
+                    rem_hashes_led[pref_name_led] = pref_sha_led
+                exp_bundle_led = _expected_publication_bundle_fields(
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    claim_id=claim_id,
+                    claim_nonce=exp_led_nonce,
+                    provenance=provenance,
+                    study_id=str(existing_comm["study_id"]),
+                    study_input_digest=study_digest,
+                    npz_file=str(existing_comm["npz_file"]),
+                    npz_file_sha256=str(expected_ledger_entry["npz_file_sha256"]),
+                    prefix_npz_file=pref_name_led,
+                    prefix_npz_file_sha256=pref_sha_led,
+                    job_file_sha256=str(expected_ledger_entry["job_file_sha256"]),
+                    commit_file_sha256=str(expected_ledger_entry["commit_file_sha256"]),
+                    prediction_digest=str(existing_comm["prediction_digest"]),
+                    extra_sha256=str(existing_comm["extra_sha256"]),
+                    bundle_sha256=str(existing_comm["bundle_sha256"]),
+                    runtime_sec=float(existing_comm["runtime_sec"]),
+                )
+                _cleanup_verified_remnant_stage_dir(
+                    job_stage_dir,
+                    expected_staged_hashes=rem_hashes_led,
+                    expected_bundle=exp_bundle_led,
                 )
             return {
                 "full_key": full_key,
@@ -2320,17 +3896,30 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                         f"Refusing recovery for {full_key}: pre-existing file is not a valid checkpoint "
                         "bound to this claim_id, authorized claim_nonce & provenance."
                     )
+                bi_w = existing_job.get("capture_shift_batch_indep")
+                pref_name_w: str | None = None
+                pref_sha_w: str | None = None
+                if isinstance(bi_w, Mapping) and isinstance(bi_w.get("prefix_artifact"), Mapping):
+                    pa_w = bi_w["prefix_artifact"]
+                    pref_name_w = _safe_artifact_filename(pa_w.get("npz_file"), label=f"{full_key}.prefix_npz")
+                    pref_sha_w = str(pa_w.get("npz_file_sha256") or "")
+                    pref_p_w = (batch_indep_dir / pref_name_w).resolve()
+                    if (
+                        not pref_p_w.is_file()
+                        or _sha256_file(pref_p_w) != pref_sha_w
+                        or [p.resolve() for p in existing_pref_npzs] != [pref_p_w]
+                    ):
+                        raise RuntimeError(
+                            f"Refusing recovery for {full_key}: capture-shift prefix NPZ missing/tampered"
+                        )
                 if job_stage_dir.exists():
                     rem_hashes_w: dict[str, str] = {
                         str(existing_comm["npz_file"]): str(existing_comm["npz_file_sha256"]),
                         "job.json": _sha256_file(job_path),
                         "commitment.json": _sha256_file(commit_path),
                     }
-                    bi_w = existing_job.get("capture_shift_batch_indep")
-                    if isinstance(bi_w, Mapping) and isinstance(bi_w.get("prefix_artifact"), Mapping):
-                        pa_w = bi_w["prefix_artifact"]
-                        if isinstance(pa_w.get("npz_file"), str) and isinstance(pa_w.get("npz_file_sha256"), str):
-                            rem_hashes_w[pa_w["npz_file"]] = pa_w["npz_file_sha256"]
+                    if pref_name_w is not None and pref_sha_w is not None:
+                        rem_hashes_w[pref_name_w] = pref_sha_w
                     _cleanup_verified_remnant_stage_dir(
                         job_stage_dir, expected_staged_hashes=rem_hashes_w
                     )
@@ -2354,8 +3943,22 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 "commit_path": str(commit_path),
             }
         elif job_stage_dir.exists():
-            # Uncommitted staging dir with zero published artifacts: safe to clean before fresh fit.
-            shutil.rmtree(job_stage_dir)
+            # Uncommitted staging dir with zero published artifacts: bounded study-authenticated cleanup!
+            _cleanup_uncommitted_stage_dir(
+                job_stage_dir,
+                variant=variant,
+                law_id=law_id,
+                draw_idx=draw_idx,
+                control_kind=control_kind,
+                study_id=str(study.study_id),
+                prefix_study_id=exp_prefix_study_id_w,
+                allow_prefix=expects_prefix_w,
+                expected_study_digest=study_digest,
+                expected_prefix_study_digest=exp_prefix_digest_w,
+                expected_claim_id=claim_id,
+                valid_run_nonces=valid_run_nonces,
+                expected_provenance=provenance,
+            )
 
     t0 = time.perf_counter()
     try:
@@ -2577,10 +4180,14 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 / OPERATIONAL_ERRORS_DIRNAME
                 / f"{full_key}__{claim_nonce}.error.json"
             )
+            op_err_persisted = False
+            op_err_persist_error: str | None = None
             try:
                 _atomic_write_json(op_err_path, err_rec)
-            except OSError:
-                pass
+                op_err_persisted = op_err_path.is_file()
+            except OSError as op_exc:
+                op_err_persisted = False
+                op_err_persist_error = f"{type(op_exc).__name__}: {op_exc}"
             return {
                 "full_key": full_key,
                 "job_key": job_key,
@@ -2589,14 +4196,34 @@ def _worker_run_sealed_estimator_job(task: dict[str, Any]) -> dict[str, Any]:
                 "status": "error",
                 "error_phase": "post_commit_publication",
                 "committed_publication_preserved": True,
-                "operational_error_path": str(op_err_path),
+                "operational_error_persisted": bool(op_err_persisted),
+                "operational_error_path": str(op_err_path) if op_err_persisted else None,
+                "operational_error_persist_error": op_err_persist_error,
                 "runtime_sec": float(elapsed),
                 "state": "ERROR",
                 "error": err_rec["error"],
                 "commitment": None,
             }
         if job_stage_dir.exists():
-            shutil.rmtree(job_stage_dir, ignore_errors=True)
+            try:
+                _cleanup_uncommitted_stage_dir(
+                    job_stage_dir,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    study_id=str(study.study_id),
+                    prefix_study_id=exp_prefix_study_id_w,
+                    allow_prefix=expects_prefix_w,
+                    expected_study_digest=study_digest,
+                    expected_prefix_study_digest=exp_prefix_digest_w,
+                    expected_claim_id=claim_id,
+                    valid_run_nonces=valid_run_nonces,
+                    expected_provenance=provenance,
+                )
+            except (RuntimeError, OSError):
+                # Preserve any unexpected foreign staging evidence untouched!
+                pass
         err_rec["error_phase"] = "pre_publication"
         err_rec["committed_publication_preserved"] = False
         _atomic_write_json(job_path, err_rec)
@@ -3268,11 +4895,37 @@ def _adopt_unrecorded_prior_checkpoints(
     predictions_dir: Path,
     provenance: Mapping[str, Any],
     study_digest_resolver: Callable[[str, int, str], str],
+    study_identity_resolver: Callable[[str, int, str], tuple[str, str | None, bool, str | None]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
-    """AUD10-M1-P1-01 + AUD10-M1E-P1-01: Synchronously recover, finish publishing, validate, and
-    ledger ALL unrecorded prior-nonce checkpoints & committed publication bundles BEFORE spawning
-    fresh workers, and fail closed on any unauthenticated/orphan prediction NPZ (never overwrite!).
+    """AUD10-M1-P1-01 + AUD10-M1E-P1-01 + AUD10-M1G-P1-01: Synchronously recover, finish publishing,
+    validate, and ledger ALL unrecorded prior-nonce checkpoints & committed publication bundles under
+    verified exclusive publisher quiescence (`LOCK_EX | LOCK_NB`) BEFORE spawning fresh workers, and
+    fail closed on any active surviving publisher or unauthenticated/orphan artifact.
     """
+    with _publisher_quiescence_exclusive_guard(
+        predictions_dir.parent, remove_lockfile_on_exit=False
+    ):
+        return _adopt_unrecorded_prior_checkpoints_locked(
+            tasks,
+            claim_handle=claim_handle,
+            ext_ledger=ext_ledger,
+            predictions_dir=predictions_dir,
+            provenance=provenance,
+            study_digest_resolver=study_digest_resolver,
+            study_identity_resolver=study_identity_resolver,
+        )
+
+
+def _adopt_unrecorded_prior_checkpoints_locked(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    claim_handle: _OneShotClaimHandle,
+    ext_ledger: dict[tuple[str, str, int, str], dict[str, Any]],
+    predictions_dir: Path,
+    provenance: Mapping[str, Any],
+    study_digest_resolver: Callable[[str, int, str], str],
+    study_identity_resolver: Callable[[str, int, str], tuple[str, str | None, bool, str | None]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str, int, str], dict[str, Any]], int, float]:
     valid_nonces = list(claim_handle.known_run_nonces)
     nonce_rank = {nc: i for i, nc in enumerate(valid_nonces)}
     max_existing_rank = int(claim_handle.last_recorded_nonce_rank)
@@ -3298,9 +4951,137 @@ def _adopt_unrecorded_prior_checkpoints(
         bundle_path = job_stage_dir / "publication_bundle.json"
 
         if ck in ext_ledger:
-            # Already externally ledgered: clean any remnant staging dir only after verifying final files exist.
-            if job_stage_dir.exists() and job_path.is_file() and commit_path.is_file():
-                shutil.rmtree(job_stage_dir)
+            # AUD10-M1E-P1-01: Already externally ledgered — authenticate EVERY remnant staging entry
+            # (including any surviving publication_bundle.json & staged payload copies) against live
+            # ledgered artifacts BEFORE cleanup; FAIL CLOSED & preserve evidence on ANY discrepancy!
+            if job_stage_dir.exists():
+                led_ent = ext_ledger[ck]
+                if not (job_path.is_file() and commit_path.is_file()):
+                    raise RuntimeError(
+                        f"Refusing recovery cleanup for ledgered {full_key}: missing live job/commitment file"
+                    )
+                live_job_sha = _sha256_file(job_path)
+                live_comm_sha = _sha256_file(commit_path)
+                if (
+                    live_job_sha != str(led_ent["job_file_sha256"])
+                    or live_comm_sha != str(led_ent["commit_file_sha256"])
+                ):
+                    raise RuntimeError(
+                        f"Refusing recovery cleanup for ledgered {full_key}: live job/commitment SHA-256 "
+                        "disagrees with external ledger"
+                    )
+                led_job = json.loads(job_path.read_text(encoding="utf-8"))
+                led_comm = json.loads(commit_path.read_text(encoding="utf-8"))
+                led_nonce = str(led_ent["run_nonce"])
+                study_digest_led = study_digest_resolver(law_id, draw_idx, control_kind)
+                led_npz_name = _safe_artifact_filename(
+                    led_comm.get("npz_file"), label=f"{full_key}.ledger.npz_file"
+                )
+                led_npz_p = (predictions_dir / led_npz_name).resolve()
+                led_existing_npzs = _find_existing_prediction_npzs(
+                    predictions_dir,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                )
+                if (
+                    not isinstance(led_job, Mapping)
+                    or not isinstance(led_comm, Mapping)
+                    or led_job.get("status") != "ok"
+                    or led_job.get("claim_id") != claim_handle.claim_id
+                    or led_comm.get("claim_id") != claim_handle.claim_id
+                    or led_job.get("claim_nonce") != led_nonce
+                    or led_comm.get("claim_nonce") != led_nonce
+                    or led_job.get("variant") != variant
+                    or led_job.get("law_id") != law_id
+                    or not _is_strict_int(led_job.get("draw_idx"))
+                    or int(led_job["draw_idx"]) != draw_idx
+                    or led_job.get("control_kind") != control_kind
+                    or led_job.get("commit_sha") != provenance["git_head"]
+                    or led_job.get("study_input_digest") != study_digest_led
+                    or led_comm.get("variant") != variant
+                    or led_comm.get("law_id") != law_id
+                    or not _is_strict_int(led_comm.get("draw_idx"))
+                    or int(led_comm["draw_idx"]) != draw_idx
+                    or led_comm.get("control_kind") != control_kind
+                    or led_comm.get("study_input_digest") != study_digest_led
+                    or led_comm.get("git_head") != provenance["git_head"]
+                    or led_comm.get("worktree_content_sha256") != provenance["worktree_content_sha256"]
+                    or not led_npz_p.is_file()
+                    or _sha256_file(led_npz_p) != str(led_ent["npz_file_sha256"])
+                    or str(led_comm.get("npz_file_sha256") or "") != str(led_ent["npz_file_sha256"])
+                    or [p.resolve() for p in led_existing_npzs] != [led_npz_p]
+                ):
+                    raise RuntimeError(
+                        f"Refusing recovery cleanup for ledgered {full_key}: live checkpoint failed "
+                        "claim/provenance/ledger authentication"
+                    )
+                rem_hashes_led_a: dict[str, str] = {
+                    led_npz_name: str(led_ent["npz_file_sha256"]),
+                    "job.json": live_job_sha,
+                    "commitment.json": live_comm_sha,
+                }
+                pref_name_led_a: str | None = None
+                pref_sha_led_a: str | None = None
+                bi_led_a = led_job.get("capture_shift_batch_indep")
+                led_existing_pref_npzs = (
+                    _find_existing_prediction_npzs(
+                        batch_indep_dir,
+                        variant=variant,
+                        law_id=law_id,
+                        draw_idx=draw_idx,
+                        control_kind="capture_shift_prefix",
+                    )
+                    if (variant == "round10_unified" and control_kind == "factual")
+                    else []
+                )
+                if isinstance(bi_led_a, Mapping) and isinstance(bi_led_a.get("prefix_artifact"), Mapping):
+                    pa_led_a = bi_led_a["prefix_artifact"]
+                    pref_name_led_a = _safe_artifact_filename(
+                        pa_led_a.get("npz_file"), label=f"{full_key}.ledger.prefix_npz"
+                    )
+                    pref_sha_led_a = str(pa_led_a.get("npz_file_sha256") or "")
+                    pref_p_led_a = (batch_indep_dir / pref_name_led_a).resolve()
+                    if (
+                        not pref_p_led_a.is_file()
+                        or _sha256_file(pref_p_led_a) != pref_sha_led_a
+                        or [p.resolve() for p in led_existing_pref_npzs] != [pref_p_led_a]
+                    ):
+                        raise RuntimeError(
+                            f"Refusing recovery cleanup for ledgered {full_key}: capture-shift prefix NPZ missing/tampered"
+                        )
+                    rem_hashes_led_a[pref_name_led_a] = pref_sha_led_a
+                elif led_existing_pref_npzs:
+                    raise RuntimeError(
+                        f"Refusing recovery cleanup for ledgered {full_key}: unexpected prefix NPZ {led_existing_pref_npzs[0]}"
+                    )
+                exp_bundle_led_a = _expected_publication_bundle_fields(
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    claim_id=claim_handle.claim_id,
+                    claim_nonce=led_nonce,
+                    provenance=provenance,
+                    study_id=str(led_comm["study_id"]),
+                    study_input_digest=study_digest_led,
+                    npz_file=led_npz_name,
+                    npz_file_sha256=str(led_ent["npz_file_sha256"]),
+                    prefix_npz_file=pref_name_led_a,
+                    prefix_npz_file_sha256=pref_sha_led_a,
+                    job_file_sha256=live_job_sha,
+                    commit_file_sha256=live_comm_sha,
+                    prediction_digest=str(led_comm["prediction_digest"]),
+                    extra_sha256=str(led_comm["extra_sha256"]),
+                    bundle_sha256=str(led_comm["bundle_sha256"]),
+                    runtime_sec=float(led_comm["runtime_sec"]),
+                )
+                _cleanup_verified_remnant_stage_dir(
+                    job_stage_dir,
+                    expected_staged_hashes=rem_hashes_led_a,
+                    expected_bundle=exp_bundle_led_a,
+                )
             remaining_tasks.append(dict(task))
             continue
 
@@ -3450,15 +5231,63 @@ def _adopt_unrecorded_prior_checkpoints(
         else:
             if job_stage_dir.exists():
                 # Crash happened during Phase-1 staging BEFORE publication_bundle.json commit point
-                # and ZERO final artifacts exist anywhere: clean uncommitted staging dir and schedule fresh run.
-                shutil.rmtree(job_stage_dir)
+                # and ZERO final artifacts exist anywhere: bounded study-authenticated cleanup only
+                # (refuses & preserves any unexpected or wrong-study entry!).
+                exp_dig_u = study_digest_resolver(law_id, draw_idx, control_kind)
+                exp_sid_u: str | None = None
+                exp_pref_sid_u: str | None = None
+                exp_allow_pref_u: bool | None = None
+                exp_pref_dig_u: str | None = None
+                if study_identity_resolver is not None:
+                    exp_sid_u, exp_pref_sid_u, exp_allow_pref_u, exp_pref_dig_u = (
+                        study_identity_resolver(law_id, draw_idx, control_kind)
+                    )
+                    if not (variant == "round10_unified" and control_kind == "factual"):
+                        exp_allow_pref_u = False
+                        exp_pref_sid_u = None
+                        exp_pref_dig_u = None
+                elif isinstance(task.get("study_id"), str) and str(task["study_id"]).strip():
+                    exp_sid_u = str(task["study_id"]).strip()
+                    if variant == "round10_unified" and control_kind == "factual":
+                        if type(task.get("has_unseen_capture_shift")) is bool:
+                            exp_allow_pref_u = bool(task["has_unseen_capture_shift"])
+                            if exp_allow_pref_u:
+                                exp_pref_sid_u = (
+                                    str(task["prefix_study_id"]).strip()
+                                    if isinstance(task.get("prefix_study_id"), str)
+                                    and str(task["prefix_study_id"]).strip()
+                                    else None
+                                )
+                                exp_pref_dig_u = (
+                                    str(task["prefix_study_input_digest"]).strip()
+                                    if isinstance(task.get("prefix_study_input_digest"), str)
+                                    and str(task["prefix_study_input_digest"]).strip()
+                                    else None
+                                )
+                    else:
+                        exp_allow_pref_u = False
+                        exp_pref_sid_u = None
+                        exp_pref_dig_u = None
+                _cleanup_uncommitted_stage_dir(
+                    job_stage_dir,
+                    variant=variant,
+                    law_id=law_id,
+                    draw_idx=draw_idx,
+                    control_kind=control_kind,
+                    study_id=exp_sid_u,
+                    prefix_study_id=exp_pref_sid_u,
+                    allow_prefix=exp_allow_pref_u,
+                    expected_study_digest=exp_dig_u,
+                    expected_prefix_study_digest=exp_pref_dig_u,
+                    expected_claim_id=claim_handle.claim_id,
+                    valid_run_nonces=set(claim_handle.known_run_nonces),
+                    expected_provenance=provenance,
+                )
             remaining_tasks.append(dict(task))
 
-    if staging_root.is_dir():
-        try:
-            staging_root.rmdir()
-        except OSError:
-            pass
+    if staging_root.is_dir() and not any(staging_root.iterdir()):
+        os.rmdir(staging_root)
+        _fsync_directory(staging_root.parent)
 
     to_adopt.sort(key=lambda item: (item[0], item[1]))
     adopted_comms: dict[tuple[str, str, int, str], dict[str, Any]] = {}
@@ -3473,6 +5302,7 @@ def _adopt_unrecorded_prior_checkpoints(
         )
         adopted_comms[ck] = existing_comm
         adopted_wall += float(existing_comm["runtime_sec"])
+    _cleanup_abandoned_install_temp_files(predictions_dir.parent)
     return remaining_tasks, adopted_comms, len(to_adopt), adopted_wall
 
 
@@ -3637,6 +5467,7 @@ def _acquire_one_shot_execution_claim(
     cur_host = socket.gethostname()
     cur_boot = _read_kernel_boot_id()
     cur_pid = int(os.getpid())
+    quiescence_cm: Any = None
 
     try:
         if not resume_interrupted_run:
@@ -3866,6 +5697,13 @@ def _acquire_one_shot_execution_claim(
                 f"{prior_host!r} has no explicit interrupted record"
             )
 
+        # AUD10-M1G-P1-01: Establish cross-attempt publisher quiescence (`LOCK_EX | LOCK_NB`) BEFORE
+        # modifying any claim/ledger/mirror anchor or cleaning abandoned installation temp files!
+        quiescence_cm = _publisher_quiescence_exclusive_guard(
+            output_dir_res, remove_lockfile_on_exit=False
+        )
+        quiescence_cm.__enter__()
+
         # P1-02F + M1b-03 + P2 #3: Two-phase crash-safe recovery!
         # Phase 1 durably reconciles any outstanding ledger progress across all 3 anchors (head -> claim -> mirror)
         # AT THE EXISTING NONCE HISTORY (independently restartable across crashes at ANY step).
@@ -4025,8 +5863,17 @@ def _acquire_one_shot_execution_claim(
             expected_known_run_nonces=ver_nonces,
             min_utc=t_claimed_ex,
         )
+        _cleanup_abandoned_install_temp_files(output_dir_res)
+        if quiescence_cm is not None:
+            quiescence_cm.__exit__(None, None, None)
+            quiescence_cm = None
         return handle
     except BaseException:
+        if quiescence_cm is not None:
+            try:
+                quiescence_cm.__exit__(*sys.exc_info())
+            finally:
+                quiescence_cm = None
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
@@ -4086,6 +5933,7 @@ def _lock_one_shot_claim_for_scoring(
         raise RuntimeError(f"Cannot lock claim for scoring in status {existing.get('status')!r}")
     if existing.get("run_nonce") != handle.run_nonce:
         raise RuntimeError("Cannot lock claim for scoring: run_nonce mismatch")
+    _finalize_archive_cleanliness_before_scoring(handle.output_dir)
     now_iso = _utc_now_iso()
     meta_p = handle.output_dir / "run_meta.json"
     tc_p = handle.output_dir / "frozen_text_controls.json"
@@ -4142,6 +5990,7 @@ def _complete_one_shot_execution_claim(
         raise RuntimeError(f"Cannot complete claim in status {existing.get('status')!r}")
     if existing.get("run_nonce") != handle.run_nonce:
         raise RuntimeError("Cannot complete claim: run_nonce does not match active lock handle")
+    _finalize_archive_cleanliness_before_scoring(handle.output_dir)
     now_iso = _utc_now_iso()
     meta_p = handle.output_dir / "run_meta.json"
     tc_p = handle.output_dir / "frozen_text_controls.json"
@@ -4690,13 +6539,7 @@ def _verify_sealed_run_impl(
         raise ValueError(f"Missing required emission_commitments.jsonl at {comm_jsonl_path}")
     if not predictions_dir.is_dir():
         raise ValueError(f"Missing required predictions directory at {predictions_dir}")
-    staging_dir_chk = output_dir / JOB_PUBLICATION_STAGING_DIRNAME
-    if staging_dir_chk.exists():
-        leftover_stage = sorted(p.name for p in staging_dir_chk.iterdir()) if staging_dir_chk.is_dir() else [staging_dir_chk.name]
-        if leftover_stage:
-            raise ValueError(
-                f"Leftover uncommitted job publication staging entries found in archive: {leftover_stage[:4]}"
-            )
+    _verify_archive_cleanliness(output_dir, allow_missing_core_dirs=False)
 
     run_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if not isinstance(run_meta, Mapping):
@@ -5034,17 +6877,17 @@ def _verify_sealed_run_impl(
                         f"Commitment {ck} claim_nonce={cn!r} disagrees with external ledger run_nonce={led_ent['run_nonce']!r}"
                     )
 
-    # Verify exact 1-to-1 bijection with jobs/*.json AND predictions/*.npz
-    actual_npz_files = {p.name for p in predictions_dir.glob("*.npz")}
+    # Verify exact 1-to-1 bijection with jobs/*.json AND predictions/*.npz (ZERO hidden/temp files!)
+    actual_npz_files = {p.name for p in predictions_dir.iterdir()}
     if actual_npz_files != seen_npz_files:
         raise ValueError(
             f"Prediction .npz file bijection mismatch: extra_on_disk={sorted(actual_npz_files - seen_npz_files)[:4]}, "
             f"missing_on_disk={sorted(seen_npz_files - actual_npz_files)[:4]}"
         )
     actual_job_rel_files = {
-        f"{p.parent.name}/{p.name}"
-        for p in jobs_root.glob("*/*.json")
-        if not p.name.startswith(".")
+        f"{vdir.name}/{jf.name}"
+        for vdir in jobs_root.iterdir()
+        for jf in vdir.iterdir()
     }
     expected_job_rel_files = {
         f"{v}/{lid}__d{di}__{ck_str}.json"
@@ -5054,6 +6897,25 @@ def _verify_sealed_run_impl(
         raise ValueError(
             f"Job JSON file bijection mismatch: extra={sorted(actual_job_rel_files - expected_job_rel_files)[:4]}, "
             f"missing={sorted(expected_job_rel_files - actual_job_rel_files)[:4]}"
+        )
+    if not commits_dir.is_dir():
+        raise ValueError(
+            f"Missing required individual commitment JSON directory at {commits_dir}"
+        )
+    actual_commit_files = {p.name for p in commits_dir.iterdir()}
+    expected_commit_files = {
+        f"{v}__{lid}__d{di}__{ck_str}.json"
+        for (v, lid, di, ck_str) in commitments
+    }
+    missing_commit_files = sorted(expected_commit_files - actual_commit_files)
+    if missing_commit_files:
+        raise ValueError(
+            f"Missing required individual commitment JSON file(s) in commitments/: {missing_commit_files[:4]}"
+        )
+    extra_commit_files = sorted(actual_commit_files - expected_commit_files)
+    if extra_commit_files:
+        raise ValueError(
+            f"Unexpected extra individual commitment JSON file(s) in commitments/: {extra_commit_files[:4]}"
         )
 
     cand_records: dict[str, dict[str, Any]] = {}
@@ -5071,6 +6933,7 @@ def _verify_sealed_run_impl(
     r9_strict_v3_verified = 0
     r9_job_count = 0
     sum_comm_runtimes = 0.0
+    seen_prefix_npz_files: set[str] = set()
 
     for ck, comm in sorted(commitments.items()):
         variant, law_id, draw_idx, control_kind = ck
@@ -5137,20 +7000,19 @@ def _verify_sealed_run_impl(
             raise ValueError(
                 f"Job claim_nonce unauthorized vs authenticated receipt for {ck}: job={j_cnonce!r}"
             )
-        # AUD10-M1-P2-03: Require individual commitment JSON whenever external ledger is authenticated;
-        # otherwise verify exact match whenever present on disk!
+        # AUD10-M1-P2-03 + AUD10-M1G-P2-01: Unconditionally require exact individual commitment JSON
+        # bijection & equality across BOTH registry-backed and pinned offline verification!
         indiv_comm_p = commits_dir / f"{variant}__{job_key}.json"
-        if verified_ledger is not None and not indiv_comm_p.is_file():
+        if not indiv_comm_p.is_file():
             raise ValueError(
-                f"Missing required individual commitment JSON {indiv_comm_p} recorded in authenticated external ledger for {ck}"
+                f"Missing required individual commitment JSON {indiv_comm_p} for {ck}"
             )
-        if indiv_comm_p.is_file():
-            indiv_comm = json.loads(indiv_comm_p.read_text(encoding="utf-8"))
-            if indiv_comm != comm:
-                raise ValueError(f"Individual commitment JSON disagrees with emission_commitments.jsonl for {ck}")
-            if verified_ledger is not None:
-                if _sha256_file(indiv_comm_p) != str(verified_ledger[ck]["commit_file_sha256"]):
-                    raise ValueError(f"Individual commitment JSON SHA-256 disagrees with external ledger for {ck}")
+        indiv_comm = json.loads(indiv_comm_p.read_text(encoding="utf-8"))
+        if not _strict_json_equal(indiv_comm, comm):
+            raise ValueError(f"Individual commitment JSON disagrees with emission_commitments.jsonl for {ck}")
+        if verified_ledger is not None:
+            if _sha256_file(indiv_comm_p) != str(verified_ledger[ck]["commit_file_sha256"]):
+                raise ValueError(f"Individual commitment JSON SHA-256 disagrees with external ledger for {ck}")
 
         if type(rec.get("has_ctx_notes")) is not bool:
             raise ValueError(
@@ -5272,6 +7134,8 @@ def _verify_sealed_run_impl(
                 r9_strict_v3_verified += 1
 
         dec_blk = rec.get("decision") or {}
+        if type(comm.get("abstained")) is not bool or comm["abstained"] is not ab_npz:
+            raise ValueError(f"Abstained mismatch or non-boolean type in commitment for {ck}")
         if type(dec_blk.get("abstained")) is not bool or dec_blk["abstained"] is not ab_npz:
             raise ValueError(f"Abstained mismatch between record and .npz for {ck}")
         if len(pred_npz.cate) != int(comm["n_q"]) or len(pred_npz.mu0) != int(comm["n_q"]):
@@ -5332,6 +7196,9 @@ def _verify_sealed_run_impl(
                 pred_npz=pred_npz,
                 ck=ck,
             )
+            seen_prefix_npz_files.add(
+                str(rec["capture_shift_batch_indep"]["prefix_artifact"]["npz_file"])
+            )
         if rec.get("manifest_sha256") != exp_man:
             raise ValueError(
                 f"Job manifest_sha256 mismatch for {ck}: got {rec.get('manifest_sha256')!r}, expected {exp_man!r}"
@@ -5370,6 +7237,16 @@ def _verify_sealed_run_impl(
         recs_by_key[ck] = rec
         verified_npz_count += 1
         _acct["n_jobs_validated"] = verified_npz_count
+
+    batch_indep_dir_chk = output_dir / "batch_indep_predictions"
+    if batch_indep_dir_chk.is_dir():
+        actual_pref_files = {p.name for p in batch_indep_dir_chk.iterdir()}
+        if actual_pref_files != seen_prefix_npz_files:
+            raise ValueError(
+                f"Capture-shift prefix .npz bijection mismatch: "
+                f"extra_on_disk={sorted(actual_pref_files - seen_prefix_npz_files)[:4]}, "
+                f"missing_on_disk={sorted(seen_prefix_npz_files - actual_pref_files)[:4]}"
+            )
 
     meta_sum_wt = float(run_meta["sum_job_wall_time_sec"])
     if not math.isclose(meta_sum_wt, round(sum_comm_runtimes, 2), rel_tol=1e-6, abs_tol=0.02):
@@ -6182,6 +8059,7 @@ def run_r10_sealed_evaluation(
                             "claim_nonce": claim_handle.run_nonce,
                             "valid_run_nonces": list(claim_handle.known_run_nonces),
                             "expected_ledger_entry": ext_ledger.get(ck_t),
+                            "parent_pid": int(os.getpid()),
                         }
                     )
         for lw in sealed_laws:
@@ -6206,6 +8084,7 @@ def run_r10_sealed_evaluation(
                                 "claim_nonce": claim_handle.run_nonce,
                                 "valid_run_nonces": list(claim_handle.known_run_nonces),
                                 "expected_ledger_entry": ext_ledger.get(ck_t),
+                                "parent_pid": int(os.getpid()),
                             }
                         )
 
@@ -6241,17 +8120,38 @@ def run_r10_sealed_evaluation(
             # AUD10-M1-P1-01: Synchronously adopt & ledger all valid unrecorded prior-nonce checkpoints
             # BEFORE spawning fresh workers so run_nonce ordering in the external ledger stays strictly monotonic!
             sealed_by_id = {lw.law_id: lw for lw in sealed_laws}
+            study_ctrl_cache: dict[tuple[str, int, str], FactualStudy] = {}
             digest_cache: dict[tuple[str, int, str], str] = {}
+
+            def _resolve_sealed_study_obj(lid: str, di: int, ctrl_k: str) -> FactualStudy:
+                key_d = (lid, int(di), ctrl_k)
+                if key_d not in study_ctrl_cache:
+                    st_raw, _ = sealed_by_id[lid].sample_draw(int(di))
+                    study_ctrl_cache[key_d] = apply_paired_numeric_control(
+                        st_raw, law_id=lid, control_kind=ctrl_k, draw_idx=int(di)
+                    )
+                return study_ctrl_cache[key_d]
 
             def _resolve_sealed_study_digest(lid: str, di: int, ctrl_k: str) -> str:
                 key_d = (lid, int(di), ctrl_k)
                 if key_d not in digest_cache:
-                    st_raw, _ = sealed_by_id[lid].sample_draw(int(di))
-                    st_ctrl = apply_paired_numeric_control(
-                        st_raw, law_id=lid, control_kind=ctrl_k, draw_idx=int(di)
-                    )
-                    digest_cache[key_d] = st_ctrl.input_digest()
+                    digest_cache[key_d] = _resolve_sealed_study_obj(lid, di, ctrl_k).input_digest()
                 return digest_cache[key_d]
+
+            def _resolve_sealed_study_identity(
+                lid: str, di: int, ctrl_k: str
+            ) -> tuple[str, str | None, bool, str | None]:
+                st_c = _resolve_sealed_study_obj(lid, di, ctrl_k)
+                lw_c = sealed_by_id[lid]
+                has_pref_c = bool(
+                    bool(getattr(lw_c, "has_unseen_capture_shift", False))
+                    and ctrl_k == "factual"
+                    and st_c.n_q >= 2
+                )
+                if has_pref_c:
+                    st_p = dev_adj._slice_study_query_prefix(st_c, max(1, int(st_c.n_q) // 2))
+                    return str(st_c.study_id), str(st_p.study_id), True, st_p.input_digest()
+                return str(st_c.study_id), None, False, None
 
             tasks_to_submit, adopted_comms, n_adopted, adopted_wall = (
                 _adopt_unrecorded_prior_checkpoints(
@@ -6261,6 +8161,7 @@ def run_r10_sealed_evaluation(
                     predictions_dir=predictions_dir,
                     provenance=prov,
                     study_digest_resolver=_resolve_sealed_study_digest,
+                    study_identity_resolver=_resolve_sealed_study_identity,
                 )
             )
             comm_by_key.update(adopted_comms)
@@ -6273,7 +8174,17 @@ def run_r10_sealed_evaluation(
                     flush=True,
                 )
 
-        with ProcessPoolExecutor(max_workers=int(n_workers), mp_context=ctx) as pool:
+        # AUD10-M1G-P1-01: Verify exclusive publisher quiescence BEFORE creating shared staging
+        # root and launching workers, and configure Linux PR_SET_PDEATHSIG(SIGKILL) on pool workers!
+        with _publisher_quiescence_exclusive_guard(output_dir, remove_lockfile_on_exit=False):
+            _durable_mkdir(output_dir / JOB_PUBLICATION_STAGING_DIRNAME)
+
+        with ProcessPoolExecutor(
+            max_workers=int(n_workers),
+            mp_context=ctx,
+            initializer=_init_sealed_worker_pdeathsig,
+            initargs=(int(os.getpid()),),
+        ) as pool:
             tc_futs = [pool.submit(_worker_run_text_control_job, t) for t in tc_tasks]
             est_futs = [pool.submit(_worker_run_sealed_estimator_job, t) for t in tasks_to_submit]
 
@@ -6320,6 +8231,9 @@ def run_r10_sealed_evaluation(
                 if tc_res is not None:
                     tc_entries.append(tc_res)
 
+        if n_errors == 0:
+            _finalize_archive_cleanliness_before_scoring(output_dir)
+
         tc_entries.sort(key=lambda e: (str(e["law_id"]), int(e["draw_idx"]), str(e["study_id"])))
         tc_payload = {
             "schema_version": FROZEN_TEXT_CONTROLS_SCHEMA_VERSION,
@@ -6343,14 +8257,23 @@ def run_r10_sealed_evaluation(
         ).encode("utf-8")
         cfd = os.open(str(tmp_comm), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         try:
-            view = memoryview(comm_raw)
-            written = 0
-            while written < len(comm_raw):
-                written += os.write(cfd, view[written:])
-            os.fsync(cfd)
-        finally:
-            os.close(cfd)
-        os.replace(tmp_comm, comm_jsonl_path)
+            try:
+                view = memoryview(comm_raw)
+                written = 0
+                while written < len(comm_raw):
+                    written += os.write(cfd, view[written:])
+                os.fsync(cfd)
+            finally:
+                os.close(cfd)
+            os.replace(tmp_comm, comm_jsonl_path)
+        except BaseException:
+            try:
+                if tmp_comm.exists():
+                    os.unlink(tmp_comm)
+                    _fsync_directory(comm_jsonl_path.parent)
+            except OSError:
+                pass
+            raise
         _fsync_directory(comm_jsonl_path.parent)
         comm_file_sha = _sha256_file(comm_jsonl_path)
 
