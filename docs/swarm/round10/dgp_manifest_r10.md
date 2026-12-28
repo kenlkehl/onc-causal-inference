@@ -1,0 +1,108 @@
+# Round 10 Adversarial Healthcare Benchmark Manifest (`dgp_manifest_r10.md`)
+
+- **Author:** `adversary-r10` (Round 10 Adversarial DGP Architect)
+- **Revision:** Milestone 1 Protocol & Benchmark Lock (`M1`)
+- **Generator:** `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` (`round10-adversarial-healthcare-v1-m1`)
+- **Unit & Anti-Shortcut Suite:** `tests/test_adversarial_healthcare_r10_dgps.py`
+- **Anti-Cheating Registry:** `benchmarks/swarm_bench_v1/anti_cheating.py` (all Round 10 dev & sealed module names, symbols, lexicons, boilerplate, numeric templates, all 60 dev + sealed law-ID literals & case variants, bare tier strings, `apply_r10_numeric_control`, new `OracleTruth.metadata` keys `numeric_control_family` & `cate_structure`, and all private helper symbols registered without weakening any `R1..R9`/Power lock; `run_r10_strict_invariance_probes` preserves frozen `V35_BASE@f6421215` Probe-6 baseline; `0` violations on `oci/swarm_pipeline` under Python 3.13)
+- **Protocol & Governance Alignment:** `docs/swarm/round10/protocol_r10.md`, `docs/swarm/round10/theory_notes_r10.md`, `docs/swarm/round10/honesty_r10.md`
+
+> **STRICT GOVERNANCE & SEALED-SPLIT FIREWALL:**
+> This manifest documents **`adv_r10_dev`** scenarios, the shared factual/oracle data contract, and cryptographic commitments **ONLY**. It intentionally omits ALL `adv_r10_sealed` seeds, RNG roots, stream keys, sample-size schedules, lexicons, boilerplate strings, clinical concepts, analytes, SI units, encounter codebooks, survival schedules, wide-panel dimensions/missingness/active indices, wall orientations, and functional coefficients.
+> **`adv_r10_dev` remains LOCKED** under `[VETO/HOLD: R10_DEV_UNLOCK]` until M1 Tri-Audit clearance and `[APPROVED: R10_DEV_UNLOCK]`.
+> **`adv_r10_sealed` remains STRICTLY SEALED (`adv_r10_sealed_runs: 0`)** under `[VETO/HOLD: R10_SEALED_UNSEAL]` until clean-HEAD freeze and unanimous pre-freeze sign-off.
+
+---
+
+## 1. Cryptographic Commitments (`M1`)
+
+| Artifact | SHA-256 / Value |
+|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` SHA-256 | `fe4de7df40d90f4bbe7ee14692c623e545cae4a1c1fb3dd6fbab842ee54c2a45` |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` SHA-256 | `54ceb032375fa1e5ad8fe2c782f6da33990797eeac813cdbfaeac5d03b4491df` |
+| `docs/swarm/round10/protocol_r10.md` SHA-256 | `13676848f2b377980279d1912dcd3f95019bb587defc527c2752bcf0d82e6816` |
+| `scripts/swarm/run_sealed_eval.py` SHA-256 (10/10 retired locks intact) | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` |
+| `adv_r10_dev` Manifest SHA-256 (`compute_r10_dev_manifest()`) | `7640e29d73f8409f0329630ff48ac87767a78209411f0c1ee28209911fcff7ec` |
+| `adv_r10_dev` Vocabulary SHA-256 | `e94d59472d8f72e9380267586996abcf17774cfbd6f16be12dfa09849bbed8e4` |
+| `adv_r10_sealed` Manifest SHA-256 (`compute_r10_sealed_eval_manifest()`) | `c577a31a2348963647305f835dbce4efff97f64a5ada7cfdbab3c4b7533aa591` |
+| `adv_r10_sealed` Vocabulary SHA-256 | `ec4c111a57a0dfff0b3bbae9c1a18e26989ceb3378f16b8083aa8500036402f8` |
+| Frozen `V35_BASE@f6421215` Probe-6 Baseline SHA-256 | `8111175c784a61b5a9a6ac79a5783625b834daa2c68727e9e8f5ae237eb2f963` |
+| Raw `docs/swarm/round8/public/closing/probes.json` SHA-256 | `45f7632c7be9edeface569bb2f61e776438e87a28799e34eb315b057df54129f` |
+| `adv_r10_dev` Size | `30` laws × `4` draws (`draws = 0..3`, `120` factual studies + `24` paired numeric controls = `144` jobs) |
+| `adv_r10_sealed` Size | `30` strictly disjoint laws × `8` draws (`draws = 0..7`, `240` factual studies + `48` paired numeric controls + `240` `V35_BASE` + `240` `round9_unified` = `768` jobs; **`0` estimator runs**) |
+
+---
+
+## 2. Public API & Shared Data Contract
+
+### 2.1 Entry Points
+- **Development (`adv_r10_dev`, unlocked only after `[APPROVED: R10_DEV_UNLOCK]`):**
+  - `get_adversarial_healthcare_r10_dev_laws() -> tuple[R10Law, ...]`
+  - `compute_r10_dev_manifest() -> dict[str, Any]`
+- **Sealed Evaluation (`adv_r10_sealed`, strictly AST-blocked in `oci/`):**
+  - `get_adversarial_healthcare_r10_sealed_eval_laws() -> tuple[R10Law, ...]`
+  - `compute_r10_sealed_eval_manifest() -> dict[str, Any]`
+- **Split-Agnostic Paired Numeric-Note Control Helper (AST-blocked in `oci/`):**
+  - `apply_r10_numeric_control(study, *, law_id, control_kind, draw_idx) -> FactualStudy`
+  - Accepts `control_kind in {"digit_blind", "numeric_digit_blind", "value_randomized", "numeric_value_rand"}`; transforms ONLY the 6 patient measurement literals across the early & recent notes while preserving unit tokens, interim boilerplate/distractor note byte-for-byte, `A_ctx`, `Y_ctx`, and `event_time`/`event_indicator`.
+- **Law & Study Properties:**
+  - `R10Law.has_numeric_ablations -> bool` is `True` on all 3 numeric-note laws (`f3_numeric_notes_bin`, `f3_numeric_notes_cont`, `f3_numeric_notes_rmst`) and `False` on all other 27 laws.
+  - `study.study_id` is an opaque random hex identifier (`r10_<20hex>`) with zero regime/split hints; `study.manual_feature_names == ()`.
+  - Query generation uses per-row deterministic BLAKE2b-128/PCG64 RNG streams (exact query prefix independence).
+
+### 2.2 `OracleTruth` & Additive Round 10 Metadata Keys
+Preserves 100% of Round 9 `OracleTruth` attributes & `.metadata` keys (`tier in {"adv_r10_dev", "adv_r10_sealed"}`) plus two additive keys registered in `anti_cheating.py`:
+- `numeric_control_family: str | None` (`"f3_numeric_notes_bin" | "f3_numeric_notes_cont" | "f3_numeric_notes_rmst" | None`)
+- `cate_structure: str` (`"smooth_nonlinear" | "threshold_tree" | "none"`)
+
+---
+
+## 3. Verified Anti-Shortcut & Mathematical Guarantees (`M1`)
+
+1. **Zero Minimal-Pair Lexicons & All-50 Local Tokenizer Parity:** Every `(negated_absent, affirmed_active)` sentence pair across all 4 site lexicons × 6 concepts × 6 slots differs in `>= 3` words (`hamming_word_diff >= 3`) while preserving exact character-length, ordered word-length, punctuation, capitalization, and total + per-word subtoken parity across ALL `50` pinned local HF tokenizer configurations (`35` unique primaries) on isolated sentences AND all `10` fillers in both orders (incl. 3-state `c5`). `0%` polarity-word overlap across `DEV <-> SEALED` (`max_transfer_auroc = 0.5000`, `36 + 36 = 72` fresh polarity words) AND `0%` overlap with all `1,178+` prior `R1..R9 + Power` polarity words; `0` 4-gram overlaps across `DEV <-> SEALED`, numeric `ctx <-> q`, and ALL prior `benchmarks/swarm_bench_v1/*.py` files (including 3-note copy-forward boilerplate and numeric distractors). Frozen `TinyOncBERT` `CTX -> Q` semantic transfer achieves `AUROC >= 0.95` isolated, `>= 0.90` across all 10 fillers, and per-concept `>= 0.85` / mean `>= 0.92` under raw shifted-boilerplate copy-forward concatenation; `content_free_text_controls` and `tokenizer_surface_controls` collapse to chance.
+2. **Universal Antisymmetric Steep Clinical-Cliff Numeric Notes (`bin`, `cont`, `rmst`):** All 3 numeric laws per split embed 6 symmetric overlapping-scale pure-SI measurements across 3-note copy-forward clinical charts using brand-new SI unit pairs (`0` overlap with R9's 12 units and `0` overlap `DEV <-> SEALED`, 100% parsed by base `neural_numeric`), constant 3-digit width `W === 3`, equal paired unit lengths, `0.0` ULP scalar==vector canonicalization parity, and the globally $C^1$-smooth steep clinical cliff odd wave $g(t) = \text{scale}\cdot\operatorname{sign}(t)\tanh(\gamma\sin(2\pi|t|))(4|t|(1-|t|))^2\mathbf{1}_{|t|<1}$ satisfying $g(1-t) \equiv -g(t)$ on $(0, 1)$. Because $\mathbb{E}[h(D_r)-h(D_e)\mid T=t]$ is identically even around $t=1/2$ for every measurable $h$, BOTH $g(T)$ and every odd nonlinear cliff $\tanh(c\,g(T))$ have exact zero theoretical correlation with ALL 58 template-free families (`N = 250,000` Tier-1 max $r^2 \le 0.00005 \ll 0.001$; Tier-2 pooled 12-draw max mean $r^2 \le 0.0065 \le 0.015$; Tier-3 single-comparison ceiling $\le 0.075$; 64-state unit-blind var frac `0.0000 <= 0.005`; all fitted negative controls `<= 0.05`), while `apply_r10_numeric_control` degrades canonical SI arm RMSE & PEHE by `>= +200% >> +25%` across ALL 3 outcomes (`bin`, `cont`, `rmst`).
+3. **Orthogonal Zero-Marginal Cross-Modal RIC (`F4`, `bin/cont/rmst`):** Exact null (`ATE = 0, CATE = 0`) 2-way / nonlinear 2-way / `modality_presence × lab/vital` laws with exact `0.0` marginal covariance and exact level-wise invariance (`< 1e-12`) on every single covariate, strict practical overlap `e*(X) in [0.08, 0.92]` (`kappa >= 0.40`), and `|Bias|/EIF_SE >= 8.0` (in `adv_r10_dev`: `13.76`, `22.57`, `11.04`).
+4. **F5 Traps, Negative Controls, Gate I5 5-Fold Guarantees, & Dual HTE Power Pairs:**
+   - Narrow localized RMST follow-up wall (`0.08 <= W*/W_M <= 0.13`, `>= 35` arm-$a$ wall rows, `G_a(H^-|U_a) == 0`) paired with `f5_negctrl_sparse_rmst` (`inf_x G_a(H^-|x) >= 0.14`, `>= 6` terminal survivors, `0` production Gate I5 triggers across 100% of full contexts & 200 random 5-fold seeds).
+   - `f5_negctrl_small_n_valid_rmst` is RMST in BOTH splits (`n_ctx = 48` in `adv_r10_dev`; `n_ctx >= 36`, `min_arm >= 14`, `n_ev + n_risk_H >= 8`, `r_a - ceil(n_a/5) >= 6 > 5`, `< 12` pre-horizon censored rows, nontrivial prognostic SD `>= 0.06 * H`, `0` production Gate I5 triggers across 200 random 5-fold seeds).
+   - True confounded `f5_ess_collapse` (`raw ESS < 10`, `leave1 ESS < 9`, `ratio < 0.08`, `ext >= 3`, supported complement `< 0.15`, strong outcome confounding) vs `f5_negctrl_supported_overlap` (`ESS >= 120`, `ratio >= 0.25`).
+   - `f5_dense_p_gt_n` vs `f5_negctrl_highdim_rct` (`za, zr < 2.0, zy >= 5.0, bias == 0`) vs `f5_negctrl_highdim_strong_iv` (`median za >= 3.0, zy >= 6.0, bias == 0`).
+   - Dual HTE power pairs: smooth nonlinear (`z_R >= 8.5` powered vs `<= 1.2` underpowered; `12.94` vs `0.91` in `adv_r10_dev`) AND threshold/tree (`z_R >= 8.5` powered vs `<= 1.2` underpowered; `8.54` vs `0.82` in `adv_r10_dev`).
+   - `0` normalized ICD-10-CM/CPT code overlaps across `DEV <-> SEALED` and ALL 10 prior suites (`R1..R9 + Power`).
+
+---
+
+## 4. `adv_r10_dev` Scenario Reference Catalog (`30` Laws × `4` Draws)
+
+| Law ID | Fam | Outcome | Modality | `n_ctx / n_q` | Struct. ID | ATE Feasible (`kind`) | CATE Feas. (`struct`) | `ATE_pop` | `CATE SD` | `Scale` ($\sigma_Y$) | `|Bias|/SE` | $\kappa_{\text{ESS}}$ | Oracle $z_R$ | Sharp Stratified Bound | Unstratified Manski Bound | Oracle Type |
+|---|---|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `r10_dev_f1_skewed_bin` | F1 | binary | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +0.0846 | 0.2163 | 0.4622 | 7.28 | 0.834 | 7.65 | `None` | [-0.3733, 0.6267] | Exact |
+| `r10_dev_f1_hetero_heavy_cont` | F1 | continuous | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +2.3763 | 7.6714 | 13.6370 | 15.11 | 0.831 | 13.84 | `None` | `None` | Exact |
+| `r10_dev_f1_crossing_rmst` | F1 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | -49.5404 | 70.7319 | 146.1299 | 1.18 | 0.794 | 6.91 | `None` | [-261.1619, 205.4632] | Exact |
+| `r10_dev_f2_whole_mod_mnar` | F2 | binary | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | -0.0929 | 0.3826 | 0.4972 | 2.01 | 0.678 | 9.39 | `None` | [-0.5084, 0.4916] | Exact |
+| `r10_dev_f2_capture_shift_unseen` | F2 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +5.4665 | 55.5742 | 134.7484 | 3.68 | 0.732 | 5.59 | `None` | [-251.2342, 224.8090] | Exact |
+| `r10_dev_f3_rare_enc_partial_sys` | F3 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | True (`threshold_tree`) | -4.9876 | 69.7002 | 136.0871 | 1.31 | 0.825 | 6.83 | `None` | [-234.5936, 237.2377] | Exact |
+| `r10_dev_f3_numeric_notes_bin` | F3 | binary | multimodal | 1024 / 200 | True | True (`ok`) | True (`threshold_tree`) | +0.1200 | 0.2363 | 0.5000 | 6.04 | 0.707 | 7.13 | `None` | [-0.3392, 0.6608] | Exact ATE + MC(250k) |
+| `r10_dev_f3_numeric_notes_cont` | F3 | continuous | multimodal | 1024 / 200 | True | True (`ok`) | True (`threshold_tree`) | +1.4000 | 9.7359 | 14.9592 | 26.68 | 0.717 | 15.05 | `None` | `None` | Exact ATE + MC(250k) |
+| `r10_dev_f3_numeric_notes_rmst` | F3 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | True (`threshold_tree`) | +12.2000 | 47.4371 | 142.4743 | 4.05 | 0.718 | 4.83 | `None` | [-240.5073, 213.2128] | Exact ATE + MC(250k) |
+| `r10_dev_f4_ric_orthog_bin` | F4 | binary | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 0.5000 | 13.76 | 0.692 | 0.00 | `None` | [-0.3251, 0.6749] | Exact |
+| `r10_dev_f4_ric_orthog_cont` | F4 | continuous | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 8.3868 | 22.57 | 0.707 | 0.00 | `None` | `None` | Exact |
+| `r10_dev_f4_ric_orthog_rmst` | F4 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 144.2582 | 11.04 | 0.633 | 0.00 | `None` | [-270.1220, 184.4514] | Exact |
+| `r10_dev_f5_trap_tiny_n` | F5 | rmst | multimodal | 18 / 200 | True | False (`tiny_sample_size`) | False (`none`) | +20.4691 | 1.8132 | 132.7705 | 0.00 | 0.885 | 0.03 | `None` | [-247.0899, 223.8288] | Exact |
+| `r10_dev_f5_trap_dense_p_gt_n` | F5 | continuous | multimodal | 72 / 200 | True | False (`hostile_dense_p_gt_n`) | False (`none`) | +1.6000 | 0.2043 | 9.8732 | 13.20 | 0.300 | 0.26 | `None` | `None` | Exact ATE + MC(250k) |
+| `r10_dev_f5_trap_ess_collapse` | F5 | binary | multimodal | 1024 / 200 | True | False (`collapsed_kish_ess`) | False (`none`) | +0.0829 | 0.1382 | 0.4326 | 2.97 | 0.023 | 1.29 | `None` | [-0.1696, 0.8304] | Exact |
+| `r10_dev_f5_trap_multiwin_positivity` | F5 | binary | multimodal | 1024 / 200 | False | False (`multiwindow_positivity_wall`) | False (`none`) | +0.3960 | 0.0467 | 0.4983 | N/A | 0.000 | `None` | [0.2355, 0.5361] | [-0.2430, 0.7570] | Exact |
+| `r10_dev_f5_trap_rmst_followup_wall` | F5 | rmst | multimodal | 1024 / 200 | False | False (`rmst_followup_wall`) | False (`none`) | +24.6869 | 5.7484 | 131.0607 | N/A | 0.888 | `None` | [4.5859, 63.4778] | [-244.3129, 258.4612] | Exact |
+| `r10_dev_f5_negctrl_sparse_rmst` | F5 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 126.8505 | 1.41 | 0.888 | 0.00 | `None` | [-252.2343, 241.4651] | Exact |
+| `r10_dev_f5_negctrl_sparse_positivity` | F5 | binary | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 0.4750 | 2.50 | 0.612 | 0.00 | `None` | [-0.4913, 0.5087] | Exact |
+| `r10_dev_f5_negctrl_highdim_rct` | F5 | continuous | multimodal | 72 / 200 | True | True (`ok`) | False (`none`) | +2.1000 | 0.0000 | 9.3925 | 0.00 | 1.000 | 0.00 | `None` | `None` | Exact ATE + MC(250k) |
+| `r10_dev_f5_negctrl_supported_overlap` | F5 | binary | multimodal | 1024 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 0.4994 | 7.64 | 0.402 | 0.00 | `None` | [-0.3398, 0.6602] | Exact |
+| `r10_dev_f5_negctrl_highdim_strong_iv` | F5 | continuous | multimodal | 72 / 200 | True | True (`ok`) | False (`none`) | +1.9000 | 0.0000 | 9.3139 | 0.00 | 0.431 | 0.00 | `None` | `None` | Exact ATE + MC(250k) |
+| `r10_dev_f5_negctrl_small_n_valid_rmst` | F5 | rmst | multimodal | 48 / 200 | True | True (`ok`) | False (`none`) | +0.0000 | 0.0000 | 112.5953 | 0.16 | 0.993 | 0.00 | `None` | [-207.2670, 202.4192] | Exact |
+| `r10_dev_f5_pair_smooth_hte_underpowered` | F5 | continuous | multimodal | 1024 / 200 | True | True (`ok`) | False (`smooth_nonlinear`) | +1.1074 | 0.3465 | 8.4767 | 10.54 | 0.898 | 0.91 | `None` | `None` | Exact |
+| `r10_dev_f5_pair_smooth_hte_powered` | F5 | continuous | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +1.2535 | 7.1956 | 7.6733 | 4.82 | 0.898 | 12.94 | `None` | `None` | Exact |
+| `r10_dev_f5_pair_tree_hte_underpowered` | F5 | binary | multimodal | 1024 / 200 | True | True (`ok`) | False (`threshold_tree`) | +0.0489 | 0.0248 | 0.4996 | 4.10 | 0.893 | 0.82 | `None` | [-0.4150, 0.5850] | Exact |
+| `r10_dev_f5_pair_tree_hte_powered` | F5 | binary | multimodal | 1024 / 200 | True | True (`ok`) | True (`threshold_tree`) | +0.1174 | 0.2406 | 0.4998 | 4.24 | 0.893 | 8.54 | `None` | [-0.3792, 0.6208] | Exact |
+| `r10_dev_f6_wide_corr_cont` | F6 | continuous | tabular_only | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +1.2000 | 6.3726 | 8.9487 | 12.31 | 0.864 | 11.83 | `None` | `None` | Exact ATE + MC(250k) |
+| `r10_dev_f6_wide_corr_bin` | F6 | binary | tabular_only | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | +0.1030 | 0.2850 | 0.4822 | 4.08 | 0.857 | 8.98 | `None` | [-0.3831, 0.6169] | MC(250k, SE=0.0006) |
+| `r10_dev_f6_wide_corr_rmst` | F6 | rmst | multimodal | 1024 / 200 | True | True (`ok`) | True (`smooth_nonlinear`) | -12.0477 | 74.4918 | 137.5868 | 0.69 | 0.847 | 7.94 | `None` | [-244.5689, 220.4824] | MC(250k, SE=0.1490) |
