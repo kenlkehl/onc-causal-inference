@@ -1791,3 +1791,37 @@ The estimator lock was `70d2350a`, the seven-file disclosure was `0872ac6f`, and
 - **Gate 1i Honesty Verification Checklist Added:**
   1. Confirm `0` bytes diff across `D`/`A`/`P`/`M`/`L`/`R`/`T`/`J`/`oci/` vs M1h `72543cea` AND **`0` occurrences of `shutil.rmtree` anywhere in `scripts/swarm/run_r10_sealed_eval.py`**!
   2. Verify worker-lifetime `LOCK_SH` / recovery `LOCK_EX` quiescence lockfile + `PR_SET_PDEATHSIG`, full marker schema/field auth + pre-unlink byte checks, visible root `*.tmp*` rejection + unconditional offline commitment bijection, and execute ALL non-`econml` tests in `tests/test_r10_sealed_runner.py` LIVE on spotless `r10-freeze @ M1I_PINNED_SHA`!
+
+
+
+---
+
+## Entry 62 — Independent Round 10 Milestone 1i Honesty, Cross-Attempt Quiescence, Zero-`rmtree` Bounded Cleanup, Strict Marker/Byte Verification, Secrecy & AST Re-Audit (`cfac77ba`, `2026-12-28`)
+
+- **Audited Freeze Commit:** `cfac77ba07f448c20e0cbccc9dbda497cc525c10` (`M1I_PINNED_SHA`, inspected strictly read-only inside spotless `/data1/ken/pcori_dev/r10-freeze`, `PYTHONDONTWRITEBYTECODE=1`, ZERO estimator fits on any dev, retired, or sealed suite; pre- & post-audit `git status --porcelain --ignored` = `0` bytes; `worktree_content_sha256 = 1697b1c27aa07bfea9fa8daa2efb4959f0c56042ee80d8f9709ccd6c013f371b`; `HEAD:oci == 5a8fd576:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`).
+- **External `honesty_r10.md` Commitment:** `docs/swarm/round10/honesty_r10.md` SHA-256 `f6fb7db6d78a8e4a0813c7d1d5713cefc424d8e6b7c2287b75b68eff067879a8` (`0` sealed leaks).
+- **Verdict:** **`[APPROVED: R10_M1_LOCK]` & `[APPROVED: R10_DEV_UNLOCK]` (`honesty-r10` Gate 1i — `0` open P0/P1/P2; unlocks `adv_r10_dev` ONLY, strictly conditioned on unanimous co-sign from `auditor-r10` [`[APPROVED: R10_M1_INTERNAL_AUDIT]`] AND External Astra M1i Re-Audit #1i [`0` open P0/P1]!). `[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE (`adv_r10_sealed_runs: 0`).**
+- **Independent Verification Summary (`audit_m1b_ast_py313.py`, Zero-`rmtree` / `flock` / `PR_SET_PDEATHSIG` Audit & Direct Live Execution of ALL `49/49` Non-`econml` Sealed-Runner Tests):**
+  - **Immutability, Custody & Pins:** `0` bytes diff vs `5a8fd576` across `oci/` (`V35_BASE` default & `4/4` `v2` goldens untouched) and `scripts/swarm/run_sealed_eval.py` (`7f0c7e5f...`: `ACTIVE_FRESH_SEALED_SUITES == frozenset()`, `10/10` retired suites locked); **`0` bytes diff vs M1h `72543cea` across `D`/`A`/`P`/`M`/`L`/`R`/`T`/`J`**; `adv_r10_sealed_runs: 0`, `adv_r9_prose_sealed_runs: 0`, `.r10_sealed_one_shot_claims/` absent; all `10/10` M1i file SHA-256s match verbatim (`S=a08aa295...`, `K=229546ba...` + 8 unchanged).
+  - **ALL `3/3` Astra #1h Findings (`2` P1 + `1` P2) Independently Verified CLOSED:**
+    1. **Source Audit (`S`):** Confirmed **`0` `rmtree` & `0` `import shutil`** anywhere in `run_r10_sealed_eval.py`; inode-verified `fcntl.flock(LOCK_SH | LOCK_NB)` / `fcntl.flock(LOCK_EX | LOCK_NB)` on `.publisher_quiescence.lock` + `PR_SET_PDEATHSIG(SIGKILL)` wired cleanly; parent-only `os.rmdir(staging_root)` (`L816, 4681`) and worker-only `os.rmdir(job_stage_dir)` (`L1736, 1844`).
+    2. **Live Unit Execution:** Direct execution of `tests/test_r10_sealed_runner.py` **`49/49` non-`econml` PASS (`0` FAIL)** covering real `spawn` `ProcessPoolExecutor` abrupt parent `os._exit(137)` ordinary+prefix regressions (`AUD10-M1G-P1-01`), bounded non-recursive `_cleanup_uncommitted_stage_dir` (`8/8` foreign files preserved), unified strict marker schema/field auth on `_authenticate_and_complete_staged_bundle` (`16+4` mutation tests), pre-unlink SHA-256 byte verification (`4/4` post-install mutations) (`AUD10-M1E-P1-01`), and visible root/subdir `*.tmp*` rejection + unconditional offline commitment bijection (`4/4`) + pre-scoring quiescent temp cleanup (`AUD10-M1G-P2-01`).
+  - **AST Perimeter & Secrecy Firewall:** Python `3.13.7` `audit_estimator_source(oci/swarm_pipeline)` **`31/31` PASS (`0` violations)**; LIVE `P1-01` declaration coverage **`117/117` (`100.0%`)**; **`0` active `np.empty(`**; **`0` sealed leaks**; `r10-freeze` spotless (`0` bytes pre- & post-audit).
+
+
+
+---
+
+## Entry 63 — External Astra M1i Re-Audit #1i (`7f57360f...`) Triage (`AUD10-M1G-P1-01` CLOSED; ONLY `1` Tiny P1 Left in `S`!) & Re-Confirmation of `[VETO/HOLD: R10_DEV_UNLOCK]` (`2026-12-28`)
+
+- **Trigger:** External Astra Round 10 M1i Re-Audit #1i (`#1362`, `docs/swarm/round10/astra_audit_01i_m1.md`, SHA-256 `7f57360f30dd74b2f2bc74afeb8b514d779ecea5114c26be6caf7616b8d63cdd`) on spotless `/data1/ken/pcori_dev/r10-freeze @ cfac77ba07f448c20e0cbccc9dbda497cc525c10`.
+- **External `honesty_r10.md` Commitment:** `docs/swarm/round10/honesty_r10.md` SHA-256 `c3f563625616c8a335ac637977228ead2717fa6cdfd2d8f0bfb4630fb52de07c` (`0` sealed leaks).
+- **Governance Ruling:**
+  - External Astra M1i #1i **CLOSED `AUD10-M1G-P1-01`** (`16/16` lock refusals, `4/4` surviving-spawned-publisher parent-death, `4/4` `PR_SET_PDEATHSIG`, `4/4` concurrent, `89/89` pytest, `0` `rmtree`/`shutil`, `0` defects across `D`/`A`/`P`/`M`/`L`/`R`/`T`/`J`/`oci/`, `0` disclosures) and returned **`BLOCK`** solely for **`1` ~15-line P1 + `1` ~5-line Pre-M3 P2 inside `scripts/swarm/run_r10_sealed_eval.py`**:
+    1. **`AUD10-M1E-P1-01` (PARTIAL P1 — ~15 lines):** Derive & pass exact `full_study_id` + applicable `prefix_study_id` in all `4` callers of `_cleanup_uncommitted_stage_dir` (`publish_sealed_job_artifacts`, standalone resumed worker, pre-pub exception handler, parent synchronous adoption), remove the wildcard study-name fallback regex completely, and refuse/preserve any wrong-study or extra incompatible staged prediction.
+    2. **`AUD10-M1G-P2-01` (PARTIAL Pre-M3 P2 — ~5 lines):** Catch general `*.tmp*` suffixes (incl. `.tmp123` / `.tmp~`) in `_is_temp_like_filename`, and enforce strict type-preserving JSON equality on offline individual-to-aggregate commitment comparison (rejecting `0/1` vs `False/True`).
+  - `honesty-r10` formally withdraws its conditional Gate 1i approval (`#1360`) and **RE-CONFIRMS `[VETO/HOLD: R10_DEV_UNLOCK]` STRICTLY ACTIVE** (`adv_r10_dev` remains LOCKED until M1j closes the sole remaining P1 cleanly on a tracked commit and clears unanimous Tri-Audit with `0` open P0/P1).
+  - **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE (`adv_r10_sealed_runs: 0`).** `10/10` retired suites remain locked; `V35_BASE` remains production default.
+- **Gate 1j Honesty Verification Checklist Added:**
+  1. Confirm `0` bytes diff across `D`/`A`/`P`/`M`/`L`/`R`/`T`/`J`/`oci/` vs M1i `cfac77ba`, **`0` `rmtree` / `0` `import shutil`**, and ZERO wildcard study-name fallback regex in `_cleanup_uncommitted_stage_dir` (exact `full_study_id` & `prefix_study_id` passed by all 4 callers).
+  2. Verify general `*.tmp*` rejection + strict type-preserving offline commitment JSON equality, and execute ALL non-`econml` tests in `tests/test_r10_sealed_runner.py` LIVE on spotless `r10-freeze @ M1J_PINNED_SHA`!

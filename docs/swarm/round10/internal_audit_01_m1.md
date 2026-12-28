@@ -468,6 +468,54 @@ Exhaustive grep/AST audit of ALL **`15/15`** filesystem deletion calls (`os.unli
 | **`AUD10-M1G-P2-02`** | Verified `_worker_run_sealed_estimator_job` (`L3102-3121`) reports explicit `operational_error_persisted: bool`, sets `operational_error_path: str | None` to `None` when persistence fails, and populates `operational_error_persist_error` while retaining the original primary exception & committed publication recovery. Verified live on both ordinary and prefix secondary `OSError` injections in `-k "astra_m1h"`. | **CLOSED** |
 | **Doc Alignment** | Verified `docs/swarm/round10/honesty_r10.md:227` explicitly reconciles the historical cleanup-order note with payload-first, marker-last code (`honesty_guard_log.md:1715`). | **CLOSED** |
 
+---
+
+## 13. M1i Re-Audit (`r10-freeze @ cfac77ba07f448c20e0cbccc9dbda497cc525c10`, 2026-12-28)
+
+- **Audited M1i Freeze Candidate Commit (`M1I_PINNED_SHA`):** `cfac77ba07f448c20e0cbccc9dbda497cc525c10` (strict descendant of `72543cea` / `414c2ad0` / `bc77a5a9` / `c1443960` / `4644f765` / `f145e5bb` / `9c331f9a`, anchored on `R9_FINAL_SHA = 5a8fd5769d97db9aac069d4461b56c88ae3bd84b`)
+- **Worktree Provenance (`r10-freeze`):** `git_dirty = False`, `worktree_content_sha256 = 1697b1c27aa07bfea9fa8daa2efb4959f0c56042ee80d8f9709ccd6c013f371b`, `git status --porcelain --ignored` = `0` bytes pre- and post-audit (`PYTHONDONTWRITEBYTECODE=1`, pytest `-p no:cacheprovider`)
+- **`oci/`, DGP, Protocol, Adjudicator Immutability & Sealed Lock:** `git diff 5a8fd576..cfac77ba -- oci` = `0` bytes (`git rev-parse 5a8fd576:oci == git rev-parse cfac77ba:oci == 125cdf52db6e5d6faefcc1c0c2c42f04ccf58387`); `0` bytes diff vs M1h `72543cea` across ALL `8/8` unchanged core files (`D`, `A`, `P`, `M`, `L`, `R`, `T`, `J`); `31/31` `oci/swarm_pipeline/*.py` AST `0` violations; `10/10` retired sealed suites locked (`7f0c7e5f...`); `.r10_sealed_one_shot_claims/` absent; **`adv_r10_sealed_runs: 0`**, **`0` estimator fits**, **`0` sealed disclosures**
+- **M1i Re-Audit Verdict:** **`[APPROVED: R10_M1_INTERNAL_AUDIT]`** — **`0` P0, `0` P1, `0` P2**
+  - **External Astra Audit #1h Findings (`astra_audit_01h_m1.md`):** **ALL `2/2` P1s CLOSED** (`AUD10-M1G-P1-01` cross-attempt inode-verified `LOCK_SH`/`LOCK_EX` publisher quiescence + Linux `PR_SET_PDEATHSIG(SIGKILL)` + real `spawn` parent-death ordinary & prefix regressions; `AUD10-M1E-P1-01` `0` `shutil.rmtree` / `import shutil` removed, unified strict `publication_bundle.json` schema/field validation on `_authenticate_and_complete_staged_bundle`, and post-install byte verification immediately prior to every unlink) and **`1/1` Pre-M3 P2 CLOSED** (`AUD10-M1G-P2-01` visible `*.tmp*` & leftover `.publisher_quiescence.lock` rejection, unconditional offline `commitments/` bijection, quiescent abandoned-temp cleanup in pre-scoring finalizer, and receipt docstring alignment to `one_shot_execution_claim.json`).
+  - **Unlock Scope:** Cleared for **`[APPROVED: R10_M1_LOCK]`** & **`[APPROVED: R10_DEV_UNLOCK]`** upon concurrence from `honesty-r10` & External Astra M1i Re-Audit #1i alongside `theorist-r10` (`#1336`). **`[VETO/HOLD: R10_SEALED_UNSEAL]` REMAINS STRICTLY ACTIVE** until M3 clean-HEAD freeze and unanimous pre-freeze Tri-Audit sign-off!
+
+### 13.1 Programmatically Verified M1i 64-Hex SHA-256 Registry (`r10-freeze @ cfac77ba`)
+
+| Artifact / Commitment | Verified 64-Hex SHA-256 | Status |
+|---|---|---|
+| `benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py` | `5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32` | Bit-identical to M1h `72543cea`; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin (`0` bytes diff) |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` | `522df36130d4936d43d2c9b335f27397149305fdf92e7eb6f0f7db884efa1fef` | Bit-identical to M1h `72543cea`; `31/31` `oci/swarm_pipeline` AST `0` violations |
+| `docs/swarm/round10/protocol_r10.md` | `42ff8f5bc3038b306e980e1bfb34a28ffa1f831cd1eacc9b66e48e26e39e0fbc` | Bit-identical to M1h `72543cea` (`0` bytes diff) |
+| `docs/swarm/round10/dgp_manifest_r10.md` | `3cde5be3a806e25c6fcdd970adb9efc1710be8bd018266d8acc300cd0ed93649` | Bit-identical to M1h `72543cea`; all pins synced (`0` sealed leaks) |
+| `scripts/swarm/run_r10_dev_sweep.py` | `58f234c713d668a997708959c330b60fd76f31db5f085a23508ab59f5eac224c` | Bit-identical to M1h `72543cea`; `PENDING_M3_FREEZE_COMMIT` active (`0` bytes diff) |
+| `scripts/swarm/run_r10_sealed_eval.py` | `a08aa2959a9c4b3227f5de4e03ffe9399f853ab77e169f41f768eeda59e67880` | Updated for `AUD10-M1G-P1-01`, `AUD10-M1E-P1-01`, `AUD10-M1G-P2-01`; **`0` `rmtree`**, **`0` `shutil`**, **`0` stale claim docstrings**; pins `5f430c3e...`, `8d3e77eb...`, `125cdf52...`, `PENDING_M3_FREEZE_COMMIT` |
+| `scripts/swarm/run_sealed_eval.py` | `7f0c7e5f11ab702b2a4746d4bce5c92f812228f63346c1a2ff54963d36506aa2` | Bit-exact unchanged vs `5a8fd576` (`10/10` retired locks intact) |
+| `tests/test_adversarial_healthcare_r10_dgps.py` | `a0a7660c8f461b365dd9df3f2e1cf4965de3a67f7eb3206e7d1437f1c3f5d69b` | Bit-identical to M1h `72543cea` (`0` bytes diff) |
+| `tests/test_r10_adjudicator.py` | `df3b7109d2f6456554437c2be30f536c2b26fb299c7536499e495fe55454c3b9` | Bit-identical to M1h `72543cea` (`39/39` PASS) |
+| `tests/test_r10_sealed_runner.py` | `229546bad5fd269cc614d04e492c13fb04e2d78cd6b4a2fa000fc5450e6352b9` | Isolated `-k "astra_m1i"`: **`1/1` PASS** (`141.19s`); full runner + adjudicator: **`88/89` PASS** (`580.88s`) via sandbox venv `/tmp/r10_auditor_venv` (sole failure = `test_repo_wide_cleanliness_catches_root_untracked`, `ModuleNotFoundError: No module named 'econml'` sandbox-only env qualification) |
+| Live `compute_r10_dev_manifest()["manifest_sha256"]` | `8a8b10b52434c3d460294efee5a3908e98bca6c236327511953f70f9c755d6fd` | Bit-identical to M1c–M1h; matches `dgp_manifest_r10.md` |
+| Live `compute_r10_sealed_eval_manifest()["manifest_sha256"]` | `8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93` | Bit-identical to M1c–M1h; matches `dgp_manifest_r10.md` & `run_r10_sealed_eval.py` pin |
+| Live `worktree_content_sha256` (`cfac77ba\|clean\|none`) | `1697b1c27aa07bfea9fa8daa2efb4959f0c56042ee80d8f9709ccd6c013f371b` | Clean spotless freeze worktree verified |
+
+### 13.2 Complete M1i Closure Matrix, Exhaustive Deletion Audit & Independent Hostile Probes (`3/3` Astra #1h Findings)
+
+Exhaustive programmatic scan of ALL **`14/14`** filesystem deletion calls in `scripts/swarm/run_r10_sealed_eval.py`:
+- **`shutil.rmtree`:** **`0` hits** (`import shutil` completely removed!).
+- **`os.unlink` (`10` sites):** `5` own-temp exception cleanups (`L341`, `L391`, `L447`, `L1463`, `L7640`), `1` lock-held `.publisher_quiescence.lock` removal at quiescent exit (`L587`), `1` parent-owned quiescent `_cleanup_abandoned_install_temp_files` (`L634`), `2` post-install byte-verified ordered cleanup steps (`L1718` payloads first, `L1734` `publication_bundle.json` last), and `1` bounded uncommitted staging cleanup (`L1842`, strictly recognized Phase-1 regular files only).
+- **`os.rmdir` (`4` sites):** `1` worker per-job empty `job_stage_dir` (`L1736`), `1` bounded uncommitted empty `job_stage_dir` (`L1844`), and `2` parent-owned quiescent empty `staging_root` retirements (`L816`, `L4681`).
+
+Independent live hostile probe suite (`14/14` PASS against `/data1/ken/pcori_dev/r10-freeze @ cfac77ba`) verified:
+- Clean archive with `one_shot_execution_claim.json` + `operational_errors/*.error.json` passes; visible `stray.tmp`, `run_meta.json.tmp.1.2`, `.publisher_quiescence.lock`, and `*.tmp*` inside `predictions/`, `commitments/`, `operational_errors/` ALL raise `ValueError` (`7/7` PASS).
+- `_cleanup_uncommitted_stage_dir` refuses & preserves foreign file, nested subdirectory, symlink, AND `publication_bundle.json` while keeping sibling files intact, and cleanly removes recognized Phase-1 files (`5/5` PASS).
+- Separate child process holding `_publisher_shared_guard` (`LOCK_SH`) causes parent `_publisher_quiescence_exclusive_guard` (`LOCK_EX | LOCK_NB`) to fail closed immediately with `SealedExecutionError`; after child release, parent acquires `LOCK_EX` and cleanly unlinks `.publisher_quiescence.lock` (`2/2` PASS).
+
+| Finding ID | Independent M1i Verification (`cfac77ba`) | Status |
+|---|---|---|
+| **`AUD10-M1G-P1-01`** | Verified inode-verified `_publisher_shared_guard` (`LOCK_SH | LOCK_NB` on `.publisher_quiescence.lock`) wrapping both `_worker_run_sealed_estimator_job` and `publish_sealed_job_artifacts`, Linux `PR_SET_PDEATHSIG(SIGKILL)` via `ProcessPoolExecutor(initializer=_init_sealed_worker_pdeathsig)` + worker `parent_pid`, and re-entrant `_publisher_quiescence_exclusive_guard` (`LOCK_EX | LOCK_NB` -> `SealedExecutionError`) guarding `_acquire_one_shot_execution_claim(resume=True)`, `_adopt_unrecorded_prior_checkpoints`, `_cleanup_abandoned_install_temp_files`, pre-pool staging creation, and `_finalize_archive_cleanliness_before_scoring` (unlinking `.publisher_quiescence.lock` while holding `LOCK_EX`). Independently live-probed (`2/2` PASS) + real `spawn` parent-death (`os._exit(137)`) ordinary & prefix regressions in `-k "astra_m1i"` (**`1/1` PASS**, `141.19s`). | **CLOSED** |
+| **`AUD10-M1E-P1-01`** | Confirmed `0` `rmtree` / `0` `shutil` in `S`: all 4 uncommitted pre-pub cleanup sites route through read-only bounded `_cleanup_uncommitted_stage_dir` (refusing & preserving foreign files/subdirs/symlinks/`publication_bundle.json`; `5/5` independent hostile probes + `8/8` pytest PASS); `_authenticate_and_complete_staged_bundle` unified onto `_validate_remnant_stage_dir` / `_validate_publication_bundle_doc` enforcing exact key set, `manifest_sha256`, `study_id`, `runtime_sec`, provenance, claim, and hashes BEFORE install/cleanup (`16/16 + 4/4` PASS); `_install_committed_publication_bundle` & `_ordered_cleanup_committed_stage_dir` verify payload & marker SHA-256 bytes immediately prior to every unlink (`4/4` post-install mutation refusals PASS). | **CLOSED** |
+| **`AUD10-M1G-P2-01`** | Verified `_verify_archive_cleanliness` (`_is_temp_like_filename`) rejects visible & hidden `*.tmp*` and leftover `.publisher_quiescence.lock` across root & all subdirs (`7/7` independent hostile probes PASS); `_verify_sealed_run_impl` enforces exact 1-to-1 `commitments/` directory & file bijection unconditionally across BOTH registry-backed and pinned offline verification (`4/4` PASS); `_finalize_archive_cleanliness_before_scoring` invokes `_cleanup_abandoned_install_temp_files` under verified `LOCK_EX` quiescence; `0` stale `.r10_sealed_one_shot_claim.json` docstrings remain (`one_shot_execution_claim.json` aligned throughout). | **CLOSED** |
+
+
 
 
 
