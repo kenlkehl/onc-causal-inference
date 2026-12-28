@@ -103,6 +103,13 @@ def test_r10_track_a1_hygiene_and_backward_parity() -> None:
     assert r10.use_r10_xmodal_bilin is True
     assert r10.use_r10_scale_aware_numkm is True
     assert r10.use_r10_logit_dina_cate is True
+    assert r10.use_r10_iv_gate_i3 is True
+    assert r10.use_r10_followup_wall is True
+    assert r10.use_r10_min_complement_mass is True
+    assert r10.use_r10_small_n_rmst is True
+    assert r10.use_r10_cate_family_eb is True
+    assert r10.use_r10_bin_logodds_cal is True
+    assert r10.use_r10_prop_null_cand is True
     # Inherits all Round 9 flags cleanly
     assert r10.use_arm_calibration is True
     assert r10.use_modality_presence is True
@@ -117,7 +124,8 @@ def test_r10_track_a1_hygiene_and_backward_parity() -> None:
     assert r10_nocad.encounter_mode == "off"
 
     # 3. Probe-6 style single-modality tabular_only continuous control:
-    #    Track A1 MUST be an exact mathematical no-op (bit-exact parity with round9_unified)!
+    #    Track A1 flags in isolation MUST be an exact mathematical no-op (bit-exact parity with round9_unified),
+    #    and the integrated 10-flag round10_unified() entrypoint must validate cleanly!
     rng = np.random.default_rng(1006)
     n_ctx, n_q = 150, 12
     X = rng.normal(size=(n_ctx + n_q, 10))
@@ -135,12 +143,19 @@ def test_r10_track_a1_hygiene_and_backward_parity() -> None:
     )
     kw = dict(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu")
     p_r9 = UnifiedCausalPipelineV35.round9_unified(**kw).fit_predict(st_tab, seed=0)
-    p_r10 = UnifiedCausalPipelineV35.round10_unified(**kw).fit_predict(st_tab, seed=0)
-    p_r10.validate(n_q, "continuous")
-    assert abs(float(p_r10.ate) - float(p_r9.ate)) == 0.0
-    assert float(np.max(np.abs(p_r10.cate - p_r9.cate))) == 0.0
-    assert float(np.max(np.abs(p_r10.mu0 - p_r9.mu0))) == 0.0
-    assert float(np.max(np.abs(p_r10.mu1 - p_r9.mu1))) == 0.0
+    p_r10_a1 = UnifiedCausalPipelineV35.round9_unified(
+        use_r10_xmodal_bilin=True,
+        use_r10_scale_aware_numkm=True,
+        use_r10_logit_dina_cate=True,
+        **kw,
+    ).fit_predict(st_tab, seed=0)
+    p_r10_a1.validate(n_q, "continuous")
+    assert abs(float(p_r10_a1.ate) - float(p_r9.ate)) == 0.0
+    assert float(np.max(np.abs(p_r10_a1.cate - p_r9.cate))) == 0.0
+    assert float(np.max(np.abs(p_r10_a1.mu0 - p_r9.mu0))) == 0.0
+    assert float(np.max(np.abs(p_r10_a1.mu1 - p_r9.mu1))) == 0.0
+    p_r10_full = UnifiedCausalPipelineV35.round10_unified(**kw).fit_predict(st_tab, seed=0)
+    p_r10_full.validate(n_q, "continuous")
 
 
 # ---------------------------------------------------------------------------
