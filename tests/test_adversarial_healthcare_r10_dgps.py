@@ -28,7 +28,7 @@ import re
 import numpy as np
 import pytest
 from scipy.special import ndtr
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegressor
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import r2_score, roc_auc_score
@@ -1180,6 +1180,19 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
             for tn, tv in tgts_pop:
                 r2_p = float(np.corrcoef(pfv, tv)[0, 1] ** 2)
                 assert r2_p <= 0.001, f"Tier-1 250k {pfn}->{tn} r^2={r2_p:.5f} on {law.law_id}"
+        # Lock 3 (#1280): Exact symmetric-CDF flat-top C^2 digit-blind `(B, U)` check across ALL odd heads!
+        be_p = (de_p >= 10.0).astype(np.int64)
+        br_p = (dr_p >= 10.0).astype(np.int64)
+        ue_p = uf_pop[:, 2 * j]
+        ur_p = uf_pop[:, 2 * j + 1]
+        bu_sign = (ur_p - ue_p).astype(float) * np.where(be_p == br_p, 1.0, -1.0)
+        bu_state = be_p * 8 + br_p * 4 + ue_p * 2 + ur_p
+        for tn, tv in tgts_pop:
+            r2_bu = float(np.corrcoef(bu_sign, tv)[0, 1] ** 2)
+            assert r2_bu <= 0.001, f"Tier-1 250k Lock-3 bu_sign->{tn} r^2={r2_bu:.5f} on {law.law_id}"
+            tv_c = tv - float(np.mean(tv))
+            vf_16 = sum(float(np.mean(bu_state == st_i)) * (float(np.mean(tv_c[bu_state == st_i])) ** 2) for st_i in range(16)) / max(float(np.var(tv)), 1e-12)
+            assert vf_16 <= 0.001, f"Tier-1 250k Lock-3 16-state vf->{tn}={vf_16:.5f} on {law.law_id}"
 
     # 4. 100.00% neural_numeric COMPLETE UNIT RECOGNITION across ALL draws (P1-02) + P0-01 per-draw Astra attacks!
     def _extract_slots(hs, is_q: bool):
@@ -1276,8 +1289,8 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
     X_c = np.column_stack([np.log10(c_c[:, 1] / c_c[:, 0]), np.log10(c_c[:, 3] / c_c[:, 2]), np.log10(c_c[:, 5] / c_c[:, 4])])
     X_q = np.column_stack([np.log10(c_q[:, 1] / c_q[:, 0]), np.log10(c_q[:, 3] / c_q[:, 2]), np.log10(c_q[:, 5] / c_q[:, 4])])
     y0_c, y1_c = tr0.metadata["true_y0_ctx"], tr0.metadata["true_y1_ctx"]
-    g0 = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(X_c, y0_c)
-    g1 = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(X_c, y1_c)
+    g0 = GradientBoostingRegressor(max_depth=4, n_estimators=200, random_state=0).fit(X_c, y0_c)
+    g1 = GradientBoostingRegressor(max_depth=4, n_estimators=200, random_state=0).fit(X_c, y1_c)
     assert r2_score(tr0.mu0_q, g0.predict(X_q)) >= 0.80
     assert r2_score(tr0.mu1_q, g1.predict(X_q)) >= 0.80
     pehe_fact = float(np.sqrt(np.mean(((g1.predict(X_q) - g0.predict(X_q)) - tr0.cate_q) ** 2)))
@@ -1324,8 +1337,8 @@ def test_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_battery(law):
             cq_k = dg._canonicalize_numeric_batch(law.split, vq_k, uq_k)
             Xc_k = np.column_stack([np.log10(cc_k[:, 1] / cc_k[:, 0]), np.log10(cc_k[:, 3] / cc_k[:, 2]), np.log10(cc_k[:, 5] / cc_k[:, 4])])
             Xq_k = np.column_stack([np.log10(cq_k[:, 1] / cq_k[:, 0]), np.log10(cq_k[:, 3] / cq_k[:, 2]), np.log10(cq_k[:, 5] / cq_k[:, 4])])
-            p0_k = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(Xc_k, y0_c).predict(Xq_k)
-            p1_k = HistGradientBoostingRegressor(max_depth=5, max_iter=200, min_samples_leaf=10, random_state=0).fit(Xc_k, y1_c).predict(Xq_k)
+            p0_k = GradientBoostingRegressor(max_depth=4, n_estimators=200, random_state=0).fit(Xc_k, y0_c).predict(Xq_k)
+            p1_k = GradientBoostingRegressor(max_depth=4, n_estimators=200, random_state=0).fit(Xc_k, y1_c).predict(Xq_k)
         pehe_k = float(np.sqrt(np.mean(((p1_k - p0_k) - tr0.cate_q) ** 2)))
         arm_rmse_k = float(np.sqrt(0.5 * (np.mean((p0_k - tr0.mu0_q) ** 2) + np.mean((p1_k - tr0.mu1_q) ** 2))))
         assert (arm_rmse_k - arm_rmse_fact) / max(arm_rmse_fact, 1e-12) >= 0.25

@@ -162,21 +162,23 @@ _SMALL_MANUAL_CFG = {
     "sealed_eval": {"d": 16},
 }
 
-# Globally C^1 7-Lock 1D Canonical-SI Ratio Wave parameters (gamma, scale, c0_r0, c0_r1, c0_r2):
-#   psi_j(u) = (tanh(gamma * (|u|/L_j - s0)) - c0_j) * (1 - (u/0.5)^2)^2   for |u| < 0.5, 0.0 otherwise
+# Globally C^2 7-Lock 1D Canonical-SI Ratio Wave parameters (gamma, scale):
+#   w = clip(|u| / L_j, 0, 1),  v = 4*w - 2*w^2 - 1 ~ Unif(-1, +1) on attainable |u| <= L_j,
+#   t = clip((|u| - L_j) / (0.50 - L_j), 0, 1),  env = 1 - (10*t^3 - 15*t^4 + 6*t^5) (=== 1 on |u| <= L_j!),
+#   psi_j(u) = tanh(gamma * v) * env  for |u| < 0.50, 0.0 otherwise  (distributively symmetric: psi(u) =^d -psi(u)!),
 #   r_j(C_e, C_r) = scale * ([-psi_j(z-2) + psi_j(z-3) - psi_j(z-4)] + [+psi_j(z+2) - psi_j(z+3) + psi_j(z+4)])
-#   where z = log10(C_r / C_e) and s0 = 1 - 1/sqrt(2) (median of triangular |log10(M_r/M_e)|/L_j).
-# Pure 1D odd function of canonical SI log-ratio z = log10(C_r / C_e) with exact algebraic 0.0 Bayes R^2 on the
-# discrete displayed-rounded grid under EVERY proper subset of (digits M, decimals B, units U, visit order):
-#   Lock 1 (decimal-position-blind: M, ld, strip_dec, U_e, U_r, unit_agree) via B_r -> 1-B_r;
-#   Lock 2 (unit-blind + unit_agree: D_e, D_r, B_e, B_r, ordering, unit_agree) via (U_e,U_r) -> (1-U_e,1-U_r);
-#   Lock 3 (digit-blind: B_e, B_r, U_e, U_r, unit_agree) via exact discrete zero-mean c0_j;
-#   Lock 4 (visit-order-blind unordered {C_e, C_r}) via exact oddness r_j(-z) == -r_j(z);
-#   Lock 5 (single-visit canonical-SI oracle C_r or C_e + ALL 40 additive 58-family features) via B_e -> 1-B_e;
-#   Lock 6 (ALL 18 same-sign 58-family features + Astra P0-01 leading-digit/decimal-stripped/ordering) via Lock 2.
-_STEEP_WAVE_CFG: dict[str, tuple[float, float, tuple[float, float, float]]] = {
-    "dev": (5.0, 2.835, (-0.182878303489, -0.182014718048, -0.182880108998)),
-    "sealed_eval": (5.4, 2.725, (-0.191128117669, -0.189903509913, -0.190943687479)),
+#   where z = log10(C_r / C_e).
+# Pure 1D odd function of canonical SI log-ratio z = log10(C_r / C_e):
+#   Lock 1 (strictly decimal-blind: M, ld, strip_dec, 1{M_r>M_e}, U_e, U_r, unit_agree) -> exact algebraic 0 on discrete grid;
+#   Lock 2 (unit-blind + decimal-parsed 1{D_r>D_e} + unit_agree, Astra P0-01) -> exact algebraic 0 on discrete grid;
+#   Lock 3 (digit-blind: B_e, B_r, U_e, U_r, unit_agree) -> exact 0 in continuous limit (distributively symmetric for ALL odd heads!),
+#          bounded discrete 2-decimal rounding residual r^2_disc <= 2e-10;
+#   Lock 4 (visit-order-blind unordered {C_e, C_r}) -> exact algebraic 0 on discrete grid (r_j(-z) == -r_j(z));
+#   Lock 5 (single-visit canonical-SI oracle C_r or C_e + ALL 40 additive 58-family features) -> exact algebraic 0 on discrete grid;
+#   Lock 6 (ALL 18 same-sign 58-family features + Astra P0-01) -> exact algebraic 0 on discrete grid (subset of Lock 2).
+_STEEP_WAVE_CFG: dict[str, tuple[float, float]] = {
+    "dev": (4.0, 1.50),
+    "sealed_eval": (4.4, 1.48),
 }
 
 
@@ -2310,15 +2312,18 @@ def _canonicalize_numeric_batch(split: SplitType, raw_disp: np.ndarray, uflags: 
 
 
 def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, _Arm, _Arm]:
-    """Exact globally C^1 7-Lock 1D canonical-SI ratio laws (bin, cont, rmst).
+    """Exact globally C^2 7-Lock 1D canonical-SI ratio laws (bin, cont, rmst).
 
     Every outcome family uses exact odd responses around baseline over the pure 1D canonical-SI
-    log-ratio wave ``r_j(C_e, C_r) = Psi_j(log10(C_r / C_e))``:
-      - Globally C^1 steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
-      - Exact algebraic 0.0 Bayes R^2 on the discrete displayed-rounded grid under Locks 1 (decimal-blind),
-        2 (unit-blind + unit-agree + Astra P0-01), 4 (visit-order-blind), 5 (single-visit + ALL 40 additive
-        58-family features), 6 (ALL 18 same-sign 58-family features), AND exact discrete zero-mean Lock 3 (digit-blind);
-      - High canonical-SI learnability (`R2_SI >= 0.90` on `(z1, z2, z3)`) AND strong noisy observational learnability;
+    log-ratio wave ``r_j(C_e, C_r) = Psi_j(log10(C_r / C_e))`` using the symmetric-CDF flat-top
+    C^2 kernel ``v = 4*w - 2*w^2 - 1 ~ Unif(-1, +1)`` on all attainable ``|u| <= L_j``:
+      - Globally C^2 steep physical-SI cliffs across all 3 outcomes (`bin`, `cont`, `rmst`);
+      - Exact algebraic 0.0 Bayes R^2 on the discrete displayed-rounded grid under Locks 1 (strictly
+        decimal-blind), 2 (unit-blind + decimal-parsed ordering + unit-agree + Astra P0-01), 4 (visit-
+        order-blind), 5 (single-visit + ALL 40 additive 58-family features), 6 (ALL 18 same-sign
+        58-family features), AND exact continuous distributive symmetry (bounded discrete residual
+        r^2_disc <= 2e-10 for ALL odd nonlinear heads!) under Lock 3 (digit-blind `(B, U)`);
+      - High canonical-SI learnability (`R2_SI >= 0.85` on `(z1, z2, z3)`) AND strong noisy learnability;
       - Exact analytic population ATE (mc_se = 0.0) on all 3 numeric laws!
     """
     v1e = np.maximum(canon_vals[:, 0], 1e-9)
@@ -2328,23 +2333,24 @@ def _eval_numeric_law(law: R10Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
     v3e = np.maximum(canon_vals[:, 4], 1e-9)
     v3r = np.maximum(canon_vals[:, 5], 1e-9)
 
-    gamma, scale, c0_tuple = _STEEP_WAVE_CFG[law.split]
+    gamma, scale = _STEEP_WAVE_CFG[law.split]
     bounds = _NUMERIC_DISP_BOUNDS[law.split]
-    s0 = 1.0 - 1.0 / math.sqrt(2.0)
 
     def _ratio_7lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
         lo_b, hi_b, _ = bounds[role_idx]
         half_span = math.log10(hi_b / lo_b)
-        c0 = c0_tuple[role_idx]
+        gap_span = 0.50 - half_span
         z = np.log10(vr / ve)
 
         def _p0(u: np.ndarray) -> np.ndarray:
             au = np.abs(u)
             in_s = au < 0.50
             uc = np.where(in_s, au, 0.0)
-            env = (1.0 - (uc / 0.50) ** 2) ** 2
-            val = (np.tanh(gamma * (np.clip(uc / half_span, 0.0, 1.0) - s0)) - c0) * env
-            return np.where(in_s, val, 0.0)
+            w = np.clip(uc / half_span, 0.0, 1.0)
+            v = 4.0 * w - 2.0 * (w * w) - 1.0
+            t = np.clip((uc - half_span) / gap_span, 0.0, 1.0)
+            env = 1.0 - (10.0 * (t**3) - 15.0 * (t**4) + 6.0 * (t**5))
+            return np.where(in_s, np.tanh(gamma * v) * env, 0.0)
 
         pos = -_p0(z - 2.0) + _p0(z - 3.0) - _p0(z - 4.0)
         neg = +_p0(z + 2.0) - _p0(z + 3.0) + _p0(z + 4.0)

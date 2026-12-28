@@ -87,10 +87,10 @@ from oci.swarm_pipeline.schema import CausalPrediction, FactualStudy
 SUITE_NAME = "adv_r10_sealed"
 # Pinned at M1b lock from docs/swarm/round10/dgp_manifest_r10.md (64-hex exact commitments!)
 EXPECTED_MANIFEST_SHA256: str = (
-    "c0f567f93265e25f40359aaf465c84c61f527da1f732870c9ff1bf687b0a3385"
+    "dd7f90830f6396ce5a5ac211b043c82758f703b03cc534d01f6393204604e1de"
 )
 EXPECTED_GENERATOR_SHA256: str = (
-    "0d692ddb7a4cd3b6ebcfe7e5da0f69a3f8f2d3114549b979d13e759c4a92990a"
+    "4abcf5a1ac7f4c832a23b12eb8ea236e8654fa06e245071a1ea31e8c92409573"
 )
 # Pinned clinical encoder hashes (TinyOncBERT 6L-384d) — R9-02 separately pins BOTH tokenizer conventions!
 EXPECTED_ENCODER_WEIGHTS_SHA256 = (
