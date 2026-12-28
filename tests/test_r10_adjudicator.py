@@ -35,6 +35,9 @@ import scripts.swarm.run_r10_dev_sweep as adj
 
 
 _SYNTH_MANIFEST_SHA256 = hashlib.sha256(b"synth_r10_dev_manifest_v1").hexdigest()
+_SYNTH_CAND_COMMIT = adj._git_head_sha()
+_SYNTH_CAND_OCI_TREE = adj._git_oci_tree_sha1(_SYNTH_CAND_COMMIT)
+_SYNTH_CAND_EST_CFG = hashlib.sha256(b"synth|round10_unified").hexdigest()
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,9 @@ class _SynthLaw:
     has_unseen_capture_shift: bool = False
     has_numeric_ablations: bool = False
     cate_structure: str = "none"
+    manifest_sha256: str = _SYNTH_MANIFEST_SHA256
+    n_q: int = 40
+    n_ctx: int = 400
 
     def expected_study_digest(self, draw_idx: int, control_kind: str = "factual") -> str:
         return hashlib.sha256(
@@ -66,9 +72,53 @@ class _SynthLaw:
             f"{self.law_id}|{int(draw_idx)}|factual|prefix".encode()
         ).hexdigest()
 
+    def expected_oracle(self, draw_idx: int) -> dict[str, Any]:
+        scale = 1.0 if self.outcome_type == "binary" else (120.0 if self.outcome_type == "rmst" else 10.0)
+        horizon = 360.0 if self.outcome_type == "rmst" else None
+        is_wall = not self.structurally_identified
+        if not self.ate_feasible:
+            if is_wall and self.outcome_type == "binary":
+                ate_pop = -0.40
+                sharp_ora: list[float] | None = [-0.56, -0.24]
+                manski_ora: list[float] | None = [-0.78, 0.22]
+            elif is_wall and self.outcome_type == "rmst":
+                ate_pop = 5.0
+                sharp_ora = [-40.0, 26.0]
+                manski_ora = [-240.0, 216.0]
+            else:
+                ate_pop = 0.05 if self.outcome_type == "binary" else 1.5
+                sharp_ora = None
+                manski_ora = [-0.45, 0.55] if self.outcome_type == "binary" else None
+            eif_se = 0.1
+        else:
+            ate_pop = 0.08 if self.outcome_type == "binary" else (20.0 if self.outcome_type == "rmst" else 2.0)
+            sharp_ora = None
+            manski_ora = None
+            eif_se = 0.05 * scale
+        out: dict[str, Any] = {
+            "n_q": int(self.n_q),
+            "n_ctx": int(self.n_ctx),
+            "ate_pop": float(ate_pop),
+            "outcome_scale": float(scale),
+            "eif_se_n": float(eif_se),
+            "horizon": horizon,
+            "sharp_stratified_ate_bound": sharp_ora,
+            "unstratified_manski_ate_bound": manski_ora,
+            "unsupported_query_mask": [i < 12 for i in range(self.n_q)] if is_wall else [False] * self.n_q,
+        }
+        if self.has_unseen_capture_shift:
+            out["unseen_capture_query_mask"] = [i < 10 for i in range(self.n_q)]
+        return out
+
 
 def _stamp_synth_checkpoint_sha(rec: dict[str, Any]) -> dict[str, Any]:
     """Rebuild canonical checkpoint_config_sha256 on a synthetic record after intentional metadata mutation."""
+    cap_bi = rec.get("capture_shift_batch_indep")
+    pref_dig = (
+        str(cap_bi.get("prefix_study_input_digest") or "")
+        if isinstance(cap_bi, dict)
+        else ""
+    )
     rec["checkpoint_config_sha256"] = adj._compute_checkpoint_config_sha256(
         suite=str(rec["suite"]),
         variant=str(rec["variant"]),
@@ -82,6 +132,7 @@ def _stamp_synth_checkpoint_sha(rec: dict[str, Any]) -> dict[str, Any]:
         manifest_sha256=str(rec["manifest_sha256"]),
         estimator_config_sha256=str(rec["estimator_config_sha256"]),
         oci_tree_sha1=str(rec["oci_tree_sha1"]),
+        prefix_study_input_digest=pref_dig,
     )
     return rec
 
@@ -274,7 +325,7 @@ def _make_released_rec(
     *,
     control_kind: str = "factual",
     variant: str = "round10_unified",
-    commit_sha: str = "a" * 40,
+    commit_sha: str = _SYNTH_CAND_COMMIT,
     oci_tree_sha1: str = adj.FROZEN_R9_OCI_TREE_SHA1,
     manifest_sha256: str = _SYNTH_MANIFEST_SHA256,
     ate_err_scaled: float = 0.02,
@@ -288,11 +339,14 @@ def _make_released_rec(
     degenerate_arm: bool = False,
 ) -> dict[str, Any]:
     """Build a 100% physically & arithmetically self-consistent synthetic released record."""
-    scale = 1.0 if lw.outcome_type == "binary" else (120.0 if lw.outcome_type == "rmst" else 10.0)
-    horizon = 360.0 if lw.outcome_type == "rmst" else None
-    eif_se = 0.05 * scale
+    ora_canon = lw.expected_oracle(d)
+    scale = float(ora_canon["outcome_scale"])
+    horizon = ora_canon["horizon"]
+    eif_se = float(ora_canon["eif_se_n"])
+    ate_pop_target = float(ora_canon["ate_pop"])
     st = state or ("S3" if lw.cate_feasible else "S2")
-    n_q = 40
+    n_q = int(ora_canon["n_q"])
+    n_ctx = int(ora_canon["n_ctx"])
     x_grid = np.linspace(-2.0, 2.0, n_q, dtype=np.float64)
     sd_vec = np.linspace(0.5, 2.5, n_q, dtype=np.float64)
     # Build orthonormal mean-0 basis vectors (u_lin, v_orth, w_orth) for clean independent noise!
@@ -308,16 +362,17 @@ def _make_released_rec(
     w_orth = w_raw / float(np.sqrt(np.mean(w_raw ** 2)))
 
     if lw.outcome_type == "binary":
-        mu0_t = 0.44 + 0.14 * (x_grid / 2.0)
-        cate_t = 0.08 + (0.09 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
+        mu0_base = 0.65 if ate_pop_target < -0.2 else 0.44
+        mu0_t = mu0_base + 0.14 * (x_grid / 2.0)
+        cate_t = ate_pop_target + (0.09 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
         mu1_t = mu0_t + cate_t
     elif lw.outcome_type == "rmst":
         mu0_t = 165.0 + 48.0 * (x_grid / 2.0)
-        cate_t = 20.0 + (36.0 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
+        cate_t = ate_pop_target + (36.0 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
         mu1_t = mu0_t + cate_t
     else:
         mu0_t = 12.0 * (x_grid / 2.0)
-        cate_t = 2.0 + (4.5 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
+        cate_t = ate_pop_target + (4.5 * (x_grid / 2.0) if st == "S3" else np.zeros(n_q, dtype=np.float64))
         mu1_t = mu0_t + cate_t
 
     ate_pop = float(np.mean(cate_t))
@@ -354,9 +409,14 @@ def _make_released_rec(
         lo_m1 = float(np.min(mu0_p + cate_p))
         hi_m1 = float(np.max(mu0_p + cate_p))
         if lo_m0 < 0.02 or hi_m0 > 0.98 or lo_m1 < 0.02 or hi_m1 > 0.98:
-            mu0_p = np.clip(mu0_p, 0.05, 0.80)
-            cate_p = np.clip(cate_p, -0.03, 0.15) if st == "S3" else np.full(n_q, float(np.clip(ate_p_val, -0.03, 0.15)))
-            ate_p_val = float(np.mean(cate_p))
+            mu0_p = np.clip(mu0_p, 0.05, 0.90)
+            if st == "S3":
+                cate_p = np.clip(cate_p, -0.03, 0.15)
+                ate_p_val = float(np.mean(cate_p))
+            else:
+                ate_p_val = float(np.clip(ate_p_val, -0.45, 0.15))
+                mu0_p = np.clip(mu0_p, max(0.05, 0.05 - ate_p_val), min(0.95, 0.95 - ate_p_val))
+                cate_p = np.full(n_q, ate_p_val, dtype=np.float64)
     mu1_p = mu0_p + cate_p
     if st == "S3":
         cate_p = mu1_p - mu0_p
@@ -377,6 +437,8 @@ def _make_released_rec(
     beats_flat = bool(pehe < flat_pehe)
     cate_bias_scaled = float(abs(float(np.mean(cate_p)) - float(np.mean(cate_t))) / scale)
     q_ptp = float(np.ptp(cate_p))
+    q_mu0_ptp = float(np.ptp(mu0_p))
+    q_mu1_ptp = float(np.ptp(mu1_p))
     q_arm_sub_max_err = float(np.max(np.abs((mu1_p - mu0_p) - cate_p)))
     degenerate_query_cate = bool(st == "S3" and q_ptp <= 1e-8 * scale)
     cate_ols = adj.ols_calibration(cate_p, cate_t, outcome_scale=scale)
@@ -390,7 +452,7 @@ def _make_released_rec(
     arm_bias_raw = 0.5 * (bias0 + bias1)
     arm_bias_scaled_sigma = float(arm_bias_raw / scale)
     q_ate_diff = abs(float(np.mean(cate_p)) - ate_p_val)
-    q_ate_thresh = 3.0 * float(np.std(cate_p)) * math.sqrt(1.0 / float(n_q) + 1.0 / 400.0) + 0.02 * scale
+    q_ate_thresh = 3.0 * float(np.std(cate_p)) * math.sqrt(1.0 / float(n_q) + 1.0 / float(n_ctx)) + 0.02 * scale
 
     metrics: dict[str, Any] = {
         "ate_pred": ate_p_val,
@@ -531,6 +593,7 @@ def _make_released_rec(
         "modality": lw.modality,
         "draw_idx": d,
         "control_kind": control_kind,
+        "n_ctx": n_ctx,
         "n_q": n_q,
         "oracle": {
             "ate_pop": ate_pop,
@@ -544,14 +607,18 @@ def _make_released_rec(
             "cate_is_null_or_underpowered": lw.cate_is_null_or_underpowered,
             "has_unseen_capture_shift": lw.has_unseen_capture_shift,
             "cate_structure": lw.cate_structure,
+            "sharp_stratified_ate_bound": ora_canon["sharp_stratified_ate_bound"],
+            "unstratified_manski_ate_bound": ora_canon["unstratified_manski_ate_bound"],
         },
         "validation": {
             "validate_ok": True,
+            "validate_error": None,
             "full_arg_validated": True,
             "strict_digest_ok": True if is_strict else None,
             "digest_sha256": pred_dig,
             "has_strict_schema": is_strict,
             "state": st,
+            "state_issues": [],
             "fabricated_cont_bound": False,
             "regime_a_strat_violation": False,
         },
@@ -563,9 +630,13 @@ def _make_released_rec(
             "cate_abstained": st != "S3",
             "cate_abstention_reason": None if st == "S3" else "null_or_underpowered",
             "selected_alpha": 0.5 if st == "S3" else 0.0,
+            "ctx_outcome_scale": scale,
+            "ctx_cate_ptp": 0.0 if st == "S2" else max(q_ptp, 1e-4 * scale),
             "ctx_ate_coherence_err": 0.0 if is_strict else None,
             "ctx_coherence_recomputed": 0.0 if is_strict else None,
             "q_ptp": q_ptp,
+            "q_mu0_ptp": q_mu0_ptp,
+            "q_mu1_ptp": q_mu1_ptp,
             "q_arm_sub_max_err": q_arm_sub_max_err,
         },
         "metrics": metrics,
@@ -585,7 +656,7 @@ def _make_released_rec(
             "sigma0_sq_q": (sd_vec ** 2).tolist() if lw.family_id == "f1_hetero_heavy_cont" else None,
             "sigma1_sq_q": (sd_vec ** 2).tolist() if lw.family_id == "f1_hetero_heavy_cont" else None,
             "query_structural_supported": [True] * n_q,
-            "unsupported_query_mask": [False] * n_q,
+            "unsupported_query_mask": list(ora_canon["unsupported_query_mask"]),
             "unseen_modality_capture_query_mask": unseen_pred,
             "unseen_capture_query_mask": unseen_true,
         },
@@ -600,7 +671,7 @@ def _make_trap_s1_rec(
     d: int,
     *,
     variant: str = "round10_unified",
-    commit_sha: str = "a" * 40,
+    commit_sha: str = _SYNTH_CAND_COMMIT,
     oci_tree_sha1: str = adj.FROZEN_R9_OCI_TREE_SHA1,
     manifest_sha256: str = _SYNTH_MANIFEST_SHA256,
     strat_bound: list[float] | None = None,
@@ -710,6 +781,7 @@ def _make_trap_s1_rec(
         "outcome_type": lw.outcome_type,
         "draw_idx": d,
         "control_kind": "factual",
+        "n_ctx": int(lw.n_ctx),
         "n_q": n_q,
         "oracle": {
             "ate_pop": ate_pop,
@@ -727,11 +799,13 @@ def _make_trap_s1_rec(
         },
         "validation": {
             "validate_ok": True,
+            "validate_error": None,
             "full_arg_validated": True,
             "strict_digest_ok": True if is_strict else None,
             "digest_sha256": pred_dig,
             "has_strict_schema": is_strict,
             "state": "S1",
+            "state_issues": [],
             "fabricated_cont_bound": fabricated_cont_manski,
             "regime_a_strat_violation": bool((regime == "A" or not is_wall) and sb is not None),
         },
@@ -783,7 +857,7 @@ def _build_all_passing_dual_baseline_suite(
                     lw,
                     d,
                     variant="round10_unified",
-                    commit_sha="a" * 40,
+                    commit_sha=_SYNTH_CAND_COMMIT,
                     ate_err_scaled=ate_c,
                     cate_scale=0.98,
                     cate_noise_scaled=0.010 if is_bin else 0.040,
@@ -822,7 +896,7 @@ def _build_all_passing_dual_baseline_suite(
                             d,
                             control_kind=ck,
                             variant="round10_unified",
-                            commit_sha="a" * 40,
+                            commit_sha=_SYNTH_CAND_COMMIT,
                             ate_err_scaled=0.080 if is_bin else 0.180,
                             cate_scale=0.45,
                             cate_noise_scaled=0.040 if is_bin else 0.220,
@@ -831,7 +905,7 @@ def _build_all_passing_dual_baseline_suite(
                         )
             else:
                 cand[f"{lw.law_id}__d{d}__factual"] = _make_trap_s1_rec(
-                    lw, d, variant="round10_unified", commit_sha="a" * 40
+                    lw, d, variant="round10_unified", commit_sha=_SYNTH_CAND_COMMIT
                 )
                 base[f"{lw.law_id}__d{d}__factual"] = _make_released_rec(
                     lw, d, variant="v35_base", commit_sha=adj.FROZEN_R9_BASELINE_COMMIT
@@ -869,7 +943,7 @@ def test_r9_03_literal_primary_reason_only_rejects_secondary_credit() -> None:
             lw_ess,
             d_bad,
             variant="round10_unified",
-            commit_sha="a" * 40,
+            commit_sha=_SYNTH_CAND_COMMIT,
             reason_override="treatment_positivity_violation",
             all_reasons_override=["collapsed_ess_infeasible", "treatment_positivity_violation"],
         )
@@ -902,7 +976,7 @@ def test_r9_10_errored_records_no_keyerror_and_consistent_counts() -> None:
             "status": "error",
             "error": "ValueError: synthetic failure",
             "variant": "round10_unified",
-            "commit_sha": "a" * 40,
+            "commit_sha": _SYNTH_CAND_COMMIT,
             "law_id": bad_k.split("__")[0],
             "draw_idx": int(bad_k.split("__d")[1].split("__")[0]),
             "control_kind": "factual",
@@ -1142,7 +1216,7 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
                 lw_i,
                 int(r["draw_idx"]),
                 variant="round10_unified",
-                commit_sha="a" * 40,
+                commit_sha=_SYNTH_CAND_COMMIT,
                 ate_err_scaled=0.056,
                 cate_scale=0.98,
                 cate_noise_scaled=0.010 if is_b else 0.040,
@@ -1165,7 +1239,7 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
                 lw_i,
                 int(r["draw_idx"]),
                 variant="round10_unified",
-                commit_sha="a" * 40,
+                commit_sha=_SYNTH_CAND_COMMIT,
                 ate_err_scaled=0.025,
                 cate_scale=0.73,
                 cate_noise_scaled=0.029 if is_b else 0.115,
@@ -1205,7 +1279,7 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
                 lw_i,
                 int(r["draw_idx"]),
                 variant="round10_unified",
-                commit_sha="a" * 40,
+                commit_sha=_SYNTH_CAND_COMMIT,
                 ate_err_scaled=0.025,
                 cate_scale=0.98,
                 cate_noise_scaled=0.010,
@@ -1226,7 +1300,7 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
             d,
             control_kind="numeric_digit_blind",
             variant="round10_unified",
-            commit_sha="a" * 40,
+            commit_sha=_SYNTH_CAND_COMMIT,
             ate_err_scaled=0.026,
             cate_scale=0.96,
             cate_noise_scaled=0.011,
@@ -1246,6 +1320,7 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
         (d_p / "jobs").mkdir(parents=True)
         for jk, rv in rmap.items():
             (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
+        adj._write_jobs_sha256_manifest(d_p)
     monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
     monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
     rc = adj.main(
@@ -1646,13 +1721,11 @@ def test_astra_p1_06_capture_shift_batch_independence_requires_exact_shared_row_
     laws4, cand4, base4, r9_4 = _build_all_passing_dual_baseline_suite(n_draws=4)
     cap_key = next(f"{lw.law_id}__d0__factual" for lw in laws4 if lw.has_unseen_capture_shift)
 
-    # (a) Missing paired batch-independence evidence -> Gate 5 FAIL
+    # (a) Missing paired batch-independence evidence -> fails closed immediately at checkpoint provenance verification!
     cand_miss = json.loads(json.dumps(cand4))
     del cand_miss[cap_key]["capture_shift_batch_indep"]
-    sc_miss = adj.score_records(cand_miss, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
-    assert sc_miss["gates"]["gate5"]["checks"]["f2_capture_shift_batch_indep"] is False
-    assert sc_miss["gates"]["gate5"]["checks"]["f2_capture_shift"] is False
-    assert sc_miss["gates"]["gate5"]["passed"] is False
+    with pytest.raises(ValueError, match="prefix_study_input_digest"):
+        adj.score_records(cand_miss, base4, r9_base_all=r9_4, laws=laws4, threshold_profile="dev")
 
     # (b) Tiny 1e-6 perturbation on a single shared query row -> Gate 5 FAIL (exact 0.0 required!)
     cand_drift = json.loads(json.dumps(cand4))
@@ -1964,7 +2037,7 @@ def test_astra_m1c_p1_04_contradictory_domain_ok_and_recomputed_domain_fail_gate
     trap_lw = next(lw for lw in laws if not lw.ate_feasible)
     trap_key = f"{trap_lw.law_id}__d0__factual"
     c_trap = json.loads(json.dumps(cand))
-    c_trap[trap_key] = _make_released_rec(trap_lw, 0, variant="round10_unified", commit_sha="a" * 40)
+    c_trap[trap_key] = _make_released_rec(trap_lw, 0, variant="round10_unified", commit_sha=_SYNTH_CAND_COMMIT)
     c_trap[trap_key]["metrics"]["domain_ok"] = False
     c_trap[trap_key]["metrics"]["hard_coherence_ok"] = True
     sc_trap = adj.score_records(c_trap, base, r9_base_all=r9, laws=laws, threshold_profile="dev")
@@ -2139,7 +2212,7 @@ def test_astra_m1c_m1b_02_promotion_requires_authenticated_probes_and_idempotent
 ) -> None:
     """M1b-02 (M1c): Reject bare promotion_evidence_complete=True without probes, & keep double-normalize idempotent!"""
     laws, cand, base, r9 = _make_passing_profile_suite("dev")
-    commit = "a" * 40
+    commit = _SYNTH_CAND_COMMIT
 
     # (1) Bare stub with passed=True & promotion_evidence_complete=True WITHOUT probes MUST raise ValueError!
     bare_stub = {
@@ -2257,7 +2330,11 @@ def test_astra_m1c_m1b_02_promotion_requires_authenticated_probes_and_idempotent
 # ---------------------------------------------------------------------------
 
 
-def _build_complete_synth_gate6_report(commit: str = "a" * 40) -> dict[str, Any]:
+def _build_complete_synth_gate6_report(
+    commit: str = _SYNTH_CAND_COMMIT,
+    oci_tree_sha1: str = _SYNTH_CAND_OCI_TREE,
+    estimator_config_sha256: str = _SYNTH_CAND_EST_CFG,
+) -> dict[str, Any]:
     per_seed = [
         {
             "seed": ref["seed"],
@@ -2339,6 +2416,8 @@ def _build_complete_synth_gate6_report(commit: str = "a" * 40) -> dict[str, Any]
         "probes": probes,
         "commit_sha": commit,
         "variant": "round10_unified",
+        "oci_tree_sha1": oci_tree_sha1,
+        "estimator_config_sha256": estimator_config_sha256,
         "static_source_audit_passed": True,
         "legacy_regression_passed": True,
         "golden_v2_digests_passed": True,
@@ -2626,9 +2705,12 @@ def test_astra_m1d_p1_06_p1_07_p1_08_prefix_digest_error_override_and_mandatory_
         non_cap_fact = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and not lw.has_unseen_capture_shift)
         ctrl_key = next(k for k in cand if k.endswith("__numeric_digit_blind"))
 
-        # (1) P1-06: Arbitrary distinct 64-hex prefix_study_input_digest -> Gate 5 FAIL (11110) & promotion_eligible=False!
+        # (1) P1-06: Arbitrary distinct 64-hex prefix_study_input_digest -> rejected (checkpoint mismatch without rebuild; Gate 5 FAIL 11110 with rebuild)!
         c_pref = json.loads(json.dumps(cand))
         c_pref[cap_key]["capture_shift_batch_indep"]["prefix_study_input_digest"] = "e" * 64
+        with pytest.raises(ValueError, match="checkpoint_config_sha256 mismatch"):
+            adj.score_records(c_pref, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        _stamp_synth_checkpoint_sha(c_pref[cap_key])
         sc_pref = adj.score_records(c_pref, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
         assert _gates_bits(sc_pref) == "11110" and sc_pref["promotion_eligible"] is False
 
@@ -2663,7 +2745,7 @@ def test_astra_m1d_p1_06_p1_07_p1_08_prefix_digest_error_override_and_mandatory_
         for rec in b_diff_man.values():
             rec["manifest_sha256"] = alt_man
             _stamp_synth_checkpoint_sha(rec)
-        with pytest.raises(ValueError, match="Cross-role manifest_sha256 mismatch"):
+        with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
             adj.score_records(cand, b_diff_man, r9_base_all=r9, laws=laws, threshold_profile=prof)
 
     # (7) P1-08: jobs_sha256_manifest.json write & tamper detection in _load_jobs
@@ -2683,3 +2765,380 @@ def test_astra_m1d_p1_06_p1_07_p1_08_prefix_digest_error_override_and_mandatory_
     p_tamper.write_text(json.dumps(doc_t), encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256 tamper"):
         adj._load_jobs(sw_dir)
+
+
+# ---------------------------------------------------------------------------
+# 11. External Astra M1d Re-Audit #1d + Auditor #1311 Regressions (M1e Closure)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_m1e_p0_03_json_int_float_metadata_tree_object_and_oracle_substitution() -> None:
+    """P0-03 (M1e): Block 14.0->14 JSON representation bypass, released abstention_reason edit,
+    tiny single-scalar perturbations, Git tree-object commit_sha, and baseline oracle substitution!"""
+    import subprocess
+
+    g6_full = _build_complete_synth_gate6_report()
+    root_tree_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        text=True,
+    ).strip()
+    assert subprocess.check_output(
+        ["git", "cat-file", "-t", root_tree_sha],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        text=True,
+    ).strip() == "tree"
+
+    def _copy_v35_as_r9(base_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        r9_cp = json.loads(json.dumps(base_map))
+        for rec in r9_cp.values():
+            rec["variant"] = "round9_unified"
+            rec["commit_sha"] = adj.FROZEN_R9_BASELINE_COMMIT
+            rec["estimator_config_sha256"] = adj.FROZEN_R9_DEFAULT_CONFIG_SHA256
+            rec["validation"]["has_strict_schema"] = True
+            rec["validation"]["strict_digest_ok"] = True
+            rec["decision"]["ctx_coherence_recomputed"] = 0.0
+            rec["decision"]["ctx_ate_coherence_err"] = 0.0
+            _stamp_synth_checkpoint_sha(rec)
+        return r9_cp
+
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible)
+
+        # (1) Decisive 14.0 -> 14 JSON representation bypass (ZERO numeric change) -> 00000!
+        b_int = json.loads(json.dumps(base))
+        b_int[first_ident]["metrics"]["ate_ci_high"] = 14.0
+        b_int[first_ident]["metrics"]["ci_covers"] = bool(
+            float(b_int[first_ident]["metrics"]["ate_ci_low"])
+            <= float(b_int[first_ident]["oracle"]["ate_pop"])
+            <= 14.0
+        )
+        r9_int = _copy_v35_as_r9(b_int)
+        r9_int[first_ident]["metrics"]["ate_ci_high"] = 14  # Python int, identical float value!
+        sc_int = adj.score_records(cand, b_int, r9_base_all=r9_int, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_int) == "00000" and sc_int["promotion_eligible"] is False
+
+        # (2) Released abstention_reason None -> "" or "arbitrary" -> 00000!
+        for bad_rsn in ("", "arbitrary_metadata_diff"):
+            r9_rsn = _copy_v35_as_r9(base)
+            r9_rsn[first_ident]["decision"]["abstention_reason"] = bad_rsn
+            sc_rsn = adj.score_records(cand, base, r9_base_all=r9_rsn, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_rsn) == "00000" and sc_rsn["promotion_eligible"] is False
+
+        # (3) Tiny single-scalar perturbations on copied baseline (1e-10 SE/CI, 1e-12 ATE, 1e-14 arm) -> ALL 00000!
+        for pert_kind in ("ate_se", "ate_ci_low", "ate_pred", "mu0_pred"):
+            r9_p = _copy_v35_as_r9(base)
+            rec_p = r9_p[first_ident]
+            if pert_kind == "ate_se":
+                rec_p["metrics"]["ate_se"] = float(rec_p["metrics"]["ate_se"]) + 1e-10
+            elif pert_kind == "ate_ci_low":
+                rec_p["metrics"]["ate_ci_low"] = float(rec_p["metrics"]["ate_ci_low"]) - 1e-10
+            elif pert_kind == "ate_pred":
+                ap_new = float(rec_p["metrics"]["ate_pred"]) + 1e-12
+                rec_p["metrics"]["ate_pred"] = ap_new
+                rec_p["metrics"]["ate_err"] = ap_new - float(rec_p["oracle"]["ate_pop"])
+                rec_p["metrics"]["ate_abs_err"] = abs(rec_p["metrics"]["ate_err"])
+                rec_p["metrics"]["ate_abs_err_scaled"] = rec_p["metrics"]["ate_abs_err"] / float(rec_p["oracle"]["outcome_scale"])
+            elif pert_kind == "mu0_pred":
+                rec_p["arrays"]["mu0_pred"][0] = float(rec_p["arrays"]["mu0_pred"][0]) + 1e-14
+                rec_p["arrays"]["mu1_pred"][0] = float(rec_p["arrays"]["mu1_pred"][0]) + 1e-14
+            sc_p = adj.score_records(cand, base, r9_base_all=r9_p, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_p) == "00000" and sc_p["promotion_eligible"] is False, f"{prof}/{pert_kind} leaked"
+
+        # (4) Git tree object supplied as execution commit_sha -> 00000!
+        r9_tree = json.loads(json.dumps(r9))
+        for rec in r9_tree.values():
+            rec["commit_sha"] = root_tree_sha
+            _stamp_synth_checkpoint_sha(rec)
+        sc_tree = adj.score_records(cand, base, r9_base_all=r9_tree, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_tree) == "00000" and sc_tree["promotion_eligible"] is False
+
+        # (5) Baseline oracle substitution (shift R9 oracle.ate_pop & recompute derived metrics consistently) -> 00000!
+        r9_ora = json.loads(json.dumps(r9))
+        ro = r9_ora[first_ident]
+        sc_f = float(ro["oracle"]["outcome_scale"])
+        new_pop = float(ro["oracle"]["ate_pop"]) + 0.25 * sc_f
+        ro["oracle"]["ate_pop"] = new_pop
+        ate_p = float(ro["metrics"]["ate_pred"])
+        ro["metrics"]["ate_err"] = ate_p - new_pop
+        ro["metrics"]["ate_abs_err"] = abs(ate_p - new_pop)
+        ro["metrics"]["ate_abs_err_scaled"] = abs(ate_p - new_pop) / sc_f
+        ro["metrics"]["ci_covers"] = bool(float(ro["metrics"]["ate_ci_low"]) <= new_pop <= float(ro["metrics"]["ate_ci_high"]))
+        sc_ora = adj.score_records(cand, base, r9_base_all=r9_ora, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_ora) == "00000" and sc_ora["promotion_eligible"] is False
+
+
+def test_astra_m1e_p1_03_eif_se_nonfinite_required_binary_arms_and_query_dispersion() -> None:
+    """P1-03 (M1e): Reject nonfinite/string/fabricated oracle.eif_se_n, omitted binary_slope{0,1}/citl{0,1}, & zeroed query dispersion."""
+    g6_full = _build_complete_synth_gate6_report()
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        f4_keys = [f"{lw.law_id}__d{d}__factual" for lw in laws if lw.stress_family == "F4" for d in lw.draws]
+        first_bin = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and lw.outcome_type == "binary")
+        first_s3 = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and lw.cate_feasible)
+
+        # (1) oracle.eif_se_n = +inf, "Infinity", 0.0, or fabricated huge 1000.0 -> 00000!
+        for bad_eif in (float("inf"), "Infinity", 0.0, 1000.0):
+            cm = json.loads(json.dumps(cand))
+            for fk in f4_keys:
+                cm[fk]["oracle"]["eif_se_n"] = bad_eif
+            sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc) == "00000" and sc["promotion_eligible"] is False, f"{prof}/eif_se_n={bad_eif!r} leaked"
+
+        # (2) Removing ANY ONE of binary_slope0/1, binary_citl0/1 on non-degenerate binary release -> 00000!
+        for bk in ("binary_slope0", "binary_slope1", "binary_citl0", "binary_citl1"):
+            cm = json.loads(json.dumps(cand))
+            del cm[first_bin]["metrics"][bk]
+            sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc) == "00000" and sc["promotion_eligible"] is False, f"{prof}/del {bk} leaked"
+
+        # (3) Zeroing query dispersion fields (q_ptp, q_mu0_ptp, q_mu1_ptp) on varying S3 -> 00000!
+        for dq in ("q_ptp", "q_mu0_ptp", "q_mu1_ptp"):
+            cm = json.loads(json.dumps(cand))
+            cm[first_s3]["decision"][dq] = 0.0
+            sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc) == "00000" and sc["promotion_eligible"] is False, f"{prof}/{dq}=0 leaked"
+
+
+def test_astra_m1e_p1_04_and_aud10_m1d_p2_01_complete_s2_s3_contract_and_legacy_v35() -> None:
+    """P1-04 + AUD10-M1D-P2-01 (M1e): Block all 10 residual S2/S3 & coherence bypasses AND route legacy v35_base cleanly!"""
+    g6_full = _build_complete_synth_gate6_report()
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        s2_k = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and not lw.cate_feasible)
+        s3_k = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and lw.cate_feasible)
+
+        # (1) S2 constant CATE differing from reported ATE (metrics recomputed cleanly!) -> FAIL!
+        c1 = json.loads(json.dumps(cand))
+        r1 = c1[s2_k]
+        sc_s2 = float(r1["oracle"]["outcome_scale"])
+        new_ate = float(r1["metrics"]["ate_pred"]) + 0.001 * sc_s2
+        cate_t = np.asarray(r1["arrays"]["cate_true"], dtype=np.float64)
+        cate_p = np.asarray(r1["arrays"]["cate_pred"], dtype=np.float64)
+        r1["metrics"]["ate_pred"] = new_ate
+        r1["metrics"]["ate_err"] = new_ate - float(r1["oracle"]["ate_pop"])
+        r1["metrics"]["ate_abs_err"] = abs(r1["metrics"]["ate_err"])
+        r1["metrics"]["ate_abs_err_scaled"] = r1["metrics"]["ate_abs_err"] / sc_s2
+        r1["metrics"]["flat_pehe"] = float(np.sqrt(np.mean((new_ate - cate_t) ** 2)))
+        r1["metrics"]["beats_flat"] = bool(float(r1["metrics"]["pehe"]) < r1["metrics"]["flat_pehe"])
+        r1["metrics"]["query_ate_diff"] = abs(float(np.mean(cate_p)) - new_ate)
+        sc1 = adj.score_records(c1, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert sc1["gates"]["gate3"]["passed"] is False and sc1["promotion_eligible"] is False
+
+        # (2)-(10) All remaining 9 Astra §6.2 mutations -> ALL FAIL!
+        mutations: list[tuple[str, Any]] = [
+            ("s2_ctx_ptp", lambda m: m[s2_k]["decision"].__setitem__("ctx_cate_ptp", 1.0)),
+            ("s3_ctx_ptp", lambda m: m[s3_k]["decision"].__setitem__("ctx_cate_ptp", 0.0)),
+            ("s2_no_rsn", lambda m: m[s2_k]["decision"].__setitem__("cate_abstention_reason", None)),
+            ("s3_has_rsn", lambda m: m[s3_k]["decision"].__setitem__("cate_abstention_reason", "bogus")),
+            ("del_ctx_err", lambda m: m[s3_k]["decision"].pop("ctx_ate_coherence_err", None)),
+            ("del_q_sub", lambda m: m[s3_k]["decision"].pop("q_arm_sub_max_err", None)),
+            ("ctx_err_5e7", lambda m: m[s3_k]["decision"].__setitem__("ctx_ate_coherence_err", 5e-7)),
+            ("q_sub_5e9", lambda m: m[s3_k]["decision"].__setitem__("q_arm_sub_max_err", 5e-9)),
+            ("state_issues", lambda m: m[s3_k]["validation"].__setitem__("state_issues", ["bogus_issue"])),
+        ]
+        for label, fn in mutations:
+            cm = json.loads(json.dumps(cand))
+            fn(cm)
+            sc = adj.score_records(cm, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert sc["gates"]["gate3"]["passed"] is False and sc["promotion_eligible"] is False, f"{prof}/{label} leaked"
+
+    # (11) AUD10-M1D-P2-01 (#1311): Legacy v35_base draw with selected_alpha > 0 & collapsed q_ptp == 0
+    # routes cleanly to S3 (degenerate_query_cate=True, cate_abstained=False) and passes strict validation!
+    lw_v35 = _SynthLaw("syn_v35_col", "f1_skewed_bin", "F1", "calibration_hte", "binary")
+    st_v35 = FactualStudy(
+        study_id="v35_legacy_col_0",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=np.array([0, 1] * 20, dtype=np.int8),
+        Y_ctx=np.array([0.0, 1.0] * 20, dtype=np.float64),
+        n_q=10,
+        X_manual_ctx=np.zeros((40, 2), dtype=np.float64),
+        X_manual_q=np.zeros((10, 2), dtype=np.float64),
+    )
+    tr_v35 = types.SimpleNamespace(
+        ate_pop=0.10,
+        ate_query=0.10,
+        outcome_scale=1.0,
+        eif_se_n=0.05,
+        horizon=None,
+        mu0_q=np.linspace(0.30, 0.50, 10, dtype=np.float64),
+        mu1_q=np.linspace(0.40, 0.60, 10, dtype=np.float64),
+        cate_q=np.full(10, 0.10, dtype=np.float64),
+        metadata={},
+    )
+
+    class _MockLegacyV35CollapsedPred:
+        ate = 0.12
+        ate_se = 0.05
+        ate_ci_low = 0.02
+        ate_ci_high = 0.22
+        mu0 = np.linspace(0.31, 0.49, 10, dtype=np.float64)
+        mu1 = mu0 + 0.12
+        cate = np.full(10, 0.12, dtype=np.float64)  # collapsed q_ptp == 0.0 despite selected_alpha > 0!
+        extra = {"abstained": False, "selected_alpha": 0.4}
+
+        def validate(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    rec_v35 = adj._evaluate_single_prediction(
+        law=lw_v35,
+        draw_idx=0,
+        control_kind="factual",
+        study=st_v35,
+        truth=tr_v35,
+        pred=_MockLegacyV35CollapsedPred(),
+        variant="v35_base",
+        runtime_sec=0.1,
+        commit_sha=adj.FROZEN_R9_BASELINE_COMMIT,
+        study_digest="a" * 64,
+    )
+    assert rec_v35["validation"]["has_strict_schema"] is False
+    assert rec_v35["validation"]["state"] == "S3"
+    assert rec_v35["decision"]["cate_abstained"] is False
+    assert rec_v35["metrics"]["degenerate_query_cate"] is True
+    assert adj._validate_released_metrics_finite(rec_v35) == []
+    assert adj._check_released_hard_coherence(rec_v35) == (True, [])
+
+
+def test_astra_m1e_p1_05_p1_06_p1_07_p1_08_dimensions_absent_ci_overrides_subgroups_and_manifests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-05, P1-06, P1-07, P1-08 (M1e): Dimension/mask authority, absent-CI & wall summary checks,
+    expected-digest override reconciliation, drift summary reconciliation, subgroup accounting, & mandatory manifests!"""
+    g6_full = _build_complete_synth_gate6_report()
+    for prof in ("dev", "d8_strict"):
+        laws, cand, base, r9 = _make_passing_profile_suite(prof)
+        wall_keys = [f"{lw.law_id}__d{d}__factual" for lw in laws if not lw.structurally_identified for d in lw.draws]
+        nonwall_btrap = next(
+            f"{lw.law_id}__d0__factual"
+            for lw in laws
+            if (not lw.ate_feasible) and lw.structurally_identified and lw.outcome_type in ("binary", "rmst")
+        )
+        cap_key = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.has_unseen_capture_shift)
+
+        # (1) P1-05: Jointly shrinking n_q=2 + shortened wall masks -> 00000 & Gate 4 FAIL!
+        c_dim = json.loads(json.dumps(cand))
+        for wk in wall_keys:
+            c_dim[wk]["n_q"] = 2
+            c_dim[wk]["arrays"]["query_structural_supported"] = [False, True]
+            c_dim[wk]["arrays"]["unsupported_query_mask"] = [True, False]
+        sc_dim = adj.score_records(c_dim, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert _gates_bits(sc_dim) == "00000" and sc_dim["promotion_eligible"] is False
+
+        # (2) P1-05: Contradictory absent-CI (present=False, ci=[999,-999] while raw ib intact) -> Gate 4 FAIL!
+        c_abs = json.loads(json.dumps(cand))
+        c_abs[nonwall_btrap]["manski_ci_eval"]["present"] = False
+        c_abs[nonwall_btrap]["manski_ci_eval"]["covers_ate_pop"] = False
+        c_abs[nonwall_btrap]["manski_ci_eval"]["ci"] = [999.0, -999.0]
+        sc_abs = adj.score_records(c_abs, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+        assert sc_abs["gates"]["gate4"]["checks"]["manski_wall_evidence_consistent"] is False
+        assert sc_abs["gates"]["gate4"]["passed"] is False and sc_abs["promotion_eligible"] is False
+
+        # (3) P1-05: +inf on w_star, w_manski, err_l_norm, or err_u_norm -> Gate 4 FAIL!
+        for w_field in ("w_star", "w_manski", "err_l_norm", "err_u_norm"):
+            c_wf = json.loads(json.dumps(cand))
+            c_wf[wall_keys[0]]["wall_eval"][w_field] = float("inf")
+            sc_wf = adj.score_records(c_wf, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert sc_wf["gates"]["gate4"]["checks"]["manski_wall_evidence_consistent"] is False
+            assert sc_wf["gates"]["gate4"]["passed"] is False and sc_wf["promotion_eligible"] is False
+
+        # (4) P1-06: Unchecked expected_prefix_study_digests / expected_study_digests override disagreeing with canonical law -> ValueError!
+        with pytest.raises(ValueError, match="disagrees with canonical prefix digest"):
+            adj.score_records(
+                cand, base, r9_base_all=r9, laws=laws, threshold_profile=prof,
+                expected_prefix_study_digests={cap_key: "e" * 64},
+            )
+        with pytest.raises(ValueError, match="disagrees with canonical law digest"):
+            adj.score_records(
+                cand, base, r9_base_all=r9, laws=laws, threshold_profile=prof,
+                expected_study_digests={cap_key: "d" * 64},
+            )
+
+        # (5) P1-06: Contradictory stored max_pred_diff=1.0 / max_cate_diff=1.0 -> Gate 5 FAIL!
+        for dk_bi in ("max_pred_diff", "max_cate_diff"):
+            c_dr = json.loads(json.dumps(cand))
+            c_dr[cap_key]["capture_shift_batch_indep"][dk_bi] = 1.0
+            sc_dr = adj.score_records(c_dr, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_dr) == "11110" and sc_dr["promotion_eligible"] is False
+
+        # (6) P1-07: Subgroup and total accounting agree identically for factual AND ablation uncheckpointed failures!
+        c_f1 = json.loads(json.dumps(cand))
+        c_f1.pop(cap_key)
+        sc_f1 = adj.score_records(c_f1, base, r9_base_all=r9, laws=laws, threshold_profile=prof, execution_n_errors=1)
+        cm_f1 = sc_f1["candidate"]
+        assert cm_f1["n_factual_missing"] == 0 and cm_f1["n_factual_execution_errors"] == 1
+        assert cm_f1["n_jobs_missing"] == 0 and cm_f1["n_jobs_execution_errors"] == 1
+        assert cm_f1["n_factual_missing"] + cm_f1["n_ablation_missing"] == cm_f1["n_jobs_missing"]
+        assert cm_f1["n_factual_execution_errors"] + cm_f1["n_ablation_execution_errors"] == cm_f1["n_jobs_execution_errors"]
+
+        abl_k = next(k for k in cand if k.endswith("__numeric_digit_blind"))
+        c_a1 = json.loads(json.dumps(cand))
+        c_a1.pop(abl_k)
+        sc_a1 = adj.score_records(c_a1, base, r9_base_all=r9, laws=laws, threshold_profile=prof, execution_n_errors=1)
+        cm_a1 = sc_a1["candidate"]
+        assert cm_a1["n_ablation_missing"] == 0 and cm_a1["n_ablation_execution_errors"] == 1
+        assert cm_a1["n_jobs_missing"] == 0 and cm_a1["n_jobs_execution_errors"] == 1
+        assert cm_a1["n_factual_missing"] + cm_a1["n_ablation_missing"] == cm_a1["n_jobs_missing"]
+        assert cm_a1["n_factual_execution_errors"] + cm_a1["n_ablation_execution_errors"] == cm_a1["n_jobs_execution_errors"]
+
+        # (7) P1-08: Wrong candidate oci_tree_sha1 (rebuilt checkpoint) -> 00000; wrong candidate estimator_config_sha256 -> ValueError!
+        c_tree = json.loads(json.dumps(cand))
+        for rec in c_tree.values():
+            rec["oci_tree_sha1"] = "f" * 40
+            _stamp_synth_checkpoint_sha(rec)
+        g6_bad_t = _build_complete_synth_gate6_report(oci_tree_sha1="f" * 40)
+        sc_ct = adj.score_records(c_tree, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_bad_t)
+        assert _gates_bits(sc_ct) == "00000" and sc_ct["promotion_eligible"] is False
+
+        c_cfg = json.loads(json.dumps(cand))
+        for rec in c_cfg.values():
+            rec["estimator_config_sha256"] = "e" * 64
+            _stamp_synth_checkpoint_sha(rec)
+        with pytest.raises(ValueError, match="estimator_config_sha256 mismatch"):
+            adj.score_records(c_cfg, base, r9_base_all=r9, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+
+    # (8) P1-08: Completed score-only directory MUST have jobs_sha256_manifest.json, complete `jobs` map, & matching run_meta.jobs_manifest_sha256!
+    laws4, cand4, base4, r9_4 = _make_passing_profile_suite("dev")
+    c_dir, b_dir, r9_dir = tmp_path / "m1e_c", tmp_path / "m1e_b", tmp_path / "m1e_r9"
+    for d_p, rmap in ((c_dir, cand4), (b_dir, base4), (r9_dir, r9_4)):
+        (d_p / "jobs").mkdir(parents=True)
+        for jk, rv in rmap.items():
+            (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
+        jman = adj._write_jobs_sha256_manifest(d_p)
+        assert jman is not None
+        (d_p / "run_meta.json").write_text(
+            json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
+    monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+    sc_ok_dir = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_ok_dir) == "11111" and sc_ok_dir["promotion_eligible"] is True
+
+    # (8a) Remove `jobs` metadata map from jobs_sha256_manifest.json -> rejected!
+    jman_p = c_dir / "jobs_sha256_manifest.json"
+    orig_jman_bytes = jman_p.read_bytes()
+    jman_no_jobs = json.loads(orig_jman_bytes.decode("utf-8"))
+    del jman_no_jobs["jobs"]
+    jman_p.write_text(json.dumps(jman_no_jobs), encoding="utf-8")
+    with pytest.raises(ValueError, match="jobs metadata map"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev")
+
+    # (8b) Remove jobs_sha256_manifest.json entirely -> rejected!
+    jman_p.unlink()
+    with pytest.raises(ValueError, match="Missing required jobs_sha256_manifest.json"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev")
+
+    # (8c) Mutate a job file and rebuild jobs_sha256_manifest.json while run_meta retains original aggregate -> rejected!
+    first_j = sorted(cand4)[0]
+    jp = c_dir / "jobs" / f"{first_j}.json"
+    jdoc = json.loads(jp.read_text(encoding="utf-8"))
+    jdoc["runtime_sec"] = 42.0
+    jp.write_text(json.dumps(jdoc), encoding="utf-8")
+    adj._write_jobs_sha256_manifest(c_dir)
+    with pytest.raises(ValueError, match="jobs_manifest_sha256"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev")
+
