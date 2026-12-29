@@ -74,8 +74,8 @@ FROZEN_R9_BASELINE_COMMIT = "5a8fd5769d97db9aac069d4461b56c88ae3bd84b"
 # P0-03: Cryptographic git tree SHA-1 of `oci/` at archival Round-9 commit `5a8fd576` (`git rev-parse 5a8fd576:oci`).
 FROZEN_R9_OCI_TREE_SHA1 = "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387"
 FROZEN_V35_OCI_TREE_SHA1 = FROZEN_R9_OCI_TREE_SHA1
-# P0-03 / AUD-WF-P0-02: Pinned at M3v2 replacement candidate freeze (`M3_ESTIMATOR_FREEZE_V2`).
-FROZEN_CANDIDATE_FREEZE_COMMIT = "45519afd038053d9d45242d9485a1055048b7c29"
+# P0-03 / AUD-WF-P0-02: Pinned at M3v3 replacement candidate freeze (`M3_ESTIMATOR_FREEZE_V3`).
+FROZEN_CANDIDATE_FREEZE_COMMIT = "e4de9013d892f8c49f3b8d9f1d78962283353a22"
 # P0-03: Immutable set of cryptographically anchored Round-9 baseline archival commits.
 FROZEN_R9_ANCHORED_EXECUTION_COMMITS: frozenset[str] = frozenset(
     {FROZEN_R9_BASELINE_COMMIT}

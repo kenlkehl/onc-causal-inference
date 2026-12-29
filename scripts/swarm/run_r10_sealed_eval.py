@@ -106,13 +106,13 @@ EXPECTED_ENCODER_TOKENIZER_BUNDLE_SHA256 = (
 EXPECTED_ENCODER_TOKENIZER_JSON_SHA256 = (
     "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748"
 )
-# Pinned at M3v2 replacement pre-freeze commit (`M3_ESTIMATOR_FREEZE_V2`).
-FROZEN_ESTIMATOR_BASELINE_COMMIT: str = "45519afd038053d9d45242d9485a1055048b7c29"
+# Pinned at M3v3 replacement pre-freeze commit (`M3_ESTIMATOR_FREEZE_V3`).
+FROZEN_ESTIMATOR_BASELINE_COMMIT: str = "e4de9013d892f8c49f3b8d9f1d78962283353a22"
 FROZEN_R9_BASELINE_COMMIT: str = "5a8fd5769d97db9aac069d4461b56c88ae3bd84b"
 FROZEN_R9_OCI_TREE_SHA1: str = "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387"
 # P0-03 / AUD10-M1M-P1-01: Canonical algorithmic default-configuration SHA-256 commitments computed
 # directly from UnifiedCausalPipelineV35() and round9_unified() at 5a8fd576, and round10_unified()
-# at M3_ESTIMATOR_FREEZE_V2 (45519afd; identical canonical config SHA as da10c06b).
+# at M3_ESTIMATOR_FREEZE_V3 (e4de9013; identical canonical config SHA as da10c06b & 45519afd).
 FROZEN_V35_DEFAULT_CONFIG_SHA256: str = (
     "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
 )
