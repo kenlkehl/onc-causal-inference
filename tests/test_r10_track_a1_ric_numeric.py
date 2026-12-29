@@ -1420,3 +1420,324 @@ def test_r10_aud10_m3_p0_01_inner_fold_isolation_and_p0_02b_p2_01(
             dups = sorted({m for m in mnames if mnames.count(m) > 1})
             assert not dups, f"Duplicate methods on {node.name} in featurizer_v2.py: {dups}"
 
+
+def test_r10_aud10_m3_c2_level2_nested_and_oal_ref_feature_isolation(monkeypatch: Any) -> None:
+    """Cycle-2 closure regressions for AUD10-M3-P0-01 (level-2 nested isolation) & AUD10-M2-P1-05 (OAL ref clip & inner std)."""
+    from oci.swarm_pipeline import feasibility as feas_mod
+    from oci.swarm_pipeline import round3_components as r3c_mod
+    from oci.swarm_pipeline import unified_v3 as uv3_mod
+    from oci.swarm_pipeline.unified_v3 import _BlockBundle, _fit_outer_fold_universe
+
+    # ------------------------------------------------------------------
+    # 1. AUD10-M2-P1-05: OAL reference propensity/Riesz clipping (fold-local
+    #    eta_clip_by_fold) + per-fold inner feature standardization (0.0
+    #    same-fold feature cross-dependence) + exact col_perm/swap/affine_Y.
+    # ------------------------------------------------------------------
+    rng_o = np.random.default_rng(20260302)
+    n_o, n_vo, d_o = 90, 20, 8
+    X_tr_o = rng_o.normal(size=(n_o, d_o))
+    X_va_o = rng_o.normal(size=(n_vo, d_o))
+    f_o = np.repeat(np.arange(3, dtype=np.int64), n_o // 3)
+    a_o = (rng_o.random(n_o) < 0.35).astype(np.int64)
+    e_in_o = expit(2.2 * X_tr_o[:, 0] - 1.8 * X_tr_o[:, 1])
+    e_va_o = expit(2.2 * X_va_o[:, 0] - 1.8 * X_va_o[:, 1])
+    al0_in_o = np.clip(1.0 / np.clip(1.0 - e_in_o, 1e-3, 1.0), 1.0, 45.0)
+    al1_in_o = np.clip(1.0 / np.clip(e_in_o, 1e-3, 1.0), 1.0, 45.0)
+    al0_va_o = np.clip(1.0 / np.clip(1.0 - e_va_o, 1e-3, 1.0), 1.0, 45.0)
+    al1_va_o = np.clip(1.0 / np.clip(e_va_o, 1e-3, 1.0), 1.0, 45.0)
+    mu0_o = 1.5 * X_tr_o[:, 2] - 1.0 * X_tr_o[:, 3]
+    mu1_o = mu0_o + 0.5
+    y_o = np.where(a_o == 1, mu1_o, mu0_o) + rng_o.normal(scale=0.5, size=n_o)
+    eta_map_o = {0: 0.10, 1: 0.10, 2: 0.10}
+
+    orig_guard = feas_mod._dropped_propensity_resid_coupling_z
+    orig_ess = feas_mod._within_arm_ess_and_leverage
+
+    def _run_oal_spy(**kw: Any) -> tuple[Any, list[tuple[np.ndarray, np.ndarray]], list[np.ndarray]]:
+        g_calls: list[tuple[np.ndarray, np.ndarray]] = []
+        e_calls: list[np.ndarray] = []
+
+        def _spy_g(e_ref: np.ndarray, e_cand: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+            g_calls.append((np.asarray(e_ref, dtype=np.float64).copy(), np.asarray(e_cand, dtype=np.float64).copy()))
+            return orig_guard(e_ref, e_cand, *args, **kwargs)
+
+        def _spy_e(w_arm: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+            e_calls.append(np.asarray(w_arm, dtype=np.float64).copy())
+            return orig_ess(w_arm, *args, **kwargs)
+
+        monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", _spy_g)
+        monkeypatch.setattr(feas_mod, "_within_arm_ess_and_leverage", _spy_e)
+        try:
+            out_o = feas_mod.fit_fold_local_oal_propensity_blend(**kw)
+        finally:
+            monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", orig_guard)
+            monkeypatch.setattr(feas_mod, "_within_arm_ess_and_leverage", orig_ess)
+        return out_o, g_calls, e_calls
+
+    base_oal_kw = dict(
+        X_tr=X_tr_o,
+        X_va=X_va_o,
+        a_tr_int=a_o,
+        y_tr=y_o,
+        e_in=e_in_o,
+        e_va=e_va_o,
+        alpha0_in=al0_in_o,
+        alpha1_in=al1_in_o,
+        alpha0_va=al0_va_o,
+        alpha1_va=al1_va_o,
+        mu0_in=mu0_o,
+        mu1_in=mu1_o,
+        in_folds=f_o,
+        eta_clip=0.015,
+        eta_clip_by_fold=eta_map_o,
+    )
+    out_eta1, g_eta1, ess_eta1 = _run_oal_spy(**base_oal_kw)
+    _, g_eta2, ess_eta2 = _run_oal_spy(**dict(base_oal_kw, eta_clip=0.11875))
+    assert len(g_eta1) == 4 and len(g_eta2) == 4
+    for (r1, c1), (r2, c2) in zip(g_eta1, g_eta2, strict=True):
+        assert float(np.max(np.abs(r1 - r2))) == 0.0, "OAL reference propensity leaked outer eta_clip!"
+        assert float(np.max(np.abs(c1 - c2))) == 0.0, "OAL candidate propensity leaked outer eta_clip!"
+    assert len(ess_eta1) >= 2 and len(ess_eta2) >= 2
+    for w1, w2 in zip(ess_eta1[:2], ess_eta2[:2], strict=True):
+        assert float(np.max(np.abs(w1 - w2))) == 0.0, "OAL reference Riesz weights leaked outer eta_clip!"
+
+    # Same-fold single-row feature perturbation: X_tr[iva0[0]] += 50.0 -> 0.0 shift on all other fold-0 rows!
+    X_tr_fp = X_tr_o.copy()
+    X_tr_fp[0, :] += 50.0
+    _, g_fp, _ = _run_oal_spy(**dict(base_oal_kw, X_tr=X_tr_fp))
+    assert len(g_fp) == 4
+    iva0_rest = np.flatnonzero(f_o == 0)[1:]
+    for (_, c1), (_, c_fp) in zip(g_eta1, g_fp, strict=True):
+        assert float(np.max(np.abs(c1[iva0_rest] - c_fp[iva0_rest]))) == 0.0
+
+    # Exact col_perm, A <-> 1 - A swap, and affine-Y invariance under per-fold standardization
+    perm_o = rng_o.permutation(d_o)
+    out_perm, _, _ = _run_oal_spy(**dict(base_oal_kw, X_tr=X_tr_o[:, perm_o], X_va=X_va_o[:, perm_o]))
+    assert float(np.max(np.abs(out_eta1[0] - out_perm[0]))) == 0.0
+    out_sw, _, _ = _run_oal_spy(
+        **dict(
+            base_oal_kw,
+            a_tr_int=1 - a_o,
+            e_in=1.0 - e_in_o,
+            e_va=1.0 - e_va_o,
+            alpha0_in=al1_in_o,
+            alpha1_in=al0_in_o,
+            alpha0_va=al1_va_o,
+            alpha1_va=al0_va_o,
+            mu0_in=mu1_o,
+            mu1_in=mu0_o,
+        )
+    )
+    assert float(np.max(np.abs(out_eta1[0] - (1.0 - out_sw[0])))) <= 1e-12
+    out_aff, _, _ = _run_oal_spy(
+        **dict(base_oal_kw, y_tr=3.7 * y_o - 11.2, mu0_in=3.7 * mu0_o - 11.2, mu1_in=3.7 * mu1_o - 11.2)
+    )
+    assert float(np.max(np.abs(out_eta1[0] - out_aff[0]))) <= 1e-12
+
+    # ------------------------------------------------------------------
+    # 2. AUD10-M3-P0-01: Level-2 nested candidate-mask & clipping isolation
+    #    on BOTH M_in=3 (seed 9807, 33/32/31, 21 -> 19) AND M_in=5 (76 parent,
+    #    21 -> 19), plus _auxiliary_propensities (src len 60, 21 -> 19).
+    # ------------------------------------------------------------------
+    def _build_nested_bundle(seed_b: int, n_tr_b: int, n_va_b: int = 24, n_q_b: int = 6, d_b: int = 8) -> tuple[Any, ...]:
+        rg = np.random.default_rng(seed_b)
+        Xb = rg.normal(size=(n_tr_b + n_va_b + n_q_b, d_b))
+        b_tr = _BlockBundle({"manual": Xb[:n_tr_b]}, {"manual": [f"x{j}" for j in range(d_b)]}, ("manual",))
+        b_va = _BlockBundle(
+            {"manual": Xb[n_tr_b : n_tr_b + n_va_b]}, {"manual": [f"x{j}" for j in range(d_b)]}, ("manual",)
+        )
+        b_q = _BlockBundle({"manual": Xb[n_tr_b + n_va_b :]}, {"manual": [f"x{j}" for j in range(d_b)]}, ("manual",))
+        yb = (rg.random(n_tr_b) < expit(-0.2 + 0.6 * Xb[:n_tr_b, 0] - 0.5 * Xb[:n_tr_b, 2])).astype(np.float64)
+        return b_tr, b_va, b_q, yb
+
+    def _r10_nested_kw(b_tr: Any, b_va: Any, b_q: Any, yb: np.ndarray, in_f: np.ndarray, seed_r: int) -> dict[str, Any]:
+        return dict(
+            bf_tr=b_tr,
+            bf_va=b_va,
+            bf_q=b_q,
+            Y_tr_raw=yb,
+            t_tr_norm=None,
+            ev_tr=None,
+            outcome_type="binary",
+            fold_k=0,
+            mode="full",
+            alpha_grid=(0.0, 0.5, 1.0),
+            rmst_n_bins=12,
+            cf_trees=16,
+            seed=seed_r,
+            v33_deep=True,
+            v34_hardened=True,
+            v35_enhanced=True,
+            use_arm_calibration=True,
+            use_cross_modal_riesz=True,
+            use_r9_nonlinear_screen=True,
+            use_r10_xmodal_bilin=True,
+            use_r10_prop_null_cand=True,
+            use_r10_bin_logodds_cal=True,
+            use_r10_oal_propensity=True,
+            in_folds_override=in_f,
+        )
+
+    orig_riesz = uv3_mod.fit_calibrated_riesz_sl_arm
+    orig_cal = uv3_mod.calibrate_arm_predictions
+    orig_temp = r3c_mod._fit_tan_temp_anti_shrink
+    orig_bal = r3c_mod._fit_tan_anchored_bal
+    orig_tan_smp = r3c_mod.solve_tan_cal_simplex
+    orig_swap = uv3_mod._swap_symmetric_folds
+
+    def _run_nested_capture(
+        A_vec: np.ndarray, kw_run: dict[str, Any], fixed_2fold: np.ndarray | None = None
+    ) -> dict[str, list[Any]]:
+        cap: dict[str, list[Any]] = {"riesz": [], "cal": [], "temp": [], "bal": [], "simplex": []}
+
+        def _p_swap(a_i: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
+            if fixed_2fold is not None and len(a_i) == len(fixed_2fold) and k == 2:
+                return fixed_2fold.copy()
+            return orig_swap(a_i, k, seed=seed)
+
+        def _s_riesz(*args: Any, **kwargs: Any) -> Any:
+            e_mj = kwargs.get("e_arm_mj_by_fold")
+            sub_cal = kwargs.get("sub_calibration")
+            cap["riesz"].append(
+                {
+                    "e_mj_0": (e_mj[0][0].copy(), e_mj[0][1].copy()) if (e_mj and 0 in e_mj) else None,
+                    "sub_cal_0": (
+                        {int(k): v.copy() for k, v in sub_cal[0].training.items()}
+                        if (sub_cal and 0 in sub_cal)
+                        else None
+                    ),
+                }
+            )
+            return orig_riesz(*args, **kwargs)
+
+        def _s_cal(mu_in: np.ndarray, y: np.ndarray, arm_mask: np.ndarray, w: Any, folds: Any, evals: Any, **kwargs: Any) -> Any:
+            cap["cal"].append(
+                {
+                    "len": len(mu_in),
+                    "mu_in": np.asarray(mu_in, dtype=np.float64).copy(),
+                    "w": np.asarray(w, dtype=np.float64).copy() if w is not None else None,
+                }
+            )
+            return orig_cal(mu_in, y, arm_mask, w, folds, evals, **kwargs)
+
+        def _s_temp(eta0_tr: np.ndarray, eta0_va: np.ndarray, t_tr: np.ndarray, *args: Any, **kw: Any) -> Any:
+            out_t = orig_temp(eta0_tr, eta0_va, t_tr, *args, **kw)
+            pred_t = out_t[0] if isinstance(out_t, tuple) else out_t
+            cap["temp"].append(
+                (len(eta0_tr), len(eta0_va), np.asarray(eta0_va, dtype=np.float64).copy(), np.asarray(pred_t, dtype=np.float64).copy())
+            )
+            return out_t
+
+        def _s_bal(Z_tr: np.ndarray, Z_va: np.ndarray, eta0_tr: np.ndarray, eta0_va: np.ndarray, t_tr: np.ndarray, *args: Any, **kw: Any) -> Any:
+            out_b = orig_bal(Z_tr, Z_va, eta0_tr, eta0_va, t_tr, *args, **kw)
+            cap["bal"].append(
+                (len(eta0_tr), len(eta0_va), np.asarray(eta0_va, dtype=np.float64).copy(), np.asarray(out_b, dtype=np.float64).copy())
+            )
+            return out_b
+
+        def _s_smp(in_mat_s: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+            cap["simplex"].append(np.asarray(in_mat_s, dtype=np.float64).copy())
+            return orig_tan_smp(in_mat_s, *args, **kwargs)
+
+        monkeypatch.setattr(uv3_mod, "fit_calibrated_riesz_sl_arm", _s_riesz)
+        monkeypatch.setattr(uv3_mod, "calibrate_arm_predictions", _s_cal)
+        monkeypatch.setattr(r3c_mod, "_fit_tan_temp_anti_shrink", _s_temp)
+        monkeypatch.setattr(r3c_mod, "_fit_tan_anchored_bal", _s_bal)
+        monkeypatch.setattr(r3c_mod, "solve_tan_cal_simplex", _s_smp)
+        monkeypatch.setattr(uv3_mod, "_swap_symmetric_folds", _p_swap)
+        try:
+            _fit_outer_fold_universe(A_tr_int=A_vec, **kw_run)
+        finally:
+            monkeypatch.setattr(uv3_mod, "fit_calibrated_riesz_sl_arm", orig_riesz)
+            monkeypatch.setattr(uv3_mod, "calibrate_arm_predictions", orig_cal)
+            monkeypatch.setattr(r3c_mod, "_fit_tan_temp_anti_shrink", orig_temp)
+            monkeypatch.setattr(r3c_mod, "_fit_tan_anchored_bal", orig_bal)
+            monkeypatch.setattr(r3c_mod, "solve_tan_cal_simplex", orig_tan_smp)
+            monkeypatch.setattr(uv3_mod, "_swap_symmetric_folds", orig_swap)
+        return cap
+
+    # 2a. 3-fold level-2 counterexample (96 rows: 33/32/31; treated 11/11/10 -> 11/9/10; parent 21 -> 19)
+    b3_tr, b3_va, b3_q, y3 = _build_nested_bundle(9807, 96)
+    in_f3 = np.concatenate([np.zeros(33, dtype=np.int64), np.ones(32, dtype=np.int64), np.full(31, 2, dtype=np.int64)])
+    A3_21 = np.zeros(96, dtype=np.int8)
+    A3_21[np.where(in_f3 == 0)[0][:11]] = 1
+    A3_21[np.where(in_f3 == 1)[0][:11]] = 1
+    A3_21[np.where(in_f3 == 2)[0][:10]] = 1
+    A3_19 = A3_21.copy()
+    A3_19[np.where(in_f3 == 1)[0][:2]] = 0
+    kw3 = _r10_nested_kw(b3_tr, b3_va, b3_q, y3, in_f3, seed_r=19)
+    c3_21 = _run_nested_capture(A3_21, kw3)
+    c3_19 = _run_nested_capture(A3_19, kw3)
+    for arm_i in (0, 1):
+        ix0, e0 = c3_21["riesz"][arm_i]["e_mj_0"]
+        ix1, e1 = c3_19["riesz"][arm_i]["e_mj_0"]
+        assert np.array_equal(ix0, ix1)
+        assert float(np.max(np.abs(e0[in_f3[ix0] == 1] - e1[in_f3[ix0] == 1]))) == 0.0
+    for k_cal in (2, 3):
+        assert float(np.max(np.abs(c3_21["cal"][k_cal]["mu_in"][:32] - c3_19["cal"][k_cal]["mu_in"][:32]))) == 0.0
+        assert float(np.max(np.abs(c3_21["cal"][k_cal]["w"][:32] - c3_19["cal"][k_cal]["w"][:32]))) == 0.0
+    t_hits = 0
+    for t0, t1 in zip(c3_21["temp"], c3_19["temp"], strict=True):
+        if t0[0] == 31 and t0[1] == 32:
+            t_hits += 1
+            assert float(np.max(np.abs(t0[2] - t1[2]))) == 0.0
+            assert float(np.max(np.abs(t0[3] - t1[3]))) == 0.0
+    assert t_hits >= 2
+    b_hits = 0
+    for b0, b1 in zip(c3_21["bal"], c3_19["bal"], strict=True):
+        if b0[0] == 31 and b0[1] == 32:
+            b_hits += 1
+            assert float(np.max(np.abs(b0[2] - b1[2]))) == 0.0
+            assert float(np.max(np.abs(b0[3] - b1[3]))) == 0.0
+    assert b_hits >= 4
+    idx_mj3 = np.where(in_f3 != 0)[0]
+    m_f1_3 = in_f3[idx_mj3] == 1
+    s_hits = 0
+    for p0, p1 in zip(c3_21["simplex"], c3_19["simplex"], strict=True):
+        if p0.shape == p1.shape and p0.shape[0] == len(idx_mj3) and p0.shape[1] >= 4:
+            s_hits += 1
+            assert float(np.max(np.abs(p0[m_f1_3, :4] - p1[m_f1_3, :4]))) == 0.0
+    assert s_hits >= 2
+
+    # 2b. 5-fold level-2 counterexample (76-row parent, 2 halves: 11+10=21 -> 9+10=19)
+    in_f5 = np.concatenate(
+        [np.zeros(20, dtype=np.int64)] + [np.full(19, k, dtype=np.int64) for k in range(1, 5)]
+    )
+    idx_mj5 = np.where(in_f5 != 0)[0]
+    sf5 = (np.arange(len(idx_mj5)) % 2).astype(np.int64)
+    A5_21 = np.zeros(96, dtype=np.int8)
+    A5_21[np.where(in_f5 == 0)[0][:6]] = 1
+    A5_21[idx_mj5[sf5 == 0][:11]] = 1
+    A5_21[idx_mj5[sf5 == 1][:10]] = 1
+    A5_19 = A5_21.copy()
+    A5_19[idx_mj5[sf5 == 0][:2]] = 0
+    kw5 = _r10_nested_kw(b3_tr, b3_va, b3_q, y3, in_f5, seed_r=19)
+    c5_21 = _run_nested_capture(A5_21, kw5, fixed_2fold=sf5)
+    c5_19 = _run_nested_capture(A5_19, kw5, fixed_2fold=sf5)
+    for arm_i in (0, 1):
+        ix0, e0 = c5_21["riesz"][arm_i]["e_mj_0"]
+        ix1, e1 = c5_19["riesz"][arm_i]["e_mj_0"]
+        assert np.array_equal(ix0, ix1)
+        assert float(np.max(np.abs(e0[sf5 == 0] - e1[sf5 == 0]))) == 0.0
+    for k_cal in (2, 3):
+        assert float(np.max(np.abs(c5_21["cal"][k_cal]["mu_in"][sf5 == 0] - c5_19["cal"][k_cal]["mu_in"][sf5 == 0]))) == 0.0
+        assert float(np.max(np.abs(c5_21["cal"][k_cal]["w"][sf5 == 0] - c5_19["cal"][k_cal]["w"][sf5 == 0]))) == 0.0
+
+    # 2c. _auxiliary_propensities level-2 counterexample (src len 60: 11+10=21 -> 9+10=19)
+    ba_tr, ba_va, ba_q, ya = _build_nested_bundle(7771, 180)
+    in_fa = np.concatenate([np.zeros(60, dtype=np.int64), np.ones(60, dtype=np.int64), np.full(60, 2, dtype=np.int64)])
+    sf_a = (np.arange(60) % 2).astype(np.int64)
+    Aa_21 = np.zeros(180, dtype=np.int8)
+    Aa_21[np.where(in_fa == 0)[0][:22]] = 1
+    Aa_21[np.where(in_fa == 2)[0][:22]] = 1
+    Aa_21[np.where(in_fa == 1)[0][sf_a == 0][:11]] = 1
+    Aa_21[np.where(in_fa == 1)[0][sf_a == 1][:10]] = 1
+    Aa_19 = Aa_21.copy()
+    Aa_19[np.where(in_fa == 1)[0][sf_a == 0][:2]] = 0
+    kwa = _r10_nested_kw(ba_tr, ba_va, ba_q, ya, in_fa, seed_r=29)
+    ca_21 = _run_nested_capture(Aa_21, kwa, fixed_2fold=sf_a)
+    ca_19 = _run_nested_capture(Aa_19, kwa, fixed_2fold=sf_a)
+    for arm_i in (0, 1):
+        es0 = ca_21["riesz"][arm_i]["sub_cal_0"][2]
+        es1 = ca_19["riesz"][arm_i]["sub_cal_0"][2]
+        assert float(np.max(np.abs(es0[sf_a == 0] - es1[sf_a == 0]))) == 0.0
