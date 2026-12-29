@@ -1399,16 +1399,25 @@ def fit_fold_local_oal_propensity_blend(
 
     eta_c = max(float(eta_clip), 1e-4)
     a_max = min(1.0 / eta_c, 50.0)
-    e_in_c = np.clip(np.asarray(e_in, dtype=np.float64), eta_c, 1.0 - eta_c)
+    # Apply fold-local clipping & weight caps consistently to BOTH reference and candidate
+    # inner-OOF arrays (AUD10-M2-P1-05): outer eta_clip is used strictly for the full-tr -> va refit.
+    eta_row = np.full(n_tr, eta_c, dtype=np.float64)
+    if eta_clip_by_fold is not None:
+        for m_f in uniq_in:
+            mi_f = int(m_f)
+            if mi_f in eta_clip_by_fold:
+                eta_row[f_in == m_f] = max(float(eta_clip_by_fold[mi_f]), 1e-4)
+    a_max_row = np.minimum(1.0 / eta_row, 50.0)
+    e_in_c = np.clip(np.asarray(e_in, dtype=np.float64), eta_row, 1.0 - eta_row)
     al0_in_c = (
-        np.clip(np.asarray(alpha0_in, dtype=np.float64), 1.0, a_max)
+        np.clip(np.asarray(alpha0_in, dtype=np.float64), 1.0, a_max_row)
         if (alpha0_in is not None and np.all(np.isfinite(alpha0_in)))
-        else np.clip(1.0 / (1.0 - e_in_c), 1.0, a_max)
+        else np.clip(1.0 / (1.0 - e_in_c), 1.0, a_max_row)
     )
     al1_in_c = (
-        np.clip(np.asarray(alpha1_in, dtype=np.float64), 1.0, a_max)
+        np.clip(np.asarray(alpha1_in, dtype=np.float64), 1.0, a_max_row)
         if (alpha1_in is not None and np.all(np.isfinite(alpha1_in)))
-        else np.clip(1.0 / e_in_c, 1.0, a_max)
+        else np.clip(1.0 / e_in_c, 1.0, a_max_row)
     )
 
     # Short-circuit with exact 0.0 ULP no-op whenever existing weights already have healthy ESS.
@@ -1421,43 +1430,59 @@ def fit_fold_local_oal_propensity_blend(
     if (not math.isfinite(sd_y_tr)) or sd_y_tr <= 1e-12:
         return e_va_arr, a0_va_out, a1_va_out, diag
 
-    # 1. Strictly D_{-k}-local standardization + canonical column sorting (exact col_perm invariance)
-    tr_cols: list[np.ndarray] = []
-    va_cols: list[np.ndarray] = []
-    col_keys: list[bytes] = []
-    for j in range(X_tr_work.shape[1]):
-        c_tr = X_tr_work[:, j]
-        fin_tr = np.isfinite(c_tr)
-        if int(np.sum(fin_tr)) < 4:
-            continue
-        med_j = float(np.median(np.sort(c_tr[fin_tr])))
-        x_tr_i = np.where(fin_tr, c_tr, med_j)
-        max_a = float(np.max(np.abs(x_tr_i)))
-        if (not math.isfinite(max_a)) or max_a <= 0.0:
-            continue
-        x_tr_s = x_tr_i / max_a
-        mu_s = float(np.mean(x_tr_s))
-        xc_s = x_tr_s - mu_s
-        sd_s = math.sqrt(float(np.mean(xc_s * xc_s)))
-        if (not math.isfinite(sd_s)) or sd_s <= 1e-12:
-            continue
-        z_tr_j = np.clip(xc_s / sd_s, -8.0, 8.0)
-        c_va = X_va_work[:, j]
-        x_va_i = np.where(np.isfinite(c_va), c_va, med_j)
-        z_va_j = np.clip(((x_va_i / max_a) - mu_s) / sd_s, -8.0, 8.0)
-        tr_cols.append(z_tr_j)
-        va_cols.append(z_va_j)
-        b_pos = np.round(z_tr_j, 9).tobytes()
-        b_neg = np.round(-z_tr_j, 9).tobytes()
-        col_keys.append(b_pos if b_pos <= b_neg else b_neg)
+    # 1. Strictly fit-split-only standardization + canonical column sorting (exact col_perm invariance
+    #    AND exact 0.0 inner-fold feature cross-dependence: inner fold m fits stats ONLY on itr!).
+    def _standardize_oal_pair(
+        X_fit: np.ndarray, X_eval: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        fit_cols: list[np.ndarray] = []
+        eval_cols: list[np.ndarray] = []
+        col_keys: list[bytes] = []
+        orig_idx: list[int] = []
+        for j in range(X_fit.shape[1]):
+            c_fit = X_fit[:, j]
+            fin_fit = np.isfinite(c_fit)
+            if int(np.sum(fin_fit)) < 4:
+                continue
+            med_j = float(np.median(np.sort(c_fit[fin_fit])))
+            x_fit_i = np.where(fin_fit, c_fit, med_j)
+            max_a = float(np.max(np.abs(x_fit_i)))
+            if (not math.isfinite(max_a)) or max_a <= 0.0:
+                continue
+            x_fit_s = x_fit_i / max_a
+            mu_s = float(np.mean(x_fit_s))
+            xc_s = x_fit_s - mu_s
+            sd_s = math.sqrt(float(np.mean(xc_s * xc_s)))
+            if (not math.isfinite(sd_s)) or sd_s <= 1e-12:
+                continue
+            z_fit_j = np.clip(xc_s / sd_s, -8.0, 8.0)
+            c_ev = X_eval[:, j]
+            x_ev_i = np.where(np.isfinite(c_ev), c_ev, med_j)
+            z_ev_j = np.clip(((x_ev_i / max_a) - mu_s) / sd_s, -8.0, 8.0)
+            fit_cols.append(z_fit_j)
+            eval_cols.append(z_ev_j)
+            b_pos = np.round(z_fit_j, 9).tobytes()
+            b_neg = np.round(-z_fit_j, 9).tobytes()
+            col_keys.append(b_pos if b_pos <= b_neg else b_neg)
+            orig_idx.append(j)
+        if not fit_cols:
+            return (
+                np.zeros((X_fit.shape[0], 0), dtype=np.float64),
+                np.zeros((X_eval.shape[0], 0), dtype=np.float64),
+                np.zeros(0, dtype=np.int64),
+            )
+        ord_c = sorted(range(len(fit_cols)), key=lambda idx: col_keys[idx])
+        return (
+            np.column_stack([fit_cols[idx] for idx in ord_c]),
+            np.column_stack([eval_cols[idx] for idx in ord_c]),
+            np.asarray([orig_idx[idx] for idx in ord_c], dtype=np.int64),
+        )
 
-    if len(tr_cols) < 4:
-        return e_va_arr, a0_va_out, a1_va_out, diag
-
-    ord_cols = sorted(range(len(tr_cols)), key=lambda idx: col_keys[idx])
-    Z_tr = np.column_stack([tr_cols[idx] for idx in ord_cols])
-    Z_va = np.column_stack([va_cols[idx] for idx in ord_cols])
+    Z_tr, Z_va, orig_full = _standardize_oal_pair(X_tr_work, X_va_work)
     p_dim = int(Z_tr.shape[1])
+    if p_dim < 4:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+    full_pos_map = {int(orig_full[k]): k for k in range(p_dim)}
 
     # 2. Inner-OOF Shortreed-Ertefaie outcome-adaptive L2 logistic propensity across penalty grid.
     #    Initialize strictly with NaN (never full-tr mean(a_tr)) so skipped sparse folds cannot
@@ -1473,18 +1498,19 @@ def fit_fold_local_oal_propensity_blend(
     max_oal_cols = 48
 
     def _oal_scaled_subset(omega_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        w_max_v = float(np.max(omega_v)) if omega_v.size > 0 else 0.0
+        d_v = int(omega_v.size)
+        w_max_v = float(np.max(omega_v)) if d_v > 0 else 0.0
         if w_max_v <= 1e-12:
             return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
         w_norm_v = omega_v / w_max_v
-        if p_dim > max_oal_cols:
+        if d_v > max_oal_cols:
             # Columns with tiny omega_v have s_j ~ 1e-3 (1e6x penalty); keep top-48 canonically.
-            # Z_tr columns are already in canonical col_keys order, so stable descending sort is exact col_perm invariant!
-            top_idx = sorted(range(p_dim), key=lambda j: (-round(float(w_norm_v[j]), 10), j))[:max_oal_cols]
+            # Columns are already in canonical col_keys order, so stable descending sort is exact col_perm invariant!
+            top_idx = sorted(range(d_v), key=lambda j: (-round(float(w_norm_v[j]), 10), j))[:max_oal_cols]
             top_idx.sort()
             sel_v = np.asarray(top_idx, dtype=np.int64)
         else:
-            sel_v = np.arange(p_dim, dtype=np.int64)
+            sel_v = np.arange(d_v, dtype=np.int64)
         s_v = np.sqrt((w_norm_v[sel_v] ** 4) + eps_oal * eps_oal)
         return sel_v, s_v
 
@@ -1505,8 +1531,19 @@ def fit_fold_local_oal_propensity_blend(
             for lam in lam_grid:
                 e_oal_in_by_lam[lam][iva] = p_bar_m
             continue
-        omega_m, r2_m = _fit_arm_sym_oal_weights(Z_tr[itr], a_tr[itr], y_arr[itr])
-        omega_folds.append(omega_m)
+        Z_itr_m, Z_iva_m, orig_m = _standardize_oal_pair(X_tr_work[itr], X_tr_work[iva])
+        if Z_itr_m.shape[1] == 0:
+            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_m, 1.0 - eta_m))
+            for lam in lam_grid:
+                e_oal_in_by_lam[lam][iva] = p_bar_m
+            continue
+        omega_m, r2_m = _fit_arm_sym_oal_weights(Z_itr_m, a_tr[itr], y_arr[itr])
+        om_mapped = np.zeros(p_dim, dtype=np.float64)
+        for loc_k, oj in enumerate(orig_m):
+            pk = full_pos_map.get(int(oj))
+            if pk is not None:
+                om_mapped[pk] = float(omega_m[loc_k])
+        omega_folds.append(om_mapped)
         r2_lin_folds.append(r2_m)
         sel_m, s_m = _oal_scaled_subset(omega_m)
         if sel_m.size == 0:
@@ -1514,8 +1551,8 @@ def fit_fold_local_oal_propensity_blend(
             for lam in lam_grid:
                 e_oal_in_by_lam[lam][iva] = p_bar_m
             continue
-        Zs_itr = Z_tr[itr][:, sel_m] * s_m[None, :]
-        Zs_iva = Z_tr[iva][:, sel_m] * s_m[None, :]
+        Zs_itr = Z_itr_m[:, sel_m] * s_m[None, :]
+        Zs_iva = Z_iva_m[:, sel_m] * s_m[None, :]
         for lam in lam_grid:
             p_iva = _fit_swap_sym_l2_logistic_diag(Zs_itr, a_tr[itr], Zs_iva, lam=lam)
             e_oal_in_by_lam[lam][iva] = np.clip(p_iva, eta_m, 1.0 - eta_m)
@@ -1612,8 +1649,8 @@ def fit_fold_local_oal_propensity_blend(
         max_z_drop_arm = max(max_z_drop_arm, z_da)
         if z_dp > 1.80 or z_da > 2.00:
             continue
-        al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max)
-        al1_o = np.clip(1.0 / e_o_in, 1.0, a_max)
+        al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max_row)
+        al1_o = np.clip(1.0 / e_o_in, 1.0, a_max_row)
         for tau in tau_grid:
             al0_t = (1.0 - tau) * al0_in_c + tau * al0_o
             al1_t = (1.0 - tau) * al1_in_c + tau * al1_o

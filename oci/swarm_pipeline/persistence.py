@@ -15,6 +15,22 @@ Archive format (``format_version == "oci_causal_v1"``):
   matrices / sentence embeddings with zero raw note text, ``Y_ctx``, ``A_ctx``, or ``n_ctx``
   audit arrays).
 - Fail-closed offline neural encoder provenance & dual R9-02 SHA-256 checksum verification.
+
+Three-layer verification model (explicitly separated):
+1. **Structural validation**: strict zip/directory member whitelists, internal NPZ/LGB
+   structure & complete member-consumption checks, exact class-versioned config schemas,
+   and recursive non-coercing decoder validation for stacks, weights, calibrators,
+   projections, folds, and predictors.
+2. **Inferential consistency**: fail-closed checks on coupled cohort summaries derivable
+   from persisted training summaries (sample sizes ``n0_ctx``/``n1_ctx``, ``nu_eff``/``nu_ipw``/
+   ``ess_ate`` sample-size bounds, exact SE-component & Newcombe–Wilson boundary-floor laws,
+   ``t_crit``/CI coupling, projection dual invariants, and withheld/abstention consistency).
+   Because training rows ``(Y_ctx, A_ctx)`` are intentionally stripped for privacy, structural
+   + inferential validation cannot re-derive training outcomes from scratch.
+3. **Externally anchored model authenticity**: ``compute_saved_state_digest()`` produces a
+   format-independent 64-hex SHA-256 digest over canonical state + arrays + LGB payloads;
+   for trusted interchange, callers MUST retain this digest externally and pass
+   ``expected_digest=...`` to ``load_fitted_state()`` / ``.load()``.
 """
 from __future__ import annotations
 
@@ -111,6 +127,82 @@ _ALLOWED_OUTCOME_TYPES = frozenset({"binary", "continuous", "rmst"})
 _ALLOWED_PROJECTION_MODES = frozenset(
     {"joint_box", "constant_contrast_box", "logit_moment", "midpoint_preserving"}
 )
+_ALLOWED_ADAPTER_KEYS = frozenset({"keep_idx", "col_order", "flip_mask", "max_cols"})
+_ALLOWED_CALIBRATOR_KEYS = frozenset(
+    {
+        "kind",
+        "a",
+        "b",
+        "b2",
+        "z_center",
+        "loc",
+        "scale",
+        "clip_lo",
+        "clip_hi",
+        "logit_eps",
+        "logit_cap",
+        "x_thresholds",
+        "y_thresholds",
+        "logodds_terms",
+    }
+)
+_ALLOWED_CALIBRATOR_KINDS = frozenset(
+    {
+        "identity",
+        "const",
+        "linear",
+        "scaled_affine",
+        "isotonic",
+        "scaled_isotonic",
+        "clipped_isotonic",
+        "logit_affine",
+        "smooth_identity",
+        "smooth_logit_affine",
+        "logit_platt",
+        "beta_cal",
+        "logodds_stack",
+    }
+)
+_ALLOWED_LOGODDS_SUBKINDS = frozenset({"identity", "temperature", "platt", "beta_cal"})
+_ALLOWED_STACK_KEYS = frozenset(
+    {
+        "names",
+        "weights",
+        "models",
+        "cadence_weights",
+        "sent_set_spec",
+        "xmodal_spec",
+        "mkl_spec",
+        "hd_cols",
+        "hd_wide",
+        "adapter",
+        "adapter_wide",
+        "cate_centers",
+        "loc_m",
+        "sc_m",
+        "calibrator",
+        "clip_lo",
+        "clip_hi",
+        "clip_cand_lo",
+        "clip_cand_hi",
+        "flip_prob_output",
+        "use_logit_pool",
+    }
+)
+_ALLOWED_FOLD_SCALER_KEYS = frozenset(
+    {"n_in", "clip_value", "medians", "loc1", "scale1", "loc2", "scale2", "keep_mask"}
+)
+_ALLOWED_MIL_INTEGRATION_MODES = frozenset(
+    {"superlearner", "superlearner_repr", "concat_legacy"}
+)
+_UNSUPPORTED_EXPERIMENTAL_FLAGS = (
+    "use_neural_mil",
+    "use_phrase_adjustment",
+    "use_sparse_propensity",
+    "use_sparse_effect",
+    "use_sparse_prior",
+)
+_Z_975_NW = float(sp_stats.norm.ppf(0.975))
 _ALLOWED_STATE_KEYS = frozenset(
     {
         "estimator_class",
@@ -500,14 +592,26 @@ def _enc_adapter(ad: CanonicalAdapterSpec | None, aw: _ArrayStoreWriter) -> dict
     }
 
 
-def _dec_adapter(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> CanonicalAdapterSpec | None:
+def _dec_adapter(
+    d: Mapping[str, Any] | None,
+    arrs: Mapping[str, np.ndarray],
+    *,
+    ctx: str = "adapter",
+) -> CanonicalAdapterSpec | None:
     if d is None:
         return None
+    _check_exact_keys(d, _ALLOWED_ADAPTER_KEYS, ctx)
+    keep_idx = _get_arr(arrs, _req_str(d, "keep_idx", ctx, non_empty=True))
+    col_order = _get_arr(arrs, _req_str(d, "col_order", ctx, non_empty=True))
+    flip_mask = _get_arr(arrs, _req_str(d, "flip_mask", ctx, non_empty=True))
+    assert keep_idx is not None and col_order is not None and flip_mask is not None
+    if keep_idx.ndim != 1 or col_order.ndim != 1 or flip_mask.ndim != 1:
+        raise ValueError(f"{ctx} arrays must be 1D")
     return CanonicalAdapterSpec(
-        keep_idx=_get_arr(arrs, d["keep_idx"]),  # type: ignore[arg-type]
-        col_order=_get_arr(arrs, d["col_order"]),  # type: ignore[arg-type]
-        flip_mask=_get_arr(arrs, d["flip_mask"]),  # type: ignore[arg-type]
-        max_cols=int(d["max_cols"]),
+        keep_idx=keep_idx,
+        col_order=col_order,
+        flip_mask=flip_mask,
+        max_cols=_req_int(d, "max_cols", ctx, min_val=0),
     )
 
 
@@ -535,27 +639,80 @@ def _enc_calibrator(cal: CalibratorSpec | None, aw: _ArrayStoreWriter) -> dict[s
     }
 
 
-def _dec_calibrator(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> CalibratorSpec | None:
+def _dec_calibrator(
+    d: Mapping[str, Any] | None,
+    arrs: Mapping[str, np.ndarray],
+    *,
+    ctx: str = "calibrator",
+) -> CalibratorSpec | None:
     if d is None:
         return None
+    _check_exact_keys(d, _ALLOWED_CALIBRATOR_KEYS, ctx)
+    kind = _req_str(d, "kind", ctx, allowed=_ALLOWED_CALIBRATOR_KINDS)
+    a_v = _req_float(d, "a", ctx)
+    b_v = _req_float(d, "b", ctx)
+    b2_v = _req_float(d, "b2", ctx)
+    z_center = _req_float(d, "z_center", ctx)
+    loc = _req_float(d, "loc", ctx)
+    scale = _req_float(d, "scale", ctx)
+    clip_lo = _opt_float(d, "clip_lo", ctx)
+    clip_hi = _opt_float(d, "clip_hi", ctx)
+    if clip_lo is not None and clip_hi is not None and clip_lo > clip_hi:
+        raise ValueError(f"{ctx}.clip_lo ({clip_lo}) > {ctx}.clip_hi ({clip_hi})")
+    logit_eps = _req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
+    logit_cap = _req_float(d, "logit_cap", ctx, strictly_pos=True)
+    x_thr = _get_arr(arrs, _opt_str(d, "x_thresholds", ctx, non_empty=True))
+    y_thr = _get_arr(arrs, _opt_str(d, "y_thresholds", ctx, non_empty=True))
+    if kind in ("isotonic", "scaled_isotonic", "clipped_isotonic"):
+        if x_thr is None or y_thr is None:
+            raise ValueError(f"{ctx} kind={kind!r} requires non-null x_thresholds and y_thresholds")
+        if (
+            x_thr.ndim != 1
+            or y_thr.ndim != 1
+            or x_thr.size < 1
+            or x_thr.shape != y_thr.shape
+            or (not np.all(np.isfinite(x_thr)))
+            or (not np.all(np.isfinite(y_thr)))
+        ):
+            raise ValueError(f"{ctx} isotonic threshold arrays must be finite 1D arrays of equal length >= 1")
+    lo_terms_raw = _req_list(d, "logodds_terms", ctx)
+    lo_terms: list[tuple[float, str, list[float]]] = []
+    for idx_t, item in enumerate(lo_terms_raw):
+        if not isinstance(item, list) or len(item) != 3:
+            raise ValueError(f"{ctx}.logodds_terms[{idx_t}] must be [weight, sub_kind, params]")
+        w_t, sk_t, ps_t = item
+        if isinstance(w_t, bool) or not isinstance(w_t, (int, float)) or not math.isfinite(float(w_t)) or float(w_t) < -1e-12:
+            raise ValueError(f"{ctx}.logodds_terms[{idx_t}] invalid weight {w_t!r}")
+        if not isinstance(sk_t, str) or sk_t not in _ALLOWED_LOGODDS_SUBKINDS:
+            raise ValueError(f"{ctx}.logodds_terms[{idx_t}] invalid sub_kind {sk_t!r}")
+        if not isinstance(ps_t, list):
+            raise ValueError(f"{ctx}.logodds_terms[{idx_t}] params must be a list")
+        ps_f: list[float] = []
+        for pv in ps_t:
+            if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
+                raise ValueError(f"{ctx}.logodds_terms[{idx_t}] non-finite param {pv!r}")
+            ps_f.append(float(pv))
+        if sk_t != "identity" and len(ps_f) < 3:
+            raise ValueError(f"{ctx}.logodds_terms[{idx_t}] sub_kind={sk_t!r} requires 3 params, got {len(ps_f)}")
+        lo_terms.append((float(w_t), sk_t, ps_f))
+    if kind == "logodds_stack":
+        if not lo_terms or sum(t[0] for t in lo_terms) <= 0.0:
+            raise ValueError(f"{ctx} kind='logodds_stack' requires positive-weight logodds_terms")
     return CalibratorSpec(
-        kind=str(d["kind"]),
-        a=float(d["a"]),
-        b=float(d["b"]),
-        b2=float(d.get("b2", 1.0)),
-        z_center=float(d["z_center"]),
-        loc=float(d["loc"]),
-        scale=float(d["scale"]),
-        clip_lo=None if d.get("clip_lo") is None else float(d["clip_lo"]),
-        clip_hi=None if d.get("clip_hi") is None else float(d["clip_hi"]),
-        logit_eps=float(d["logit_eps"]),
-        logit_cap=float(d["logit_cap"]),
-        x_thresholds=_get_arr(arrs, d.get("x_thresholds")),
-        y_thresholds=_get_arr(arrs, d.get("y_thresholds")),
-        logodds_terms=[
-            (float(w), str(sk), [float(p) for p in ps])
-            for w, sk, ps in d.get("logodds_terms", [])
-        ],
+        kind=kind,
+        a=a_v,
+        b=b_v,
+        b2=b2_v,
+        z_center=z_center,
+        loc=loc,
+        scale=scale,
+        clip_lo=clip_lo,
+        clip_hi=clip_hi,
+        logit_eps=logit_eps,
+        logit_cap=logit_cap,
+        x_thresholds=x_thr,
+        y_thresholds=y_thr,
+        logodds_terms=lo_terms,
     )
 
 
@@ -585,29 +742,34 @@ def _enc_projection(pr: ProjectionParams | None, aw: _ArrayStoreWriter) -> dict[
     }
 
 
-def _dec_projection(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> ProjectionParams | None:
+def _dec_projection(
+    d: Mapping[str, Any] | None,
+    arrs: Mapping[str, np.ndarray],
+    *,
+    ctx: str = "projection",
+) -> ProjectionParams | None:
     if d is None:
         return None
     return ProjectionParams(
-        mode=str(d["mode"]),
-        is_bounded=bool(d["is_bounded"]),
-        lo=float(d["lo"]),
-        hi=float(d["hi"]),
-        psi0=float(d["psi0"]),
-        psi1=float(d["psi1"]),
-        lam0=float(d["lam0"]),
-        lam1=float(d["lam1"]),
-        c0_override=None if d.get("c0_override") is None else float(d["c0_override"]),
-        c1_override=None if d.get("c1_override") is None else float(d["c1_override"]),
-        lam_const=float(d["lam_const"]),
-        tau_c=float(d["tau_c"]),
-        upper_const=float(d["upper_const"]),
-        flat=bool(d["flat"]),
-        shift_unbounded=float(d["shift_unbounded"]),
-        lam_d=float(d["lam_d"]),
-        logit_eps=float(d["logit_eps"]),
-        pre_bin_recal=_dec_calibrator(d.get("pre_bin_recal"), arrs),
-        residual_mid_center=None if d.get("residual_mid_center") is None else float(d["residual_mid_center"]),
+        mode=_req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES),
+        is_bounded=_req_bool(d, "is_bounded", ctx),
+        lo=_req_float(d, "lo", ctx),
+        hi=_req_float(d, "hi", ctx),
+        psi0=_req_float(d, "psi0", ctx),
+        psi1=_req_float(d, "psi1", ctx),
+        lam0=_req_float(d, "lam0", ctx),
+        lam1=_req_float(d, "lam1", ctx),
+        c0_override=_opt_float(d, "c0_override", ctx),
+        c1_override=_opt_float(d, "c1_override", ctx),
+        lam_const=_req_float(d, "lam_const", ctx),
+        tau_c=_req_float(d, "tau_c", ctx),
+        upper_const=_req_float(d, "upper_const", ctx),
+        flat=_req_bool(d, "flat", ctx),
+        shift_unbounded=_req_float(d, "shift_unbounded", ctx),
+        lam_d=_req_float(d, "lam_d", ctx),
+        logit_eps=_req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
+        pre_bin_recal=_dec_calibrator(d.get("pre_bin_recal"), arrs, ctx=f"{ctx}.pre_bin_recal"),
+        residual_mid_center=_opt_float(d, "residual_mid_center", ctx),
     )
 
 
@@ -634,24 +796,33 @@ def _enc_sent_axis(ax: SentenceSetAxisSpec, aw: _ArrayStoreWriter) -> dict[str, 
 
 
 def _dec_sent_axis(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray]) -> SentenceSetAxisSpec:
+    ctx = "sent_axis"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
+    gammas_raw = _req_list(d, "gammas", ctx)
+    gammas_f: list[float] = []
+    for g in gammas_raw:
+        if isinstance(g, bool) or not isinstance(g, (int, float)) or not math.isfinite(float(g)):
+            raise ValueError(f"{ctx}.gammas contains non-finite value {g!r}")
+        gammas_f.append(float(g))
     return SentenceSetAxisSpec(
-        use_novel=bool(d["use_novel"]),
-        use_late_intra=bool(d["use_late_intra"]),
-        gammas=tuple(float(g) for g in d["gammas"]),
-        med_u=float(d["med_u"]),
-        tr_unique_embeds=_get_arr(arrs, d["tr_unique_embeds"]),  # type: ignore[arg-type]
-        W_sent=_get_arr(arrs, d["W_sent"]),  # type: ignore[arg-type]
-        w_tr_mean=_get_arr(arrs, d["w_tr_mean"]),  # type: ignore[arg-type]
-        offset_vec=_get_arr(arrs, d["offset_vec"]),  # type: ignore[arg-type]
-        sum_inv_sq=_get_arr(arrs, d["sum_inv_sq"]),  # type: ignore[arg-type]
-        s_fac=float(d["s_fac"]),
-        tied_blocks=[(int(lo), int(hi)) for lo, hi in d["tied_blocks"]],
-        feat_names=[str(s) for s in d["feat_names"]],
-        nystrom_mode=bool(d["nystrom_mode"]),
-        ny_landmarks=_get_arr(arrs, d.get("ny_landmarks")),
-        ny_W_L=_get_arr(arrs, d.get("ny_W_L")),
-        ny_W_phi=_get_arr(arrs, d.get("ny_W_phi")),
-        ny_phi_mean=_get_arr(arrs, d.get("ny_phi_mean")),
+        use_novel=_req_bool(d, "use_novel", ctx),
+        use_late_intra=_req_bool(d, "use_late_intra", ctx),
+        gammas=tuple(gammas_f),
+        med_u=_req_float(d, "med_u", ctx),
+        tr_unique_embeds=_get_arr(arrs, _req_str(d, "tr_unique_embeds", ctx, non_empty=True)),  # type: ignore[arg-type]
+        W_sent=_get_arr(arrs, _req_str(d, "W_sent", ctx, non_empty=True)),  # type: ignore[arg-type]
+        w_tr_mean=_get_arr(arrs, _req_str(d, "w_tr_mean", ctx, non_empty=True)),  # type: ignore[arg-type]
+        offset_vec=_get_arr(arrs, _req_str(d, "offset_vec", ctx, non_empty=True)),  # type: ignore[arg-type]
+        sum_inv_sq=_get_arr(arrs, _req_str(d, "sum_inv_sq", ctx, non_empty=True)),  # type: ignore[arg-type]
+        s_fac=_req_float(d, "s_fac", ctx),
+        tied_blocks=[(int(lo), int(hi)) for lo, hi in _req_list(d, "tied_blocks", ctx)],
+        feat_names=[str(s) for s in _req_list(d, "feat_names", ctx)],
+        nystrom_mode=_req_bool(d, "nystrom_mode", ctx),
+        ny_landmarks=_get_arr(arrs, _opt_str(d, "ny_landmarks", ctx, non_empty=True)),
+        ny_W_L=_get_arr(arrs, _opt_str(d, "ny_W_L", ctx, non_empty=True)),
+        ny_W_phi=_get_arr(arrs, _opt_str(d, "ny_W_phi", ctx, non_empty=True)),
+        ny_phi_mean=_get_arr(arrs, _opt_str(d, "ny_phi_mean", ctx, non_empty=True)),
     )
 
 
@@ -1370,376 +1541,507 @@ def _enc_predictor(m: Any, aw: _ArrayStoreWriter, lw: _LGBStoreWriter) -> dict[s
     raise ValueError(f"Unsupported predictor kind for serialization: {k!r}")
 
 
+_PREDICTOR_META_KEYS = frozenset({"_input_bundle", "_input_mat"})
+_PREDICTOR_REQUIRED_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "const": frozenset({"kind", "value"}),
+    "linear": frozenset(
+        {
+            "kind", "w", "b0", "is_binary", "clip_eps", "col_idx", "adapter",
+            "center", "scale", "clip_val", "w_sym", "b0_sym", "anti_sym", "input_source",
+        }
+    ),
+    "block_linear": frozenset(
+        {
+            "kind", "block_order", "means", "scales", "lambdas", "coef", "intercept",
+            "clip_val", "is_binary", "use_scaled_w", "coef_sym", "intercept_sym", "clip_eps",
+        }
+    ),
+    "lgbm": frozenset(
+        {
+            "kind", "model_key", "is_binary", "sym_model_key", "sym_mode",
+            "y_loc", "y_scale", "clip_eps", "adapter", "col_idx",
+        }
+    ),
+    "tree_forest": frozenset(
+        {
+            "kind", "children_left", "children_right", "feature", "threshold", "value",
+            "tree_offsets", "is_binary", "clip_eps", "anti_sym_forest",
+            "y_mean", "y_scale", "adapter", "col_idx",
+        }
+    ),
+    "causal_forest": frozenset({"kind", "cf_pos", "cf_neg", "y_scale", "adapter", "col_idx"}),
+    "resmlp": frozenset(
+        {
+            "kind", "weights", "is_binary", "y_loc", "y_scale", "clip_eps",
+            "sym_weights", "sym_mode", "adapter", "col_idx",
+        }
+    ),
+    "pair_spline_v2": frozenset(
+        {
+            "kind", "scan_idx", "lin_idx", "sp_specs", "pair_specs", "tri_mode",
+            "tri_s3_idx", "tri_m3", "tri_sd3", "tri_dedup", "tri_flips",
+            "tri_specs", "spline1d_specs", "head", "col_idx",
+        }
+    ),
+    "kernel_block": frozenset(
+        {"kind", "adapter", "mu_x", "scale_x", "maps", "head", "include_lin_block", "col_idx"}
+    ),
+    "additive_1d_rkhs": frozenset(
+        {"kind", "sel_cols", "mu_j", "sd_j", "blocks", "head", "anti_sym_head", "col_idx"}
+    ),
+    "mr_huber": frozenset(
+        {
+            "kind", "base_block", "base_lgb", "d0", "med_r", "d_aux", "b0_s", "w_s",
+            "b0_d", "w_d", "huber_coef", "huber_intercept", "use_huber_linear",
+            "adapter", "col_idx",
+        }
+    ),
+    "huber_r": frozenset({"kind", "jb", "adapter", "psi_r", "coef"}),
+    "x_learner": frozenset({"kind", "x0", "x1"}),
+    "dina_logit": frozenset(
+        {
+            "kind", "mode", "jb", "adapter", "col_idx", "w", "b0", "w_neg", "b0_neg",
+            "top_ds", "mu_ds", "sd_ds", "ecdf_specs", "pair_specs",
+            "th0", "n_steps", "eta", "gbdt_steps",
+        }
+    ),
+    "pooled_s_block": frozenset({"kind", "int_cols", "mu_i", "sd_i", "head", "xmodal_spec"}),
+    "pooled_s_wrapper": frozenset(
+        {"kind", "pos_model", "neg_model", "adapter", "col_idx", "xmodal_spec", "append_xmodal_parents"}
+    ),
+    "pooled_s_mkl": frozenset(
+        {"kind", "mkl_spec", "int_cols", "mu_i", "sd_i", "signed_axes", "head"}
+    ),
+    "rmst_binned": frozenset(
+        {
+            "kind", "jb_t", "jb_ev", "adapter", "bin_locs", "ev_mode",
+            "km", "b0", "w", "lgb_model_key", "ws",
+        }
+    ),
+    "rmst_exact": frozenset(
+        {
+            "kind", "jb_t", "jb_ev", "adapter", "xmodal_spec", "ev_grid",
+            "v34_exact_rmst", "mix_survival", "ev_mode", "ws", "km",
+            "ph_cols", "l0_ph", "c_ph", "l0_nph", "c_nph", "inter_spec",
+            "l0_inter", "c_inter", "lgb_spec", "pooled_ev", "gam_t", "gam_ev",
+            "lowdof_cols", "l0_lowdof", "c_lowdof", "l0_nph_lowdof",
+            "c_nph_lowdof", "ipcw_gam", "ipcw_gam_w",
+        }
+    ),
+}
+
+
 def _dec_predictor(
     d: Mapping[str, Any] | None,
     arrs: Mapping[str, np.ndarray],
     lgbs: Mapping[str, str],
+    *,
+    ctx: str = "predictor",
 ) -> Any:
     if d is None:
         return None
-    k = str(d["kind"])
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object, got {type(d).__name__}")
+    k = _req_str(d, "kind", ctx, non_empty=True)
+    req_p_keys = _PREDICTOR_REQUIRED_KEYS_BY_KIND.get(k)
+    if req_p_keys is None:
+        raise ValueError(f"Unsupported predictor kind in archive: {k!r}")
+    _check_exact_keys(d, req_p_keys | _PREDICTOR_META_KEYS, ctx, required=req_p_keys)
     obj: Any
     if k == "const":
-        obj = ConstPredictor(value=float(d["value"]))
+        obj = ConstPredictor(value=_req_float(d, "value", ctx))
     elif k == "linear":
         obj = LinearPredictor(
-            w=_get_arr(arrs, d["w"]),  # type: ignore[arg-type]
-            b0=float(d["b0"]),
-            is_binary=bool(d["is_binary"]),
-            clip_eps=float(d["clip_eps"]),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            center=_get_arr(arrs, d.get("center")),
-            scale=_get_arr(arrs, d.get("scale")),
-            clip_val=None if d.get("clip_val") is None else float(d["clip_val"]),
-            w_sym=_get_arr(arrs, d.get("w_sym")),
-            b0_sym=None if d.get("b0_sym") is None else float(d["b0_sym"]),
-            anti_sym=bool(d["anti_sym"]),
-            input_source=str(d["input_source"]),
+            w=_get_arr(arrs, _req_str(d, "w", ctx, non_empty=True)),  # type: ignore[arg-type]
+            b0=_req_float(d, "b0", ctx),
+            is_binary=_req_bool(d, "is_binary", ctx),
+            clip_eps=_req_float(d, "clip_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            center=_get_arr(arrs, _opt_str(d, "center", ctx, non_empty=True)),
+            scale=_get_arr(arrs, _opt_str(d, "scale", ctx, non_empty=True)),
+            clip_val=_opt_float(d, "clip_val", ctx),
+            w_sym=_get_arr(arrs, _opt_str(d, "w_sym", ctx, non_empty=True)),
+            b0_sym=_opt_float(d, "b0_sym", ctx),
+            anti_sym=_req_bool(d, "anti_sym", ctx),
+            input_source=_req_str(d, "input_source", ctx, non_empty=True),
         )
     elif k == "block_linear":
+        bl_ord = _req_list(d, "block_order", ctx)
+        if not all(isinstance(b, str) and b.strip() for b in bl_ord):
+            raise ValueError(f"{ctx}.block_order must contain non-empty strings")
+        means_d = _req_dict(d, "means", ctx)
+        lambdas_d = _req_dict(d, "lambdas", ctx)
+        scales_d = _req_dict(d, "scales", ctx) if "scales" in d else {}
+        lam_out: dict[str, float] = {}
+        for bk, lv in lambdas_d.items():
+            if not isinstance(bk, str):
+                raise ValueError(f"{ctx}.lambdas keys must be strings")
+            if lv is None:
+                lam_out[bk] = float("inf")
+            elif isinstance(lv, bool) or not isinstance(lv, (int, float)) or not math.isfinite(float(lv)):
+                raise ValueError(f"{ctx}.lambdas[{bk!r}] must be a finite number or null, got {lv!r}")
+            else:
+                lam_out[bk] = float(lv)
         obj = BlockLinearPredictor(
-            block_order=tuple(str(b) for b in d["block_order"]),
-            means={str(bk): _get_arr(arrs, ak) for bk, ak in d["means"].items()},  # type: ignore[misc]
-            lambdas={str(bk): (float("inf") if v is None else float(v)) for bk, v in d["lambdas"].items()},
-            coef=_get_arr(arrs, d["coef"]),  # type: ignore[arg-type]
-            intercept=float(d["intercept"]),
-            scales={str(bk): _get_arr(arrs, ak) for bk, ak in d.get("scales", {}).items()},  # type: ignore[misc]
-            clip_val=None if d.get("clip_val") is None else float(d["clip_val"]),
-            is_binary=bool(d["is_binary"]),
-            use_scaled_w=bool(d["use_scaled_w"]),
-            coef_sym=_get_arr(arrs, d.get("coef_sym")),
-            intercept_sym=None if d.get("intercept_sym") is None else float(d["intercept_sym"]),
-            clip_eps=float(d["clip_eps"]),
+            block_order=tuple(bl_ord),
+            means={str(bk): _get_arr(arrs, ak) for bk, ak in means_d.items()},  # type: ignore[misc]
+            lambdas=lam_out,
+            coef=_get_arr(arrs, _req_str(d, "coef", ctx, non_empty=True)),  # type: ignore[arg-type]
+            intercept=_req_float(d, "intercept", ctx),
+            scales={str(bk): _get_arr(arrs, ak) for bk, ak in scales_d.items()},  # type: ignore[misc]
+            clip_val=_opt_float(d, "clip_val", ctx),
+            is_binary=_req_bool(d, "is_binary", ctx),
+            use_scaled_w=_req_bool(d, "use_scaled_w", ctx),
+            coef_sym=_get_arr(arrs, _opt_str(d, "coef_sym", ctx, non_empty=True)),
+            intercept_sym=_opt_float(d, "intercept_sym", ctx),
+            clip_eps=_req_float(d, "clip_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
         )
     elif k == "lgbm":
         obj = PureLGBMPredictor(
             model_str=_get_lgb(lgbs, d.get("model_key")),
-            is_binary=bool(d["is_binary"]),
+            is_binary=_req_bool(d, "is_binary", ctx),
             sym_model_str=_get_lgb(lgbs, d.get("sym_model_key")) or None,
-            sym_mode=str(d["sym_mode"]),
-            y_loc=float(d["y_loc"]),
-            y_scale=float(d["y_scale"]),
-            clip_eps=float(d["clip_eps"]),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            sym_mode=_req_str(d, "sym_mode", ctx, non_empty=True),
+            y_loc=_req_float(d, "y_loc", ctx),
+            y_scale=_req_float(d, "y_scale", ctx, strictly_pos=True),
+            clip_eps=_req_float(d, "clip_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "tree_forest":
         obj = PureTreeForestPredictor(
-            children_left=_get_arr(arrs, d["children_left"]),  # type: ignore[arg-type]
-            children_right=_get_arr(arrs, d["children_right"]),  # type: ignore[arg-type]
-            feature=_get_arr(arrs, d["feature"]),  # type: ignore[arg-type]
-            threshold=_get_arr(arrs, d["threshold"]),  # type: ignore[arg-type]
-            value=_get_arr(arrs, d["value"]),  # type: ignore[arg-type]
-            tree_offsets=_get_arr(arrs, d["tree_offsets"]),  # type: ignore[arg-type]
-            is_binary=bool(d["is_binary"]),
-            clip_eps=float(d["clip_eps"]),
-            anti_sym_forest=_dec_predictor(d.get("anti_sym_forest"), arrs, lgbs),
-            y_mean=float(d["y_mean"]),
-            y_scale=float(d["y_scale"]),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            children_left=_get_arr(arrs, _req_str(d, "children_left", ctx, non_empty=True)),  # type: ignore[arg-type]
+            children_right=_get_arr(arrs, _req_str(d, "children_right", ctx, non_empty=True)),  # type: ignore[arg-type]
+            feature=_get_arr(arrs, _req_str(d, "feature", ctx, non_empty=True)),  # type: ignore[arg-type]
+            threshold=_get_arr(arrs, _req_str(d, "threshold", ctx, non_empty=True)),  # type: ignore[arg-type]
+            value=_get_arr(arrs, _req_str(d, "value", ctx, non_empty=True)),  # type: ignore[arg-type]
+            tree_offsets=_get_arr(arrs, _req_str(d, "tree_offsets", ctx, non_empty=True)),  # type: ignore[arg-type]
+            is_binary=_req_bool(d, "is_binary", ctx),
+            clip_eps=_req_float(d, "clip_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
+            anti_sym_forest=_dec_predictor(d.get("anti_sym_forest"), arrs, lgbs, ctx=f"{ctx}.anti_sym_forest"),
+            y_mean=_req_float(d, "y_mean", ctx),
+            y_scale=_req_float(d, "y_scale", ctx, strictly_pos=True),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "causal_forest":
-        def _dec_grf(gd: Mapping[str, Any]) -> PackedGRFForest:
+        def _dec_grf(gd: Mapping[str, Any], g_ctx: str) -> PackedGRFForest:
+            if not isinstance(gd, dict):
+                raise ValueError(f"{g_ctx} must be a JSON object")
             return PackedGRFForest(
-                children_left=_get_arr(arrs, gd["children_left"]),  # type: ignore[arg-type]
-                children_right=_get_arr(arrs, gd["children_right"]),  # type: ignore[arg-type]
-                feature=_get_arr(arrs, gd["feature"]),  # type: ignore[arg-type]
-                threshold=_get_arr(arrs, gd["threshold"]),  # type: ignore[arg-type]
-                precond=_get_arr(arrs, gd["precond"]),  # type: ignore[arg-type]
-                jac=_get_arr(arrs, gd["jac"]),  # type: ignore[arg-type]
-                tree_offsets=_get_arr(arrs, gd["tree_offsets"]),  # type: ignore[arg-type]
+                children_left=_get_arr(arrs, _req_str(gd, "children_left", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                children_right=_get_arr(arrs, _req_str(gd, "children_right", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                feature=_get_arr(arrs, _req_str(gd, "feature", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                threshold=_get_arr(arrs, _req_str(gd, "threshold", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                precond=_get_arr(arrs, _req_str(gd, "precond", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                jac=_get_arr(arrs, _req_str(gd, "jac", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                tree_offsets=_get_arr(arrs, _req_str(gd, "tree_offsets", g_ctx, non_empty=True)),  # type: ignore[arg-type]
             )
         obj = PureCausalForestPredictor(
-            cf_pos=_dec_grf(d["cf_pos"]),
-            cf_neg=_dec_grf(d["cf_neg"]),
-            y_scale=float(d.get("y_scale", 1.0)),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            cf_pos=_dec_grf(_req_dict(d, "cf_pos", ctx), f"{ctx}.cf_pos"),
+            cf_neg=_dec_grf(_req_dict(d, "cf_neg", ctx), f"{ctx}.cf_neg"),
+            y_scale=_req_float(d, "y_scale", ctx, strictly_pos=True) if "y_scale" in d else 1.0,
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "resmlp":
+        w_d = _req_dict(d, "weights", ctx)
+        sw_d = d.get("sym_weights")
+        if sw_d is not None and not isinstance(sw_d, dict):
+            raise ValueError(f"{ctx}.sym_weights must be a JSON object or null")
         obj = PureResMLPPredictor(
-            weights={str(wk): _get_arr(arrs, ak) for wk, ak in d["weights"].items()},  # type: ignore[misc]
-            is_binary=bool(d["is_binary"]),
-            y_loc=float(d["y_loc"]),
-            y_scale=float(d["y_scale"]),
-            clip_eps=float(d["clip_eps"]),
+            weights={str(wk): _get_arr(arrs, ak) for wk, ak in w_d.items()},  # type: ignore[misc]
+            is_binary=_req_bool(d, "is_binary", ctx),
+            y_loc=_req_float(d, "y_loc", ctx),
+            y_scale=_req_float(d, "y_scale", ctx, strictly_pos=True),
+            clip_eps=_req_float(d, "clip_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
             sym_weights=(
-                {str(wk): _get_arr(arrs, ak) for wk, ak in d["sym_weights"].items()}  # type: ignore[misc]
-                if d.get("sym_weights") is not None
+                {str(wk): _get_arr(arrs, ak) for wk, ak in sw_d.items()}  # type: ignore[misc]
+                if sw_d is not None
                 else None
             ),
-            sym_mode=str(d["sym_mode"]),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            sym_mode=_req_str(d, "sym_mode", ctx, non_empty=True),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "pair_spline_v2":
         obj = PairSplinePredictorV2(
-            scan_idx=_get_arr(arrs, d["scan_idx"]),  # type: ignore[arg-type]
-            lin_idx=_get_arr(arrs, d["lin_idx"]),  # type: ignore[arg-type]
-            sp_specs=[(int(c), int(ks), float(mu), float(sd), float(q)) for c, ks, mu, sd, q in d["sp_specs"]],
-            pair_specs=[(int(i), int(j), float(mu), float(sd)) for i, j, mu, sd in d["pair_specs"]],
-            tri_mode=str(d["tri_mode"]),
-            tri_s3_idx=_get_arr(arrs, d.get("tri_s3_idx")),
-            tri_m3=_get_arr(arrs, d.get("tri_m3")),
-            tri_sd3=_get_arr(arrs, d.get("tri_sd3")),
-            tri_dedup=_get_arr(arrs, d.get("tri_dedup")),
-            tri_flips=_get_arr(arrs, d.get("tri_flips")),
-            tri_specs=[(int(i), int(j), int(kk), float(mu), float(sd)) for i, j, kk, mu, sd in d["tri_specs"]],
+            scan_idx=_get_arr(arrs, _req_str(d, "scan_idx", ctx, non_empty=True)),  # type: ignore[arg-type]
+            lin_idx=_get_arr(arrs, _req_str(d, "lin_idx", ctx, non_empty=True)),  # type: ignore[arg-type]
+            sp_specs=[(int(c), int(ks), float(mu), float(sd), float(q)) for c, ks, mu, sd, q in _req_list(d, "sp_specs", ctx)],
+            pair_specs=[(int(i), int(j), float(mu), float(sd)) for i, j, mu, sd in _req_list(d, "pair_specs", ctx)],
+            tri_mode=_req_str(d, "tri_mode", ctx, non_empty=True),
+            tri_s3_idx=_get_arr(arrs, _opt_str(d, "tri_s3_idx", ctx, non_empty=True)),
+            tri_m3=_get_arr(arrs, _opt_str(d, "tri_m3", ctx, non_empty=True)),
+            tri_sd3=_get_arr(arrs, _opt_str(d, "tri_sd3", ctx, non_empty=True)),
+            tri_dedup=_get_arr(arrs, _opt_str(d, "tri_dedup", ctx, non_empty=True)),
+            tri_flips=_get_arr(arrs, _opt_str(d, "tri_flips", ctx, non_empty=True)),
+            tri_specs=[(int(i), int(j), int(kk), float(mu), float(sd)) for i, j, kk, mu, sd in _req_list(d, "tri_specs", ctx)],
             spline1d_specs=[
                 Spline1DRBFSpec(
-                    col_in_scan=int(sp1["col_in_scan"]),
-                    qs=_get_arr(arrs, sp1["qs"]),  # type: ignore[arg-type]
-                    hs=_get_arr(arrs, sp1["hs"]),  # type: ignore[arg-type]
-                    mu=_get_arr(arrs, sp1["mu"]),  # type: ignore[arg-type]
-                    sd=_get_arr(arrs, sp1["sd"]),  # type: ignore[arg-type]
+                    col_in_scan=_req_int(sp1, "col_in_scan", f"{ctx}.spline1d_specs", min_val=0),
+                    qs=_get_arr(arrs, _req_str(sp1, "qs", f"{ctx}.spline1d_specs", non_empty=True)),  # type: ignore[arg-type]
+                    hs=_get_arr(arrs, _req_str(sp1, "hs", f"{ctx}.spline1d_specs", non_empty=True)),  # type: ignore[arg-type]
+                    mu=_get_arr(arrs, _req_str(sp1, "mu", f"{ctx}.spline1d_specs", non_empty=True)),  # type: ignore[arg-type]
+                    sd=_get_arr(arrs, _req_str(sp1, "sd", f"{ctx}.spline1d_specs", non_empty=True)),  # type: ignore[arg-type]
                 )
-                for sp1 in d.get("spline1d_specs", [])
+                for sp1 in _req_list(d, "spline1d_specs", ctx)
             ],
-            head=_dec_predictor(d["head"], arrs, lgbs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "kernel_block":
         obj = KernelBlockPredictor(
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            mu_x=_get_arr(arrs, d.get("mu_x")),
-            scale_x=_get_arr(arrs, d.get("scale_x")),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            mu_x=_get_arr(arrs, _opt_str(d, "mu_x", ctx, non_empty=True)),
+            scale_x=_get_arr(arrs, _opt_str(d, "scale_x", ctx, non_empty=True)),
             maps=[
                 (
-                    str(md["name"]),
+                    _req_str(md, "name", f"{ctx}.maps", non_empty=True),
                     NystromKernelMapSpec(
-                        kind=str(md["kind"]),
-                        gamma=float(md["gamma"]),
-                        sqrt_w=_get_arr(arrs, md.get("sqrt_w")),
-                        landmarks=_get_arr(arrs, md["landmarks"]),  # type: ignore[arg-type]
-                        proj=_get_arr(arrs, md["proj"]),  # type: ignore[arg-type]
-                        rms=float(md["rms"]),
+                        kind=_req_str(md, "kind", f"{ctx}.maps", non_empty=True),
+                        gamma=_req_float(md, "gamma", f"{ctx}.maps"),
+                        sqrt_w=_get_arr(arrs, _opt_str(md, "sqrt_w", f"{ctx}.maps", non_empty=True)),
+                        landmarks=_get_arr(arrs, _req_str(md, "landmarks", f"{ctx}.maps", non_empty=True)),  # type: ignore[arg-type]
+                        proj=_get_arr(arrs, _req_str(md, "proj", f"{ctx}.maps", non_empty=True)),  # type: ignore[arg-type]
+                        rms=_req_float(md, "rms", f"{ctx}.maps"),
                     ),
                 )
-                for md in d["maps"]
+                for md in _req_list(d, "maps", ctx)
             ],
-            head=_dec_predictor(d["head"], arrs, lgbs),
-            include_lin_block=bool(d["include_lin_block"]),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
+            include_lin_block=_req_bool(d, "include_lin_block", ctx),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "additive_1d_rkhs":
         obj = Additive1DRKHSPredictor(
-            sel_cols=_get_arr(arrs, d["sel_cols"]),  # type: ignore[arg-type]
-            mu_j=_get_arr(arrs, d["mu_j"]),  # type: ignore[arg-type]
-            sd_j=_get_arr(arrs, d["sd_j"]),  # type: ignore[arg-type]
+            sel_cols=_get_arr(arrs, _req_str(d, "sel_cols", ctx, non_empty=True)),  # type: ignore[arg-type]
+            mu_j=_get_arr(arrs, _req_str(d, "mu_j", ctx, non_empty=True)),  # type: ignore[arg-type]
+            sd_j=_get_arr(arrs, _req_str(d, "sd_j", ctx, non_empty=True)),  # type: ignore[arg-type]
             blocks=[
                 (
-                    str(bd["name"]),
-                    float(bd["blk_rms"]),
+                    _req_str(bd, "name", f"{ctx}.blocks", non_empty=True),
+                    _req_float(bd, "blk_rms", f"{ctx}.blocks"),
                     [
                         Additive1DGridSpec(
-                            col_loc=int(g["col_loc"]),
-                            bw=float(g["bw"]),
-                            grid=_get_arr(arrs, g["grid"]),  # type: ignore[arg-type]
-                            W_g=_get_arr(arrs, g["W_g"]),  # type: ignore[arg-type]
-                            mu_p=_get_arr(arrs, g["mu_p"]),  # type: ignore[arg-type]
-                            rms=float(g["rms"]),
+                            col_loc=_req_int(g, "col_loc", f"{ctx}.blocks.grids", min_val=0),
+                            bw=_req_float(g, "bw", f"{ctx}.blocks.grids", strictly_pos=True),
+                            grid=_get_arr(arrs, _req_str(g, "grid", f"{ctx}.blocks.grids", non_empty=True)),  # type: ignore[arg-type]
+                            W_g=_get_arr(arrs, _req_str(g, "W_g", f"{ctx}.blocks.grids", non_empty=True)),  # type: ignore[arg-type]
+                            mu_p=_get_arr(arrs, _req_str(g, "mu_p", f"{ctx}.blocks.grids", non_empty=True)),  # type: ignore[arg-type]
+                            rms=_req_float(g, "rms", f"{ctx}.blocks.grids"),
                         )
-                        for g in bd["grids"]
+                        for g in _req_list(bd, "grids", f"{ctx}.blocks")
                     ],
                 )
-                for bd in d["blocks"]
+                for bd in _req_list(d, "blocks", ctx)
             ],
-            head=_dec_predictor(d["head"], arrs, lgbs),
-            anti_sym_head=_dec_predictor(d.get("anti_sym_head"), arrs, lgbs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
+            anti_sym_head=_dec_predictor(d.get("anti_sym_head"), arrs, lgbs, ctx=f"{ctx}.anti_sym_head"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "mr_huber":
         obj = MeanRecenterHuberPredictor(
-            base_block=_dec_predictor(d.get("base_block"), arrs, lgbs),
-            base_lgb=_dec_predictor(d.get("base_lgb"), arrs, lgbs),
-            d0=float(d["d0"]),
-            med_r=float(d["med_r"]),
-            d_aux=int(d["d_aux"]),
-            b0_s=float(d["b0_s"]),
-            w_s=_get_arr(arrs, d.get("w_s")),
-            b0_d=float(d["b0_d"]),
-            w_d=_get_arr(arrs, d.get("w_d")),
-            huber_coef=_get_arr(arrs, d.get("huber_coef")),
-            huber_intercept=float(d.get("huber_intercept", 0.0)),
-            use_huber_linear=bool(d.get("use_huber_linear", False)),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            base_block=_dec_predictor(d.get("base_block"), arrs, lgbs, ctx=f"{ctx}.base_block"),
+            base_lgb=_dec_predictor(d.get("base_lgb"), arrs, lgbs, ctx=f"{ctx}.base_lgb"),
+            d0=_req_float(d, "d0", ctx),
+            med_r=_req_float(d, "med_r", ctx),
+            d_aux=_req_int(d, "d_aux", ctx, min_val=0),
+            b0_s=_req_float(d, "b0_s", ctx),
+            w_s=_get_arr(arrs, _opt_str(d, "w_s", ctx, non_empty=True)),
+            b0_d=_req_float(d, "b0_d", ctx),
+            w_d=_get_arr(arrs, _opt_str(d, "w_d", ctx, non_empty=True)),
+            huber_coef=_get_arr(arrs, _opt_str(d, "huber_coef", ctx, non_empty=True)),
+            huber_intercept=_req_float(d, "huber_intercept", ctx) if "huber_intercept" in d else 0.0,
+            use_huber_linear=_req_bool(d, "use_huber_linear", ctx) if "use_huber_linear" in d else False,
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
         )
     elif k == "huber_r":
         obj = HuberRLearnerPredictor(
-            jb=_dec_predictor(d["jb"], arrs, lgbs),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            psi_r=float(d["psi_r"]),
-            coef=_get_arr(arrs, d["coef"]),  # type: ignore[arg-type]
+            jb=_dec_predictor(d["jb"], arrs, lgbs, ctx=f"{ctx}.jb"),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            psi_r=_req_float(d, "psi_r", ctx),
+            coef=_get_arr(arrs, _req_str(d, "coef", ctx, non_empty=True)),  # type: ignore[arg-type]
         )
     elif k == "x_learner":
         obj = XLearnerPredictor(
-            x0=_dec_predictor(d["x0"], arrs, lgbs),
-            x1=_dec_predictor(d["x1"], arrs, lgbs),
+            x0=_dec_predictor(d["x0"], arrs, lgbs, ctx=f"{ctx}.x0"),
+            x1=_dec_predictor(d["x1"], arrs, lgbs, ctx=f"{ctx}.x1"),
         )
     elif k == "dina_logit":
         obj = DinaLogitPredictor(
-            mode=str(d["mode"]),
-            jb=_dec_predictor(d.get("jb"), arrs, lgbs),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
-            w=_get_arr(arrs, d.get("w")),
-            b0=float(d["b0"]),
-            w_neg=_get_arr(arrs, d.get("w_neg")),
-            b0_neg=float(d["b0_neg"]),
-            top_ds=_get_arr(arrs, d.get("top_ds")),
-            mu_ds=_get_arr(arrs, d.get("mu_ds")),
-            sd_ds=_get_arr(arrs, d.get("sd_ds")),
+            mode=_req_str(d, "mode", ctx, non_empty=True),
+            jb=_dec_predictor(d.get("jb"), arrs, lgbs, ctx=f"{ctx}.jb"),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
+            w=_get_arr(arrs, _opt_str(d, "w", ctx, non_empty=True)),
+            b0=_req_float(d, "b0", ctx),
+            w_neg=_get_arr(arrs, _opt_str(d, "w_neg", ctx, non_empty=True)),
+            b0_neg=_req_float(d, "b0_neg", ctx),
+            top_ds=_get_arr(arrs, _opt_str(d, "top_ds", ctx, non_empty=True)),
+            mu_ds=_get_arr(arrs, _opt_str(d, "mu_ds", ctx, non_empty=True)),
+            sd_ds=_get_arr(arrs, _opt_str(d, "sd_ds", ctx, non_empty=True)),
             ecdf_specs=[
                 (
-                    int(es["j_loc"]),
-                    _get_arr(arrs, es["u_vals"]),  # type: ignore[misc]
-                    _get_arr(arrs, es["cdf_v"]),  # type: ignore[misc]
-                    [(int(ih), float(mb), float(sb)) for ih, mb, sb in es["norm_specs"]],
+                    _req_int(es, "j_loc", f"{ctx}.ecdf_specs", min_val=0),
+                    _get_arr(arrs, _req_str(es, "u_vals", f"{ctx}.ecdf_specs", non_empty=True)),  # type: ignore[misc]
+                    _get_arr(arrs, _req_str(es, "cdf_v", f"{ctx}.ecdf_specs", non_empty=True)),  # type: ignore[misc]
+                    [(int(ih), float(mb), float(sb)) for ih, mb, sb in _req_list(es, "norm_specs", f"{ctx}.ecdf_specs")],
                 )
-                for es in d.get("ecdf_specs", [])
+                for es in _req_list(d, "ecdf_specs", ctx)
             ],
-            pair_specs=[(int(i), int(j), float(mp), float(sp)) for i, j, mp, sp in d.get("pair_specs", [])],
-            th0=float(d["th0"]),
-            n_steps=int(d["n_steps"]),
-            eta=float(d["eta"]),
-            gbdt_steps=[_dec_predictor(st, arrs, lgbs) for st in d.get("gbdt_steps", [])],
+            pair_specs=[(int(i), int(j), float(mp), float(sp)) for i, j, mp, sp in _req_list(d, "pair_specs", ctx)],
+            th0=_req_float(d, "th0", ctx),
+            n_steps=_req_int(d, "n_steps", ctx, min_val=0),
+            eta=_req_float(d, "eta", ctx),
+            gbdt_steps=[
+                _dec_predictor(st, arrs, lgbs, ctx=f"{ctx}.gbdt_steps[{si}]")
+                for si, st in enumerate(_req_list(d, "gbdt_steps", ctx))
+            ],
         )
     elif k == "pooled_s_block":
         obj = PooledSBlockPredictor(
-            int_cols=_get_arr(arrs, d["int_cols"]),  # type: ignore[arg-type]
-            mu_i=_get_arr(arrs, d["mu_i"]),  # type: ignore[arg-type]
-            sd_i=_get_arr(arrs, d["sd_i"]),  # type: ignore[arg-type]
-            head=_dec_predictor(d["head"], arrs, lgbs),
+            int_cols=_get_arr(arrs, _req_str(d, "int_cols", ctx, non_empty=True)),  # type: ignore[arg-type]
+            mu_i=_get_arr(arrs, _req_str(d, "mu_i", ctx, non_empty=True)),  # type: ignore[arg-type]
+            sd_i=_get_arr(arrs, _req_str(d, "sd_i", ctx, non_empty=True)),  # type: ignore[arg-type]
+            head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
             xmodal_spec=_dec_xmodal(d.get("xmodal_spec"), arrs),
         )
     elif k == "pooled_s_wrapper":
         obj = PooledSWrapperPredictor(
-            pos_model=_dec_predictor(d["pos_model"], arrs, lgbs),
-            neg_model=_dec_predictor(d["neg_model"], arrs, lgbs),
-            adapter=_dec_adapter(d.get("adapter"), arrs),
-            col_idx=_get_arr(arrs, d.get("col_idx")),
+            pos_model=_dec_predictor(d["pos_model"], arrs, lgbs, ctx=f"{ctx}.pos_model"),
+            neg_model=_dec_predictor(d["neg_model"], arrs, lgbs, ctx=f"{ctx}.neg_model"),
+            adapter=_dec_adapter(d.get("adapter"), arrs, ctx=f"{ctx}.adapter"),
+            col_idx=_get_arr(arrs, _opt_str(d, "col_idx", ctx, non_empty=True)),
             xmodal_spec=_dec_xmodal(d.get("xmodal_spec"), arrs),
-            append_xmodal_parents=bool(d["append_xmodal_parents"]),
+            append_xmodal_parents=_req_bool(d, "append_xmodal_parents", ctx),
         )
     elif k == "pooled_s_mkl":
         obj = PooledSMKLPredictor(
             mkl_spec=_dec_mkl(d["mkl_spec"], arrs),  # type: ignore[arg-type]
-            int_cols=_get_arr(arrs, d["int_cols"]),  # type: ignore[arg-type]
-            mu_i=_get_arr(arrs, d["mu_i"]),  # type: ignore[arg-type]
-            sd_i=_get_arr(arrs, d["sd_i"]),  # type: ignore[arg-type]
-            signed_axes=[(str(bnm), int(j_ax)) for bnm, j_ax in d.get("signed_axes", [])],
-            head=_dec_predictor(d["head"], arrs, lgbs),
+            int_cols=_get_arr(arrs, _req_str(d, "int_cols", ctx, non_empty=True)),  # type: ignore[arg-type]
+            mu_i=_get_arr(arrs, _req_str(d, "mu_i", ctx, non_empty=True)),  # type: ignore[arg-type]
+            sd_i=_get_arr(arrs, _req_str(d, "sd_i", ctx, non_empty=True)),  # type: ignore[arg-type]
+            signed_axes=[(str(bnm), int(j_ax)) for bnm, j_ax in _req_list(d, "signed_axes", ctx)],
+            head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
         )
     elif k == "rmst_binned":
         obj = BinnedRMSTArmPredictor(
-            jb_t=_dec_predictor(d["jb_t"], arrs, lgbs),
-            jb_ev=_dec_predictor(d["jb_ev"], arrs, lgbs),
-            adapter=_dec_adapter(d["adapter"], arrs),  # type: ignore[arg-type]
-            bin_locs=_get_arr(arrs, d["bin_locs"]),  # type: ignore[arg-type]
-            ev_mode=str(d["ev_mode"]),
-            km=_get_arr(arrs, d["km"]),  # type: ignore[arg-type]
-            b0=float(d.get("b0", 0.0)),
-            w=_get_arr(arrs, d.get("w")),
+            jb_t=_dec_predictor(d["jb_t"], arrs, lgbs, ctx=f"{ctx}.jb_t"),
+            jb_ev=_dec_predictor(d["jb_ev"], arrs, lgbs, ctx=f"{ctx}.jb_ev"),
+            adapter=_dec_adapter(d["adapter"], arrs, ctx=f"{ctx}.adapter"),  # type: ignore[arg-type]
+            bin_locs=_get_arr(arrs, _req_str(d, "bin_locs", ctx, non_empty=True)),  # type: ignore[arg-type]
+            ev_mode=_req_str(d, "ev_mode", ctx, non_empty=True),
+            km=_get_arr(arrs, _req_str(d, "km", ctx, non_empty=True)),  # type: ignore[arg-type]
+            b0=_req_float(d, "b0", ctx) if "b0" in d else 0.0,
+            w=_get_arr(arrs, _opt_str(d, "w", ctx, non_empty=True)),
             lgb_model_str=_get_lgb(lgbs, d.get("lgb_model_key")),
-            ws=_get_arr(arrs, d.get("ws")),
+            ws=_get_arr(arrs, _opt_str(d, "ws", ctx, non_empty=True)),
         )
     elif k == "rmst_exact":
-        def _dec_bc(bd: Mapping[str, Any] | None) -> BreslowCoefSpec | None:
+        def _dec_bc(bd: Mapping[str, Any] | None, b_ctx: str) -> BreslowCoefSpec | None:
             if bd is None:
                 return None
+            if not isinstance(bd, dict):
+                raise ValueError(f"{b_ctx} must be a JSON object")
             return BreslowCoefSpec(
-                is_clipped=bool(bd["is_clipped"]),
-                coef=_get_arr(arrs, bd["coef"]),  # type: ignore[arg-type]
-                center=_get_arr(arrs, bd.get("center")),
-                scale=_get_arr(arrs, bd.get("scale")),
+                is_clipped=_req_bool(bd, "is_clipped", b_ctx),
+                coef=_get_arr(arrs, _req_str(bd, "coef", b_ctx, non_empty=True)),  # type: ignore[arg-type]
+                center=_get_arr(arrs, _opt_str(bd, "center", b_ctx, non_empty=True)),
+                scale=_get_arr(arrs, _opt_str(bd, "scale", b_ctx, non_empty=True)),
             )
 
-        def _dec_ci(cd: Mapping[str, Any] | None) -> CoxInterSpec | None:
+        def _dec_ci(cd: Mapping[str, Any] | None, c_ctx: str) -> CoxInterSpec | None:
             if cd is None:
                 return None
+            if not isinstance(cd, dict):
+                raise ValueError(f"{c_ctx} must be a JSON object")
             return CoxInterSpec(
-                cols=_get_arr(arrs, cd["cols"]),  # type: ignore[arg-type]
-                flips=_get_arr(arrs, cd["flips"]),  # type: ignore[arg-type]
-                mu=_get_arr(arrs, cd["mu"]),  # type: ignore[arg-type]
-                sd=_get_arr(arrs, cd["sd"]),  # type: ignore[arg-type]
+                cols=_get_arr(arrs, _req_str(cd, "cols", c_ctx, non_empty=True)),  # type: ignore[arg-type]
+                flips=_get_arr(arrs, _req_str(cd, "flips", c_ctx, non_empty=True)),  # type: ignore[arg-type]
+                mu=_get_arr(arrs, _req_str(cd, "mu", c_ctx, non_empty=True)),  # type: ignore[arg-type]
+                sd=_get_arr(arrs, _req_str(cd, "sd", c_ctx, non_empty=True)),  # type: ignore[arg-type]
             )
 
-        def _dec_lgbh(ld: Mapping[str, Any] | None) -> ExactLGBHazardSpec | None:
+        def _dec_lgbh(ld: Mapping[str, Any] | None, l_ctx: str) -> ExactLGBHazardSpec | None:
             if ld is None:
                 return None
+            if not isinstance(ld, dict):
+                raise ValueError(f"{l_ctx} must be a JSON object")
             return ExactLGBHazardSpec(
-                edges=_get_arr(arrs, ld["edges"]),  # type: ignore[arg-type]
-                is_poisson=bool(ld["is_poisson"]),
-                base_rate=float(ld["base_rate"]),
-                bin_rates=_get_arr(arrs, ld.get("bin_rates")),
+                edges=_get_arr(arrs, _req_str(ld, "edges", l_ctx, non_empty=True)),  # type: ignore[arg-type]
+                is_poisson=_req_bool(ld, "is_poisson", l_ctx),
+                base_rate=_req_float(ld, "base_rate", l_ctx),
+                bin_rates=_get_arr(arrs, _opt_str(ld, "bin_rates", l_ctx, non_empty=True)),
                 model_str=_get_lgb(lgbs, ld.get("model_key")),
             )
 
-        def _dec_pev(pd: Mapping[str, Any] | None) -> PooledRMSTEvSpec | None:
+        def _dec_pev(pd: Mapping[str, Any] | None, p_ctx: str) -> PooledRMSTEvSpec | None:
             if pd is None:
                 return None
+            if not isinstance(pd, dict):
+                raise ValueError(f"{p_ctx} must be a JSON object")
             return PooledRMSTEvSpec(
-                jb_t=_dec_predictor(pd["jb_t"], arrs, lgbs),
-                jb_ev=_dec_predictor(pd["jb_ev"], arrs, lgbs),
-                adapter=_dec_adapter(pd["adapter"], arrs),  # type: ignore[arg-type]
+                jb_t=_dec_predictor(pd["jb_t"], arrs, lgbs, ctx=f"{p_ctx}.jb_t"),
+                jb_ev=_dec_predictor(pd["jb_ev"], arrs, lgbs, ctx=f"{p_ctx}.jb_ev"),
+                adapter=_dec_adapter(pd["adapter"], arrs, ctx=f"{p_ctx}.adapter"),  # type: ignore[arg-type]
                 xmodal_spec=_dec_xmodal(pd.get("xmodal_spec"), arrs),
-                z_keep_cols=_get_arr(arrs, pd.get("z_keep_cols")),
-                int_cols=_get_arr(arrs, pd["int_cols"]),  # type: ignore[arg-type]
-                int_mu=_get_arr(arrs, pd["int_mu"]),  # type: ignore[arg-type]
-                int_sd=_get_arr(arrs, pd["int_sd"]),  # type: ignore[arg-type]
-                ce_grid=_get_arr(arrs, pd["ce_grid"]),  # type: ignore[arg-type]
-                pooled_sign=float(pd["pooled_sign"]),
-                cox_pos_l0=_get_arr(arrs, pd.get("cox_pos_l0")),
-                cox_pos_c=_dec_bc(pd.get("cox_pos_c")),
-                cox_neg_l0=_get_arr(arrs, pd.get("cox_neg_l0")),
-                cox_neg_c=_dec_bc(pd.get("cox_neg_c")),
-                lgb_pos=_dec_lgbh(pd.get("lgb_pos")),
-                lgb_neg=_dec_lgbh(pd.get("lgb_neg")),
-                gam_t=_dec_predictor(pd.get("gam_t"), arrs, lgbs),
-                gam_ev=_dec_predictor(pd.get("gam_ev"), arrs, lgbs),
+                z_keep_cols=_get_arr(arrs, _opt_str(pd, "z_keep_cols", p_ctx, non_empty=True)),
+                int_cols=_get_arr(arrs, _req_str(pd, "int_cols", p_ctx, non_empty=True)),  # type: ignore[arg-type]
+                int_mu=_get_arr(arrs, _req_str(pd, "int_mu", p_ctx, non_empty=True)),  # type: ignore[arg-type]
+                int_sd=_get_arr(arrs, _req_str(pd, "int_sd", p_ctx, non_empty=True)),  # type: ignore[arg-type]
+                ce_grid=_get_arr(arrs, _req_str(pd, "ce_grid", p_ctx, non_empty=True)),  # type: ignore[arg-type]
+                pooled_sign=_req_float(pd, "pooled_sign", p_ctx),
+                cox_pos_l0=_get_arr(arrs, _opt_str(pd, "cox_pos_l0", p_ctx, non_empty=True)),
+                cox_pos_c=_dec_bc(pd.get("cox_pos_c"), f"{p_ctx}.cox_pos_c"),
+                cox_neg_l0=_get_arr(arrs, _opt_str(pd, "cox_neg_l0", p_ctx, non_empty=True)),
+                cox_neg_c=_dec_bc(pd.get("cox_neg_c"), f"{p_ctx}.cox_neg_c"),
+                lgb_pos=_dec_lgbh(pd.get("lgb_pos"), f"{p_ctx}.lgb_pos"),
+                lgb_neg=_dec_lgbh(pd.get("lgb_neg"), f"{p_ctx}.lgb_neg"),
+                gam_t=_dec_predictor(pd.get("gam_t"), arrs, lgbs, ctx=f"{p_ctx}.gam_t"),
+                gam_ev=_dec_predictor(pd.get("gam_ev"), arrs, lgbs, ctx=f"{p_ctx}.gam_ev"),
             )
 
         obj = ExactRMSTArmPredictor(
-            jb_t=_dec_predictor(d["jb_t"], arrs, lgbs),
-            jb_ev=_dec_predictor(d["jb_ev"], arrs, lgbs),
-            adapter=_dec_adapter(d["adapter"], arrs),  # type: ignore[arg-type]
+            jb_t=_dec_predictor(d["jb_t"], arrs, lgbs, ctx=f"{ctx}.jb_t"),
+            jb_ev=_dec_predictor(d["jb_ev"], arrs, lgbs, ctx=f"{ctx}.jb_ev"),
+            adapter=_dec_adapter(d["adapter"], arrs, ctx=f"{ctx}.adapter"),  # type: ignore[arg-type]
             xmodal_spec=_dec_xmodal(d.get("xmodal_spec"), arrs),
-            ev_grid=_get_arr(arrs, d["ev_grid"]),  # type: ignore[arg-type]
-            v34_exact_rmst=bool(d["v34_exact_rmst"]),
-            mix_survival=bool(d["mix_survival"]),
-            ev_mode=str(d["ev_mode"]),
-            ws=_get_arr(arrs, d["ws"]),  # type: ignore[arg-type]
-            km=_get_arr(arrs, d["km"]),  # type: ignore[arg-type]
-            ph_cols=_get_arr(arrs, d.get("ph_cols")),
-            l0_ph=_get_arr(arrs, d.get("l0_ph")),
-            c_ph=_dec_bc(d.get("c_ph")),
-            l0_nph=_get_arr(arrs, d.get("l0_nph")),
-            c_nph=_dec_bc(d.get("c_nph")),
-            inter_spec=_dec_ci(d.get("inter_spec")),
-            l0_inter=_get_arr(arrs, d.get("l0_inter")),
-            c_inter=_dec_bc(d.get("c_inter")),
-            lgb_spec=_dec_lgbh(d.get("lgb_spec")),
-            pooled_ev=_dec_pev(d.get("pooled_ev")),
-            gam_t=_dec_predictor(d.get("gam_t"), arrs, lgbs),
-            gam_ev=_dec_predictor(d.get("gam_ev"), arrs, lgbs),
-            lowdof_cols=_get_arr(arrs, d.get("lowdof_cols")),
-            l0_lowdof=_get_arr(arrs, d.get("l0_lowdof")),
-            c_lowdof=_dec_bc(d.get("c_lowdof")),
-            l0_nph_lowdof=_get_arr(arrs, d.get("l0_nph_lowdof")),
-            c_nph_lowdof=_dec_bc(d.get("c_nph_lowdof")),
-            ipcw_gam=_dec_predictor(d.get("ipcw_gam"), arrs, lgbs),
-            ipcw_gam_w=float(d.get("ipcw_gam_w", 0.0)),
+            ev_grid=_get_arr(arrs, _req_str(d, "ev_grid", ctx, non_empty=True)),  # type: ignore[arg-type]
+            v34_exact_rmst=_req_bool(d, "v34_exact_rmst", ctx),
+            mix_survival=_req_bool(d, "mix_survival", ctx),
+            ev_mode=_req_str(d, "ev_mode", ctx, non_empty=True),
+            ws=_get_arr(arrs, _req_str(d, "ws", ctx, non_empty=True)),  # type: ignore[arg-type]
+            km=_get_arr(arrs, _req_str(d, "km", ctx, non_empty=True)),  # type: ignore[arg-type]
+            ph_cols=_get_arr(arrs, _opt_str(d, "ph_cols", ctx, non_empty=True)),
+            l0_ph=_get_arr(arrs, _opt_str(d, "l0_ph", ctx, non_empty=True)),
+            c_ph=_dec_bc(d.get("c_ph"), f"{ctx}.c_ph"),
+            l0_nph=_get_arr(arrs, _opt_str(d, "l0_nph", ctx, non_empty=True)),
+            c_nph=_dec_bc(d.get("c_nph"), f"{ctx}.c_nph"),
+            inter_spec=_dec_ci(d.get("inter_spec"), f"{ctx}.inter_spec"),
+            l0_inter=_get_arr(arrs, _opt_str(d, "l0_inter", ctx, non_empty=True)),
+            c_inter=_dec_bc(d.get("c_inter"), f"{ctx}.c_inter"),
+            lgb_spec=_dec_lgbh(d.get("lgb_spec"), f"{ctx}.lgb_spec"),
+            pooled_ev=_dec_pev(d.get("pooled_ev"), f"{ctx}.pooled_ev"),
+            gam_t=_dec_predictor(d.get("gam_t"), arrs, lgbs, ctx=f"{ctx}.gam_t"),
+            gam_ev=_dec_predictor(d.get("gam_ev"), arrs, lgbs, ctx=f"{ctx}.gam_ev"),
+            lowdof_cols=_get_arr(arrs, _opt_str(d, "lowdof_cols", ctx, non_empty=True)),
+            l0_lowdof=_get_arr(arrs, _opt_str(d, "l0_lowdof", ctx, non_empty=True)),
+            c_lowdof=_dec_bc(d.get("c_lowdof"), f"{ctx}.c_lowdof"),
+            l0_nph_lowdof=_get_arr(arrs, _opt_str(d, "l0_nph_lowdof", ctx, non_empty=True)),
+            c_nph_lowdof=_dec_bc(d.get("c_nph_lowdof"), f"{ctx}.c_nph_lowdof"),
+            ipcw_gam=_dec_predictor(d.get("ipcw_gam"), arrs, lgbs, ctx=f"{ctx}.ipcw_gam"),
+            ipcw_gam_w=_req_float(d, "ipcw_gam_w", ctx) if "ipcw_gam_w" in d else 0.0,
         )
     else:
         raise ValueError(f"Unsupported predictor kind in archive: {k!r}")
 
     if "_input_bundle" in d:
-        obj._input_bundle = str(d["_input_bundle"])
+        obj._input_bundle = _req_str(d, "_input_bundle", ctx, non_empty=True)
     if "_input_mat" in d:
-        obj._input_mat = str(d["_input_mat"])
+        obj._input_mat = _req_str(d, "_input_mat", ctx, non_empty=True)
     return obj
 
 
@@ -1779,36 +2081,145 @@ def _dec_stack(
     d: Mapping[str, Any] | None,
     arrs: Mapping[str, np.ndarray],
     lgbs: Mapping[str, str],
+    *,
+    ctx: str = "stack",
+    allowed_external_names: frozenset[str] = frozenset(),
+    allow_flip_prob: bool = False,
+    allow_logit_pool: bool = True,
+    expected_clip_lo: float | None = None,
+    expected_clip_hi: float | None = None,
 ) -> CandidateStackSpec | None:
     if d is None:
         return None
-    ss_d = d.get("sent_set_spec")
+    _check_exact_keys(d, _ALLOWED_STACK_KEYS, ctx)
+    names_raw = _req_list(d, "names", ctx)
+    if len(names_raw) < 1:
+        raise ValueError(f"{ctx}.names must be a non-empty list of candidate names")
+    names: list[str] = []
+    seen_names: set[str] = set()
+    for idx_n, s in enumerate(names_raw):
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError(f"{ctx}.names[{idx_n}] must be a non-empty string, got {s!r}")
+        if s in seen_names:
+            raise ValueError(f"{ctx}.names contains duplicate candidate name {s!r}")
+        seen_names.add(s)
+        names.append(s)
+
+    w_key = _req_str(d, "weights", ctx, non_empty=True)
+    weights = _get_arr(arrs, w_key)
+    assert weights is not None
+    if weights.ndim != 1 or weights.dtype == np.bool_ or not np.issubdtype(weights.dtype, np.number):
+        raise ValueError(f"{ctx}.weights must be a 1D numeric array, got shape={weights.shape}, dtype={weights.dtype}")
+    if int(weights.shape[0]) != len(names):
+        raise ValueError(
+            f"{ctx}.weights length ({int(weights.shape[0])}) != len({ctx}.names) ({len(names)})"
+        )
+    w_f = np.asarray(weights, dtype=np.float64)
+    if not np.all(np.isfinite(w_f)):
+        raise ValueError(f"{ctx}.weights contains non-finite values")
+    if np.any(w_f < -1e-12):
+        raise ValueError(f"{ctx}.weights contains negative value ({float(np.min(w_f))})")
+    w_sum = float(np.sum(w_f))
+    if abs(w_sum - 1.0) > 1e-6:
+        raise ValueError(f"{ctx}.weights must be simplex-normalized (sum == 1.0), got sum={w_sum}")
+
+    models_raw = _req_dict(d, "models", ctx)
+    models: dict[str, Any] = {}
+    for nm, md in models_raw.items():
+        if not isinstance(nm, str) or nm not in seen_names:
+            raise ValueError(f"{ctx}.models contains unknown candidate key {nm!r} not in {ctx}.names")
+        if not isinstance(md, dict):
+            raise ValueError(f"{ctx}.models[{nm!r}] must be a JSON object")
+        models[nm] = _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.models[{nm!r}]")
+    for nm, w_j in zip(names, w_f, strict=True):
+        if abs(float(w_j)) > 0.0 and (nm not in models) and (nm not in allowed_external_names):
+            raise ValueError(
+                f"{ctx} positive-weight candidate {nm!r} (w={float(w_j):.6g}) missing from models and allowed external inputs"
+            )
+
+    cw = _get_arr(arrs, _opt_str(d, "cadence_weights", ctx, non_empty=True))
+    if cw is not None:
+        if cw.ndim != 1 or cw.dtype == np.bool_ or not np.issubdtype(cw.dtype, np.number):
+            raise ValueError(f"{ctx}.cadence_weights must be a 1D numeric array")
+        cw_f = np.asarray(cw, dtype=np.float64)
+        if (not np.all(np.isfinite(cw_f))) or np.any(cw_f < 0.0):
+            raise ValueError(f"{ctx}.cadence_weights must contain finite non-negative numbers")
+
+    ss_d = d["sent_set_spec"]
+    if ss_d is not None:
+        _check_exact_keys(ss_d, frozenset({"axes"}), f"{ctx}.sent_set_spec")
+        ss_axes_raw = _req_list(ss_d, "axes", f"{ctx}.sent_set_spec")
+        sent_set_spec = FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in ss_axes_raw])
+    else:
+        sent_set_spec = None
+
+    hd_cols = _get_arr(arrs, _opt_str(d, "hd_cols", ctx, non_empty=True))
+    if hd_cols is not None:
+        if hd_cols.ndim != 1 or hd_cols.dtype == np.bool_ or not np.issubdtype(hd_cols.dtype, np.integer):
+            raise ValueError(f"{ctx}.hd_cols must be a 1D integer array")
+        if hd_cols.size > 0 and int(np.min(hd_cols)) < 0:
+            raise ValueError(f"{ctx}.hd_cols must contain non-negative indices")
+    hd_wide = _get_arr(arrs, _opt_str(d, "hd_wide", ctx, non_empty=True))
+    if hd_wide is not None:
+        if hd_wide.ndim != 1 or hd_wide.dtype == np.bool_ or not np.issubdtype(hd_wide.dtype, np.integer):
+            raise ValueError(f"{ctx}.hd_wide must be a 1D integer array")
+        if hd_wide.size > 0 and int(np.min(hd_wide)) < 0:
+            raise ValueError(f"{ctx}.hd_wide must contain non-negative indices")
+
+    cc_raw = _req_dict(d, "cate_centers", ctx)
+    cate_centers: dict[str, float] = {}
+    for ck, cv in cc_raw.items():
+        if not isinstance(ck, str) or ck not in seen_names:
+            raise ValueError(f"{ctx}.cate_centers key {ck!r} is not in {ctx}.names")
+        if isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(float(cv)):
+            raise ValueError(f"{ctx}.cate_centers[{ck!r}] must be a finite number, got {cv!r}")
+        cate_centers[ck] = float(cv)
+
+    loc_m = _req_float(d, "loc_m", ctx)
+    sc_m = _req_float(d, "sc_m", ctx, strictly_pos=True)
+    clip_lo = _opt_float(d, "clip_lo", ctx)
+    clip_hi = _opt_float(d, "clip_hi", ctx)
+    if clip_lo is not None and clip_hi is not None and clip_lo > clip_hi:
+        raise ValueError(f"{ctx}.clip_lo ({clip_lo}) > {ctx}.clip_hi ({clip_hi})")
+    if expected_clip_lo is not None:
+        if clip_lo is None or abs(clip_lo - expected_clip_lo) > 1e-12:
+            raise ValueError(f"{ctx}.clip_lo ({clip_lo!r}) inconsistent with expected {expected_clip_lo}")
+    if expected_clip_hi is not None:
+        if clip_hi is None or abs(clip_hi - expected_clip_hi) > 1e-12:
+            raise ValueError(f"{ctx}.clip_hi ({clip_hi!r}) inconsistent with expected {expected_clip_hi}")
+    clip_cand_lo = _opt_float(d, "clip_cand_lo", ctx)
+    clip_cand_hi = _opt_float(d, "clip_cand_hi", ctx)
+    if clip_cand_lo is not None and clip_cand_hi is not None and clip_cand_lo > clip_cand_hi:
+        raise ValueError(f"{ctx}.clip_cand_lo ({clip_cand_lo}) > {ctx}.clip_cand_hi ({clip_cand_hi})")
+    flip_prob_output = _req_bool(d, "flip_prob_output", ctx)
+    if (not allow_flip_prob) and flip_prob_output:
+        raise ValueError(f"{ctx}.flip_prob_output must be False for this stack stage")
+    use_logit_pool = _req_bool(d, "use_logit_pool", ctx)
+    if (not allow_logit_pool) and use_logit_pool:
+        raise ValueError(f"{ctx}.use_logit_pool must be False for this stack stage")
+
     return CandidateStackSpec(
-        names=[str(s) for s in d["names"]],
-        weights=_get_arr(arrs, d["weights"]),  # type: ignore[arg-type]
-        models={str(nm): _dec_predictor(md, arrs, lgbs) for nm, md in d["models"].items()},
-        cadence_weights=_get_arr(arrs, d.get("cadence_weights")),
-        sent_set_spec=(
-            FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in ss_d["axes"]])
-            if ss_d is not None
-            else None
-        ),
-        xmodal_spec=_dec_xmodal(d.get("xmodal_spec"), arrs),
-        mkl_spec=_dec_mkl(d.get("mkl_spec"), arrs),
-        hd_cols=_get_arr(arrs, d.get("hd_cols")),
-        hd_wide=_get_arr(arrs, d.get("hd_wide")),
-        adapter=_dec_adapter(d.get("adapter"), arrs),
-        adapter_wide=_dec_adapter(d.get("adapter_wide"), arrs),
-        cate_centers={str(k): float(v) for k, v in d.get("cate_centers", {}).items()},
-        loc_m=float(d["loc_m"]),
-        sc_m=float(d["sc_m"]),
-        calibrator=_dec_calibrator(d.get("calibrator"), arrs),
-        clip_lo=None if d.get("clip_lo") is None else float(d["clip_lo"]),
-        clip_hi=None if d.get("clip_hi") is None else float(d["clip_hi"]),
-        clip_cand_lo=None if d.get("clip_cand_lo") is None else float(d["clip_cand_lo"]),
-        clip_cand_hi=None if d.get("clip_cand_hi") is None else float(d["clip_cand_hi"]),
-        flip_prob_output=bool(d["flip_prob_output"]),
-        use_logit_pool=bool(d.get("use_logit_pool", False)),
+        names=names,
+        weights=weights,
+        models=models,
+        cadence_weights=cw,
+        sent_set_spec=sent_set_spec,
+        xmodal_spec=_dec_xmodal(d["xmodal_spec"], arrs),
+        mkl_spec=_dec_mkl(d["mkl_spec"], arrs),
+        hd_cols=hd_cols,
+        hd_wide=hd_wide,
+        adapter=_dec_adapter(d["adapter"], arrs, ctx=f"{ctx}.adapter"),
+        adapter_wide=_dec_adapter(d["adapter_wide"], arrs, ctx=f"{ctx}.adapter_wide"),
+        cate_centers=cate_centers,
+        loc_m=loc_m,
+        sc_m=sc_m,
+        calibrator=_dec_calibrator(d["calibrator"], arrs, ctx=f"{ctx}.calibrator"),
+        clip_lo=clip_lo,
+        clip_hi=clip_hi,
+        clip_cand_lo=clip_cand_lo,
+        clip_cand_hi=clip_cand_hi,
+        flip_prob_output=flip_prob_output,
+        use_logit_pool=use_logit_pool,
     )
 
 
@@ -1827,18 +2238,24 @@ def _enc_fold_scaler(sc: FoldScalerSpec | None, aw: _ArrayStoreWriter) -> dict[s
     }
 
 
-def _dec_fold_scaler(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> FoldScalerSpec | None:
+def _dec_fold_scaler(
+    d: Mapping[str, Any] | None,
+    arrs: Mapping[str, np.ndarray],
+    *,
+    ctx: str = "fold_scaler",
+) -> FoldScalerSpec | None:
     if d is None:
         return None
+    _check_exact_keys(d, _ALLOWED_FOLD_SCALER_KEYS, ctx)
     return FoldScalerSpec(
-        n_in=int(d["n_in"]),
-        clip_value=float(d["clip_value"]),
-        medians=_get_arr(arrs, d["medians"]),  # type: ignore[arg-type]
-        loc1=_get_arr(arrs, d["loc1"]),  # type: ignore[arg-type]
-        scale1=_get_arr(arrs, d["scale1"]),  # type: ignore[arg-type]
-        loc2=_get_arr(arrs, d["loc2"]),  # type: ignore[arg-type]
-        scale2=_get_arr(arrs, d["scale2"]),  # type: ignore[arg-type]
-        keep_mask=_get_arr(arrs, d["keep_mask"]),  # type: ignore[arg-type]
+        n_in=_req_int(d, "n_in", ctx, min_val=0),
+        clip_value=_req_float(d, "clip_value", ctx, strictly_pos=True),
+        medians=_get_arr(arrs, _req_str(d, "medians", ctx, non_empty=True)),  # type: ignore[arg-type]
+        loc1=_get_arr(arrs, _req_str(d, "loc1", ctx, non_empty=True)),  # type: ignore[arg-type]
+        scale1=_get_arr(arrs, _req_str(d, "scale1", ctx, non_empty=True)),  # type: ignore[arg-type]
+        loc2=_get_arr(arrs, _req_str(d, "loc2", ctx, non_empty=True)),  # type: ignore[arg-type]
+        scale2=_get_arr(arrs, _req_str(d, "scale2", ctx, non_empty=True)),  # type: ignore[arg-type]
+        keep_mask=_get_arr(arrs, _req_str(d, "keep_mask", ctx, non_empty=True)),  # type: ignore[arg-type]
     )
 
 
@@ -1980,17 +2397,20 @@ def _enc_enc_map(em: EncounterFeatureMap | None) -> dict[str, Any] | None:
 def _dec_enc_map(d: Mapping[str, Any] | None) -> EncounterFeatureMap | None:
     if d is None:
         return None
+    ctx = "encounter_map"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
     return EncounterFeatureMap(
-        names=tuple(str(s) for s in d["names"]),
-        groups=tuple(str(s) for s in d["groups"]),
-        _mode=d["mode"],
-        _terms=tuple((int(src), str(val)) for src, val in d["terms"]),
-        _keep=tuple(int(j) for j in d["keep"]),
-        _means=tuple(float(v) for v in d["means"]),
-        _scales=tuple(float(v) for v in d["scales"]),
-        _rich=bool(d["rich"]),
-        _pairs=tuple((str(a), str(b)) for a, b in d["pairs"]),
-        _rate_priors=tuple(float(v) for v in d["rate_priors"]),
+        names=tuple(str(s) for s in _req_list(d, "names", ctx)),
+        groups=tuple(str(s) for s in _req_list(d, "groups", ctx)),
+        _mode=_req_str(d, "mode", ctx, allowed=ENCOUNTER_MODES),
+        _terms=tuple((int(src), str(val)) for src, val in _req_list(d, "terms", ctx)),
+        _keep=tuple(int(j) for j in _req_list(d, "keep", ctx)),
+        _means=tuple(float(v) for v in _req_list(d, "means", ctx)),
+        _scales=tuple(float(v) for v in _req_list(d, "scales", ctx)),
+        _rich=_req_bool(d, "rich", ctx),
+        _pairs=tuple((str(a), str(b)) for a, b in _req_list(d, "pairs", ctx)),
+        _rate_priors=tuple(float(v) for v in _req_list(d, "rate_priors", ctx)),
     )
 
 
@@ -2120,53 +2540,121 @@ def _enc_fold(fold: FittedFoldState, aw: _ArrayStoreWriter, lw: _LGBStoreWriter)
     }
 
 
-def _dec_fold(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: Mapping[str, str]) -> FittedFoldState:
+def _dec_fold(
+    d: Mapping[str, Any],
+    arrs: Mapping[str, np.ndarray],
+    lgbs: Mapping[str, str],
+    *,
+    ctx: str = "fold",
+) -> FittedFoldState:
+    eta_clip_k = float(d["eta_clip_k"])
+    is_binary = bool(d["is_binary"])
+    arm0_pool_d = _req_dict(d, "arm0_pool_models", ctx)
+    arm1_pool_d = _req_dict(d, "arm1_pool_models", ctx)
+    arm0_pool = {
+        str(nm): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm0_pool_models[{nm!r}]")
+        for nm, md in arm0_pool_d.items()
+    }
+    arm1_pool = {
+        str(nm): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm1_pool_models[{nm!r}]")
+        for nm, md in arm1_pool_d.items()
+    }
     return FittedFoldState(
         fold_k=int(d["fold_k"]),
         featurizer_state=_dec_feat_state(d["featurizer_state"], arrs),
         exclude_cadence=bool(d["exclude_cadence"]),
-        num_km_spec=_dec_num_km(d.get("num_km_spec"), arrs),
-        encounter_map=_dec_enc_map(d.get("encounter_map")),
-        modality_presence_map=_dec_mod_map(d.get("modality_presence_map")),
-        wide_keep_mask=_get_arr(arrs, d.get("wide_keep_mask")),
-        wide_feature_names=[str(s) for s in d.get("wide_feature_names", [])],
+        num_km_spec=_dec_num_km(d["num_km_spec"], arrs),
+        encounter_map=_dec_enc_map(d["encounter_map"]),
+        modality_presence_map=_dec_mod_map(d["modality_presence_map"]),
+        wide_keep_mask=_get_arr(arrs, _opt_str(d, "wide_keep_mask", ctx, non_empty=True)),
+        wide_feature_names=[str(s) for s in d["wide_feature_names"]],
         y_loc_k=float(d["y_loc_k"]),
         y_scale_k=float(d["y_scale_k"]),
-        eta_clip_k=float(d["eta_clip_k"]),
-        prop_stack=_dec_stack(d.get("prop_stack"), arrs, lgbs),
-        prop_xmodal_spec=_dec_xmodal(d.get("prop_xmodal_spec"), arrs),
-        arm0_stack=_dec_stack(d.get("arm0_stack"), arrs, lgbs),
-        arm1_stack=_dec_stack(d.get("arm1_stack"), arrs, lgbs),
-        arm0_pool_models={str(nm): _dec_predictor(md, arrs, lgbs) for nm, md in d.get("arm0_pool_models", {}).items()},
-        arm1_pool_models={str(nm): _dec_predictor(md, arrs, lgbs) for nm, md in d.get("arm1_pool_models", {}).items()},
+        eta_clip_k=eta_clip_k,
+        prop_stack=_dec_stack(
+            d["prop_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.prop_stack",
+            allowed_external_names=frozenset(),
+            allow_flip_prob=True,
+            allow_logit_pool=False,
+            expected_clip_lo=eta_clip_k,
+            expected_clip_hi=1.0 - eta_clip_k,
+        ),
+        prop_xmodal_spec=_dec_xmodal(d["prop_xmodal_spec"], arrs),
+        arm0_stack=_dec_stack(
+            d["arm0_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.arm0_stack",
+            allowed_external_names=frozenset(arm0_pool.keys()),
+            allow_flip_prob=False,
+            allow_logit_pool=is_binary,
+        ),
+        arm1_stack=_dec_stack(
+            d["arm1_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.arm1_stack",
+            allowed_external_names=frozenset(arm1_pool.keys()),
+            allow_flip_prob=False,
+            allow_logit_pool=is_binary,
+        ),
+        arm0_pool_models=arm0_pool,
+        arm1_pool_models=arm1_pool,
         pooled_s_sent_set_spec=(
             FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in d["pooled_s_sent_set_spec"]["axes"]])
-            if d.get("pooled_s_sent_set_spec") is not None
+            if d["pooled_s_sent_set_spec"] is not None
             else None
         ),
-        rmst_arm0=_dec_predictor(d.get("rmst_arm0"), arrs, lgbs),
-        rmst_arm1=_dec_predictor(d.get("rmst_arm1"), arrs, lgbs),
-        arm0_cal=_dec_calibrator(d.get("arm0_cal"), arrs),
-        arm1_cal=_dec_calibrator(d.get("arm1_cal"), arrs),
-        cate_stack=_dec_stack(d.get("cate_stack"), arrs, lgbs),
+        rmst_arm0=_dec_predictor(d["rmst_arm0"], arrs, lgbs, ctx=f"{ctx}.rmst_arm0"),
+        rmst_arm1=_dec_predictor(d["rmst_arm1"], arrs, lgbs, ctx=f"{ctx}.rmst_arm1"),
+        arm0_cal=_dec_calibrator(d["arm0_cal"], arrs, ctx=f"{ctx}.arm0_cal"),
+        arm1_cal=_dec_calibrator(d["arm1_cal"], arrs, ctx=f"{ctx}.arm1_cal"),
+        cate_stack=_dec_stack(
+            d["cate_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.cate_stack",
+            allowed_external_names=frozenset({"null_anchor", "t_plug_stack"}),
+            allow_flip_prob=False,
+            allow_logit_pool=False,
+        ),
         gamma_eb_in=float(d["gamma_eb_in"]),
         has_het_dir=bool(d["has_het_dir"]),
         ate_in=float(d["ate_in"]),
         use_fixed_midpoint_v33=bool(d["use_fixed_midpoint_v33"]),
         use_binary_arm_mid_direct=bool(d["use_binary_arm_mid_direct"]),
-        mid_const_stack=_dec_stack(d.get("mid_const_stack"), arrs, lgbs),
-        mid_const_recal=_dec_calibrator(d.get("mid_const_recal"), arrs),
-        mid_const_post_cal=_dec_calibrator(d.get("mid_const_post_cal"), arrs),
-        mid_het_stack=_dec_stack(d.get("mid_het_stack"), arrs, lgbs),
-        mid_het_recal=_dec_calibrator(d.get("mid_het_recal"), arrs),
+        mid_const_stack=_dec_stack(
+            d["mid_const_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.mid_const_stack",
+            allowed_external_names=frozenset({"b_arm_mid"}),
+            allow_flip_prob=False,
+            allow_logit_pool=False,
+        ),
+        mid_const_recal=_dec_calibrator(d["mid_const_recal"], arrs, ctx=f"{ctx}.mid_const_recal"),
+        mid_const_post_cal=_dec_calibrator(d["mid_const_post_cal"], arrs, ctx=f"{ctx}.mid_const_post_cal"),
+        mid_het_stack=_dec_stack(
+            d["mid_het_stack"],
+            arrs,
+            lgbs,
+            ctx=f"{ctx}.mid_het_stack",
+            allowed_external_names=frozenset({"b_arm_mid"}),
+            allow_flip_prob=False,
+            allow_logit_pool=False,
+        ),
+        mid_het_recal=_dec_calibrator(d["mid_het_recal"], arrs, ctx=f"{ctx}.mid_het_recal"),
         stage6_projections={
-            float(a): _dec_projection(pr_d, arrs)  # type: ignore[misc]
-            for a, pr_d in d.get("stage6_projections", [])
+            float(a): _dec_projection(pr_d, arrs, ctx=f"{ctx}.stage6_projections[{a}]")  # type: ignore[misc]
+            for a, pr_d in d["stage6_projections"]
         },
         use_residual_midpoint=bool(d["use_residual_midpoint"]),
         is_rmst=bool(d["is_rmst"]),
-        is_binary=bool(d["is_binary"]),
-        wide_cate_keep_mask=_get_arr(arrs, d.get("wide_cate_keep_mask")),
+        is_binary=is_binary,
+        wide_cate_keep_mask=_get_arr(arrs, _opt_str(d, "wide_cate_keep_mask", ctx, non_empty=True)),
     )
 
 
@@ -2234,32 +2722,32 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
         ],
         direct_col_maps={
             int(k): DirectSupportColMapSpec(
-                col_idx=int(cm["col_idx"]),
-                source=str(cm["source"]),
-                raw_idx=int(cm["raw_idx"]),
-                unique_vals=_get_arr(arrs, cm["unique_vals"]),  # type: ignore[arg-type]
-                has_nan_code=bool(cm["has_nan_code"]),
-                nan_code=float(cm["nan_code"]),
+                col_idx=_req_int(cm, "col_idx", f"positivity_spec.direct_col_maps[{k!r}]", min_val=0),
+                source=_req_str(cm, "source", f"positivity_spec.direct_col_maps[{k!r}]", allowed=frozenset({"manual", "encounter"})),
+                raw_idx=_req_int(cm, "raw_idx", f"positivity_spec.direct_col_maps[{k!r}]", min_val=0),
+                unique_vals=_get_arr(arrs, _req_str(cm, "unique_vals", f"positivity_spec.direct_col_maps[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+                has_nan_code=_req_bool(cm, "has_nan_code", f"positivity_spec.direct_col_maps[{k!r}]"),
+                nan_code=_req_float(cm, "nan_code", f"positivity_spec.direct_col_maps[{k!r}]"),
             )
             for k, cm in d.get("direct_col_maps", {}).items()
         },
         oof_tree_rules=[
             OOFPosTreeRuleSpec(
-                forests=[_dec_predictor(f, arrs, lgbs) for f in r["forests"]],
+                forests=[_dec_predictor(f, arrs, lgbs, ctx="positivity_spec.oof_tree_rules.forest") for f in r["forests"]],
                 sel_cols=[_get_arr(arrs, sc) for sc in r["sel_cols"]],
                 otsu_thrs=[_get_arr(arrs, ot) for ot in r["otsu_thrs"]],
                 target_lids=[[int(x) for x in tl] for tl in r["target_lids"]],
-                keep_pos_mask=_get_arr(arrs, r["keep_pos_mask"]),  # type: ignore[arg-type]
+                keep_pos_mask=_get_arr(arrs, _req_str(r, "keep_pos_mask", "positivity_spec.oof_tree_rules", non_empty=True)),  # type: ignore[arg-type]
             )
             for r in d.get("oof_tree_rules", [])
         ],
         detected_lexical_tokens=[str(s) for s in d.get("detected_lexical_tokens", [])],
         empty_pair_rules=[
             EmptyPairRuleSpec(
-                col_j=int(r["col_j"]),
-                col_k=int(r["col_k"]),
-                val_j=float(r["val_j"]),
-                val_k=float(r["val_k"]),
+                col_j=_req_int(r, "col_j", "positivity_spec.empty_pair_rules", min_val=0),
+                col_k=_req_int(r, "col_k", "positivity_spec.empty_pair_rules", min_val=0),
+                val_j=_req_float(r, "val_j", "positivity_spec.empty_pair_rules"),
+                val_k=_req_float(r, "val_k", "positivity_spec.empty_pair_rules"),
             )
             for r in d.get("empty_pair_rules", [])
         ],
@@ -2842,26 +3330,98 @@ def _load_npz_strict(npz_bytes: bytes) -> dict[str, np.ndarray]:
     return arrs
 
 
-def _validate_projection_dict(d: Mapping[str, Any], ctx: str, *, expected_bounded: bool | None = None) -> None:
+def _min_newcombe_wilson_se_floor(n0: int, n1: int) -> float:
+    """Exact provable lower bound on Newcombe-Wilson SE floor over all p0,p1 in [0,1] and n_eff_a <= n_a."""
+    z = _Z_975_NW
+    z2 = z * z
+
+    def _arm_min_sq(n_arm: int) -> float:
+        na = max(float(n_arm), 1.0)
+        denom = na + z2
+        return min((z2 / denom) ** 2, 0.5 * z2 / denom)
+
+    return math.sqrt(0.5 * (_arm_min_sq(n0) + _arm_min_sq(n1))) / z
+
+
+def _validate_projection_dict(
+    d: Mapping[str, Any],
+    ctx: str,
+    *,
+    expected_bounded: bool | None = None,
+    expected_mode: str | None = None,
+    expected_lo: float | None = None,
+    expected_hi: float | None = None,
+) -> None:
     _check_exact_keys(d, _ALLOWED_PROJECTION_KEYS, ctx)
-    _req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES)
+    mode = _req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES)
+    if expected_mode is not None and mode != expected_mode:
+        raise ValueError(f"{ctx}.mode={mode!r} inconsistent with expected mode {expected_mode!r}")
     is_b = _req_bool(d, "is_bounded", ctx)
     if expected_bounded is not None and is_b != expected_bounded:
         raise ValueError(f"{ctx}.is_bounded={is_b!r} contradicts state.is_bounded={expected_bounded!r}")
     lo = _req_float(d, "lo", ctx)
     hi = _req_float(d, "hi", ctx)
-    if lo > hi:
-        raise ValueError(f"{ctx}.lo ({lo}) > {ctx}.hi ({hi})")
-    for k in ("psi0", "psi1", "lam0", "lam1", "lam_const", "tau_c", "upper_const", "shift_unbounded", "lam_d"):
-        _req_float(d, k, ctx)
+    if lo > hi or (is_b and lo >= hi):
+        raise ValueError(f"{ctx} invalid bounds [lo={lo}, hi={hi}] (is_bounded={is_b})")
+    if expected_lo is not None and abs(lo - expected_lo) > 1e-9:
+        raise ValueError(f"{ctx}.lo ({lo}) inconsistent with expected {expected_lo}")
+    if expected_hi is not None and abs(hi - expected_hi) > 1e-9:
+        raise ValueError(f"{ctx}.hi ({hi}) inconsistent with expected {expected_hi}")
+    psi0 = _req_float(d, "psi0", ctx)
+    psi1 = _req_float(d, "psi1", ctx)
+    _req_float(d, "lam0", ctx)
+    _req_float(d, "lam1", ctx)
+    _req_float(d, "lam_const", ctx)
+    tau_c = _req_float(d, "tau_c", ctx)
+    upper_const = _req_float(d, "upper_const", ctx)
+    _req_float(d, "shift_unbounded", ctx)
+    _req_float(d, "lam_d", ctx)
     _req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
     _req_bool(d, "flat", ctx)
-    _opt_float(d, "c0_override", ctx)
-    _opt_float(d, "c1_override", ctx)
+    c0_ov = _opt_float(d, "c0_override", ctx)
+    c1_ov = _opt_float(d, "c1_override", ctx)
     _opt_float(d, "residual_mid_center", ctx)
     pbr = d["pre_bin_recal"]
     if pbr is not None and not isinstance(pbr, dict):
         raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
+
+    # Enforce coupled ProjectionParams dual/moment invariants (blocks silent projection drift!)
+    if mode in ("constant_contrast_box", "midpoint_preserving"):
+        if not is_b:
+            exp_tau = psi1 - psi0
+            if abs(tau_c - exp_tau) > 1e-9 * max(1.0, abs(psi0), abs(psi1)):
+                raise ValueError(f"{ctx}.tau_c ({tau_c}) inconsistent with psi1 - psi0 ({exp_tau})")
+            if abs(upper_const - hi) > 1e-9 * max(1.0, abs(hi)):
+                raise ValueError(f"{ctx}.upper_const ({upper_const}) inconsistent with hi ({hi})")
+        else:
+            if not (lo - 1e-9 <= psi0 <= hi + 1e-9 and lo - 1e-9 <= psi1 <= hi + 1e-9):
+                raise ValueError(f"{ctx} bounded psi0/psi1 ({psi0}, {psi1}) outside [{lo}, {hi}]")
+            p0 = min(max(psi0, lo), hi)
+            p1 = min(max(psi1, lo), hi)
+            exp_tau = p1 - p0
+            span = max(1.0, hi - lo)
+            if abs(tau_c - exp_tau) > 1e-9 * span:
+                raise ValueError(f"{ctx}.tau_c ({tau_c}) inconsistent with bounded psi1 - psi0 ({exp_tau})")
+            gap = abs(tau_c)
+            exp_upper = max(lo, hi - gap)
+            if abs(upper_const - exp_upper) > 1e-9 * span or upper_const + gap > hi + 1e-12:
+                raise ValueError(
+                    f"{ctx}.upper_const ({upper_const}) inconsistent with bounded hi - |tau_c| ({exp_upper})"
+                )
+    elif mode == "logit_moment":
+        if not is_b:
+            raise ValueError(f"{ctx} mode='logit_moment' requires is_bounded=True")
+        if abs(lo) > 1e-12 or abs(hi - 1.0) > 1e-12:
+            raise ValueError(f"{ctx} mode='logit_moment' requires [lo, hi] == [0.0, 1.0], got [{lo}, {hi}]")
+        if not (-1e-9 <= psi0 <= 1.0 + 1e-9 and -1e-9 <= psi1 <= 1.0 + 1e-9):
+            raise ValueError(f"{ctx} logit_moment psi0/psi1 ({psi0}, {psi1}) outside [0, 1]")
+        if c0_ov is not None and abs(c0_ov - min(max(psi0, 0.0), 1.0)) > 1e-9:
+            raise ValueError(f"{ctx}.c0_override ({c0_ov}) inconsistent with psi0 ({psi0})")
+        if c1_ov is not None and abs(c1_ov - min(max(psi1, 0.0), 1.0)) > 1e-9:
+            raise ValueError(f"{ctx}.c1_override ({c1_ov}) inconsistent with psi1 ({psi1})")
+    elif mode == "joint_box" and is_b:
+        if not (lo - 1e-9 <= psi0 <= hi + 1e-9 and lo - 1e-9 <= psi1 <= hi + 1e-9):
+            raise ValueError(f"{ctx} joint_box bounded psi0/psi1 ({psi0}, {psi1}) outside [{lo}, {hi}]")
 
 
 def _validate_encoder_prov_dict(d: Mapping[str, Any], ctx: str, *, expected_role: str) -> None:
@@ -2964,11 +3524,99 @@ _ESTIMATOR_CFG_STR_KEYS = frozenset(
 _ESTIMATOR_CFG_OPT_STR_KEYS = frozenset({"encounter_mode", "mil_model_path"})
 
 
-def _validate_estimator_config_types(est_cfg: Mapping[str, Any]) -> None:
+_BASE_CFG_KEYS: frozenset[str] = frozenset(
+    {"n_folds", "use_neural_text", "neural_device", "rmst_n_bins", "oof_select_z_margin"}
+)
+_V3_CFG_KEYS: frozenset[str] = _BASE_CFG_KEYS | frozenset({"cf_trees"})
+_V31_CFG_KEYS: frozenset[str] = _V3_CFG_KEYS | frozenset({"oof_gate_level"})
+_V32_CFG_KEYS: frozenset[str] = _V31_CFG_KEYS | frozenset(
+    {"use_neural_numeric", "num_km_max_clusters", "num_km_sim_threshold", "cate_gate_bonferroni"}
+)
+_V33_CFG_KEYS: frozenset[str] = _V32_CFG_KEYS | frozenset({"exclude_cadence", "n_fold_jobs"})
+_V35_CFG_KEYS: frozenset[str] = _V33_CFG_KEYS | frozenset(
+    {
+        "note_pooling",
+        "note_chunk_pooling",
+        "note_patient_pooling",
+        "note_max_length",
+        "note_max_chunks_per_note",
+        "note_chunk_overlap",
+        "use_neural_mil",
+        "mil_mode",
+        "mil_model_path",
+        "mil_integration_mode",
+        "mil_repr_dim",
+        "mil_replace_note_embedder",
+        "mil_inner_folds",
+        "mil_max_chunks_per_patient",
+        "mil_top_k_chunks",
+        "mil_unfreeze_layers",
+        "mil_max_epochs_tier1",
+        "mil_max_epochs_tier2",
+        "num_km_enable_anisotropy_centering",
+        "num_km_preserve_nominal_thresholds",
+        "arms_ok_z",
+        "use_centered_tensor",
+        "use_mkl_signed_interactions",
+        "use_sparse_effect",
+        "use_sparse_prior",
+        "use_sparse_propensity",
+        "use_residual_midpoint",
+        "use_joint_support",
+        "use_phrase_adjustment",
+        "use_phrase_balance",
+        "use_phrase_transport",
+        "use_followup_support",
+        "encounter_mode",
+        "encounter_rich_features",
+        "use_wide_screen",
+        "use_cross_modal_riesz",
+        "use_feasibility_gates",
+        "use_stratified_bounds",
+        "use_arm_calibration",
+        "use_modality_presence",
+        "use_long_note_pos_pooling",
+        "use_copy_forward_dedup",
+        "use_paraphrase_numkm",
+        "use_r9_nonlinear_screen",
+        "use_r10_xmodal_bilin",
+        "use_r10_scale_aware_numkm",
+        "use_r10_logit_dina_cate",
+        "use_r10_iv_gate_i3",
+        "use_r10_followup_wall",
+        "use_r10_min_complement_mass",
+        "use_r10_small_n_rmst",
+        "use_r10_cate_family_eb",
+        "use_r10_bin_logodds_cal",
+        "use_r10_prop_null_cand",
+    }
+)
+_REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
+    "NestedSmallBaseline": _BASE_CFG_KEYS,
+    "UnifiedCausalPipelineV3": _V3_CFG_KEYS,
+    "UnifiedCausalPipelineV31": _V31_CFG_KEYS,
+    "UnifiedCausalPipelineV32": _V32_CFG_KEYS,
+    "UnifiedCausalPipelineV33": _V33_CFG_KEYS,
+    "UnifiedCausalPipelineV34": _V33_CFG_KEYS,
+    "UnifiedCausalPipelineV35": _V35_CFG_KEYS,
+}
+
+
+def _validate_estimator_config(est_cls: str, est_cfg: Mapping[str, Any]) -> None:
+    """Enforce exact class-versioned estimator_config schema, types, value domains, & flag rules."""
     ctx = "manifest.state.estimator_config"
+    req_keys = _REQUIRED_CFG_KEYS_BY_CLASS[est_cls]
+    if not all(isinstance(k, str) for k in est_cfg.keys()):
+        raise ValueError(f"{ctx} keys must be strings")
+    cfg_keys = set(est_cfg.keys())
+    disallowed = sorted(cfg_keys - req_keys)
+    if disallowed:
+        raise ValueError(f"Disallowed estimator_config keys for {est_cls}: {disallowed}")
+    missing = sorted(req_keys - cfg_keys)
+    if missing:
+        raise ValueError(f"Missing required estimator_config keys for {est_cls}: {missing}")
+
     for k, v in est_cfg.items():
-        if not isinstance(k, str):
-            raise ValueError(f"{ctx} keys must be strings")
         if k in _ESTIMATOR_CFG_BOOL_KEYS:
             if type(v) is not bool:
                 raise ValueError(f"{ctx}.{k} must be a boolean, got {type(v).__name__} ({v!r})")
@@ -2988,11 +3636,63 @@ def _validate_estimator_config_types(est_cfg: Mapping[str, Any]) -> None:
             if v is not None and (not isinstance(v, str) or not v.strip()):
                 raise ValueError(f"{ctx}.{k} must be a non-empty string or null, got {type(v).__name__} ({v!r})")
         else:
-            raise ValueError(f"Disallowed estimator_config keys in {ctx}: [{k!r}]")
+            raise ValueError(f"Disallowed estimator_config keys for {est_cls}: [{k!r}]")
+
+    for exp_flag in _UNSUPPORTED_EXPERIMENTAL_FLAGS:
+        if est_cfg.get(exp_flag) is True:
+            raise ValueError(f"Saved model config enables unsupported experimental flag {exp_flag}=True")
+
+    if est_cfg["n_folds"] < 2:
+        raise ValueError(f"{ctx}.n_folds must be >= 2, got {est_cfg['n_folds']}")
+    if est_cfg["rmst_n_bins"] < 1:
+        raise ValueError(f"{ctx}.rmst_n_bins must be >= 1, got {est_cfg['rmst_n_bins']}")
+    if est_cls in ("NestedSmallBaseline", "UnifiedCausalPipelineV3") and est_cfg["oof_select_z_margin"] is None:
+        raise ValueError(f"{ctx}.oof_select_z_margin must be finite (non-null) for {est_cls}")
+    if "cf_trees" in est_cfg and est_cfg["cf_trees"] < 1:
+        raise ValueError(f"{ctx}.cf_trees must be >= 1, got {est_cfg['cf_trees']}")
+    if "oof_gate_level" in est_cfg and not (0.0 < float(est_cfg["oof_gate_level"]) < 0.5):
+        raise ValueError(f"{ctx}.oof_gate_level must lie in (0, 0.5), got {est_cfg['oof_gate_level']}")
+    if "num_km_max_clusters" in est_cfg and est_cfg["num_km_max_clusters"] < 1:
+        raise ValueError(f"{ctx}.num_km_max_clusters must be >= 1, got {est_cfg['num_km_max_clusters']}")
+    if "num_km_sim_threshold" in est_cfg and not (-1.0 <= float(est_cfg["num_km_sim_threshold"]) <= 1.0):
+        raise ValueError(f"{ctx}.num_km_sim_threshold must lie in [-1, 1], got {est_cfg['num_km_sim_threshold']}")
+    if "cate_gate_bonferroni" in est_cfg and est_cfg["cate_gate_bonferroni"] < 1:
+        raise ValueError(f"{ctx}.cate_gate_bonferroni must be >= 1, got {est_cfg['cate_gate_bonferroni']}")
+    if "n_fold_jobs" in est_cfg and est_cfg["n_fold_jobs"] < 1:
+        raise ValueError(f"{ctx}.n_fold_jobs must be >= 1, got {est_cfg['n_fold_jobs']}")
+    if est_cls == "UnifiedCausalPipelineV35":
+        if est_cfg["note_max_length"] < 32:
+            raise ValueError(f"{ctx}.note_max_length must be >= 32, got {est_cfg['note_max_length']}")
+        if est_cfg["note_max_chunks_per_note"] < 1:
+            raise ValueError(f"{ctx}.note_max_chunks_per_note must be >= 1")
+        if est_cfg["note_chunk_overlap"] < 0:
+            raise ValueError(f"{ctx}.note_chunk_overlap must be >= 0")
+        if est_cfg["mil_integration_mode"] not in _ALLOWED_MIL_INTEGRATION_MODES:
+            raise ValueError(f"Invalid {ctx}.mil_integration_mode={est_cfg['mil_integration_mode']!r}")
+        if not (0 <= est_cfg["mil_repr_dim"] <= 6):
+            raise ValueError(f"{ctx}.mil_repr_dim must lie in [0, 6], got {est_cfg['mil_repr_dim']}")
+        for mk in (
+            "mil_inner_folds",
+            "mil_max_chunks_per_patient",
+            "mil_top_k_chunks",
+            "mil_max_epochs_tier1",
+            "mil_max_epochs_tier2",
+        ):
+            if est_cfg[mk] < 1:
+                raise ValueError(f"{ctx}.{mk} must be >= 1, got {est_cfg[mk]}")
+        if est_cfg["mil_unfreeze_layers"] < 0:
+            raise ValueError(f"{ctx}.mil_unfreeze_layers must be >= 0")
+        if float(est_cfg["arms_ok_z"]) < 0.0:
+            raise ValueError(f"{ctx}.arms_ok_z must be >= 0, got {est_cfg['arms_ok_z']}")
+        enc_m = est_cfg["encounter_mode"]
+        if enc_m is not None and enc_m not in ENCOUNTER_MODES:
+            raise ValueError(f"Invalid {ctx}.encounter_mode={enc_m!r}")
+        if est_cfg["exclude_cadence"] and enc_m not in (None, "off"):
+            raise ValueError(f"{ctx}.exclude_cadence=True conflicts with encounter_mode={enc_m!r}")
 
 
 def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
-    """Validate complete saved-state schema, scalar types, ranges, and coupled inferential fields."""
+    """Validate complete saved-state schema, cross-field invariants, and coupled inferential consistency."""
     _check_exact_keys(body, _ALLOWED_STATE_KEYS, "manifest.state")
 
     est_cls = _req_str(body, "estimator_class", "manifest.state", non_empty=True)
@@ -3000,7 +3700,21 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
         raise ValueError(f"Disallowed or unknown saved estimator_class: {est_cls!r}")
     _req_str(body, "method_name", "manifest.state", non_empty=True)
     est_cfg = _req_dict(body, "estimator_config", "manifest.state")
-    _validate_estimator_config_types(est_cfg)
+    _validate_estimator_config(est_cls, est_cfg)
+
+    exp_v32 = est_cls in {
+        "UnifiedCausalPipelineV32",
+        "UnifiedCausalPipelineV33",
+        "UnifiedCausalPipelineV34",
+        "UnifiedCausalPipelineV35",
+    }
+    exp_v33 = est_cls in {
+        "UnifiedCausalPipelineV33",
+        "UnifiedCausalPipelineV34",
+        "UnifiedCausalPipelineV35",
+    }
+    exp_v34 = est_cls in {"UnifiedCausalPipelineV34", "UnifiedCausalPipelineV35"}
+    exp_v35 = est_cls == "UnifiedCausalPipelineV35"
 
     outcome_type = _req_str(body, "outcome_type", "manifest.state", allowed=_ALLOWED_OUTCOME_TYPES)
     rmst_horizon = _opt_float(body, "rmst_horizon", "manifest.state", strictly_pos=True)
@@ -3039,6 +3753,50 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     ):
         _req_bool(body, bkey, "manifest.state")
 
+    # Cross-check state flags against estimator_class & estimator_config
+    if body["v35_enhanced"] != exp_v35:
+        raise ValueError(
+            f"manifest.state.v35_enhanced={body['v35_enhanced']!r} contradicts estimator_class={est_cls!r}"
+        )
+    if body["v34_hardened"] != exp_v34:
+        raise ValueError(
+            f"manifest.state.v34_hardened={body['v34_hardened']!r} contradicts estimator_class={est_cls!r}"
+        )
+    exp_feas = bool(est_cfg["use_feasibility_gates"]) if exp_v35 else False
+    if body["use_feasibility_gates"] != exp_feas:
+        raise ValueError(
+            f"manifest.state.use_feasibility_gates={body['use_feasibility_gates']!r} contradicts "
+            f"estimator_config.use_feasibility_gates={exp_feas!r}"
+        )
+    exp_cf_dedup = bool(est_cfg["use_copy_forward_dedup"]) if exp_v35 else False
+    if body["use_copy_forward_dedup"] != exp_cf_dedup:
+        raise ValueError(
+            f"manifest.state.use_copy_forward_dedup={body['use_copy_forward_dedup']!r} contradicts estimator_config"
+        )
+    exp_excl_cad = bool(est_cfg["exclude_cadence"]) if exp_v33 else False
+    if body["exclude_cadence"] != exp_excl_cad:
+        raise ValueError(
+            f"manifest.state.exclude_cadence={body['exclude_cadence']!r} contradicts estimator_config"
+        )
+    exp_num_nn = bool(est_cfg["use_neural_numeric"]) if exp_v32 else False
+    if body["use_neural_numeric"] != exp_num_nn:
+        raise ValueError(
+            f"manifest.state.use_neural_numeric={body['use_neural_numeric']!r} contradicts estimator_config"
+        )
+    exp_r9_num = (
+        bool(
+            est_cfg["use_copy_forward_dedup"]
+            or est_cfg["use_paraphrase_numkm"]
+            or est_cfg["use_r10_scale_aware_numkm"]
+        )
+        if exp_v35
+        else False
+    )
+    if body["r9_num_syntax"] != exp_r9_num:
+        raise ValueError(
+            f"manifest.state.r9_num_syntax={body['r9_num_syntax']!r} contradicts estimator_config ({exp_r9_num!r})"
+        )
+
     is_bounded = _req_bool(body, "is_bounded", "manifest.state")
     exp_bounded = outcome_type in ("binary", "rmst")
     if is_bounded != exp_bounded:
@@ -3051,12 +3809,12 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     cate_abstained = _req_bool(body, "cate_abstained", "manifest.state")
     cate_abstention_reason = _opt_str(body, "cate_abstention_reason", "manifest.state", non_empty=True)
     selected_alpha = _req_float(body, "selected_alpha", "manifest.state", min_val=0.0, max_val=1.0)
-    _req_float(body, "gamma_bag_deploy", "manifest.state", min_val=0.0)
+    gamma_bag_deploy = _req_float(body, "gamma_bag_deploy", "manifest.state", min_val=0.0)
     out_scale = _req_float(body, "out_scale", "manifest.state", strictly_pos=True)
     eta_clip_eff = _req_float(
         body, "eta_clip_eff", "manifest.state", strictly_pos=True, max_val=0.5, strictly_lt_max=True
     )
-    _req_float(body, "pi_hat_const", "manifest.state", min_val=0.0, max_val=1.0)
+    pi_hat_const = _req_float(body, "pi_hat_const", "manifest.state", min_val=0.0, max_val=1.0)
 
     if outcome_type == "binary" and abs(out_scale - 1.0) > 1e-12:
         raise ValueError(f"Binary saved model must have out_scale == 1.0, got {out_scale}")
@@ -3076,8 +3834,15 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     else:
         if abstention_reason is not None:
             raise ValueError(f"Non-abstained saved model must have abstention_reason=None, got {abstention_reason!r}")
+        if cate_abstained != (selected_alpha <= 0.0):
+            raise ValueError(
+                f"Non-abstained saved model cate_abstained={cate_abstained!r} inconsistent with "
+                f"selected_alpha={selected_alpha}"
+            )
         if cate_abstained and cate_abstention_reason is None:
             raise ValueError("cate_abstained=True requires non-empty cate_abstention_reason")
+        if (not cate_abstained) and cate_abstention_reason is not None:
+            raise ValueError("cate_abstained=False requires cate_abstention_reason=None")
 
     # Validate sub-object schemas strictly
     _validate_encoder_prov_dict(
@@ -3091,8 +3856,8 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
 
     cs_d = _req_dict(body, "capture_shift_spec", "manifest.state")
     _check_exact_keys(cs_d, _ALLOWED_CAPTURE_SHIFT_KEYS, "manifest.state.capture_shift_spec")
-    _req_bool(cs_d, "active", "manifest.state.capture_shift_spec")
-    _req_int(cs_d, "n_ctx", "manifest.state.capture_shift_spec", min_val=0)
+    cs_active = _req_bool(cs_d, "active", "manifest.state.capture_shift_spec")
+    cs_n_ctx = _req_int(cs_d, "n_ctx", "manifest.state.capture_shift_spec", min_val=0)
     cs_counts = _req_list(cs_d, "ctx_stream_state_counts", "manifest.state.capture_shift_spec")
     for idx_s, item_s in enumerate(cs_counts):
         if not isinstance(item_s, dict):
@@ -3104,19 +3869,35 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     for idx_j, item_j in enumerate(cs_joint):
         if not isinstance(item_j, list) or not all(isinstance(x, str) for x in item_j):
             raise ValueError(f"capture_shift_spec.ctx_joint_states[{idx_j}] must be a list of strings")
+    if cs_active:
+        if not (exp_v35 and est_cfg["use_modality_presence"]):
+            raise ValueError("capture_shift_spec.active=True contradicts estimator_config.use_modality_presence")
+        if cs_n_ctx < 1:
+            raise ValueError(f"capture_shift_spec.n_ctx must be >= 1 when active, got {cs_n_ctx}")
+        if len(cs_counts) != 6:
+            raise ValueError(f"capture_shift_spec.ctx_stream_state_counts must have 6 streams, got {len(cs_counts)}")
 
     ef_d = _req_dict(body, "encounter_feed_spec", "manifest.state")
     _check_exact_keys(ef_d, _ALLOWED_ENCOUNTER_FEED_KEYS, "manifest.state.encounter_feed_spec")
-    _req_str(ef_d, "encounter_mode", "manifest.state.encounter_feed_spec", allowed=ENCOUNTER_MODES)
-    for ek in ("ctx_seen_has_enc", "ctx_seen_populated"):
-        elist = _req_list(ef_d, ek, "manifest.state.encounter_feed_spec")
-        if not all(type(x) is bool for x in elist):
-            raise ValueError(f"encounter_feed_spec.{ek} must contain only booleans")
+    ef_mode = _req_str(ef_d, "encounter_mode", "manifest.state.encounter_feed_spec", allowed=ENCOUNTER_MODES)
+    exp_enc_mode = (est_cfg["encounter_mode"] or "off") if exp_v35 else "off"
+    if ef_mode != exp_enc_mode:
+        raise ValueError(
+            f"encounter_feed_spec.encounter_mode={ef_mode!r} contradicts estimator_config ({exp_enc_mode!r})"
+        )
+    ef_has = _req_list(ef_d, "ctx_seen_has_enc", "manifest.state.encounter_feed_spec")
+    ef_pop = _req_list(ef_d, "ctx_seen_populated", "manifest.state.encounter_feed_spec")
+    if not all(type(x) is bool for x in ef_has) or not all(type(x) is bool for x in ef_pop):
+        raise ValueError("encounter_feed_spec ctx_seen lists must contain only booleans")
+    if len(ef_has) != len(ef_pop):
+        raise ValueError("encounter_feed_spec.ctx_seen_has_enc and ctx_seen_populated lengths must match")
 
     rf_d = _req_dict(body, "rmst_followup_spec", "manifest.state")
     _check_exact_keys(rf_d, _ALLOWED_RMST_FOLLOWUP_KEYS, "manifest.state.rmst_followup_spec")
     for rk in ("active", "marginal_failed", "conditional_failed"):
         _req_bool(rf_d, rk, "manifest.state.rmst_followup_spec")
+    if outcome_type != "rmst" and rf_d["active"]:
+        raise ValueError(f"rmst_followup_spec.active=True invalid for outcome_type={outcome_type!r}")
     for rk in ("failed_prespecified_strata", "seen_prespecified_strata"):
         rlist = _req_list(rf_d, rk, "manifest.state.rmst_followup_spec")
         if not all(isinstance(x, str) for x in rlist):
@@ -3130,11 +3911,26 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     _check_exact_keys(ps_d, _ALLOWED_POSITIVITY_KEYS, "manifest.state.positivity_spec")
     for pk in ("active", "v35_enhanced", "use_feas_gates", "force_regime_a"):
         _req_bool(ps_d, pk, "manifest.state.positivity_spec")
-    _req_float(
+    ps_eta = _req_float(
         ps_d, "eta_clip_eff", "manifest.state.positivity_spec", strictly_pos=True, max_val=0.5, strictly_lt_max=True
     )
-    _opt_float(ps_d, "pos_q_thr_hi", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
-    _opt_float(ps_d, "pos_q_thr_lo", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
+    ps_hi = _opt_float(ps_d, "pos_q_thr_hi", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
+    ps_lo = _opt_float(ps_d, "pos_q_thr_lo", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
+    if ps_lo is not None and ps_hi is not None and ps_lo > ps_hi:
+        raise ValueError(f"positivity_spec.pos_q_thr_lo ({ps_lo}) > pos_q_thr_hi ({ps_hi})")
+    if ps_d["active"]:
+        if ps_d["v35_enhanced"] != exp_v35:
+            raise ValueError(
+                f"positivity_spec.v35_enhanced={ps_d['v35_enhanced']!r} contradicts state.v35_enhanced={exp_v35!r}"
+            )
+        if ps_d["use_feas_gates"] != exp_feas:
+            raise ValueError(
+                f"positivity_spec.use_feas_gates={ps_d['use_feas_gates']!r} contradicts state.use_feasibility_gates={exp_feas!r}"
+            )
+        if abs(ps_eta - eta_clip_eff) > 1e-12:
+            raise ValueError(
+                f"positivity_spec.eta_clip_eff ({ps_eta}) contradicts state.eta_clip_eff ({eta_clip_eff})"
+            )
     if ps_d["prespecified_both_arms"] is not None:
         pba = _req_list(ps_d, "prespecified_both_arms", "manifest.state.positivity_spec")
         if not all(isinstance(x, str) for x in pba):
@@ -3151,17 +3947,116 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
     _req_list(ps_d, "joint_univariate_rules", "manifest.state.positivity_spec")
     _req_list(ps_d, "joint_lexical_rules", "manifest.state.positivity_spec")
 
+    extra = _req_dict(body, "base_extra_template", "manifest.state")
+    if not all(isinstance(k, str) for k in extra.keys()):
+        raise ValueError("manifest.state.base_extra_template keys must be strings")
+    forbidden_extra = sorted(set(extra.keys()) & _STRIP_TOP_EXTRA_DROP)
+    if forbidden_extra:
+        raise ValueError(f"Forbidden stripped keys present in base_extra_template: {forbidden_extra}")
+    for nk in _STRIP_TOP_EXTRA_NONE:
+        if nk in extra and extra[nk] is not None:
+            raise ValueError(f"base_extra_template.{nk} must be null on disk, got {type(extra[nk]).__name__}")
+
+    if "exclude_cadence" in extra:
+        ex_cad = _req_bool(extra, "exclude_cadence", "manifest.state.base_extra_template")
+        if ex_cad != body["exclude_cadence"]:
+            raise ValueError(
+                f"base_extra_template.exclude_cadence={ex_cad!r} contradicts state.exclude_cadence={body['exclude_cadence']!r}"
+            )
+    if exp_feas:
+        if not isinstance(extra.get("feasibility"), dict):
+            raise ValueError("use_feasibility_gates=True requires dict base_extra_template.feasibility")
+    elif "feasibility" in extra:
+        raise ValueError("use_feasibility_gates=False contradicts presence of base_extra_template.feasibility")
+
+    if "point_estimate_withheld" in extra and type(extra["point_estimate_withheld"]) is not bool:
+        raise ValueError(
+            f"base_extra_template.point_estimate_withheld must be a boolean, got {extra['point_estimate_withheld']!r}"
+        )
+
+    # Validate stage4_projection (including exact class/config-determined mode & bounds!)
     s4_d = body["stage4_projection"]
     if not abstained:
         if not isinstance(s4_d, dict):
             raise ValueError("Non-abstained saved model requires non-null stage4_projection object")
-        _validate_projection_dict(s4_d, "manifest.state.stage4_projection", expected_bounded=is_bounded)
+        use_arm_cal = bool(est_cfg["use_arm_calibration"]) if exp_v35 else False
+        use_r10_bin_cal = bool(est_cfg["use_r10_bin_logodds_cal"]) if exp_v35 else False
+        if exp_v35 and selected_alpha <= 0.0:
+            exp_p4_mode, exp_p4_lo, exp_p4_hi = "constant_contrast_box", 0.0, 1.0
+        elif use_arm_cal and selected_alpha > 0.0 and (
+            outcome_type == "rmst" or (outcome_type == "binary" and use_r10_bin_cal)
+        ):
+            exp_p4_mode, exp_p4_lo, exp_p4_hi = "logit_moment", 0.0, 1.0
+        elif exp_v34:
+            exp_p4_mode = "midpoint_preserving"
+            if outcome_type == "binary" and use_arm_cal:
+                psi0_pre = _decode_cohort_scalar(body, "psi0", abstained=False)
+                psi1_pre = _decode_cohort_scalar(body, "psi1", abstained=False)
+                exp_p4_lo = min(1e-5, psi0_pre, psi1_pre)
+                exp_p4_hi = max(1.0 - 1e-5, psi0_pre, psi1_pre)
+            else:
+                exp_p4_lo, exp_p4_hi = 0.0, 1.0
+        elif exp_v33 and selected_alpha <= 0.0:
+            exp_p4_mode, exp_p4_lo, exp_p4_hi = "constant_contrast_box", 0.0, 1.0
+        else:
+            exp_p4_mode, exp_p4_lo, exp_p4_hi = "joint_box", 0.0, 1.0
+        _validate_projection_dict(
+            s4_d,
+            "manifest.state.stage4_projection",
+            expected_bounded=is_bounded,
+            expected_mode=exp_p4_mode,
+            expected_lo=exp_p4_lo,
+            expected_hi=exp_p4_hi,
+        )
+        if s4_d["pre_bin_recal"] is not None and not (outcome_type == "binary" and use_r10_bin_cal):
+            raise ValueError("stage4_projection.pre_bin_recal is only valid for binary models with use_r10_bin_logodds_cal=True")
     elif s4_d is not None:
         raise ValueError("Abstained saved model must have stage4_projection=None")
 
+    # Validate fold count, fold indices, required stacks, & Stage-6 projection coverage
     folds_raw = _req_list(body, "folds", "manifest.state")
-    if (not abstained) and len(folds_raw) < 1:
-        raise ValueError("Non-abstained saved model requires at least 1 fitted fold")
+    n_folds_cfg = int(est_cfg["n_folds"])
+    if len(folds_raw) > n_folds_cfg:
+        raise ValueError(
+            f"Serialized fold count ({len(folds_raw)}) exceeds configured estimator_config.n_folds ({n_folds_cfg})"
+        )
+    n0_ctx: int | None = None
+    n1_ctx: int | None = None
+    if not abstained:
+        n0_ctx = _req_int(extra, "n0_ctx", "manifest.state.base_extra_template", min_val=2)
+        n1_ctx = _req_int(extra, "n1_ctx", "manifest.state.base_extra_template", min_val=2)
+    else:
+        if "n0_ctx" in extra and extra["n0_ctx"] is not None:
+            n0_ctx = _req_int(extra, "n0_ctx", "manifest.state.base_extra_template", min_val=0)
+        if "n1_ctx" in extra and extra["n1_ctx"] is not None:
+            n1_ctx = _req_int(extra, "n1_ctx", "manifest.state.base_extra_template", min_val=0)
+
+    expected_K: int | None = None
+    if n0_ctx is not None and n1_ctx is not None and min(n0_ctx, n1_ctx) >= 2:
+        n_min_arm = min(n0_ctx, n1_ctx)
+        n_tot_ctx = n0_ctx + n1_ctx
+        k_base = n_folds_cfg if n_min_arm >= 20 else (min(n_folds_cfg, 3) if n_min_arm >= 10 else 2)
+        expected_K = max(2, min(k_base, n_tot_ctx))
+
+    if not abstained:
+        if len(folds_raw) < 2:
+            raise ValueError(f"Non-abstained saved model requires at least 2 fitted folds, got {len(folds_raw)}")
+        if expected_K is not None and len(folds_raw) != expected_K:
+            raise ValueError(
+                f"Serialized fold count ({len(folds_raw)}) inconsistent with expected CV folds ({expected_K}) "
+                f"for n_folds={n_folds_cfg}, n0_ctx={n0_ctx}, n1_ctx={n1_ctx}"
+            )
+    elif len(folds_raw) > 0 and expected_K is not None and len(folds_raw) != expected_K:
+        raise ValueError(
+            f"Abstained post-fit serialized fold count ({len(folds_raw)}) inconsistent with expected CV folds ({expected_K})"
+        )
+
+    need_alpha0 = bool((not abstained) and (selected_alpha <= 0.0 or gamma_bag_deploy > 1.0 + 1e-9))
+    req_s6_alphas: set[float] = (
+        ({float(selected_alpha)} | ({0.0} if need_alpha0 else set())) if not abstained else set()
+    )
+    exp_res_mid = bool(est_cfg["use_residual_midpoint"]) if exp_v35 else False
+
     seen_fold_k: set[int] = set()
     for f_idx, fd in enumerate(folds_raw):
         f_ctx = f"manifest.state.folds[{f_idx}]"
@@ -3183,6 +4078,12 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             "is_binary",
         ):
             _req_bool(fd, fb, f_ctx)
+        if fd["exclude_cadence"] != body["exclude_cadence"]:
+            raise ValueError(f"{f_ctx}.exclude_cadence contradicts state.exclude_cadence")
+        if fd["use_fixed_midpoint_v33"] != exp_v33:
+            raise ValueError(f"{f_ctx}.use_fixed_midpoint_v33 contradicts estimator_class={est_cls!r}")
+        if fd["use_residual_midpoint"] != exp_res_mid:
+            raise ValueError(f"{f_ctx}.use_residual_midpoint contradicts estimator_config")
         if fd["is_binary"] != (outcome_type == "binary") or fd["is_rmst"] != (outcome_type == "rmst"):
             raise ValueError(f"{f_ctx} outcome flags inconsistent with state.outcome_type={outcome_type!r}")
         _req_float(fd, "y_loc_k", f_ctx)
@@ -3193,9 +4094,44 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
         wf_names = _req_list(fd, "wide_feature_names", f_ctx)
         if not all(isinstance(x, str) for x in wf_names):
             raise ValueError(f"{f_ctx}.wide_feature_names must contain only strings")
-        _req_dict(fd, "arm0_pool_models", f_ctx)
-        _req_dict(fd, "arm1_pool_models", f_ctx)
+        a0_pool_d = _req_dict(fd, "arm0_pool_models", f_ctx)
+        a1_pool_d = _req_dict(fd, "arm1_pool_models", f_ctx)
+        if not isinstance(fd["prop_stack"], dict):
+            raise ValueError(f"{f_ctx}.prop_stack must be a non-null stack object")
+
+        if not abstained:
+            if outcome_type == "rmst":
+                if not isinstance(fd["rmst_arm0"], dict) or not isinstance(fd["rmst_arm1"], dict):
+                    raise ValueError(f"{f_ctx} non-abstained RMST fold requires rmst_arm0 and rmst_arm1")
+                if fd["arm0_stack"] is not None or fd["arm1_stack"] is not None:
+                    raise ValueError(f"{f_ctx} RMST fold must have arm0_stack=None and arm1_stack=None")
+            else:
+                if not isinstance(fd["arm0_stack"], dict) or not isinstance(fd["arm1_stack"], dict):
+                    raise ValueError(f"{f_ctx} non-abstained fold requires arm0_stack and arm1_stack")
+                if fd["rmst_arm0"] is not None or fd["rmst_arm1"] is not None:
+                    raise ValueError(f"{f_ctx} non-RMST fold must have rmst_arm0=None and rmst_arm1=None")
+            if selected_alpha <= 0.0:
+                if fd["cate_stack"] is not None or fd["mid_het_stack"] is not None or fd["mid_het_recal"] is not None:
+                    raise ValueError(
+                        f"{f_ctx} selected_alpha == 0.0 requires cate_stack=mid_het_stack=mid_het_recal=None"
+                    )
+        else:
+            for null_k in (
+                "arm0_stack",
+                "arm1_stack",
+                "rmst_arm0",
+                "rmst_arm1",
+                "cate_stack",
+                "mid_const_stack",
+                "mid_het_stack",
+            ):
+                if fd[null_k] is not None:
+                    raise ValueError(f"{f_ctx}.{null_k} must be null on an abstained model")
+            if a0_pool_d or a1_pool_d:
+                raise ValueError(f"{f_ctx} arm pool models must be empty on an abstained model")
+
         s6_list = _req_list(fd, "stage6_projections", f_ctx)
+        s6_alphas: set[float] = set()
         for s6_i, s6_pair in enumerate(s6_list):
             if (
                 not isinstance(s6_pair, list)
@@ -3206,21 +4142,29 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
                 or not isinstance(s6_pair[1], dict)
             ):
                 raise ValueError(f"{f_ctx}.stage6_projections[{s6_i}] must be [finite_alpha, projection_obj]")
+            a_f = float(s6_pair[0])
+            if not (0.0 <= a_f <= 1.0):
+                raise ValueError(f"{f_ctx}.stage6_projections[{s6_i}] alpha ({a_f}) outside [0, 1]")
+            if a_f in s6_alphas:
+                raise ValueError(f"{f_ctx}.stage6_projections contains duplicate alpha={a_f}")
+            s6_alphas.add(a_f)
             _validate_projection_dict(
                 s6_pair[1], f"{f_ctx}.stage6_projections[{s6_i}][1]", expected_bounded=is_bounded
             )
+        if s6_alphas != req_s6_alphas:
+            missing_a = sorted(req_s6_alphas - s6_alphas)
+            extra_a = sorted(s6_alphas - req_s6_alphas)
+            raise ValueError(
+                f"{f_ctx}.stage6_projections alphas mismatch (missing={missing_a}, extra={extra_a}, "
+                f"selected_alpha={selected_alpha})"
+            )
 
-    extra = _req_dict(body, "base_extra_template", "manifest.state")
-    if not all(isinstance(k, str) for k in extra.keys()):
-        raise ValueError("manifest.state.base_extra_template keys must be strings")
-    forbidden_extra = sorted(set(extra.keys()) & _STRIP_TOP_EXTRA_DROP)
-    if forbidden_extra:
-        raise ValueError(f"Forbidden stripped keys present in base_extra_template: {forbidden_extra}")
-    for nk in _STRIP_TOP_EXTRA_NONE:
-        if nk in extra and extra[nk] is not None:
-            raise ValueError(f"base_extra_template.{nk} must be null on disk, got {type(extra[nk]).__name__}")
+    if len(folds_raw) > 0 and sorted(seen_fold_k) != list(range(len(folds_raw))):
+        raise ValueError(
+            f"manifest.state.folds fold_k indices ({sorted(seen_fold_k)}) must be contiguous 0..{len(folds_raw) - 1}"
+        )
 
-    # Coupled inferential validation (ATE, SE, CI, psi0, psi1, t_crit, nu_eff, SE components)
+    # Coupled inferential validation (ATE, SE, CI, psi0, psi1, t_crit, nu_eff, sample sizes, SE components)
     if "abstained" in extra and type(extra["abstained"]) is not bool:
         raise ValueError("base_extra_template.abstained must be a boolean")
     if "abstained" in extra and extra["abstained"] != abstained:
@@ -3238,6 +4182,21 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             raise ValueError(
                 f"base_extra_template.selected_alpha ({ex_alpha}) contradicts state.selected_alpha ({selected_alpha})"
             )
+    if "alpha_open" in extra:
+        ex_aopen = _req_bool(extra, "alpha_open", "manifest.state.base_extra_template")
+        exp_aopen = (not abstained) and (selected_alpha > 0.0)
+        if ex_aopen != exp_aopen:
+            raise ValueError(
+                f"base_extra_template.alpha_open={ex_aopen!r} contradicts state (expected {exp_aopen!r})"
+            )
+    if (not abstained) and isinstance(extra.get("oof_selection"), dict):
+        oof_sel = extra["oof_selection"]
+        if "selected_alpha" in oof_sel:
+            oof_a = _req_float(oof_sel, "selected_alpha", "manifest.state.base_extra_template.oof_selection", min_val=0.0, max_val=1.0)
+            if abs(oof_a - selected_alpha) > 1e-12:
+                raise ValueError(
+                    f"base_extra_template.oof_selection.selected_alpha ({oof_a}) contradicts state.selected_alpha ({selected_alpha})"
+                )
     if "eta_clip" in extra:
         ex_eta = _req_float(
             extra, "eta_clip", "manifest.state.base_extra_template", strictly_pos=True, max_val=0.5, strictly_lt_max=True
@@ -3248,6 +4207,72 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             )
 
     if not abstained:
+        assert n0_ctx is not None and n1_ctx is not None
+        n_ctx = n0_ctx + n1_ctx
+
+        # Reject contradictory withheld / bounds state on a released model
+        if exp_v33:
+            if extra.get("point_estimate_withheld") is not False:
+                raise ValueError(
+                    f"Non-abstained {est_cls} model requires base_extra_template.point_estimate_withheld=False, "
+                    f"got {extra.get('point_estimate_withheld')!r}"
+                )
+        elif extra.get("point_estimate_withheld") is True:
+            raise ValueError("Non-abstained saved model contradicts base_extra_template.point_estimate_withheld=True")
+        if extra.get("identification_bounds") is not None:
+            raise ValueError("Non-abstained saved model must have base_extra_template.identification_bounds=None")
+        if extra.get("ate_bound_low") is not None or extra.get("ate_bound_high") is not None:
+            raise ValueError("Non-abstained saved model must have ate_bound_low=ate_bound_high=None")
+
+        # Cross-check persisted sample size across base_extra_template, feasibility, capture_shift_spec, & pi_hat_const
+        exp_pi_const = min(max(float(n1_ctx) / float(n_ctx), eta_clip_eff), 1.0 - eta_clip_eff)
+        if abs(pi_hat_const - exp_pi_const) > 1e-9:
+            raise ValueError(
+                f"Saved pi_hat_const ({pi_hat_const}) inconsistent with n0_ctx={n0_ctx}, n1_ctx={n1_ctx}, "
+                f"eta_clip_eff={eta_clip_eff} (expected {exp_pi_const})"
+            )
+        if cs_active:
+            if cs_n_ctx != n_ctx:
+                raise ValueError(f"capture_shift_spec.n_ctx ({cs_n_ctx}) contradicts n0_ctx + n1_ctx ({n_ctx})")
+            for s_idx_c, s_map in enumerate(cs_counts):
+                if s_map and sum(s_map.values()) != n_ctx:
+                    raise ValueError(
+                        f"capture_shift_spec.ctx_stream_state_counts[{s_idx_c}] sum ({sum(s_map.values())}) != n_ctx ({n_ctx})"
+                    )
+        if exp_feas and isinstance(extra.get("feasibility"), dict):
+            feas_d = extra["feasibility"]
+            if feas_d.get("ate_abstained") is not False:
+                raise ValueError("Non-abstained saved model contradicts base_extra_template.feasibility.ate_abstained")
+            if "cate_abstained" in feas_d and feas_d["cate_abstained"] is not cate_abstained:
+                raise ValueError("Non-abstained saved model contradicts base_extra_template.feasibility.cate_abstained")
+            if "cate_abstention_reason" in feas_d and feas_d["cate_abstention_reason"] != cate_abstention_reason:
+                raise ValueError(
+                    "Non-abstained saved model contradicts base_extra_template.feasibility.cate_abstention_reason"
+                )
+            f_met = feas_d.get("metrics")
+            if isinstance(f_met, dict):
+                if "n0" in f_met and (isinstance(f_met["n0"], bool) or f_met["n0"] != n0_ctx):
+                    raise ValueError(f"feasibility.metrics.n0 ({f_met['n0']!r}) contradicts n0_ctx={n0_ctx}")
+                if "n1" in f_met and (isinstance(f_met["n1"], bool) or f_met["n1"] != n1_ctx):
+                    raise ValueError(f"feasibility.metrics.n1 ({f_met['n1']!r}) contradicts n1_ctx={n1_ctx}")
+                if "n_ctx" in f_met and (isinstance(f_met["n_ctx"], bool) or f_met["n_ctx"] != n_ctx):
+                    raise ValueError(f"feasibility.metrics.n_ctx ({f_met['n_ctx']!r}) contradicts n_ctx={n_ctx}")
+
+        if exp_v35 and est_cfg["use_arm_calibration"]:
+            ac_d = extra.get("arm_calibration")
+            if not isinstance(ac_d, dict) or ac_d.get("enabled") is not True:
+                raise ValueError("use_arm_calibration=True requires enabled base_extra_template.arm_calibration")
+            ac_pm = ac_d.get("projection_mode")
+            exp_ac_pm = (
+                "affine_moment"
+                if (not is_bounded and exp_p4_mode == "midpoint_preserving")
+                else exp_p4_mode
+            )
+            if ac_pm != exp_ac_pm:
+                raise ValueError(
+                    f"base_extra_template.arm_calibration.projection_mode={ac_pm!r} contradicts {exp_ac_pm!r}"
+                )
+
         ate = _decode_cohort_scalar(body, "ate", abstained=False)
         ate_se = _decode_cohort_scalar(body, "ate_se", abstained=False)
         ate_ci_low = _decode_cohort_scalar(body, "ate_ci_low", abstained=False)
@@ -3281,31 +4306,170 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
 
         if ate_se < 0.0:
             raise ValueError(f"Non-abstained saved model ate_se must be >= 0, got {ate_se}")
-        nu_eff = _req_float(extra, "nu_eff", "manifest.state.base_extra_template", min_val=4.0)
+        nu_eff_max = max(float(n_ctx - 1), 4.0)
+        nu_eff = _req_float(
+            extra,
+            "nu_eff",
+            "manifest.state.base_extra_template",
+            min_val=4.0,
+            max_val=nu_eff_max + 1e-9,
+        )
+        if "nu_ipw" in extra and extra["nu_ipw"] is not None:
+            nu_ipw = _req_float(
+                extra,
+                "nu_ipw",
+                "manifest.state.base_extra_template",
+                min_val=1.0 - 1e-6,
+                max_val=float(n_ctx) + 1e-6,
+            )
+            if nu_eff > max(4.0, nu_ipw - 2.0) + 1e-6:
+                raise ValueError(
+                    f"Saved base_extra_template.nu_eff ({nu_eff}) exceeds max(4.0, nu_ipw - 2.0) "
+                    f"({max(4.0, nu_ipw - 2.0)})"
+                )
+        if "ess_ate" in extra and extra["ess_ate"] is not None:
+            _req_float(
+                extra,
+                "ess_ate",
+                "manifest.state.base_extra_template",
+                strictly_pos=True,
+                max_val=float(n_ctx) + 1e-6,
+            )
+        if "riesz_ess_arm0" in extra and extra["riesz_ess_arm0"] is not None:
+            _req_float(
+                extra,
+                "riesz_ess_arm0",
+                "manifest.state.base_extra_template",
+                strictly_pos=True,
+                max_val=float(n0_ctx) + 1e-6,
+            )
+        if "riesz_ess_arm1" in extra and extra["riesz_ess_arm1"] is not None:
+            _req_float(
+                extra,
+                "riesz_ess_arm1",
+                "manifest.state.base_extra_template",
+                strictly_pos=True,
+                max_val=float(n1_ctx) + 1e-6,
+            )
+        if "ess_arm0" in extra and extra["ess_arm0"] is not None:
+            _req_float(
+                extra,
+                "ess_arm0",
+                "manifest.state.base_extra_template",
+                min_val=0.0,
+                max_val=float(n0_ctx) + 1e-6,
+            )
+        if "ess_arm1" in extra and extra["ess_arm1"] is not None:
+            _req_float(
+                extra,
+                "ess_arm1",
+                "manifest.state.base_extra_template",
+                min_val=0.0,
+                max_val=float(n1_ctx) + 1e-6,
+            )
+
         t_crit = _req_float(extra, "t_crit", "manifest.state.base_extra_template", strictly_pos=True)
         t_crit_exp = float(sp_stats.t.ppf(0.975, df=nu_eff))
         if abs(t_crit - t_crit_exp) > 1e-6:
             raise ValueError(
                 f"Saved base_extra_template.t_crit ({t_crit}) inconsistent with t.ppf(0.975, df={nu_eff}) ({t_crit_exp})"
             )
+
         se_eif_raw = _req_float(extra, "se_eif_raw", "manifest.state.base_extra_template", min_val=0.0)
         se_fold_raw = _req_float(extra, "se_fold_raw", "manifest.state.base_extra_template", min_val=0.0)
         se_floor_raw = _req_float(extra, "se_boundary_floor_raw", "manifest.state.base_extra_template", min_val=0.0)
-        se_comp_max = max(se_eif_raw, se_fold_raw, se_floor_raw)
-        se_comp_upper = max(math.hypot(se_eif_raw, se_floor_raw), se_fold_raw, 1e-6 * out_scale)
-        tol_se = 1e-8 * max(1.0, ate_se, se_comp_upper)
-        if ate_se + tol_se < se_comp_max:
-            raise ValueError(
-                f"Saved ate_se ({ate_se}) is below recorded SE component lower bound ({se_comp_max})"
+        sparse_warn = _req_bool(extra, "sparse_outcome_warning", "manifest.state.base_extra_template")
+
+        use_nw_floor = bool((outcome_type == "binary" and exp_v33) or (outcome_type == "rmst" and exp_v34))
+        use_jeffreys_floor = bool(outcome_type == "binary" and (not exp_v33))
+        scaled_cont = bool(outcome_type == "continuous" and exp_v35)
+        min_v_ate_se = 0.0 if scaled_cont else (1e-6 * out_scale)
+
+        if (not use_nw_floor) and (not use_jeffreys_floor):
+            if se_floor_raw > 1e-15:
+                raise ValueError(
+                    f"Saved se_boundary_floor_raw ({se_floor_raw}) must be 0.0 for outcome_type={outcome_type!r} "
+                    f"and estimator_class={est_cls!r}"
+                )
+        else:
+            if se_floor_raw > 0.0:
+                if not sparse_warn:
+                    raise ValueError(
+                        f"Saved se_boundary_floor_raw ({se_floor_raw}) > 0 contradicts sparse_outcome_warning=False"
+                    )
+                max_floor = (0.60 if use_nw_floor else 0.75) * out_scale
+                if se_floor_raw > max_floor:
+                    raise ValueError(
+                        f"Saved se_boundary_floor_raw ({se_floor_raw}) exceeds theoretical maximum ({max_floor})"
+                    )
+            if use_nw_floor:
+                min_nw_se = _min_newcombe_wilson_se_floor(n0_ctx, n1_ctx) * out_scale
+                if se_eif_raw < (1e-5 - 1e-12) * out_scale and not sparse_warn:
+                    raise ValueError(
+                        f"Saved se_eif_raw ({se_eif_raw}) < 1e-5 * out_scale requires sparse_outcome_warning=True "
+                        f"and Newcombe-Wilson boundary floor (>= {min_nw_se:.6g})"
+                    )
+                if sparse_warn:
+                    if se_floor_raw < min_nw_se * (1.0 - 1e-9):
+                        raise ValueError(
+                            f"Saved se_boundary_floor_raw ({se_floor_raw}) is below exact Newcombe-Wilson "
+                            f"lower bound ({min_nw_se:.6g}) for n0_ctx={n0_ctx}, n1_ctx={n1_ctx}"
+                        )
+                elif se_floor_raw > 0.0:
+                    raise ValueError(
+                        f"Saved se_boundary_floor_raw ({se_floor_raw}) > 0 contradicts sparse_outcome_warning=False"
+                    )
+
+        if exp_v33 and "se_boundary_floor_method" in extra:
+            exp_fm: str | None = (
+                "newcombe_wilson"
+                if outcome_type == "binary"
+                else ("newcombe_wilson_rmst" if (outcome_type == "rmst" and exp_v34) else None)
             )
-        if ate_se - tol_se > se_comp_upper:
-            raise ValueError(
-                f"Saved ate_se ({ate_se}) exceeds recorded SE component upper bound ({se_comp_upper})"
-            )
+            if extra["se_boundary_floor_method"] != exp_fm:
+                raise ValueError(
+                    f"base_extra_template.se_boundary_floor_method={extra['se_boundary_floor_method']!r} "
+                    f"contradicts expected {exp_fm!r}"
+                )
+
+        if exp_feas and isinstance(extra.get("feasibility"), dict):
+            ate_warns = extra["feasibility"].get("ate_warnings", [])
+            if isinstance(ate_warns, list):
+                has_sp_w = "sparse_outcome_warning" in ate_warns
+                if has_sp_w != sparse_warn:
+                    raise ValueError(
+                        f"feasibility.ate_warnings sparse_outcome_warning={has_sp_w!r} contradicts "
+                        f"base_extra_template.sparse_outcome_warning={sparse_warn!r}"
+                    )
+
+        se_comp_max = max(se_eif_raw, se_fold_raw, se_floor_raw, min_v_ate_se)
+        if not use_jeffreys_floor:
+            tol_se = 1e-8 * max(1.0, ate_se, se_comp_max)
+            if ate_se + tol_se < se_comp_max:
+                raise ValueError(
+                    f"Saved ate_se ({ate_se}) is below recorded SE component lower bound ({se_comp_max})"
+                )
+            if ate_se - tol_se > se_comp_max:
+                raise ValueError(
+                    f"Saved ate_se ({ate_se}) exceeds recorded SE component upper bound ({se_comp_max})"
+                )
+        else:
+            se_comp_upper = max(math.hypot(se_eif_raw, se_floor_raw), se_fold_raw, min_v_ate_se)
+            tol_se = 1e-8 * max(1.0, ate_se, se_comp_upper)
+            if ate_se + tol_se < se_comp_max:
+                raise ValueError(
+                    f"Saved ate_se ({ate_se}) is below recorded SE component lower bound ({se_comp_max})"
+                )
+            if ate_se - tol_se > se_comp_upper:
+                raise ValueError(
+                    f"Saved ate_se ({ate_se}) exceeds recorded SE component upper bound ({se_comp_upper})"
+                )
+
         if ate_se <= 0.0:
             zero_inf_ok = (
-                outcome_type == "continuous"
+                scaled_cont
                 and extra.get("zero_influence_warning") is True
+                and sparse_warn
                 and se_comp_max == 0.0
             )
             if not zero_inf_ok:
@@ -3327,11 +4491,27 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             raise ValueError(
                 f"Saved ATE CI [{ate_ci_low}, {ate_ci_high}] is degenerate for positive ate_se={ate_se}"
             )
-        if body["use_feasibility_gates"] and isinstance(extra.get("feasibility"), dict):
-            if extra["feasibility"].get("ate_abstained") is not False:
-                raise ValueError("Non-abstained saved model contradicts base_extra_template.feasibility.ate_abstained")
     else:
-        withheld = bool(body["v35_enhanced"] or extra.get("point_estimate_withheld") is True)
+        if exp_v35 and extra.get("point_estimate_withheld") is not True:
+            raise ValueError(
+                f"Abstained {est_cls} model requires base_extra_template.point_estimate_withheld=True, "
+                f"got {extra.get('point_estimate_withheld')!r}"
+            )
+        if exp_feas and isinstance(extra.get("feasibility"), dict):
+            if extra["feasibility"].get("ate_abstained") is not True:
+                raise ValueError("Abstained saved model contradicts base_extra_template.feasibility.ate_abstained")
+        if n0_ctx is not None and n1_ctx is not None and (n0_ctx + n1_ctx) > 0:
+            raw_pi = float(n1_ctx) / float(n0_ctx + n1_ctx)
+            cand_pis = (
+                raw_pi,
+                min(max(raw_pi, eta_clip_eff), 1.0 - eta_clip_eff),
+                min(max(raw_pi, 0.01), 0.99),
+            )
+            if min(abs(pi_hat_const - cp) for cp in cand_pis) > 1e-9:
+                raise ValueError(
+                    f"Abstained pi_hat_const ({pi_hat_const}) inconsistent with n0_ctx={n0_ctx}, n1_ctx={n1_ctx}"
+                )
+        withheld = bool(exp_v35 or extra.get("point_estimate_withheld") is True)
         scalar_vals = [body[k] for k in ("ate", "ate_se", "ate_ci_low", "ate_ci_high", "psi0", "psi1")]
         if withheld:
             for k in ("ate", "ate_se", "ate_ci_low", "ate_ci_high", "psi0", "psi1"):
@@ -3341,6 +4521,10 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
                     )
         else:
             all_none = all(v is None for v in scalar_vals)
+            if extra.get("point_estimate_withheld") is False and all_none:
+                raise ValueError(
+                    "Abstained model with point_estimate_withheld=False cannot withhold all cohort scalars as None"
+                )
             if not all_none:
                 ate = _req_float(body, "ate", "manifest.state")
                 ate_se = _req_float(body, "ate_se", "manifest.state", strictly_pos=True)
@@ -3495,8 +4679,10 @@ def _load_fitted_state_with_digest(
         psi0=_decode_cohort_scalar(body, "psi0", abstained=abstained),
         psi1=_decode_cohort_scalar(body, "psi1", abstained=abstained),
         pi_hat_const=float(body["pi_hat_const"]),
-        stage4_projection=_dec_projection(body["stage4_projection"], arrs),
-        folds=[_dec_fold(fd, arrs, lgbs) for fd in body["folds"]],
+        stage4_projection=_dec_projection(
+            body["stage4_projection"], arrs, ctx="manifest.state.stage4_projection"
+        ),
+        folds=[_dec_fold(fd, arrs, lgbs, ctx=f"manifest.state.folds[{i}]") for i, fd in enumerate(body["folds"])],
         positivity_spec=_dec_positivity(body["positivity_spec"], arrs, lgbs),
         capture_shift_spec=CaptureShiftSpec(
             active=cs_d["active"],
@@ -3540,10 +4726,13 @@ def _load_fitted_state_with_digest(
 
 
 def compute_saved_state_digest(path: str | Path) -> str:
-    """Compute an independently retainable SHA-256 digest covering canonical state + arrays + LGB payloads.
+    """Compute an independently retainable SHA-256 digest over canonical state + arrays + LGB payloads.
 
     Produces the exact same 64-hex digest for atomic ``.zip`` and directory saves of the same state,
-    after enforcing full fail-closed archive, NPZ, LightGBM, schema, decode, and member-consumption validation.
+    after enforcing full fail-closed structural validation (archive/NPZ/LGB/member-consumption,
+    class-versioned config schema, recursive stack/predictor decoding) and inferential consistency
+    validation. Retain this digest externally and pass it as ``expected_digest=...`` to
+    ``load_fitted_state()`` / ``.load()`` for externally anchored model authenticity.
     """
     _, archive_digest = _load_fitted_state_with_digest(path)
     return archive_digest
@@ -3554,7 +4743,12 @@ def load_fitted_state(
     *,
     expected_digest: str | None = None,
 ) -> FittedCohortState:
-    """Load and SHA-256-verify FittedCohortState from atomic .zip archive or directory."""
+    """Load and verify FittedCohortState from atomic .zip archive or directory.
+
+    Enforces structural validation, inferential consistency checks derivable from persisted
+    summaries, and—when ``expected_digest`` is provided (recommended for trusted interchange)—
+    externally anchored SHA-256 authenticity against ``compute_saved_state_digest()``.
+    """
     state, _ = _load_fitted_state_with_digest(path, expected_digest=expected_digest)
     return state
 

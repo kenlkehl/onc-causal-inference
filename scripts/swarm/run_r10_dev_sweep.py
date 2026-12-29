@@ -355,35 +355,256 @@ def _git_oci_tree_sha1(ref: str = "HEAD") -> str:
     return res
 
 
-def _is_runner_output_relpath(rel_to_out: Path) -> bool:
-    """Return True iff `rel_to_out` is strictly one of this dev runner's own output files."""
+_REQUIRED_CONTEMPORARY_GIT_TELEMETRY_KEYS: tuple[str, ...] = (
+    "git_dirty",
+    "git_dirty_start",
+    "git_dirty_end",
+    "git_head_start",
+    "git_head_end",
+    "git_head_matches_commit_sha",
+    "git_modified_count",
+    "git_diff_sha256_start",
+    "git_diff_sha256_end",
+    "untracked_files_count_start",
+    "untracked_files_sha256_start",
+)
+_DEFAULT_RUNNER_ROOT_ARTIFACTS: frozenset[str] = frozenset(
+    {
+        "jobs_sha256_manifest.json",
+        "run_meta.json",
+        "gate6_probes.json",
+        "scorecard.json",
+        "scorecard.md",
+        "per_law.csv",
+    }
+)
+
+
+def _is_runner_output_relpath(
+    rel_to_out: Path,
+    *,
+    allowed_job_filenames: Sequence[str] | frozenset[str] | set[str] | None = None,
+    allowed_root_filenames: Sequence[str] | frozenset[str] | set[str] | None = None,
+) -> bool:
+    """Return True iff `rel_to_out` is strictly one of this dev runner's canonical expected output files.
+
+    AUD10-M3-C2-P1-01: Fails closed for `jobs/*.json` unless `allowed_job_filenames` explicitly
+    enumerates the exact scheduled job filenames for this run, preventing foreign JSON files
+    inside `jobs/` from escaping worktree cleanliness checks.
+    """
     parts = rel_to_out.parts
+    root_allow = (
+        frozenset(allowed_root_filenames)
+        if allowed_root_filenames is not None
+        else _DEFAULT_RUNNER_ROOT_ARTIFACTS
+    )
     if len(parts) == 1:
-        return parts[0] in {
-            "jobs_sha256_manifest.json",
-            "run_meta.json",
-            "gate6_probes.json",
-            "scorecard.json",
-            "scorecard.md",
-        }
+        return parts[0] in root_allow
     if len(parts) == 2 and parts[0] == "jobs":
-        return parts[1].endswith(".json") and not parts[1].startswith(".")
+        if allowed_job_filenames is None:
+            return False
+        return parts[1] in allowed_job_filenames
     return False
+
+
+def _validate_run_meta_git_telemetry(
+    rm_doc: Mapping[str, Any] | None,
+    *,
+    expected_commit_sha: str | None = None,
+    expected_variant: str | None = None,
+    expected_oci_tree_sha1: str | None = None,
+    require_clean: bool = False,
+    allow_historical_baseline_omission: bool = False,
+) -> tuple[bool, str]:
+    """AUD10-M3-C2-P1-01: Fail-closed validator for contemporaneous dev `run_meta.json` git telemetry.
+
+    Enforces:
+      - Complete presence of all 11 contemporary telemetry fields on every candidate run and
+        every non-archival run; missing telemetry is permitted ONLY under the narrowly scoped
+        historical archival baseline exception (`allow_historical_baseline_omission=True` AND
+        `variant in {'v35_base', 'round9_unified'}` AND `oci_tree_sha1 == FROZEN_R9_OCI_TREE_SHA1`
+        with zero telemetry keys present).
+      - Strict JSON types (`bool` vs `int` vs 40/64-hex `str`), full bidirectional consistency
+        between `git_dirty`, `git_dirty_start`, `git_dirty_end`, `git_head_start`, `git_head_end`,
+        `git_head_matches_commit_sha`, `commit_sha`, `git_modified_count`, diff digests, and
+        untracked file counts/digests.
+      - When `require_clean=True` (mandatory for candidate authentication and clean verification):
+        `git_dirty is False`, `git_dirty_start is False`, `git_dirty_end is False`,
+        `git_head_matches_commit_sha is True`, `git_head_start == git_head_end == commit_sha`,
+        `git_modified_count == 0`, both diff digests == `'clean'`, and initial untracked == `0`/`'none'`.
+    """
+    if not isinstance(rm_doc, Mapping):
+        return False, "missing_or_malformed_run_meta"
+
+    exp_commit = (
+        expected_commit_sha.strip()
+        if isinstance(expected_commit_sha, str) and _HEX40_STRICT_RE.match(expected_commit_sha.strip())
+        else None
+    )
+    exp_var = expected_variant.strip() if isinstance(expected_variant, str) and expected_variant.strip() else None
+    exp_oci = (
+        expected_oci_tree_sha1.strip()
+        if isinstance(expected_oci_tree_sha1, str) and _HEX40_STRICT_RE.match(expected_oci_tree_sha1.strip())
+        else None
+    )
+
+    rm_commit_raw = rm_doc.get("commit_sha")
+    rm_commit: str | None = None
+    if "commit_sha" in rm_doc:
+        if not isinstance(rm_commit_raw, str) or not _HEX40_STRICT_RE.match(rm_commit_raw.strip()):
+            return False, "invalid_run_meta_commit_sha"
+        rm_commit = rm_commit_raw.strip()
+        if exp_commit is not None and rm_commit != exp_commit:
+            return False, "run_meta_commit_sha_mismatch"
+
+    rm_var_raw = rm_doc.get("variant")
+    rm_var: str | None = None
+    if "variant" in rm_doc:
+        if not isinstance(rm_var_raw, str) or not rm_var_raw.strip():
+            return False, "invalid_run_meta_variant"
+        rm_var = rm_var_raw.strip()
+        if exp_var is not None and rm_var != exp_var:
+            return False, "run_meta_variant_mismatch"
+
+    rm_oci_raw = rm_doc.get("oci_tree_sha1")
+    rm_oci: str | None = None
+    if "oci_tree_sha1" in rm_doc:
+        if not isinstance(rm_oci_raw, str) or not _HEX40_STRICT_RE.match(rm_oci_raw.strip()):
+            return False, "invalid_run_meta_oci_tree_sha1"
+        rm_oci = rm_oci_raw.strip()
+        if exp_oci is not None and rm_oci != exp_oci:
+            return False, "run_meta_oci_tree_sha1_mismatch"
+
+    eff_var = rm_var or exp_var or ""
+    eff_oci = rm_oci or exp_oci or ""
+    is_narrow_archival_baseline = bool(
+        eff_var in ("v35_base", "round9_unified")
+        and eff_oci == FROZEN_R9_OCI_TREE_SHA1
+    )
+
+    present_keys = [k for k in _REQUIRED_CONTEMPORARY_GIT_TELEMETRY_KEYS if k in rm_doc]
+    if not present_keys:
+        if allow_historical_baseline_omission and is_narrow_archival_baseline:
+            return True, "historical_archival_baseline_exempt"
+        return False, "missing_required_contemporary_git_telemetry"
+
+    missing_keys = [k for k in _REQUIRED_CONTEMPORARY_GIT_TELEMETRY_KEYS if k not in rm_doc]
+    if missing_keys:
+        return False, f"incomplete_contemporary_git_telemetry_missing:{','.join(missing_keys)}"
+
+    for bk in ("git_dirty", "git_dirty_start", "git_dirty_end", "git_head_matches_commit_sha"):
+        if type(rm_doc[bk]) is not bool:
+            return False, f"non_bool_{bk}"
+
+    for ik in ("git_modified_count", "untracked_files_count_start"):
+        iv = rm_doc[ik]
+        if type(iv) is not int or iv < 0:
+            return False, f"invalid_int_{ik}"
+
+    head_start = rm_doc["git_head_start"]
+    head_end = rm_doc["git_head_end"]
+    for hk, hv in (("git_head_start", head_start), ("git_head_end", head_end)):
+        if not isinstance(hv, str) or (hv != "unknown" and not _HEX40_STRICT_RE.match(hv)):
+            return False, f"invalid_{hk}"
+
+    diff_start = rm_doc["git_diff_sha256_start"]
+    diff_end = rm_doc["git_diff_sha256_end"]
+    for dk, dv in (("git_diff_sha256_start", diff_start), ("git_diff_sha256_end", diff_end)):
+        if not isinstance(dv, str) or (
+            dv not in ("clean", "missing_git_dir", "git_diff_failed") and not _HEX64_STRICT_RE.match(dv)
+        ):
+            return False, f"invalid_{dk}"
+
+    untr_sha_start = rm_doc["untracked_files_sha256_start"]
+    if not isinstance(untr_sha_start, str) or (
+        untr_sha_start not in ("none", "missing_git_dir", "git_status_failed")
+        and not _HEX64_STRICT_RE.match(untr_sha_start)
+    ):
+        return False, "invalid_untracked_files_sha256_start"
+
+    git_dirty: bool = rm_doc["git_dirty"]
+    dirty_start: bool = rm_doc["git_dirty_start"]
+    dirty_end: bool = rm_doc["git_dirty_end"]
+    head_matches: bool = rm_doc["git_head_matches_commit_sha"]
+    mod_cnt: int = rm_doc["git_modified_count"]
+    untr_cnt_start: int = rm_doc["untracked_files_count_start"]
+
+    # Bidirectional internal consistency checks (even when require_clean=False)
+    head_moved = head_start != head_end
+    if git_dirty is not bool(dirty_start or dirty_end or head_moved):
+        return False, "inconsistent_git_dirty_vs_start_end_or_head"
+
+    if dirty_start is False:
+        if (
+            not _HEX40_STRICT_RE.match(head_start)
+            or diff_start != "clean"
+            or untr_cnt_start != 0
+            or untr_sha_start != "none"
+        ):
+            return False, "inconsistent_git_dirty_start_false"
+    if dirty_end is False:
+        if not _HEX40_STRICT_RE.match(head_end) or diff_end != "clean":
+            return False, "inconsistent_git_dirty_end_false"
+    if git_dirty is False:
+        if mod_cnt != 0 or not _HEX40_STRICT_RE.match(head_start) or head_start != head_end:
+            return False, "inconsistent_git_dirty_false"
+
+    if untr_cnt_start == 0 and _HEX64_STRICT_RE.match(untr_sha_start):
+        return False, "inconsistent_untracked_count_zero_with_digest"
+    if untr_cnt_start > 0 and untr_sha_start == "none":
+        return False, "inconsistent_untracked_count_nonzero_with_none"
+
+    target_commit = exp_commit or rm_commit
+    if target_commit is not None:
+        actual_head_match = bool(
+            _HEX40_STRICT_RE.match(head_start)
+            and head_start == target_commit
+            and head_end == target_commit
+        )
+        if head_matches is not actual_head_match:
+            return False, "inconsistent_git_head_matches_commit_sha"
+    elif head_matches is True and (not _HEX40_STRICT_RE.match(head_start) or head_start != head_end):
+        return False, "inconsistent_git_head_matches_commit_sha_without_equal_heads"
+
+    if require_clean:
+        if target_commit is None or rm_commit is None or rm_commit != target_commit:
+            return False, "missing_or_mismatched_run_meta_commit_sha"
+        if git_dirty is not False:
+            return False, "git_dirty_must_be_false"
+        if dirty_start is not False:
+            return False, "git_dirty_start_must_be_false"
+        if dirty_end is not False:
+            return False, "git_dirty_end_must_be_false"
+        if head_matches is not True:
+            return False, "git_head_matches_commit_sha_must_be_true"
+        if head_start != target_commit or head_end != target_commit:
+            return False, "git_head_must_equal_commit_sha"
+        if mod_cnt != 0:
+            return False, "git_modified_count_must_be_zero"
+        if diff_start != "clean" or diff_end != "clean":
+            return False, "git_diff_must_be_clean"
+        if untr_cnt_start != 0 or untr_sha_start != "none":
+            return False, "untracked_files_must_be_empty"
+
+    return True, "ok"
 
 
 def _git_worktree_state(
     repo_root: Path | None = None,
     *,
     ignore_untracked_output_dir: Path | None = None,
+    allowed_job_filenames: Sequence[str] | frozenset[str] | set[str] | None = None,
+    allowed_root_filenames: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """AUD10-M3-P1-03: Capture contemporaneous git worktree cleanliness fail-closed.
+    """AUD10-M3-P1-03 + AUD10-M3-C2-P1-01: Capture contemporaneous git worktree cleanliness fail-closed.
 
     Returns exact booleans and digests (`git_dirty`, `git_head`, `git_modified_count`,
     `git_diff_sha256`, `untracked_files_count`, `untracked_files_sha256`, `git_status_ok`).
     Any missing `.git` entry or subprocess failure fails closed with `git_dirty=True`.
     When `ignore_untracked_output_dir` is supplied (post-run check only), ONLY untracked
-    (`??`) runner output artifacts strictly inside that directory are excluded; all tracked
-    modifications, staged files, and any other untracked files always mark `git_dirty=True`.
+    (`??`) runner output artifacts strictly matching `allowed_root_filenames` or the explicit
+    `allowed_job_filenames` inside `jobs/` are excluded; all tracked modifications, staged files,
+    foreign JSON files in `jobs/`, and any other untracked files always mark `git_dirty=True`.
     """
     root = Path(repo_root).resolve() if repo_root is not None else REPO_ROOT.resolve()
     if not (root / ".git").exists():
@@ -458,7 +679,11 @@ def _git_worktree_state(
             if xy == "??" and rel_out is not None and rel_p:
                 try:
                     sub_rel = Path(rel_p).relative_to(rel_out)
-                    if _is_runner_output_relpath(sub_rel):
+                    if _is_runner_output_relpath(
+                        sub_rel,
+                        allowed_job_filenames=allowed_job_filenames,
+                        allowed_root_filenames=allowed_root_filenames,
+                    ):
                         continue
                 except ValueError:
                     pass
@@ -2517,6 +2742,8 @@ def _verify_jobs_sha256_manifest(
     *,
     require_manifest: bool = False,
     check_run_meta: bool = True,
+    require_clean_git: bool = False,
+    allow_historical_baseline_omission: bool = True,
 ) -> str | None:
     """P1-08: Require complete jobs_sha256_manifest.json + per-job metadata map + run_meta aggregate match."""
     man_path = sweep_dir / "jobs_sha256_manifest.json"
@@ -2589,53 +2816,36 @@ def _verify_jobs_sha256_manifest(
         if entry.get("prefix_study_input_digest") != got_pref:
             raise ValueError(f"Job prefix_study_input_digest disagrees with {man_path} for {jk!r}")
     if rm_doc is not None:
-        for gd_k in (
-            "git_dirty",
-            "git_dirty_start",
-            "git_dirty_end",
-            "git_head_matches_commit_sha",
-        ):
-            if gd_k in rm_doc and type(rm_doc[gd_k]) is not bool:
-                raise ValueError(
-                    f"Malformed run_meta.json at {rm_path}: {gd_k!r} must be a JSON boolean, got {rm_doc[gd_k]!r}"
-                )
-        if rm_doc.get("git_dirty") is False:
-            if rm_doc.get("git_dirty_start") is True or rm_doc.get("git_dirty_end") is True:
-                raise ValueError(
-                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
-                    f"git_dirty_start={rm_doc.get('git_dirty_start')!r} / git_dirty_end={rm_doc.get('git_dirty_end')!r}"
-                )
-            if (
-                "git_head_start" in rm_doc
-                and "git_head_end" in rm_doc
-                and (
-                    not isinstance(rm_doc["git_head_start"], str)
-                    or not _HEX40_STRICT_RE.match(rm_doc["git_head_start"])
-                    or rm_doc["git_head_start"] != rm_doc["git_head_end"]
-                )
-            ):
-                raise ValueError(
-                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
-                    f"git_head_start={rm_doc.get('git_head_start')!r} / git_head_end={rm_doc.get('git_head_end')!r}"
-                )
-            for diff_k in ("git_diff_sha256_start", "git_diff_sha256_end"):
-                if diff_k in rm_doc and rm_doc[diff_k] != "clean":
-                    raise ValueError(
-                        f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with {diff_k}={rm_doc[diff_k]!r}"
-                    )
-            for cnt_k in ("git_modified_count", "untracked_files_count_start"):
-                if cnt_k in rm_doc and (type(rm_doc[cnt_k]) is not int or rm_doc[cnt_k] != 0):
-                    raise ValueError(
-                        f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with {cnt_k}={rm_doc[cnt_k]!r}"
-                    )
-            if (
-                "untracked_files_sha256_start" in rm_doc
-                and rm_doc["untracked_files_sha256_start"] != "none"
-            ):
-                raise ValueError(
-                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
-                    f"untracked_files_sha256_start={rm_doc['untracked_files_sha256_start']!r}"
-                )
+        rec_commits = {
+            str(r.get("commit_sha") or "").strip()
+            for r in records.values()
+            if isinstance(r, Mapping) and isinstance(r.get("commit_sha"), str) and str(r.get("commit_sha")).strip()
+        }
+        rec_variants = {
+            str(r.get("variant") or "").strip()
+            for r in records.values()
+            if isinstance(r, Mapping) and isinstance(r.get("variant"), str) and str(r.get("variant")).strip()
+        }
+        rec_oci_trees = {
+            str(r.get("oci_tree_sha1") or "").strip()
+            for r in records.values()
+            if isinstance(r, Mapping) and isinstance(r.get("oci_tree_sha1"), str) and str(r.get("oci_tree_sha1")).strip()
+        }
+        exp_rec_commit = next(iter(rec_commits)) if len(rec_commits) == 1 else None
+        exp_rec_variant = next(iter(rec_variants)) if len(rec_variants) == 1 else None
+        exp_rec_oci = next(iter(rec_oci_trees)) if len(rec_oci_trees) == 1 else None
+        ok_tel, tel_reason = _validate_run_meta_git_telemetry(
+            rm_doc,
+            expected_commit_sha=exp_rec_commit,
+            expected_variant=exp_rec_variant,
+            expected_oci_tree_sha1=exp_rec_oci,
+            require_clean=require_clean_git,
+            allow_historical_baseline_omission=allow_historical_baseline_omission,
+        )
+        if not ok_tel:
+            raise ValueError(
+                f"Invalid run_meta.json git telemetry at {rm_path}: {tel_reason}"
+            )
         rm_jman = rm_doc.get("jobs_manifest_sha256")
         if rm_jman is not None:
             if not isinstance(rm_jman, str) or not _HEX64_STRICT_RE.match(rm_jman) or rm_jman != agg_hex:
@@ -2653,6 +2863,8 @@ def _load_jobs(
     *,
     require_manifest: bool = False,
     check_run_meta: bool = True,
+    require_clean_git: bool = False,
+    allow_historical_baseline_omission: bool = True,
 ) -> dict[str, dict[str, Any]]:
     jobs_dir = sweep_dir / "jobs"
     records: dict[str, dict[str, Any]] = {}
@@ -2683,6 +2895,8 @@ def _load_jobs(
         file_hashes,
         require_manifest=require_manifest,
         check_run_meta=check_run_meta,
+        require_clean_git=require_clean_git,
+        allow_historical_baseline_omission=allow_historical_baseline_omission,
     )
 
     # P1-08: Verify canonical key, filename binding, mandatory config digest, and directory homogeneity!
@@ -4077,6 +4291,10 @@ def score_records(
     expected_baseline_oci_tree_sha1: str | None = None,
     expected_study_digests: Mapping[str, str] | None = None,
     expected_prefix_study_digests: Mapping[str, str] | None = None,
+    candidate_run_meta: Mapping[str, Any] | None = None,
+    base_run_meta: Mapping[str, Any] | None = None,
+    r9_base_run_meta: Mapping[str, Any] | None = None,
+    require_candidate_run_meta: bool = False,
 ) -> dict[str, Any]:
     """Pure executable Round 10 Gates 1-6 adjudicator over prediction records with strict dual-baseline enforcement."""
     if threshold_profile not in THRESHOLD_PROFILES:
@@ -4860,10 +5078,22 @@ def score_records(
             or cand_cfg_val == str(expected_candidate_config_sha256).strip()
         )
     )
+    cand_telemetry_ok = True
+    cand_telemetry_reason = "in_memory_no_run_meta"
+    if candidate_run_meta is not None or require_candidate_run_meta:
+        cand_telemetry_ok, cand_telemetry_reason = _validate_run_meta_git_telemetry(
+            candidate_run_meta,
+            expected_commit_sha=cand_commit_single,
+            expected_variant=cand_variant_single,
+            expected_oci_tree_sha1=cand_meta.get("oci_tree_sha1"),
+            require_clean=True,
+            allow_historical_baseline_omission=False,
+        )
     candidate_variant_authenticated = bool(
         cand_variant_single == "round10_unified"
         and cand_id_ok
         and cand_cfg_ok
+        and cand_telemetry_ok
         and manifest_authenticated
         and cand_oracle_authority_ok
         and not unauthenticated_study_digest_override
@@ -4988,11 +5218,32 @@ def score_records(
         expected_frozen_candidate_commit_sha=expected_frozen_candidate_commit_sha,
         expected_baseline_oci_tree_sha1=expected_baseline_oci_tree_sha1,
     )
+    v35_telemetry_ok = True
+    if base_run_meta is not None:
+        v35_telemetry_ok, _ = _validate_run_meta_git_telemetry(
+            base_run_meta,
+            expected_commit_sha=base_commit_single,
+            expected_variant=base_variant_single,
+            expected_oci_tree_sha1=base_meta.get("oci_tree_sha1"),
+            require_clean=True,
+            allow_historical_baseline_omission=True,
+        )
+    r9_telemetry_ok = True
+    if r9_base_run_meta is not None:
+        r9_telemetry_ok, _ = _validate_run_meta_git_telemetry(
+            r9_base_run_meta,
+            expected_commit_sha=r9_commit_single,
+            expected_variant=r9_variant_single,
+            expected_oci_tree_sha1=r9_meta.get("oci_tree_sha1"),
+            require_clean=True,
+            allow_historical_baseline_omission=True,
+        )
     v35_baseline_valid = bool(
         base_all is not None
         and len(base_all) > 0
         and base_variant_single == "v35_base"
         and v35_id_ok
+        and v35_telemetry_ok
         and v35_oracle_authority_ok
         and _baseline_overrides_clean(base_meta)
         and v35_cfg_ok
@@ -5024,6 +5275,7 @@ def score_records(
         and len(r9_base_all) > 0
         and r9_variant_single == "round9_unified"
         and r9_id_ok
+        and r9_telemetry_ok
         and r9_oracle_authority_ok
         and r9_variant_single != base_variant_single
         and r9_distinct_from_v35
@@ -6723,6 +6975,20 @@ def score_records(
             "n_invalid_states": n_jobs_validation_failed,
             "nonfinite_metric_issues": nonfinite_metric_issues,
             "false_ate_abstentions": false_ate_abstentions,
+            **(
+                {
+                    "git_telemetry_authenticated": bool(cand_telemetry_ok),
+                    "git_telemetry_reason": str(cand_telemetry_reason),
+                    **(
+                        {"git_dirty": bool(candidate_run_meta["git_dirty"])}
+                        if isinstance(candidate_run_meta, Mapping)
+                        and type(candidate_run_meta.get("git_dirty")) is bool
+                        else {}
+                    ),
+                }
+                if (candidate_run_meta is not None or require_candidate_run_meta)
+                else {}
+            ),
         },
         "baseline": (
             {
@@ -6909,19 +7175,54 @@ def compute_dev_scorecard(
     threshold_profile: str = "dev",
     gate6_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # P1-08: Completed score-only directories MUST carry intact jobs_sha256_manifest.json + run_meta match!
-    cand_all = _load_jobs(cand_dir, require_manifest=True, check_run_meta=True)
-    base_all = _load_jobs(base_dir, require_manifest=True, check_run_meta=True) if base_dir is not None else None
-    r9_base_all = _load_jobs(r9_base_dir, require_manifest=True, check_run_meta=True) if r9_base_dir is not None else None
+    # P1-08 + AUD10-M3-C2-P1-01: Completed score-only directories MUST carry intact
+    # jobs_sha256_manifest.json + run_meta match + mandatory contemporary candidate git telemetry
+    # (preserving a narrowly scoped omission exception strictly for archival M1 baselines).
+    cand_all = _load_jobs(
+        cand_dir,
+        require_manifest=True,
+        check_run_meta=True,
+        require_clean_git=False,
+        allow_historical_baseline_omission=True,
+    )
+    base_all = (
+        _load_jobs(
+            base_dir,
+            require_manifest=True,
+            check_run_meta=True,
+            require_clean_git=False,
+            allow_historical_baseline_omission=True,
+        )
+        if base_dir is not None
+        else None
+    )
+    r9_base_all = (
+        _load_jobs(
+            r9_base_dir,
+            require_manifest=True,
+            check_run_meta=True,
+            require_clean_git=False,
+            allow_historical_baseline_omission=True,
+        )
+        if r9_base_dir is not None
+        else None
+    )
+
+    def _read_required_run_meta(d_path: Path) -> Mapping[str, Any]:
+        p_rm = d_path / "run_meta.json"
+        if not p_rm.is_file():
+            raise ValueError(f"Missing required run_meta.json at {p_rm} for completed score-only directory")
+        raw_obj = json.loads(p_rm.read_text(encoding="utf-8"))
+        if not isinstance(raw_obj, Mapping):
+            raise ValueError(f"Malformed run_meta.json at {p_rm}: expected object")
+        return raw_obj
+
     exec_n_errors: int | None = None
     exp_cand_cfg: str | None = None
     exp_cand_commit: str | None = None
-    rm_path = cand_dir / "run_meta.json"
-    if not rm_path.is_file():
-        raise ValueError(f"Missing required run_meta.json at {rm_path} for completed score-only directory")
-    rm = json.loads(rm_path.read_text(encoding="utf-8"))
-    if not isinstance(rm, Mapping):
-        raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
+    rm = _read_required_run_meta(cand_dir)
+    base_rm = _read_required_run_meta(base_dir) if base_dir is not None else None
+    r9_rm = _read_required_run_meta(r9_base_dir) if r9_base_dir is not None else None
     if isinstance(rm.get("n_errors"), int) and not isinstance(rm.get("n_errors"), bool):
         exec_n_errors = int(rm["n_errors"])
     if isinstance(rm.get("estimator_config_sha256"), str) and _HEX64_STRICT_RE.match(
@@ -6942,6 +7243,10 @@ def compute_dev_scorecard(
         execution_n_errors=exec_n_errors,
         expected_candidate_commit_sha=exp_cand_commit,
         expected_candidate_config_sha256=exp_cand_cfg,
+        candidate_run_meta=rm,
+        base_run_meta=base_rm,
+        r9_base_run_meta=r9_rm,
+        require_candidate_run_meta=True,
     )
 
 
@@ -8139,7 +8444,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except Exception:
             est_cfg_meta = None
-        wt_end = _git_worktree_state(REPO_ROOT, ignore_untracked_output_dir=out_dir)
+        expected_job_fnames = frozenset(Path(t["ckpt_path"]).name for t in tasks)
+        wt_end = _git_worktree_state(
+            REPO_ROOT,
+            ignore_untracked_output_dir=out_dir,
+            allowed_job_filenames=expected_job_fnames,
+            allowed_root_filenames=frozenset({"jobs_sha256_manifest.json"}),
+        )
         head_changed = bool(wt_start["git_head"] != wt_end["git_head"])
         git_dirty_run = bool(wt_start["git_dirty"] or wt_end["git_dirty"] or head_changed)
         git_head_matches_commit = bool(
