@@ -838,7 +838,7 @@ class CausalPrediction:
                                     raise ValueError(
                                         f"fold_demoted_arms[{idx_f}][{arm_i}]=True requires supported count == 0"
                                     )
-                if is_r9_contract and abstained and ib.get("regime") in ("B", "C") and f_tr_metrics is None:
+                if is_r9_contract and abstained and outcome_type != "continuous" and ib.get("regime") in ("B", "C") and f_tr_metrics is None:
                     raise ValueError(
                         f"Regime {ib.get('regime')} requires non-None identification_bounds.fold_arm_tr_support_metrics"
                     )

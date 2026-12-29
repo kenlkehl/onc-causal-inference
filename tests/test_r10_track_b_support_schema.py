@@ -1518,3 +1518,55 @@ def test_r10_s3_cv_cox_stratified_bounds_invariances_and_no_ipcw_explosion():
     assert float(np.max(np.abs(p0 - p_rot))) <= 1e-8
     assert float(np.max(np.abs(p_flip - (1.0 - p0)))) <= 1e-8
 
+
+def test_aud10_m2_p1_06_continuous_regime_b_validate_and_bounded_strict_guard():
+    """AUD10-M2-P1-06: Continuous Regime B positivity abstention validates cleanly with fold_arm_tr_support_metrics=None, while bounded binary/RMST Regime B/C still strictly require it."""
+    # 1. Live end-to-end continuous discrete positivity trap -> Regime B with fold_arm_tr_support_metrics=None
+    rng = np.random.default_rng(77)
+    n, nq = 200, 12
+    X = rng.normal(size=(n, 4))
+    X[:, 0] = (rng.uniform(size=n) < 0.35).astype(np.float64)
+    Xq = rng.normal(size=(nq, 4))
+    Xq[:, 0] = np.array([1.0, 0.0] * (nq // 2), dtype=np.float64)
+    A = np.where(X[:, 0] == 1.0, 1, rng.binomial(1, 0.5, size=n)).astype(np.int8)
+    Y = 2.0 * A + 1.5 * X[:, 0] + 0.8 * X[:, 1] + rng.normal(scale=0.5, size=n)
+    st = FactualStudy(
+        study_id="aud10_m2_p1_06_cont_pos_trap",
+        outcome_type="continuous",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=nq,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+    )
+    est = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    )
+    pred = est.fit_predict(st, seed=5)
+    ib = pred.extra["identification_bounds"]
+    assert pred.extra["abstained"] is True
+    assert pred.extra["abstention_reason"] == "treatment_positivity_violation"
+    assert ib["regime"] == "B"
+    assert ib["fold_arm_tr_support_metrics"] is None
+    # Must pass strict validate() AND strict v3 digest cleanly!
+    pred.validate(n_q=nq, outcome_type="continuous", a_ctx=A, seed=5, n_folds=3)
+    d3 = _digest_v3(pred, st)
+    assert isinstance(d3, str) and len(d3) == 64
+
+    # Continuous Regime B must STILL forbid non-None fold_arm_tr_support_metrics!
+    pred_bad_cont = copy.deepcopy(pred)
+    pred_bad_cont.extra["identification_bounds"]["fold_arm_tr_support_metrics"] = []
+    with pytest.raises(ValueError, match="fold_arm_tr_support_metrics"):
+        pred_bad_cont.validate(n_q=nq, outcome_type="continuous", a_ctx=A, seed=5, n_folds=3)
+
+    # 2. Bounded binary Regime B MUST STILL strictly reject fold_arm_tr_support_metrics=None!
+    study_bin, pred_bin = _build_valid_r9_regime_b_prediction(n_rep=40)
+    _validate_pred(pred_bin, study_bin)
+    pred_bin_none = copy.deepcopy(pred_bin)
+    pred_bin_none.extra["identification_bounds"]["fold_arm_tr_support_metrics"] = None
+    with pytest.raises(ValueError, match="requires non-None identification_bounds.fold_arm_tr_support_metrics"):
+        _validate_pred(pred_bin_none, study_bin)
+    with pytest.raises(ValueError, match="requires identification_bounds.fold_arm_tr_support_metrics non-None"):
+        _digest_v3(pred_bin_none, study_bin)
+
