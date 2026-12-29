@@ -1570,3 +1570,180 @@ def test_aud10_m2_p1_06_continuous_regime_b_validate_and_bounded_strict_guard():
     with pytest.raises(ValueError, match="requires identification_bounds.fold_arm_tr_support_metrics non-None"):
         _digest_v3(pred_bin_none, study_bin)
 
+
+def test_aud10_m3_p0_02_archival_5a8fd576_stratified_bounds_bit_exact():
+    """AUD10-M3-P0-02(a): Default stratified_bounds (use_cv_l2=False) matches archival 5a8fd576 bit-exact across Regime B/C/Cont, while use_cv_l2=True activates R10 inner-CV."""
+    import subprocess
+    import types
+    import oci.swarm_pipeline.stratified_bounds as cur_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    arch_src = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "show",
+            "5a8fd5769d97db9aac069d4461b56c88ae3bd84b:oci/swarm_pipeline/stratified_bounds.py",
+        ],
+        text=True,
+    )
+    arch_mod = types.ModuleType("archival_5a8fd576_stratified_bounds")
+    arch_mod.__package__ = "oci.swarm_pipeline"
+    exec(compile(arch_src, "archival_5a8fd576_stratified_bounds.py", "exec"), arch_mod.__dict__)
+
+    rng = np.random.default_rng(2026)
+    n = 240
+    X = rng.normal(size=(n, 10))
+    X[:, 0] = (rng.uniform(size=n) < 0.35).astype(np.float64)
+    a = np.where(X[:, 0] == 1.0, 1, rng.binomial(1, 0.5, size=n)).astype(np.int64)
+    y_bin = rng.binomial(1, expit(0.5 * X[:, 1] + 0.4 * a), size=n).astype(np.float64)
+    u0 = X[:, 0] == 1.0
+    u1 = np.zeros(n, dtype=bool)
+    folds = cur_mod._swap_symmetric_folds_local(a, 5, seed=17)
+    fp0 = {int(k): (u0[folds != k], u0[folds == k]) for k in np.unique(folds)}
+    fp1 = {int(k): (u1[folds != k], u1[folds == k]) for k in np.unique(folds)}
+
+    # 1. Binary Regime B positivity violation: default use_cv_l2=False matches archival 5a8fd576 bit-exact!
+    b_arch = arch_mod.compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=a,
+        y_raw=y_bin,
+        X_ctx=X,
+        fold_partitions_arm0=fp0,
+        fold_partitions_arm1=fp1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+    )
+    b_cur = cur_mod.compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=a,
+        y_raw=y_bin,
+        X_ctx=X,
+        fold_partitions_arm0=fp0,
+        fold_partitions_arm1=fp1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+    )
+    for key in (
+        "stratified_ate_bound",
+        "stratified_ate_ci_bound",
+        "identified_set_ci_bound",
+        "manski_ate_bound",
+        "manski_ate_ci_bound",
+    ):
+        assert b_arch[key] == b_cur[key], f"Binary Regime B archival drift on {key}: {b_arch[key]} vs {b_cur[key]}"
+
+    # Explicit opt-in use_cv_l2=True activates candidate regularization (distinct from fixed-penalty archive)
+    b_r10 = cur_mod.compute_stratified_identification_bounds(
+        outcome_type="binary",
+        a_int=a,
+        y_raw=y_bin,
+        X_ctx=X,
+        fold_partitions_arm0=fp0,
+        fold_partitions_arm1=fp1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+        use_cv_l2=True,
+    )
+    assert b_r10["regime"] == "B" and b_r10["stratified_ate_bound"] != b_arch["stratified_ate_bound"]
+
+    # 2. RMST Regime C conditional follow-up wall: default matches archival 5a8fd576 bit-exact!
+    a_r = rng.binomial(1, 0.5, size=n).astype(np.int64)
+    folds_r = cur_mod._swap_symmetric_folds_local(a_r, 5, seed=17)
+    w_m = X[:, 1] > 0.8
+    t_ev = rng.exponential(scale=1.2, size=n)
+    t_ce = np.where((a_r == 1) & w_m, rng.uniform(0.25, 0.55, size=n), rng.exponential(scale=2.0, size=n))
+    t_n = np.minimum(np.minimum(t_ev, t_ce), 1.0)
+    ev_r = ((t_ev <= t_ce) & (t_ev < 1.0)).astype(np.int8)
+    fp0_r = {
+        int(k): (
+            np.zeros(int(np.sum(folds_r != k)), dtype=bool),
+            np.zeros(int(np.sum(folds_r == k)), dtype=bool),
+        )
+        for k in np.unique(folds_r)
+    }
+    fp1_r = {int(k): (w_m[folds_r != k], w_m[folds_r == k]) for k in np.unique(folds_r)}
+    r_arch = arch_mod.compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=a_r,
+        y_raw=t_n * 365.0,
+        t_norm_ctx=t_n,
+        ev_ctx=ev_r,
+        horizon=365.0,
+        X_ctx=X,
+        fold_partitions_arm0=fp0_r,
+        fold_partitions_arm1=fp1_r,
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False,
+        seed=0,
+        folds=folds_r,
+        fold_split_seed_effective=17,
+    )
+    r_cur = cur_mod.compute_stratified_identification_bounds(
+        outcome_type="rmst",
+        a_int=a_r,
+        y_raw=t_n * 365.0,
+        t_norm_ctx=t_n,
+        ev_ctx=ev_r,
+        horizon=365.0,
+        X_ctx=X,
+        fold_partitions_arm0=fp0_r,
+        fold_partitions_arm1=fp1_r,
+        abstention_reasons=["insufficient_conditional_followup_support"],
+        positivity_failed=False,
+        seed=0,
+        folds=folds_r,
+        fold_split_seed_effective=17,
+    )
+    for key in (
+        "stratified_ate_bound",
+        "stratified_ate_ci_bound",
+        "identified_set_ci_bound",
+        "manski_ate_bound",
+        "manski_ate_ci_bound",
+        "pre_fallback_ate_bound",
+    ):
+        assert r_arch[key] == r_cur[key], f"RMST Regime C archival drift on {key}: {r_arch[key]} vs {r_cur[key]}"
+
+    # 3. Continuous Regime B overlap ATE & SE: default matches archival 5a8fd576 bit-exact!
+    y_con = 1.5 * X[:, 1] + 0.8 * a + rng.normal(scale=0.5, size=n)
+    c_arch = arch_mod.compute_stratified_identification_bounds(
+        outcome_type="continuous",
+        a_int=a,
+        y_raw=y_con,
+        X_ctx=X,
+        fold_partitions_arm0=fp0,
+        fold_partitions_arm1=fp1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+    )
+    c_cur = cur_mod.compute_stratified_identification_bounds(
+        outcome_type="continuous",
+        a_int=a,
+        y_raw=y_con,
+        X_ctx=X,
+        fold_partitions_arm0=fp0,
+        fold_partitions_arm1=fp1,
+        abstention_reasons=["treatment_positivity_violation"],
+        positivity_failed=True,
+        seed=0,
+        folds=folds,
+        fold_split_seed_effective=17,
+    )
+    assert c_arch["overlap_ate_estimate"] == c_cur["overlap_ate_estimate"]
+    assert c_arch["overlap_ate_se"] == c_cur["overlap_ate_se"]
+
+

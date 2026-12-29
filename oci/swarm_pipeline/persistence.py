@@ -24,14 +24,16 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 from typing import Any, Mapping
 import zipfile
 
 import numpy as np
+from scipy import stats as sp_stats
 
-from .encounter_features import EncounterFeatureMap
+from .encounter_features import ENCOUNTER_MODES, EncounterFeatureMap
 from .fitted_predict import (
     Additive1DGridSpec,
     Additive1DRKHSPredictor,
@@ -88,6 +90,192 @@ from .modality_presence import ModalityPresenceMap
 
 FORMAT_VERSION = "oci_causal_v1"
 _ALLOWED_ARCHIVE_MEMBERS = frozenset({"manifest.json", "arrays.npz", "lgb_models.json"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_NPZ_MEMBER_RE = re.compile(r"^a\d{6}\.npy$")
+_LGB_KEY_RE = re.compile(r"^lgb\d{6}$")
+_REQUIRED_MANIFEST_KEYS = frozenset(
+    {"format_version", "arrays_sha256", "lgb_models_sha256", "state_sha256", "state"}
+)
+_ALLOWED_ESTIMATOR_CLASSES = frozenset(
+    {
+        "NestedSmallBaseline",
+        "UnifiedCausalPipelineV3",
+        "UnifiedCausalPipelineV31",
+        "UnifiedCausalPipelineV32",
+        "UnifiedCausalPipelineV33",
+        "UnifiedCausalPipelineV34",
+        "UnifiedCausalPipelineV35",
+    }
+)
+_ALLOWED_OUTCOME_TYPES = frozenset({"binary", "continuous", "rmst"})
+_ALLOWED_PROJECTION_MODES = frozenset(
+    {"joint_box", "constant_contrast_box", "logit_moment", "midpoint_preserving"}
+)
+_ALLOWED_STATE_KEYS = frozenset(
+    {
+        "estimator_class",
+        "method_name",
+        "estimator_config",
+        "outcome_type",
+        "rmst_horizon",
+        "modality",
+        "d_manual",
+        "manual_feature_names",
+        "has_manual",
+        "has_histories",
+        "study_id",
+        "seed",
+        "exclude_cadence",
+        "use_copy_forward_dedup",
+        "use_neural_numeric",
+        "r9_num_syntax",
+        "v34_hardened",
+        "abstained",
+        "abstention_reason",
+        "cate_abstained",
+        "cate_abstention_reason",
+        "selected_alpha",
+        "gamma_bag_deploy",
+        "out_scale",
+        "is_bounded",
+        "v35_enhanced",
+        "use_feasibility_gates",
+        "eta_clip_eff",
+        "ate",
+        "ate_se",
+        "ate_ci_low",
+        "ate_ci_high",
+        "psi0",
+        "psi1",
+        "pi_hat_const",
+        "stage4_projection",
+        "folds",
+        "positivity_spec",
+        "capture_shift_spec",
+        "encounter_feed_spec",
+        "rmst_followup_spec",
+        "note_encoder_prov",
+        "numeric_encoder_prov",
+        "base_extra_template",
+    }
+)
+_ALLOWED_CAPTURE_SHIFT_KEYS = frozenset(
+    {"active", "n_ctx", "ctx_stream_state_counts", "ctx_joint_states"}
+)
+_ALLOWED_ENCOUNTER_FEED_KEYS = frozenset(
+    {"encounter_mode", "ctx_seen_has_enc", "ctx_seen_populated"}
+)
+_ALLOWED_RMST_FOLLOWUP_KEYS = frozenset(
+    {
+        "active",
+        "marginal_failed",
+        "conditional_failed",
+        "failed_prespecified_strata",
+        "seen_prespecified_strata",
+        "failed_manual_rules",
+        "followup_screen_spec",
+        "followup_tnum_specs",
+    }
+)
+_ALLOWED_ENCODER_PROV_KEYS = frozenset(
+    {
+        "active",
+        "role",
+        "model_path",
+        "weights_sha256",
+        "tokenizer_bundle_sha256",
+        "tokenizer_json_sha256",
+        "pooling",
+        "max_length",
+        "chunk_overlap",
+        "external_custom",
+    }
+)
+_ALLOWED_POSITIVITY_KEYS = frozenset(
+    {
+        "active",
+        "eta_clip_eff",
+        "pos_q_thr_hi",
+        "pos_q_thr_lo",
+        "v35_enhanced",
+        "use_feas_gates",
+        "force_regime_a",
+        "prespecified_both_arms",
+        "detected_discrete_cell_specs",
+        "direct_col_maps",
+        "oof_tree_rules",
+        "detected_lexical_tokens",
+        "empty_pair_rules",
+        "encounter_support_map",
+        "joint_univariate_rules",
+        "joint_lexical_rules",
+    }
+)
+_ALLOWED_PROJECTION_KEYS = frozenset(
+    {
+        "mode",
+        "is_bounded",
+        "lo",
+        "hi",
+        "psi0",
+        "psi1",
+        "lam0",
+        "lam1",
+        "c0_override",
+        "c1_override",
+        "lam_const",
+        "tau_c",
+        "upper_const",
+        "flat",
+        "shift_unbounded",
+        "lam_d",
+        "logit_eps",
+        "pre_bin_recal",
+        "residual_mid_center",
+    }
+)
+_ALLOWED_FOLD_KEYS = frozenset(
+    {
+        "fold_k",
+        "featurizer_state",
+        "exclude_cadence",
+        "num_km_spec",
+        "encounter_map",
+        "modality_presence_map",
+        "wide_keep_mask",
+        "wide_feature_names",
+        "y_loc_k",
+        "y_scale_k",
+        "eta_clip_k",
+        "prop_stack",
+        "prop_xmodal_spec",
+        "arm0_stack",
+        "arm1_stack",
+        "arm0_pool_models",
+        "arm1_pool_models",
+        "pooled_s_sent_set_spec",
+        "rmst_arm0",
+        "rmst_arm1",
+        "arm0_cal",
+        "arm1_cal",
+        "cate_stack",
+        "gamma_eb_in",
+        "has_het_dir",
+        "ate_in",
+        "use_fixed_midpoint_v33",
+        "use_binary_arm_mid_direct",
+        "mid_const_stack",
+        "mid_const_recal",
+        "mid_const_post_cal",
+        "mid_het_stack",
+        "mid_het_recal",
+        "stage6_projections",
+        "use_residual_midpoint",
+        "is_rmst",
+        "is_binary",
+        "wide_cate_keep_mask",
+    }
+)
 
 # Context-length arrays stripped from extra before saving to disk
 _STRIP_TOP_EXTRA_NONE = frozenset({"ctx_mu0_proj", "ctx_mu1_proj", "ctx_cate_proj"})
@@ -161,9 +349,30 @@ class _LGBStoreWriter:
         return key
 
 
+class _TrackingStore(Mapping[str, Any]):
+    """Read-only mapping that records every accessed key to reject unreferenced archive entries."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+        self.used: set[str] = set()
+
+    def __getitem__(self, key: str) -> Any:
+        val = self._data[key]
+        self.used.add(key)
+        return val
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
 def _get_arr(arrs: Mapping[str, np.ndarray], key: str | None) -> np.ndarray | None:
     if key is None:
         return None
+    if not isinstance(key, str):
+        raise ValueError(f"Array key must be a string or None, got {type(key).__name__}")
     if key not in arrs:
         raise ValueError(f"Missing array key {key!r} in arrays.npz")
     return np.ascontiguousarray(arrs[key])
@@ -172,6 +381,8 @@ def _get_arr(arrs: Mapping[str, np.ndarray], key: str | None) -> np.ndarray | No
 def _get_lgb(lgbs: Mapping[str, str], key: str | None) -> str:
     if key is None:
         return ""
+    if not isinstance(key, str):
+        raise ValueError(f"LightGBM model key must be a string or None, got {type(key).__name__}")
     if key not in lgbs:
         raise ValueError(f"Missing LightGBM model key {key!r} in lgb_models.json")
     return str(lgbs[key])
@@ -2265,11 +2476,13 @@ def save_fitted_state(
     # Build strict RFC-8259 lgb_models.json bytes
     lgb_bytes = json.dumps(lw.models, sort_keys=True, allow_nan=False, indent=2).encode("utf-8")
     lgb_sha256 = hashlib.sha256(lgb_bytes).hexdigest()
+    state_sha256 = _canonical_json_sha256(body)
 
     manifest = {
         "format_version": FORMAT_VERSION,
         "arrays_sha256": arrays_sha256,
         "lgb_models_sha256": lgb_sha256,
+        "state_sha256": state_sha256,
         "state": body,
     }
     manifest_bytes = json.dumps(manifest, sort_keys=True, allow_nan=False, indent=2).encode("utf-8")
@@ -2389,8 +2602,766 @@ def _decode_cohort_scalar(body: Mapping[str, Any], key: str, *, abstained: bool)
     return _opt_float_dec(val, default_nan=True)
 
 
-def load_fitted_state(path: str | Path) -> FittedCohortState:
-    """Load and SHA-256-verify FittedCohortState from atomic .zip archive or directory."""
+def _canonical_json_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_archive_digest(
+    *,
+    format_version: str,
+    state_sha256: str,
+    arrays_sha256: str,
+    lgb_models_sha256: str,
+) -> str:
+    return _canonical_json_sha256(
+        {
+            "arrays_sha256": arrays_sha256,
+            "format_version": format_version,
+            "lgb_models_sha256": lgb_models_sha256,
+            "state_sha256": state_sha256,
+        }
+    )
+
+
+def _check_exact_keys(
+    obj: Mapping[str, Any],
+    allowed: frozenset[str],
+    ctx: str,
+    *,
+    required: frozenset[str] | None = None,
+) -> None:
+    if not isinstance(obj, dict):
+        raise ValueError(f"{ctx} must be a JSON object, got {type(obj).__name__}")
+    keys = set(obj.keys())
+    extra = sorted(keys - allowed)
+    if extra:
+        raise ValueError(f"Unexpected key(s) in {ctx}: {extra}")
+    req = allowed if required is None else required
+    missing = sorted(req - keys)
+    if missing:
+        raise ValueError(f"Missing required key(s) in {ctx}: {missing}")
+
+
+def _req_bool(obj: Mapping[str, Any], key: str, ctx: str) -> bool:
+    if key not in obj:
+        raise ValueError(f"Missing required boolean {ctx}.{key}")
+    val = obj[key]
+    if type(val) is not bool:
+        raise ValueError(f"{ctx}.{key} must be a boolean, got {type(val).__name__} ({val!r})")
+    return val
+
+
+def _req_int(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if key not in obj:
+        raise ValueError(f"Missing required integer {ctx}.{key}")
+    val = obj[key]
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"{ctx}.{key} must be an integer, got {type(val).__name__} ({val!r})")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{ctx}.{key} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{ctx}.{key} must be <= {max_val}, got {val}")
+    return val
+
+
+def _opt_int(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int | None:
+    if key not in obj:
+        raise ValueError(f"Missing required field {ctx}.{key}")
+    val = obj[key]
+    if val is None:
+        return None
+    return _req_int(obj, key, ctx, min_val=min_val, max_val=max_val)
+
+
+def _req_float(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    strictly_pos: bool = False,
+    strictly_lt_max: bool = False,
+) -> float:
+    if key not in obj:
+        raise ValueError(f"Missing required number {ctx}.{key}")
+    val = obj[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{ctx}.{key} must be a finite number, got {type(val).__name__} ({val!r})")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"{ctx}.{key} must be finite, got {val!r}")
+    if strictly_pos and fv <= 0.0:
+        raise ValueError(f"{ctx}.{key} must be > 0, got {fv}")
+    if min_val is not None and fv < min_val:
+        raise ValueError(f"{ctx}.{key} must be >= {min_val}, got {fv}")
+    if max_val is not None:
+        if strictly_lt_max and fv >= max_val:
+            raise ValueError(f"{ctx}.{key} must be < {max_val}, got {fv}")
+        if (not strictly_lt_max) and fv > max_val:
+            raise ValueError(f"{ctx}.{key} must be <= {max_val}, got {fv}")
+    return fv
+
+
+def _opt_float(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    strictly_pos: bool = False,
+    strictly_lt_max: bool = False,
+) -> float | None:
+    if key not in obj:
+        raise ValueError(f"Missing required field {ctx}.{key}")
+    val = obj[key]
+    if val is None:
+        return None
+    return _req_float(
+        obj,
+        key,
+        ctx,
+        min_val=min_val,
+        max_val=max_val,
+        strictly_pos=strictly_pos,
+        strictly_lt_max=strictly_lt_max,
+    )
+
+
+def _req_str(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    non_empty: bool = False,
+    allowed: frozenset[str] | None = None,
+) -> str:
+    if key not in obj:
+        raise ValueError(f"Missing required string {ctx}.{key}")
+    val = obj[key]
+    if not isinstance(val, str):
+        raise ValueError(f"{ctx}.{key} must be a string, got {type(val).__name__} ({val!r})")
+    if non_empty and not val.strip():
+        raise ValueError(f"{ctx}.{key} must be a non-empty string")
+    if allowed is not None and val not in allowed:
+        raise ValueError(f"Invalid {ctx}.{key}={val!r}; expected one of {sorted(allowed)}")
+    return val
+
+
+def _opt_str(
+    obj: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    non_empty: bool = False,
+) -> str | None:
+    if key not in obj:
+        raise ValueError(f"Missing required field {ctx}.{key}")
+    val = obj[key]
+    if val is None:
+        return None
+    return _req_str(obj, key, ctx, non_empty=non_empty)
+
+
+def _req_sha256(obj: Mapping[str, Any], key: str, ctx: str) -> str:
+    s = _req_str(obj, key, ctx, non_empty=True)
+    if _SHA256_RE.fullmatch(s) is None:
+        raise ValueError(f"{ctx}.{key} must be a 64-char lowercase hex SHA-256 digest, got {s!r}")
+    return s
+
+
+def _opt_sha256(obj: Mapping[str, Any], key: str, ctx: str) -> str | None:
+    if key not in obj:
+        raise ValueError(f"Missing required field {ctx}.{key}")
+    val = obj[key]
+    if val is None:
+        return None
+    return _req_sha256(obj, key, ctx)
+
+
+def _req_list(obj: Mapping[str, Any], key: str, ctx: str) -> list[Any]:
+    if key not in obj:
+        raise ValueError(f"Missing required list {ctx}.{key}")
+    val = obj[key]
+    if not isinstance(val, list):
+        raise ValueError(f"{ctx}.{key} must be a list, got {type(val).__name__}")
+    return val
+
+
+def _req_dict(obj: Mapping[str, Any], key: str, ctx: str) -> dict[str, Any]:
+    if key not in obj:
+        raise ValueError(f"Missing required object {ctx}.{key}")
+    val = obj[key]
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx}.{key} must be a JSON object, got {type(val).__name__}")
+    return val
+
+
+def _load_npz_strict(npz_bytes: bytes) -> dict[str, np.ndarray]:
+    """Fail-closed internal NPZ validation: no duplicate/unsafe/non-.npy/object members."""
+    if not zipfile.is_zipfile(io.BytesIO(npz_bytes)):
+        raise ValueError("arrays.npz is not a valid zip-format NPZ archive")
+    arrs: dict[str, np.ndarray] = {}
+    with zipfile.ZipFile(io.BytesIO(npz_bytes), mode="r") as npz_zf:
+        infos = npz_zf.infolist()
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)):
+            raise ValueError("arrays.npz contains duplicate internal zip member entries")
+        for info in infos:
+            nm = info.filename
+            if info.is_dir():
+                raise ValueError(f"Directory entry rejected inside arrays.npz: {nm!r}")
+            if "/" in nm or "\\" in nm or ".." in Path(nm).parts:
+                raise ValueError(f"Unsafe internal path rejected inside arrays.npz: {nm!r}")
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Symlink member rejected inside arrays.npz: {nm!r}")
+            if _NPZ_MEMBER_RE.fullmatch(nm) is None:
+                raise ValueError(f"Unexpected internal member rejected inside arrays.npz: {nm!r}")
+            raw_npy = npz_zf.read(nm)
+            arr = np.lib.format.read_array(io.BytesIO(raw_npy), allow_pickle=False)
+            if arr.dtype == object or arr.dtype.hasobject:
+                raise ValueError(f"Object-dtype array rejected inside arrays.npz: {nm!r}")
+            arrs[nm[:-4]] = np.ascontiguousarray(arr)
+    return arrs
+
+
+def _validate_projection_dict(d: Mapping[str, Any], ctx: str, *, expected_bounded: bool | None = None) -> None:
+    _check_exact_keys(d, _ALLOWED_PROJECTION_KEYS, ctx)
+    _req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES)
+    is_b = _req_bool(d, "is_bounded", ctx)
+    if expected_bounded is not None and is_b != expected_bounded:
+        raise ValueError(f"{ctx}.is_bounded={is_b!r} contradicts state.is_bounded={expected_bounded!r}")
+    lo = _req_float(d, "lo", ctx)
+    hi = _req_float(d, "hi", ctx)
+    if lo > hi:
+        raise ValueError(f"{ctx}.lo ({lo}) > {ctx}.hi ({hi})")
+    for k in ("psi0", "psi1", "lam0", "lam1", "lam_const", "tau_c", "upper_const", "shift_unbounded", "lam_d"):
+        _req_float(d, k, ctx)
+    _req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
+    _req_bool(d, "flat", ctx)
+    _opt_float(d, "c0_override", ctx)
+    _opt_float(d, "c1_override", ctx)
+    _opt_float(d, "residual_mid_center", ctx)
+    pbr = d["pre_bin_recal"]
+    if pbr is not None and not isinstance(pbr, dict):
+        raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
+
+
+def _validate_encoder_prov_dict(d: Mapping[str, Any], ctx: str, *, expected_role: str) -> None:
+    _check_exact_keys(d, _ALLOWED_ENCODER_PROV_KEYS, ctx)
+    _req_bool(d, "active", ctx)
+    role = _req_str(d, "role", ctx, non_empty=True)
+    if role != expected_role:
+        raise ValueError(f"{ctx}.role={role!r}, expected {expected_role!r}")
+    _opt_str(d, "model_path", ctx, non_empty=True)
+    _opt_sha256(d, "weights_sha256", ctx)
+    _opt_sha256(d, "tokenizer_bundle_sha256", ctx)
+    _opt_sha256(d, "tokenizer_json_sha256", ctx)
+    _opt_str(d, "pooling", ctx, non_empty=True)
+    _opt_int(d, "max_length", ctx, min_val=1)
+    _opt_int(d, "chunk_overlap", ctx, min_val=0)
+    _req_bool(d, "external_custom", ctx)
+
+
+_ESTIMATOR_CFG_BOOL_KEYS = frozenset(
+    {
+        "use_neural_text",
+        "use_neural_numeric",
+        "exclude_cadence",
+        "use_neural_mil",
+        "mil_replace_note_embedder",
+        "num_km_enable_anisotropy_centering",
+        "num_km_preserve_nominal_thresholds",
+        "use_centered_tensor",
+        "use_mkl_signed_interactions",
+        "use_sparse_effect",
+        "use_sparse_prior",
+        "use_sparse_propensity",
+        "use_residual_midpoint",
+        "use_joint_support",
+        "use_phrase_adjustment",
+        "use_phrase_balance",
+        "use_phrase_transport",
+        "use_followup_support",
+        "encounter_rich_features",
+        "use_wide_screen",
+        "use_cross_modal_riesz",
+        "use_feasibility_gates",
+        "use_stratified_bounds",
+        "use_arm_calibration",
+        "use_modality_presence",
+        "use_long_note_pos_pooling",
+        "use_copy_forward_dedup",
+        "use_paraphrase_numkm",
+        "use_r9_nonlinear_screen",
+        "use_r10_xmodal_bilin",
+        "use_r10_scale_aware_numkm",
+        "use_r10_logit_dina_cate",
+        "use_r10_iv_gate_i3",
+        "use_r10_followup_wall",
+        "use_r10_min_complement_mass",
+        "use_r10_small_n_rmst",
+        "use_r10_cate_family_eb",
+        "use_r10_bin_logodds_cal",
+        "use_r10_prop_null_cand",
+    }
+)
+_ESTIMATOR_CFG_INT_KEYS = frozenset(
+    {
+        "n_folds",
+        "rmst_n_bins",
+        "cf_trees",
+        "num_km_max_clusters",
+        "cate_gate_bonferroni",
+        "n_fold_jobs",
+        "note_max_length",
+        "note_max_chunks_per_note",
+        "note_chunk_overlap",
+        "mil_repr_dim",
+        "mil_inner_folds",
+        "mil_max_chunks_per_patient",
+        "mil_top_k_chunks",
+        "mil_unfreeze_layers",
+        "mil_max_epochs_tier1",
+        "mil_max_epochs_tier2",
+    }
+)
+_ESTIMATOR_CFG_FLOAT_KEYS = frozenset(
+    {
+        "oof_gate_level",
+        "num_km_sim_threshold",
+        "arms_ok_z",
+    }
+)
+_ESTIMATOR_CFG_OPT_FLOAT_KEYS = frozenset({"oof_select_z_margin"})
+_ESTIMATOR_CFG_STR_KEYS = frozenset(
+    {
+        "neural_device",
+        "note_pooling",
+        "note_chunk_pooling",
+        "note_patient_pooling",
+        "mil_mode",
+        "mil_integration_mode",
+    }
+)
+_ESTIMATOR_CFG_OPT_STR_KEYS = frozenset({"encounter_mode", "mil_model_path"})
+
+
+def _validate_estimator_config_types(est_cfg: Mapping[str, Any]) -> None:
+    ctx = "manifest.state.estimator_config"
+    for k, v in est_cfg.items():
+        if not isinstance(k, str):
+            raise ValueError(f"{ctx} keys must be strings")
+        if k in _ESTIMATOR_CFG_BOOL_KEYS:
+            if type(v) is not bool:
+                raise ValueError(f"{ctx}.{k} must be a boolean, got {type(v).__name__} ({v!r})")
+        elif k in _ESTIMATOR_CFG_INT_KEYS:
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise ValueError(f"{ctx}.{k} must be an integer, got {type(v).__name__} ({v!r})")
+        elif k in _ESTIMATOR_CFG_FLOAT_KEYS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"{ctx}.{k} must be a finite number, got {type(v).__name__} ({v!r})")
+        elif k in _ESTIMATOR_CFG_OPT_FLOAT_KEYS:
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))):
+                raise ValueError(f"{ctx}.{k} must be a finite number or null, got {type(v).__name__} ({v!r})")
+        elif k in _ESTIMATOR_CFG_STR_KEYS:
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{ctx}.{k} must be a non-empty string, got {type(v).__name__} ({v!r})")
+        elif k in _ESTIMATOR_CFG_OPT_STR_KEYS:
+            if v is not None and (not isinstance(v, str) or not v.strip()):
+                raise ValueError(f"{ctx}.{k} must be a non-empty string or null, got {type(v).__name__} ({v!r})")
+
+
+def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
+    """Validate complete saved-state schema, scalar types, ranges, and coupled inferential fields."""
+    _check_exact_keys(body, _ALLOWED_STATE_KEYS, "manifest.state")
+
+    est_cls = _req_str(body, "estimator_class", "manifest.state", non_empty=True)
+    if est_cls not in _ALLOWED_ESTIMATOR_CLASSES:
+        raise ValueError(f"Disallowed or unknown saved estimator_class: {est_cls!r}")
+    _req_str(body, "method_name", "manifest.state", non_empty=True)
+    est_cfg = _req_dict(body, "estimator_config", "manifest.state")
+    _validate_estimator_config_types(est_cfg)
+
+    outcome_type = _req_str(body, "outcome_type", "manifest.state", allowed=_ALLOWED_OUTCOME_TYPES)
+    rmst_horizon = _opt_float(body, "rmst_horizon", "manifest.state", strictly_pos=True)
+    if outcome_type == "rmst":
+        if rmst_horizon is None:
+            raise ValueError("manifest.state.rmst_horizon is required and must be > 0 for RMST models")
+    elif rmst_horizon is not None:
+        raise ValueError(f"manifest.state.rmst_horizon must be null for outcome_type={outcome_type!r}")
+
+    _req_str(body, "modality", "manifest.state", non_empty=True)
+    d_manual = _req_int(body, "d_manual", "manifest.state", min_val=0)
+    has_manual = _req_bool(body, "has_manual", "manifest.state")
+    has_histories = _req_bool(body, "has_histories", "manifest.state")
+    if (not has_manual) and d_manual != 0:
+        raise ValueError(f"manifest.state.d_manual must be 0 when has_manual=False, got {d_manual}")
+    if (not has_manual) and (not has_histories):
+        raise ValueError("manifest.state must enable at least one of has_manual or has_histories")
+    man_names = _req_list(body, "manual_feature_names", "manifest.state")
+    if not all(isinstance(s, str) for s in man_names):
+        raise ValueError("manifest.state.manual_feature_names must contain only strings")
+    if len(man_names) not in (0, d_manual):
+        raise ValueError(
+            f"manifest.state.manual_feature_names length ({len(man_names)}) inconsistent with d_manual={d_manual}"
+        )
+
+    _req_str(body, "study_id", "manifest.state")
+    _req_int(body, "seed", "manifest.state")
+    for bkey in (
+        "exclude_cadence",
+        "use_copy_forward_dedup",
+        "use_neural_numeric",
+        "r9_num_syntax",
+        "v34_hardened",
+        "v35_enhanced",
+        "use_feasibility_gates",
+    ):
+        _req_bool(body, bkey, "manifest.state")
+
+    is_bounded = _req_bool(body, "is_bounded", "manifest.state")
+    exp_bounded = outcome_type in ("binary", "rmst")
+    if is_bounded != exp_bounded:
+        raise ValueError(
+            f"manifest.state.is_bounded={is_bounded!r} inconsistent with outcome_type={outcome_type!r}"
+        )
+
+    abstained = _req_bool(body, "abstained", "manifest.state")
+    abstention_reason = _opt_str(body, "abstention_reason", "manifest.state", non_empty=True)
+    cate_abstained = _req_bool(body, "cate_abstained", "manifest.state")
+    cate_abstention_reason = _opt_str(body, "cate_abstention_reason", "manifest.state", non_empty=True)
+    selected_alpha = _req_float(body, "selected_alpha", "manifest.state", min_val=0.0, max_val=1.0)
+    _req_float(body, "gamma_bag_deploy", "manifest.state", min_val=0.0)
+    out_scale = _req_float(body, "out_scale", "manifest.state", strictly_pos=True)
+    eta_clip_eff = _req_float(
+        body, "eta_clip_eff", "manifest.state", strictly_pos=True, max_val=0.5, strictly_lt_max=True
+    )
+    _req_float(body, "pi_hat_const", "manifest.state", min_val=0.0, max_val=1.0)
+
+    if outcome_type == "binary" and abs(out_scale - 1.0) > 1e-12:
+        raise ValueError(f"Binary saved model must have out_scale == 1.0, got {out_scale}")
+    if outcome_type == "rmst" and rmst_horizon is not None:
+        if abs(out_scale - rmst_horizon) > 1e-9 * max(1.0, rmst_horizon):
+            raise ValueError(
+                f"RMST saved model out_scale ({out_scale}) must match rmst_horizon ({rmst_horizon})"
+            )
+
+    if abstained:
+        if abstention_reason is None:
+            raise ValueError("Abstained saved model requires non-empty abstention_reason")
+        if not cate_abstained:
+            raise ValueError("Abstained saved model must have cate_abstained=True")
+        if selected_alpha != 0.0:
+            raise ValueError(f"Abstained saved model must have selected_alpha == 0.0, got {selected_alpha}")
+    else:
+        if abstention_reason is not None:
+            raise ValueError(f"Non-abstained saved model must have abstention_reason=None, got {abstention_reason!r}")
+        if cate_abstained and cate_abstention_reason is None:
+            raise ValueError("cate_abstained=True requires non-empty cate_abstention_reason")
+
+    # Validate sub-object schemas strictly
+    _validate_encoder_prov_dict(
+        _req_dict(body, "note_encoder_prov", "manifest.state"), "manifest.state.note_encoder_prov", expected_role="note"
+    )
+    _validate_encoder_prov_dict(
+        _req_dict(body, "numeric_encoder_prov", "manifest.state"),
+        "manifest.state.numeric_encoder_prov",
+        expected_role="numeric",
+    )
+
+    cs_d = _req_dict(body, "capture_shift_spec", "manifest.state")
+    _check_exact_keys(cs_d, _ALLOWED_CAPTURE_SHIFT_KEYS, "manifest.state.capture_shift_spec")
+    _req_bool(cs_d, "active", "manifest.state.capture_shift_spec")
+    _req_int(cs_d, "n_ctx", "manifest.state.capture_shift_spec", min_val=0)
+    cs_counts = _req_list(cs_d, "ctx_stream_state_counts", "manifest.state.capture_shift_spec")
+    for idx_s, item_s in enumerate(cs_counts):
+        if not isinstance(item_s, dict):
+            raise ValueError(f"capture_shift_spec.ctx_stream_state_counts[{idx_s}] must be an object")
+        for sk, sv in item_s.items():
+            if not isinstance(sk, str) or not isinstance(sv, int) or isinstance(sv, bool) or sv < 0:
+                raise ValueError(f"Invalid capture_shift_spec count entry ({sk!r}: {sv!r})")
+    cs_joint = _req_list(cs_d, "ctx_joint_states", "manifest.state.capture_shift_spec")
+    for idx_j, item_j in enumerate(cs_joint):
+        if not isinstance(item_j, list) or not all(isinstance(x, str) for x in item_j):
+            raise ValueError(f"capture_shift_spec.ctx_joint_states[{idx_j}] must be a list of strings")
+
+    ef_d = _req_dict(body, "encounter_feed_spec", "manifest.state")
+    _check_exact_keys(ef_d, _ALLOWED_ENCOUNTER_FEED_KEYS, "manifest.state.encounter_feed_spec")
+    _req_str(ef_d, "encounter_mode", "manifest.state.encounter_feed_spec", allowed=ENCOUNTER_MODES)
+    for ek in ("ctx_seen_has_enc", "ctx_seen_populated"):
+        elist = _req_list(ef_d, ek, "manifest.state.encounter_feed_spec")
+        if not all(type(x) is bool for x in elist):
+            raise ValueError(f"encounter_feed_spec.{ek} must contain only booleans")
+
+    rf_d = _req_dict(body, "rmst_followup_spec", "manifest.state")
+    _check_exact_keys(rf_d, _ALLOWED_RMST_FOLLOWUP_KEYS, "manifest.state.rmst_followup_spec")
+    for rk in ("active", "marginal_failed", "conditional_failed"):
+        _req_bool(rf_d, rk, "manifest.state.rmst_followup_spec")
+    for rk in ("failed_prespecified_strata", "seen_prespecified_strata"):
+        rlist = _req_list(rf_d, rk, "manifest.state.rmst_followup_spec")
+        if not all(isinstance(x, str) for x in rlist):
+            raise ValueError(f"rmst_followup_spec.{rk} must contain only strings")
+    _req_list(rf_d, "failed_manual_rules", "manifest.state.rmst_followup_spec")
+    if rf_d["followup_screen_spec"] is not None and not isinstance(rf_d["followup_screen_spec"], dict):
+        raise ValueError("rmst_followup_spec.followup_screen_spec must be an object or null")
+    _req_list(rf_d, "followup_tnum_specs", "manifest.state.rmst_followup_spec")
+
+    ps_d = _req_dict(body, "positivity_spec", "manifest.state")
+    _check_exact_keys(ps_d, _ALLOWED_POSITIVITY_KEYS, "manifest.state.positivity_spec")
+    for pk in ("active", "v35_enhanced", "use_feas_gates", "force_regime_a"):
+        _req_bool(ps_d, pk, "manifest.state.positivity_spec")
+    _req_float(
+        ps_d, "eta_clip_eff", "manifest.state.positivity_spec", strictly_pos=True, max_val=0.5, strictly_lt_max=True
+    )
+    _opt_float(ps_d, "pos_q_thr_hi", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
+    _opt_float(ps_d, "pos_q_thr_lo", "manifest.state.positivity_spec", min_val=0.0, max_val=1.0)
+    if ps_d["prespecified_both_arms"] is not None:
+        pba = _req_list(ps_d, "prespecified_both_arms", "manifest.state.positivity_spec")
+        if not all(isinstance(x, str) for x in pba):
+            raise ValueError("positivity_spec.prespecified_both_arms must contain only strings")
+    _req_list(ps_d, "detected_discrete_cell_specs", "manifest.state.positivity_spec")
+    _req_dict(ps_d, "direct_col_maps", "manifest.state.positivity_spec")
+    _req_list(ps_d, "oof_tree_rules", "manifest.state.positivity_spec")
+    tok_l = _req_list(ps_d, "detected_lexical_tokens", "manifest.state.positivity_spec")
+    if not all(isinstance(x, str) for x in tok_l):
+        raise ValueError("positivity_spec.detected_lexical_tokens must contain only strings")
+    _req_list(ps_d, "empty_pair_rules", "manifest.state.positivity_spec")
+    if ps_d["encounter_support_map"] is not None and not isinstance(ps_d["encounter_support_map"], dict):
+        raise ValueError("positivity_spec.encounter_support_map must be an object or null")
+    _req_list(ps_d, "joint_univariate_rules", "manifest.state.positivity_spec")
+    _req_list(ps_d, "joint_lexical_rules", "manifest.state.positivity_spec")
+
+    s4_d = body["stage4_projection"]
+    if not abstained:
+        if not isinstance(s4_d, dict):
+            raise ValueError("Non-abstained saved model requires non-null stage4_projection object")
+        _validate_projection_dict(s4_d, "manifest.state.stage4_projection", expected_bounded=is_bounded)
+    elif s4_d is not None:
+        raise ValueError("Abstained saved model must have stage4_projection=None")
+
+    folds_raw = _req_list(body, "folds", "manifest.state")
+    if (not abstained) and len(folds_raw) < 1:
+        raise ValueError("Non-abstained saved model requires at least 1 fitted fold")
+    seen_fold_k: set[int] = set()
+    for f_idx, fd in enumerate(folds_raw):
+        f_ctx = f"manifest.state.folds[{f_idx}]"
+        if not isinstance(fd, dict):
+            raise ValueError(f"{f_ctx} must be a JSON object")
+        _check_exact_keys(fd, _ALLOWED_FOLD_KEYS, f_ctx)
+        fk_val = _req_int(fd, "fold_k", f_ctx, min_val=0)
+        if fk_val in seen_fold_k:
+            raise ValueError(f"Duplicate fold_k={fk_val} in manifest.state.folds")
+        seen_fold_k.add(fk_val)
+        _req_dict(fd, "featurizer_state", f_ctx)
+        for fb in (
+            "exclude_cadence",
+            "has_het_dir",
+            "use_fixed_midpoint_v33",
+            "use_binary_arm_mid_direct",
+            "use_residual_midpoint",
+            "is_rmst",
+            "is_binary",
+        ):
+            _req_bool(fd, fb, f_ctx)
+        if fd["is_binary"] != (outcome_type == "binary") or fd["is_rmst"] != (outcome_type == "rmst"):
+            raise ValueError(f"{f_ctx} outcome flags inconsistent with state.outcome_type={outcome_type!r}")
+        _req_float(fd, "y_loc_k", f_ctx)
+        _req_float(fd, "y_scale_k", f_ctx, strictly_pos=True)
+        _req_float(fd, "eta_clip_k", f_ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
+        _req_float(fd, "gamma_eb_in", f_ctx, min_val=0.0)
+        _req_float(fd, "ate_in", f_ctx)
+        wf_names = _req_list(fd, "wide_feature_names", f_ctx)
+        if not all(isinstance(x, str) for x in wf_names):
+            raise ValueError(f"{f_ctx}.wide_feature_names must contain only strings")
+        _req_dict(fd, "arm0_pool_models", f_ctx)
+        _req_dict(fd, "arm1_pool_models", f_ctx)
+        s6_list = _req_list(fd, "stage6_projections", f_ctx)
+        for s6_i, s6_pair in enumerate(s6_list):
+            if (
+                not isinstance(s6_pair, list)
+                or len(s6_pair) != 2
+                or isinstance(s6_pair[0], bool)
+                or not isinstance(s6_pair[0], (int, float))
+                or not math.isfinite(float(s6_pair[0]))
+                or not isinstance(s6_pair[1], dict)
+            ):
+                raise ValueError(f"{f_ctx}.stage6_projections[{s6_i}] must be [finite_alpha, projection_obj]")
+            _validate_projection_dict(
+                s6_pair[1], f"{f_ctx}.stage6_projections[{s6_i}][1]", expected_bounded=is_bounded
+            )
+
+    extra = _req_dict(body, "base_extra_template", "manifest.state")
+    if not all(isinstance(k, str) for k in extra.keys()):
+        raise ValueError("manifest.state.base_extra_template keys must be strings")
+    forbidden_extra = sorted(set(extra.keys()) & _STRIP_TOP_EXTRA_DROP)
+    if forbidden_extra:
+        raise ValueError(f"Forbidden stripped keys present in base_extra_template: {forbidden_extra}")
+    for nk in _STRIP_TOP_EXTRA_NONE:
+        if nk in extra and extra[nk] is not None:
+            raise ValueError(f"base_extra_template.{nk} must be null on disk, got {type(extra[nk]).__name__}")
+
+    # Coupled inferential validation (ATE, SE, CI, psi0, psi1, t_crit, nu_eff, SE components)
+    if "abstained" in extra and type(extra["abstained"]) is not bool:
+        raise ValueError("base_extra_template.abstained must be a boolean")
+    if "abstained" in extra and extra["abstained"] != abstained:
+        raise ValueError(
+            f"base_extra_template.abstained={extra['abstained']!r} contradicts state.abstained={abstained!r}"
+        )
+    if "abstention_reason" in extra and extra["abstention_reason"] != abstention_reason:
+        raise ValueError(
+            f"base_extra_template.abstention_reason={extra['abstention_reason']!r} contradicts "
+            f"state.abstention_reason={abstention_reason!r}"
+        )
+    if "selected_alpha" in extra:
+        ex_alpha = _req_float(extra, "selected_alpha", "manifest.state.base_extra_template", min_val=0.0, max_val=1.0)
+        if abs(ex_alpha - selected_alpha) > 1e-12:
+            raise ValueError(
+                f"base_extra_template.selected_alpha ({ex_alpha}) contradicts state.selected_alpha ({selected_alpha})"
+            )
+    if "eta_clip" in extra:
+        ex_eta = _req_float(
+            extra, "eta_clip", "manifest.state.base_extra_template", strictly_pos=True, max_val=0.5, strictly_lt_max=True
+        )
+        if abs(ex_eta - eta_clip_eff) > 1e-12:
+            raise ValueError(
+                f"base_extra_template.eta_clip ({ex_eta}) contradicts state.eta_clip_eff ({eta_clip_eff})"
+            )
+
+    if not abstained:
+        ate = _decode_cohort_scalar(body, "ate", abstained=False)
+        ate_se = _decode_cohort_scalar(body, "ate_se", abstained=False)
+        ate_ci_low = _decode_cohort_scalar(body, "ate_ci_low", abstained=False)
+        ate_ci_high = _decode_cohort_scalar(body, "ate_ci_high", abstained=False)
+        psi0 = _decode_cohort_scalar(body, "psi0", abstained=False)
+        psi1 = _decode_cohort_scalar(body, "psi1", abstained=False)
+
+        assert isinstance(s4_d, dict)
+        s4_psi0 = float(s4_d["psi0"])
+        s4_psi1 = float(s4_d["psi1"])
+        if abs(s4_psi0 - psi0) > 1e-9 * max(1.0, abs(psi0)) or abs(s4_psi1 - psi1) > 1e-9 * max(1.0, abs(psi1)):
+            raise ValueError(
+                f"Saved psi0/psi1 ({psi0}, {psi1}) inconsistent with stage4_projection ({s4_psi0}, {s4_psi1})"
+            )
+        ate_from_psi = (psi1 - psi0) * out_scale
+        tol_ate = 1e-7 * max(1.0, abs(ate), abs(psi0 * out_scale), abs(psi1 * out_scale))
+        if abs(ate - ate_from_psi) > tol_ate:
+            raise ValueError(
+                f"Saved ate ({ate}) inconsistent with (psi1 - psi0) * out_scale ({ate_from_psi})"
+            )
+        if outcome_type == "binary":
+            if not (-1e-9 <= psi0 <= 1.0 + 1e-9 and -1e-9 <= psi1 <= 1.0 + 1e-9):
+                raise ValueError(f"Binary saved model psi0/psi1 out of [0, 1]: ({psi0}, {psi1})")
+            if not (-1.0 - 1e-9 <= ate <= 1.0 + 1e-9):
+                raise ValueError(f"Binary saved model ate out of [-1, 1]: {ate}")
+        elif outcome_type == "rmst" and rmst_horizon is not None:
+            if not (-1e-9 <= psi0 <= 1.0 + 1e-9 and -1e-9 <= psi1 <= 1.0 + 1e-9):
+                raise ValueError(f"RMST saved model normalized psi0/psi1 out of [0, 1]: ({psi0}, {psi1})")
+            if not (-rmst_horizon * (1.0 + 1e-9) <= ate <= rmst_horizon * (1.0 + 1e-9)):
+                raise ValueError(f"RMST saved model ate out of [-H, H]: {ate} (H={rmst_horizon})")
+
+        if ate_se < 0.0:
+            raise ValueError(f"Non-abstained saved model ate_se must be >= 0, got {ate_se}")
+        nu_eff = _req_float(extra, "nu_eff", "manifest.state.base_extra_template", min_val=4.0)
+        t_crit = _req_float(extra, "t_crit", "manifest.state.base_extra_template", strictly_pos=True)
+        t_crit_exp = float(sp_stats.t.ppf(0.975, df=nu_eff))
+        if abs(t_crit - t_crit_exp) > 1e-6:
+            raise ValueError(
+                f"Saved base_extra_template.t_crit ({t_crit}) inconsistent with t.ppf(0.975, df={nu_eff}) ({t_crit_exp})"
+            )
+        se_eif_raw = _req_float(extra, "se_eif_raw", "manifest.state.base_extra_template", min_val=0.0)
+        se_fold_raw = _req_float(extra, "se_fold_raw", "manifest.state.base_extra_template", min_val=0.0)
+        se_floor_raw = _req_float(extra, "se_boundary_floor_raw", "manifest.state.base_extra_template", min_val=0.0)
+        se_comp_max = max(se_eif_raw, se_fold_raw, se_floor_raw)
+        se_comp_upper = max(math.hypot(se_eif_raw, se_floor_raw), se_fold_raw, 1e-6 * out_scale)
+        tol_se = 1e-8 * max(1.0, ate_se, se_comp_upper)
+        if ate_se + tol_se < se_comp_max:
+            raise ValueError(
+                f"Saved ate_se ({ate_se}) is below recorded SE component lower bound ({se_comp_max})"
+            )
+        if ate_se - tol_se > se_comp_upper:
+            raise ValueError(
+                f"Saved ate_se ({ate_se}) exceeds recorded SE component upper bound ({se_comp_upper})"
+            )
+        if ate_se <= 0.0:
+            zero_inf_ok = (
+                outcome_type == "continuous"
+                and extra.get("zero_influence_warning") is True
+                and se_comp_max == 0.0
+            )
+            if not zero_inf_ok:
+                raise ValueError(
+                    f"Non-abstained saved model requires strictly positive ate_se (got {ate_se})"
+                )
+        if ate_ci_low > ate or ate > ate_ci_high:
+            raise ValueError(
+                f"Saved ate ({ate}) must lie within [ate_ci_low, ate_ci_high] ([{ate_ci_low}, {ate_ci_high}])"
+            )
+        half_exp = t_crit * ate_se
+        tol_ci = 1e-6 * max(1.0, abs(ate), half_exp)
+        if abs(ate_ci_low - (ate - half_exp)) > tol_ci or abs(ate_ci_high - (ate + half_exp)) > tol_ci:
+            raise ValueError(
+                f"Saved ATE CI [{ate_ci_low}, {ate_ci_high}] inconsistent with "
+                f"ate +/- t_crit * ate_se ({ate} +/- {t_crit} * {ate_se})"
+            )
+        if ate_se > 0.0 and not (ate_ci_low < ate < ate_ci_high):
+            raise ValueError(
+                f"Saved ATE CI [{ate_ci_low}, {ate_ci_high}] is degenerate for positive ate_se={ate_se}"
+            )
+        if body["use_feasibility_gates"] and isinstance(extra.get("feasibility"), dict):
+            if extra["feasibility"].get("ate_abstained") is not False:
+                raise ValueError("Non-abstained saved model contradicts base_extra_template.feasibility.ate_abstained")
+    else:
+        withheld = bool(body["v35_enhanced"] or extra.get("point_estimate_withheld") is True)
+        scalar_vals = [body[k] for k in ("ate", "ate_se", "ate_ci_low", "ate_ci_high", "psi0", "psi1")]
+        if withheld:
+            for k in ("ate", "ate_se", "ate_ci_low", "ate_ci_high", "psi0", "psi1"):
+                if body[k] is not None:
+                    raise ValueError(
+                        f"Withheld abstained saved model must have {k}=None, got {body[k]!r}"
+                    )
+        else:
+            all_none = all(v is None for v in scalar_vals)
+            if not all_none:
+                ate = _req_float(body, "ate", "manifest.state")
+                ate_se = _req_float(body, "ate_se", "manifest.state", strictly_pos=True)
+                ate_ci_low = _req_float(body, "ate_ci_low", "manifest.state")
+                ate_ci_high = _req_float(body, "ate_ci_high", "manifest.state")
+                _req_float(body, "psi0", "manifest.state")
+                _req_float(body, "psi1", "manifest.state")
+                t_crit = _req_float(extra, "t_crit", "manifest.state.base_extra_template", strictly_pos=True)
+                half_exp = t_crit * ate_se
+                tol_ci = 1e-6 * max(1.0, abs(ate), half_exp)
+                if abs(ate_ci_low - (ate - half_exp)) > tol_ci or abs(ate_ci_high - (ate + half_exp)) > tol_ci:
+                    raise ValueError(
+                        f"Abstained saved ATE CI [{ate_ci_low}, {ate_ci_high}] inconsistent with "
+                        f"ate +/- t_crit * ate_se ({ate} +/- {t_crit} * {ate_se})"
+                    )
+
+
+def _read_and_verify_archive(
+    path: str | Path,
+    *,
+    expected_digest: str | None = None,
+) -> tuple[dict[str, Any], dict[str, np.ndarray], dict[str, str], str]:
+    """Read, SHA-256-verify, and strictly validate archive members, NPZ, LGB, and state schema."""
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(f"Saved model path does not exist: {src}")
@@ -2418,15 +3389,17 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
             lgb_bytes = zf.read("lgb_models.json")
 
     manifest = _strict_json_loads(manifest_bytes, "manifest.json")
-    if not isinstance(manifest, Mapping):
+    if not isinstance(manifest, dict):
         raise ValueError("manifest.json root must be a JSON object")
     fv = manifest.get("format_version")
     if fv != FORMAT_VERSION:
         raise ValueError(f"Unsupported saved model format_version={fv!r} (expected {FORMAT_VERSION!r})")
+    _check_exact_keys(manifest, _REQUIRED_MANIFEST_KEYS, "manifest.json")
 
-    # Verify SHA-256 of BOTH arrays.npz AND lgb_models.json BEFORE parsing either!
-    exp_arr_sha = manifest.get("arrays_sha256")
-    exp_lgb_sha = manifest.get("lgb_models_sha256")
+    # Verify SHA-256 of arrays.npz, lgb_models.json, AND canonical state BEFORE parsing binary/LGB payloads!
+    exp_arr_sha = _req_sha256(manifest, "arrays_sha256", "manifest.json")
+    exp_lgb_sha = _req_sha256(manifest, "lgb_models_sha256", "manifest.json")
+    exp_state_sha = _req_sha256(manifest, "state_sha256", "manifest.json")
     got_arr_sha = hashlib.sha256(npz_bytes).hexdigest()
     got_lgb_sha = hashlib.sha256(lgb_bytes).hexdigest()
     if exp_arr_sha != got_arr_sha:
@@ -2434,54 +3407,94 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
     if exp_lgb_sha != got_lgb_sha:
         raise ValueError(f"lgb_models.json SHA-256 mismatch: expected {exp_lgb_sha!r}, got {got_lgb_sha!r}")
 
-    # Load verified arrays strictly with allow_pickle=False
-    arrs: dict[str, np.ndarray] = {}
-    with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz_obj:
-        for k in npz_obj.files:
-            arrs[k] = np.ascontiguousarray(npz_obj[k])
+    body = _req_dict(manifest, "state", "manifest.json")
+    got_state_sha = _canonical_json_sha256(body)
+    if exp_state_sha != got_state_sha:
+        raise ValueError(f"manifest state_sha256 mismatch: expected {exp_state_sha!r}, got {got_state_sha!r}")
+
+    archive_digest = _compute_archive_digest(
+        format_version=FORMAT_VERSION,
+        state_sha256=got_state_sha,
+        arrays_sha256=got_arr_sha,
+        lgb_models_sha256=got_lgb_sha,
+    )
+    if expected_digest is not None:
+        if not isinstance(expected_digest, str) or _SHA256_RE.fullmatch(expected_digest) is None:
+            raise ValueError(f"expected_digest must be a 64-char lowercase hex SHA-256 digest, got {expected_digest!r}")
+        if archive_digest != expected_digest:
+            raise ValueError(
+                f"Saved model archive digest mismatch: expected {expected_digest!r}, got {archive_digest!r}"
+            )
+
+    # Strictly validate internal NPZ structure (reject duplicates, unsafe paths, non-.npy, object dtype)
+    arrs = _load_npz_strict(npz_bytes)
 
     lgbs_raw = _strict_json_loads(lgb_bytes, "lgb_models.json")
-    if not isinstance(lgbs_raw, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in lgbs_raw.items()):
-        raise ValueError("lgb_models.json must be a str->str mapping")
+    if not isinstance(lgbs_raw, dict):
+        raise ValueError("lgb_models.json must be a JSON object")
+    for k, v in lgbs_raw.items():
+        if not isinstance(k, str) or _LGB_KEY_RE.fullmatch(k) is None or not isinstance(v, str) or not v:
+            raise ValueError(f"Invalid lgb_models.json entry key={k!r}")
     lgbs: dict[str, str] = dict(lgbs_raw)
 
-    body = manifest.get("state")
-    if not isinstance(body, Mapping):
-        raise ValueError("manifest.json missing state object")
+    # Validate complete saved-state schema & coupled inferential invariants BEFORE object construction
+    _validate_saved_state_schema(body)
+    return body, arrs, lgbs, archive_digest
 
-    abstained = bool(body["abstained"])
+
+def compute_saved_state_digest(path: str | Path) -> str:
+    """Compute an independently retainable SHA-256 digest covering canonical state + arrays + LGB payloads.
+
+    Produces the exact same 64-hex digest for atomic ``.zip`` and directory saves of the same state,
+    after enforcing full fail-closed archive, NPZ, LightGBM, and scientific state schema validation.
+    """
+    _, _, _, archive_digest = _read_and_verify_archive(path)
+    return archive_digest
+
+
+def load_fitted_state(
+    path: str | Path,
+    *,
+    expected_digest: str | None = None,
+) -> FittedCohortState:
+    """Load and SHA-256-verify FittedCohortState from atomic .zip archive or directory."""
+    body, raw_arrs, raw_lgbs, _ = _read_and_verify_archive(path, expected_digest=expected_digest)
+    arrs = _TrackingStore(raw_arrs)
+    lgbs = _TrackingStore(raw_lgbs)
+
+    abstained = body["abstained"]
     cs_d = body["capture_shift_spec"]
     ef_d = body["encounter_feed_spec"]
     rf_d = body["rmst_followup_spec"]
 
-    return FittedCohortState(
-        estimator_class=str(body["estimator_class"]),
-        method_name=str(body["method_name"]),
+    state = FittedCohortState(
+        estimator_class=body["estimator_class"],
+        method_name=body["method_name"],
         estimator_config=dict(body["estimator_config"]),
-        outcome_type=str(body["outcome_type"]),
-        rmst_horizon=None if body.get("rmst_horizon") is None else float(body["rmst_horizon"]),
-        modality=str(body["modality"]),
-        d_manual=int(body["d_manual"]),
-        manual_feature_names=tuple(str(s) for s in body["manual_feature_names"]),
-        has_manual=bool(body["has_manual"]),
-        has_histories=bool(body["has_histories"]),
-        study_id=str(body["study_id"]),
-        seed=int(body["seed"]),
-        exclude_cadence=bool(body["exclude_cadence"]),
-        use_copy_forward_dedup=bool(body["use_copy_forward_dedup"]),
-        use_neural_numeric=bool(body["use_neural_numeric"]),
-        r9_num_syntax=bool(body["r9_num_syntax"]),
-        v34_hardened=bool(body.get("v34_hardened", True)),
+        outcome_type=body["outcome_type"],
+        rmst_horizon=None if body["rmst_horizon"] is None else float(body["rmst_horizon"]),
+        modality=body["modality"],
+        d_manual=body["d_manual"],
+        manual_feature_names=tuple(body["manual_feature_names"]),
+        has_manual=body["has_manual"],
+        has_histories=body["has_histories"],
+        study_id=body["study_id"],
+        seed=body["seed"],
+        exclude_cadence=body["exclude_cadence"],
+        use_copy_forward_dedup=body["use_copy_forward_dedup"],
+        use_neural_numeric=body["use_neural_numeric"],
+        r9_num_syntax=body["r9_num_syntax"],
+        v34_hardened=body["v34_hardened"],
         abstained=abstained,
-        abstention_reason=body.get("abstention_reason"),
-        cate_abstained=bool(body["cate_abstained"]),
-        cate_abstention_reason=body.get("cate_abstention_reason"),
+        abstention_reason=body["abstention_reason"],
+        cate_abstained=body["cate_abstained"],
+        cate_abstention_reason=body["cate_abstention_reason"],
         selected_alpha=float(body["selected_alpha"]),
         gamma_bag_deploy=float(body["gamma_bag_deploy"]),
         out_scale=float(body["out_scale"]),
-        is_bounded=bool(body["is_bounded"]),
-        v35_enhanced=bool(body["v35_enhanced"]),
-        use_feasibility_gates=bool(body["use_feasibility_gates"]),
+        is_bounded=body["is_bounded"],
+        v35_enhanced=body["v35_enhanced"],
+        use_feasibility_gates=body["use_feasibility_gates"],
         eta_clip_eff=float(body["eta_clip_eff"]),
         ate=_decode_cohort_scalar(body, "ate", abstained=abstained),
         ate_se=_decode_cohort_scalar(body, "ate_se", abstained=abstained),
@@ -2490,33 +3503,33 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
         psi0=_decode_cohort_scalar(body, "psi0", abstained=abstained),
         psi1=_decode_cohort_scalar(body, "psi1", abstained=abstained),
         pi_hat_const=float(body["pi_hat_const"]),
-        stage4_projection=_dec_projection(body.get("stage4_projection"), arrs),
-        folds=[_dec_fold(fd, arrs, lgbs) for fd in body.get("folds", [])],
+        stage4_projection=_dec_projection(body["stage4_projection"], arrs),
+        folds=[_dec_fold(fd, arrs, lgbs) for fd in body["folds"]],
         positivity_spec=_dec_positivity(body["positivity_spec"], arrs, lgbs),
         capture_shift_spec=CaptureShiftSpec(
-            active=bool(cs_d["active"]),
-            n_ctx=int(cs_d["n_ctx"]),
+            active=cs_d["active"],
+            n_ctx=cs_d["n_ctx"],
             ctx_stream_state_counts=[
                 {str(k): int(v) for k, v in d_s.items()}
-                for d_s in cs_d.get("ctx_stream_state_counts", [])
+                for d_s in cs_d["ctx_stream_state_counts"]
             ],
-            ctx_joint_states=[tuple(str(x) for x in st) for st in cs_d.get("ctx_joint_states", [])],
+            ctx_joint_states=[tuple(st) for st in cs_d["ctx_joint_states"]],
         ),
         encounter_feed_spec=EncounterFeedSpec(
-            encounter_mode=str(ef_d["encounter_mode"]),
-            ctx_seen_has_enc=[bool(x) for x in ef_d["ctx_seen_has_enc"]],
-            ctx_seen_populated=[bool(x) for x in ef_d["ctx_seen_populated"]],
+            encounter_mode=ef_d["encounter_mode"],
+            ctx_seen_has_enc=list(ef_d["ctx_seen_has_enc"]),
+            ctx_seen_populated=list(ef_d["ctx_seen_populated"]),
         ),
         rmst_followup_spec=RMSTFollowupQuerySpec(
-            active=bool(rf_d["active"]),
-            marginal_failed=bool(rf_d["marginal_failed"]),
-            conditional_failed=bool(rf_d["conditional_failed"]),
-            failed_prespecified_strata=[str(s) for s in rf_d["failed_prespecified_strata"]],
-            seen_prespecified_strata=[str(s) for s in rf_d.get("seen_prespecified_strata", ())],
+            active=rf_d["active"],
+            marginal_failed=rf_d["marginal_failed"],
+            conditional_failed=rf_d["conditional_failed"],
+            failed_prespecified_strata=list(rf_d["failed_prespecified_strata"]),
+            seen_prespecified_strata=list(rf_d["seen_prespecified_strata"]),
             failed_manual_rules=list(rf_d["failed_manual_rules"]),
-            followup_screen_spec=rf_d.get("followup_screen_spec"),
+            followup_screen_spec=rf_d["followup_screen_spec"],
             followup_tnum_specs=[
-                _dec_num_km(nk_d, arrs) for nk_d in rf_d.get("followup_tnum_specs", ())
+                _dec_num_km(nk_d, arrs) for nk_d in rf_d["followup_tnum_specs"]
             ],
         ),
         note_encoder_prov=_dec_prov(body["note_encoder_prov"]),
@@ -2525,9 +3538,18 @@ def load_fitted_state(path: str | Path) -> FittedCohortState:
         is_loaded_from_disk=True,
     )
 
+    unused_arr = sorted(set(raw_arrs.keys()) - arrs.used)
+    if unused_arr:
+        raise ValueError(f"Unexpected unreferenced internal arrays.npz member(s): {unused_arr}")
+    unused_lgb = sorted(set(raw_lgbs.keys()) - lgbs.used)
+    if unused_lgb:
+        raise ValueError(f"Unexpected unreferenced lgb_models.json entry(ies): {unused_lgb}")
+    return state
+
 
 __all__ = [
     "FORMAT_VERSION",
+    "compute_saved_state_digest",
     "compute_single_file_tokenizer_sha256",
     "load_fitted_state",
     "save_fitted_state",
