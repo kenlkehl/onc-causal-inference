@@ -142,6 +142,47 @@ def _stamp_synth_checkpoint_sha(rec: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
+def _make_clean_run_meta_for_records(
+    rmap: dict[str, dict[str, Any]],
+    jobs_manifest_sha256: str,
+    *,
+    historical_baseline: bool = False,
+) -> dict[str, Any]:
+    """Build a valid run_meta.json for synthetic disk tests (contemporary telemetry for candidate;
+    optional narrowly-scoped archival baseline omission for historical v35/r9 baselines)."""
+    first_rec = next(iter(rmap.values()))
+    c_sha = str(first_rec["commit_sha"])
+    var = str(first_rec["variant"])
+    oci_t = str(first_rec["oci_tree_sha1"])
+    est_cfg = str(first_rec["estimator_config_sha256"])
+    base_meta: dict[str, Any] = {
+        "variant": var,
+        "commit_sha": c_sha,
+        "oci_tree_sha1": oci_t,
+        "estimator_config_sha256": est_cfg,
+        "jobs_manifest_sha256": jobs_manifest_sha256,
+        "n_errors": 0,
+    }
+    if historical_baseline and var in ("v35_base", "round9_unified") and oci_t == adj.FROZEN_R9_OCI_TREE_SHA1:
+        return base_meta
+    base_meta.update(
+        {
+            "git_dirty": False,
+            "git_dirty_start": False,
+            "git_dirty_end": False,
+            "git_head_start": c_sha,
+            "git_head_end": c_sha,
+            "git_head_matches_commit_sha": True,
+            "git_modified_count": 0,
+            "git_diff_sha256_start": "clean",
+            "git_diff_sha256_end": "clean",
+            "untracked_files_count_start": 0,
+            "untracked_files_sha256_start": "none",
+        }
+    )
+    return base_meta
+
+
 def _set_uncovered_ci(rec: dict[str, Any]) -> None:
     """Shift a released record's CI endpoints cleanly outside oracle.ate_pop and sync ci_covers=False."""
     ap = float(rec["oracle"]["ate_pop"])
@@ -1343,7 +1384,11 @@ def test_dual_baseline_all_passing_and_r9_regression_rejection(tmp_path: Path, m
         jman_cli = adj._write_jobs_sha256_manifest(d_p)
         assert jman_cli is not None
         (d_p / "run_meta.json").write_text(
-            json.dumps({"jobs_manifest_sha256": jman_cli["aggregate_sha256"], "n_errors": 0}),
+            json.dumps(
+                _make_clean_run_meta_for_records(
+                    rmap, jman_cli["aggregate_sha256"], historical_baseline=(d_p is not out_d)
+                )
+            ),
             encoding="utf-8",
         )
     monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
@@ -3158,7 +3203,11 @@ def test_astra_m1e_p1_05_p1_06_p1_07_p1_08_dimensions_absent_ci_overrides_subgro
         jman = adj._write_jobs_sha256_manifest(d_p)
         assert jman is not None
         (d_p / "run_meta.json").write_text(
-            json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+            json.dumps(
+                _make_clean_run_meta_for_records(
+                    rmap, jman["aggregate_sha256"], historical_baseline=(d_p is not c_dir)
+                )
+            ),
             encoding="utf-8",
         )
     monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
@@ -4028,7 +4077,9 @@ def test_astra_m1f_p0_03_real_dev_laws_zero_fit_wall_eif_and_both_serializers(
         assert jman is not None
         adj._atomic_write_json(
             d_p / "run_meta.json",
-            {"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0},
+            _make_clean_run_meta_for_records(
+                rmap, jman["aggregate_sha256"], historical_baseline=(d_p is not c_dir)
+            ),
         )
     sc_disk = adj.compute_dev_scorecard(
         c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full
@@ -4148,7 +4199,11 @@ def test_astra_m1f_p2_01_03_04_exact_s2_ulp_run_meta_manifest_and_gate6_config(
         jman = adj._write_jobs_sha256_manifest(d_p)
         assert jman is not None
         (d_p / "run_meta.json").write_text(
-            json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+            json.dumps(
+                _make_clean_run_meta_for_records(
+                    rmap, jman["aggregate_sha256"], historical_baseline=(d_p is not c_dir)
+                )
+            ),
             encoding="utf-8",
         )
     monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
@@ -4233,7 +4288,11 @@ def test_astra_m1g_p2_02_missing_unavailable_eif_key_rejected_memory_disk_and_re
             jman = adj._write_jobs_sha256_manifest(d_p)
             assert jman is not None
             (d_p / "run_meta.json").write_text(
-                json.dumps({"jobs_manifest_sha256": jman["aggregate_sha256"], "n_errors": 0}),
+                json.dumps(
+                    _make_clean_run_meta_for_records(
+                        rmap, jman["aggregate_sha256"], historical_baseline=(d_p is not c_d)
+                    )
+                ),
                 encoding="utf-8",
             )
         sc_d = adj.compute_dev_scorecard(c_d, b_d, r9_base_dir=r_d, threshold_profile="dev", gate6_report=g6_full)
@@ -4298,17 +4357,49 @@ def test_aud10_m3_p1_03_contemporaneous_git_dirty_run_meta_telemetry(
     assert adj._HEX64_STRICT_RE.match(st_untr["untracked_files_sha256"])
     untr_f.unlink()
 
-    # Untracked runner artifacts inside ignore_untracked_output_dir are ignored ONLY for post-run check,
-    # whereas non-runner rogue files inside that output dir STILL mark git_dirty=True!
+    # Untracked runner artifacts inside ignore_untracked_output_dir are ignored ONLY when explicitly
+    # listed in `allowed_job_filenames` (fail-closed default!), whereas foreign JSON files inside `jobs/`
+    # and rogue non-runner files ALWAYS mark git_dirty=True!
     in_repo_out = repo / "sweep_out"
     (in_repo_out / "jobs").mkdir(parents=True)
     (in_repo_out / "jobs" / "law1__d0__factual.json").write_text("{}", encoding="utf-8")
     (in_repo_out / "jobs_sha256_manifest.json").write_text("{}", encoding="utf-8")
     assert adj._git_worktree_state(repo)["git_dirty"] is True
-    assert adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)["git_dirty"] is False
+    # Fail-closed when allowed_job_filenames is omitted: jobs/*.json is NOT excluded!
+    assert adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)["git_dirty"] is True
+    assert (
+        adj._git_worktree_state(
+            repo,
+            ignore_untracked_output_dir=in_repo_out,
+            allowed_job_filenames=frozenset({"law1__d0__factual.json"}),
+            allowed_root_filenames=frozenset({"jobs_sha256_manifest.json"}),
+        )["git_dirty"]
+        is False
+    )
+    # Foreign JSON file inside jobs/ MUST mark git_dirty=True!
+    foreign_json = in_repo_out / "jobs" / "foreign_extra.json"
+    foreign_json.write_text("{}", encoding="utf-8")
+    assert (
+        adj._git_worktree_state(
+            repo,
+            ignore_untracked_output_dir=in_repo_out,
+            allowed_job_filenames=frozenset({"law1__d0__factual.json"}),
+            allowed_root_filenames=frozenset({"jobs_sha256_manifest.json"}),
+        )["git_dirty"]
+        is True
+    )
+    foreign_json.unlink()
     rogue_py = in_repo_out / "rogue.py"
     rogue_py.write_text("print(1)\n", encoding="utf-8")
-    assert adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)["git_dirty"] is True
+    assert (
+        adj._git_worktree_state(
+            repo,
+            ignore_untracked_output_dir=in_repo_out,
+            allowed_job_filenames=frozenset({"law1__d0__factual.json"}),
+            allowed_root_filenames=frozenset({"jobs_sha256_manifest.json"}),
+        )["git_dirty"]
+        is True
+    )
     rogue_py.unlink()
 
     # Tracked modification marks git_dirty=True with 64-hex diff digest even when ignore_untracked_output_dir is set
@@ -4427,8 +4518,8 @@ def test_aud10_m3_p1_03_contemporaneous_git_dirty_run_meta_telemetry(
     assert rm_mid["git_diff_sha256_start"] == "clean"
     assert adj._HEX64_STRICT_RE.match(rm_mid["git_diff_sha256_end"])
 
-    # (3) `_verify_jobs_sha256_manifest` enforces strict bool & consistency when `git_dirty` is present,
-    # while remaining backward-compatible when omitted (legacy M1 baseline directories).
+    # (3) `_verify_jobs_sha256_manifest` enforces mandatory contemporary telemetry on candidates
+    # and strict bool/consistency checks, while preserving narrow archival baseline exemption.
     chk_dir = tmp_path / "chk_run_meta"
     (chk_dir / "jobs").mkdir(parents=True)
     jp = chk_dir / "jobs" / f"{first_jk}.json"
@@ -4440,53 +4531,197 @@ def test_aud10_m3_p1_03_contemporaneous_git_dirty_run_meta_telemetry(
     fhashes = {first_jk: hashlib.sha256(raw_b).hexdigest()}
     recs = {first_jk: sample_rec}
 
-    # Legacy M1 run_meta without git_dirty passes
+    # Candidate run_meta omitting forward git telemetry is REJECTED (no exemption for round10_unified!)
     (chk_dir / "run_meta.json").write_text(json.dumps({"jobs_manifest_sha256": agg, "n_errors": 0}), encoding="utf-8")
-    assert adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True) == agg
+    with pytest.raises(ValueError, match="missing_required_contemporary_git_telemetry"):
+        adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True)
 
-    # Clean post-fix run_meta passes
-    (chk_dir / "run_meta.json").write_text(
-        json.dumps(
-            {
-                "jobs_manifest_sha256": agg,
-                "n_errors": 0,
-                "git_dirty": False,
-                "git_dirty_start": False,
-                "git_dirty_end": False,
-                "git_head_start": head_clean,
-                "git_head_end": head_clean,
-                "git_modified_count": 0,
-                "git_diff_sha256_start": "clean",
-                "git_diff_sha256_end": "clean",
-                "untracked_files_count_start": 0,
-                "untracked_files_sha256_start": "none",
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True) == agg
+    # Clean post-fix candidate run_meta matching records' commit_sha passes
+    cand_csha = str(sample_rec["commit_sha"])
+    clean_rm = {
+        "variant": "round10_unified",
+        "commit_sha": cand_csha,
+        "oci_tree_sha1": str(sample_rec["oci_tree_sha1"]),
+        "jobs_manifest_sha256": agg,
+        "n_errors": 0,
+        "git_dirty": False,
+        "git_dirty_start": False,
+        "git_dirty_end": False,
+        "git_head_start": cand_csha,
+        "git_head_end": cand_csha,
+        "git_head_matches_commit_sha": True,
+        "git_modified_count": 0,
+        "git_diff_sha256_start": "clean",
+        "git_diff_sha256_end": "clean",
+        "untracked_files_count_start": 0,
+        "untracked_files_sha256_start": "none",
+    }
+    (chk_dir / "run_meta.json").write_text(json.dumps(clean_rm), encoding="utf-8")
+    assert adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True, require_clean_git=True) == agg
 
     # Non-boolean git_dirty rejected
     for bad_val in ("false", 0, None, "True"):
-        (chk_dir / "run_meta.json").write_text(
-            json.dumps({"jobs_manifest_sha256": agg, "git_dirty": bad_val}), encoding="utf-8"
-        )
-        with pytest.raises(ValueError, match="must be a JSON boolean"):
+        bad_rm = dict(clean_rm, git_dirty=bad_val)
+        (chk_dir / "run_meta.json").write_text(json.dumps(bad_rm), encoding="utf-8")
+        with pytest.raises(ValueError, match="non_bool_git_dirty"):
             adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True)
 
-    # Self-contradictory git_dirty=False payloads rejected
-    for bad_payload in (
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_dirty_start": True},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_dirty_end": True},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_head_start": "a" * 40, "git_head_end": "b" * 40},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_diff_sha256_end": "c" * 64},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_modified_count": 1},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "untracked_files_count_start": 1},
-        {"jobs_manifest_sha256": agg, "git_dirty": False, "untracked_files_sha256_start": "d" * 64},
+    # Self-contradictory payloads rejected (including head_matches contradicting commit_sha!)
+    for bad_overrides in (
+        {"git_dirty": False, "git_dirty_start": True},
+        {"git_dirty": False, "git_dirty_end": True},
+        {"git_dirty": False, "git_head_start": "a" * 40, "git_head_end": "b" * 40, "git_head_matches_commit_sha": False},
+        {"git_dirty": False, "git_diff_sha256_end": "c" * 64},
+        {"git_dirty": False, "git_modified_count": 1},
+        {"git_dirty": False, "untracked_files_count_start": 1},
+        {"git_dirty": False, "untracked_files_sha256_start": "d" * 64},
+        {"git_head_start": "a" * 40, "git_head_end": "a" * 40, "git_head_matches_commit_sha": True},
     ):
-        (chk_dir / "run_meta.json").write_text(json.dumps(bad_payload), encoding="utf-8")
-        with pytest.raises(ValueError, match="Inconsistent run_meta.json"):
+        bad_rm = dict(clean_rm, **bad_overrides)
+        (chk_dir / "run_meta.json").write_text(json.dumps(bad_rm), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid run_meta.json git telemetry"):
             adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True)
+
+
+def test_aud10_m3_c2_p1_01_score_only_provenance_enforcement_and_narrow_baseline_exemption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUD10-M3-C2-P1-01: Score-only candidate authentication MUST fail closed when
+    `git_head_start`/`git_head_end` disagree with `commit_sha`, `git_head_matches_commit_sha=False`,
+    `git_dirty`/`git_dirty_start`/`git_dirty_end` is True, or candidate forward telemetry is
+    missing/incomplete, while preserving a narrowly identified omission exception strictly for
+    archival M1 baselines (`v35_base`/`round9_unified` at `FROZEN_R9_OCI_TREE_SHA1`)."""
+    g6_full = _build_complete_synth_gate6_report()
+    laws4, cand4, base4, r9_4 = _make_passing_profile_suite("dev")
+    monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: laws4)
+    monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+
+    c_dir = tmp_path / "c2_cand"
+    b_dir = tmp_path / "c2_v35"
+    r9_dir = tmp_path / "c2_r9"
+    jman_by_dir: dict[Path, dict[str, Any]] = {}
+    for d_p, rmap in ((c_dir, cand4), (b_dir, base4), (r9_dir, r9_4)):
+        (d_p / "jobs").mkdir(parents=True)
+        for jk, rv in rmap.items():
+            (d_p / "jobs" / f"{jk}.json").write_text(json.dumps(rv), encoding="utf-8")
+        jm = adj._write_jobs_sha256_manifest(d_p)
+        assert jm is not None
+        jman_by_dir[d_p] = jm
+        # Candidate gets full contemporary clean telemetry; archival M1 baselines omit telemetry!
+        (d_p / "run_meta.json").write_text(
+            json.dumps(
+                _make_clean_run_meta_for_records(
+                    rmap, jm["aggregate_sha256"], historical_baseline=(d_p is not c_dir)
+                )
+            ),
+            encoding="utf-8",
+        )
+
+    # (1) Baseline clean contemporary candidate + historical archival M1 baselines PASSES 11111!
+    sc_ok = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_ok) == "11111"
+    assert sc_ok["promotion_eligible"] is True
+    assert sc_ok["candidate"]["git_telemetry_authenticated"] is True
+    assert sc_ok["candidate"]["git_dirty"] is False
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_ok["gates"][gk]["checks"]["candidate_variant_authenticated"] is True
+
+    orig_cand_rm = json.loads((c_dir / "run_meta.json").read_text(encoding="utf-8"))
+    superseded_sha = "752cbd8a91c3fe44e3c40da8993060dd45f3f479"
+    assert superseded_sha != orig_cand_rm["commit_sha"]
+
+    # (2) Exact Astra Cycle-2 attack: mutate git_head_start/end to superseded Cycle-1 commit AND
+    # set git_head_matches_commit_sha=False (keeping git_dirty=False) -> MUST fail candidate auth!
+    rm_astra_c2 = dict(
+        orig_cand_rm,
+        git_head_start=superseded_sha,
+        git_head_end=superseded_sha,
+        git_head_matches_commit_sha=False,
+    )
+    (c_dir / "run_meta.json").write_text(json.dumps(rm_astra_c2), encoding="utf-8")
+    sc_atk = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_atk) == "00000"
+    assert sc_atk["promotion_eligible"] is False
+    assert sc_atk["candidate"]["git_telemetry_authenticated"] is False
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_atk["gates"][gk]["checks"]["candidate_variant_authenticated"] is False
+
+    # Also verify via CLI `--score-only` path!
+    g6_p = tmp_path / "g6_c2.json"
+    g6_p.write_text(json.dumps(g6_full), encoding="utf-8")
+    rc_cli = adj.main(
+        [
+            "--score-only",
+            "--output-dir",
+            str(c_dir),
+            "--baseline-dir",
+            str(b_dir),
+            "--r9-baseline-dir",
+            str(r9_dir),
+            "--gate6-json",
+            str(g6_p),
+        ]
+    )
+    assert rc_cli == 0
+    sc_cli = json.loads((c_dir / "scorecard.json").read_text(encoding="utf-8"))
+    assert _gates_bits(sc_cli) == "00000" and sc_cli["promotion_eligible"] is False
+    for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+        assert sc_cli["gates"][gk]["checks"]["candidate_variant_authenticated"] is False
+
+    # (3) Explicit dirty candidate (start dirty, end dirty, or head moved mid-run) -> candidate_variant_authenticated=False!
+    for dirty_rm in (
+        dict(orig_cand_rm, git_dirty=True, git_dirty_start=True, git_dirty_end=True, git_modified_count=1, git_diff_sha256_start="a" * 64, git_diff_sha256_end="a" * 64),
+        dict(orig_cand_rm, git_dirty=True, git_dirty_start=False, git_dirty_end=True, git_modified_count=1, git_diff_sha256_end="b" * 64),
+        dict(orig_cand_rm, git_dirty=True, git_dirty_start=False, git_dirty_end=False, git_head_end=superseded_sha, git_head_matches_commit_sha=False),
+    ):
+        (c_dir / "run_meta.json").write_text(json.dumps(dirty_rm), encoding="utf-8")
+        sc_dirty = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+        assert _gates_bits(sc_dirty) == "00000" and sc_dirty["promotion_eligible"] is False
+        assert sc_dirty["candidate"]["git_telemetry_authenticated"] is False
+        for gk in ("gate1", "gate2", "gate3", "gate4", "gate5"):
+            assert sc_dirty["gates"][gk]["checks"]["candidate_variant_authenticated"] is False
+
+    # (4) Missing or partial candidate forward telemetry -> ValueError in compute_dev_scorecard!
+    rm_stripped = {
+        k: v for k, v in orig_cand_rm.items() if k not in adj._REQUIRED_CONTEMPORARY_GIT_TELEMETRY_KEYS
+    }
+    (c_dir / "run_meta.json").write_text(json.dumps(rm_stripped), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing_required_contemporary_git_telemetry"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+
+    rm_partial = dict(orig_cand_rm)
+    del rm_partial["git_head_end"]
+    (c_dir / "run_meta.json").write_text(json.dumps(rm_partial), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete_contemporary_git_telemetry"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+
+    # (5) Contradictory head_matches=True with superseded git_head_start/end -> ValueError!
+    rm_lie = dict(orig_cand_rm, git_head_start=superseded_sha, git_head_end=superseded_sha, git_head_matches_commit_sha=True)
+    (c_dir / "run_meta.json").write_text(json.dumps(rm_lie), encoding="utf-8")
+    with pytest.raises(ValueError, match="inconsistent_git_head_matches_commit_sha"):
+        adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+
+    # (6) Narrow baseline exemption does NOT permit dirty or tampered baseline telemetry!
+    (c_dir / "run_meta.json").write_text(json.dumps(orig_cand_rm), encoding="utf-8")
+    orig_b_rm = json.loads((b_dir / "run_meta.json").read_text(encoding="utf-8"))
+    dirty_b_rm = dict(
+        _make_clean_run_meta_for_records(base4, jman_by_dir[b_dir]["aggregate_sha256"], historical_baseline=False),
+        git_dirty=True,
+        git_dirty_start=True,
+        git_dirty_end=True,
+        git_modified_count=1,
+        git_diff_sha256_start="f" * 64,
+        git_diff_sha256_end="f" * 64,
+    )
+    (b_dir / "run_meta.json").write_text(json.dumps(dirty_b_rm), encoding="utf-8")
+    sc_bad_b = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_bad_b) == "00000" and sc_bad_b["promotion_eligible"] is False
+    # Restoring archival M1 baseline run_meta restores 11111!
+    (b_dir / "run_meta.json").write_text(json.dumps(orig_b_rm), encoding="utf-8")
+    sc_restored = adj.compute_dev_scorecard(c_dir, b_dir, r9_base_dir=r9_dir, threshold_profile="dev", gate6_report=g6_full)
+    assert _gates_bits(sc_restored) == "11111" and sc_restored["promotion_eligible"] is True
+
 
 
 
