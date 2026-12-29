@@ -355,6 +355,157 @@ def _git_oci_tree_sha1(ref: str = "HEAD") -> str:
     return res
 
 
+def _is_runner_output_relpath(rel_to_out: Path) -> bool:
+    """Return True iff `rel_to_out` is strictly one of this dev runner's own output files."""
+    parts = rel_to_out.parts
+    if len(parts) == 1:
+        return parts[0] in {
+            "jobs_sha256_manifest.json",
+            "run_meta.json",
+            "gate6_probes.json",
+            "scorecard.json",
+            "scorecard.md",
+        }
+    if len(parts) == 2 and parts[0] == "jobs":
+        return parts[1].endswith(".json") and not parts[1].startswith(".")
+    return False
+
+
+def _git_worktree_state(
+    repo_root: Path | None = None,
+    *,
+    ignore_untracked_output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """AUD10-M3-P1-03: Capture contemporaneous git worktree cleanliness fail-closed.
+
+    Returns exact booleans and digests (`git_dirty`, `git_head`, `git_modified_count`,
+    `git_diff_sha256`, `untracked_files_count`, `untracked_files_sha256`, `git_status_ok`).
+    Any missing `.git` entry or subprocess failure fails closed with `git_dirty=True`.
+    When `ignore_untracked_output_dir` is supplied (post-run check only), ONLY untracked
+    (`??`) runner output artifacts strictly inside that directory are excluded; all tracked
+    modifications, staged files, and any other untracked files always mark `git_dirty=True`.
+    """
+    root = Path(repo_root).resolve() if repo_root is not None else REPO_ROOT.resolve()
+    if not (root / ".git").exists():
+        return {
+            "git_head": "unknown",
+            "git_dirty": True,
+            "git_modified_count": 1,
+            "git_diff_sha256": "missing_git_dir",
+            "untracked_files_count": 0,
+            "untracked_files_sha256": "missing_git_dir",
+            "git_status_ok": False,
+        }
+
+    def _run_git(*git_args: str) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *git_args],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except Exception:
+            return None
+
+    head_res = _run_git("rev-parse", "HEAD")
+    head_raw = head_res.stdout.strip() if (head_res is not None and head_res.returncode == 0) else ""
+    git_head = head_raw if _HEX40_STRICT_RE.match(head_raw) else "unknown"
+
+    st_res = _run_git("status", "--porcelain", "-uall", "-z")
+    diff_res = _run_git("diff", "HEAD")
+
+    status_ok = bool(
+        _HEX40_STRICT_RE.match(git_head)
+        and st_res is not None
+        and st_res.returncode == 0
+        and diff_res is not None
+        and diff_res.returncode == 0
+    )
+
+    if diff_res is not None and diff_res.returncode == 0:
+        git_diff_sha256 = (
+            hashlib.sha256(diff_res.stdout.encode("utf-8")).hexdigest()
+            if diff_res.stdout
+            else "clean"
+        )
+    else:
+        git_diff_sha256 = "git_diff_failed"
+
+    rel_out: Path | None = None
+    if ignore_untracked_output_dir is not None:
+        try:
+            cand_rel = Path(ignore_untracked_output_dir).resolve().relative_to(root)
+            if cand_rel.parts:
+                rel_out = cand_rel
+        except ValueError:
+            rel_out = None
+
+    entries: list[tuple[str, str]] = []
+    if st_res is not None and st_res.returncode == 0:
+        tokens = st_res.stdout.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if not tok:
+                continue
+            xy = tok[:2]
+            rel_p = tok[3:] if len(tok) > 3 else ""
+            if ("R" in xy or "C" in xy) and idx < len(tokens):
+                idx += 1
+            if xy == "??" and rel_out is not None and rel_p:
+                try:
+                    sub_rel = Path(rel_p).relative_to(rel_out)
+                    if _is_runner_output_relpath(sub_rel):
+                        continue
+                except ValueError:
+                    pass
+            entries.append((xy, rel_p))
+    else:
+        entries = [("!!", "git_status_failed")]
+
+    untracked_rel = sorted(rel_p for xy, rel_p in entries if xy == "??" and rel_p)
+    if st_res is None or st_res.returncode != 0:
+        untracked_sha = "git_status_failed"
+    elif untracked_rel:
+        uh = hashlib.sha256()
+        for rel_p in untracked_rel:
+            fp = root / rel_p
+            uh.update(rel_p.encode("utf-8"))
+            uh.update(b"\x00")
+            try:
+                if fp.is_symlink():
+                    uh.update(b"symlink:")
+                    uh.update(os.readlink(fp).encode("utf-8", errors="surrogateescape"))
+                elif fp.is_file():
+                    uh.update(fp.read_bytes())
+            except Exception:
+                uh.update(b"unreadable_untracked_file")
+                status_ok = False
+            uh.update(b"\x00")
+        untracked_sha = uh.hexdigest()
+    else:
+        untracked_sha = "none"
+
+    git_dirty = bool(
+        (not status_ok)
+        or bool(entries)
+        or (git_diff_sha256 != "clean")
+        or bool(untracked_rel)
+    )
+    return {
+        "git_head": git_head,
+        "git_dirty": git_dirty,
+        "git_modified_count": int(len(entries)),
+        "git_diff_sha256": git_diff_sha256,
+        "untracked_files_count": int(len(untracked_rel)),
+        "untracked_files_sha256": untracked_sha,
+        "git_status_ok": status_ok,
+    }
+
+
 def _live_candidate_config_sha256(overrides: Mapping[str, Any]) -> str | None:
     """P1-08: Independently compute live round10_unified config SHA-256 whenever implemented in oci/."""
     ov_key = json.dumps(_json_safe(dict(overrides)), sort_keys=True, separators=(",", ":"))
@@ -2438,6 +2589,53 @@ def _verify_jobs_sha256_manifest(
         if entry.get("prefix_study_input_digest") != got_pref:
             raise ValueError(f"Job prefix_study_input_digest disagrees with {man_path} for {jk!r}")
     if rm_doc is not None:
+        for gd_k in (
+            "git_dirty",
+            "git_dirty_start",
+            "git_dirty_end",
+            "git_head_matches_commit_sha",
+        ):
+            if gd_k in rm_doc and type(rm_doc[gd_k]) is not bool:
+                raise ValueError(
+                    f"Malformed run_meta.json at {rm_path}: {gd_k!r} must be a JSON boolean, got {rm_doc[gd_k]!r}"
+                )
+        if rm_doc.get("git_dirty") is False:
+            if rm_doc.get("git_dirty_start") is True or rm_doc.get("git_dirty_end") is True:
+                raise ValueError(
+                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
+                    f"git_dirty_start={rm_doc.get('git_dirty_start')!r} / git_dirty_end={rm_doc.get('git_dirty_end')!r}"
+                )
+            if (
+                "git_head_start" in rm_doc
+                and "git_head_end" in rm_doc
+                and (
+                    not isinstance(rm_doc["git_head_start"], str)
+                    or not _HEX40_STRICT_RE.match(rm_doc["git_head_start"])
+                    or rm_doc["git_head_start"] != rm_doc["git_head_end"]
+                )
+            ):
+                raise ValueError(
+                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
+                    f"git_head_start={rm_doc.get('git_head_start')!r} / git_head_end={rm_doc.get('git_head_end')!r}"
+                )
+            for diff_k in ("git_diff_sha256_start", "git_diff_sha256_end"):
+                if diff_k in rm_doc and rm_doc[diff_k] != "clean":
+                    raise ValueError(
+                        f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with {diff_k}={rm_doc[diff_k]!r}"
+                    )
+            for cnt_k in ("git_modified_count", "untracked_files_count_start"):
+                if cnt_k in rm_doc and (type(rm_doc[cnt_k]) is not int or rm_doc[cnt_k] != 0):
+                    raise ValueError(
+                        f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with {cnt_k}={rm_doc[cnt_k]!r}"
+                    )
+            if (
+                "untracked_files_sha256_start" in rm_doc
+                and rm_doc["untracked_files_sha256_start"] != "none"
+            ):
+                raise ValueError(
+                    f"Inconsistent run_meta.json at {rm_path}: git_dirty=False disagrees with "
+                    f"untracked_files_sha256_start={rm_doc['untracked_files_sha256_start']!r}"
+                )
         rm_jman = rm_doc.get("jobs_manifest_sha256")
         if rm_jman is not None:
             if not isinstance(rm_jman, str) or not _HEX64_STRICT_RE.match(rm_jman) or rm_jman != agg_hex:
@@ -7837,6 +8035,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if not args.score_only:
+        started_utc = _utc_now_iso()
+        wt_start = _git_worktree_state(REPO_ROOT)
         commit_sha = args.commit_sha.strip() or _git_head_sha()
         oci_tree_sha = _git_oci_tree_sha1(commit_sha)
         dev_laws = _get_r10_dev_laws()
@@ -7882,7 +8082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_workers = max(1, min(int(args.workers), len(tasks)))
         print(
             f"[r10-dev-sweep] Starting variant={args.variant} commit={commit_sha[:8]} "
-            f"jobs={len(tasks)} workers={n_workers} out={out_dir}",
+            f"git_dirty={wt_start['git_dirty']} jobs={len(tasks)} workers={n_workers} out={out_dir}",
             flush=True,
         )
         t_start = time.perf_counter()
@@ -7939,6 +8139,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except Exception:
             est_cfg_meta = None
+        wt_end = _git_worktree_state(REPO_ROOT, ignore_untracked_output_dir=out_dir)
+        head_changed = bool(wt_start["git_head"] != wt_end["git_head"])
+        git_dirty_run = bool(wt_start["git_dirty"] or wt_end["git_dirty"] or head_changed)
+        git_head_matches_commit = bool(
+            _HEX40_STRICT_RE.match(str(wt_start["git_head"]))
+            and wt_start["git_head"] == commit_sha
+            and wt_end["git_head"] == commit_sha
+        )
         _atomic_write_json(
             out_dir / "run_meta.json",
             {
@@ -7948,11 +8156,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "estimator_config_sha256": est_cfg_meta,
                 "overrides": overrides,
                 "jobs_manifest_sha256": jobs_manifest_sha,
+                "git_dirty": git_dirty_run,
+                "git_dirty_start": bool(wt_start["git_dirty"]),
+                "git_dirty_end": bool(wt_end["git_dirty"]),
+                "git_head_start": wt_start["git_head"],
+                "git_head_end": wt_end["git_head"],
+                "git_head_matches_commit_sha": git_head_matches_commit,
+                "git_modified_count": int(
+                    max(wt_start["git_modified_count"], wt_end["git_modified_count"])
+                ),
+                "git_diff_sha256_start": wt_start["git_diff_sha256"],
+                "git_diff_sha256_end": wt_end["git_diff_sha256"],
+                "untracked_files_count_start": int(wt_start["untracked_files_count"]),
+                "untracked_files_sha256_start": wt_start["untracked_files_sha256"],
                 "n_jobs": len(tasks),
                 "n_resumed": resumed_n,
                 "n_errors": err_n,
                 "wall_sec": total_wall,
                 "workers": n_workers,
+                "started_utc": started_utc,
                 "finished_utc": _utc_now_iso(),
             },
         )

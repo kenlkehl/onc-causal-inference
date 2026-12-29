@@ -4249,4 +4249,245 @@ def test_astra_m1g_p2_02_missing_unavailable_eif_key_rejected_memory_disk_and_re
     assert ok_cmp is False and "eif_se_n" in msg_cmp
 
 
+def test_aud10_m3_p1_03_contemporaneous_git_dirty_run_meta_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUD10-M3-P1-03: Dev sweep runner captures fail-closed contemporaneous `git_dirty`
+    telemetry (pre-run & post-run) in `run_meta.json`, handles clean/dirty/mid-run-dirty/
+    non-git/in-repo-output cases accurately, rejects malformed or self-contradictory
+    `git_dirty` fields in `run_meta.json`, and stays backward-compatible with legacy M1
+    `run_meta.json` directories omitting `git_dirty`."""
+    import subprocess
+
+    def _init_temp_git_repo(repo_dir: Path) -> str:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True)
+        (repo_dir / "tracked.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tracked.txt"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), text=True).strip()
+
+    # (1) Unit tests of `_git_worktree_state` across clean, untracked, tracked-dirty, non-git, and output-dir cases
+    non_git = tmp_path / "not_a_git_repo"
+    non_git.mkdir()
+    st_nogit = adj._git_worktree_state(non_git)
+    assert st_nogit["git_dirty"] is True
+    assert st_nogit["git_status_ok"] is False
+    assert st_nogit["git_diff_sha256"] == "missing_git_dir"
+
+    repo = tmp_path / "repo_unit"
+    head_sha = _init_temp_git_repo(repo)
+    st_clean = adj._git_worktree_state(repo)
+    assert st_clean["git_dirty"] is False
+    assert st_clean["git_status_ok"] is True
+    assert st_clean["git_head"] == head_sha
+    assert st_clean["git_modified_count"] == 0
+    assert st_clean["git_diff_sha256"] == "clean"
+    assert st_clean["untracked_files_count"] == 0
+    assert st_clean["untracked_files_sha256"] == "none"
+
+    # Untracked file inside repo marks git_dirty=True
+    untr_f = repo / "stray.txt"
+    untr_f.write_text("untracked\n", encoding="utf-8")
+    st_untr = adj._git_worktree_state(repo)
+    assert st_untr["git_dirty"] is True
+    assert st_untr["untracked_files_count"] == 1
+    assert adj._HEX64_STRICT_RE.match(st_untr["untracked_files_sha256"])
+    untr_f.unlink()
+
+    # Untracked runner artifacts inside ignore_untracked_output_dir are ignored ONLY for post-run check,
+    # whereas non-runner rogue files inside that output dir STILL mark git_dirty=True!
+    in_repo_out = repo / "sweep_out"
+    (in_repo_out / "jobs").mkdir(parents=True)
+    (in_repo_out / "jobs" / "law1__d0__factual.json").write_text("{}", encoding="utf-8")
+    (in_repo_out / "jobs_sha256_manifest.json").write_text("{}", encoding="utf-8")
+    assert adj._git_worktree_state(repo)["git_dirty"] is True
+    assert adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)["git_dirty"] is False
+    rogue_py = in_repo_out / "rogue.py"
+    rogue_py.write_text("print(1)\n", encoding="utf-8")
+    assert adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)["git_dirty"] is True
+    rogue_py.unlink()
+
+    # Tracked modification marks git_dirty=True with 64-hex diff digest even when ignore_untracked_output_dir is set
+    (repo / "tracked.txt").write_text("modified\n", encoding="utf-8")
+    st_mod = adj._git_worktree_state(repo, ignore_untracked_output_dir=in_repo_out)
+    assert st_mod["git_dirty"] is True
+    assert st_mod["git_modified_count"] >= 1
+    assert adj._HEX64_STRICT_RE.match(st_mod["git_diff_sha256"])
+
+    # (2) End-to-end `adj.main()` execution writes contemporaneous `git_dirty` into `run_meta.json`
+    laws4, cand4, _base4, _r9_4 = _make_passing_profile_suite("dev")
+    first_lw = laws4[0]
+    first_draw = int(first_lw.draws[0])
+    first_jk = f"{first_lw.law_id}__d{first_draw}__factual"
+    sample_rec = json.loads(json.dumps(cand4[first_jk]))
+
+    def _run_mini_sweep(
+        repo_dir: Path,
+        out_dir: Path,
+        *,
+        dirty_mid_run: bool = False,
+    ) -> dict[str, Any]:
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), text=True).strip()
+        monkeypatch.setattr(adj, "REPO_ROOT", repo_dir)
+        monkeypatch.setattr(adj, "_get_r10_dev_laws", lambda: (first_lw,))
+        monkeypatch.setattr(adj, "_get_r10_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+        monkeypatch.setattr(adj, "_git_oci_tree_sha1", lambda ref="HEAD": _SYNTH_CAND_OCI_TREE)
+        monkeypatch.setattr(adj, "_build_estimator", lambda variant, overrides: object())
+        monkeypatch.setattr(adj, "_compute_estimator_config_sha256", lambda est, variant: _SYNTH_CAND_EST_CFG)
+
+        def _fake_worker(task: dict[str, Any]) -> dict[str, Any]:
+            rec = json.loads(json.dumps(sample_rec))
+            rec["commit_sha"] = task["commit_sha"]
+            rec["oci_tree_sha1"] = task["oci_tree_sha1"]
+            rec["manifest_sha256"] = task["manifest_sha256"]
+            _stamp_synth_checkpoint_sha(rec)
+            Path(task["ckpt_path"]).write_text(json.dumps(rec), encoding="utf-8")
+            if dirty_mid_run:
+                (repo_dir / "tracked.txt").write_text("mid-run edit\n", encoding="utf-8")
+            return {
+                "job_key": first_jk,
+                "status": "ok",
+                "state": rec["validation"]["state"],
+                "resumed": False,
+                "runtime_sec": 0.01,
+            }
+
+        monkeypatch.setattr(adj, "_worker_run_job", _fake_worker)
+        monkeypatch.setattr(
+            adj,
+            "compute_dev_scorecard",
+            lambda *a, **kw: {"candidate": {"commit_sha": head, "variant": "round10_unified"}},
+        )
+        monkeypatch.setattr(adj, "_write_scorecard_artifacts", lambda out_d, sc: None)
+        rc = adj.main(
+            [
+                "--variant",
+                "round10_unified",
+                "--output-dir",
+                str(out_dir),
+                "--workers",
+                "1",
+                "--no-numeric-ablations",
+                "--laws",
+                first_lw.law_id,
+                "--draws",
+                str(first_draw),
+            ]
+        )
+        assert rc == 0
+        return json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+
+    # (2a) Clean repo + out_dir outside repo -> git_dirty is exact False
+    repo_clean = tmp_path / "repo_clean"
+    head_clean = _init_temp_git_repo(repo_clean)
+    rm_clean = _run_mini_sweep(repo_clean, tmp_path / "out_clean_external")
+    assert rm_clean["git_dirty"] is False
+    assert rm_clean["git_dirty_start"] is False
+    assert rm_clean["git_dirty_end"] is False
+    assert rm_clean["git_head_start"] == head_clean
+    assert rm_clean["git_head_end"] == head_clean
+    assert rm_clean["git_head_matches_commit_sha"] is True
+    assert rm_clean["git_modified_count"] == 0
+    assert rm_clean["git_diff_sha256_start"] == "clean"
+    assert rm_clean["git_diff_sha256_end"] == "clean"
+    assert rm_clean["untracked_files_count_start"] == 0
+    assert rm_clean["untracked_files_sha256_start"] == "none"
+    assert isinstance(rm_clean["started_utc"], str) and isinstance(rm_clean["finished_utc"], str)
+
+    # (2b) Clean repo + out_dir INSIDE repo -> git_dirty is still exact False (runner's own outputs excluded post-run)
+    repo_in = tmp_path / "repo_in_out"
+    _init_temp_git_repo(repo_in)
+    rm_in = _run_mini_sweep(repo_in, repo_in / "dev_sweep_out")
+    assert rm_in["git_dirty"] is False
+    assert rm_in["git_dirty_start"] is False
+    assert rm_in["git_dirty_end"] is False
+
+    # (2c) Dirty repo at launch -> git_dirty is exact True
+    repo_dirty = tmp_path / "repo_dirty"
+    _init_temp_git_repo(repo_dirty)
+    (repo_dirty / "tracked.txt").write_text("dirty before start\n", encoding="utf-8")
+    rm_dirty = _run_mini_sweep(repo_dirty, tmp_path / "out_dirty_external")
+    assert rm_dirty["git_dirty"] is True
+    assert rm_dirty["git_dirty_start"] is True
+    assert rm_dirty["git_dirty_end"] is True
+    assert rm_dirty["git_modified_count"] >= 1
+    assert adj._HEX64_STRICT_RE.match(rm_dirty["git_diff_sha256_start"])
+
+    # (2d) Clean at start, edited mid-run -> git_dirty is True (start=False, end=True)
+    repo_mid = tmp_path / "repo_mid_dirty"
+    _init_temp_git_repo(repo_mid)
+    rm_mid = _run_mini_sweep(repo_mid, tmp_path / "out_mid_external", dirty_mid_run=True)
+    assert rm_mid["git_dirty"] is True
+    assert rm_mid["git_dirty_start"] is False
+    assert rm_mid["git_dirty_end"] is True
+    assert rm_mid["git_diff_sha256_start"] == "clean"
+    assert adj._HEX64_STRICT_RE.match(rm_mid["git_diff_sha256_end"])
+
+    # (3) `_verify_jobs_sha256_manifest` enforces strict bool & consistency when `git_dirty` is present,
+    # while remaining backward-compatible when omitted (legacy M1 baseline directories).
+    chk_dir = tmp_path / "chk_run_meta"
+    (chk_dir / "jobs").mkdir(parents=True)
+    jp = chk_dir / "jobs" / f"{first_jk}.json"
+    raw_b = json.dumps(sample_rec).encode("utf-8")
+    jp.write_bytes(raw_b)
+    jman = adj._write_jobs_sha256_manifest(chk_dir)
+    assert jman is not None
+    agg = jman["aggregate_sha256"]
+    fhashes = {first_jk: hashlib.sha256(raw_b).hexdigest()}
+    recs = {first_jk: sample_rec}
+
+    # Legacy M1 run_meta without git_dirty passes
+    (chk_dir / "run_meta.json").write_text(json.dumps({"jobs_manifest_sha256": agg, "n_errors": 0}), encoding="utf-8")
+    assert adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True) == agg
+
+    # Clean post-fix run_meta passes
+    (chk_dir / "run_meta.json").write_text(
+        json.dumps(
+            {
+                "jobs_manifest_sha256": agg,
+                "n_errors": 0,
+                "git_dirty": False,
+                "git_dirty_start": False,
+                "git_dirty_end": False,
+                "git_head_start": head_clean,
+                "git_head_end": head_clean,
+                "git_modified_count": 0,
+                "git_diff_sha256_start": "clean",
+                "git_diff_sha256_end": "clean",
+                "untracked_files_count_start": 0,
+                "untracked_files_sha256_start": "none",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True) == agg
+
+    # Non-boolean git_dirty rejected
+    for bad_val in ("false", 0, None, "True"):
+        (chk_dir / "run_meta.json").write_text(
+            json.dumps({"jobs_manifest_sha256": agg, "git_dirty": bad_val}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="must be a JSON boolean"):
+            adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True)
+
+    # Self-contradictory git_dirty=False payloads rejected
+    for bad_payload in (
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_dirty_start": True},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_dirty_end": True},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_head_start": "a" * 40, "git_head_end": "b" * 40},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_diff_sha256_end": "c" * 64},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "git_modified_count": 1},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "untracked_files_count_start": 1},
+        {"jobs_manifest_sha256": agg, "git_dirty": False, "untracked_files_sha256_start": "d" * 64},
+    ):
+        (chk_dir / "run_meta.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="Inconsistent run_meta.json"):
+            adj._verify_jobs_sha256_manifest(chk_dir, recs, fhashes, require_manifest=True)
+
+
+
 
