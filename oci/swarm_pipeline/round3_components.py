@@ -5094,7 +5094,6 @@ def _build_multipool_cross_modal_riesz_blocks(
             include_rbf=True,
             include_sparse=True,
             return_parents=False,
-            k_cf_override=2,
         )
         if Z_bt.shape[1] > 0:
             Zbil_t, Zbil_e = Z_bt, Z_be_list[0]
@@ -5367,7 +5366,7 @@ def fit_calibrated_riesz_sl_arm(
                 raise ValueError("Incorrect calibration training complement")
             if sub_calibration[int(m)].folds.shape != idx.shape:
                 raise ValueError("Incorrect calibration subfold count")
-    lam_lin_grid = (0.05, 0.25, 1.0)
+    lam_lin_grid = (0.01, 0.05, 0.25, 1.0) if use_r10_xmodal_bilin else (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
     cross_cfgs: tuple[tuple[str, float], ...] = (
         ("direct_full", 0.05),
@@ -5394,17 +5393,14 @@ def fit_calibrated_riesz_sl_arm(
         ("rkhs_broad", 0.50),
         ("rkhs_broad", 2.00),
     )
-    if use_r10_xmodal_bilin:
-        cross_cfgs = cross_cfgs + (
-            ("mod_bilin_anc", 0.005),
-            ("mod_bilin_anc", 0.02),
-            ("mod_bilin_anc", 0.08),
-            ("mod_bilin_anc", 0.25),
-        )
+    mb_lams: tuple[float, ...] = (0.002, 0.01, 0.05, 0.20) if use_r10_xmodal_bilin else ()
 
     def _extract_mod_bilin_bal(
         x_tr_b: np.ndarray,
         x_ev_b: np.ndarray,
+        z_lin_tr_b: np.ndarray,
+        z_lin_ev_b: np.ndarray,
+        t_b: np.ndarray,
         p_slices: Sequence[tuple[str, int, int]] | None,
         z_foc_tr_b: np.ndarray,
         z_foc_ev_b: np.ndarray,
@@ -5431,12 +5427,16 @@ def fit_calibrated_riesz_sl_arm(
                     sd_mk = np.maximum(np.std(Mt_k - mu_m, axis=0, keepdims=True), 1e-8)
                     Zmt = np.clip((Mt_k - mu_m) / sd_mk, -6.0, 6.0)
                     Zme = np.clip((Me_k - mu_m) / sd_mk, -6.0, 6.0)
+                    sc_m = marg_scores_fn(Zmt, t_b)
                     keys_m = (
                         canonical_keys_fn(Zmt)
                         if canonical_keys_fn is not None
                         else _fallback_canonical_col_keys(Zmt)
                     )
-                    ord_m = sorted(range(int(Zmt.shape[1])), key=lambda jj: keys_m[jj])[:24]
+                    ord_m = sorted(
+                        range(int(Zmt.shape[1])),
+                        key=lambda jj: (-round(float(sc_m[jj]) if math.isfinite(float(sc_m[jj])) else 0.0, 7), keys_m[jj]),
+                    )[:12]
                     parts_tr_mb.append(np.ascontiguousarray(Zmt[:, ord_m], dtype=np.float64))
                     parts_ev_mb.append(np.ascontiguousarray(Zme[:, ord_m], dtype=np.float64))
         n_bil_b = int(diag_b.get("n_bil", 0))
@@ -5451,6 +5451,10 @@ def fit_calibrated_riesz_sl_arm(
                 np.zeros((int(x_tr_b.shape[0]), 0), dtype=np.float64),
                 np.zeros((int(x_ev_b.shape[0]), 0), dtype=np.float64),
             )
+        if z_lin_tr_b.shape[1] > 0:
+            k_zl = min(16, int(z_lin_tr_b.shape[1]))
+            parts_tr_mb.insert(0, np.ascontiguousarray(z_lin_tr_b[:, :k_zl], dtype=np.float64))
+            parts_ev_mb.insert(0, np.ascontiguousarray(z_lin_ev_b[:, :k_zl], dtype=np.float64))
         return np.hstack(parts_tr_mb), np.hstack(parts_ev_mb)
 
     def _fit_and_predict_split(
@@ -5517,6 +5521,8 @@ def fit_calibrated_riesz_sl_arm(
         direct_min_ns = 60 if use_r10_xmodal_bilin else 120
         in_cross_s = [np.full(ns, np.nan, dtype=np.float64) for _ in cross_cfgs] if run_cross else []
         cross_active_any = [False for _ in cross_cfgs] if run_cross else []
+        in_mb_s = [np.full(ns, np.nan, dtype=np.float64) for _ in mb_lams] if (run_cross and mb_lams) else []
+        mb_active_any = [False for _ in mb_lams] if (run_cross and mb_lams) else []
 
         for sm in u_s:
             s_itr = np.where(f_s != sm)[0]
@@ -5651,11 +5657,31 @@ def fit_calibrated_riesz_sl_arm(
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = empty_t, empty_v, 0, empty_t, empty_v, 0
 
                 Z_mb_t, Z_mb_v = (
-                    _extract_mod_bilin_bal(x_fit, x_eval, sub_pools, Z_foc_t, Z_foc_v, cross_diag_sub)
-                    if use_r10_xmodal_bilin
+                    _extract_mod_bilin_bal(
+                        x_fit, x_eval, Zl_t, Zl_v, t_s[s_itr], sub_pools, Z_foc_t, Z_foc_v, cross_diag_sub
+                    )
+                    if (use_r10_xmodal_bilin and mb_lams)
                     else (empty_t, empty_v)
                 )
-                if n_foc > 0 or n_brd > 0 or Z_mb_t.shape[1] > 0:
+                if mb_lams:
+                    if Z_mb_t.shape[1] > 0:
+                        for mi_b, lam_mb in enumerate(mb_lams):
+                            mb_active_any[mi_b] = True
+                            in_mb_s[mi_b][s_iva] = _fit_tan_anchored_bal(
+                                Z_mb_t,
+                                Z_mb_v,
+                                eta0_s_itr,
+                                eta0_s_iva,
+                                t_s[s_itr],
+                                lam=lam_mb,
+                                eta_clip=eta_fit,
+                                alpha_max=max_fit,
+                                tight_tol=True,
+                            )
+                    else:
+                        for mi_b in range(len(mb_lams)):
+                            in_mb_s[mi_b][s_iva] = anc_fit_iva
+                if n_foc > 0 or n_brd > 0:
                     Zrb_t = np.hstack([Zn_t, Zbc_t]) if (n_brd > 0 and Zn_t.shape[1] > 0) else Zbc_t
                     Zrb_v = np.hstack([Zn_v, Zbc_v]) if (n_brd > 0 and Zn_v.shape[1] > 0) else Zbc_v
                     pb_itr_c = float(np.clip(np.mean(t_s[s_itr]), 0.05, 0.95))
@@ -5664,20 +5690,7 @@ def fit_calibrated_riesz_sl_arm(
                     n_foc23_sub = int(cross_diag_sub.get("n_foc23", n_foc))
                     p_light_cap = max(12, ns // 15)
                     for ci, (kind_c, lam_c) in enumerate(cross_cfgs):
-                        if kind_c == "mod_bilin_anc" and Z_mb_t.shape[1] > 0:
-                            cross_active_any[ci] = True
-                            in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
-                                Z_mb_t,
-                                Z_mb_v,
-                                eta0_s_itr,
-                                eta0_s_iva,
-                                t_s[s_itr],
-                                lam=lam_c,
-                                eta_clip=eta_fit,
-                                alpha_max=max_fit,
-                                tight_tol=True,
-                            )
-                        elif kind_c == "direct_full" and ns >= direct_min_ns and n_foc > 0 and Z_foc_t.shape[1] > 0:
+                        if kind_c == "direct_full" and ns >= direct_min_ns and n_foc > 0 and Z_foc_t.shape[1] > 0:
                             cross_active_any[ci] = True
                             in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
                                 Z_foc_t,
@@ -5766,6 +5779,8 @@ def fit_calibrated_riesz_sl_arm(
         best_ri_s = int(np.argmin([_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_rkhs_s]))
         use_cross = False
         best_ci_s = 0
+        use_mb = False
+        best_mi_s = 0
         if run_cross:
             anc_loss_s = _tan_cal_loss_value(anc_s, t_s, eta_loss)
             cross_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_cross_s]
@@ -5773,13 +5788,23 @@ def fit_calibrated_riesz_sl_arm(
             use_cross = bool(
                 cross_active_any[best_ci_s] and round(float(cross_losses_s[best_ci_s] - anc_loss_s), 7) < -1e-5
             )
+            if mb_lams:
+                mb_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_mb_s]
+                best_mi_s = min(range(len(mb_lams)), key=lambda mi: (round(float(mb_losses_s[mi]), 7), mi))
+                use_mb = bool(
+                    mb_active_any[best_mi_s] and round(float(mb_losses_s[best_mi_s] - anc_loss_s), 7) < -1e-5
+                )
 
+        cols_in: list[np.ndarray] = [anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]]
+        idx_cross_col = -1
+        idx_mb_col = -1
         if use_cross:
-            in_mat_s = np.column_stack(
-                [anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s], in_cross_s[best_ci_s]]
-            )
-        else:
-            in_mat_s = np.column_stack([anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]])
+            idx_cross_col = len(cols_in)
+            cols_in.append(in_cross_s[best_ci_s])
+        if use_mb:
+            idx_mb_col = len(cols_in)
+            cols_in.append(in_mb_s[best_mi_s])
+        in_mat_s = np.column_stack(cols_in)
         in_mat_s = np.where(np.isfinite(in_mat_s), in_mat_s, anc_s[:, None])
         w_s = solve_tan_cal_simplex(
             in_mat_s,
@@ -5803,8 +5828,6 @@ def fit_calibrated_riesz_sl_arm(
             if ess_sl_s < 0.35 * ess_anc_s:
                 w_s = np.zeros(len(w_s), dtype=np.float64)
                 w_s[0] = 1.0
-        if include_cross_modal_interactions and not use_cross:
-            w_s = np.append(w_s, 0.0)
 
         ev_temp_s = _fit_tan_temp_anti_shrink(
             eta0_s, eta0_ev, t_s, lam=0.05, eta_clip=eta_clip, alpha_max=a_max
@@ -5829,99 +5852,85 @@ def fit_calibrated_riesz_sl_arm(
         ev_rkhs_s = _fit_tan_anchored_bal(
             Zn_tf, Zn_vf, eta0_s, eta0_ev, t_s, lam=lam_rkhs_grid[best_ri_s], eta_clip=eta_clip, alpha_max=a_max
         )
-        if include_cross_modal_interactions:
+        ev_cols: list[np.ndarray] = [anc_ev, ev_temp_s, ev_lin_s, ev_rkhs_s]
+        if include_cross_modal_interactions and (use_cross or use_mb):
             ev_cross_s = anc_ev
-            if use_cross:
-                kind_c, lam_c = cross_cfgs[best_ci_s]
-                n_f_extra = len(s_extra_tr) if (use_r10_xmodal_bilin and s_extra_tr) else 0
-                use_multi_f = s_pool_slices is not None and (
-                    (len({str(p_nm) for p_nm, s0, s1 in s_pool_slices if int(s1) > int(s0)}) + n_f_extra) >= 2
-                    or (st_tf is not None and st_tf.shape[1] > 0 and len(s_pool_slices) >= 1)
-                )
-                # Strictly (X, A)-only LOO ridge propensity for direct cross-modal screening (P1-01B)
-                e_xa_sc = _strict_xa_loo_propensity(
+            ev_mb_s = anc_ev
+            n_f_extra = len(s_extra_tr) if (use_r10_xmodal_bilin and s_extra_tr) else 0
+            use_multi_f = s_pool_slices is not None and (
+                (len({str(p_nm) for p_nm, s0, s1 in s_pool_slices if int(s1) > int(s0)}) + n_f_extra) >= 2
+                or (st_tf is not None and st_tf.shape[1] > 0 and len(s_pool_slices) >= 1)
+            )
+            # Strictly (X, A)-only LOO ridge propensity for direct cross-modal screening (P1-01B)
+            e_xa_sc = _strict_xa_loo_propensity(
+                X_s,
+                s_pool_slices,
+                st_tf,
+                t_s,
+                eta_clip=eta_loss,
+                include_cross_modal_gram=use_r10_xmodal_bilin,
+                extra_pools=s_extra_tr if use_r10_xmodal_bilin else None,
+            )
+            e_phys_xa_sc = (
+                _strict_xa_loo_propensity(
                     X_s,
                     s_pool_slices,
                     st_tf,
-                    t_s,
+                    t_phys_s,
                     eta_clip=eta_loss,
                     include_cross_modal_gram=use_r10_xmodal_bilin,
                     extra_pools=s_extra_tr if use_r10_xmodal_bilin else None,
                 )
-                e_phys_xa_sc = (
-                    _strict_xa_loo_propensity(
-                        X_s,
-                        s_pool_slices,
-                        st_tf,
-                        t_phys_s,
-                        eta_clip=eta_loss,
-                        include_cross_modal_gram=use_r10_xmodal_bilin,
-                        extra_pools=s_extra_tr if use_r10_xmodal_bilin else None,
-                    )
-                    if t_phys_s is not None
-                    else None
+                if t_phys_s is not None
+                else None
+            )
+            cross_diag_f: dict[str, int] = {}
+            if use_multi_f and s_pool_slices is not None:
+                Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_multipool_cross_modal_riesz_blocks(
+                    X_s,
+                    X_ev,
+                    s_pool_slices,
+                    st_tf,
+                    st_vf,
+                    t_s,
+                    e_tr=e_xa_sc,
+                    t_phys_tr=t_phys_s,
+                    e_phys_tr=e_phys_xa_sc,
+                    marg_scores_fn=marg_scores_fn,
+                    canonical_keys_fn=canonical_keys_fn,
+                    diag_out=cross_diag_f,
+                    use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+                    extra_pools_tr=s_extra_tr if use_r10_xmodal_bilin else None,
+                    extra_pools_ev=s_extra_ev if use_r10_xmodal_bilin else None,
                 )
-                cross_diag_f: dict[str, int] = {}
-                if use_multi_f and s_pool_slices is not None:
-                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_multipool_cross_modal_riesz_blocks(
-                        X_s,
-                        X_ev,
-                        s_pool_slices,
-                        st_tf,
-                        st_vf,
-                        t_s,
-                        e_tr=e_xa_sc,
-                        t_phys_tr=t_phys_s,
-                        e_phys_tr=e_phys_xa_sc,
-                        marg_scores_fn=marg_scores_fn,
-                        canonical_keys_fn=canonical_keys_fn,
-                        diag_out=cross_diag_f,
-                        use_r10_xmodal_bilin=use_r10_xmodal_bilin,
-                        extra_pools_tr=s_extra_tr if use_r10_xmodal_bilin else None,
-                        extra_pools_ev=s_extra_ev if use_r10_xmodal_bilin else None,
-                    )
-                elif st_tf is not None and st_vf is not None and st_tf.shape[1] > 0:
-                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_cross_modal_riesz_blocks(
-                        X_s,
-                        X_ev,
-                        st_tf,
-                        st_vf,
-                        t_s,
-                        e_tr=e_xa_sc,
-                        t_phys_tr=t_phys_s,
-                        e_phys_tr=e_phys_xa_sc,
-                        marg_scores_fn=marg_scores_fn,
-                        canonical_keys_fn=canonical_keys_fn,
-                    )
-                    cross_diag_f["n_foc23"] = int(n_foc_f)
-                else:
-                    Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = (
-                        np.zeros((ns, 0), dtype=np.float64),
-                        np.zeros((len(X_ev), 0), dtype=np.float64),
-                        0,
-                        np.zeros((ns, 0), dtype=np.float64),
-                        np.zeros((len(X_ev), 0), dtype=np.float64),
-                        0,
-                    )
-                n_foc23_f = int(cross_diag_f.get("n_foc23", n_foc_f))
-                p_light_cap_f = max(12, ns // 15)
-                if kind_c == "mod_bilin_anc" and use_r10_xmodal_bilin:
-                    Z_mb_tf, Z_mb_vf = _extract_mod_bilin_bal(
-                        X_s, X_ev, s_pool_slices, Z_foc_tf, Z_foc_vf, cross_diag_f
-                    )
-                    if Z_mb_tf.shape[1] > 0:
-                        ev_cross_s = _fit_tan_anchored_bal(
-                            Z_mb_tf,
-                            Z_mb_vf,
-                            eta0_s,
-                            eta0_ev,
-                            t_s,
-                            lam=lam_c,
-                            eta_clip=eta_clip,
-                            alpha_max=a_max,
-                            tight_tol=True,
-                        )
-                elif kind_c == "direct_full" and ns >= direct_min_ns and n_foc_f > 0 and Z_foc_tf.shape[1] > 0:
+            elif st_tf is not None and st_vf is not None and st_tf.shape[1] > 0:
+                Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = _build_cross_modal_riesz_blocks(
+                    X_s,
+                    X_ev,
+                    st_tf,
+                    st_vf,
+                    t_s,
+                    e_tr=e_xa_sc,
+                    t_phys_tr=t_phys_s,
+                    e_phys_tr=e_phys_xa_sc,
+                    marg_scores_fn=marg_scores_fn,
+                    canonical_keys_fn=canonical_keys_fn,
+                )
+                cross_diag_f["n_foc23"] = int(n_foc_f)
+            else:
+                Z_foc_tf, Z_foc_vf, n_foc_f, Zbc_tf, Zbc_vf, n_brd_f = (
+                    np.zeros((ns, 0), dtype=np.float64),
+                    np.zeros((len(X_ev), 0), dtype=np.float64),
+                    0,
+                    np.zeros((ns, 0), dtype=np.float64),
+                    np.zeros((len(X_ev), 0), dtype=np.float64),
+                    0,
+                )
+            n_foc23_f = int(cross_diag_f.get("n_foc23", n_foc_f))
+            p_light_cap_f = max(12, ns // 15)
+            if use_cross:
+                kind_c, lam_c = cross_cfgs[best_ci_s]
+                if kind_c == "direct_full" and ns >= direct_min_ns and n_foc_f > 0 and Z_foc_tf.shape[1] > 0:
                     pb_f_c = float(np.clip(np.mean(t_s), 0.05, 0.95))
                     eta_cf_tr = np.full(ns, float(logit(pb_f_c)), dtype=np.float64)
                     eta_cf_ev = np.full(len(X_ev), float(logit(pb_f_c)), dtype=np.float64)
@@ -5991,12 +6000,35 @@ def fit_calibrated_riesz_sl_arm(
                     ev_cross_s = _fit_tan_anchored_bal(
                         Zt_u, Zv_u, eta0_s, eta0_ev, t_s, lam=lam_c, eta_clip=eta_clip, alpha_max=a_max
                     )
-            ev_mat_s = np.column_stack([anc_ev, ev_temp_s, ev_lin_s, ev_rkhs_s, ev_cross_s])
-        else:
-            ev_mat_s = np.column_stack([anc_ev, ev_temp_s, ev_lin_s, ev_rkhs_s])
+                ev_cols.append(ev_cross_s)
+            if use_mb:
+                Z_mb_tf, Z_mb_vf = _extract_mod_bilin_bal(
+                    X_s, X_ev, Zl_tf, Zl_vf, t_s, s_pool_slices, Z_foc_tf, Z_foc_vf, cross_diag_f
+                )
+                if Z_mb_tf.shape[1] > 0:
+                    ev_mb_s = _fit_tan_anchored_bal(
+                        Z_mb_tf,
+                        Z_mb_vf,
+                        eta0_s,
+                        eta0_ev,
+                        t_s,
+                        lam=mb_lams[best_mi_s],
+                        eta_clip=eta_clip,
+                        alpha_max=a_max,
+                        tight_tol=True,
+                    )
+                ev_cols.append(ev_mb_s)
+        ev_mat_s = np.column_stack(ev_cols)
         ev_mat_s = np.where(np.isfinite(ev_mat_s), ev_mat_s, anc_ev[:, None])
         alpha_ev = np.clip(ev_mat_s @ w_s, a_lo, a_max)
-        return np.where(np.isfinite(alpha_ev), alpha_ev, anc_ev), w_s
+        w_ret = np.zeros(n_cands, dtype=np.float64)
+        w_ret[:4] = w_s[:4]
+        if include_cross_modal_interactions:
+            w_cross_tot = (float(w_s[idx_cross_col]) if idx_cross_col >= 0 else 0.0) + (
+                float(w_s[idx_mb_col]) if idx_mb_col >= 0 else 0.0
+            )
+            w_ret[4] = w_cross_tot
+        return np.where(np.isfinite(alpha_ev), alpha_ev, anc_ev), w_ret
 
     # 1. Outer validation weights alpha_va (fit on full tr -> predict va)
     alpha_va, w_sl = _fit_and_predict_split(

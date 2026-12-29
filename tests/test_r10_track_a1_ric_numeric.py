@@ -1039,3 +1039,29 @@ def test_r10_sweep3_audit_closures_and_rmst_gam_lowdof_riesz_mod(tmp_path: Path)
     with pytest.raises(ValueError, match="Directory member whitelist mismatch"):
         load_fitted_state(save_dir)
 
+    # 5. AUD10-M2-P1-05: verify OAL propensity blend has zero Z_extra_tr inner-CV leakage in unified_v3
+    #    and exact 0.0 inner-fold A_tr[iva] isolation on fit_fold_local_oal_propensity_blend.
+    from oci.swarm_pipeline.feasibility import _fit_arm_sym_oal_weights, fit_fold_local_oal_propensity_blend
+
+    u3_src = (Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline" / "unified_v3.py").read_text(encoding="utf-8")
+    assert "Z_extra_tr=prop_xb_ref" not in u3_src
+    rng_oal = np.random.default_rng(1405)
+    n_oal = 240
+    X_oal = rng_oal.normal(size=(n_oal, 12))
+    A_oal = (rng_oal.uniform(size=n_oal) < expit(1.4 * X_oal[:, 0] - 0.9 * X_oal[:, 1])).astype(np.int64)
+    Y_oal = 0.6 * X_oal[:, 1] + rng_oal.normal(scale=0.5, size=n_oal)
+    f_oal = np.arange(n_oal, dtype=np.int64) % 4
+    w_base, _ = _fit_arm_sym_oal_weights(X_oal[f_oal != 0], A_oal[f_oal != 0], Y_oal[f_oal != 0])
+    A_pert = A_oal.copy()
+    A_pert[f_oal == 0] = 1 - A_pert[f_oal == 0]
+    w_pert, _ = _fit_arm_sym_oal_weights(X_oal[f_oal != 0], A_pert[f_oal != 0], Y_oal[f_oal != 0])
+    assert float(np.max(np.abs(w_base - w_pert))) == 0.0
+    e_oal_a = np.clip(expit(1.2 * X_oal[:, 0]), 0.05, 0.95)
+    e_va_out, _, _, _ = fit_fold_local_oal_propensity_blend(
+        X_tr=X_oal, X_va=X_oal[:20], a_tr_int=A_oal, y_tr=Y_oal,
+        e_in=e_oal_a, e_va=e_oal_a[:20], alpha0_in=1.0 / (1.0 - e_oal_a), alpha1_in=1.0 / e_oal_a,
+        alpha0_va=1.0 / (1.0 - e_oal_a[:20]), alpha1_va=1.0 / e_oal_a[:20],
+        mu0_in=np.zeros(n_oal), mu1_in=np.zeros(n_oal), in_folds=f_oal, eta_clip=0.05,
+    )
+    assert np.all(np.isfinite(e_va_out))
+

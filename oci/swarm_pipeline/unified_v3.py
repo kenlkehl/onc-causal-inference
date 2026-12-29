@@ -8422,6 +8422,7 @@ class _ExactTimeRMSTArmModel:
         *,
         is_censor: bool = False,
         sent_a: SentenceSetSplit | None = None,
+        cv_folds: np.ndarray | None = None,
     ) -> tuple[ExactJointBlockRidgeModel, ExactJointBlockRidgeModel, _CanonicalFeatureAdapter]:
         ys = np.minimum(t_norm, 1.0)
         Xc = bf.compact_matrix()
@@ -8495,14 +8496,16 @@ class _ExactTimeRMSTArmModel:
                 bf, [], sent_tr=sent_a, sent_pool_spec_out=(ss_out_r if (sent_a is not None and sent_a.active) else None)
             )
             if len(pools_rmst) >= 2:
+                tvecs_r = [M_1, M_2] if ((not is_censor) and float(np.std(M_2)) > 1e-12) else [M_1]
+                k_cf_r = 2 if is_censor else (4 if bf.n_rows >= 240 else 2)
                 z_xb_r, _, _, _, d_xb_r = fit_crossfit_xmodal_bilinear_features(
-                    pools_rmst, [], [M_1],
+                    pools_rmst, [], tvecs_r,
                     max_sparse_scan=(96 if is_censor else 128),
                     max_out_features=6,
                     alpha_fwer=0.10,
                     include_rbf=(not is_censor),
                     return_parents=False,
-                    k_cf_override=2,
+                    k_cf_override=k_cf_r,
                 )
                 if z_xb_r.shape[1] > 0:
                     ad._r10_xmodal_model = d_xb_r.get("model")
@@ -8510,6 +8513,128 @@ class _ExactTimeRMSTArmModel:
                     n_xb_cols = int(z_xb_r.shape[1])
 
         n_gam_cols = 0
+        if (
+            self.use_r10_xmodal_bilin
+            and self.use_r9_nonlinear_screen
+            and (not is_censor)
+            and (not self.fast_subfold)
+            and bf.n_rows >= 48
+            and Xc.shape[1] > 0
+            and float(np.std(M_1)) > 1e-12
+        ):
+            if cv_folds is not None and len(cv_folds) == bf.n_rows and len(np.unique(cv_folds)) >= 2:
+                u_gf = np.unique(cv_folds)
+                g_f = np.searchsorted(u_gf, cv_folds) % 2
+            else:
+                g_f = np.arange(bf.n_rows, dtype=np.int64) % 2
+            g_cands: list[tuple[str, int, int]] = [("__all_bal__", 0, int(Xc.shape[1]))]
+            for b_nm, s0_b, s1_b in bf.compact_block_slices():
+                if (int(s1_b) - int(s0_b)) >= (1 if b_nm == "r10_prop_xmodal" else 2):
+                    g_cands.append((str(b_nm), int(s0_b), int(s1_b)))
+            if len(g_cands) == 2 and g_cands[1][0] != "r10_prop_xmodal":
+                g_cands = [g_cands[0]]
+            oof_m1: dict[str, np.ndarray] = {c[0]: np.full(bf.n_rows, np.nan, dtype=np.float64) for c in g_cands}
+            cand_ok_g: dict[str, bool] = {c[0]: True for c in g_cands}
+            for h_g in (0, 1):
+                ht = np.where(g_f != h_g)[0]
+                hv = np.where(g_f == h_g)[0]
+                if ht.size < 20 or hv.size < 4:
+                    for k_c in cand_ok_g:
+                        cand_ok_g[k_c] = False
+                    break
+                Xc_ht = Xc[ht]
+                Xc_hv = Xc[hv]
+                m1_ht = M_1[ht]
+                m1_bar = float(np.mean(m1_ht))
+                sc_h = np.maximum(
+                    _marginal_relevance_scores(Xc_ht, m1_ht),
+                    np.maximum(
+                        _harmonic_1d_marginal_scores(Xc_ht, m1_ht),
+                        _quantile_bin_1d_marginal_scores(Xc_ht, m1_ht),
+                    ),
+                )
+                bf_ht = bf.slice_rows(ht)
+                for c_nm, s0_c, s1_c in g_cands:
+                    if not cand_ok_g[c_nm]:
+                        continue
+                    if c_nm == "__all_bal__":
+                        if Xc_ht.shape[1] > 16:
+                            sel_h = _modality_balanced_screen_cols(bf_ht, Xc_ht, sc_h, mult=1.5, min_k=4, max_k=16)
+                            sc_u = np.full(Xc_ht.shape[1], -1.0, dtype=np.float64)
+                            sc_u[sel_h] = np.maximum(sc_h[sel_h], 0.0) + 1e3
+                            mc_h = len(sel_h)
+                        else:
+                            sc_u = sc_h
+                            mc_h = int(Xc_ht.shape[1])
+                    else:
+                        if c_nm != "r10_prop_xmodal" and float(np.max(sc_h[s0_c:s1_c])) < 3.0:
+                            oof_m1[c_nm][hv] = m1_bar
+                            continue
+                        sc_u = np.full(Xc_ht.shape[1], -1.0, dtype=np.float64)
+                        sc_u[s0_c:s1_c] = np.maximum(sc_h[s0_c:s1_c], 0.0) + 1e3
+                        mc_h = min(16, s1_c - s0_c)
+                    _, p_hv, _ = _fit_additive_multiscale_1d_rkhs_model(
+                        Xc_ht,
+                        Xc_hv,
+                        None,
+                        m1_ht,
+                        None,
+                        is_binary=False,
+                        rel_scores=sc_u,
+                        allow_null=False,
+                        max_cols=max(1, mc_h),
+                    )
+                    if np.all(np.isfinite(p_hv)):
+                        oof_m1[c_nm][hv] = p_hv
+                    else:
+                        cand_ok_g[c_nm] = False
+            best_z_g = 2.50
+            best_cand_g: tuple[str, int, int] | None = None
+            best_oof_g: np.ndarray | None = None
+            for c_nm, s0_c, s1_c in g_cands:
+                if not cand_ok_g[c_nm]:
+                    continue
+                pg = oof_m1[c_nm]
+                if not np.all(np.isfinite(pg)) or float(np.std(pg)) <= 1e-8:
+                    continue
+                cg = float(np.corrcoef(pg, M_1)[0, 1])
+                zg = math.sqrt(float(bf.n_rows)) * cg if math.isfinite(cg) else 0.0
+                if round(zg, 7) > round(best_z_g, 7):
+                    best_z_g = zg
+                    best_cand_g = (c_nm, s0_c, s1_c)
+                    best_oof_g = pg
+            if best_cand_g is not None and best_oof_g is not None:
+                c_nm_g, s0_g, s1_g = best_cand_g
+                if c_nm_g == "__all_bal__":
+                    if Xc.shape[1] > 16:
+                        sel_fg = _modality_balanced_screen_cols(bf, Xc, sc_m, mult=1.5, min_k=4, max_k=16)
+                        sc_fg = np.full(Xc.shape[1], -1.0, dtype=np.float64)
+                        sc_fg[sel_fg] = np.maximum(sc_m[sel_fg], 0.0) + 1e3
+                        mc_fg = len(sel_fg)
+                    else:
+                        sc_fg = sc_m
+                        mc_fg = int(Xc.shape[1])
+                else:
+                    sc_fg = np.full(Xc.shape[1], -1.0, dtype=np.float64)
+                    sc_fg[s0_g:s1_g] = np.maximum(sc_m[s0_g:s1_g], 0.0) + 1e3
+                    mc_fg = min(16, s1_g - s0_g)
+                g1_out: dict[str, Any] = {}
+                _fit_additive_multiscale_1d_rkhs_model(
+                    Xc,
+                    Xc[:0],
+                    None,
+                    M_1,
+                    None,
+                    is_binary=False,
+                    rel_scores=sc_fg,
+                    allow_null=False,
+                    max_cols=max(1, mc_fg),
+                    model_out=g1_out,
+                )
+                g1_mod = g1_out.get("model")
+                if g1_mod is not None and getattr(g1_mod, "kind", None) == "additive_1d_rkhs":
+                    ad._r10_gam_1 = (g1_mod, np.ascontiguousarray(best_oof_g, dtype=np.float64))
+                    n_gam_cols = 1
 
         if self.use_r10_xmodal_bilin:
             n_zc = int(ad.col_order.size)
@@ -9651,7 +9776,9 @@ class _ExactTimeRMSTArmModel:
                 bf_itr, bf_iva = bf_a.slice_rows(itr), bf_a.slice_rows(iva)
                 sent_itr = sent_a.slice_rows(itr) if (sent_a is not None and sent_a.active) else None
                 sent_iva = sent_a.slice_rows(iva) if (sent_a is not None and sent_a.active) else None
-                jb1_i, jb2_i, ad_i = self._fit_z(bf_itr, t_a[itr], ev_a[itr], is_censor=is_censor, sent_a=sent_itr)
+                jb1_i, jb2_i, ad_i = self._fit_z(
+                    bf_itr, t_a[itr], ev_a[itr], is_censor=is_censor, sent_a=sent_itr, cv_folds=loc_folds[itr]
+                )
                 Z_itr = self._apply_z(bf_itr, jb1_i, jb2_i, ad_i, is_train=True, sent_ev=sent_itr)
                 Z_iva = self._apply_z(bf_iva, jb1_i, jb2_i, ad_i, is_train=False, sent_ev=sent_iva)
                 t_va_i, e_va_i = t_a[iva], ev_a[iva]
@@ -10158,7 +10285,9 @@ class _ExactTimeRMSTArmModel:
         at_h = t_a >= 1.0 - 1e-12
         t_a = np.where(at_h, 1.0, t_a)
         ev_a = np.where(at_h, 0, np.asarray(ev_a, dtype=np.int8)).astype(np.int8)
-        self.jb_t, self.jb_ev, self.adapter = self._fit_z(bf_a, t_a, ev_a, is_censor=False, sent_a=sent_a)
+        self.jb_t, self.jb_ev, self.adapter = self._fit_z(
+            bf_a, t_a, ev_a, is_censor=False, sent_a=sent_a, cv_folds=loc_folds
+        )
         if self.v34_exact_rmst:
             self.ce_z_proj = self._fit_z(bf_a, t_a, ev_a, is_censor=True, sent_a=sent_a)
         else:
@@ -10312,7 +10441,7 @@ class _ExactTimeRMSTArmModel:
             denom = float(np.sum(w_ev * (diff * diff)))
             if denom <= 1e-12:
                 continue
-            w_opt = float(np.clip(np.sum(w_ev * (y_ev - ms_ev) * diff) / denom, 0.0, 1.0))
+            w_opt = float(np.clip(np.sum(w_ev * (y_ev - ms_ev) * diff) / denom, 0.0, 1.35))
             if w_opt < 0.05:
                 continue
             blend_ev = ms_ev + w_opt * diff
@@ -18670,8 +18799,6 @@ def _fit_outer_fold_universe(
             mu1_in=mu1_in,
             in_folds=in_folds,
             eta_clip=eta_clip_k,
-            Z_extra_tr=prop_xb_ref.get("Z_tr"),
-            Z_extra_va=prop_xb_ref.get("Z_va"),
         )
 
     # 4. Inner-OOF TMLE & Orthogonal Residuals strictly inside tr (ZERO va contact!)

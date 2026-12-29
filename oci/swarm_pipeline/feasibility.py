@@ -1413,7 +1413,7 @@ def fit_fold_local_oal_propensity_blend(
     # Short-circuit with exact 0.0 ULP no-op whenever existing weights already have healthy ESS.
     _, ess_r0_in, _ = _within_arm_ess_and_leverage(al0_in_c[m0_tr])
     _, ess_r1_in, _ = _within_arm_ess_and_leverage(al1_in_c[m1_tr])
-    if min(ess_r0_in, ess_r1_in) >= 0.80:
+    if min(ess_r0_in, ess_r1_in) >= 0.65:
         return e_va_arr, a0_va_out, a1_va_out, diag
 
     sd_y_tr = float(np.std(y_arr - float(np.mean(y_arr)), ddof=0))
@@ -1534,9 +1534,8 @@ def fit_fold_local_oal_propensity_blend(
     def _shift_bias_and_z(vec: np.ndarray) -> tuple[float, float]:
         m_v = float(np.mean(vec))
         v_v = float(np.var(vec, ddof=1)) / float(max(n_tr, 2))
-        # Soft-thresholded excess squared shift (zero below sqrt(2)-sigma null noise so pure-IV
-        # variance inflation does not penalize tau -> 1, while true confounding shifts pay full B^2).
-        b2_v = max(0.0, m_v * m_v - 2.0 * v_v)
+        # Unbiased excess squared-shift penalty so moderate confounding shifts do not slip through.
+        b2_v = max(0.0, m_v * m_v - 1.0 * v_v)
         if v_v <= 1e-18:
             z_v = 0.0 if abs(m_v) <= 1e-12 else 1e6
         else:
@@ -1598,7 +1597,7 @@ def fit_fold_local_oal_propensity_blend(
         z_dp, z_da = _dropped_propensity_resid_coupling_z(e_in_c, e_o_in, a_tr, r0_s, r1_s)
         max_z_drop_pool = max(max_z_drop_pool, z_dp)
         max_z_drop_arm = max(max_z_drop_arm, z_da)
-        if z_dp > 2.33 or z_da > 2.58:
+        if z_dp > 1.80 or z_da > 2.00:
             continue
         al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max)
         al1_o = np.clip(1.0 / e_o_in, 1.0, a_max)
@@ -1607,7 +1606,7 @@ def fit_fold_local_oal_propensity_blend(
             al1_t = (1.0 - tau) * al1_in_c + tau * al1_o
             j_t, v_t, z_ate_t, z_arm_t, b2_ate_t = _eval_j(al0_t, al1_t)
             # Nonparametric Hausman bias-shift guard: reject any candidate inducing significant shift
-            if z_ate_t > 1.96 or z_arm_t > 2.24:
+            if z_ate_t > 1.50 or z_arm_t > 1.80:
                 continue
             if j_t < best_j - 1e-12:
                 best_j = j_t
@@ -1618,8 +1617,8 @@ def fit_fold_local_oal_propensity_blend(
                 best_z_arm_max = float(z_arm_t)
                 best_b2_ate = float(b2_ate_t)
 
-    # Require meaningful variance AND MSE reduction before blending away from full (X,A) weights
-    if best_lam is None or best_tau <= 0.0 or best_j >= 0.90 * j_base or best_var >= 0.85 * var_base:
+    # Require substantial IV variance AND MSE reduction before blending away from full (X,A) weights
+    if best_lam is None or best_tau <= 0.0 or best_j >= 0.80 * j_base or best_var >= 0.70 * var_base:
         diag.update(
             {
                 "j_base": j_base,
