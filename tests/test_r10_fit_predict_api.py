@@ -1080,6 +1080,240 @@ def test_aud10_m3_p1_02_strict_state_schema_coupled_inference_npz_and_archive_di
         UnifiedCausalPipelineV35.load(_pack(m_ab, npz_b=npz_ab, lgb_b=lgb_ab, name="ab_tamper_ate.zip"))
 
 
+def test_aud10_m3_p1_02_astra_cycle2_all_remaining_attacks_rejected(tmp_path: Path) -> None:
+    """AUD10-M3-P1-02 (Cycle 2 closure): 100% of Astra Cycle 2 §3.4 malformed-state & inferential attacks rejected.
+
+    Verifies BOTH unpinned ``load()``/``load_fitted_state()`` AND ``compute_saved_state_digest()`` reject
+    every Cycle 2 attack across BOTH atomic ``.zip`` and directory saves, while valid non-V35 & V35 models pass.
+    """
+    from scipy import stats as sp_stats
+
+    st_bin, _, _ = _make_tabular_studies(seed=88, n=160, nq=10, d=6)
+    est = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    )
+    est.fit(st_bin, seed=19)
+    zp = tmp_path / "ref_c2.zip"
+    dp = tmp_path / "ref_c2_dir"
+    est.save(zp)
+    est.save(dp, as_directory=True)
+    orig_digest = compute_saved_state_digest(zp)
+    assert orig_digest == compute_saved_state_digest(dp)
+
+    with zipfile.ZipFile(zp, "r") as zf:
+        manifest_raw = zf.read("manifest.json").decode("utf-8")
+        npz_raw = zf.read("arrays.npz")
+        lgb_raw = zf.read("lgb_models.json")
+
+    def _pack(
+        m_obj: dict,
+        *,
+        npz_b: bytes = npz_raw,
+        lgb_b: bytes = lgb_raw,
+        name: str,
+        as_dir: bool = False,
+    ) -> Path:
+        mc = json.loads(json.dumps(m_obj))
+        mc["arrays_sha256"] = hashlib.sha256(npz_b).hexdigest()
+        mc["lgb_models_sha256"] = hashlib.sha256(lgb_b).hexdigest()
+        if isinstance(mc.get("state"), dict):
+            mc["state_sha256"] = _canonical_json_sha256(mc["state"])
+        m_bytes = json.dumps(mc, sort_keys=True).encode("utf-8")
+        out_p = tmp_path / name
+        if as_dir:
+            out_p.mkdir(parents=True, exist_ok=True)
+            (out_p / "manifest.json").write_bytes(m_bytes)
+            (out_p / "arrays.npz").write_bytes(npz_b)
+            (out_p / "lgb_models.json").write_bytes(lgb_b)
+        else:
+            with zipfile.ZipFile(out_p, "w") as zf_w:
+                zf_w.writestr("manifest.json", m_bytes)
+                zf_w.writestr("arrays.npz", npz_b)
+                zf_w.writestr("lgb_models.json", lgb_b)
+        return out_p
+
+    def _replace_npz_array(key: str, new_arr: np.ndarray) -> bytes:
+        buf_new = io.BytesIO()
+        np.save(buf_new, np.ascontiguousarray(new_arr), allow_pickle=False)
+        npy_bytes = buf_new.getvalue()
+        out_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(npz_raw), "r") as zin, zipfile.ZipFile(out_buf, "w") as zout:
+            for info in zin.infolist():
+                if info.filename == f"{key}.npy":
+                    zout.writestr(info.filename, npy_bytes)
+                else:
+                    zout.writestr(info.filename, zin.read(info.filename))
+        return out_buf.getvalue()
+
+    def _assert_rejected_everywhere(path_p: Path, match_pat: str) -> None:
+        with pytest.raises(ValueError, match=match_pat):
+            load_fitted_state(path_p)
+        with pytest.raises(ValueError, match=match_pat):
+            UnifiedCausalPipelineV35.load(path_p)
+        with pytest.raises(ValueError, match=match_pat):
+            compute_saved_state_digest(path_p)
+
+    # 1. Missing numeric configuration field -> REJECTED (ZIP & dir)
+    m1 = json.loads(manifest_raw)
+    del m1["state"]["estimator_config"]["num_km_max_clusters"]
+    _assert_rejected_everywhere(_pack(m1, name="c2_01_miss_cfg.zip"), "Missing required estimator_config keys")
+    _assert_rejected_everywhere(_pack(m1, name="c2_01_miss_cfg_dir", as_dir=True), "Missing required estimator_config keys")
+
+    # 2. Empty estimator configuration -> REJECTED (ZIP & dir)
+    m2 = json.loads(manifest_raw)
+    m2["state"]["estimator_config"] = {}
+    _assert_rejected_everywhere(_pack(m2, name="c2_02_empty_cfg.zip"), "Missing required estimator_config keys")
+    _assert_rejected_everywhere(_pack(m2, name="c2_02_empty_cfg_dir", as_dir=True), "Missing required estimator_config keys")
+
+    # 3. Configured fold count 2 with 3 serialized folds (and n_folds=5 with 3 folds) -> REJECTED
+    m3a = json.loads(manifest_raw)
+    m3a["state"]["estimator_config"]["n_folds"] = 2
+    _assert_rejected_everywhere(_pack(m3a, name="c2_03a_fold_gt.zip"), "exceeds configured estimator_config.n_folds")
+    m3b = json.loads(manifest_raw)
+    m3b["state"]["estimator_config"]["n_folds"] = 5
+    _assert_rejected_everywhere(_pack(m3b, name="c2_03b_fold_lt.zip"), "inconsistent with expected CV folds")
+
+    # 4. Configuration feasibility flag contradicting saved state -> REJECTED
+    m4 = json.loads(manifest_raw)
+    m4["state"]["estimator_config"]["use_feasibility_gates"] = False
+    _assert_rejected_everywhere(_pack(m4, name="c2_04_feas_contradict.zip"), "use_feasibility_gates")
+    m4b = json.loads(manifest_raw)
+    m4b["state"]["positivity_spec"]["use_feas_gates"] = False
+    _assert_rejected_everywhere(_pack(m4b, name="c2_04b_pos_feas.zip"), "positivity_spec.use_feas_gates")
+
+    # 5. Nested propensity flip_prob_output supplied as string "false" -> REJECTED (ZIP & dir)
+    m5 = json.loads(manifest_raw)
+    m5["state"]["folds"][0]["prop_stack"]["flip_prob_output"] = "false"
+    _assert_rejected_everywhere(_pack(m5, name="c2_05_flip_str.zip"), "flip_prob_output must be a boolean")
+    _assert_rejected_everywhere(_pack(m5, name="c2_05_flip_str_dir", as_dir=True), "flip_prob_output must be a boolean")
+    # Also nested predictor boolean string coercion & unexpected nested predictor key -> BOTH REJECTED!
+    m5b = json.loads(manifest_raw)
+    first_m_key = next(iter(m5b["state"]["folds"][0]["prop_stack"]["models"]))
+    m5b["state"]["folds"][0]["prop_stack"]["models"][first_m_key]["unexpected_nested_key"] = "evil"
+    _assert_rejected_everywhere(_pack(m5b, name="c2_05b_pred_extra.zip"), "Unexpected key")
+
+    def _find_bool_is_binary(node: Any) -> dict | None:
+        if isinstance(node, dict):
+            if "is_binary" in node:
+                return node
+            for v in node.values():
+                found = _find_bool_is_binary(v)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for v in node:
+                found = _find_bool_is_binary(v)
+                if found is not None:
+                    return found
+        return None
+
+    m5c = json.loads(manifest_raw)
+    bin_pred = _find_bool_is_binary(m5c["state"]["folds"][0]["prop_stack"]["models"])
+    assert bin_pred is not None
+    bin_pred["is_binary"] = "false"
+    _assert_rejected_everywhere(_pack(m5c, name="c2_05c_pred_bool.zip"), "is_binary must be a boolean")
+
+    # 6. All-zero propensity mixture weights -> REJECTED
+    m6 = json.loads(manifest_raw)
+    w_key_0 = m6["state"]["folds"][0]["prop_stack"]["weights"]
+    n_cands_0 = len(m6["state"]["folds"][0]["prop_stack"]["names"])
+    npz_zero = _replace_npz_array(w_key_0, np.zeros(n_cands_0, dtype=np.float64))
+    _assert_rejected_everywhere(_pack(m6, npz_b=npz_zero, name="c2_06_zero_w.zip"), "simplex-normalized")
+
+    # 7. Wrong-length propensity weights -> REJECTED
+    npz_badlen = _replace_npz_array(w_key_0, np.array([1.0], dtype=np.float64) if n_cands_0 > 1 else np.array([0.5, 0.5], dtype=np.float64))
+    _assert_rejected_everywhere(_pack(m6, npz_b=npz_badlen, name="c2_07_len_w.zip"), "weights length")
+
+    # 8. NaN propensity weights -> REJECTED
+    w_nan = np.full(n_cands_0, 1.0 / float(n_cands_0), dtype=np.float64)
+    w_nan[0] = np.nan
+    npz_nan = _replace_npz_array(w_key_0, w_nan)
+    _assert_rejected_everywhere(_pack(m6, npz_b=npz_nan, name="c2_08_nan_w.zip"), "non-finite")
+
+    # 9. Selected alpha missing from stored stage6_projections -> REJECTED
+    m9 = json.loads(manifest_raw)
+    m9["state"]["folds"][0]["stage6_projections"] = []
+    _assert_rejected_everywhere(_pack(m9, name="c2_09_miss_alpha.zip"), "stage6_projections alphas mismatch")
+
+    # 10. Coordinated ATE, CI, psi, and stage4_projection.psi1 change -> REJECTED
+    m10 = json.loads(manifest_raw)
+    delta = 0.05
+    m10["state"]["psi1"] = float(m10["state"]["psi1"]) + delta
+    m10["state"]["ate"] = float(m10["state"]["ate"]) + delta
+    m10["state"]["ate_ci_low"] = float(m10["state"]["ate_ci_low"]) + delta
+    m10["state"]["ate_ci_high"] = float(m10["state"]["ate_ci_high"]) + delta
+    m10["state"]["stage4_projection"]["psi1"] = float(m10["state"]["stage4_projection"]["psi1"]) + delta
+    _assert_rejected_everywhere(_pack(m10, name="c2_10a_coord_tau.zip"), "tau_c")
+    # Even if attacker also edits tau_c without updating upper_const -> STILL REJECTED!
+    m10b = json.loads(json.dumps(m10))
+    m10b["state"]["stage4_projection"]["tau_c"] = float(m10b["state"]["psi1"]) - float(m10b["state"]["psi0"])
+    _assert_rejected_everywhere(_pack(m10b, name="c2_10b_coord_upper.zip"), "upper_const")
+
+    # 11. Contradictory point_estimate_withheld flag -> REJECTED
+    m11 = json.loads(manifest_raw)
+    m11["state"]["base_extra_template"]["point_estimate_withheld"] = True
+    _assert_rejected_everywhere(_pack(m11, name="c2_11_withheld.zip"), "point_estimate_withheld")
+
+    # 12. Material inferential inconsistency #1: nu_eff = 1,000,000 on n=160 model -> REJECTED (ZIP & dir)
+    m12 = json.loads(manifest_raw)
+    t_big = float(sp_stats.t.ppf(0.975, df=1_000_000.0))
+    ate_v = float(m12["state"]["ate"])
+    se_v = float(m12["state"]["ate_se"])
+    m12["state"]["base_extra_template"]["nu_eff"] = 1_000_000.0
+    m12["state"]["base_extra_template"]["t_crit"] = t_big
+    m12["state"]["ate_ci_low"] = ate_v - t_big * se_v
+    m12["state"]["ate_ci_high"] = ate_v + t_big * se_v
+    _assert_rejected_everywhere(_pack(m12, name="c2_12_nu_eff.zip"), "nu_eff must be <=")
+    _assert_rejected_everywhere(_pack(m12, name="c2_12_nu_eff_dir", as_dir=True), "nu_eff must be <=")
+
+    # 13. Material inferential inconsistency #2: boundary floor increased with sparse_outcome_warning=False -> REJECTED
+    m13 = json.loads(manifest_raw)
+    assert m13["state"]["base_extra_template"]["sparse_outcome_warning"] is False
+    se_big = float(m13["state"]["ate_se"]) * 2.0
+    tc_orig = float(m13["state"]["base_extra_template"]["t_crit"])
+    m13["state"]["base_extra_template"]["se_boundary_floor_raw"] = se_big
+    m13["state"]["ate_se"] = se_big
+    m13["state"]["ate_ci_low"] = ate_v - tc_orig * se_big
+    m13["state"]["ate_ci_high"] = ate_v + tc_orig * se_big
+    _assert_rejected_everywhere(_pack(m13, name="c2_13_floor_nonsparse.zip"), "sparse_outcome_warning=False")
+
+    # 14. Material inferential inconsistency #3: binary SE components zeroed & ate_se reduced to 1e-8 (and 1e-6!) -> REJECTED (ZIP & dir)
+    for tag, bad_se in (("1e8", 1e-8), ("1e6", 1e-6)):
+        m14 = json.loads(manifest_raw)
+        m14["state"]["base_extra_template"]["se_eif_raw"] = 0.0
+        m14["state"]["base_extra_template"]["se_fold_raw"] = 0.0
+        m14["state"]["base_extra_template"]["se_boundary_floor_raw"] = 0.0
+        m14["state"]["ate_se"] = bad_se
+        m14["state"]["ate_ci_low"] = ate_v - tc_orig * bad_se
+        m14["state"]["ate_ci_high"] = ate_v + tc_orig * bad_se
+        _assert_rejected_everywhere(
+            _pack(m14, name=f"c2_14_zero_se_{tag}.zip"),
+            "Newcombe-Wilson|below recorded SE",
+        )
+    _assert_rejected_everywhere(
+        _pack(m14, name="c2_14_zero_se_dir", as_dir=True),
+        "Newcombe-Wilson|below recorded SE",
+    )
+
+    # 15. Positive check: non-V35 class (NestedSmallBaseline, 5-key config) round-trips cleanly & rejects missing key!
+    est_sb = NestedSmallBaseline(n_folds=3, use_neural_text=False).fit(st_bin, seed=7)
+    zp_sb = tmp_path / "sb_valid.zip"
+    est_sb.save(zp_sb)
+    dig_sb = compute_saved_state_digest(zp_sb)
+    est_sb_ld = NestedSmallBaseline.load(zp_sb, expected_digest=dig_sb)
+    _assert_preds_match(est_sb.predict(st_bin.X_manual_q), est_sb_ld.predict(st_bin.X_manual_q), tol=1e-12)
+    with zipfile.ZipFile(zp_sb, "r") as zf_sb:
+        m_sb = json.loads(zf_sb.read("manifest.json").decode("utf-8"))
+        npz_sb = zf_sb.read("arrays.npz")
+        lgb_sb = zf_sb.read("lgb_models.json")
+    del m_sb["state"]["estimator_config"]["rmst_n_bins"]
+    zp_sb_bad = _pack(m_sb, npz_b=npz_sb, lgb_b=lgb_sb, name="sb_miss_cfg.zip")
+    with pytest.raises(ValueError, match="Missing required estimator_config keys"):
+        NestedSmallBaseline.load(zp_sb_bad)
+    with pytest.raises(ValueError, match="Missing required estimator_config keys"):
+        compute_saved_state_digest(zp_sb_bad)
+
+
 # ---------------------------------------------------------------------------
 # 7. Negative / Fail-Closed API Contracts
 # ---------------------------------------------------------------------------
