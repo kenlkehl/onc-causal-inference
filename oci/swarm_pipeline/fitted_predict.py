@@ -4203,11 +4203,23 @@ def predict_from_fitted_state(
             fold_disp = 0.0
             final_shift = 0.0
         else:
-            u0_sel = np.mean(u0_sel_kf, axis=0)
-            u1_sel = np.mean(u1_sel_kf, axis=0)
+            use_lo_pool = bool(
+                state.outcome_type == "binary"
+                and bool(state.estimator_config.get("use_r10_bin_logodds_cal", False))
+            )
+            if use_lo_pool:
+                u0_sel = expit(np.mean(logit(np.clip(u0_sel_kf, 1e-4, 1.0 - 1e-4)), axis=0))
+                u1_sel = expit(np.mean(logit(np.clip(u1_sel_kf, 1e-4, 1.0 - 1e-4)), axis=0))
+            else:
+                u0_sel = np.mean(u0_sel_kf, axis=0)
+                u1_sel = np.mean(u1_sel_kf, axis=0)
             if state.gamma_bag_deploy > 1.0 + 1e-9:
-                u0_0 = np.mean(u0_0_kf, axis=0)
-                u1_0 = np.mean(u1_0_kf, axis=0)
+                if use_lo_pool:
+                    u0_0 = expit(np.mean(logit(np.clip(u0_0_kf, 1e-4, 1.0 - 1e-4)), axis=0))
+                    u1_0 = expit(np.mean(logit(np.clip(u1_0_kf, 1e-4, 1.0 - 1e-4)), axis=0))
+                else:
+                    u0_0 = np.mean(u0_0_kf, axis=0)
+                    u1_0 = np.mean(u1_0_kf, axis=0)
                 u0_sel = u0_0 + state.gamma_bag_deploy * (u0_sel - u0_0)
                 u1_sel = u1_0 + state.gamma_bag_deploy * (u1_sel - u1_0)
             assert state.stage4_projection is not None

@@ -5606,6 +5606,7 @@ def _eb_bagged_cate_scale_oof(
     gamma_max: float = 1.25,
     c_up: float = 4.0,
     max_amb_frac: float = 0.25,
+    min_gamma_1f: float = 1.05,
     min_gamma_bag: float = 1.15,
 ) -> tuple[float, float, float]:
     """Round 10 T3a: Full-n outer-OOF Krogh-Vedelsby Bagged Unit-Prior James-Stein EB scale.
@@ -5613,7 +5614,7 @@ def _eb_bagged_cate_scale_oof(
     Invoked strictly POST-GATE when ``alpha_star > 0.0`` (zero impact on NullFPR when
     ``alpha_star == 0.0``!). Uses all n untouched outer-OOF rows + strictly ``itr_m``-isolated
     Krogh-Vedelsby bagging variance ``V_bag`` to invert K-fold bagging & convex-ensemble
-    amplitude attenuation ONLY when both direct 1-fold Robinson BLP slope (``gamma_1f > 1.05``)
+    amplitude attenuation ONLY when both direct 1-fold Robinson BLP slope (``gamma_1f > min_gamma_1f``)
     and bagged slope (``gamma_bag > min_gamma_bag``) confirm genuine under-dispersion:
         den_bag = max(sum(W^2 * d^2) - min(sum(W^2 * V_bag), max_amb_frac * den_1), (1 - max_amb_frac) * den_1)
         gamma_bag = sum(W * R0 * d) / den_bag
@@ -5669,7 +5670,7 @@ def _eb_bagged_cate_scale_oof(
 
     den_bag = max(den_1 - amb_sum, (1.0 - float(max_amb_frac)) * den_1)
     gamma_bag = num / den_bag
-    if (not math.isfinite(gamma_bag)) or gamma_1f <= 1.05 or gamma_bag <= float(min_gamma_bag):
+    if (not math.isfinite(gamma_bag)) or gamma_1f <= float(min_gamma_1f) or gamma_bag <= float(min_gamma_bag):
         return 1.0, float(gamma_bag) if math.isfinite(gamma_bag) else 1.0, 0.0
 
     # Exact HC1 SE for the bagged Robinson BLP estimating equation
@@ -12896,13 +12897,13 @@ def _select_deployed_rule_oof(
     bag_amb_unit = 0.0
     if (
         select_best_once_gate_passes
-        and outcome_type in ("continuous", "binary")
+        and outcome_type in ("continuous", "binary", "rmst")
         and cate_bag_var_oof is not None
         and e_oof is not None
         and len(cate_bag_var_oof) == len(A_ctx)
         and np.all(np.isfinite(cate_bag_var_oof))
     ):
-        if outcome_type == "continuous":
+        if outcome_type in ("continuous", "rmst"):
             bag_amb_unit = float(
                 np.mean(((A_ctx - e_oof) ** 2) * np.maximum(cate_bag_var_oof, 0.0))
             ) / (unit * unit)
@@ -25094,18 +25095,25 @@ class _OutsideInCausalPipelineBase:
                 u0_c, u1_c, u0_e, u1_e, psi0, psi1, is_bounded=is_bnd, lo=0.0, hi=1.0
             )
 
-        u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
-        u0_q_sel = np.mean(deployed_qf[alpha_star][0], axis=0)
-        u1_q_sel = np.mean(deployed_qf[alpha_star][1], axis=0)
+        use_s4_bin_cal = bool(ot == "binary" and getattr(self, "use_r10_bin_logodds_cal", False))
 
-        # Round 10 T3a (Sweep 3): Full-n post-gate Krogh-Vedelsby bagged Unit-Prior EB amplitude recovery!
+        def _pool_q_folds(arr_kf: np.ndarray) -> np.ndarray:
+            if use_s4_bin_cal:
+                return expit(np.mean(logit(np.clip(arr_kf, 1e-4, 1.0 - 1e-4)), axis=0))
+            return np.mean(arr_kf, axis=0)
+
+        u0_ctx_sel, u1_ctx_sel = deployed_oof[alpha_star]
+        u0_q_sel = _pool_q_folds(deployed_qf[alpha_star][0])
+        u1_q_sel = _pool_q_folds(deployed_qf[alpha_star][1])
+
+        # Round 10 T3a (Sweep 4): Full-n post-gate Krogh-Vedelsby bagged Unit-Prior EB amplitude recovery!
         # Fires strictly AFTER alpha_star > 0 passed the unmodified outer-OOF null gate (zero NullFPR
         # impact!). Continuous keeps exact Sweep-2 settings (alpha_star == 1.0, gamma_max=1.25, c_up=4.0)
-        # while bounded outcomes (binary & RMST) extend across ALL opened draws (including alpha_star=0.7)
-        # with exact (alpha_star^2) bagging variance scaling and non-double-counting Stage-4 coordination.
+        # while bounded outcomes (binary & RMST) extend across ALL opened draws (including alpha_star < 1)
+        # with scale-consistent ceiling 2.35/max(alpha_star, 0.35), exact (alpha_star^2) bagging variance
+        # scaling, and damped non-double-counting Stage-4 coordination.
         gamma_bag_deploy = 1.0
         s4_bin_preview: tuple[dict[str, Any] | None, dict[str, Any]] | None = None
-        use_s4_bin_cal = bool(ot == "binary" and getattr(self, "use_r10_bin_logodds_cal", False))
         w0_s4_ctx: np.ndarray | None = None
         w1_s4_ctx: np.ndarray | None = None
         in_var_s4_mean = 0.0
@@ -25147,11 +25155,10 @@ class _OutsideInCausalPipelineBase:
                 else None
             )
             if ot == "continuous":
-                eb_gmax, eb_cup, eb_min_gb = 1.25, 4.0, 1.15
-            elif ot == "rmst":
-                eb_gmax, eb_cup, eb_min_gb = 1.85, 1.0, 1.08
+                eb_gmax, eb_cup, eb_max_amb, eb_min_g1f, eb_min_gb = 1.25, 4.0, 0.25, 1.05, 1.15
             else:
-                eb_gmax, eb_cup, eb_min_gb = 1.80, 1.0, 1.08
+                eb_gmax = min(3.2, 2.35 / max(float(alpha_star), 0.35))
+                eb_cup, eb_max_amb, eb_min_g1f, eb_min_gb = 0.50, 0.42, 0.92, 1.05
             gamma_bag_raw, g_bag_raw, t_bag_up = _eb_bagged_cate_scale_oof(
                 d_sel_ctx,
                 W_orth_ctx,
@@ -25159,11 +25166,13 @@ class _OutsideInCausalPipelineBase:
                 cate_bag_var_oof=bag_v_scaled,
                 gamma_max=eb_gmax,
                 c_up=eb_cup,
+                max_amb_frac=eb_max_amb,
+                min_gamma_1f=eb_min_g1f,
                 min_gamma_bag=eb_min_gb,
             )
             gamma_bag_deploy = float(gamma_bag_raw)
             if ot == "binary" and use_s4_bin_cal and gamma_bag_deploy > 1.0 + 1e-9:
-                # Account for Stage-4 shared logit-dispersion multiplier beta_pre so
+                # Account for damped Stage-4 shared logit-dispersion sensitivity so
                 # gamma_bag_deploy * beta_deploy never double-stretches binary CATE!
                 s4_bin_preview = fit_binary_outer_oof_shared_calibrator(
                     u0_ctx_sel,
@@ -25179,10 +25188,10 @@ class _OutsideInCausalPipelineBase:
                 )
                 beta_pre = float(s4_bin_preview[1].get("beta_deploy", 1.0)) if s4_bin_preview[1] else 1.0
                 if math.isfinite(beta_pre) and beta_pre > 1.0:
-                    gamma_bag_deploy = max(1.0, gamma_bag_deploy / beta_pre)
+                    gamma_bag_deploy = max(1.0, gamma_bag_deploy / (1.0 + 0.65 * (beta_pre - 1.0)))
             if gamma_bag_deploy > 1.0 + 1e-9:
-                u0_0_q = np.mean(deployed_qf[0.0][0], axis=0)
-                u1_0_q = np.mean(deployed_qf[0.0][1], axis=0)
+                u0_0_q = _pool_q_folds(deployed_qf[0.0][0])
+                u1_0_q = _pool_q_folds(deployed_qf[0.0][1])
                 u0_ctx_sel = u0_0_ctx + gamma_bag_deploy * (u0_ctx_sel - u0_0_ctx)
                 u1_ctx_sel = u1_0_ctx + gamma_bag_deploy * (u1_ctx_sel - u1_0_ctx)
                 u0_q_sel = u0_0_q + gamma_bag_deploy * (u0_q_sel - u0_0_q)
@@ -25207,8 +25216,8 @@ class _OutsideInCausalPipelineBase:
                 select_diag["collapsed_to_s2"] = True
                 select_diag["opened"] = False
             u0_ctx_sel, u1_ctx_sel = deployed_oof[0.0]
-            u0_q_sel = np.mean(deployed_qf[0.0][0], axis=0)
-            u1_q_sel = np.mean(deployed_qf[0.0][1], axis=0)
+            u0_q_sel = _pool_q_folds(deployed_qf[0.0][0])
+            u1_q_sel = _pool_q_folds(deployed_qf[0.0][1])
             mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
                 u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, 0.0
             )
