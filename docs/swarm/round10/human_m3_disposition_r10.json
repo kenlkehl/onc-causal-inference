@@ -1,0 +1,128 @@
+{
+  "schema_version": "r10_human_m3_disposition_v1",
+  "round": 10,
+  "decision": "Path 1",
+  "authorized_by": "human_user_explicit_selection",
+  "recorded_at_local": "2026-12-29T05:53:08-05:00",
+  "recorded_at_utc": "2026-12-29T10:53:08Z",
+  "target_freeze_identity": {
+    "frozen_estimator_commit": "45519afd038053d9d45242d9485a1055048b7c29",
+    "oci_tree_sha1": "68782c02553fd2760bcc9f7cb1b598100b1d6ddd",
+    "superseded_cycle1_freeze_commit": "da10c06b181fcef2af639d6084ced5c279235723",
+    "superseded_cycle1_execution_head": "752cbd8a91c3fe44e3c40da8993060dd45f3f479",
+    "superseded_cycle1_oci_tree_sha1": "463e334ecdef4dea5d80481a7c79fc5924c93f57",
+    "canonical_config_sha256": {
+      "v35_base": "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3",
+      "round9_unified": "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3",
+      "round10_unified": "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8"
+    }
+  },
+  "anchored_governance_references": {
+    "protocol_r10_md_sha256": "42ff8f5bc3038b306e980e1bfb34a28ffa1f831cd1eacc9b66e48e26e39e0fbc",
+    "dgp_manifest_r10_md_sha256": "3cde5be3a806e25c6fcdd970adb9efc1710be8bd018266d8acc300cd0ed93649",
+    "astra_audit_03_prefreeze_cycle1_md_sha256": "e5c14c2ad8a1c7925f6ab144e8a5afd63d21188d33cf3fac1539105f98c0dac2"
+  },
+  "standing_locks_preserved": {
+    "sealed_unseal_veto_active": true,
+    "adv_r10_sealed_runs": 0,
+    "sealed_disclosures": 0,
+    "production_default_retained": "V35_BASE",
+    "protocol_r10_blind_thresholds_unmodified": true,
+    "promotion_requires_all_6_blind_sealed_dual_baseline_gates": true,
+    "external_astra_cycle2_clearance_required_before_unseal": true
+  },
+  "dispositions": {
+    "AUD10-M3-P1-01": {
+      "label": "dev_gate_plateau_waiver",
+      "disposition": "WAIVED_FOR_PROGRESSION_TO_BLIND_SEALED_EVALUATION_ONLY",
+      "cycle1_dev_scorecard_sha256": "c5fb61050693fdbef587a7aa4fb6517525e2ff08d4d69d37e08f1fdefdaa19aa",
+      "cycle1_dev_summary": {
+        "checks_passed": 99,
+        "checks_total": 108,
+        "failed_gates": ["gate1", "gate2", "gate3", "gate5"],
+        "passed_gates": ["gate4", "gate6"],
+        "gate4_checks": "20/20",
+        "gate6_probes": "9/9",
+        "promotion_evidence_complete": true
+      },
+      "scope_and_guardrails": [
+        "Explicit human Path 1 waiver authorizes progression from the adv_r10_dev 99/108 plateau to the single blind one-shot adv_r10_sealed evaluation strictly AFTER fresh M3v2 adv_r10_dev + Gate 6 + companion attestations run on 45519afd and External Astra Pre-Freeze Cycle 2 of 2 clears all code, integrity, and custody blockers.",
+        "This waiver does NOT alter any protocol_r10.md (42ff8f5b...) blind sealed promotion criterion or threshold.",
+        "V35_BASE remains production default unless round10_unified passes ALL 6 blind adv_r10_sealed dual-baseline gates."
+      ]
+    },
+    "prior_dev_backward_regression_disposition": {
+      "disposition": "ACCEPT_AND_LOG_FOR_ROUND_11",
+      "preserved_artifact_dir": "docs/swarm/round10/dev_sweeps/r10_prior_dev_regression_m3/",
+      "preserved_summary_json_sha256": "fb5b231c0c0878837e91dba8c56d0783432465bec8dce2b919ec4fccd2505dc5",
+      "preserved_summary_md_sha256": "42e0a080a4a7012511dd58b7d534eb738d4d1af3aa964fdfbf4889fbcf89db56",
+      "preserved_run_manifest_sha256": "37292ca0f124c562980ee7579b872fe97043d7ae798ce19addaa6f6777432d4e",
+      "preserved_registry_sha256": "78df93ead42ab3e934cb3b9df59c3b2ae2a0a04681ccabb352a385b33f20d2f4",
+      "executed_on_superseded_commit": "752cbd8a91c3fe44e3c40da8993060dd45f3f479",
+      "completed_jobs": 867,
+      "sealed_jobs": 0,
+      "automated_status": "REVIEW_REQUIRED",
+      "acknowledged_astra_section_6_7_to_6_9_findings": {
+        "total_flagged_comparisons": 87,
+        "vs_v35_base": {
+          "suite_level_flags": 0,
+          "suites_total": 7,
+          "law_level_flags": 38,
+          "pehe_and_arm_rmse_suite_wins": "7/7"
+        },
+        "vs_round9_unified": {
+          "suite_level_flags": 7,
+          "flagged_suites": [
+            "adv_r1_dev",
+            "adv_r2_dev",
+            "adv_power_dev",
+            "adv_r5_dev",
+            "adv_r9_dev"
+          ],
+          "flagged_suite_count": 5,
+          "law_level_flags": 42,
+          "pehe_and_arm_rmse_suite_wins": "6/7",
+          "ate_mae_suite_wins": "2/7",
+          "broader_ate_degradation_acknowledged": true
+        },
+        "adv_r9_dev_corrected_individual_law_wins_vs_r9": {
+          "arm_rmse_lower_laws": "11/21",
+          "pehe_lower_laws": "6/12",
+          "ate_mae_lower_laws": "10/21",
+          "both_pehe_and_arm_rmse_lower_laws": 4,
+          "remaining_laws_excl_numeric_notes_means": {
+            "arm_rmse_20_laws_r9_to_r10": [0.25345, 0.25157],
+            "pehe_11_laws_r9_to_r10": [0.2707, 0.2649],
+            "ate_mae_20_laws_r9_to_r10": [0.06981, 0.07725]
+          }
+        },
+        "r9_dev_f3_numeric_notes_concentrated_regression": {
+          "paired_draws_worse_arm_rmse": "4/4",
+          "paired_draws_worse_pehe": "4/4",
+          "arm_rmse_rel_change": "+125.8%",
+          "pehe_rel_change": "+42.9%",
+          "arm_ece_rel_change": "+135.6%",
+          "cate_slope_error_delta": "+0.389",
+          "ate_mae_rel_change": "-1.3%",
+          "logged_for_round_11_investigation": true
+        },
+        "statistical_and_equivalence_qualifications": [
+          "Prior-dev thresholds are deterministic review triggers (not multiplicity-adjusted hypothesis tests) over limited paired sample sizes (typically 4-5 draws per historical law).",
+          "Cycle-1 diagnostic on 752cbd8a predated the AUD10-M3-P0-02 archival round9_unified parity fixes now landed and verified bit-exact vs 5a8fd576 in replacement freeze 45519afd.",
+          "Post-diagnostic estimator fixes in da10c06b..45519afd invalidate 752cbd8a as the authorization freeze identity; r10_prior_dev_regression_m3/ is preserved verbatim and disclosed as historical diagnostic evidence."
+        ]
+      },
+      "no_prior_dev_hillclimbing_and_no_rerun_requested": "Zero tuning was performed on prior *_dev suites. Under Path 1, no replacement prior-*_dev run is requested because da10c06b..45519afd estimator edits are strictly scoped to AUD10-M3-P0-01 inner-fold isolation, AUD10-M3-P0-02 archival R9 parity gating, AUD10-M3-P1-02 persistence validation, and AUD10-M3-P2-01 duplicate-method cleanup."
+    },
+    "AUD10-M3-P1-03": {
+      "label": "historical_m1_m2_telemetry_waiver",
+      "disposition": "ACKNOWLEDGED_AND_WAIVED_FOR_HISTORICAL_M1_M2_ARTIFACTS",
+      "zero_retrospective_fabrication": true,
+      "acknowledgement": [
+        "Explicit human acknowledgement and waiver of the historical M1/M2 contemporaneous operational evidence limitations documented in astra_audit_03_prefreeze.md section 6.5 (absence of contemporaneous git_dirty fields in the seven pre-fix development run_meta.json files and absence of a separately timestamped historical human M1-waiver file in the reviewed package).",
+        "No retrospective attestations or backdated artifacts have been fabricated.",
+        "Forward remediation is landed in scripts/swarm/run_r10_dev_sweep.py at 45519afd, which records fail-closed contemporaneous git_dirty (git_dirty_start, git_dirty_end, git_head_start/end, git_diff_sha256_start/end, and untracked_files_*_start) in run_meta.json for the replacement M3v2 adv_r10_dev sweep."
+      ]
+    }
+  }
+}
