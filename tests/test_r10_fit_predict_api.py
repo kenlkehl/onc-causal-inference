@@ -1235,19 +1235,54 @@ def test_aud10_m3_p1_02_astra_cycle2_all_remaining_attacks_rejected(tmp_path: Pa
     m9["state"]["folds"][0]["stage6_projections"] = []
     _assert_rejected_everywhere(_pack(m9, name="c2_09_miss_alpha.zip"), "stage6_projections alphas mismatch")
 
-    # 10. Coordinated ATE, CI, psi, and stage4_projection.psi1 change -> REJECTED
-    m10 = json.loads(manifest_raw)
+    # 10. Coordinated ATE, CI, psi, and stage4_projection.psi1 change -> REJECTED across BOTH projection regimes!
+    # 10a. Closed-gate constant_contrast_box regime (exact Astra Cycle 2 selected_alpha == 0.0 case):
+    est_cc = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1, oof_select_z_margin=10.0
+    ).fit(st_bin, seed=19)
+    zp_cc = tmp_path / "ref_c2_const_contrast.zip"
+    est_cc.save(zp_cc)
+    with zipfile.ZipFile(zp_cc, "r") as zf_cc:
+        m_cc_raw = zf_cc.read("manifest.json").decode("utf-8")
+        npz_cc = zf_cc.read("arrays.npz")
+        lgb_cc = zf_cc.read("lgb_models.json")
+    m10 = json.loads(m_cc_raw)
+    assert m10["state"]["selected_alpha"] == 0.0
+    assert m10["state"]["stage4_projection"]["mode"] == "constant_contrast_box"
     delta = 0.05
     m10["state"]["psi1"] = float(m10["state"]["psi1"]) + delta
     m10["state"]["ate"] = float(m10["state"]["ate"]) + delta
     m10["state"]["ate_ci_low"] = float(m10["state"]["ate_ci_low"]) + delta
     m10["state"]["ate_ci_high"] = float(m10["state"]["ate_ci_high"]) + delta
     m10["state"]["stage4_projection"]["psi1"] = float(m10["state"]["stage4_projection"]["psi1"]) + delta
-    _assert_rejected_everywhere(_pack(m10, name="c2_10a_coord_tau.zip"), "tau_c")
+    _assert_rejected_everywhere(
+        _pack(m10, npz_b=npz_cc, lgb_b=lgb_cc, name="c2_10a_coord_tau.zip"), "tau_c"
+    )
     # Even if attacker also edits tau_c without updating upper_const -> STILL REJECTED!
     m10b = json.loads(json.dumps(m10))
     m10b["state"]["stage4_projection"]["tau_c"] = float(m10b["state"]["psi1"]) - float(m10b["state"]["psi0"])
-    _assert_rejected_everywhere(_pack(m10b, name="c2_10b_coord_upper.zip"), "upper_const")
+    _assert_rejected_everywhere(
+        _pack(m10b, npz_b=npz_cc, lgb_b=lgb_cc, name="c2_10b_coord_upper.zip"), "upper_const"
+    )
+    # 10b. Open-gate logit_moment regime (active HTE model): tampering non-default tau_c/c1_override is rejected
+    # unpinned, and coordinated psi/ate/CI shift is rejected by externally anchored expected_digest!
+    m10_lm = json.loads(manifest_raw)
+    if m10_lm["state"]["stage4_projection"]["mode"] == "logit_moment":
+        m10_lm_bad = json.loads(manifest_raw)
+        m10_lm_bad["state"]["stage4_projection"]["tau_c"] = 0.05
+        _assert_rejected_everywhere(_pack(m10_lm_bad, name="c2_10c_lm_tau.zip"), "logit_moment")
+        m10_lm_ov = json.loads(manifest_raw)
+        m10_lm_ov["state"]["stage4_projection"]["c1_override"] = float(m10_lm_ov["state"]["psi1"]) + 0.05
+        _assert_rejected_everywhere(_pack(m10_lm_ov, name="c2_10d_lm_c1ov.zip"), "c1_override")
+        m10_lm_shift = json.loads(manifest_raw)
+        m10_lm_shift["state"]["psi1"] = float(m10_lm_shift["state"]["psi1"]) + delta
+        m10_lm_shift["state"]["ate"] = float(m10_lm_shift["state"]["ate"]) + delta
+        m10_lm_shift["state"]["ate_ci_low"] = float(m10_lm_shift["state"]["ate_ci_low"]) + delta
+        m10_lm_shift["state"]["ate_ci_high"] = float(m10_lm_shift["state"]["ate_ci_high"]) + delta
+        m10_lm_shift["state"]["stage4_projection"]["psi1"] = float(m10_lm_shift["state"]["stage4_projection"]["psi1"]) + delta
+        zp_lm_shift = _pack(m10_lm_shift, name="c2_10e_lm_shift.zip")
+        with pytest.raises(ValueError, match="archive digest mismatch"):
+            UnifiedCausalPipelineV35.load(zp_lm_shift, expected_digest=orig_digest)
 
     # 11. Contradictory point_estimate_withheld flag -> REJECTED
     m11 = json.loads(manifest_raw)

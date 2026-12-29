@@ -3369,15 +3369,15 @@ def _validate_projection_dict(
         raise ValueError(f"{ctx}.hi ({hi}) inconsistent with expected {expected_hi}")
     psi0 = _req_float(d, "psi0", ctx)
     psi1 = _req_float(d, "psi1", ctx)
-    _req_float(d, "lam0", ctx)
-    _req_float(d, "lam1", ctx)
-    _req_float(d, "lam_const", ctx)
+    lam0 = _req_float(d, "lam0", ctx)
+    lam1 = _req_float(d, "lam1", ctx)
+    lam_const = _req_float(d, "lam_const", ctx)
     tau_c = _req_float(d, "tau_c", ctx)
     upper_const = _req_float(d, "upper_const", ctx)
-    _req_float(d, "shift_unbounded", ctx)
-    _req_float(d, "lam_d", ctx)
+    shift_unbounded = _req_float(d, "shift_unbounded", ctx)
+    lam_d = _req_float(d, "lam_d", ctx)
     _req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
-    _req_bool(d, "flat", ctx)
+    flat = _req_bool(d, "flat", ctx)
     c0_ov = _opt_float(d, "c0_override", ctx)
     c1_ov = _opt_float(d, "c1_override", ctx)
     _opt_float(d, "residual_mid_center", ctx)
@@ -3385,8 +3385,20 @@ def _validate_projection_dict(
     if pbr is not None and not isinstance(pbr, dict):
         raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
 
-    # Enforce coupled ProjectionParams dual/moment invariants (blocks silent projection drift!)
+    # Enforce coupled ProjectionParams dual/moment & unused-field invariants across all 4 modes
     if mode in ("constant_contrast_box", "midpoint_preserving"):
+        if lam0 != 0.0 or lam1 != 0.0 or c0_ov is not None or c1_ov is not None:
+            raise ValueError(f"{ctx} mode={mode!r} forbids non-default lam0/lam1/c0_override/c1_override")
+        if mode == "constant_contrast_box":
+            if flat or shift_unbounded != 0.0 or lam_d != 0.0:
+                raise ValueError(f"{ctx} mode='constant_contrast_box' forbids non-default flat/shift_unbounded/lam_d")
+        else:
+            if flat and (shift_unbounded != 0.0 or lam_d != 0.0):
+                raise ValueError(f"{ctx} flat midpoint_preserving projection forbids nonzero shift_unbounded/lam_d")
+            if (not is_b) and lam_d != 0.0:
+                raise ValueError(f"{ctx} unbounded midpoint_preserving projection forbids nonzero lam_d")
+            if is_b and shift_unbounded != 0.0:
+                raise ValueError(f"{ctx} bounded midpoint_preserving projection forbids nonzero shift_unbounded")
         if not is_b:
             exp_tau = psi1 - psi0
             if abs(tau_c - exp_tau) > 1e-9 * max(1.0, abs(psi0), abs(psi1)):
@@ -3415,12 +3427,20 @@ def _validate_projection_dict(
             raise ValueError(f"{ctx} mode='logit_moment' requires [lo, hi] == [0.0, 1.0], got [{lo}, {hi}]")
         if not (-1e-9 <= psi0 <= 1.0 + 1e-9 and -1e-9 <= psi1 <= 1.0 + 1e-9):
             raise ValueError(f"{ctx} logit_moment psi0/psi1 ({psi0}, {psi1}) outside [0, 1]")
+        if lam_const != 0.0 or tau_c != 0.0 or abs(upper_const - 1.0) > 1e-12 or flat or shift_unbounded != 0.0 or lam_d != 0.0:
+            raise ValueError(
+                f"{ctx} mode='logit_moment' forbids non-default lam_const/tau_c/upper_const/flat/shift_unbounded/lam_d"
+            )
         if c0_ov is not None and abs(c0_ov - min(max(psi0, 0.0), 1.0)) > 1e-9:
             raise ValueError(f"{ctx}.c0_override ({c0_ov}) inconsistent with psi0 ({psi0})")
         if c1_ov is not None and abs(c1_ov - min(max(psi1, 0.0), 1.0)) > 1e-9:
             raise ValueError(f"{ctx}.c1_override ({c1_ov}) inconsistent with psi1 ({psi1})")
-    elif mode == "joint_box" and is_b:
-        if not (lo - 1e-9 <= psi0 <= hi + 1e-9 and lo - 1e-9 <= psi1 <= hi + 1e-9):
+    elif mode == "joint_box":
+        if c0_ov is not None or c1_ov is not None or lam_const != 0.0 or tau_c != 0.0 or abs(upper_const - 1.0) > 1e-12 or flat or shift_unbounded != 0.0 or lam_d != 0.0:
+            raise ValueError(
+                f"{ctx} mode='joint_box' forbids non-default c0_override/c1_override/lam_const/tau_c/upper_const/flat/shift_unbounded/lam_d"
+            )
+        if is_b and not (lo - 1e-9 <= psi0 <= hi + 1e-9 and lo - 1e-9 <= psi1 <= hi + 1e-9):
             raise ValueError(f"{ctx} joint_box bounded psi0/psi1 ({psi0}, {psi1}) outside [{lo}, {hi}]")
 
 
