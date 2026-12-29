@@ -1458,10 +1458,12 @@ def fit_fold_local_oal_propensity_blend(
     Z_va = np.column_stack([va_cols[idx] for idx in ord_cols])
     p_dim = int(Z_tr.shape[1])
 
-    # 2. Inner-OOF Shortreed-Ertefaie outcome-adaptive L2 logistic propensity across penalty grid
+    # 2. Inner-OOF Shortreed-Ertefaie outcome-adaptive L2 logistic propensity across penalty grid.
+    #    Initialize strictly with NaN (never full-tr mean(a_tr)) so skipped sparse folds cannot
+    #    leak held-out inner-validation treatment labels a_tr[iva] back into fold m_f!
     lam_grid = (1.0, 8.0, 64.0, 250.0)
     e_oal_in_by_lam: dict[float, np.ndarray] = {
-        lam: np.full(n_tr, float(np.clip(np.mean(a_tr), eta_c, 1.0 - eta_c)), dtype=np.float64)
+        lam: np.full(n_tr, np.nan, dtype=np.float64)
         for lam in lam_grid
     }
     omega_folds: list[np.ndarray] = []
@@ -1488,9 +1490,14 @@ def fit_fold_local_oal_propensity_blend(
     for m_f in uniq_in:
         itr = np.flatnonzero(f_in != m_f)
         iva = np.flatnonzero(f_in == m_f)
-        if itr.size < 8 or iva.size == 0:
+        if iva.size == 0:
             continue
-        if int(np.sum(a_tr[itr] == 0)) < 3 or int(np.sum(a_tr[itr] == 1)) < 3:
+        if itr.size == 0:
+            return e_va_arr, a0_va_out, a1_va_out, diag
+        if itr.size < 8 or int(np.sum(a_tr[itr] == 0)) < 3 or int(np.sum(a_tr[itr] == 1)) < 3:
+            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_c, 1.0 - eta_c))
+            for lam in lam_grid:
+                e_oal_in_by_lam[lam][iva] = p_bar_m
             continue
         omega_m, r2_m = _fit_arm_sym_oal_weights(Z_tr[itr], a_tr[itr], y_arr[itr])
         omega_folds.append(omega_m)
@@ -1507,7 +1514,7 @@ def fit_fold_local_oal_propensity_blend(
             p_iva = _fit_swap_sym_l2_logistic_diag(Zs_itr, a_tr[itr], Zs_iva, lam=lam)
             e_oal_in_by_lam[lam][iva] = np.clip(p_iva, eta_c, 1.0 - eta_c)
 
-    if not omega_folds:
+    if not omega_folds or any(not np.all(np.isfinite(e_oal_in_by_lam[lam])) for lam in lam_grid):
         return e_va_arr, a0_va_out, a1_va_out, diag
 
     omega_bar = np.mean(np.vstack(omega_folds), axis=0)

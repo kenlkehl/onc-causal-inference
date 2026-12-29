@@ -806,7 +806,9 @@ def test_r10_sweep2_si_compositional_sink_rbf_and_xmodal_sp_tanh(tmp_path: Path)
     for s_raw, exp_fam, _exp_prod, exp_mult in cases:
         num_str, tail_start = s_raw.strip().split(" ", 1)
         tail = " " + tail_start
-        end_p, fam, mult, _canon = _parse_trailing_unit(tail, 0, extended_units=True)
+        end_p, fam, mult, _canon = _parse_trailing_unit(
+            tail, 0, extended_units=True, compositional_units=True
+        )
         assert end_p > 0 and fam == exp_fam, f"Unit parse mismatch for {s_raw!r}: got ({fam}, {mult})"
         assert abs(mult - exp_mult) / max(abs(exp_mult), 1e-30) < 1e-9, f"Mult mismatch for {s_raw!r}: {mult} vs {exp_mult}"
         assert abs(float(num_str) * mult - _exp_prod) / max(abs(_exp_prod), 1e-30) < 1e-6
@@ -954,9 +956,13 @@ def test_r10_sweep3_audit_closures_and_rmst_gam_lowdof_riesz_mod(tmp_path: Path)
 
     # 2. AUD10-M2-P2-02: bare clock-time shorthands ("am"/"pm") must NOT parse as SI length
     for clk in (" pm", " am", " pm.", " am,"):
-        end_p, fam, _, _ = _parse_trailing_unit(clk, 0, extended_units=True)
+        end_p, fam, _, _ = _parse_trailing_unit(
+            clk, 0, extended_units=True, compositional_units=True
+        )
         assert end_p == 0 and fam == "unknown", f"Clock shorthand misparsed: {clk!r} -> {fam}"
-    end_pm, fam_pm, mult_pm, _ = _parse_trailing_unit(" pmol/L", 0, extended_units=True)
+    end_pm, fam_pm, mult_pm, _ = _parse_trailing_unit(
+        " pmol/L", 0, extended_units=True, compositional_units=True
+    )
     assert end_pm > 0 and fam_pm == "molar_conc" and abs(mult_pm - 1e-9) < 1e-18
 
     # 3. AUD10-M2-P1-04: 0 AST violations across all of oci/swarm_pipeline
@@ -1064,4 +1070,311 @@ def test_r10_sweep3_audit_closures_and_rmst_gam_lowdof_riesz_mod(tmp_path: Path)
         mu0_in=np.zeros(n_oal), mu1_in=np.zeros(n_oal), in_folds=f_oal, eta_clip=0.05,
     )
     assert np.all(np.isfinite(e_va_out))
+
+
+def test_r10_aud10_m3_p0_01_inner_fold_isolation_and_p0_02b_p2_01(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Closure regressions for AUD10-M3-P0-01, AUD10-M3-P0-02 (neural_numeric R9 parity), and AUD10-M3-P2-01."""
+    import ast
+
+    from oci.swarm_pipeline import feasibility as feas_mod
+    from oci.swarm_pipeline.neural_numeric import (
+        _UNIT_SPECS_R9,
+        _UNIT_SPECS_R10,
+        _parse_trailing_unit,
+        canonicalize_note_units_text,
+    )
+    from oci.swarm_pipeline.unified_v3 import (
+        UnifiedCausalPipelineV35,
+        _BlockBundle,
+        _fit_outer_fold_universe,
+    )
+
+    # ------------------------------------------------------------------
+    # 1. AUD10-M3-P0-01 (Part A): fixed-partition small_n_r9 boundary
+    #    crossing (21 -> 19 treated in outer tr) on BOTH M_in=3 and M_in=5,
+    #    verifying EXACT 0.0 diff on e_in, alpha0_in, alpha1_in, mu0_in, mu1_in!
+    # ------------------------------------------------------------------
+    rng = np.random.default_rng(20260301)
+    n_tr, n_va, n_q = 72, 18, 6
+    X_all = rng.normal(size=(n_tr + n_va + n_q, 8))
+    bf_tr = _BlockBundle(
+        {"manual": X_all[:n_tr]}, {"manual": [f"x{j}" for j in range(8)]}, ("manual",)
+    )
+    bf_va = _BlockBundle(
+        {"manual": X_all[n_tr : n_tr + n_va]}, {"manual": [f"x{j}" for j in range(8)]}, ("manual",)
+    )
+    bf_q = _BlockBundle(
+        {"manual": X_all[n_tr + n_va :]}, {"manual": [f"x{j}" for j in range(8)]}, ("manual",)
+    )
+    Y_cont = 1.2 * X_all[:n_tr, 0] - 0.7 * X_all[:n_tr, 1] + rng.normal(scale=0.5, size=n_tr)
+
+    captured_oal: list[dict[str, np.ndarray]] = []
+    orig_oal = feas_mod.fit_fold_local_oal_propensity_blend
+
+    def _spy_oal(**kwargs: Any) -> Any:
+        captured_oal.append(
+            {
+                "e_in": np.asarray(kwargs["e_in"], dtype=np.float64).copy(),
+                "alpha0_in": np.asarray(kwargs["alpha0_in"], dtype=np.float64).copy(),
+                "alpha1_in": np.asarray(kwargs["alpha1_in"], dtype=np.float64).copy(),
+                "mu0_in": np.asarray(kwargs["mu0_in"], dtype=np.float64).copy(),
+                "mu1_in": np.asarray(kwargs["mu1_in"], dtype=np.float64).copy(),
+            }
+        )
+        return orig_oal(**kwargs)
+
+    monkeypatch.setattr(feas_mod, "fit_fold_local_oal_propensity_blend", _spy_oal)
+
+    for m_in in (3, 5):
+        in_f = np.repeat(np.arange(m_in, dtype=np.int64), n_tr // m_in + 1)[:n_tr]
+        iva0 = np.where(in_f == 0)[0]
+        itr0 = np.where(in_f != 0)[0]
+        # Build A_21 with 17 treated in itr0 and 4 treated in iva0 (total 21 >= 20),
+        # then flip 2 treated rows inside iva0 -> A_19 has 19 < 20 (crosses small_n_r9!).
+        A_21 = np.zeros(n_tr, dtype=np.int8)
+        A_21[itr0[:17]] = 1
+        A_21[iva0[:4]] = 1
+        A_19 = A_21.copy()
+        A_19[iva0[:2]] = 0
+        assert int(np.sum(A_21)) == 21 and int(np.sum(A_19)) == 19
+        assert np.array_equal(A_21[itr0], A_19[itr0])
+
+        common_kw = dict(
+            bf_tr=bf_tr,
+            bf_va=bf_va,
+            bf_q=bf_q,
+            Y_tr_raw=Y_cont,
+            t_tr_norm=None,
+            ev_tr=None,
+            outcome_type="continuous",
+            fold_k=0,
+            mode="full",
+            alpha_grid=(0.0, 0.5, 1.0),
+            rmst_n_bins=12,
+            cf_trees=16,
+            seed=19,
+            v33_deep=True,
+            v34_hardened=True,
+            v35_enhanced=True,
+            use_arm_calibration=True,
+            use_cross_modal_riesz=True,
+            use_r9_nonlinear_screen=True,
+            use_r10_xmodal_bilin=True,
+            use_r10_prop_null_cand=True,
+            use_r10_oal_propensity=True,
+            in_folds_override=in_f,
+        )
+        captured_oal.clear()
+        _fit_outer_fold_universe(A_tr_int=A_21, **common_kw)
+        cap_21 = captured_oal[-1]
+        captured_oal.clear()
+        _fit_outer_fold_universe(A_tr_int=A_19, **common_kw)
+        cap_19 = captured_oal[-1]
+        for k_arr in ("e_in", "alpha0_in", "alpha1_in", "mu0_in", "mu1_in"):
+            diff_m = float(np.max(np.abs(cap_21[k_arr][iva0] - cap_19[k_arr][iva0])))
+            assert diff_m == 0.0, f"AUD10-M3-P0-01 leak (M_in={m_in}) on {k_arr}[iva0]: {diff_m}"
+
+    # ------------------------------------------------------------------
+    # 2. AUD10-M3-P0-01 (Part B): A_tr[0] flip when row 0 is in held-out
+    #    iva0 with cross-modal Riesz active, PLUS exact A <-> 1-A swap!
+    # ------------------------------------------------------------------
+    n_tr2, n_va2 = 90, 18
+    X_tab2 = rng.normal(size=(n_tr2 + n_va2, 6))
+    X_ts2 = rng.normal(size=(n_tr2 + n_va2, 6))
+    bf_tr2 = _BlockBundle(
+        {"manual": X_tab2[:n_tr2], "longitudinal_ts": X_ts2[:n_tr2]},
+        {"manual": [f"m{j}" for j in range(6)], "longitudinal_ts": [f"ts__labs__l{j}__last" for j in range(6)]},
+        ("manual", "longitudinal_ts"),
+    )
+    bf_va2 = _BlockBundle(
+        {"manual": X_tab2[n_tr2:], "longitudinal_ts": X_ts2[n_tr2:]},
+        {"manual": [f"m{j}" for j in range(6)], "longitudinal_ts": [f"ts__labs__l{j}__last" for j in range(6)]},
+        ("manual", "longitudinal_ts"),
+    )
+    bf_q2 = _BlockBundle(
+        {"manual": np.zeros((0, 6), dtype=np.float64), "longitudinal_ts": np.zeros((0, 6), dtype=np.float64)},
+        {"manual": [f"m{j}" for j in range(6)], "longitudinal_ts": [f"ts__labs__l{j}__last" for j in range(6)]},
+        ("manual", "longitudinal_ts"),
+    )
+    in_f2 = np.arange(n_tr2, dtype=np.int64) % 3
+    iva0_2 = np.where(in_f2 == 0)[0]
+    assert 0 in iva0_2
+    A_base2 = (rng.uniform(size=n_tr2) < expit(0.7 * X_tab2[:n_tr2, 0] * X_ts2[:n_tr2, 0])).astype(np.int8)
+    A_base2[0] = 0
+    A_flip0 = A_base2.copy()
+    A_flip0[0] = 1  # Flips A_tr[0] inside held-out fold 0!
+    Y_bin2 = (rng.uniform(size=n_tr2) < expit(0.8 * X_tab2[:n_tr2, 0] + 0.5 * A_base2)).astype(np.float64)
+    kw2 = dict(
+        bf_tr=bf_tr2,
+        bf_va=bf_va2,
+        bf_q=bf_q2,
+        Y_tr_raw=Y_bin2,
+        t_tr_norm=None,
+        ev_tr=None,
+        outcome_type="binary",
+        fold_k=0,
+        mode="full",
+        alpha_grid=(0.0, 0.5, 1.0),
+        rmst_n_bins=12,
+        cf_trees=16,
+        seed=23,
+        v33_deep=True,
+        v34_hardened=True,
+        v35_enhanced=True,
+        use_arm_calibration=True,
+        use_cross_modal_riesz=True,
+        use_r9_nonlinear_screen=True,
+        use_r10_xmodal_bilin=True,
+        use_r10_prop_null_cand=True,
+        use_r10_bin_logodds_cal=True,
+        use_r10_oal_propensity=True,
+        in_folds_override=in_f2,
+    )
+    captured_oal.clear()
+    _fit_outer_fold_universe(A_tr_int=A_base2, **kw2)
+    cap_b2 = captured_oal[-1]
+    captured_oal.clear()
+    _fit_outer_fold_universe(A_tr_int=A_flip0, **kw2)
+    cap_f0 = captured_oal[-1]
+    for k_arr in ("e_in", "alpha0_in", "alpha1_in", "mu0_in", "mu1_in"):
+        diff_0 = float(np.max(np.abs(cap_b2[k_arr][iva0_2] - cap_f0[k_arr][iva0_2])))
+        assert diff_0 == 0.0, f"AUD10-M3-P0-01 A_tr[0] flip leak on {k_arr}[iva0]: {diff_0}"
+
+    # Verify exact A <-> 1 - A treatment-swap equivariance preserved under local arm orientation!
+    captured_oal.clear()
+    _fit_outer_fold_universe(A_tr_int=(1 - A_base2).astype(np.int8), **kw2)
+    cap_sw = captured_oal[-1]
+    assert float(np.max(np.abs(cap_sw["e_in"] - (1.0 - cap_b2["e_in"])))) <= 1e-12
+    assert float(np.max(np.abs(cap_sw["alpha1_in"] - cap_b2["alpha0_in"]))) <= 1e-11
+    assert float(np.max(np.abs(cap_sw["alpha0_in"] - cap_b2["alpha1_in"]))) <= 1e-11
+
+    monkeypatch.setattr(feas_mod, "fit_fold_local_oal_propensity_blend", orig_oal)
+
+    # ------------------------------------------------------------------
+    # 3. AUD10-M3-P0-01 (Part C): feasibility.py sparse-fold OAL fallback
+    #    must NEVER initialize from full-tr mean(a_tr) or leak a_tr[iva]!
+    # ------------------------------------------------------------------
+    n_sp = 60
+    X_sp = rng.normal(size=(n_sp, 8))
+    Y_sp = 1.5 * X_sp[:, 0] + rng.normal(scale=0.3, size=n_sp)
+    f_sp = np.repeat(np.array([0, 1, 2], dtype=np.int64), 20)
+    # Fold 0's itr (rows 20..59) has only 2 treated (< 3 -> skipped); iva (rows 0..19) has 8 treated.
+    a_sp1 = np.zeros(n_sp, dtype=np.int64)
+    a_sp1[0:8] = 1
+    a_sp1[20:22] = 1
+    a_sp2 = a_sp1.copy()
+    a_sp2[0:10] = 1  # Perturbs fold 0 ONLY; itr (rows 20..59) unchanged!
+    # Spy _dropped_propensity_resid_coupling_z to observe exact e_oal_in[f == 0]
+    seen_e_oal: list[np.ndarray] = []
+    orig_z = feas_mod._dropped_propensity_resid_coupling_z
+
+    def _spy_z(e_in_c: np.ndarray, e_o_in: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        seen_e_oal.append(np.asarray(e_o_in, dtype=np.float64).copy())
+        return orig_z(e_in_c, e_o_in, *args, **kwargs)
+
+    monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", _spy_z)
+    e_hi_var = np.clip(expit(3.0 * X_sp[:, 1]), 0.02, 0.98)
+    for a_cur in (a_sp1, a_sp2):
+        seen_e_oal.clear()
+        orig_oal(
+            X_tr=X_sp,
+            X_va=X_sp[:10],
+            a_tr_int=a_cur,
+            y_tr=Y_sp,
+            e_in=e_hi_var,
+            e_va=e_hi_var[:10],
+            alpha0_in=1.0 / (1.0 - e_hi_var),
+            alpha1_in=1.0 / e_hi_var,
+            alpha0_va=1.0 / (1.0 - e_hi_var[:10]),
+            alpha1_va=1.0 / e_hi_var[:10],
+            mu0_in=np.zeros(n_sp),
+            mu1_in=np.zeros(n_sp),
+            in_folds=f_sp,
+            eta_clip=0.05,
+        )
+        assert len(seen_e_oal) > 0
+        # Fold 0's itr has 2/40 = 0.05 treated -> must equal exact 0.05 (NOT mean(a_tr) = 10/60 or 12/60!)
+        for arr_e in seen_e_oal:
+            assert float(np.max(np.abs(arr_e[f_sp == 0] - 0.05))) == 0.0
+    monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", orig_z)
+
+    # ------------------------------------------------------------------
+    # 4. AUD10-M3-P0-02 (Part B): neural_numeric.py archival R9 parity
+    #    (_UNIT_SPECS_R9 restores [:19]; compositional SI strictly R10-only!)
+    # ------------------------------------------------------------------
+    assert len(_UNIT_SPECS_R10) - len(_UNIT_SPECS_R9) == 5
+    sample_r10_note = "panel 140 mEq/L, trace 1000 pmol/L, pressure 120 mmHg, dose 200 cGy"
+    # Archival R9 (extended_units=True, compositional_units=False): cGy -> Gy, but mEq/L, pmol/L, mmHg unchanged!
+    canon_r9 = canonicalize_note_units_text(
+        sample_r10_note, extended_units=True, allow_kv_ratios=True, compositional_units=False
+    )
+    assert "140 mEq/L" in canon_r9 and "1000 pmol/L" in canon_r9 and "120 mmHg" in canon_r9
+    assert "2 Gy" in canon_r9
+    # R10 (compositional_units=True): canonicalizes all three!
+    canon_r10 = canonicalize_note_units_text(
+        sample_r10_note, extended_units=True, allow_kv_ratios=True, compositional_units=True
+    )
+    assert "1e-06 mmol/L" in canon_r10 and "140 mEq/L" in canon_r10 and "120 mmHg" in canon_r10
+    _, fam_r9_pm, _, _ = _parse_trailing_unit(" pmol/L", 0, extended_units=True, compositional_units=False)
+    _, fam_r10_pm, _, _ = _parse_trailing_unit(" pmol/L", 0, extended_units=True, compositional_units=True)
+    assert fam_r9_pm == "unknown" and fam_r10_pm == "molar_conc"
+    _, fam_r9_meq, _, _ = _parse_trailing_unit(" mEq/L", 0, extended_units=True, compositional_units=False)
+    _, fam_r10_meq, _, _ = _parse_trailing_unit(" mEq/L", 0, extended_units=True, compositional_units=True)
+    assert fam_r9_meq == "unknown" and fam_r10_meq == "equiv_conc"
+
+    # Verify round9_unified() vs round10_unified() .fit()/.predict()/.save()/.load() parity with notes!
+    h_notes = tuple(
+        PatientHistory(
+            notes=(
+                PatientNote(
+                    day=-5.0,
+                    note_type="progress",
+                    text=f"trace assay {100.0 + 50.0 * (i % 7):.1f} pmol/L, pressure {110 + (i % 20)} mmHg",
+                ),
+            )
+        )
+        for i in range(60)
+    )
+    X_mn = rng.normal(size=(60, 4))
+    A_mn = (rng.uniform(size=52) < 0.5).astype(np.int8)
+    Y_mn = 0.5 * X_mn[:52, 0] + 0.4 * A_mn + rng.normal(scale=0.3, size=52)
+    st_mn = FactualStudy(
+        "r10_m3_p0_02b_parity",
+        "continuous",
+        "multimodal",
+        A_mn,
+        Y_mn,
+        8,
+        X_mn[:52],
+        X_mn[52:],
+        histories_ctx=h_notes[:52],
+        histories_q=h_notes[52:],
+    )
+    for label_e, est_ctor in (
+        ("r9", UnifiedCausalPipelineV35.round9_unified),
+        ("r10", UnifiedCausalPipelineV35.round10_unified),
+    ):
+        kw_e = dict(n_folds=2, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, cf_trees=12)
+        p_fp = est_ctor(**kw_e).fit_predict(st_mn, seed=0)
+        m_fit = est_ctor(**kw_e).fit(st_mn, seed=0)
+        q_c = QueryCohort.from_study(st_mn)
+        p_pr = m_fit.predict(q_c)
+        assert float(np.max(np.abs(p_pr.cate - p_fp.cate))) < 1e-5, f"{label_e} fit/predict mismatch"
+        d_sv = tmp_path / f"sv_{label_e}"
+        m_fit.save(d_sv, as_directory=True)
+        p_ld = UnifiedCausalPipelineV35.load(d_sv).predict(q_c)
+        assert float(np.max(np.abs(p_ld.cate - p_pr.cate))) == 0.0, f"{label_e} save/load mismatch"
+
+    # ------------------------------------------------------------------
+    # 5. AUD10-M3-P2-01: zero duplicate method definitions in featurizer_v2.py
+    # ------------------------------------------------------------------
+    f2_path = Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline" / "featurizer_v2.py"
+    f2_tree = ast.parse(f2_path.read_text(encoding="utf-8"), filename=str(f2_path))
+    for node in ast.walk(f2_tree):
+        if isinstance(node, ast.ClassDef):
+            mnames = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            dups = sorted({m for m in mnames if mnames.count(m) > 1})
+            assert not dups, f"Duplicate methods on {node.name} in featurizer_v2.py: {dups}"
 

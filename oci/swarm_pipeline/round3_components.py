@@ -5596,8 +5596,17 @@ def fit_calibrated_riesz_sl_arm(
                 )
                 # Strictly (X, A)-only LOO ridge propensity for direct cross-modal screening (P1-01B):
                 # guarantees exact 0.0 Y_tr dependence in direct-basis screening while preserving
-                # O(d_p) pool rotation invariance and A <-> 1 - A swap equivariance.
-                t_phys_itr = t_phys_s[s_itr] if t_phys_s is not None else None
+                # O(d_p) pool rotation invariance, A <-> 1 - A swap equivariance, and exact 0.0
+                # inner-fold isolation (orient physical arm strictly from training row s_itr[0]).
+                if t_phys_s is not None:
+                    t_loc_itr = t_s[s_itr]
+                    t_phys_itr = (
+                        (1.0 - t_loc_itr)
+                        if (t_loc_itr.size > 0 and float(t_loc_itr[0]) > 0.5)
+                        else t_loc_itr
+                    )
+                else:
+                    t_phys_itr = None
                 e_xa_itr_c = _strict_xa_loo_propensity(
                     x_fit,
                     sub_pools,
@@ -6066,7 +6075,15 @@ def fit_calibrated_riesz_sl_arm(
         else:
             x_fit, x_eval = X_tr_xa[itr], X_tr_xa[iva]
             m_pools = pool_slices
-        t_phys_m = t_phys_tr[itr] if t_phys_tr is not None else None
+        if t_phys_tr is not None:
+            t_loc_m = t_f[itr]
+            t_phys_m = (
+                (1.0 - t_loc_m)
+                if (t_loc_m.size > 0 and float(t_loc_m[0]) > 0.5)
+                else t_loc_m
+            )
+        else:
+            t_phys_m = None
         e_phys_itr_m = (
             _align_e_mj_to_indices(e_phys_mj_by_fold, int(m), itr, e_phys_tr_in[itr])
             if (e_phys_tr_in is not None)

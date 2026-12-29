@@ -4028,6 +4028,7 @@ def _preprocess_query_cohort(
         from .neural_numeric import canonicalize_note_units_text
         from .schema import PatientHistory, PatientNote
 
+        r10_comp_units = bool(state.estimator_config.get("use_r10_scale_aware_numkm", False))
         canon_h: list[Any] = []
         for h in hists:
             notes = getattr(h, "notes", None)
@@ -4040,6 +4041,7 @@ def _preprocess_query_cohort(
                             str(nt.text),
                             extended_units=state.r9_num_syntax,
                             allow_kv_ratios=state.r9_num_syntax,
+                            compositional_units=r10_comp_units,
                         ),
                     )
                     for nt in notes

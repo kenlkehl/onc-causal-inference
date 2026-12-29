@@ -203,10 +203,10 @@ _UNIT_SPECS: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*(?:L|liters?)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
 )
 
-# Round 9/10 opt-in extended SI units (fixes [:24] slice to retain mEq/L, mmol/L, umol/L, mol/L, mmHg
-# + compound flow/rate/area/dose + spelled-out SI units + Gy).
+# Round 9 opt-in extended SI units (archival 5a8fd576 exact [:19] slice + compound flow/rate/area/dose
+# + spelled-out SI units + Gy).
 _UNIT_SPECS_R9: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
-    *_UNIT_SPECS[:24],
+    *_UNIT_SPECS[:19],
     # Compound physical flow/rate/area/dose units (checked BEFORE simple volume/mass units)
     (re.compile(rf"^\s*mL\s*/\s*min\s*/\s*1\.73\s*m(?:\^?2|\u00b2)\b{_NO_TRAIL_DIV}", re.I), "vol_rate_bsa", 1.0, "mL/min/1.73m2"),
     (re.compile(rf"^\s*mL\s*/\s*min\b{_NO_TRAIL_DIV}", re.I), "vol_rate", 1.0, "mL/min"),
@@ -242,6 +242,13 @@ _UNIT_SPECS_R9: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
     (re.compile(rf"^\s*(?:millilit(?:er|re)s?|mL|ml|cc)\b{_NO_TRAIL_DIV}", re.I), "volume", 1.0, "mL"),
     (re.compile(rf"^\s*(?:decilit(?:er|re)s?|dL)\b{_NO_TRAIL_DIV}", re.I), "volume", 100.0, "mL"),
     (re.compile(rf"^\s*(?:[Ll]it(?:er|re)s?|L)\b{_NO_TRAIL_DIV}"), "volume", 1000.0, "mL"),
+)
+
+# Round 10 opt-in extended SI units (restores [:24] slice to retain mEq/L, mmol/L, umol/L, mol/L, mmHg
+# alongside the Round 9 compound/spelled-out specs; strictly gated behind compositional_units=True).
+_UNIT_SPECS_R10: tuple[tuple[re.Pattern[str], str, float, str], ...] = (
+    *_UNIT_SPECS[:24],
+    *_UNIT_SPECS_R9[19:],
 )
 
 _IQR_TO_SD = 1.3489795003921634
@@ -452,7 +459,11 @@ def _parse_trailing_unit_si_compositional(tail: str) -> tuple[int, str, float, s
 
 
 def _parse_trailing_unit(
-    raw: str, pos: int, *, extended_units: bool = False
+    raw: str,
+    pos: int,
+    *,
+    extended_units: bool = False,
+    compositional_units: bool = False,
 ) -> tuple[int, str, float, str]:
     """Parse optional immediately following scientific multiplier + physical SI unit.
 
@@ -484,13 +495,17 @@ def _parse_trailing_unit(
             return pos + m_sci.end(), "overflow", float("nan"), ""
         return pos + m_sci.end(), "count_per_vol", float(mult), "/uL"
 
-    specs = _UNIT_SPECS_R9 if extended_units else _UNIT_SPECS
+    specs = (
+        _UNIT_SPECS_R10
+        if compositional_units
+        else (_UNIT_SPECS_R9 if extended_units else _UNIT_SPECS)
+    )
     for pat, fam, mult, canon in specs:
         m_u = pat.match(tail)
         if m_u is not None:
             return pos + m_u.end(), fam, float(mult), canon
 
-    if extended_units:
+    if compositional_units:
         comp = _parse_trailing_unit_si_compositional(tail)
         if comp is not None:
             end_rel, fam_c, mult_c, canon_c = comp
@@ -535,7 +550,11 @@ _DATE_KV_KEYS: frozenset[str] = frozenset(
 
 
 def _excluded_spans(
-    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+    text: str,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for pat in (
@@ -556,7 +575,12 @@ def _excluded_spans(
     for m in _SHORT_MD_DATE_RE.finditer(text):
         mo, dy = int(m.group(1)), int(m.group(2))
         if dy <= _MONTH_MAX_DAYS[mo]:
-            _, u_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
+            _, u_fam, _, _ = _parse_trailing_unit(
+                text,
+                m.end(),
+                extended_units=extended_units,
+                compositional_units=compositional_units,
+            )
             if u_fam == "unknown":
                 is_kv_ratio = False
                 if allow_kv_ratios:
@@ -629,7 +653,11 @@ def _looks_like_date_tuple(raw_vals: Sequence[str]) -> bool:
 
 
 def _expand_parallel_slash_pairs(
-    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+    text: str,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> str:
     """Expand unambiguous parallel slash lists ('L1/L2 v1/v2 <unit>' -> 'L1 v1 <unit>, L2 v2 <unit>').
 
@@ -641,7 +669,12 @@ def _expand_parallel_slash_pairs(
     """
     if not text or "/" not in text:
         return text
-    blocked = _excluded_spans(text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
+    blocked = _excluded_spans(
+        text,
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
+    )
     out_parts: list[str] = []
     cursor = 0
     changed = False
@@ -666,7 +699,12 @@ def _expand_parallel_slash_pairs(
         if any(lb in _UNIT_LIKE_SLASH_DENOMS for lb in low_labels[1:]):
             continue
         # Check optional shared trailing physical unit right after the last value
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(
+            text,
+            m.end(),
+            extended_units=extended_units,
+            compositional_units=compositional_units,
+        )
         has_unit = unit_fam not in ("unknown", "overflow")
         raw_unit_str = text[m.end() : unit_end].strip() if has_unit else ""
         # Require affirmative measurement evidence: physical unit OR explicit ':'/'=' with non-date values
@@ -715,7 +753,11 @@ _SLASH_NUMERIC_PAIR_RE = re.compile(
 
 
 def _propagate_slash_numeric_trailing_unit(
-    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+    text: str,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> str:
     """Propagate a recognized trailing SI unit across a paired numeric slash ('120/80 mmHg').
 
@@ -725,7 +767,12 @@ def _propagate_slash_numeric_trailing_unit(
     """
     if not text or "/" not in text:
         return text
-    blocked = _excluded_spans(text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
+    blocked = _excluded_spans(
+        text,
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
+    )
     out_parts: list[str] = []
     cursor = 0
     changed = False
@@ -734,7 +781,12 @@ def _propagate_slash_numeric_trailing_unit(
             continue
         if _overlaps_any(m.start(), m.end(), blocked):
             continue
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(
+            text,
+            m.end(),
+            extended_units=extended_units,
+            compositional_units=compositional_units,
+        )
         if unit_fam in ("unknown", "overflow"):
             continue
         raw_unit = text[m.end() : unit_end].strip()
@@ -751,7 +803,7 @@ def _propagate_slash_numeric_trailing_unit(
 
 
 def _propagate_shared_head_trailing_unit(
-    text: str, *, extended_units: bool = False
+    text: str, *, extended_units: bool = False, compositional_units: bool = False
 ) -> str:
     """Propagate a trailing physical unit across parallel phrases sharing the same head noun.
 
@@ -768,7 +820,12 @@ def _propagate_shared_head_trailing_unit(
     for m in _SHARED_HEAD_UNIT_LIST_RE.finditer(text):
         if m.start() < cursor:
             continue
-        unit_end, unit_fam, _, _ = _parse_trailing_unit(text, m.end(), extended_units=extended_units)
+        unit_end, unit_fam, _, _ = _parse_trailing_unit(
+            text,
+            m.end(),
+            extended_units=extended_units,
+            compositional_units=compositional_units,
+        )
         if unit_fam in ("unknown", "overflow"):
             continue
         raw_unit = text[m.end() : unit_end].strip()
@@ -800,12 +857,21 @@ def _detect_preceding_comparator(raw: str, pos: int) -> tuple[str, int]:
 
 
 def _find_clause_span_mentions(
-    raw: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+    raw: str,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> list[_ParsedSpanMention]:
     """Find all valid numeric measurement spans in ``raw`` (after Unicode-minus normalization)."""
     if not raw or HTR_NUMBER_PATTERN.search(raw) is None:
         return []
-    blocked = _excluded_spans(raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios)
+    blocked = _excluded_spans(
+        raw,
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
+    )
     kept: list[_ParsedSpanMention] = []
     consumed_until = 0
 
@@ -818,7 +884,10 @@ def _find_clause_span_mentions(
             continue
         tok = m.group(0)
         unit_end, unit_fam, unit_mult, canon_unit = _parse_trailing_unit(
-            raw, me, extended_units=extended_units
+            raw,
+            me,
+            extended_units=extended_units,
+            compositional_units=compositional_units,
         )
         if unit_fam == "overflow":
             consumed_until = unit_end
@@ -893,6 +962,7 @@ def _extract_masked_clause_mentions_full(
     mask_token: str = "[MASK]",
     extended_units: bool = False,
     allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> tuple[str, tuple[float, ...], tuple[str, ...], tuple[str, ...]]:
     """Extract canonicalized numeric measurements, unit families, and typed comparators."""
     raw = _propagate_slash_numeric_trailing_unit(
@@ -901,18 +971,24 @@ def _extract_masked_clause_mentions_full(
                 str(clause or "").replace("\u2212", "-"),
                 extended_units=extended_units,
                 allow_kv_ratios=allow_kv_ratios,
+                compositional_units=compositional_units,
             ),
             extended_units=extended_units,
+            compositional_units=compositional_units,
         ),
         extended_units=extended_units,
         allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
     )
     if not raw:
         return "", (), (), ()
     if mask_token and mask_token in raw:
         raw = raw.replace(mask_token, " ")
     kept = _find_clause_span_mentions(
-        raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+        raw,
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
     )
     if not kept:
         return raw, (), (), ()
@@ -944,7 +1020,11 @@ def extract_masked_clause_mentions(
 
 
 def canonicalize_note_units_text(
-    text: str, *, extended_units: bool = False, allow_kv_ratios: bool = False
+    text: str,
+    *,
+    extended_units: bool = False,
+    allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> str:
     """Row-independent SI physical unit canonicalization of raw clinical text (ZERO lab names).
 
@@ -961,16 +1041,22 @@ def canonicalize_note_units_text(
                 str(text).replace("\u2212", "-"),
                 extended_units=extended_units,
                 allow_kv_ratios=allow_kv_ratios,
+                compositional_units=compositional_units,
             ),
             extended_units=extended_units,
+            compositional_units=compositional_units,
         ),
         extended_units=extended_units,
         allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
     )
     if HTR_NUMBER_PATTERN.search(raw) is None:
         return raw
     kept = _find_clause_span_mentions(
-        raw, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+        raw,
+        extended_units=extended_units,
+        allow_kv_ratios=allow_kv_ratios,
+        compositional_units=compositional_units,
     )
     if not kept:
         return raw
@@ -997,6 +1083,7 @@ def canonicalize_study_notes_units(
     *,
     extended_units: bool = False,
     allow_kv_ratios: bool = False,
+    compositional_units: bool = False,
 ) -> FactualStudy:
     """Return a shallow FactualStudy copy with SI physical units canonicalized per note independently."""
     if study.histories_ctx is None and study.histories_q is None:
@@ -1015,7 +1102,10 @@ def canonicalize_study_notes_units(
                     day=nt.day,
                     note_type=nt.note_type,
                     text=canonicalize_note_units_text(
-                        nt.text, extended_units=extended_units, allow_kv_ratios=allow_kv_ratios
+                        nt.text,
+                        extended_units=extended_units,
+                        allow_kv_ratios=allow_kv_ratios,
+                        compositional_units=compositional_units,
                     ),
                 )
                 for nt in h.notes
@@ -1095,6 +1185,7 @@ def parse_patient_numeric_mentions(
     max_window_words: int = 44,
     use_copy_forward_dedup: bool = False,
     use_paraphrase_numkm: bool = False,
+    use_r10_scale_aware_numkm: bool = False,
 ) -> list[RawPatientMention]:
     """Strictly row-independent & note-order-invariant parsing of one PatientHistory.
 
@@ -1107,7 +1198,8 @@ def parse_patient_numeric_mentions(
     if history is None:
         return []
     r9_cf = bool(use_copy_forward_dedup)
-    r9_syntax = bool(use_copy_forward_dedup or use_paraphrase_numkm)
+    r10_comp_units = bool(use_r10_scale_aware_numkm)
+    r9_syntax = bool(use_copy_forward_dedup or use_paraphrase_numkm or r10_comp_units)
     cap_m = (
         int(max_mentions_per_patient)
         if max_mentions_per_patient is not None
@@ -1179,6 +1271,7 @@ def parse_patient_numeric_mentions(
                 mask_token=mask_token,
                 extended_units=r9_syntax,
                 allow_kv_ratios=r9_syntax,
+                compositional_units=r10_comp_units,
             )
             if not vals:
                 continue
@@ -1340,6 +1433,7 @@ class NeuralNumericMentionEncoder:
         encode_fn_id: str | None = None,
         use_copy_forward_dedup: bool = False,
         use_paraphrase_numkm: bool = False,
+        use_r10_scale_aware_numkm: bool = False,
     ) -> None:
         self.model_name_or_path = (
             DEFAULT_CLINICAL_ENCODER_PATH
@@ -1361,6 +1455,7 @@ class NeuralNumericMentionEncoder:
         self.use_global_cache = bool(use_global_cache)
         self.use_copy_forward_dedup = bool(use_copy_forward_dedup)
         self.use_paraphrase_numkm = bool(use_paraphrase_numkm)
+        self.use_r10_scale_aware_numkm = bool(use_r10_scale_aware_numkm)
         self._encode_fn = encode_fn
         self._encode_fn_id = encode_fn_id or (
             f"custom:{id(encode_fn)}" if encode_fn is not None else None
@@ -2139,6 +2234,7 @@ class NeuralNumericMentionEncoder:
                 strip_markdown=self.strip_markdown,
                 use_copy_forward_dedup=self.use_copy_forward_dedup,
                 use_paraphrase_numkm=self.use_paraphrase_numkm,
+                use_r10_scale_aware_numkm=self.use_r10_scale_aware_numkm,
             )
             for h in hist_ctx
         ]
@@ -2162,6 +2258,7 @@ class NeuralNumericMentionEncoder:
                     strip_markdown=self.strip_markdown,
                     use_copy_forward_dedup=self.use_copy_forward_dedup,
                     use_paraphrase_numkm=self.use_paraphrase_numkm,
+                    use_r10_scale_aware_numkm=self.use_r10_scale_aware_numkm,
                 )
                 for h in hist_q
             ]
@@ -2281,6 +2378,7 @@ class NeuralNumericMentionEncoder:
                 strip_markdown=self.strip_markdown,
                 use_copy_forward_dedup=self.use_copy_forward_dedup,
                 use_paraphrase_numkm=self.use_paraphrase_numkm,
+                use_r10_scale_aware_numkm=self.use_r10_scale_aware_numkm,
             )
             for h in histories
         ]
