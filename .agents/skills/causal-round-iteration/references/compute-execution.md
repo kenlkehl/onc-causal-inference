@@ -1,107 +1,128 @@
-# Compute Execution Playbook: `camus` Local Burst & GCP Spot VM
+# Compute Execution Playbook: Local Burst, GCP Spot, Parser-Verified CLIs & Custody Continuity
 
-Reference companion to [SKILL.md](../SKILL.md). Both **`camus` local multi-CPU/GPU burst** and **GCP Spot VM (`oci-r9-spot-cpu`)** are first-class execution paths, automated via [launch_sweep.sh](../scripts/launch_sweep.sh).
+Reference companion to [SKILL.md](../SKILL.md). Both local multi-CPU/GPU burst and GCP Spot VM execution are first-class paths, automated via [launch_sweep.sh](../scripts/launch_sweep.sh).
 
 ---
 
-## 1. Universal Execution Rules (Local & Cloud)
+## 1. Universal Reproducibility & Hygiene Rules
 
-1. **Pin native math & tokenizer threads to `1` on every worker** (prevents L3 cache thrashing across parallel Python workers):
+1. **Actively set (overwrite, never `setdefault`) deterministic offline & single-thread env vars** before importing numerical/ML libraries:
    ```bash
    export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
           NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 NUMBA_NUM_THREADS=1 \
           RAYON_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
-          HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
+          HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
           PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
    ```
-2. **One parallelism axis at a time (NEVER nest study workers × `n_fold_jobs=5`):**
-   - **Multi-study / multi-draw sweeps & Probe 6:** set `n_fold_jobs=1` and parallelize across studies/draws (`--workers`).
-   - **Single-study interactive debugging:** run 1 process with `n_fold_jobs=5`.
-3. **CPU-locked determinism vs GPU dev acceleration:**
-   - **Mandatory CPU lock (`CUDA_VISIBLE_DEVICES=""`, `neural_device="cpu"`):** Gate-6 invariance probes, query-batch independence (`0.0` exact parity), final pre-freeze dev validation, mandatory prior-`*_dev` backward regression, and one-shot blind `adv_rN_sealed` evaluation.
-   - **Optional GPU acceleration (`neural_device="cuda"`):** Fast M2 local iterative ablations on `camus` (frozen TinyOncBERT uses `<0.25 GiB` VRAM per worker, cutting ~30–55 s/study).
-4. **Drained endpoint ban:** **Strict ZERO traffic to drained hosts such as `sn4622130540`**. Never send LLM, vLLM, or health-check requests to retired/drained endpoints.
-5. **Storage hygiene:** Always write outputs, checkpoints, and scratch logs to `/data1` (1.8 TiB free on `camus`) — **never `/tmp`** (historically ~98% full on local root disk).
+2. **One parallelism axis at a time:** NEVER nest study workers × `n_fold_jobs=5`.
+   - Multi-study sweeps, Probe 6, & authoritative prior-dev diagnostics: `n_fold_jobs=1` + parallel study workers.
+   - Single-study local debugging only: 1 study process + `n_fold_jobs=5`.
+3. **CPU-locked authoritative execution (`CUDA_VISIBLE_DEVICES=""`, `neural_device="cpu"`):** Mandatory for Gate-6 invariance probes, query-batch independence, authoritative M3 prior-`*_dev` regression, and one-shot blind `adv_rN_sealed` evaluation. Optional GPU acceleration (`neural_device="cuda"`) is permitted ONLY for fast M2 local dev ablations.
+4. **Drained endpoint ban:** Strict ZERO traffic to drained hosts such as `sn4622130540`.
+5. **Storage & host distinction:** Local compute host (`kehl-lab`, 16 logical threads, 376 GiB RAM, 2× RTX A6000) mounts persistent NFS storage from `camus` at **`/data1`** (~1.8 TiB free). Local root disk (`/tmp`) has historically hovered near ~98% utilization — ALWAYS write artifacts, checkpoints, and launcher staging files to `/data1`, never `/tmp`.
 
 ---
 
-## 2. Path A — `camus` Local Multi-CPU / GPU Burst
+## 2. Parser-Verified CLI Command Specifications
 
-Prefer `camus` local execution whenever running directly on `camus` for unit tests, Probe 6 (~3 min), single-law ablations (≤30-min sprint time-box), targeted dev checks, or moderate sweeps where cloud cold-start/sync (~5–15 min) outweighs wall-time savings.
+Every command below matches the repository's actual `argparse` interfaces (`run_r10_dev_sweep.py`, `run_prior_dev_regression.py`, `run_r10_sealed_eval.py`):
 
-### Hardware & Sizing Reference (`camus`)
-- **CPU:** Intel Xeon Gold 6244 (8 physical cores / 16 logical threads), **376 GiB RAM** (~200+ GiB free).
-- **GPUs:** 2× NVIDIA RTX A6000 (48 GiB VRAM each; 96 GiB total).
-- **Python Environment:** `/home/klkehl/thisenv/bin/python` (Python 3.13.7, PyTorch CUDA, scikit-learn, LightGBM, econml, lifelines, offline TinyOncBERT at `/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d`).
+| Workflow | Script | Output Arg | Worker Arg | Key Required Flags |
+|---|---|---|---|---|
+| Dev baselines & candidate sweep | `scripts/swarm/run_r10_dev_sweep.py` | `--output-dir` | `--workers` | `--variant {v35_base,round9_unified,round10_unified}`, `--baseline-dir`, `--r9-baseline-dir` |
+| Mandatory prior-`*_dev` diagnostic | `.agents/skills/causal-round-iteration/scripts/run_prior_dev_regression.py` | `--out-dir` | `--workers` | `--mode authoritative`, `--repo`, `--round 10`, `--models V35_BASE,round9_unified,round10_unified` |
+| One-shot blind sealed eval | `scripts/swarm/run_r10_sealed_eval.py` | `--output-dir` | `--n-workers` | `--confirm-sealed-unseal`, `--expected-git-head <40-hex>`, `--run-gate6-probes` |
+| Authoritative offline verify | `scripts/swarm/run_r10_sealed_eval.py` | `--output-dir` | N/A | `--verify-only`, `--expected-git-head`, `--expected-commitments-sha256`, `--expected-claim-sha256`, `--expected-gate6-sha256`, `--report-out` |
 
-### Worker Allocation Guidelines
-| Workload | Recommended Settings | Notes |
-|---|---|---|
-| Solo full dev sweep or prior-`*_dev` regression | `--workers 12`, `n_fold_jobs=1`, `CUDA_VISIBLE_DEVICES=""` | Leaves 4 logical threads for OS/NFS/auditors |
-| Two co-running `impl-*` tracks | 6 workers each (`n_fold_jobs=1`), Track A `CUDA_VISIBLE_DEVICES=0`, Track B `CUDA_VISIBLE_DEVICES=1` | Optional core pinning (`taskset -c 0-7` / `8-15`) |
-| Single-law rapid ablation | 1 study × `n_fold_jobs=5` (GPU optional) | ~2–3 min/study; fits comfortably inside 30-min sprint box |
-| Gate-6 probes + Probe 6 (`d=200`, 5 seeds) | `--workers 5`, `n_fold_jobs=1`, `CUDA_VISIBLE_DEVICES=""` | ~3 min total |
-| Local vLLM inference (if prose/LLM workflow used) | Verify local active port/service first; never contact `sn4622130540` | Confirm GPU VRAM headroom before co-scheduling |
+### 2.1 Paired M2 Dev Baselines & Candidate Sweep (Local Burst)
+```bash
+# 1. Paired V35_BASE baseline on adv_r10_dev (M1 dev lock commit)
+.agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
+  --mode local \
+  --repo /data1/ken/pcori_dev/r10-freeze \
+  --expected-git-head <M1_DEV_LOCK_SHA> \
+  --command "~/thisenv/bin/python scripts/swarm/run_r10_dev_sweep.py --variant v35_base --output-dir /data1/ken/pcori_dev/r10_dev_v35_base --workers 12"
 
-### Invoking via `launch_sweep.sh`
+# 2. Paired round9_unified baseline on adv_r10_dev (M1 dev lock commit)
+.agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
+  --mode local \
+  --repo /data1/ken/pcori_dev/r10-freeze \
+  --expected-git-head <M1_DEV_LOCK_SHA> \
+  --command "~/thisenv/bin/python scripts/swarm/run_r10_dev_sweep.py --variant round9_unified --output-dir /data1/ken/pcori_dev/r10_dev_round9 --workers 12"
+
+# 3. Candidate round10_unified sweep scored against BOTH paired baselines
+.agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
+  --mode local \
+  --repo /data1/ken/pcori_dev/r10-freeze \
+  --expected-git-head <CAND_SHA> \
+  --command "~/thisenv/bin/python scripts/swarm/run_r10_dev_sweep.py --variant round10_unified --output-dir /data1/ken/pcori_dev/r10_dev_cand --baseline-dir /data1/ken/pcori_dev/r10_dev_v35_base --r9-baseline-dir /data1/ken/pcori_dev/r10_dev_round9 --workers 12 --run-gate6-probes"
+```
+
+### 2.2 Mandatory M3 Prior-`*_dev` Diagnostic (Local Burst)
 ```bash
 .agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
   --mode local \
-  --repo /data1/ken/pcori_dev/rN-freeze \
-  --command "~/thisenv/bin/python scripts/swarm/run_r10_dev_sweep.py --workers 12 --out-dir /data1/ken/pcori_dev/r10_dev_sweep"
+  --repo /data1/ken/pcori_dev/r10-freeze \
+  --expected-git-head <EXEC_HEAD> \
+  --expected-oci-tree <OCI_TREE_SHA1> \
+  --command "~/thisenv/bin/python .agents/skills/causal-round-iteration/scripts/run_prior_dev_regression.py --mode authoritative --repo /data1/ken/pcori_dev/r10-freeze --round 10 --models V35_BASE,round9_unified,round10_unified --workers 12 --out-dir /data1/ken/pcori_dev/r10_prior_dev_m3"
 ```
 
 ---
 
-## 3. Path B — GCP Spot VM Burst (`oci-r9-spot-cpu`)
+## 3. GCP Spot VM Lifecycle, Sync, Preemption Recovery & Custody Verification
 
-Use an ephemeral GCP Spot VM for large multi-draw sweeps (e.g., 144-job `adv_rN_dev` sweeps, 200+ job prior-`*_dev` regressions, or 768-job one-shot `adv_rN_sealed` evaluations).
+> **Dated capacity & price estimates (`2026-12-25`):** `oci-r9-spot-cpu` (`c3-highcpu-176`, 176 vCPU, 352 GiB RAM, `us-central1-a`, project `profile-notes`, est. ~$2.65/hr Spot; `--workers 160` / `--n-workers 160`) and optional GPU Spot alternatives (`g4-standard-96`/`192`) vary dynamically by zone and supply. Always record actual wall-time and VM status timestamps rather than assuming fixed rates. Never touch unrelated running VMs in `profile-notes`.
 
-### Canonical Spot Configuration
-- **Project:** `profile-notes`
-- **Primary CPU-Locked VM:** `oci-r9-spot-cpu` (`c3-highcpu-176`, 176 Intel Sapphire Rapids vCPUs, 352 GiB RAM, `us-central1-a`, ~$2.65/hr Spot; run `--workers 145..160` with `n_fold_jobs=1`, `CUDA_VISIBLE_DEVICES=""`).
-  - Delivers ~9–11× wall-clock speedup over local `camus` (~10–15 min for 144-job dev sweep; ~25–35 min for 768-job sealed eval; ~$1–$2 total cost).
-- **Optional GPU Spot Alternative (only if GPU MIL/TinyOncBERT acceleration is explicitly needed):** `g4-standard-96` (2× RTX PRO 6000, 96 vCPUs) or `g4-standard-192` (4× RTX PRO 6000, 192 vCPUs) in `us-central1-{b,c,f}`.
-- **NEVER touch unrelated running VMs** in `profile-notes`.
+### 3.1 Pre-Launch Synchronization & Environment Parity Preflight
+Before launching any authoritative remote sweep on a Spot VM, verify:
+1. **Exact Git commit & full history:** Remote repo is clean (`git status --porcelain --ignored` = `0` bytes), checked out at exact `<EXEC_HEAD>`, with `<FROZEN_EST_SHA>` AND archival Round 9 baseline commit (`5a8fd5769d97db9aac069d4461b56c88ae3bd84b`) present in remote Git history (never a shallow clone lacking archival objects!).
+2. **Environment & encoder parity:** Remote `~/thisenv/bin/python` matches Python `3.13.x` and package lock, AND remote TinyOncBERT weights (`a7c69f15...`), tokenizer bundle (`34a7a2a4...`), and `tokenizer.json` (`9355eae8...`) match pinned SHA-256 commitments.
+3. **Exclusive VM ownership:** `launch_sweep.sh` queries initial VM state BEFORE calling `instances start` and **refuses** to hijack an already-`RUNNING` VM.
+4. **Independent lifetime safety ceiling:** Pass `--max-runtime-sec <sec>` (e.g. `7200` for 2 h) so the remote static script runs under a bounded deadline and triggers OS self-shutdown even if the invoking workstation drops offline and its local `EXIT` trap cannot run.
 
-### Mandatory Safe Lifecycle (Guaranteed `$0` Idle Burn)
+### 3.2 Authenticated One-Shot Blind Sealed Launch (GCP Spot)
+```bash
+# Preview exact argument arrays (generated from the same command builders as live execution):
+.agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
+  --mode gcp-spot \
+  --vm oci-r9-spot-cpu \
+  --zone us-central1-a \
+  --project profile-notes \
+  --workdir '~/onc-causal-inference-swarm-lab' \
+  --auth-record /data1/ken/pcori_dev/r10_authorization_m4.json \
+  --expected-git-head <EXEC_HEAD> \
+  --expected-oci-tree <OCI_TREE_SHA1> \
+  --max-runtime-sec 7200 \
+  --pull-src '~/onc-causal-inference-swarm-lab/r10_sealed_out' \
+  --pull-dst /data1/ken/pcori_dev/r10_sealed_out \
+  --pull-claim-src '~/.r10_sealed_one_shot_claims' \
+  --pull-claim-dst /data1/ken/pcori_dev/r10_sealed_claim_archive \
+  --command "~/thisenv/bin/python scripts/swarm/run_r10_sealed_eval.py --confirm-sealed-unseal --expected-git-head <EXEC_HEAD> --output-dir r10_sealed_out --n-workers 160 --run-gate6-probes" \
+  --dry-run
+```
+*(Note: When `REPO_ROOT` on the VM is `~/onc-causal-inference-swarm-lab`, `REPO_ROOT.parent / ".r10_sealed_one_shot_claims"` resolves to `~/.r10_sealed_one_shot_claims`!)*
 
-1. **Always use static SCP'd launcher scripts** — NEVER pass inline `$(...)`, backticks, or `{a,b}` expansions inside `gcloud compute ssh ... --command=...` (keeps prefix-matching approvals clean and avoids shell-quoting bugs).
-2. **Always checkpoint per-job artifacts atomically** (`<job>.json` + `.npz`) so Spot preemption (30 s notice) resumes cleanly with zero lost work.
-3. **Standard automated sequence via `launch_sweep.sh`:**
+### 3.3 Pre-Shutdown Custody Verification & Failure / Preemption Recovery State Machine
+1. **Remote Custody Manifest:** Before returning, the static launcher hashes EVERY file inside `--pull-src` (`predictions/*.npz`, `jobs/*.json`, `emission_commitments.jsonl`, `scorecard.json`, `gate6_probes.json`, `one_shot_execution_claim.json`) AND `--pull-claim-src` (`adv_r10_sealed.claim.json`, `adv_r10_sealed.completed_jobs.jsonl`, `adv_r10_sealed.ledger_head.json`) into a run-specific SHA-256 custody manifest.
+2. **Local Authenticated Pull:** `launch_sweep.sh` pulls both directories plus the custody manifest, asserts `>= 1` newly delivered file per requested directory, and recomputes every SHA-256 locally. Any missing file or digest mismatch stops compute (preserving the VM's persistent boot disk for recovery!) and exits **`87`**.
+3. **Guaranteed Terminal Shutdown:** The `EXIT`/`INT`/`TERM` trap is armed **BEFORE** `gcloud compute instances start` (reconciling partial starts!), performs bounded stop retries, and polls `gcloud compute instances describe --format="value(status)"` until exact **`TERMINATED`** (rejecting `RUNNING`, `STOPPING`, `STAGING`, or `UNKNOWN` with exit code **`86`** + escalation banner).
+4. **Spot Preemption Recovery (Claim-Aware):**
+   - If Spot preempts mid-run: do **NOT** start a fresh run or delete the external claim!
+   - Inspect the recovered `<suite>.claim.json` (`status == "in_progress"`) and `<suite>.ledger_head.json` on persistent disk.
+   - Re-launch ONLY on the identical `<EXEC_HEAD>` / `<OCI_TREE_SHA1>` with explicit `--resume-interrupted-run` so `run_r10_sealed_eval.py` verifies bit-identical provenance & ledger continuity and completes remaining jobs without violating one-shot custody.
+5. **Post-Run Verification:**
    ```bash
-   # Preview exact commands without touching GCP:
-   .agents/skills/causal-round-iteration/scripts/launch_sweep.sh \
-     --mode gcp-spot \
-     --vm oci-r9-spot-cpu \
-     --zone us-central1-a \
-     --project profile-notes \
-     --workdir '~/onc-causal-inference-swarm-lab' \
-     --pull-src '~/onc-causal-inference-swarm-lab/sweep_out' \
-     --pull-dst /data1/ken/pcori_dev/r10_sweep_out \
-     --command "~/thisenv/bin/python scripts/swarm/run_r10_dev_sweep.py --workers 160 --out-dir sweep_out" \
-     --dry-run
-   ```
-4. **Manual step-by-step equivalent (for reference or recovery):**
-   ```bash
-   # 1. Start VM
-   gcloud compute instances start oci-r9-spot-cpu --zone=us-central1-a --project=profile-notes
-
-   # 2. Copy static launcher script
-   gcloud compute scp /data1/ken/pcori_dev/sweep_launcher.sh oci-r9-spot-cpu:~/sweep_launcher.sh --zone=us-central1-a --project=profile-notes
-
-   # 3. Execute static script (clean prefix-matchable shape; no $(...) or {})
-   gcloud compute ssh oci-r9-spot-cpu --zone=us-central1-a --project=profile-notes --command="bash ~/sweep_launcher.sh"
-
-   # 4. Pull artifacts (+ external one-shot claim archive for sealed eval!)
-   gcloud compute scp --recurse oci-r9-spot-cpu:~/onc-causal-inference-swarm-lab/sweep_out /data1/ken/pcori_dev/r10_sweep_out --zone=us-central1-a --project=profile-notes
-
-   # 5. Mandatory immediate STOP + TERMINATED verification ($0 idle burn)
-   gcloud compute instances stop oci-r9-spot-cpu --zone=us-central1-a --project=profile-notes
-   gcloud compute instances describe oci-r9-spot-cpu --zone=us-central1-a --project=profile-notes --format="value(status)"
-   ```
-5. **Post-run audit check:** Always record the final `TERMINATED` status timestamp in `honesty_rN.md` and run:
-   ```bash
+   # Confirm zero stray running VMs:
    gcloud compute instances list --project=profile-notes --filter="status=RUNNING"
+
+   # Authoritative offline read-only verification (assert authoritative_sealed_verified == True!):
+   PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python scripts/swarm/run_r10_sealed_eval.py \
+     --verify-only \
+     --output-dir /data1/ken/pcori_dev/r10_sealed_out \
+     --expected-git-head <EXEC_HEAD> \
+     --expected-commitments-sha256 <COMMITMENTS_SHA256> \
+     --expected-claim-sha256 <CLAIM_SHA256> \
+     --expected-gate6-sha256 <GATE6_SHA256> \
+     --report-out /data1/ken/pcori_dev/r10_sealed_verification_report.json
    ```
-   to confirm zero stray round VMs remain running.

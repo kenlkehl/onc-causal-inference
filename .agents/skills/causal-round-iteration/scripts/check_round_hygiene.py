@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""Pre-sweep and pre-freeze round hygiene checker for the causal inference repo.
+"""Authoritative round hygiene verifier for the adversarial causal inference lab.
 
 Checks:
-  1. Anti-cheating module (`benchmarks/swarm_bench_v1/anti_cheating.py`) and
-     retired sealed suite registry (`RETIRED_CONSUMED_SEALED_SUITES` in
-     `scripts/swarm/run_sealed_eval.py`) are present and non-empty.
-  2. Zero references to any retired sealed suite name (or `adv_r9_prose_sealed`)
-     and zero `benchmarks` imports inside `oci/`.
-  3. Zero `np.empty(` allocations inside active/new `oci/swarm_pipeline/*.py`
-     modules (leaving the 5 frozen legacy V1/V2 modules untouched unless
-     `--strict-all-oci` is passed).
-  4. `UnifiedCausalPipelineV35.__init__` defaults remain strictly on `V35_BASE`
-     (all opt-in round/experimental flags `False`, `encounter_mode` `None`/`"off"`),
-     unless `--allow-promoted` is explicitly set.
-  5. Optional freeze worktree spotlessness: `git -C <path> status --porcelain --ignored`
-     produces 0 bytes.
-  6. Repo AST anti-cheating check (`audit_estimator_source(["oci/swarm_pipeline"])`),
-     requiring 0 violations on Python 3.13+ (or with `--require-py313`).
+  1. Complete append-only retirement & active-registry contract in
+     `scripts/swarm/run_sealed_eval.py` (`RETIRED_CONSUMED_SEALED_SUITES` superset
+     of baseline, `ACTIVE_FRESH_SEALED_SUITES` present & empty, `ACTIVE_SUITE_SPECS`
+     present & empty) plus anti-cheating firewall registries.
+  2. Zero references to any retired/prohibited sealed suite across all of `oci/`,
+     and zero `benchmarks` imports in active/new `oci/` modules (grandfathered
+     historical `benchmarks.swarm_bench_v1.schema` imports are permitted ONLY in
+     the 5 legacy V1/V2 files when their exact archival SHA-256 digests match).
+  3. Zero AST-verified `np.empty` calls in active/new `oci/swarm_pipeline/`
+     modules (zero false positives on docstrings/comments/string literals; legacy
+     V1/V2 exemptions authenticated by exact archival SHA-256).
+  4. Complete `UnifiedCausalPipelineV35` default configuration SHA-256 matching
+     the canonical `V35_BASE` digest (`3cd5d3d6...`) with all mandatory parameters
+     present (override in `--freeze-mode` requires `--promotion-auth-record`).
+  5. Canonical freeze worktree & repo identity binding: matching HEAD and
+     `HEAD:oci`, detached HEAD in `--freeze-mode`, `0`-byte `git status --porcelain
+     --ignored` BEFORE and AFTER checks, and `--json-out` prohibited inside
+     protected worktrees.
+  6. Optional dual runner pin check (`--check-runner-pins`) verifying BOTH
+     `run_rN_dev_sweep.py::FROZEN_CANDIDATE_FREEZE_COMMIT` and
+     `run_rN_sealed_eval.py::FROZEN_ESTIMATOR_BASELINE_COMMIT` match the frozen
+     estimator commit and its `oci` tree.
+  7. Optional machine-verifiable authorization record validation (`--auth-record`).
+  8. Repo AST anti-cheating audit (`audit_estimator_source(["oci/swarm_pipeline"])`),
+     requiring Python 3.13+ and `0` violations in `--freeze-mode` or `--require-py313`.
 """
 from __future__ import annotations
 
@@ -26,53 +36,117 @@ sys.dont_write_bytecode = True
 
 import argparse
 import ast
+import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 from typing import Any
 
-# Frozen legacy V1/V2 files in oci/swarm_pipeline/ with historical np.empty counts.
-LEGACY_V1_V2_SWARM_FILES: frozenset[str] = frozenset(
+# Versioned append-only baseline of consumed sealed suites (R1..R9 + Power).
+EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
     {
-        "engine_nonlinear.py",
-        "engine_semiparam.py",
-        "featurizer.py",
-        "unified.py",
-        "unified_v2.py",
+        "adv_r1_sealed",
+        "adv_r2_sealed",
+        "adv_power_sealed",
+        "adv_r3_sealed",
+        "adv_r4_sealed",
+        "adv_r5_sealed",
+        "adv_r6_sealed",
+        "adv_r7_sealed",
+        "adv_r8_sealed",
+        "adv_r9_sealed",
     }
 )
 
-# Opt-in flags on UnifiedCausalPipelineV35.__init__ that must stay False on V35_BASE.
-V35_BASE_MUST_BE_FALSE_FLAGS: frozenset[str] = frozenset(
+# Separate permanent prohibition for untouched firewalled prose sealed suite.
+PERMANENTLY_PROHIBITED_UNTOUCHED_SUITES: frozenset[str] = frozenset({"adv_r9_prose_sealed"})
+
+# Exact archival SHA-256 commitments for the 5 untouched legacy V1/V2 files in oci/swarm_pipeline/.
+LEGACY_V1_V2_EXPECTED_SHA256S: dict[str, str] = {
+    "engine_nonlinear.py": "a19e0b2bc91be8c38265e303494bef39bea9566a93a5bd1d7834ca5094b09870",
+    "engine_semiparam.py": "40748d86a649f20321f1f09a0d78672a22dad09c5587804a56d115876096d097",
+    "featurizer.py": "a714533bbca8cb51aec57ba8a0544aba3919e685ac7825ab3df293eb43894181",
+    "unified.py": "3ecc0a050976e811ce5ac0d950a43509bc6f2269623447c7e72501c3334a36db",
+    "unified_v2.py": "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
+}
+
+# Canonical V35_BASE effective default configuration digest (matches run_r10_dev_sweep.py).
+FROZEN_V35_DEFAULT_CONFIG_SHA256: str = (
+    "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
+)
+
+_BASELINE_RUNTIME_ONLY_KEYS: frozenset[str] = frozenset({"n_fold_jobs", "neural_device", "verbose"})
+
+# All 58 algorithmic constructor parameters required on UnifiedCausalPipelineV35.__init__.
+MANDATORY_V35_PARAMS: frozenset[str] = frozenset(
     {
-        "use_neural_mil",
+        "arms_ok_z",
+        "cate_gate_bonferroni",
+        "cf_trees",
+        "encounter_mode",
+        "encounter_rich_features",
+        "exclude_cadence",
+        "mil_encode_fn",
+        "mil_inner_folds",
+        "mil_integration_mode",
+        "mil_max_chunks_per_patient",
+        "mil_max_epochs_tier1",
+        "mil_max_epochs_tier2",
+        "mil_mode",
+        "mil_model_path",
+        "mil_replace_note_embedder",
+        "mil_repr_dim",
+        "mil_top_k_chunks",
+        "mil_unfreeze_layers",
+        "n_folds",
+        "note_chunk_overlap",
+        "note_chunk_pooling",
+        "note_embedder",
+        "note_max_chunks_per_note",
+        "note_max_length",
+        "note_patient_pooling",
+        "note_pooling",
+        "num_km_enable_anisotropy_centering",
+        "num_km_max_clusters",
+        "num_km_preserve_nominal_thresholds",
+        "num_km_sim_threshold",
+        "numeric_embedder",
+        "oof_gate_level",
+        "oof_select_z_margin",
+        "rmst_n_bins",
+        "use_arm_calibration",
         "use_centered_tensor",
-        "use_sparse_effect",
-        "use_sparse_prior",
-        "use_sparse_propensity",
-        "use_residual_midpoint",
+        "use_copy_forward_dedup",
+        "use_cross_modal_riesz",
+        "use_feasibility_gates",
+        "use_followup_support",
         "use_joint_support",
+        "use_long_note_pos_pooling",
+        "use_mkl_signed_interactions",
+        "use_modality_presence",
+        "use_neural_mil",
+        "use_neural_numeric",
+        "use_neural_text",
+        "use_paraphrase_numkm",
         "use_phrase_adjustment",
         "use_phrase_balance",
         "use_phrase_transport",
-        "use_followup_support",
-        "encounter_rich_features",
-        "use_wide_screen",
-        "use_cross_modal_riesz",
-        "use_feasibility_gates",
-        "use_stratified_bounds",
-        "use_arm_calibration",
-        "use_modality_presence",
-        "use_long_note_pos_pooling",
-        "use_copy_forward_dedup",
-        "use_paraphrase_numkm",
         "use_r9_nonlinear_screen",
+        "use_residual_midpoint",
+        "use_sparse_effect",
+        "use_sparse_prior",
+        "use_sparse_propensity",
+        "use_stratified_bounds",
+        "use_wide_screen",
     }
 )
 
 _FUTURE_ROUND_FLAG_RE = re.compile(r"^use_r(?:[1-9]\d+)_")
-_NP_EMPTY_RE = re.compile(r"\bnp\.empty\s*\(")
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+
 _KNOWN_PY312_UNIFIED_V3_LINES: frozenset[str] = frozenset(
     {
         "mu0_oof[va], mu0_qf[k] = fk.mu0_va, fk.mu0_q",
@@ -81,12 +155,32 @@ _KNOWN_PY312_UNIFIED_V3_LINES: frozenset[str] = frozenset(
 )
 
 
-def _extract_constant_set_from_ast(path: Path, target_names: tuple[str, ...]) -> dict[str, list[str]]:
-    """Parse top-level set/frozenset/tuple/list string literals via AST without importing."""
-    found: dict[str, list[str]] = {}
-    if not path.is_file():
-        return found
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _safe_read_and_parse(path: Path) -> tuple[str | None, ast.Module | None, str | None]:
+    """Read UTF-8 text and parse AST cleanly without raising uncaught exceptions."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, None, f"{type(exc).__name__}: {exc}"
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError as exc:
+        return text, None, f"SyntaxError at line {exc.lineno}: {exc.msg}"
+    return text, tree, None
+
+
+def _extract_top_level_literals(
+    path: Path, target_names: tuple[str, ...]
+) -> tuple[dict[str, Any], dict[str, str], str | None]:
+    """Extract top-level literal assignments (sets/frozensets/dicts/tuples/lists/strings) via AST."""
+    _, tree, parse_err = _safe_read_and_parse(path)
+    if parse_err is not None or tree is None:
+        return {}, {}, parse_err
+    found: dict[str, Any] = {}
+    malformed: dict[str, str] = {}
     for node in tree.body:
         name = None
         val_node = None
@@ -100,25 +194,41 @@ def _extract_constant_set_from_ast(path: Path, target_names: tuple[str, ...]) ->
         ):
             name = node.targets[0].id
             val_node = node.value
-        if name not in target_names or val_node is None:
+        if name not in target_names:
+            continue
+        if val_node is None:
+            malformed[name] = "declaration has no assigned value"
             continue
         raw_node = val_node
+        wrapper: str | None = None
         if (
             isinstance(val_node, ast.Call)
             and isinstance(val_node.func, ast.Name)
-            and val_node.func.id in ("frozenset", "set", "tuple", "list")
+            and val_node.func.id in ("frozenset", "set", "tuple", "list", "dict")
         ):
-            if not val_node.args:
-                found[name] = []
+            wrapper = val_node.func.id
+            if not val_node.args and not val_node.keywords:
+                found[name] = {} if wrapper == "dict" else []
                 continue
-            raw_node = val_node.args[0]
+            if len(val_node.args) == 1 and not val_node.keywords:
+                raw_node = val_node.args[0]
+            else:
+                malformed[name] = f"unsupported {wrapper}(...) call form"
+                continue
         try:
             literal = ast.literal_eval(raw_node)
-        except Exception:
+        except Exception as exc:
+            malformed[name] = f"non-literal value ({type(exc).__name__}: {exc})"
             continue
-        if isinstance(literal, (set, frozenset, list, tuple)):
-            found[name] = sorted(str(x) for x in literal)
-    return found
+        if wrapper == "dict" and not isinstance(literal, dict):
+            malformed[name] = "expected dict literal"
+        elif wrapper in ("frozenset", "set", "tuple", "list") and not isinstance(
+            literal, (set, frozenset, list, tuple)
+        ):
+            malformed[name] = f"expected collection inside {wrapper}()"
+        else:
+            found[name] = literal
+    return found, malformed, None
 
 
 def _locate_anti_cheating(repo: Path) -> Path | None:
@@ -143,68 +253,208 @@ def _locate_unified_v3(repo: Path) -> Path | None:
     return None
 
 
+def _git_info(path: Path) -> dict[str, Any]:
+    """Inspect git HEAD, HEAD:oci, detached status, and spotless status."""
+    if not path.is_dir():
+        return {"ok": False, "error": f"Directory does not exist: {path}"}
+    head_p = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    )
+    if head_p.returncode != 0:
+        return {"ok": False, "error": f"git rev-parse HEAD failed: {head_p.stderr.strip()}"}
+    head_sha = head_p.stdout.strip()
+    oci_p = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "HEAD:oci"], capture_output=True, text=True, check=False
+    )
+    oci_tree = oci_p.stdout.strip() if oci_p.returncode == 0 else None
+    sym_p = subprocess.run(
+        ["git", "-C", str(path), "symbolic-ref", "--short", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    st_p = subprocess.run(
+        ["git", "-C", str(path), "status", "--porcelain", "--ignored"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if st_p.returncode != 0:
+        return {"ok": False, "error": f"git status failed: {st_p.stderr.strip()}"}
+    dirty_bytes = len(st_p.stdout.encode("utf-8"))
+    dirty_lines = [ln for ln in st_p.stdout.splitlines() if ln.strip()]
+    return {
+        "ok": True,
+        "head_sha": head_sha,
+        "oci_tree_sha1": oci_tree,
+        "detached_head": sym_p.returncode != 0,
+        "branch": None if sym_p.returncode != 0 else sym_p.stdout.strip(),
+        "status_bytes": dirty_bytes,
+        "dirty_entries_preview": dirty_lines[:20],
+    }
+
+
+def _path_is_inside(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def check_anti_cheating_and_retired(repo: Path) -> tuple[dict[str, Any], list[str]]:
+    """AUD-WF-P0-08: Verify canonical run_sealed_eval.py has complete append-only retired set + empty active registries."""
     ac_path = _locate_anti_cheating(repo)
     sealed_runner_path = repo / "scripts/swarm/run_sealed_eval.py"
     errors: list[str] = []
 
-    ac_consts: dict[str, list[str]] = {}
+    ac_vals: dict[str, Any] = {}
     if ac_path is None:
-        errors.append("Missing anti_cheating.py (checked benchmarks/swarm_bench_v1/anti_cheating.py and benchmarks/anti_cheating.py)")
-    else:
-        ac_consts = _extract_constant_set_from_ast(
-            ac_path,
-            (
-                "FORBIDDEN_IMPORT_SUBSTRINGS",
-                "FORBIDDEN_IDENTIFIERS",
-                "RETIRED_SEALED_SUITES",
-                "RETIRED_CONSUMED_SEALED_SUITES",
-            ),
+        errors.append(
+            "Missing anti_cheating.py (checked benchmarks/swarm_bench_v1/anti_cheating.py and benchmarks/anti_cheating.py)"
         )
-        if not ac_consts.get("FORBIDDEN_IMPORT_SUBSTRINGS"):
+    else:
+        ac_vals, ac_bad, ac_err = _extract_top_level_literals(
+            ac_path, ("FORBIDDEN_IMPORT_SUBSTRINGS", "FORBIDDEN_IDENTIFIERS")
+        )
+        if ac_err:
+            errors.append(f"Failed parsing {ac_path}: {ac_err}")
+        for k, msg in ac_bad.items():
+            errors.append(f"Malformed {k} in {ac_path}: {msg}")
+        if not ac_vals.get("FORBIDDEN_IMPORT_SUBSTRINGS"):
             errors.append(f"FORBIDDEN_IMPORT_SUBSTRINGS missing or empty in {ac_path}")
-        if not ac_consts.get("FORBIDDEN_IDENTIFIERS"):
+        if not ac_vals.get("FORBIDDEN_IDENTIFIERS"):
             errors.append(f"FORBIDDEN_IDENTIFIERS missing or empty in {ac_path}")
 
-    runner_consts: dict[str, list[str]] = {}
-    if sealed_runner_path.is_file():
-        runner_consts = _extract_constant_set_from_ast(
+    retired_list: list[str] = []
+    active_fresh_list: list[str] | None = None
+    active_specs_keys: list[str] | None = None
+
+    if not sealed_runner_path.is_file():
+        errors.append("Missing canonical retirement registry file: scripts/swarm/run_sealed_eval.py")
+    else:
+        r_vals, r_bad, r_err = _extract_top_level_literals(
             sealed_runner_path,
-            ("RETIRED_CONSUMED_SEALED_SUITES", "RETIRED_SEALED_SUITES", "ACTIVE_FRESH_SEALED_SUITES"),
+            ("RETIRED_CONSUMED_SEALED_SUITES", "ACTIVE_FRESH_SEALED_SUITES", "ACTIVE_SUITE_SPECS"),
         )
+        if r_err:
+            errors.append(f"Failed parsing scripts/swarm/run_sealed_eval.py: {r_err}")
+        for k, msg in r_bad.items():
+            errors.append(f"Malformed {k} in scripts/swarm/run_sealed_eval.py: {msg}")
 
-    retired_union = sorted(
-        set(ac_consts.get("RETIRED_SEALED_SUITES", []))
-        | set(ac_consts.get("RETIRED_CONSUMED_SEALED_SUITES", []))
-        | set(runner_consts.get("RETIRED_CONSUMED_SEALED_SUITES", []))
-        | set(runner_consts.get("RETIRED_SEALED_SUITES", []))
-    )
-    if not retired_union:
-        errors.append(
-            "No retired sealed suites found in scripts/swarm/run_sealed_eval.py (RETIRED_CONSUMED_SEALED_SUITES) "
-            "or anti_cheating.py (RETIRED_SEALED_SUITES)"
-        )
+        # 1. RETIRED_CONSUMED_SEALED_SUITES must exist, contain valid strings, and be >= expected append-only baseline.
+        if "RETIRED_CONSUMED_SEALED_SUITES" not in r_vals:
+            errors.append("Missing RETIRED_CONSUMED_SEALED_SUITES in scripts/swarm/run_sealed_eval.py")
+        else:
+            raw_ret = r_vals["RETIRED_CONSUMED_SEALED_SUITES"]
+            if not isinstance(raw_ret, (set, frozenset, list, tuple)) or not all(
+                isinstance(x, str) and x.strip() for x in raw_ret
+            ):
+                errors.append("RETIRED_CONSUMED_SEALED_SUITES must be a collection of non-empty strings")
+            else:
+                retired_set = set(raw_ret)
+                retired_list = sorted(retired_set)
+                missing_baseline = sorted(EXPECTED_RETIRED_CONSUMED_SEALED_SUITES - retired_set)
+                if missing_baseline:
+                    errors.append(
+                        f"RETIRED_CONSUMED_SEALED_SUITES lost previously retired suite(s): {missing_baseline}"
+                    )
 
-    active_fresh = runner_consts.get("ACTIVE_FRESH_SEALED_SUITES", [])
+        # 2. ACTIVE_FRESH_SEALED_SUITES MUST exist AND be empty.
+        if "ACTIVE_FRESH_SEALED_SUITES" not in r_vals:
+            errors.append("Missing ACTIVE_FRESH_SEALED_SUITES in scripts/swarm/run_sealed_eval.py")
+        else:
+            raw_af = r_vals["ACTIVE_FRESH_SEALED_SUITES"]
+            if not isinstance(raw_af, (set, frozenset, list, tuple)):
+                errors.append("ACTIVE_FRESH_SEALED_SUITES must be a set/frozenset/collection")
+            else:
+                active_fresh_list = sorted(str(x) for x in raw_af)
+                if active_fresh_list:
+                    errors.append(
+                        f"ACTIVE_FRESH_SEALED_SUITES must be empty, found: {active_fresh_list}"
+                    )
+
+        # 3. ACTIVE_SUITE_SPECS MUST exist AND be an empty dict.
+        if "ACTIVE_SUITE_SPECS" not in r_vals:
+            errors.append("Missing ACTIVE_SUITE_SPECS in scripts/swarm/run_sealed_eval.py")
+        else:
+            raw_as = r_vals["ACTIVE_SUITE_SPECS"]
+            if not isinstance(raw_as, dict):
+                errors.append("ACTIVE_SUITE_SPECS must be a dict literal")
+            else:
+                active_specs_keys = sorted(str(k) for k in raw_as.keys())
+                if active_specs_keys:
+                    errors.append(
+                        f"ACTIVE_SUITE_SPECS must be empty, found keys: {active_specs_keys}"
+                    )
 
     result = {
         "name": "anti_cheating_and_retired_registry",
         "status": "PASS" if not errors else "FAIL",
         "anti_cheating_path": str(ac_path.relative_to(repo)) if ac_path else None,
-        "retired_registry_path": str(sealed_runner_path.relative_to(repo)) if sealed_runner_path.is_file() else None,
-        "n_forbidden_imports": len(ac_consts.get("FORBIDDEN_IMPORT_SUBSTRINGS", [])),
-        "n_forbidden_identifiers": len(ac_consts.get("FORBIDDEN_IDENTIFIERS", [])),
-        "retired_sealed_count": len(retired_union),
-        "retired_sealed_suites": retired_union,
-        "active_fresh_sealed_suites": active_fresh,
+        "retired_registry_path": "scripts/swarm/run_sealed_eval.py" if sealed_runner_path.is_file() else None,
+        "n_forbidden_imports": len(ac_vals.get("FORBIDDEN_IMPORT_SUBSTRINGS", []) or []),
+        "n_forbidden_identifiers": len(ac_vals.get("FORBIDDEN_IDENTIFIERS", []) or []),
+        "retired_sealed_count": len(retired_list),
+        "retired_sealed_suites": retired_list,
+        "permanently_prohibited_untouched_suites": sorted(PERMANENTLY_PROHIBITED_UNTOUCHED_SUITES),
+        "active_fresh_sealed_suites": active_fresh_list,
+        "active_suite_specs_keys": active_specs_keys,
         "errors": errors,
     }
-    return result, retired_union
+    return result, retired_list
+
+
+def check_legacy_file_hashes(repo: Path) -> tuple[dict[str, Any], set[str]]:
+    """AUD-WF-P1-07: Authenticate exact archival SHA-256 digests of the 5 legacy V1/V2 files."""
+    swarm_dir = repo / "oci/swarm_pipeline"
+    verified_legacy: set[str] = set()
+    mismatches: list[dict[str, Any]] = []
+    missing: list[str] = []
+
+    for fname, expected_sha in sorted(LEGACY_V1_V2_EXPECTED_SHA256S.items()):
+        fpath = swarm_dir / fname
+        if not fpath.is_file():
+            missing.append(fname)
+            continue
+        try:
+            actual_sha = _sha256_file(fpath)
+        except OSError as exc:
+            mismatches.append({"file": f"oci/swarm_pipeline/{fname}", "error": str(exc)})
+            continue
+        if actual_sha == expected_sha:
+            verified_legacy.add(fname)
+        else:
+            mismatches.append(
+                {
+                    "file": f"oci/swarm_pipeline/{fname}",
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                }
+            )
+
+    errors: list[str] = []
+    if mismatches:
+        errors.append(
+            f"Modified frozen legacy V1/V2 file(s) ({[m['file'] for m in mismatches]}); "
+            f"legacy exemptions revoked."
+        )
+    result = {
+        "name": "legacy_v1_v2_hash_authentication",
+        "status": "PASS" if not errors else "FAIL",
+        "verified_count": len(verified_legacy),
+        "expected_count": len(LEGACY_V1_V2_EXPECTED_SHA256S),
+        "missing_legacy_files": missing,
+        "modified_legacy_files": mismatches,
+        "errors": errors,
+    }
+    return result, verified_legacy
 
 
 def check_zero_retired_refs_in_oci(
     repo: Path,
     retired_suites: list[str],
+    verified_legacy_files: set[str],
     *,
     strict_all_oci: bool = False,
 ) -> dict[str, Any]:
@@ -218,36 +468,47 @@ def check_zero_retired_refs_in_oci(
             "errors": [f"Directory not found: {oci_dir}"],
         }
 
-    watch_suites = sorted(set(retired_suites) | {"adv_r9_prose_sealed"})
+    watch_suites = sorted(
+        set(retired_suites) | EXPECTED_RETIRED_CONSUMED_SEALED_SUITES | PERMANENTLY_PROHIBITED_UNTOUCHED_SUITES
+    )
     suite_hits: list[dict[str, Any]] = []
     bench_imports: list[dict[str, Any]] = []
     legacy_schema_imports: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
 
     for py_file in sorted(oci_dir.rglob("*.py")):
         rel = str(py_file.relative_to(repo))
-        text = py_file.read_text(encoding="utf-8")
+        try:
+            text = py_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            parse_errors.append({"file": rel, "error": f"{type(exc).__name__}: {exc}"})
+            continue
+
         for line_no, line in enumerate(text.splitlines(), 1):
             for suite in watch_suites:
                 if suite in line:
                     suite_hits.append({"file": rel, "line": line_no, "suite": suite})
+
         if "benchmarks" not in text:
             continue
-        is_legacy_v1_v2 = (
+
+        is_authenticated_legacy = (
             not strict_all_oci
             and py_file.parent == (repo / "oci/swarm_pipeline")
-            and py_file.name in LEGACY_V1_V2_SWARM_FILES
+            and py_file.name in verified_legacy_files
         )
         try:
             tree = ast.parse(text, filename=rel)
         except SyntaxError as exc:
-            bench_imports.append({"file": rel, "line": exc.lineno or 0, "error": f"SyntaxError: {exc}"})
+            parse_errors.append({"file": rel, "error": f"SyntaxError at line {exc.lineno}: {exc.msg}"})
             continue
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "benchmarks" or alias.name.startswith("benchmarks."):
                         entry = {"file": rel, "line": node.lineno, "module": alias.name}
-                        if is_legacy_v1_v2 and alias.name == "benchmarks.swarm_bench_v1.schema":
+                        if is_authenticated_legacy and alias.name == "benchmarks.swarm_bench_v1.schema":
                             legacy_schema_imports.append(entry)
                         else:
                             bench_imports.append(entry)
@@ -255,27 +516,64 @@ def check_zero_retired_refs_in_oci(
                 mod = node.module or ""
                 if mod == "benchmarks" or mod.startswith("benchmarks."):
                     entry = {"file": rel, "line": node.lineno, "module": mod}
-                    if is_legacy_v1_v2 and mod == "benchmarks.swarm_bench_v1.schema":
+                    if is_authenticated_legacy and mod == "benchmarks.swarm_bench_v1.schema":
                         legacy_schema_imports.append(entry)
                     else:
                         bench_imports.append(entry)
 
-    ok = not suite_hits and not bench_imports
+    errors = [f"{p['file']}: {p['error']}" for p in parse_errors]
+    ok = not suite_hits and not bench_imports and not parse_errors
     return {
         "name": "zero_retired_refs_in_oci",
         "status": "PASS" if ok else "FAIL",
         "watched_suites_count": len(watch_suites),
         "retired_ref_hits": suite_hits,
         "benchmarks_imports": bench_imports,
-        "untouched_legacy_schema_imports": legacy_schema_imports,
+        "authenticated_legacy_schema_imports": legacy_schema_imports,
+        "parse_errors": parse_errors,
+        "errors": errors,
     }
 
 
-def check_zero_np_empty(repo: Path, *, strict_all_oci: bool) -> dict[str, Any]:
+def _find_np_empty_calls_ast(tree: ast.Module) -> list[int]:
+    """AUD-WF-P2-01: Genuine AST call inspection for np.empty / numpy.empty / aliased empty calls."""
+    numpy_mod_aliases: set[str] = {"np", "numpy"}
+    direct_empty_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "numpy":
+                    numpy_mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "numpy":
+            for alias in node.names:
+                if alias.name == "empty":
+                    direct_empty_aliases.add(alias.asname or alias.name)
+
+    hit_lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "empty"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in numpy_mod_aliases
+        ):
+            hit_lines.append(node.lineno)
+        elif isinstance(func, ast.Name) and func.id in direct_empty_aliases:
+            hit_lines.append(node.lineno)
+    return sorted(hit_lines)
+
+
+def check_zero_np_empty(
+    repo: Path, verified_legacy_files: set[str], *, strict_all_oci: bool
+) -> dict[str, Any]:
     scan_root = (repo / "oci") if strict_all_oci else (repo / "oci/swarm_pipeline")
     if not scan_root.is_dir():
         return {
-            "name": "zero_np_empty",
+            "name": "zero_np_empty_ast",
             "status": "FAIL",
             "scope": str(scan_root),
             "active_hits": [],
@@ -284,56 +582,51 @@ def check_zero_np_empty(repo: Path, *, strict_all_oci: bool) -> dict[str, Any]:
 
     active_hits: list[dict[str, Any]] = []
     legacy_counts: dict[str, int] = {}
+    parse_errors: list[dict[str, Any]] = []
     scanned_active = 0
 
     for py_file in sorted(scan_root.rglob("*.py")):
         rel = str(py_file.relative_to(repo))
-        is_legacy = (
+        is_authenticated_legacy = (
             not strict_all_oci
             and py_file.parent == (repo / "oci/swarm_pipeline")
-            and py_file.name in LEGACY_V1_V2_SWARM_FILES
+            and py_file.name in verified_legacy_files
         )
-        text = py_file.read_text(encoding="utf-8")
-        # Check non-comment lines with regex AND AST calls for np.empty(...)
-        line_hits: list[int] = []
-        for idx, raw_line in enumerate(text.splitlines(), 1):
-            stripped = raw_line.lstrip()
-            if stripped.startswith("#"):
-                continue
-            code_part = raw_line.split("#", 1)[0]
-            if _NP_EMPTY_RE.search(code_part):
-                line_hits.append(idx)
+        _, tree, err = _safe_read_and_parse(py_file)
+        if err is not None or tree is None:
+            parse_errors.append({"file": rel, "error": err or "AST parse failed"})
+            continue
 
-        if is_legacy:
-            if line_hits:
-                legacy_counts[rel] = len(line_hits)
+        lines = _find_np_empty_calls_ast(tree)
+        if is_authenticated_legacy:
+            if lines:
+                legacy_counts[rel] = len(lines)
             continue
 
         scanned_active += 1
-        for line_no in line_hits:
+        for line_no in lines:
             active_hits.append({"file": rel, "line": line_no})
 
+    errors = [f"{p['file']}: {p['error']}" for p in parse_errors]
     return {
-        "name": "zero_np_empty",
-        "status": "PASS" if not active_hits else "FAIL",
+        "name": "zero_np_empty_ast",
+        "status": "PASS" if (not active_hits and not parse_errors) else "FAIL",
         "scope": "all_oci" if strict_all_oci else "active_oci_swarm_pipeline",
         "active_files_scanned": scanned_active,
         "active_hits_count": len(active_hits),
         "active_hits": active_hits[:50],
-        "untouched_legacy_v1_v2_counts": legacy_counts,
+        "authenticated_legacy_v1_v2_counts": legacy_counts,
+        "parse_errors": parse_errors,
+        "errors": errors,
     }
 
 
-def check_default_preset(repo: Path, *, allow_promoted: bool) -> dict[str, Any]:
-    uv3_path = _locate_unified_v3(repo)
-    if uv3_path is None:
-        return {
-            "name": "default_preset_v35_base",
-            "status": "FAIL",
-            "errors": ["Missing unified_v3.py (checked oci/swarm_pipeline/unified_v3.py and oci/models/unified_v3.py)"],
-        }
+def _compute_ast_v35_default_config(uv3_path: Path) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    """Extract ALL UnifiedCausalPipelineV35.__init__ defaults and compute canonical V35_BASE SHA-256."""
+    _, tree, err = _safe_read_and_parse(uv3_path)
+    if err is not None or tree is None:
+        return None, None, [f"Failed parsing {uv3_path}: {err}"]
 
-    tree = ast.parse(uv3_path.read_text(encoding="utf-8"), filename=str(uv3_path))
     init_fn: ast.FunctionDef | None = None
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "UnifiedCausalPipelineV35":
@@ -344,122 +637,440 @@ def check_default_preset(repo: Path, *, allow_promoted: bool) -> dict[str, Any]:
             break
 
     if init_fn is None:
-        return {
-            "name": "default_preset_v35_base",
-            "status": "FAIL",
-            "file": str(uv3_path.relative_to(repo)),
-            "errors": ["UnifiedCausalPipelineV35.__init__ not found"],
-        }
+        return None, None, ["UnifiedCausalPipelineV35.__init__ not found"]
 
-    defaults_map: dict[str, Any] = {}
+    raw_defaults: dict[str, Any] = {}
+    errors: list[str] = []
+
     pos_args = init_fn.args.args
     pos_defs = init_fn.args.defaults
     offset = len(pos_args) - len(pos_defs)
     for arg, dnode in zip(pos_args[offset:], pos_defs):
+        if arg.arg == "self":
+            continue
         try:
-            defaults_map[arg.arg] = ast.literal_eval(dnode)
+            raw_defaults[arg.arg] = ast.literal_eval(dnode)
         except Exception:
-            defaults_map[arg.arg] = ast.unparse(dnode)
+            errors.append(f"Non-literal default on parameter {arg.arg}")
 
     for arg, dnode in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults):
         if dnode is None:
+            errors.append(f"Mandatory keyword-only parameter without default: {arg.arg}")
             continue
         try:
-            defaults_map[arg.arg] = ast.literal_eval(dnode)
+            raw_defaults[arg.arg] = ast.literal_eval(dnode)
         except Exception:
-            defaults_map[arg.arg] = ast.unparse(dnode)
+            errors.append(f"Non-literal default on kwonly parameter {arg.arg}")
 
-    non_base_flags: list[dict[str, Any]] = []
-    checked_flags = 0
-    for pname, pval in sorted(defaults_map.items()):
-        if pname in V35_BASE_MUST_BE_FALSE_FLAGS or _FUTURE_ROUND_FLAG_RE.match(pname):
-            checked_flags += 1
-            if pval is not False:
-                non_base_flags.append({"param": pname, "default": pval, "expected": False})
-        elif pname == "encounter_mode":
-            checked_flags += 1
-            if pval not in (None, "off"):
-                non_base_flags.append({"param": pname, "default": pval, "expected": "None or 'off'"})
-        elif pname == "use_mkl_signed_interactions":
-            checked_flags += 1
-            if pval not in (None, False):
-                non_base_flags.append({"param": pname, "default": pval, "expected": "None or False"})
+    missing_mandatory = sorted(MANDATORY_V35_PARAMS - set(raw_defaults))
+    if missing_mandatory:
+        errors.append(
+            f"Missing {len(missing_mandatory)} mandatory V35_BASE constructor parameter(s): "
+            f"{missing_mandatory[:10]}"
+        )
+        return raw_defaults, None, errors
 
+    # Apply UnifiedCausalPipelineV35 / V31 __init__ canonical attribute normalizations.
+    eff: dict[str, Any] = {}
+    for pname, pval in sorted(raw_defaults.items()):
+        if pname in _BASELINE_RUNTIME_ONLY_KEYS:
+            continue
+        if _FUTURE_ROUND_FLAG_RE.match(pname):
+            if pval is False:
+                continue  # Opt-in future round flags defaulting to False preserve V35_BASE config digest.
+            errors.append(f"Future round opt-in parameter {pname} defaults to {pval!r} (expected False)")
+        eff[pname] = pval
+
+    if eff.get("encounter_mode") is None:
+        eff["encounter_mode"] = "off"
+    if eff.get("use_mkl_signed_interactions") is None:
+        eff["use_mkl_signed_interactions"] = bool(eff.get("use_centered_tensor", False))
+    if eff.get("mil_replace_note_embedder") is None:
+        eff["mil_replace_note_embedder"] = eff.get("mil_integration_mode") == "concat_legacy"
+    if eff.get("oof_select_z_margin") is None:
+        eff["oof_select_z_margin"] = 0.0
+
+    raw_bytes = json.dumps(
+        {"variant": "v35_base", "params": eff},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return eff, digest, errors
+
+
+def check_default_preset(
+    repo: Path,
+    *,
+    allow_promoted: bool,
+    freeze_mode: bool,
+    promotion_auth_record: Path | None,
+) -> dict[str, Any]:
+    """AUD-WF-P1-07: Authenticate complete V35_BASE effective default config SHA-256."""
+    uv3_path = _locate_unified_v3(repo)
+    if uv3_path is None:
+        return {
+            "name": "default_preset_v35_base",
+            "status": "FAIL",
+            "errors": [
+                "Missing unified_v3.py (checked oci/swarm_pipeline/unified_v3.py and oci/models/unified_v3.py)"
+            ],
+        }
+
+    eff_params, actual_sha, errors = _compute_ast_v35_default_config(uv3_path)
+    digest_matches = actual_sha == FROZEN_V35_DEFAULT_CONFIG_SHA256
+
+    promo_auth_ok = False
     if allow_promoted:
-        status = "PASS"
+        if promotion_auth_record is not None:
+            try:
+                pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
+                promo_auth_ok = bool(
+                    isinstance(pdata, dict)
+                    and pdata.get("promotion_eligible") is True
+                    and pdata.get("authoritative_sealed_verified") is True
+                    and pdata.get("explicit_user_promotion_approved") is True
+                )
+                if not promo_auth_ok:
+                    errors.append(
+                        f"--promotion-auth-record {promotion_auth_record} lacks required True fields "
+                        f"(promotion_eligible, authoritative_sealed_verified, explicit_user_promotion_approved)"
+                    )
+            except Exception as exc:
+                errors.append(f"Failed reading --promotion-auth-record: {type(exc).__name__}: {exc}")
+        elif freeze_mode:
+            errors.append("--allow-promoted in --freeze-mode requires a valid --promotion-auth-record")
     else:
-        status = "PASS" if not non_base_flags else "FAIL"
+        if actual_sha is not None and not digest_matches:
+            errors.append(
+                f"V35_BASE effective default config SHA-256 mismatch: "
+                f"actual={actual_sha} expected={FROZEN_V35_DEFAULT_CONFIG_SHA256}"
+            )
 
     return {
         "name": "default_preset_v35_base",
-        "status": status,
+        "status": "PASS" if not errors else "FAIL",
         "file": str(uv3_path.relative_to(repo)),
         "allow_promoted": allow_promoted,
-        "checked_flag_count": checked_flags,
-        "non_v35_base_defaults": non_base_flags,
+        "promotion_auth_verified": promo_auth_ok,
+        "checked_param_count": len(eff_params) if eff_params is not None else 0,
+        "actual_config_sha256": actual_sha,
+        "expected_v35_base_sha256": FROZEN_V35_DEFAULT_CONFIG_SHA256,
+        "v35_base_digest_match": digest_matches,
+        "errors": errors,
     }
 
 
-def check_freeze_worktree(freeze_path: Path | None) -> dict[str, Any]:
-    if freeze_path is None:
+def check_freeze_identity_and_cleanliness(
+    repo: Path,
+    freeze_path: Path | None,
+    *,
+    freeze_mode: bool,
+    expected_commit: str | None,
+    expected_oci_tree: str | None,
+    json_out: Path | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """AUD-WF-P1-06: Bind --repo & --freeze-worktree to one canonical commit/oci tree & spotless state."""
+    if freeze_path is None and not freeze_mode:
+        return (
+            {
+                "name": "freeze_identity_and_cleanliness",
+                "status": "SKIPPED",
+                "reason": "neither --freeze-worktree nor --freeze-mode supplied",
+            },
+            {},
+        )
+
+    target_freeze = freeze_path if freeze_path is not None else repo
+    errors: list[str] = []
+
+    if json_out is not None:
+        if _path_is_inside(json_out, repo) or _path_is_inside(json_out, target_freeze):
+            errors.append(
+                f"--json-out ({json_out}) MUST reside outside protected repo/freeze worktrees"
+            )
+
+    repo_git = _git_info(repo)
+    freeze_git = repo_git if target_freeze.resolve() == repo.resolve() else _git_info(target_freeze)
+
+    if not repo_git.get("ok"):
+        errors.append(f"Repo git inspection failed: {repo_git.get('error')}")
+    if not freeze_git.get("ok"):
+        errors.append(f"Freeze worktree git inspection failed: {freeze_git.get('error')}")
+
+    if repo_git.get("ok") and freeze_git.get("ok"):
+        if repo_git["head_sha"] != freeze_git["head_sha"]:
+            errors.append(
+                f"HEAD mismatch between --repo ({repo_git['head_sha']}) and "
+                f"--freeze-worktree ({freeze_git['head_sha']})"
+            )
+        if repo_git["oci_tree_sha1"] != freeze_git["oci_tree_sha1"]:
+            errors.append(
+                f"HEAD:oci tree mismatch between --repo ({repo_git['oci_tree_sha1']}) and "
+                f"--freeze-worktree ({freeze_git['oci_tree_sha1']})"
+            )
+        if repo_git["status_bytes"] != 0:
+            errors.append(
+                f"--repo is dirty ({repo_git['status_bytes']} bytes): {repo_git['dirty_entries_preview'][:5]}"
+            )
+        if freeze_git["status_bytes"] != 0:
+            errors.append(
+                f"--freeze-worktree is dirty ({freeze_git['status_bytes']} bytes): "
+                f"{freeze_git['dirty_entries_preview'][:5]}"
+            )
+        if freeze_mode and not freeze_git["detached_head"]:
+            errors.append(
+                f"--freeze-mode requires detached HEAD, but worktree is attached to branch {freeze_git['branch']!r}"
+            )
+        if expected_commit is not None:
+            if not _HEX40_RE.match(expected_commit):
+                errors.append(f"--expected-commit is not valid 40-hex: {expected_commit!r}")
+            elif freeze_git["head_sha"] != expected_commit:
+                errors.append(
+                    f"HEAD {freeze_git['head_sha']} != --expected-commit {expected_commit}"
+                )
+        if expected_oci_tree is not None:
+            if not _HEX40_RE.match(expected_oci_tree):
+                errors.append(f"--expected-oci-tree is not valid 40-hex: {expected_oci_tree!r}")
+            elif freeze_git["oci_tree_sha1"] != expected_oci_tree:
+                errors.append(
+                    f"HEAD:oci {freeze_git['oci_tree_sha1']} != --expected-oci-tree {expected_oci_tree}"
+                )
+
+    result = {
+        "name": "freeze_identity_and_cleanliness",
+        "status": "PASS" if not errors else "FAIL",
+        "freeze_mode": freeze_mode,
+        "repo": str(repo),
+        "freeze_worktree": str(target_freeze),
+        "head_sha": freeze_git.get("head_sha"),
+        "oci_tree_sha1": freeze_git.get("oci_tree_sha1"),
+        "detached_head": freeze_git.get("detached_head"),
+        "repo_status_bytes_pre": repo_git.get("status_bytes"),
+        "freeze_status_bytes_pre": freeze_git.get("status_bytes"),
+        "errors": errors,
+    }
+    return result, freeze_git
+
+
+def check_runner_freeze_pins(
+    repo: Path,
+    *,
+    enabled: bool,
+    round_num: int,
+    expected_frozen_estimator_commit: str | None,
+) -> dict[str, Any]:
+    """AUD-WF-P0-02: Verify BOTH dev adjudicator & sealed runner pin identical valid frozen estimator commit."""
+    if not enabled:
         return {
-            "name": "freeze_worktree_spotless",
+            "name": "dual_runner_freeze_pins",
             "status": "SKIPPED",
-            "reason": "--freeze-worktree not supplied",
+            "reason": "--check-runner-pins not supplied",
         }
-    if not freeze_path.is_dir():
-        return {
-            "name": "freeze_worktree_spotless",
-            "status": "FAIL",
-            "path": str(freeze_path),
-            "errors": [f"Directory does not exist: {freeze_path}"],
-        }
-    head_proc = subprocess.run(
-        ["git", "-C", str(freeze_path), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if head_proc.returncode != 0:
-        return {
-            "name": "freeze_worktree_spotless",
-            "status": "FAIL",
-            "path": str(freeze_path),
-            "errors": [f"git rev-parse HEAD failed: {head_proc.stderr.strip()}"],
-        }
-    branch_proc = subprocess.run(
-        ["git", "-C", str(freeze_path), "symbolic-ref", "--short", "-q", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    status_proc = subprocess.run(
-        ["git", "-C", str(freeze_path), "status", "--porcelain", "--ignored"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    dirty_bytes = len(status_proc.stdout.encode("utf-8"))
-    dirty_lines = [ln for ln in status_proc.stdout.splitlines() if ln.strip()]
+
+    dev_runner = repo / f"scripts/swarm/run_r{round_num}_dev_sweep.py"
+    sealed_runner = repo / f"scripts/swarm/run_r{round_num}_sealed_eval.py"
+    errors: list[str] = []
+
+    dev_pin: str | None = None
+    sealed_pin: str | None = None
+
+    if not dev_runner.is_file():
+        errors.append(f"Missing dev runner: {dev_runner.relative_to(repo)}")
+    else:
+        vals, bad, err = _extract_top_level_literals(dev_runner, ("FROZEN_CANDIDATE_FREEZE_COMMIT",))
+        if err:
+            errors.append(f"Parse error in {dev_runner.name}: {err}")
+        elif "FROZEN_CANDIDATE_FREEZE_COMMIT" in bad:
+            errors.append(f"Malformed FROZEN_CANDIDATE_FREEZE_COMMIT: {bad['FROZEN_CANDIDATE_FREEZE_COMMIT']}")
+        elif not isinstance(vals.get("FROZEN_CANDIDATE_FREEZE_COMMIT"), str):
+            errors.append(f"Missing FROZEN_CANDIDATE_FREEZE_COMMIT in {dev_runner.name}")
+        else:
+            dev_pin = vals["FROZEN_CANDIDATE_FREEZE_COMMIT"]
+
+    if not sealed_runner.is_file():
+        errors.append(f"Missing sealed runner: {sealed_runner.relative_to(repo)}")
+    else:
+        vals, bad, err = _extract_top_level_literals(sealed_runner, ("FROZEN_ESTIMATOR_BASELINE_COMMIT",))
+        if err:
+            errors.append(f"Parse error in {sealed_runner.name}: {err}")
+        elif "FROZEN_ESTIMATOR_BASELINE_COMMIT" in bad:
+            errors.append(f"Malformed FROZEN_ESTIMATOR_BASELINE_COMMIT: {bad['FROZEN_ESTIMATOR_BASELINE_COMMIT']}")
+        elif not isinstance(vals.get("FROZEN_ESTIMATOR_BASELINE_COMMIT"), str):
+            errors.append(f"Missing FROZEN_ESTIMATOR_BASELINE_COMMIT in {sealed_runner.name}")
+        else:
+            sealed_pin = vals["FROZEN_ESTIMATOR_BASELINE_COMMIT"]
+
+    if dev_pin is not None and not _HEX40_RE.match(dev_pin):
+        errors.append(
+            f"Dev adjudicator FROZEN_CANDIDATE_FREEZE_COMMIT is not a pinned 40-hex commit: {dev_pin!r}"
+        )
+    if sealed_pin is not None and not _HEX40_RE.match(sealed_pin):
+        errors.append(
+            f"Sealed runner FROZEN_ESTIMATOR_BASELINE_COMMIT is not a pinned 40-hex commit: {sealed_pin!r}"
+        )
+    if dev_pin and sealed_pin and dev_pin != sealed_pin:
+        errors.append(
+            f"Conflicting runner freeze pins: dev={dev_pin} != sealed={sealed_pin}"
+        )
+    if expected_frozen_estimator_commit is not None:
+        if not _HEX40_RE.match(expected_frozen_estimator_commit):
+            errors.append(
+                f"--expected-frozen-estimator-commit is not valid 40-hex: {expected_frozen_estimator_commit!r}"
+            )
+        else:
+            if dev_pin and dev_pin != expected_frozen_estimator_commit:
+                errors.append(f"Dev pin {dev_pin} != expected {expected_frozen_estimator_commit}")
+            if sealed_pin and sealed_pin != expected_frozen_estimator_commit:
+                errors.append(f"Sealed pin {sealed_pin} != expected {expected_frozen_estimator_commit}")
+
+    # Verify pinned estimator commit exists in git and has identical `oci` tree to HEAD:oci.
+    pin_oci_tree: str | None = None
+    head_oci_tree: str | None = None
+    if dev_pin and sealed_pin and dev_pin == sealed_pin and _HEX40_RE.match(dev_pin):
+        p_oci = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", f"{dev_pin}:oci"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        h_oci = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD:oci"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p_oci.returncode != 0:
+            errors.append(f"Pinned estimator commit {dev_pin} not resolvable in git: {p_oci.stderr.strip()}")
+        else:
+            pin_oci_tree = p_oci.stdout.strip()
+        if h_oci.returncode == 0:
+            head_oci_tree = h_oci.stdout.strip()
+        if pin_oci_tree and head_oci_tree and pin_oci_tree != head_oci_tree:
+            errors.append(
+                f"Estimator tree drift: pinned {dev_pin}:oci ({pin_oci_tree}) != HEAD:oci ({head_oci_tree})"
+            )
+
     return {
-        "name": "freeze_worktree_spotless",
-        "status": "PASS" if (status_proc.returncode == 0 and dirty_bytes == 0) else "FAIL",
-        "path": str(freeze_path),
-        "head_sha": head_proc.stdout.strip(),
-        "detached_head": branch_proc.returncode != 0,
-        "status_bytes": dirty_bytes,
-        "dirty_entries_preview": dirty_lines[:20],
+        "name": "dual_runner_freeze_pins",
+        "status": "PASS" if not errors else "FAIL",
+        "round": round_num,
+        "dev_pin": dev_pin,
+        "sealed_pin": sealed_pin,
+        "pin_oci_tree_sha1": pin_oci_tree,
+        "head_oci_tree_sha1": head_oci_tree,
+        "errors": errors,
+    }
+
+
+def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dict[str, Any]:
+    """AUD-WF-P0-01: Validate machine-verifiable authorization_rN.json against live repo identity."""
+    if auth_record_path is None:
+        return {
+            "name": "authorization_record",
+            "status": "SKIPPED",
+            "reason": "--auth-record not supplied",
+        }
+
+    errors: list[str] = []
+    if not auth_record_path.is_file():
+        return {
+            "name": "authorization_record",
+            "status": "FAIL",
+            "path": str(auth_record_path),
+            "errors": [f"Authorization record not found: {auth_record_path}"],
+        }
+    try:
+        rec = json.loads(auth_record_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "name": "authorization_record",
+            "status": "FAIL",
+            "path": str(auth_record_path),
+            "errors": [f"Failed parsing JSON: {type(exc).__name__}: {exc}"],
+        }
+    if not isinstance(rec, dict):
+        return {
+            "name": "authorization_record",
+            "status": "FAIL",
+            "path": str(auth_record_path),
+            "errors": ["Authorization record must be a JSON object"],
+        }
+
+    if rec.get("schema_version") != "oci_round_auth_v1":
+        errors.append(f"Unexpected schema_version={rec.get('schema_version')!r} (expected 'oci_round_auth_v1')")
+    ginfo = _git_info(repo)
+    for k in ("execution_head", "frozen_estimator_commit", "oci_tree_sha1"):
+        val = rec.get(k)
+        if not isinstance(val, str) or not _HEX40_RE.match(val):
+            errors.append(f"Invalid or missing 40-hex field {k!r}")
+    if ginfo.get("ok"):
+        if rec.get("execution_head") and rec.get("execution_head") != ginfo["head_sha"]:
+            errors.append(f"execution_head {rec.get('execution_head')} != repo HEAD {ginfo['head_sha']}")
+        if rec.get("oci_tree_sha1") and rec.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
+            errors.append(f"oci_tree_sha1 {rec.get('oci_tree_sha1')} != HEAD:oci {ginfo['oci_tree_sha1']}")
+
+    verdicts = rec.get("verdicts")
+    if not isinstance(verdicts, dict):
+        errors.append("Missing verdicts object")
+    else:
+        for role, ok_statuses in (
+            ("honesty", ("APPROVED",)),
+            ("auditor", ("APPROVED",)),
+            ("astra_bridge", ("PASS", "APPROVED")),
+        ):
+            v = verdicts.get(role)
+            if not isinstance(v, dict):
+                errors.append(f"Missing verdict for {role}")
+                continue
+            if v.get("status") not in ok_statuses:
+                errors.append(f"Verdict for {role} is {v.get('status')!r}, expected {ok_statuses}")
+            if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
+                errors.append(f"Verdict for {role} has nonzero open_p0/open_p1")
+            if not isinstance(v.get("report_sha256"), str) or not _HEX64_RE.match(str(v.get("report_sha256"))):
+                errors.append(f"Verdict for {role} missing 64-hex report_sha256")
+
+    pdd = rec.get("prior_dev_disposition")
+    if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
+        errors.append("Missing or invalid prior_dev_disposition (must be COMPLETE_NO_FLAGS or REVIEW_REQUIRED)")
+    elif pdd.get("status") == "REVIEW_REQUIRED" and pdd.get("human_disposition") != "APPROVED":
+        errors.append("prior_dev_disposition is REVIEW_REQUIRED without human_disposition == 'APPROVED'")
+
+    if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
+        errors.append("Missing coordinator_authorization == '[UNSEAL_AUTHORIZED]'")
+
+    exp = rec.get("expires_utc")
+    if not isinstance(exp, str):
+        errors.append("Missing expires_utc")
+    else:
+        try:
+            exp_dt = dt.datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                errors.append("expires_utc must include UTC timezone")
+            elif exp_dt <= dt.datetime.now(dt.timezone.utc):
+                errors.append(f"Authorization record expired at {exp}")
+        except ValueError:
+            errors.append(f"Invalid expires_utc timestamp: {exp!r}")
+
+    return {
+        "name": "authorization_record",
+        "status": "PASS" if not errors else "FAIL",
+        "path": str(auth_record_path),
+        "errors": errors,
     }
 
 
 def _is_known_py312_frozen_ast_mismatch(violations: list[dict[str, Any]], repo: Path) -> bool:
-    """Return True iff the ONLY violations are the 2 known Py3.12 vs Py3.13 ast.dump lines in unified_v3.py."""
     if len(violations) != 2:
         return False
     uv3 = _locate_unified_v3(repo)
     if uv3 is None:
         return False
-    lines = uv3.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = uv3.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
     seen_symbols: set[str] = set()
     for v in violations:
         if Path(str(v.get("file", ""))).resolve() != uv3.resolve():
@@ -478,8 +1089,16 @@ def _is_known_py312_frozen_ast_mismatch(violations: list[dict[str, Any]], repo: 
     return seen_symbols == {"mu0_q", "mu1_q"}
 
 
-def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) -> dict[str, Any]:
+def check_ast_anti_cheating(
+    repo: Path, *, skip_ast: bool, require_py313: bool, freeze_mode: bool
+) -> dict[str, Any]:
     if skip_ast:
+        if freeze_mode:
+            return {
+                "name": "repo_ast_anti_cheating",
+                "status": "FAIL",
+                "errors": ["--skip-ast is forbidden in --freeze-mode"],
+            }
         return {
             "name": "repo_ast_anti_cheating",
             "status": "SKIPPED",
@@ -487,13 +1106,15 @@ def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) 
         }
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    if require_py313 and sys.version_info < (3, 13):
+    strict_py313 = require_py313 or freeze_mode
+    if strict_py313 and sys.version_info < (3, 13):
         return {
             "name": "repo_ast_anti_cheating",
             "status": "FAIL",
             "python_version": py_ver,
             "errors": [
-                f"--require-py313 set, but running Python {py_ver}; re-run with ~/thisenv/bin/python (Python 3.13+)."
+                f"Authoritative AST audit requires Python 3.13+, running Python {py_ver}; "
+                f"re-run with ~/thisenv/bin/python."
             ],
         }
 
@@ -520,7 +1141,16 @@ def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) 
             "errors": [f"Failed to import audit_estimator_source: {type(exc).__name__}: {exc}"],
         }
 
-    report = audit_estimator_source([target_dir])
+    try:
+        report = audit_estimator_source([target_dir])
+    except Exception as exc:
+        return {
+            "name": "repo_ast_anti_cheating",
+            "status": "FAIL",
+            "python_version": py_ver,
+            "errors": [f"audit_estimator_source raised {type(exc).__name__}: {exc}"],
+        }
+
     violations = list(report.violations)
     if report.passed and not violations:
         return {
@@ -532,7 +1162,7 @@ def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) 
             "violations": [],
         }
 
-    if sys.version_info < (3, 13) and not require_py313 and _is_known_py312_frozen_ast_mismatch(violations, repo):
+    if sys.version_info < (3, 13) and not strict_py313 and _is_known_py312_frozen_ast_mismatch(violations, repo):
         return {
             "name": "repo_ast_anti_cheating",
             "status": "WARN",
@@ -541,7 +1171,7 @@ def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) 
             "violations_count": len(violations),
             "warning": (
                 "Python < 3.13 ast.dump() mismatch on the 2 frozen unified_v3.py fk.mu0_q/fk.mu1_q lines "
-                "(0 real violations across all 31 files). Re-run with Python 3.13 (~/thisenv/bin/python --require-py313) "
+                "(0 real violations across all 31 files). Re-run with Python 3.13 (~/thisenv/bin/python --freeze-mode) "
                 "for authoritative freeze-gate verification."
             ),
             "violations": violations,
@@ -559,51 +1189,137 @@ def check_ast_anti_cheating(repo: Path, *, skip_ast: bool, require_py313: bool) 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify round hygiene, sealed-suite locks, V35_BASE default, np.empty, and AST anti-cheating."
+        description="Verify round hygiene, complete retirement registry, V35_BASE digest, legacy hashes, freeze identity, and AST anti-cheating."
     )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Repository or worktree path (default: .)")
-    parser.add_argument("--freeze-worktree", type=Path, default=None, help="Optional freeze worktree to verify spotless")
-    parser.add_argument("--allow-promoted", action="store_true", help="Allow UnifiedCausalPipelineV35 default preset != V35_BASE")
+    parser.add_argument("--freeze-worktree", type=Path, default=None, help="Freeze worktree to bind and verify spotless")
+    parser.add_argument("--freeze-mode", action="store_true", help="Authoritative M3 freeze mode: detached HEAD, Py3.13, 0 skipped, pre/post spotless")
+    parser.add_argument("--expected-commit", type=str, default=None, help="Expected 40-hex git HEAD SHA-1")
+    parser.add_argument("--expected-oci-tree", type=str, default=None, help="Expected 40-hex git HEAD:oci tree SHA-1")
+    parser.add_argument("--check-runner-pins", action="store_true", help="Verify BOTH dev adjudicator & sealed runner freeze commits")
+    parser.add_argument("--round", type=int, default=10, help="Round number for --check-runner-pins (default: 10)")
+    parser.add_argument("--expected-frozen-estimator-commit", type=str, default=None, help="Expected 40-hex frozen estimator commit pinned in both runners")
+    parser.add_argument("--auth-record", type=Path, default=None, help="Optional authorization_rN.json to validate against repo identity")
+    parser.add_argument("--allow-promoted", action="store_true", help="Allow UnifiedCausalPipelineV35 default != V35_BASE")
+    parser.add_argument("--promotion-auth-record", type=Path, default=None, help="Required with --allow-promoted in --freeze-mode")
     parser.add_argument("--require-py313", action="store_true", help="Require Python 3.13+ for strict frozen AST verification")
-    parser.add_argument("--strict-all-oci", action="store_true", help="Scan entire oci/ tree (incl. legacy V1/V2) for np.empty(")
-    parser.add_argument("--skip-ast", action="store_true", help="Skip repo AST audit_estimator_source (fast spot-check only)")
+    parser.add_argument("--strict-all-oci", action="store_true", help="Scan entire oci/ tree (incl. legacy V1/V2) with no historical exemptions")
+    parser.add_argument("--skip-ast", action="store_true", help="Skip AST audit_estimator_source (non-authoritative fast check; forbidden in --freeze-mode)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary only to stdout")
-    parser.add_argument("--json-out", type=Path, default=None, help="Optional path to save JSON report")
+    parser.add_argument("--json-out", type=Path, default=None, help="Save JSON report outside protected worktrees")
     args = parser.parse_args(argv)
 
     repo = args.repo.resolve()
+    freeze_path = args.freeze_worktree.resolve() if args.freeze_worktree is not None else None
+    json_out = args.json_out.resolve() if args.json_out is not None else None
+
     checks: list[dict[str, Any]] = []
 
-    c1, retired = check_anti_cheating_and_retired(repo)
-    checks.append(c1)
-    checks.append(check_zero_retired_refs_in_oci(repo, retired, strict_all_oci=args.strict_all_oci))
-    checks.append(check_zero_np_empty(repo, strict_all_oci=args.strict_all_oci))
-    checks.append(check_default_preset(repo, allow_promoted=args.allow_promoted))
-    checks.append(check_freeze_worktree(args.freeze_worktree.resolve() if args.freeze_worktree else None))
-    checks.append(check_ast_anti_cheating(repo, skip_ast=args.skip_ast, require_py313=args.require_py313))
+    c_reg, retired = check_anti_cheating_and_retired(repo)
+    checks.append(c_reg)
+
+    c_leg, verified_legacy = check_legacy_file_hashes(repo)
+    checks.append(c_leg)
+
+    checks.append(
+        check_zero_retired_refs_in_oci(repo, retired, verified_legacy, strict_all_oci=args.strict_all_oci)
+    )
+    checks.append(check_zero_np_empty(repo, verified_legacy, strict_all_oci=args.strict_all_oci))
+    checks.append(
+        check_default_preset(
+            repo,
+            allow_promoted=args.allow_promoted,
+            freeze_mode=args.freeze_mode,
+            promotion_auth_record=args.promotion_auth_record.resolve() if args.promotion_auth_record else None,
+        )
+    )
+    c_freeze, _ = check_freeze_identity_and_cleanliness(
+        repo,
+        freeze_path,
+        freeze_mode=args.freeze_mode,
+        expected_commit=args.expected_commit,
+        expected_oci_tree=args.expected_oci_tree,
+        json_out=json_out,
+    )
+    checks.append(c_freeze)
+    checks.append(
+        check_runner_freeze_pins(
+            repo,
+            enabled=args.check_runner_pins,
+            round_num=args.round,
+            expected_frozen_estimator_commit=args.expected_frozen_estimator_commit,
+        )
+    )
+    checks.append(
+        check_authorization_record(
+            repo, args.auth_record.resolve() if args.auth_record is not None else None
+        )
+    )
+    checks.append(
+        check_ast_anti_cheating(
+            repo,
+            skip_ast=args.skip_ast,
+            require_py313=args.require_py313,
+            freeze_mode=args.freeze_mode,
+        )
+    )
+
+    # Post-check cleanliness re-verification (guarantees running checks left 0 dirty bytes).
+    if freeze_path is not None or args.freeze_mode:
+        target_freeze = freeze_path if freeze_path is not None else repo
+        post_repo = _git_info(repo)
+        post_freeze = post_repo if target_freeze.resolve() == repo.resolve() else _git_info(target_freeze)
+        post_errors: list[str] = []
+        if post_repo.get("ok") and post_repo["status_bytes"] != 0:
+            post_errors.append(f"--repo dirty post-audit ({post_repo['status_bytes']} bytes)")
+        if post_freeze.get("ok") and post_freeze["status_bytes"] != 0:
+            post_errors.append(f"--freeze-worktree dirty post-audit ({post_freeze['status_bytes']} bytes)")
+        c_freeze["repo_status_bytes_post"] = post_repo.get("status_bytes")
+        c_freeze["freeze_status_bytes_post"] = post_freeze.get("status_bytes")
+        if post_errors:
+            c_freeze["errors"].extend(post_errors)
+            c_freeze["status"] = "FAIL"
 
     failed = [c["name"] for c in checks if c["status"] == "FAIL"]
     warned = [c["name"] for c in checks if c["status"] == "WARN"]
+    skipped = [c["name"] for c in checks if c["status"] == "SKIPPED"]
     overall_passed = len(failed) == 0
+    authoritative_freeze_passed = bool(
+        args.freeze_mode
+        and overall_passed
+        and not warned
+        and sys.version_info >= (3, 13)
+        and c_freeze.get("status") == "PASS"
+        and c_freeze.get("detached_head") is True
+        and "repo_ast_anti_cheating" not in skipped
+    )
 
     payload = {
         "repo": str(repo),
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "freeze_mode": bool(args.freeze_mode),
         "passed": overall_passed,
+        "authoritative_freeze_passed": authoritative_freeze_passed,
         "failed_checks": failed,
         "warned_checks": warned,
+        "skipped_checks": skipped,
         "checks": checks,
     }
 
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    if json_out is not None:
+        # Refuse to write inside protected repo/freeze worktree even if validation failed above.
+        target_freeze = freeze_path if freeze_path is not None else repo
+        if not _path_is_inside(json_out, repo) and not _path_is_inside(json_out, target_freeze):
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = json_out.with_suffix(json_out.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+            tmp.replace(json_out)
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=False))
     else:
-        print(f"Round Hygiene Check — {repo} (Python {payload['python_version']})")
-        print("-" * 72)
+        print(f"Round Hygiene Check — {repo} (Python {payload['python_version']}, freeze_mode={args.freeze_mode})")
+        print("-" * 76)
         for c in checks:
             tag = c["status"]
             name = c["name"]
@@ -611,48 +1327,71 @@ def main(argv: list[str] | None = None) -> int:
             if name == "anti_cheating_and_retired_registry":
                 detail = (
                     f"retired={c['retired_sealed_count']} "
-                    f"active_fresh={len(c['active_fresh_sealed_suites'])} "
-                    f"({', '.join(c['retired_sealed_suites'])})"
+                    f"active_fresh={len(c['active_fresh_sealed_suites']) if c['active_fresh_sealed_suites'] is not None else 'MISSING'} "
+                    f"active_specs={len(c['active_suite_specs_keys']) if c['active_suite_specs_keys'] is not None else 'MISSING'}"
                 )
+            elif name == "legacy_v1_v2_hash_authentication":
+                detail = f"verified={c['verified_count']}/{c['expected_count']} modified={len(c['modified_legacy_files'])}"
             elif name == "zero_retired_refs_in_oci":
-                leg_imp = len(c.get("untouched_legacy_schema_imports", []))
                 detail = (
                     f"retired_hits={len(c.get('retired_ref_hits', []))} "
                     f"active_benchmarks_imports={len(c.get('benchmarks_imports', []))} "
-                    f"(untouched_legacy_schema_imports={leg_imp})"
+                    f"(auth_legacy_schema={len(c.get('authenticated_legacy_schema_imports', []))})"
                 )
-            elif name == "zero_np_empty":
-                leg = c.get("untouched_legacy_v1_v2_counts", {})
+            elif name == "zero_np_empty_ast":
+                leg = c.get("authenticated_legacy_v1_v2_counts", {})
                 detail = (
                     f"active_hits={c.get('active_hits_count', 0)} "
                     f"(scanned={c.get('active_files_scanned', 0)}, "
-                    f"untouched_legacy_v1_v2={sum(leg.values())} across {len(leg)} files)"
+                    f"auth_legacy_v1_v2={sum(leg.values())} across {len(leg)} files)"
                 )
             elif name == "default_preset_v35_base":
                 detail = (
-                    f"checked_flags={c.get('checked_flag_count', 0)} "
-                    f"non_base={len(c.get('non_v35_base_defaults', []))}"
+                    f"params={c.get('checked_param_count', 0)} "
+                    f"digest_match={c.get('v35_base_digest_match')} "
+                    f"sha={(c.get('actual_config_sha256') or 'NONE')[:12]}"
                 )
-            elif name == "freeze_worktree_spotless":
-                detail = (
-                    f"head={c.get('head_sha', '')[:12]} dirty_bytes={c.get('status_bytes', 0)}"
-                    if tag != "SKIPPED"
-                    else c.get("reason", "")
-                )
-            elif name == "repo_ast_anti_cheating":
+            elif name == "freeze_identity_and_cleanliness":
                 if tag == "SKIPPED":
                     detail = c.get("reason", "")
                 else:
-                    detail = f"files={c.get('files_checked', 0)} violations={c.get('violations_count', 0)}"
+                    detail = (
+                        f"head={(c.get('head_sha') or '')[:12]} detached={c.get('detached_head')} "
+                        f"dirty_pre={c.get('freeze_status_bytes_pre')} dirty_post={c.get('freeze_status_bytes_post')}"
+                    )
+            elif name == "dual_runner_freeze_pins":
+                detail = (
+                    c.get("reason", "")
+                    if tag == "SKIPPED"
+                    else f"dev={(c.get('dev_pin') or 'NONE')[:12]} sealed={(c.get('sealed_pin') or 'NONE')[:12]}"
+                )
+            elif name == "authorization_record":
+                detail = c.get("reason", "") if tag == "SKIPPED" else str(c.get("path", ""))
+            elif name == "repo_ast_anti_cheating":
+                detail = (
+                    c.get("reason", "")
+                    if tag == "SKIPPED"
+                    else f"files={c.get('files_checked', 0)} violations={c.get('violations_count', 0)}"
+                )
             print(f"  [{tag:7s}] {name}: {detail}")
             if c.get("warning"):
                 print(f"            WARNING: {c['warning']}")
             for err in c.get("errors", []):
                 print(f"            ERROR: {err}")
-        print("-" * 72)
-        verdict = "PASS" if overall_passed else "FAIL"
-        if overall_passed and warned:
-            verdict = f"PASS (WITH WARNINGS: {', '.join(warned)})"
+        print("-" * 76)
+        if not overall_passed:
+            verdict = f"FAIL ({', '.join(failed)})"
+        elif authoritative_freeze_passed:
+            verdict = "PASS (AUTHORITATIVE FREEZE)"
+        elif warned or skipped:
+            parts = []
+            if warned:
+                parts.append(f"warnings: {', '.join(warned)}")
+            if skipped:
+                parts.append(f"skipped: {', '.join(skipped)}")
+            verdict = f"PASS (NON-AUTHORITATIVE: {'; '.join(parts)})"
+        else:
+            verdict = "PASS (NON-FREEZE MODE)"
         print(f"OVERALL: {verdict}")
 
     return 0 if overall_passed else 1

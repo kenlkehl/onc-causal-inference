@@ -1,18 +1,37 @@
 #!/usr/bin/env python3
-"""Read-only backward-regression evaluator across ALL prior rounds' `*_dev` suites.
+"""Read-only prior-round `*_dev` backward-regression diagnostic evaluator.
 
-STRICT SECURITY GUARDRAIL:
-  Unconditionally REFUSES any suite or loader whose name contains `"sealed"`,
-  `"heldout_sealed"`, `"tier2"`, `"locked"`, or appears in
-  `RETIRED_CONSUMED_SEALED_SUITES` (`scripts/swarm/run_sealed_eval.py`).
-
-Intended usage (Milestone 3 Pre-Freeze Diagnostic Pass):
-  Run ONCE on the frozen candidate vs prior champion vs `V35_BASE` across all
-  prior rounds' `*_dev` suites (excluding the active round's `adv_rN_dev`).
-  Produces per-suite and per-law JSON + naive-reader Markdown summary tables
-  using unambiguous `−X.X% error` / `+X.X% error` wording and flagging any
-  regression worse than `--regression-threshold` (default 5%) for explicit
-  human review.
+Design & Integrity Guarantees:
+  1. Static Reviewed Dev-Only Manifest (AUD-WF-P0-04 / P1-10):
+     Never scrapes arbitrary benchmark modules. Uses an explicit, versioned,
+     SHA-256-pinned dev-only manifest covering R1-R5, Power, R9, and R10 `*_dev`
+     suites, plus an explicit exclusion ledger documenting why R6-R8 (sealed-only
+     or standalone contrast scripts) and `adv_r9_prose_*` are excluded.
+     Unconditionally blocks any sealed/retired/tier2/locked suite and reconciles
+     actual executed jobs + imported `sys.modules` against the permitted manifest.
+  2. Three Explicit Outcomes (AUD-WF-P0-05):
+     - `COMPLETE_NO_FLAGS` (exit 0)
+     - `REVIEW_REQUIRED` (exit 0, or exit 3 with `--fail-on-review`)
+     - `INVALID_OR_INCOMPLETE` (strict exit 1; NEVER displays a green dashboard)
+  3. Strict Paired Common-Support Comparisons (AUD-WF-P0-06 / P1-08 / P1-09 / P2-02):
+     All candidate-vs-reference comparisons operate strictly on the paired
+     `(suite_name, law_id, draw_idx)` intersection where BOTH models produced
+     valid eligible records. Separately tracks per-model release rates,
+     supported-case specificity, trap/wall recall, ATE MAE, PEHE, Arm RMSE,
+     Arm ECE, Binary Excess Brier, 95% CI coverage, and CATE calibration slope
+     deviation (`mean |slope - 1.0|`) using shared pre-registered thresholds with
+     `BOUNDARY_EPS = 1e-12`, explicit zero-reference handling, and clean `0.0% error`
+     tie formatting.
+  4. Authenticated Checkpoints, Immutable Archive & Single-Pass Registry (AUD-WF-P0-07 / P1-03):
+     Requires a fresh `--out-dir` unless `--resume` is explicitly passed; writes
+     immutable `run_manifest.json`; validates full per-job provenance before reuse;
+     never clobbers malformed checkpoints or existing summaries; tracks authoritative
+     single-pass runs per `(round, git_head, oci_tree_sha1, candidate_config_sha256)`.
+  5. Active Deterministic CPU/Offline Environment (AUD-WF-P1-11):
+     Unconditionally overwrites BLAS/OpenMP/tokenizer/offline env vars (including
+     `TRANSFORMERS_OFFLINE=1`), enforces CPU-only execution in `--mode authoritative`,
+     keeps a single explicit `--n-fold-jobs` policy (default `1`), and sorts all
+     records deterministically before aggregation.
 """
 from __future__ import annotations
 
@@ -21,35 +40,48 @@ import sys
 
 sys.dont_write_bytecode = True
 
-# Pin native threads before importing numpy/scipy/sklearn/torch/lightgbm.
-for _env_k, _env_v in (
-    ("OMP_NUM_THREADS", "1"),
-    ("MKL_NUM_THREADS", "1"),
-    ("OPENBLAS_NUM_THREADS", "1"),
-    ("NUMEXPR_NUM_THREADS", "1"),
-    ("BLIS_NUM_THREADS", "1"),
-    ("NUMBA_NUM_THREADS", "1"),
-    ("RAYON_NUM_THREADS", "1"),
-    ("TOKENIZERS_PARALLELISM", "false"),
-    ("HF_HUB_OFFLINE", "1"),
-    ("HF_HUB_DISABLE_PROGRESS_BARS", "1"),
-    ("PYTHONDONTWRITEBYTECODE", "1"),
-):
-    os.environ.setdefault(_env_k, _env_v)
+# Actively set (overwrite, never setdefault) deterministic single-thread & offline env vars
+# BEFORE importing numpy/scipy/sklearn/torch/lightgbm.
+_PINNED_ENV_VARS: dict[str, str] = {
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "NUMBA_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
+    "TOKENIZERS_PARALLELISM": "false",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+for _env_k, _env_v in _PINNED_ENV_VARS.items():
+    os.environ[_env_k] = _env_v
 
 import argparse
 import ast
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import datetime as dt
+import hashlib
 import json
 import math
 import multiprocessing as mp
 from pathlib import Path
+import platform
 import re
+import subprocess
 import time
 import traceback
 from typing import Any, Mapping, Sequence
+
+MANIFEST_VERSION = "prior_dev_manifest_v2"
+CHECKPOINT_SCHEMA_VERSION = "prior_dev_job_v2"
+SUMMARY_SCHEMA_VERSION = "prior_dev_summary_v2"
+
+BOUNDARY_EPS = 1e-12
+ZERO_REF_ABS_TOL = 1e-4
 
 FORBIDDEN_SUITE_TOKENS: tuple[str, ...] = (
     "sealed",
@@ -58,28 +90,236 @@ FORBIDDEN_SUITE_TOKENS: tuple[str, ...] = (
     "locked",
 )
 
-# Canonical ordering for known rounds; unknown future `adv_r<K>_dev` sort numerically after.
-_ROUND_ORDER_RE = re.compile(r"^adv_r(\d+)_dev$")
-_DEV_LOADER_RE = re.compile(r"^get_adversarial_healthcare(?:_(.+))?_dev_laws$")
+EXPECTED_RETIRED_SEALED_SUITES: frozenset[str] = frozenset(
+    {
+        "adv_r1_sealed",
+        "adv_r2_sealed",
+        "adv_power_sealed",
+        "adv_r3_sealed",
+        "adv_r4_sealed",
+        "adv_r5_sealed",
+        "adv_r6_sealed",
+        "adv_r7_sealed",
+        "adv_r8_sealed",
+        "adv_r9_sealed",
+        "adv_r9_prose_sealed",
+    }
+)
 
 
 class SealedSuiteSecurityError(RuntimeError):
-    """Raised immediately whenever a sealed or retired suite is requested or discovered."""
+    """Raised immediately whenever a sealed, retired, or unapproved suite is requested."""
 
 
 @dataclass(frozen=True)
-class DevSuiteDescriptor:
+class ApprovedDevSuiteSpec:
     suite_name: str
+    round_num: int
     module_path: str
-    loader_function: str
     source_file: str
-    estimated_law_count: int
-    estimated_default_draws: int
-    law_ids_preview: tuple[str, ...] = ()
+    expected_source_sha256: str
+    loader_function: str
+    default_draws: int
+    expected_law_ids: tuple[str, ...]
+
+
+# Explicit, reviewed, SHA-256-pinned development-only inventory.
+APPROVED_DEV_SUITE_MANIFEST: tuple[ApprovedDevSuiteSpec, ...] = (
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r1_dev",
+        round_num=1,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_dgps.py",
+        expected_source_sha256="f66e233d8e8a4d206416939b9f362c60798c9b8f30b6093efdd842d8559b287e",
+        loader_function="get_adversarial_healthcare_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "adv01_ehr_cadence_shift_multimodal_bin",
+            "adv02_ehr_structured_mar_nomanual_cont",
+            "adv03_cross_modal_3way_interaction_bin",
+            "adv04_copy_forward_late_onset_text_bin",
+            "adv05_informative_censoring_rmst_multimodal",
+            "adv06_rmst_subgroup_support_trap",
+            "adv07_outlier_artifacts_nonlinear_thresholds_cont",
+            "adv08_messy_multimodal_true_null_bin",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r2_dev",
+        round_num=2,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_r2_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_r2_dgps.py",
+        expected_source_sha256="4fc2097dfbe1af172d693e083a84f176d6500fc020a5e3bc95d4b606fbadb444",
+        loader_function="get_adversarial_healthcare_r2_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "r2_01_midhistory_crisis_recovery_text_bin",
+            "r2_02_strong_indication_weak_overlap_bin",
+            "r2_03_delayed_separation_nonlinear_rmst",
+            "r2_04_prognostic_3way_copyforward_null_bin",
+            "r2_05_same_unit_prose_cross_modal_skew_cont",
+            "r2_06_text_contraindication_positivity_trap_bin",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_power_dev",
+        round_num=2,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_power_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_power_dgps.py",
+        expected_source_sha256="08ff6637fe619e227c7795990394cdb8095ae33a4d5f16bc8bc9b5532bbb64e9",
+        loader_function="get_adversarial_healthcare_power_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "pwr01a_cross_modal_3way_bin_underpowered",
+            "pwr01b_cross_modal_3way_bin_powered",
+            "pwr02a_messy_notes_cont_underpowered",
+            "pwr02b_messy_notes_cont_powered",
+            "pwr03a_informative_rmst_underpowered",
+            "pwr03b_informative_rmst_powered",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r3_dev",
+        round_num=3,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_unseen_text_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_unseen_text_dgps.py",
+        expected_source_sha256="b18673c98bf66847db2035a143bc54f0fb65402bfcaef1d31bf6a715a0d0488b",
+        loader_function="get_adversarial_healthcare_r3_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "r3_01_unseen_site_notes_only_hte_bin",
+            "r3_02_unseen_site_copyforward_late_null_bin",
+            "r3_03_partial_notes_informative_presence_cross_modal_bin",
+            "r3_04_unseen_site_informative_rmst_multimodal",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r4_dev",
+        round_num=4,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_r4_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_r4_dgps.py",
+        expected_source_sha256="d7efd42a919ab295c0929f87838e069b51c8fa5428004a5b137b12fb967ffa56",
+        loader_function="get_adversarial_healthcare_r4_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "r4_01_indep_confounded_null_rand_surface_bin",
+            "r4_02_positivity_jittered_mixed_trap_cont",
+            "r4_03_positivity_sparse_positive_control_cont",
+            "r4_04_rmst_late_horizon_followup_trap",
+            "r4_05_rmst_late_censoring_positive_control",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r5_dev",
+        round_num=5,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_r5_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_r5_dgps.py",
+        expected_source_sha256="732783b3b64f1d3a1bc3c708cd39d367271982a08e455e313da95c63c6eb1df4",
+        loader_function="get_adversarial_healthcare_r5_dev_laws",
+        default_draws=5,
+        expected_law_ids=(
+            "r5_01_mod_align_renal_pro_null_cont",
+            "r5_02_strong_align_multimodal_null_bin",
+            "r5_03_ool_target_mass_rmst_trap",
+            "r5_04_heavy_censoring_rmst_pos_ctrl",
+            "r5_05_imbalanced_bg_positivity_trap_bin",
+            "r5_06_imbalanced_bg_sparse_pos_ctrl_bin",
+            "r5_07_partial_note_mar_hte_underpowered_cont",
+            "r5_08_partial_note_mar_hte_powered_cont",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r9_dev",
+        round_num=9,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_r9_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_r9_dgps.py",
+        expected_source_sha256="1295175314edaf5711c3d44efefb3b4a0964738a830cb5202cc7d7b3f2e8a783",
+        loader_function="get_adversarial_healthcare_r9_dev_laws",
+        default_draws=4,
+        expected_law_ids=(
+            "r9_dev_f1_skewed_bin",
+            "r9_dev_f1_hetero_heavy_cont",
+            "r9_dev_f1_crossing_rmst",
+            "r9_dev_f2_whole_mod_mnar",
+            "r9_dev_f2_capture_shift_unseen",
+            "r9_dev_f3_rare_enc_partial_sys",
+            "r9_dev_f3_numeric_notes",
+            "r9_dev_f4_ric_note_lab_null_bin",
+            "r9_dev_f4_ric_enc_text_null_cont",
+            "r9_dev_f4_ric_multimodal_null_rmst",
+            "r9_dev_f5_trap_tiny_n",
+            "r9_dev_f5_trap_dense_p_gt_n",
+            "r9_dev_f5_trap_ess_collapse",
+            "r9_dev_f5_trap_multiwin_positivity",
+            "r9_dev_f5_trap_rmst_followup_wall",
+            "r9_dev_f5_negctrl_sparse_rmst",
+            "r9_dev_f5_negctrl_sparse_positivity",
+            "r9_dev_f5_negctrl_highdim_rct",
+            "r9_dev_f5_negctrl_supported_overlap",
+            "r9_dev_f5_pair_hte_underpowered",
+            "r9_dev_f5_pair_hte_powered",
+            "r9_dev_f6_wide_corr_cont",
+            "r9_dev_f6_wide_corr_bin",
+            "r9_dev_f6_wide_corr_rmst",
+            "r9_dev_f5_negctrl_highdim_strong_iv",
+            "r9_dev_f5_negctrl_small_n_valid",
+        ),
+    ),
+    ApprovedDevSuiteSpec(
+        suite_name="adv_r10_dev",
+        round_num=10,
+        module_path="benchmarks.swarm_bench_v1.adversarial_healthcare_r10_dgps",
+        source_file="benchmarks/swarm_bench_v1/adversarial_healthcare_r10_dgps.py",
+        expected_source_sha256="5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32",
+        loader_function="get_adversarial_healthcare_r10_dev_laws",
+        default_draws=4,
+        expected_law_ids=(
+            "r10_dev_f1_skewed_bin",
+            "r10_dev_f1_hetero_heavy_cont",
+            "r10_dev_f1_crossing_rmst",
+            "r10_dev_f2_whole_mod_mnar",
+            "r10_dev_f2_capture_shift_unseen",
+            "r10_dev_f3_rare_enc_partial_sys",
+            "r10_dev_f3_numeric_notes_bin",
+            "r10_dev_f3_numeric_notes_cont",
+            "r10_dev_f3_numeric_notes_rmst",
+            "r10_dev_f4_ric_orthog_bin",
+            "r10_dev_f4_ric_orthog_cont",
+            "r10_dev_f4_ric_orthog_rmst",
+            "r10_dev_f5_trap_tiny_n",
+            "r10_dev_f5_trap_dense_p_gt_n",
+            "r10_dev_f5_trap_ess_collapse",
+            "r10_dev_f5_trap_multiwin_positivity",
+            "r10_dev_f5_trap_rmst_followup_wall",
+            "r10_dev_f5_negctrl_sparse_rmst",
+            "r10_dev_f5_negctrl_sparse_positivity",
+            "r10_dev_f5_negctrl_highdim_rct",
+            "r10_dev_f5_negctrl_supported_overlap",
+            "r10_dev_f5_negctrl_highdim_strong_iv",
+            "r10_dev_f5_negctrl_small_n_valid_rmst",
+            "r10_dev_f5_pair_smooth_hte_underpowered",
+            "r10_dev_f5_pair_smooth_hte_powered",
+            "r10_dev_f5_pair_tree_hte_underpowered",
+            "r10_dev_f5_pair_tree_hte_powered",
+            "r10_dev_f6_wide_corr_cont",
+            "r10_dev_f6_wide_corr_bin",
+            "r10_dev_f6_wide_corr_rmst",
+        ),
+    ),
+)
+
+# Explicit historical exclusions so the inventory claim is 100% transparent and auditable.
+EXCLUDED_HISTORICAL_ROUNDS: dict[str, str] = {
+    "round6": "No `get_*_dev_laws` suite exists (`adversarial_healthcare_r6_dgps.py` contains only permanently retired `adv_r6_sealed`).",
+    "round7": "No `get_*_dev_laws` suite exists (`adversarial_healthcare_r7_dgps.py` contains only permanently retired `adv_r7_sealed`; `scripts/swarm/round7_development.py` is a standalone synthetic contrast script rather than a comparable `RepeatedDrawLaw` suite).",
+    "round8": "No `get_*_dev_laws` suite exists (`adversarial_healthcare_r8_dgps.py` contains only permanently retired `adv_r8_sealed`; `scripts/swarm/round8_development.py` is a standalone encounter contrast script rather than a comparable `RepeatedDrawLaw` suite).",
+    "round9_prose_stress_bank": "Firewalled external prose stress bank (`adv_r9_prose_dev` / untouched `adv_r9_prose_sealed` on separate branch `swarm/r9-prose-rev4`), excluded from core synthetic prior-dev diagnostics.",
+}
+
+MANIFEST_BY_NAME: dict[str, ApprovedDevSuiteSpec] = {s.suite_name: s for s in APPROVED_DEV_SUITE_MANIFEST}
 
 
 def _default_repo_root() -> Path:
-    """Resolve repo root from this script's `.agents/skills/.../scripts/` location."""
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / "benchmarks/swarm_bench_v1").is_dir() and (parent / "oci/swarm_pipeline").is_dir():
@@ -89,38 +329,25 @@ def _default_repo_root() -> Path:
 
 def load_retired_sealed_suites(repo: Path) -> frozenset[str]:
     """Read RETIRED_CONSUMED_SEALED_SUITES via AST from scripts/swarm/run_sealed_eval.py."""
-    retired: set[str] = {"adv_r9_prose_sealed"}
-    candidates = [
-        repo / "scripts/swarm/run_sealed_eval.py",
-        repo / "benchmarks/swarm_bench_v1/anti_cheating.py",
-        repo / "benchmarks/anti_cheating.py",
-    ]
-    for path in candidates:
-        if not path.is_file():
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in tree.body:
-            name = None
-            val = None
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                name = node.target.id
-                val = node.value
-            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-                val = node.value
-            if name not in ("RETIRED_CONSUMED_SEALED_SUITES", "RETIRED_SEALED_SUITES") or val is None:
-                continue
-            raw = val
-            if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ("frozenset", "set", "tuple", "list"):
-                if not val.args:
-                    continue
-                raw = val.args[0]
-            try:
-                lit = ast.literal_eval(raw)
-                if isinstance(lit, (set, frozenset, list, tuple)):
-                    retired.update(str(x) for x in lit)
-            except Exception:
-                continue
+    retired = set(EXPECTED_RETIRED_SEALED_SUITES)
+    path = repo / "scripts/swarm/run_sealed_eval.py"
+    if path.is_file():
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in tree.body:
+                name = None
+                val = None
+                if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    name, val = node.target.id, node.value
+                elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    name, val = node.targets[0].id, node.value
+                if name == "RETIRED_CONSUMED_SEALED_SUITES" and val is not None:
+                    raw = val.args[0] if (isinstance(val, ast.Call) and val.args) else val
+                    lit = ast.literal_eval(raw)
+                    if isinstance(lit, (set, frozenset, list, tuple)):
+                        retired.update(str(x) for x in lit)
+        except Exception:
+            pass
     return frozenset(retired)
 
 
@@ -130,7 +357,7 @@ def assert_suite_allowed(
     *,
     loader_function: str | None = None,
 ) -> None:
-    """Fail-closed security firewall: unconditionally refuse any sealed or retired suite."""
+    """Fail-closed security firewall rejecting any sealed, retired, or non-dev suite."""
     low = suite_name.strip().lower()
     if low in {r.lower() for r in retired_suites}:
         raise SealedSuiteSecurityError(
@@ -141,7 +368,7 @@ def assert_suite_allowed(
         if tok in low:
             raise SealedSuiteSecurityError(
                 f"SECURITY BLOCK: Refusing suite {suite_name!r} containing forbidden token {tok!r}. "
-                f"This script executes strictly `*_dev` suites ONLY."
+                f"This script executes strictly approved `*_dev` suites ONLY."
             )
     if not low.endswith("_dev"):
         raise SealedSuiteSecurityError(
@@ -160,199 +387,129 @@ def assert_suite_allowed(
             )
 
 
-def _suite_sort_key(suite_name: str) -> tuple[int, int, str]:
-    if suite_name == "adv_power_dev":
-        return (0, 25, suite_name)  # chronologically between R2 and R3
-    m = _ROUND_ORDER_RE.match(suite_name)
-    if m:
-        return (0, int(m.group(1)) * 10, suite_name)
-    return (1, 0, suite_name)
-
-
-def _canonical_suite_name(loader_fn: str) -> str:
-    m = _DEV_LOADER_RE.match(loader_fn)
-    if m:
-        tag = m.group(1)
-        if not tag:
-            return "adv_r1_dev"
-        return f"adv_{tag}_dev"
-    base = re.sub(r"^get_", "", loader_fn)
-    base = re.sub(r"_laws$", "", base)
-    return base if base.endswith("_dev") else f"{base}_dev"
-
-
-def _estimate_laws_and_draws_via_ast(tree: ast.Module, loader_fn: str) -> tuple[int, int, tuple[str, ...]]:
-    """Fast zero-import AST estimate of law count and default draws for a dev loader."""
-    law_ids: list[str] = []
-    default_draws = 4
-
-    for node in tree.body:
-        name = None
-        val = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
-            val = node.value
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            val = node.value
-        if name is None or val is None:
-            continue
-        if name.endswith("_LAW_IDS"):
-            try:
-                lit = ast.literal_eval(val)
-                if isinstance(lit, (tuple, list)) and lit and all(isinstance(x, str) for x in lit):
-                    law_ids = list(lit)
-            except Exception:
-                pass
-        elif name == "_DEV_DRAWS":
-            # e.g., tuple(range(4))
-            if (
-                isinstance(val, ast.Call)
-                and isinstance(val.func, ast.Name)
-                and val.func.id == "tuple"
-                and val.args
-                and isinstance(val.args[0], ast.Call)
-                and isinstance(val.args[0].func, ast.Name)
-                and val.args[0].func.id == "range"
-                and val.args[0].args
-            ):
-                try:
-                    default_draws = int(ast.literal_eval(val.args[0].args[0]))
-                except Exception:
-                    pass
-            else:
-                try:
-                    lit = ast.literal_eval(val)
-                    if isinstance(lit, (tuple, list)):
-                        default_draws = len(lit)
-                except Exception:
-                    pass
-
-    # Inspect `default_reps=<int>` on RepeatedDrawLaw calls when _DEV_DRAWS is absent.
-    found_dev_draws = any(
-        (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == "_DEV_DRAWS")
-        or (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "_DEV_DRAWS")
-        for n in tree.body
+def _git_identity(repo: Path) -> dict[str, Any]:
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    oci = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:oci"], capture_output=True, text=True, check=False)
+    st = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "--ignored"], capture_output=True, text=True, check=False
     )
-    if not found_dev_draws:
-        rep_vals: list[int] = []
-        for sub in ast.walk(tree):
-            if isinstance(sub, ast.Call):
-                for kw in sub.keywords:
-                    if kw.arg == "default_reps":
-                        try:
-                            val_int = int(ast.literal_eval(kw.value))
-                            if val_int > 0:
-                                rep_vals.append(val_int)
-                        except Exception:
-                            pass
-        if rep_vals:
-            default_draws = rep_vals[0]
-
-    if law_ids:
-        return len(law_ids), default_draws, tuple(law_ids[:5])
-
-    # Fallback for R9/R10+ style `_build_laws(split)` constructing *Law(...) dataclasses.
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "_build_laws":
-            law_calls = [
-                c
-                for c in ast.walk(node)
-                if isinstance(c, ast.Call)
-                and isinstance(c.func, ast.Name)
-                and c.func.id.endswith("Law")
-            ]
-            if law_calls:
-                return len(law_calls), default_draws, ()
-
-    # Final fallback: count RepeatedDrawLaw calls inside loader_fn
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == loader_fn:
-            calls = [
-                c
-                for c in ast.walk(node)
-                if isinstance(c, ast.Call)
-                and isinstance(c.func, ast.Name)
-                and c.func.id.endswith("Law")
-            ]
-            if calls:
-                return len(calls), default_draws, ()
-
-    return 0, default_draws, ()
+    return {
+        "git_head": head.stdout.strip() if head.returncode == 0 else None,
+        "oci_tree_sha1": oci.stdout.strip() if oci.returncode == 0 else None,
+        "git_dirty_bytes": len(st.stdout.encode("utf-8")) if st.returncode == 0 else -1,
+    }
 
 
-def discover_dev_suites(repo: Path, retired_suites: frozenset[str]) -> tuple[list[DevSuiteDescriptor], list[str]]:
-    """Dynamically discover all `*_dev` suites in `benchmarks/swarm_bench_v1/` via AST."""
-    bench_dir = repo / "benchmarks/swarm_bench_v1"
-    if not bench_dir.is_dir():
-        raise FileNotFoundError(f"Benchmark directory not found: {bench_dir}")
-
-    discovered: list[DevSuiteDescriptor] = []
-    blocked_sealed_loaders: list[str] = []
-
-    for py_file in sorted(bench_dir.glob("*.py")):
-        if any(tok in py_file.name.lower() for tok in FORBIDDEN_SUITE_TOKENS):
-            blocked_sealed_loaders.append(py_file.name)
-            continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in tree.body:
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            fn = node.name
-            fn_low = fn.lower()
-            if any(tok in fn_low for tok in FORBIDDEN_SUITE_TOKENS) and ("law" in fn_low or "spec" in fn_low):
-                blocked_sealed_loaders.append(f"{py_file.name}::{fn}")
-                continue
-            if fn.startswith("get_") and fn.endswith("_dev_laws"):
-                suite_name = _canonical_suite_name(fn)
-                assert_suite_allowed(suite_name, retired_suites, loader_function=fn)
-                n_laws, n_draws, preview = _estimate_laws_and_draws_via_ast(tree, fn)
-                discovered.append(
-                    DevSuiteDescriptor(
-                        suite_name=suite_name,
-                        module_path=f"benchmarks.swarm_bench_v1.{py_file.stem}",
-                        loader_function=fn,
-                        source_file=str(py_file.relative_to(repo)),
-                        estimated_law_count=n_laws,
-                        estimated_default_draws=n_draws,
-                        law_ids_preview=preview,
-                    )
-                )
-
-    discovered.sort(key=lambda d: _suite_sort_key(d.suite_name))
-    return discovered, sorted(blocked_sealed_loaders)
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _resolve_law_draws(law: Any, max_draws: int | None) -> tuple[int, ...]:
-    if hasattr(law, "draws"):
-        raw = law.draws() if callable(law.draws) else law.draws
-        draws = tuple(int(i) for i in raw)
-    elif hasattr(law, "default_reps"):
-        draws = tuple(range(int(law.default_reps)))
-    else:
-        draws = (0, 1, 2, 3)
-    if max_draws is not None:
-        draws = draws[: max(1, int(max_draws))]
-    return draws
+def _strict_finite_float(val: Any) -> float | None:
+    """Accept ONLY real numeric types (rejecting bool and str); return finite float or None."""
+    if val is None or isinstance(val, bool):
+        return None
+    if not isinstance(val, (int, float)) and type(val).__name__ not in (
+        "int64",
+        "int32",
+        "float64",
+        "float32",
+        "float16",
+    ):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
 
 
-def _build_estimator(model_name: str, *, n_fold_jobs: int, neural_device: str) -> Any:
+def _canonicalize_oracle_eif_se(raw_eif: Any, *, structurally_identified: bool) -> tuple[float | None, bool]:
+    """AUD-WF-P1-09: Distinguish legitimate unavailable EIF on non-identified walls from invalid identified EIF."""
+    val = _strict_finite_float(raw_eif)
+    if val is not None:
+        if val > 0.0:
+            return val, True
+        raise ValueError(f"Non-positive oracle eif_se_n={raw_eif!r} (structurally_identified={structurally_identified})")
+    if not structurally_identified:
+        if raw_eif is None:
+            return None, False
+        if not isinstance(raw_eif, bool) and isinstance(raw_eif, (int, float)) and math.isinf(float(raw_eif)) and float(raw_eif) > 0.0:
+            return None, False
+    raise ValueError(f"Invalid nonfinite/missing oracle eif_se_n={raw_eif!r} for structurally_identified={structurally_identified}")
+
+
+def _build_estimator_and_config_sha(model_name: str, *, n_fold_jobs: int, neural_device: str) -> tuple[Any, str]:
+    import inspect
     from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
 
     kw: dict[str, Any] = {"n_fold_jobs": int(n_fold_jobs), "neural_device": str(neural_device)}
     norm = model_name.strip()
     if norm.lower() in ("v35_base", "base", "default"):
-        return UnifiedCausalPipelineV35(**kw)
-    if hasattr(UnifiedCausalPipelineV35, norm) and callable(getattr(UnifiedCausalPipelineV35, norm)):
-        return getattr(UnifiedCausalPipelineV35, norm)(**kw)
-    raise ValueError(
-        f"Unknown model preset {model_name!r}; expected 'V35_BASE' or a UnifiedCausalPipelineV35 classmethod "
-        f"(e.g., 'round9_unified', 'round10_unified')."
-    )
+        est = UnifiedCausalPipelineV35(**kw)
+        canon_variant = "v35_base"
+    elif hasattr(UnifiedCausalPipelineV35, norm) and callable(getattr(UnifiedCausalPipelineV35, norm)):
+        est = getattr(UnifiedCausalPipelineV35, norm)(**kw)
+        canon_variant = norm
+    else:
+        raise ValueError(
+            f"Unknown model preset {model_name!r}; expected 'V35_BASE' or a UnifiedCausalPipelineV35 classmethod."
+        )
+
+    sig = inspect.signature(UnifiedCausalPipelineV35.__init__)
+    params: dict[str, Any] = {}
+    for pname in sorted(sig.parameters):
+        if pname in ("self", "n_fold_jobs", "neural_device", "verbose"):
+            continue
+        val = getattr(est, pname, sig.parameters[pname].default)
+        if re.match(r"^use_r(?:[1-9]\d+)_", pname) and val is False:
+            continue
+        if isinstance(val, (int, float, bool, str)) or val is None:
+            params[pname] = val
+        else:
+            params[pname] = str(val)
+    raw = json.dumps({"variant": canon_variant, "params": params}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return est, hashlib.sha256(raw).hexdigest()
+
+
+def _safe_score_prediction(pred: Any, truth: Any, *, model_name: str) -> tuple[dict[str, Any], bool, str | None]:
+    """Score a CausalPrediction safely, handling unavailable EIF without TypeError in metrics.py."""
+    from benchmarks.swarm_bench_v1.metrics import score_prediction
+    import dataclasses
+
+    meta = truth.metadata if isinstance(getattr(truth, "metadata", None), Mapping) else {}
+    struct_id = bool(meta.get("structurally_identified", meta.get("identifiable", True)))
+    eif_val, eif_avail = _canonicalize_oracle_eif_se(getattr(truth, "eif_se_n", None), structurally_identified=struct_id)
+
+    truth_for_metrics = truth
+    if not eif_avail:
+        # Guard against TypeError in benchmarks/swarm_bench_v1/metrics.py:411 when eif_se_n is None.
+        try:
+            truth_for_metrics = dataclasses.replace(truth, eif_se_n=float("nan"))
+        except Exception:
+            truth_for_metrics = truth
+
+    row = score_prediction(pred, truth_for_metrics, method_name=model_name)
+    return row, eif_avail, (None if eif_avail else "structurally_non_identified_wall")
+
+
+def _validate_checkpoint_record(rec: Any, expected_prov: Mapping[str, Any]) -> tuple[bool, str]:
+    """AUD-WF-P0-07: Strict provenance authentication before reusing any cached checkpoint."""
+    if not isinstance(rec, dict):
+        return False, "checkpoint is not a JSON object"
+    if rec.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        return False, f"checkpoint schema_version mismatch: {rec.get('schema_version')!r}"
+    prov = rec.get("job_provenance")
+    if not isinstance(prov, dict):
+        return False, "checkpoint missing job_provenance"
+    for k, exp_v in expected_prov.items():
+        if prov.get(k) != exp_v:
+            return False, f"checkpoint provenance mismatch on {k}: got {prov.get(k)!r} expected {exp_v!r}"
+    if rec.get("status") not in ("scored", "abstained"):
+        return False, f"checkpoint status {rec.get('status')!r} is not reusable"
+    return True, "ok"
 
 
 def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
-    """Worker entrypoint for one (suite, law_idx, draw_idx, model) evaluation."""
+    """Worker entrypoint for one authenticated (suite, law_id, draw_idx, model) job."""
+    for k, v in _PINNED_ENV_VARS.items():
+        os.environ[k] = v
     if job["neural_device"] == "cpu":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -363,61 +520,163 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
     retired = frozenset(job["retired_suites"])
     assert_suite_allowed(job["suite_name"], retired, loader_function=job["loader_function"])
 
+    expected_prov = dict(job["job_provenance"])
     job_file = Path(job["job_file"])
-    if job_file.is_file():
+
+    if job_file.exists():
+        if not job.get("resume", False):
+            return {
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                "job_provenance": expected_prov,
+                "suite_name": job["suite_name"],
+                "law_id": job["law_id"],
+                "draw_idx": int(job["draw_idx"]),
+                "model": job["model"],
+                "status": "invalid",
+                "error": f"Pre-existing checkpoint {job_file.name} found without --resume",
+            }
         try:
             cached = json.loads(job_file.read_text(encoding="utf-8"))
-            if cached.get("status") in ("scored", "abstained"):
-                return cached
-        except Exception:
-            pass
+        except Exception as exc:
+            # Never overwrite malformed checkpoint — fail closed!
+            return {
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                "job_provenance": expected_prov,
+                "suite_name": job["suite_name"],
+                "law_id": job["law_id"],
+                "draw_idx": int(job["draw_idx"]),
+                "model": job["model"],
+                "status": "invalid",
+                "error": f"Malformed checkpoint {job_file.name} preserved unmodified: {type(exc).__name__}: {exc}",
+            }
+        ok_cp, reason_cp = _validate_checkpoint_record(cached, expected_prov)
+        if not ok_cp:
+            # Never silently overwrite mismatched checkpoint — fail closed!
+            return {
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                "job_provenance": expected_prov,
+                "suite_name": job["suite_name"],
+                "law_id": job["law_id"],
+                "draw_idx": int(job["draw_idx"]),
+                "model": job["model"],
+                "status": "invalid",
+                "error": f"Checkpoint identity mismatch on {job_file.name}: {reason_cp}",
+            }
+        return cached
 
     t0 = time.perf_counter()
     try:
         mod = __import__(job["module_path"], fromlist=[job["loader_function"]])
         laws = list(getattr(mod, job["loader_function"])())
         law = laws[int(job["law_idx"])]
+        actual_law_id = str(getattr(law, "law_id", f"law_{job['law_idx']}"))
+        if actual_law_id != job["law_id"]:
+            raise RuntimeError(f"Law ID mismatch at index {job['law_idx']}: actual={actual_law_id!r} expected={job['law_id']!r}")
         study, truth = law.sample_draw(int(job["draw_idx"]))
 
-        est = _build_estimator(
+        est, cfg_sha = _build_estimator_and_config_sha(
             job["model"],
             n_fold_jobs=int(job["n_fold_jobs"]),
             neural_device=str(job["neural_device"]),
         )
+        if expected_prov.get("model_config_sha256") and cfg_sha != expected_prov["model_config_sha256"]:
+            raise RuntimeError(f"Model config digest drift for {job['model']}: {cfg_sha} != {expected_prov['model_config_sha256']}")
+
         pred = est.fit_predict(study, seed=int(job["seed"]))
+        # Full-argument contract validation whenever supported by CausalPrediction.validate()
+        if hasattr(pred, "validate"):
+            pred.validate(study)
 
-        from benchmarks.swarm_bench_v1.metrics import score_prediction
+        row, eif_avail, eif_unavail_reason = _safe_score_prediction(pred, truth, model_name=str(job["model"]))
 
-        row = score_prediction(pred, truth, method_name=str(job["model"]))
-        scale = float(getattr(truth, "outcome_scale", 1.0) or 1.0)
-        if not math.isfinite(scale) or scale <= 1e-12:
-            scale = 1.0
+        scale = _strict_finite_float(getattr(truth, "outcome_scale", 1.0))
+        if scale is None or scale <= 1e-12:
+            raise ValueError(f"Invalid truth.outcome_scale={getattr(truth, 'outcome_scale', None)!r}")
 
-        withheld = bool(row.get("point_estimate_withheld", False))
-        ate_abs_err = float(row.get("ate_abs_err_pop", float("nan")))
+        extra = pred.extra if isinstance(getattr(pred, "extra", None), Mapping) else {}
+        withheld = bool(row.get("point_estimate_withheld", extra.get("point_estimate_withheld", False)))
+        cate_abstained = bool(extra.get("cate_abstained", extra.get("abstained", False)))
+        meta = truth.metadata if isinstance(getattr(truth, "metadata", None), Mapping) else {}
+        struct_id = bool(meta.get("structurally_identified", meta.get("identifiable", True)))
+        ate_feasible = bool(meta.get("ate_feasible", struct_id))
+        outcome_type = str(getattr(truth, "outcome_type", ""))
+        is_null_cate = bool(row.get("null_cate", getattr(truth, "is_null_cate", False)))
+
+        # Compute binary excess Brier directly when outcome_type == "binary" on released draws
+        bin_excess_brier: float | None = None
+        if not withheld and outcome_type == "binary":
+            import numpy as np
+
+            mu0_p = np.asarray(pred.mu0, dtype=np.float64)
+            mu1_p = np.asarray(pred.mu1, dtype=np.float64)
+            mu0_t = np.asarray(truth.mu0_q, dtype=np.float64)
+            mu1_t = np.asarray(truth.mu1_q, dtype=np.float64)
+            if np.all(np.isfinite(mu0_p)) and np.all(np.isfinite(mu1_p)):
+                bin_excess_brier = float(0.5 * (np.mean((mu0_p - mu0_t) ** 2) + np.mean((mu1_p - mu1_t) ** 2)))
+
+        ate_abs_err = _strict_finite_float(row.get("ate_abs_err_pop"))
+        ate_abs_err_norm = (ate_abs_err / scale) if ate_abs_err is not None else None
+        pehe_norm = _strict_finite_float(row.get("pehe_norm"))
+        cov95 = _strict_finite_float(row.get("cov95_pop_ate"))
+        arm_rmse_norm = _strict_finite_float(row.get("arm_rmse_norm"))
+        arm_ece_norm = _strict_finite_float(row.get("arm_ece_marginal_norm"))
+        cate_slope = _strict_finite_float(row.get("cate_cal_slope"))
+        cate_slope_abs_err = abs(cate_slope - 1.0) if cate_slope is not None else None
+
+        # On a released draw, core scalar metrics MUST be finite!
+        status = "abstained" if withheld else "scored"
+        metric_err: str | None = None
+        if not withheld:
+            missing_req = [
+                nm
+                for nm, val in (
+                    ("ate_abs_err_norm", ate_abs_err_norm),
+                    ("cov95_pop_ate", cov95),
+                    ("arm_rmse_norm", arm_rmse_norm),
+                    ("arm_ece_norm", arm_ece_norm),
+                )
+                if val is None
+            ]
+            if not is_null_cate and pehe_norm is None:
+                missing_req.append("pehe_norm")
+            if outcome_type == "binary" and bin_excess_brier is None:
+                missing_req.append("binary_excess_brier")
+            if missing_req:
+                status = "invalid"
+                metric_err = f"Released draw produced nonfinite/missing required metric(s): {missing_req}"
+
         record: dict[str, Any] = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "job_provenance": expected_prov,
             "suite_name": job["suite_name"],
-            "law_id": str(getattr(law, "law_id", f"law_{job['law_idx']}")),
+            "law_id": actual_law_id,
             "draw_idx": int(job["draw_idx"]),
             "model": str(job["model"]),
-            "status": "abstained" if withheld else "scored",
+            "status": status,
+            "error": metric_err,
             "point_estimate_withheld": withheld,
-            "outcome_type": str(getattr(truth, "outcome_type", "")),
+            "cate_abstained": cate_abstained,
+            "outcome_type": outcome_type,
             "modality": str(getattr(truth, "modality", "")),
-            "is_null_cate": bool(row.get("null_cate", getattr(truth, "is_null_cate", False))),
-            "ate_feasible": bool(truth.metadata.get("ate_feasible", truth.metadata.get("identifiable", True)))
-            if isinstance(getattr(truth, "metadata", None), Mapping)
-            else True,
-            "ate_abs_err_norm": (ate_abs_err / scale) if math.isfinite(ate_abs_err) else None,
-            "pehe_norm": _finite_or_none(row.get("pehe_norm")),
-            "cov95_pop_ate": _finite_or_none(row.get("cov95_pop_ate")),
-            "arm_rmse_norm": _finite_or_none(row.get("arm_rmse_norm")),
-            "arm_ece_norm": _finite_or_none(row.get("arm_ece_marginal_norm")),
-            "cate_cal_slope": _finite_or_none(row.get("cate_cal_slope")),
+            "structurally_identified": struct_id,
+            "ate_feasible": ate_feasible,
+            "is_null_cate": is_null_cate,
+            "eif_se_available": eif_avail,
+            "eif_se_unavailable_reason": eif_unavail_reason,
+            "ate_abs_err_norm": ate_abs_err_norm,
+            "pehe_norm": pehe_norm,
+            "cov95_pop_ate": cov95,
+            "arm_rmse_norm": arm_rmse_norm,
+            "arm_ece_norm": arm_ece_norm,
+            "binary_excess_brier": bin_excess_brier,
+            "cate_cal_slope": cate_slope,
+            "cate_cal_slope_abs_err": cate_slope_abs_err,
             "wall_sec": round(time.perf_counter() - t0, 3),
         }
     except Exception as exc:
         record = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "job_provenance": expected_prov,
             "suite_name": job["suite_name"],
             "law_id": str(job["law_id"]),
             "draw_idx": int(job["draw_idx"]),
@@ -430,288 +689,783 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
 
     job_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = job_file.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp_path.write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     tmp_path.replace(job_file)
     return record
 
 
-def _finite_or_none(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+# ---------------------------------------------------------------------------
+# Pure Paired Aggregation, Shared Threshold Decision & Dashboard Engine
+# ---------------------------------------------------------------------------
 
 
-def _mean_or_none(vals: Sequence[float | None]) -> float | None:
-    clean = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+def _mean_strict(vals: Sequence[Any]) -> float | None:
+    clean: list[float] = []
+    for v in vals:
+        f = _strict_finite_float(v)
+        if f is None:
+            return None  # Never silently drop nonfinite values from eligible observations!
+        clean.append(f)
     return (sum(clean) / len(clean)) if clean else None
 
 
-def _summarize_group(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def format_relative_error_delta(
+    cand: float | None, ref: float | None
+) -> tuple[float | None, float | None, str]:
+    """AUD-WF-P1-08 / P2-02: Unambiguous error delta with exact tie & zero-reference rules."""
+    c = _strict_finite_float(cand)
+    r = _strict_finite_float(ref)
+    if c is None or r is None:
+        return None, None, "N/A"
+    abs_diff = c - r
+    if abs(r) < BOUNDARY_EPS:
+        if abs(c) < BOUNDARY_EPS:
+            return 0.0, 0.0, "0.0% error"
+        sign = "+" if abs_diff > 0 else "−"
+        return None, abs_diff, f"undefined (ref=0; {sign}{abs(abs_diff):.4f} abs)"
+    rel = (c - r) / abs(r)
+    if abs(rel) < 5e-5 or abs(c - r) <= BOUNDARY_EPS:
+        return 0.0, 0.0, "0.0% error"
+    sign = "+" if rel > 0 else "−"
+    return rel, abs_diff, f"{sign}{abs(rel) * 100.0:.1f}% error"
+
+
+def format_pp_delta(cand: float | None, ref: float | None) -> tuple[float | None, str]:
+    c = _strict_finite_float(cand)
+    r = _strict_finite_float(ref)
+    if c is None or r is None:
+        return None, "N/A"
+    diff = c - r
+    if abs(diff) < 5e-5:
+        return 0.0, "0.0 pp"
+    sign = "+" if diff > 0 else "−"
+    return diff, f"{sign}{abs(diff) * 100.0:.1f} pp"
+
+
+def format_slope_err_delta(cand: float | None, ref: float | None) -> tuple[float | None, str]:
+    c = _strict_finite_float(cand)
+    r = _strict_finite_float(ref)
+    if c is None or r is None:
+        return None, "N/A"
+    diff = c - r
+    if abs(diff) < 5e-5:
+        return 0.0, "0.000 slope-err"
+    sign = "+" if diff > 0 else "−"
+    return diff, f"{sign}{abs(diff):.3f} slope-err"
+
+
+def summarize_model_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize one model's own coverage, release, abstention, and error counts."""
     n_total = len(records)
     n_errors = sum(1 for r in records if r.get("status") == "error")
-    n_abstained = sum(1 for r in records if r.get("point_estimate_withheld"))
-    released = [r for r in records if r.get("status") == "scored" and not r.get("point_estimate_withheld")]
-    powered_cate = [r for r in released if not r.get("is_null_cate")]
+    n_invalid = sum(1 for r in records if r.get("status") == "invalid")
+    valid = [r for r in records if r.get("status") in ("scored", "abstained")]
+    released = [r for r in valid if r.get("status") == "scored" and not r.get("point_estimate_withheld")]
+    abstained = [r for r in valid if r.get("point_estimate_withheld")]
+
+    feasible_valid = [r for r in valid if r.get("ate_feasible", True)]
+    infeasible_valid = [r for r in valid if not r.get("ate_feasible", True)]
+    feasible_released = [r for r in feasible_valid if r.get("status") == "scored" and not r.get("point_estimate_withheld")]
+    infeasible_abstained = [r for r in infeasible_valid if r.get("point_estimate_withheld")]
+
     return {
         "n_jobs": n_total,
+        "n_valid": len(valid),
         "n_released": len(released),
-        "n_abstained": n_abstained,
+        "n_abstained": len(abstained),
         "n_errors": n_errors,
-        "abstain_rate": (n_abstained / n_total) if n_total else None,
-        "ate_mae_norm": _mean_or_none([r.get("ate_abs_err_norm") for r in released]),
-        "pehe_norm": _mean_or_none([r.get("pehe_norm") for r in powered_cate]),
-        "cov95_pop_ate": _mean_or_none([r.get("cov95_pop_ate") for r in released]),
-        "arm_rmse_norm": _mean_or_none([r.get("arm_rmse_norm") for r in released]),
-        "arm_ece_norm": _mean_or_none([r.get("arm_ece_norm") for r in released]),
-        "cate_cal_slope": _mean_or_none([r.get("cate_cal_slope") for r in powered_cate]),
+        "n_invalid": n_invalid,
+        "release_rate": (len(released) / len(valid)) if valid else None,
+        "abstain_rate": (len(abstained) / len(valid)) if valid else None,
+        "n_ate_feasible_valid": len(feasible_valid),
+        "supported_specificity": (len(feasible_released) / len(feasible_valid)) if feasible_valid else None,
+        "n_ate_infeasible_valid": len(infeasible_valid),
+        "trap_recall": (len(infeasible_abstained) / len(infeasible_valid)) if infeasible_valid else None,
     }
 
 
-def _fmt_err_delta(cand: float | None, ref: float | None) -> tuple[float | None, str]:
-    """Compute unambiguous error-direction delta: negative = lower error (better)."""
-    if cand is None or ref is None:
-        return None, "N/A"
-    denom = max(abs(ref), 1e-6)
-    rel = (cand - ref) / denom
-    sign = "+" if rel > 0 else "−"
-    return rel, f"{sign}{abs(rel) * 100.0:.1f}% error"
-
-
-def _evaluate_regressions(
-    cand_stats: Mapping[str, Any],
-    ref_stats: Mapping[str, Any],
+def compare_paired_records(
+    cand_records: Sequence[Mapping[str, Any]],
+    ref_records: Sequence[Mapping[str, Any]],
     *,
     scope: str,
     ref_model: str,
     threshold: float,
-) -> list[dict[str, Any]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """AUD-WF-P0-06 / P1-08 / P1-09: Strict paired common-support comparison on (suite, law, draw)."""
+    cand_map: dict[tuple[str, str, int], Mapping[str, Any]] = {}
+    ref_map: dict[tuple[str, str, int], Mapping[str, Any]] = {}
+    for r in cand_records:
+        cand_map[(str(r["suite_name"]), str(r["law_id"]), int(r["draw_idx"]))] = r
+    for r in ref_records:
+        ref_map[(str(r["suite_name"]), str(r["law_id"]), int(r["draw_idx"]))] = r
+
+    common_keys = sorted(set(cand_map) & set(ref_map))
+    valid_pairs = [
+        (cand_map[k], ref_map[k])
+        for k in common_keys
+        if cand_map[k].get("status") in ("scored", "abstained")
+        and ref_map[k].get("status") in ("scored", "abstained")
+    ]
+    feasible_pairs = [
+        (c, r) for c, r in valid_pairs if c.get("ate_feasible", True) and r.get("ate_feasible", True)
+    ]
+    infeasible_pairs = [
+        (c, r) for c, r in valid_pairs if (not c.get("ate_feasible", True)) and (not r.get("ate_feasible", True))
+    ]
+    # Paired common-support released draws on ATE-feasible laws (eliminates survivorship bias!)
+    common_ate_released = [
+        (c, r)
+        for c, r in feasible_pairs
+        if c.get("status") == "scored"
+        and not c.get("point_estimate_withheld")
+        and r.get("status") == "scored"
+        and not r.get("point_estimate_withheld")
+    ]
+    common_cate_released = [
+        (c, r)
+        for c, r in common_ate_released
+        if (not c.get("is_null_cate", False)) and (not r.get("is_null_cate", False))
+    ]
+    common_binary_released = [
+        (c, r)
+        for c, r in common_ate_released
+        if c.get("outcome_type") == "binary" and r.get("outcome_type") == "binary"
+    ]
+    common_slope_pairs = [
+        (c, r)
+        for c, r in common_cate_released
+        if _strict_finite_float(c.get("cate_cal_slope_abs_err")) is not None
+        and _strict_finite_float(r.get("cate_cal_slope_abs_err")) is not None
+    ]
+
+    common_laws_ate = sorted({str(c["law_id"]) for c, _ in common_ate_released})
+    cand_own = summarize_model_records(cand_records)
+    ref_own = summarize_model_records(ref_records)
+
+    metrics: dict[str, dict[str, Any]] = {}
     flags: list[dict[str, Any]] = []
-    for metric_key, label in (
-        ("ate_mae_norm", "Scaled ATE MAE"),
-        ("pehe_norm", "Scaled PEHE"),
-        ("arm_rmse_norm", "Scaled Arm RMSE"),
-        ("arm_ece_norm", "Scaled Arm ECE"),
-    ):
-        rel, text = _fmt_err_delta(cand_stats.get(metric_key), ref_stats.get(metric_key))
-        if rel is not None and rel > threshold:
+
+    # 1. Lower-is-better paired error metrics
+    error_specs = (
+        ("ate_mae_norm", "Scaled ATE MAE", "ate_abs_err_norm", common_ate_released),
+        ("pehe_norm", "Scaled PEHE", "pehe_norm", common_cate_released),
+        ("arm_rmse_norm", "Scaled Arm RMSE", "arm_rmse_norm", common_ate_released),
+        ("arm_ece_norm", "Scaled Arm ECE", "arm_ece_norm", common_ate_released),
+        ("binary_excess_brier", "Binary Excess Brier", "binary_excess_brier", common_binary_released),
+    )
+    for mkey, label, rec_field, pairs in error_specs:
+        c_val = _mean_strict([c.get(rec_field) for c, _ in pairs]) if pairs else None
+        r_val = _mean_strict([r.get(rec_field) for _, r in pairs]) if pairs else None
+        rel, abs_d, fmt = format_relative_error_delta(c_val, r_val)
+        flagged = False
+        if pairs:
+            if rel is not None and rel > (threshold + BOUNDARY_EPS):
+                flagged = True
+            elif rel is None and abs_d is not None and abs_d > (ZERO_REF_ABS_TOL + BOUNDARY_EPS):
+                flagged = True
+        unavail_reason = None
+        if not pairs:
+            unavail_reason = "no_common_eligible_released_draws"
+        elif c_val is None or r_val is None:
+            unavail_reason = "nonfinite_or_missing_metric_in_common_draws"
+        metrics[mkey] = {
+            "label": label,
+            "direction": "lower_is_better",
+            "n_common": len(pairs),
+            "candidate": c_val,
+            "reference": r_val,
+            "abs_diff": abs_d,
+            "rel_change": rel,
+            "formatted": fmt,
+            "flagged": flagged,
+            "unavailable_reason": unavail_reason,
+        }
+        if flagged:
             flags.append(
                 {
                     "scope": scope,
                     "reference": ref_model,
-                    "metric": metric_key,
+                    "metric": mkey,
                     "label": label,
-                    "candidate_val": cand_stats.get(metric_key),
-                    "reference_val": ref_stats.get(metric_key),
+                    "n_common": len(pairs),
+                    "reference_val": r_val,
+                    "candidate_val": c_val,
                     "rel_change": rel,
-                    "formatted": text,
+                    "abs_diff": abs_d,
+                    "formatted": fmt,
                 }
             )
-    c_cov = cand_stats.get("cov95_pop_ate")
-    r_cov = ref_stats.get("cov95_pop_ate")
-    if c_cov is not None and r_cov is not None and (r_cov - c_cov) > threshold and c_cov < 0.90:
+
+    # 2. Higher-is-better rate metrics (exact absolute percentage-point drop > threshold + BOUNDARY_EPS)
+    # Coverage on paired common released ATE-feasible draws
+    c_cov = _mean_strict([c.get("cov95_pop_ate") for c, _ in common_ate_released]) if common_ate_released else None
+    r_cov = _mean_strict([r.get("cov95_pop_ate") for _, r in common_ate_released]) if common_ate_released else None
+    cov_diff, cov_fmt = format_pp_delta(c_cov, r_cov)
+    cov_flagged = bool(cov_diff is not None and (-cov_diff) > (threshold + BOUNDARY_EPS))
+    metrics["cov95_pop_ate"] = {
+        "label": "95% CI Coverage",
+        "direction": "higher_is_better",
+        "n_common": len(common_ate_released),
+        "candidate": c_cov,
+        "reference": r_cov,
+        "abs_diff": cov_diff,
+        "formatted": cov_fmt,
+        "flagged": cov_flagged,
+        "unavailable_reason": None if (c_cov is not None and r_cov is not None) else "no_common_eligible_released_draws",
+    }
+    if cov_flagged:
         flags.append(
             {
                 "scope": scope,
                 "reference": ref_model,
                 "metric": "cov95_pop_ate",
                 "label": "95% CI Coverage",
-                "candidate_val": c_cov,
+                "n_common": len(common_ate_released),
                 "reference_val": r_cov,
-                "abs_drop": r_cov - c_cov,
-                "formatted": f"−{(r_cov - c_cov) * 100.0:.1f} pp coverage",
+                "candidate_val": c_cov,
+                "abs_diff": cov_diff,
+                "formatted": cov_fmt,
             }
         )
-    c_slope = cand_stats.get("cate_cal_slope")
-    r_slope = ref_stats.get("cate_cal_slope")
-    if c_slope is not None and r_slope is not None:
-        c_dev = abs(c_slope - 1.0)
-        r_dev = abs(r_slope - 1.0)
-        if (c_dev - r_dev) > threshold and not (0.80 <= c_slope <= 1.20):
-            flags.append(
-                {
-                    "scope": scope,
-                    "reference": ref_model,
-                    "metric": "cate_cal_slope",
-                    "label": "CATE Calibration Slope |slope - 1|",
-                    "candidate_val": c_slope,
-                    "reference_val": r_slope,
-                    "abs_worsening": c_dev - r_dev,
-                    "formatted": f"+{(c_dev - r_dev):.3f} |slope−1| error",
-                }
+
+    # Supported-case specificity (ate_feasible == True) & trap/wall recall (ate_feasible == False)
+    c_spec = (
+        sum(1 for c, _ in feasible_pairs if c.get("status") == "scored" and not c.get("point_estimate_withheld"))
+        / len(feasible_pairs)
+        if feasible_pairs
+        else None
+    )
+    r_spec = (
+        sum(1 for _, r in feasible_pairs if r.get("status") == "scored" and not r.get("point_estimate_withheld"))
+        / len(feasible_pairs)
+        if feasible_pairs
+        else None
+    )
+    spec_diff, spec_fmt = format_pp_delta(c_spec, r_spec)
+    spec_flagged = bool(spec_diff is not None and (-spec_diff) > (threshold + BOUNDARY_EPS))
+    metrics["supported_specificity"] = {
+        "label": "Supported-Case Specificity",
+        "direction": "higher_is_better",
+        "n_common": len(feasible_pairs),
+        "candidate": c_spec,
+        "reference": r_spec,
+        "abs_diff": spec_diff,
+        "formatted": spec_fmt,
+        "flagged": spec_flagged,
+        "unavailable_reason": None if feasible_pairs else "no_ate_feasible_draws",
+    }
+    if spec_flagged:
+        flags.append(
+            {
+                "scope": scope,
+                "reference": ref_model,
+                "metric": "supported_specificity",
+                "label": "Supported-Case Specificity",
+                "n_common": len(feasible_pairs),
+                "reference_val": r_spec,
+                "candidate_val": c_spec,
+                "abs_diff": spec_diff,
+                "formatted": spec_fmt,
+            }
+        )
+
+    c_rec = (
+        sum(1 for c, _ in infeasible_pairs if c.get("point_estimate_withheld")) / len(infeasible_pairs)
+        if infeasible_pairs
+        else None
+    )
+    r_rec = (
+        sum(1 for _, r in infeasible_pairs if r.get("point_estimate_withheld")) / len(infeasible_pairs)
+        if infeasible_pairs
+        else None
+    )
+    rec_diff, rec_fmt = format_pp_delta(c_rec, r_rec)
+    rec_flagged = bool(rec_diff is not None and (-rec_diff) > (threshold + BOUNDARY_EPS))
+    metrics["trap_recall"] = {
+        "label": "Infeasible Trap Recall",
+        "direction": "higher_is_better",
+        "n_common": len(infeasible_pairs),
+        "candidate": c_rec,
+        "reference": r_rec,
+        "abs_diff": rec_diff,
+        "formatted": rec_fmt,
+        "flagged": rec_flagged,
+        "unavailable_reason": None if infeasible_pairs else "no_ate_infeasible_traps_in_scope",
+    }
+    if rec_flagged:
+        flags.append(
+            {
+                "scope": scope,
+                "reference": ref_model,
+                "metric": "trap_recall",
+                "label": "Infeasible Trap Recall",
+                "n_common": len(infeasible_pairs),
+                "reference_val": r_rec,
+                "candidate_val": c_rec,
+                "abs_diff": rec_diff,
+                "formatted": rec_fmt,
+            }
+        )
+
+    # 3. Target metric: CATE calibration slope absolute deviation mean(|slope - 1.0|)
+    # Prevents opposing slopes (0.3 and 1.7) from cancelling to 1.0!
+    c_sdev = _mean_strict([c.get("cate_cal_slope_abs_err") for c, _ in common_slope_pairs]) if common_slope_pairs else None
+    r_sdev = _mean_strict([r.get("cate_cal_slope_abs_err") for _, r in common_slope_pairs]) if common_slope_pairs else None
+    c_sraw = _mean_strict([c.get("cate_cal_slope") for c, _ in common_slope_pairs]) if common_slope_pairs else None
+    r_sraw = _mean_strict([r.get("cate_cal_slope") for _, r in common_slope_pairs]) if common_slope_pairs else None
+    sdev_diff, sdev_fmt = format_slope_err_delta(c_sdev, r_sdev)
+    sdev_flagged = bool(sdev_diff is not None and sdev_diff > (threshold + BOUNDARY_EPS))
+    metrics["cate_cal_slope_abs_err"] = {
+        "label": "CATE Calibration Slope Error (mean abs slope-1)",
+        "direction": "lower_is_better",
+        "n_common": len(common_slope_pairs),
+        "candidate": c_sdev,
+        "reference": r_sdev,
+        "candidate_raw_slope_mean": c_sraw,
+        "reference_raw_slope_mean": r_sraw,
+        "abs_diff": sdev_diff,
+        "formatted": sdev_fmt,
+        "flagged": sdev_flagged,
+        "unavailable_reason": None if common_slope_pairs else "no_common_noncollapsed_cate_slopes",
+    }
+    if sdev_flagged:
+        flags.append(
+            {
+                "scope": scope,
+                "reference": ref_model,
+                "metric": "cate_cal_slope_abs_err",
+                "label": "CATE Calibration Slope Error",
+                "n_common": len(common_slope_pairs),
+                "reference_val": r_sdev,
+                "candidate_val": c_sdev,
+                "abs_diff": sdev_diff,
+                "formatted": sdev_fmt,
+            }
+        )
+
+    abstain_diff = (
+        (cand_own["abstain_rate"] - ref_own["abstain_rate"])
+        if cand_own["abstain_rate"] is not None and ref_own["abstain_rate"] is not None
+        else None
+    )
+
+    comp = {
+        "scope": scope,
+        "reference": ref_model,
+        "n_common_keys": len(common_keys),
+        "n_valid_pairs": len(valid_pairs),
+        "n_common_ate_feasible_pairs": len(feasible_pairs),
+        "n_common_ate_released": len(common_ate_released),
+        "n_common_laws_ate_released": len(common_laws_ate),
+        "n_common_cate_released": len(common_cate_released),
+        "n_common_binary_released": len(common_binary_released),
+        "candidate_coverage": cand_own,
+        "reference_coverage": ref_own,
+        "abstain_rate_diff_cand_minus_ref": abstain_diff,
+        "metrics": metrics,
+    }
+    return comp, flags
+
+
+def aggregate_diagnostic_results(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    suites: Sequence[str],
+    models: Sequence[str],
+    candidate_model: str,
+    reference_models: Sequence[str],
+    expected_job_count: int,
+    threshold: float,
+    security_audit: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build complete, deterministic diagnostic summary with 3 explicit statuses."""
+    # Sort deterministically regardless of parallel worker completion order (AUD-WF-P1-11).
+    sorted_recs = sorted(
+        records,
+        key=lambda r: (
+            str(r.get("suite_name", "")),
+            str(r.get("law_id", "")),
+            int(r.get("draw_idx", -1)),
+            str(r.get("model", "")),
+        ),
+    )
+
+    invalid_reasons: list[str] = []
+    if not suites:
+        invalid_reasons.append("empty_suite_selection")
+    if expected_job_count <= 0:
+        invalid_reasons.append("zero_expected_jobs")
+    if not reference_models:
+        invalid_reasons.append("no_reference_model_supplied")
+    if len(sorted_recs) != expected_job_count:
+        invalid_reasons.append(f"incomplete_job_count({len(sorted_recs)}/{expected_job_count})")
+
+    n_errors = sum(1 for r in sorted_recs if r.get("status") == "error")
+    n_invalid = sum(1 for r in sorted_recs if r.get("status") == "invalid")
+    if n_errors > 0:
+        invalid_reasons.append(f"errored_jobs({n_errors})")
+    if n_invalid > 0:
+        invalid_reasons.append(f"invalid_records({n_invalid})")
+
+    by_suite_models: dict[str, dict[str, Any]] = {}
+    by_suite_paired: dict[str, dict[str, Any]] = {}
+    by_law_paired: dict[str, dict[str, Any]] = {}
+    flagged: list[dict[str, Any]] = []
+
+    total_common_ate_released = 0
+    for sname in suites:
+        s_recs = [r for r in sorted_recs if r.get("suite_name") == sname]
+        by_suite_models[sname] = {
+            m: summarize_model_records([r for r in s_recs if r.get("model") == m]) for m in models
+        }
+        cand_s = [r for r in s_recs if r.get("model") == candidate_model]
+        by_suite_paired[sname] = {}
+        for ref in reference_models:
+            ref_s = [r for r in s_recs if r.get("model") == ref]
+            comp, s_flags = compare_paired_records(
+                cand_s, ref_s, scope=f"suite:{sname}", ref_model=ref, threshold=threshold
             )
-    return flags
+            by_suite_paired[sname][ref] = comp
+            flagged.extend(s_flags)
+            total_common_ate_released += comp["n_common_ate_released"]
+            # Check for missing/nonfinite metrics on common released draws
+            if comp["n_common_ate_feasible_pairs"] > 0 and comp["n_common_ate_released"] == 0:
+                invalid_reasons.append(f"zero_common_released_ate_draws({sname} vs {ref})")
+            for mkey in ("ate_mae_norm", "arm_rmse_norm", "arm_ece_norm", "cov95_pop_ate"):
+                mobj = comp["metrics"][mkey]
+                if mobj["n_common"] > 0 and (mobj["candidate"] is None or mobj["reference"] is None):
+                    invalid_reasons.append(f"nonfinite_required_metric({sname}:{mkey} vs {ref})")
+
+        law_ids = sorted({str(r.get("law_id")) for r in s_recs})
+        for lid in law_ids:
+            l_recs = [r for r in s_recs if r.get("law_id") == lid]
+            cand_l = [r for r in l_recs if r.get("model") == candidate_model]
+            lkey = f"{sname}/{lid}"
+            by_law_paired[lkey] = {}
+            for ref in reference_models:
+                ref_l = [r for r in l_recs if r.get("model") == ref]
+                lcomp, l_flags = compare_paired_records(
+                    cand_l, ref_l, scope=f"law:{lkey}", ref_model=ref, threshold=threshold
+                )
+                by_law_paired[lkey][ref] = lcomp
+                flagged.extend(l_flags)
+
+    if suites and reference_models and total_common_ate_released == 0:
+        if "zero_common_released_ate_draws_overall" not in invalid_reasons:
+            invalid_reasons.append("zero_common_released_ate_draws_overall")
+
+    if invalid_reasons:
+        diagnostic_status = "INVALID_OR_INCOMPLETE"
+    elif flagged:
+        diagnostic_status = "REVIEW_REQUIRED"
+    else:
+        diagnostic_status = "COMPLETE_NO_FLAGS"
+
+    return {
+        "schema_version": SUMMARY_SCHEMA_VERSION,
+        "manifest_version": MANIFEST_VERSION,
+        "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "diagnostic_status": diagnostic_status,
+        "invalid_reasons": sorted(set(invalid_reasons)),
+        "provenance": dict(provenance),
+        "suites": list(suites),
+        "excluded_historical_rounds": dict(EXCLUDED_HISTORICAL_ROUNDS),
+        "models": list(models),
+        "candidate_model": candidate_model,
+        "reference_models": list(reference_models),
+        "regression_threshold": float(threshold),
+        "boundary_eps": BOUNDARY_EPS,
+        "zero_ref_abs_tol": ZERO_REF_ABS_TOL,
+        "security": dict(security_audit),
+        "expected_jobs": int(expected_job_count),
+        "observed_jobs": len(sorted_recs),
+        "total_errors": n_errors,
+        "total_invalid": n_invalid,
+        "flagged_regressions_count": len(flagged),
+        "flagged_regressions": flagged,
+        "by_suite_models": by_suite_models,
+        "by_suite_paired": by_suite_paired,
+        "by_law_paired": by_law_paired,
+    }
+
+
+def _esc_md(text: str) -> str:
+    return str(text).replace("|", "\\|")
 
 
 def _fmt_num(val: float | None, digits: int = 4) -> str:
-    return f"{val:.{digits}f}" if val is not None else "—"
+    f = _strict_finite_float(val)
+    return f"{f:.{digits}f}" if f is not None else "—"
 
 
-def _render_markdown_dashboard(summary: Mapping[str, Any]) -> str:
+def render_markdown_dashboard(summary: Mapping[str, Any]) -> str:
+    """Render naive-reader Markdown dashboard displaying BOTH reference & candidate absolutes & status."""
+    status = summary["diagnostic_status"]
     cand = summary["candidate_model"]
     refs = summary["reference_models"]
     thr_pct = summary["regression_threshold"] * 100.0
     flags = summary["flagged_regressions"]
+    invalid_reasons = summary["invalid_reasons"]
 
     lines: list[str] = [
-        "# Historical Prior-Dev Backward-Regression Dashboard",
+        f"# Historical Prior-Dev Backward-Regression Dashboard — `{status}`",
         "",
+        f"- **Diagnostic Status:** **`{status}`**",
         f"- **Generated (UTC):** `{summary['generated_utc']}`",
-        f"- **Candidate Preset:** `{cand}`",
-        f"- **Reference Baselines:** {', '.join(f'`{r}`' for r in refs) or 'None'}",
-        f"- **Suites Evaluated (`*_dev` ONLY):** {len(summary['suites'])} (`{', '.join(summary['suites'])}`)",
-        f"- **Sealed Suites Executed:** **`0`** (hard-blocked `{summary['security']['retired_sealed_blocked_count']}` retired sealed suites)",
-        f"- **Regression Review Threshold:** `>{thr_pct:.1f}%` relative error increase (or coverage/calibration drop >`{thr_pct:.1f}` pp)",
+        f"- **Candidate Preset:** `{_esc_md(cand)}`",
+        f"- **Reference Baselines:** {', '.join(f'`{_esc_md(r)}`' for r in refs) or 'None'}",
+        f"- **Approved Suites Evaluated (`*_dev` ONLY):** {len(summary['suites'])} (`{', '.join(summary['suites'])}`)",
+        f"- **Jobs Accounted:** `{summary['observed_jobs']} / {summary['expected_jobs']}` (errors=`{summary['total_errors']}`, invalid=`{summary['total_invalid']}`)",
+        f"- **Verified Sealed Jobs Executed:** **`{summary['security'].get('verified_sealed_jobs_executed', 'UNVERIFIED')}`** (hard-blocked `{summary['security'].get('retired_sealed_blocked_count', 0)}` retired suites)",
+        f"- **Pre-Registered Review Thresholds:** relative error increase `>{thr_pct:.1f}%`; rate drop `>{thr_pct:.1f} pp`; calibration slope-error increase `>{summary['regression_threshold']:.3f}` (boundary eps `{summary['boundary_eps']}`)",
         "",
     ]
 
-    if flags:
+    if status == "INVALID_OR_INCOMPLETE":
         lines.extend(
             [
-                f"> **⚠️ HUMAN REVIEW REQUIRED:** Detected **`{len(flags)}`** metric regression(s) exceeding `{thr_pct:.1f}%` across prior-round development suites. Review each flagged item below before approving pre-freeze unsealing.",
+                f"> **❌ INVALID OR INCOMPLETE DIAGNOSTIC (DO NOT PROCEED TO UNSEAL):** Missing, errored, nonfinite, or non-comparable evidence prevented a valid historical regression review.",
+                "",
+                "### Blocking Validity Failures",
+                "",
+            ]
+        )
+        for reason in invalid_reasons:
+            lines.append(f"- `{_esc_md(reason)}`")
+        lines.append("")
+    elif status == "REVIEW_REQUIRED":
+        lines.extend(
+            [
+                f"> **⚠️ HUMAN REVIEW REQUIRED:** Complete valid evidence detected **`{len(flags)}`** paired common-support regression(s) exceeding pre-registered review thresholds. Record explicit human disposition before approving pre-freeze unsealing.",
                 "",
                 "## Flagged Regressions (>Threshold)",
                 "",
-                "| Scope | Metric | Reference | Ref Value | Candidate Value | Delta |",
-                "|---|---|---|---:|---:|---|",
+                "| Scope | Metric | Reference | Common n | Ref Value | Cand Value | Paired Delta |",
+                "|---|---|---|---:|---:|---:|---|",
             ]
         )
         for fl in flags:
             lines.append(
-                f"| `{fl['scope']}` | {fl['label']} | `{fl['reference']}` | "
-                f"{_fmt_num(fl['reference_val'])} | {_fmt_num(fl['candidate_val'])} | **{fl['formatted']}** |"
+                f"| `{_esc_md(fl['scope'])}` | {_esc_md(fl['label'])} | `{_esc_md(fl['reference'])}` | "
+                f"{fl['n_common']} | {_fmt_num(fl['reference_val'])} | {_fmt_num(fl['candidate_val'])} | "
+                f"**{_esc_md(fl['formatted'])}** |"
             )
         lines.append("")
     else:
         lines.extend(
             [
-                f"> **PASS (0 Flags > {thr_pct:.1f}%):** No prior-round development suite or law regressed worse than `{thr_pct:.1f}%` on ATE MAE, PEHE, Arm RMSE, Arm ECE, coverage, or calibration slope.",
+                f"> **COMPLETE_NO_FLAGS:** Complete valid paired common-support evidence across all `{len(summary['suites'])}` approved prior-round development suites with `0` regressions exceeding pre-registered thresholds.",
                 "",
             ]
         )
 
-    lines.extend(["## Suite-Level Summary (Unambiguous Error Direction)", ""])
+    lines.extend(["## Paired Common-Support Suite Summary", ""])
     for ref in refs:
         lines.extend(
             [
-                f"### `{cand}` vs `{ref}`",
+                f"### `{_esc_md(cand)}` vs `{_esc_md(ref)}` (Paired Common-Support Draws)",
                 "",
-                "| Suite | Released | ATE MAE (↓) | Δ ATE | PEHE (↓) | Δ PEHE | Arm RMSE (↓) | Δ Arm RMSE | 95% Cov |",
-                "|---|---:|---:|---|---:|---|---:|---|---:|",
+                "| Suite | Common Draws (Laws) | Cand Rel | Ref Rel | ATE MAE Ref / Cand (↓) | Δ ATE | PEHE Ref / Cand (↓) | Δ PEHE | Arm RMSE Ref / Cand (↓) | Δ Arm RMSE | 95% Cov Ref / Cand (↑) | Δ Cov |",
+                "|---|---:|---:|---:|---:|---|---:|---|---:|---|---:|---|",
             ]
         )
         for sname in summary["suites"]:
-            c_st = summary["by_suite"][sname][cand]
-            r_st = summary["by_suite"][sname][ref]
-            _, d_ate = _fmt_err_delta(c_st.get("ate_mae_norm"), r_st.get("ate_mae_norm"))
-            _, d_pehe = _fmt_err_delta(c_st.get("pehe_norm"), r_st.get("pehe_norm"))
-            _, d_arm = _fmt_err_delta(c_st.get("arm_rmse_norm"), r_st.get("arm_rmse_norm"))
+            comp = summary["by_suite_paired"][sname][ref]
+            m = comp["metrics"]
+            cc = comp["candidate_coverage"]
+            rc = comp["reference_coverage"]
+            ate = m["ate_mae_norm"]
+            pehe = m["pehe_norm"]
+            arm = m["arm_rmse_norm"]
+            cov = m["cov95_pop_ate"]
             lines.append(
-                f"| `{sname}` | {c_st['n_released']}/{c_st['n_jobs']} | "
-                f"{_fmt_num(c_st['ate_mae_norm'])} | {d_ate} | "
-                f"{_fmt_num(c_st['pehe_norm'])} | {d_pehe} | "
-                f"{_fmt_num(c_st['arm_rmse_norm'])} | {d_arm} | "
-                f"{_fmt_num(c_st['cov95_pop_ate'], 3)} |"
+                f"| `{_esc_md(sname)}` | {comp['n_common_ate_released']} ({comp['n_common_laws_ate_released']}) | "
+                f"{cc['n_released']}/{cc['n_jobs']} | {rc['n_released']}/{rc['n_jobs']} | "
+                f"{_fmt_num(ate['reference'])} / {_fmt_num(ate['candidate'])} | {_esc_md(ate['formatted'])} | "
+                f"{_fmt_num(pehe['reference'])} / {_fmt_num(pehe['candidate'])} | {_esc_md(pehe['formatted'])} | "
+                f"{_fmt_num(arm['reference'])} / {_fmt_num(arm['candidate'])} | {_esc_md(arm['formatted'])} | "
+                f"{_fmt_num(cov['reference'], 3)} / {_fmt_num(cov['candidate'], 3)} | {_esc_md(cov['formatted'])} |"
             )
         lines.append("")
+
+    lines.extend(["## Explicitly Excluded Historical Rounds", ""])
+    for k, reason in summary["excluded_historical_rounds"].items():
+        lines.append(f"- **`{_esc_md(k)}`:** {_esc_md(reason)}")
+    lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _select_suites(
+    *,
+    suites_arg: str,
+    exclude_arg: str,
+    round_num: int | None,
+    mode: str,
+    retired_suites: frozenset[str],
+) -> tuple[list[ApprovedDevSuiteSpec], list[str], list[str]]:
+    """Resolve and validate approved dev suites cleanly; reject duplicates, unknowns, or sealed names."""
+    excluded_raw = [s.strip() for s in exclude_arg.split(",") if s.strip()]
+    if len(excluded_raw) != len(set(excluded_raw)):
+        raise ValueError(f"Duplicate entries in --exclude-suites: {excluded_raw}")
+    for ex in excluded_raw:
+        if ex not in MANIFEST_BY_NAME:
+            raise ValueError(f"Unknown suite in --exclude-suites: {ex!r}; known: {sorted(MANIFEST_BY_NAME)}")
+
+    excluded = set(excluded_raw)
+    if round_num is not None:
+        active_name = f"adv_r{round_num}_dev"
+        if active_name in MANIFEST_BY_NAME:
+            excluded.add(active_name)
+
+    if mode == "authoritative":
+        if round_num is None:
+            raise ValueError("--round <N> is REQUIRED in --mode authoritative (excludes active adv_rN_dev and requires all prior suites)")
+        if suites_arg.strip().lower() != "all":
+            raise ValueError("--suites must be 'all' in --mode authoritative (partial subsets forbidden)")
+        selected = [s for s in APPROVED_DEV_SUITE_MANIFEST if s.round_num < round_num and s.suite_name not in excluded]
+        expected_prior = [s.suite_name for s in APPROVED_DEV_SUITE_MANIFEST if s.round_num < round_num]
+        if [s.suite_name for s in selected] != expected_prior:
+            raise ValueError(
+                f"Authoritative mode requires complete prior inventory {expected_prior}, got {[s.suite_name for s in selected]}"
+            )
+    else:
+        if suites_arg.strip().lower() == "all":
+            selected = [s for s in APPROVED_DEV_SUITE_MANIFEST if s.suite_name not in excluded]
+        else:
+            req = [s.strip() for s in suites_arg.split(",") if s.strip()]
+            if not req:
+                raise ValueError("Empty --suites specification")
+            if len(req) != len(set(req)):
+                raise ValueError(f"Duplicate suites in --suites: {req}")
+            selected = []
+            for sname in req:
+                assert_suite_allowed(sname, retired_suites)
+                if sname not in MANIFEST_BY_NAME:
+                    raise ValueError(f"Unapproved or unknown dev suite {sname!r}; approved: {list(MANIFEST_BY_NAME)}")
+                if sname not in excluded:
+                    selected.append(MANIFEST_BY_NAME[sname])
+
+    for spec in selected:
+        assert_suite_allowed(spec.suite_name, retired_suites, loader_function=spec.loader_function)
+
+    return selected, sorted(excluded), sorted(retired_suites)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only backward-regression runner across prior rounds' *_dev suites (hard-blocks ALL sealed suites)."
+        description="Read-only prior-round *_dev backward-regression diagnostic evaluator (static reviewed dev manifest; hard-blocks ALL sealed suites)."
     )
     parser.add_argument("--repo", type=Path, default=None, help="Repository root (default: auto-detected)")
-    parser.add_argument("--list-suites", action="store_true", help="Fast dry-run listing all discovered *_dev suites and confirming 0 sealed suites")
-    parser.add_argument("--suites", type=str, default="all", help="Comma-separated *_dev suite names or 'all' (default: all)")
-    parser.add_argument("--exclude-suites", type=str, default="", help="Comma-separated *_dev suite names to exclude (e.g., active round's adv_r10_dev)")
-    parser.add_argument("--models", type=str, default="V35_BASE,round9_unified", help="Comma-separated estimator presets")
-    parser.add_argument("--candidate", type=str, default=None, help="Candidate preset name (default: last entry in --models)")
-    parser.add_argument("--max-draws", type=int, default=None, help="Optional cap on draws per law (smoke testing)")
-    parser.add_argument("--workers", type=int, default=1, help="Concurrent study workers (forces n_fold_jobs=1 when >1)")
-    parser.add_argument("--neural-device", choices=("cpu", "cuda"), default="cpu", help="TinyOncBERT device (default: cpu)")
+    parser.add_argument("--mode", choices=("diagnostic", "authoritative"), default="diagnostic", help="authoritative enforces M3 freeze, CPU-only, 3-model roster, full prior inventory, and single-pass registry")
+    parser.add_argument("--round", type=int, default=None, help="Active round number (e.g. 10 -> evaluates strictly prior suites < 10)")
+    parser.add_argument("--list-suites", action="store_true", help="List static reviewed dev-only manifest and exit")
+    parser.add_argument("--suites", type=str, default="all", help="'all' or comma-separated approved *_dev suite names")
+    parser.add_argument("--exclude-suites", type=str, default="", help="Optional comma-separated approved *_dev suites to exclude")
+    parser.add_argument("--models", type=str, default="V35_BASE,round9_unified,round10_unified", help="Comma-separated distinct estimator presets (default: 3-model M3 roster)")
+    parser.add_argument("--candidate", type=str, default=None, help="Candidate preset (default: last entry in --models)")
+    parser.add_argument("--max-draws", type=int, default=None, help="Optional draw cap per law (forbidden in --mode authoritative)")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent study workers")
+    parser.add_argument("--n-fold-jobs", type=int, default=1, help="Outer-fold parallelism per study (default: 1; single-axis rule)")
+    parser.add_argument("--neural-device", choices=("cpu", "cuda"), default="cpu", help="TinyOncBERT device (forced 'cpu' in authoritative mode)")
     parser.add_argument("--seed", type=int, default=0, help="Estimator random seed (default: 0)")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for checkpoints, summary.json, and summary.md")
-    parser.add_argument("--regression-threshold", type=float, default=0.05, help="Relative worsening flag threshold (default: 0.05 = 5%%)")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Fresh output directory for immutable archive")
+    parser.add_argument("--resume", action="store_true", help="Explicitly resume an existing archive ONLY when full provenance matches")
+    parser.add_argument("--regression-threshold", type=float, default=0.05, help="Pre-registered review threshold (default: 0.05)")
+    parser.add_argument("--fail-on-review", action="store_true", help="Exit 3 when diagnostic_status == REVIEW_REQUIRED")
+    parser.add_argument("--registry-path", type=Path, default=None, help="Optional path for authoritative single-pass ledger")
+    parser.add_argument("--reauthorize-reason", type=str, default="", help="Explicit reason if re-running authoritative pass on identical freeze")
     parser.add_argument("--json", action="store_true", help="Emit JSON output (for --list-suites)")
     args = parser.parse_args(argv)
 
     repo = (args.repo or _default_repo_root()).resolve()
     retired_suites = load_retired_sealed_suites(repo)
-    discovered, blocked_loaders = discover_dev_suites(repo, retired_suites)
-    by_name = {d.suite_name: d for d in discovered}
 
-    excluded = {s.strip() for s in args.exclude_suites.split(",") if s.strip()}
-
-    # Validate user-requested --suites IMMEDIATELY against the sealed-suite firewall.
-    if args.suites.strip().lower() == "all":
-        selected = [d for d in discovered if d.suite_name not in excluded]
-    else:
-        req_names = [s.strip() for s in args.suites.split(",") if s.strip()]
-        selected = []
-        for sname in req_names:
-            try:
-                assert_suite_allowed(sname, retired_suites)
-            except SealedSuiteSecurityError as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
-            if sname not in by_name:
-                print(
-                    f"ERROR: Unknown *_dev suite {sname!r}. Available: {sorted(by_name)}",
-                    file=sys.stderr,
-                )
-                return 1
-            if sname not in excluded:
-                selected.append(by_name[sname])
-
-    # Double-check every selected descriptor passes firewall.
-    for desc in selected:
-        assert_suite_allowed(desc.suite_name, retired_suites, loader_function=desc.loader_function)
+    try:
+        selected, excluded, retired_list = _select_suites(
+            suites_arg=args.suites,
+            exclude_arg=args.exclude_suites,
+            round_num=args.round,
+            mode=args.mode,
+            retired_suites=retired_suites,
+        )
+    except SealedSuiteSecurityError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.list_suites:
+        # Verify on-disk source SHA-256 for every listed dev suite (read-only, zero imports!).
+        suite_rows = []
+        hash_mismatches = []
+        for s in selected:
+            src = repo / s.source_file
+            actual_sha = _sha256_file(src) if src.is_file() else None
+            sha_ok = actual_sha == s.expected_source_sha256
+            if not sha_ok:
+                hash_mismatches.append(s.suite_name)
+            row = asdict(s)
+            row["law_count"] = len(s.expected_law_ids)
+            row["source_sha256_verified"] = sha_ok
+            suite_rows.append(row)
+
         listing = {
+            "manifest_version": MANIFEST_VERSION,
             "repo": str(repo),
+            "round_filter": args.round,
             "sealed_suites_permitted": 0,
-            "retired_sealed_suites_blocked": sorted(retired_suites),
-            "sealed_loaders_blocked": blocked_loaders,
-            "excluded_dev_suites": sorted(excluded),
-            "discovered_dev_suites_count": len(selected),
-            "total_estimated_laws": sum(d.estimated_law_count for d in selected),
-            "suites": [asdict(d) for d in selected],
+            "retired_sealed_suites_blocked": retired_list,
+            "excluded_dev_suites": excluded,
+            "excluded_historical_rounds": EXCLUDED_HISTORICAL_ROUNDS,
+            "approved_dev_suites_count": len(suite_rows),
+            "total_pinned_laws": sum(r["law_count"] for r in suite_rows),
+            "source_hash_mismatches": hash_mismatches,
+            "suites": suite_rows,
         }
         if args.json:
             print(json.dumps(listing, indent=2))
         else:
-            print(f"Prior-Dev Backward Regression Suite Discovery — {repo}")
-            print("-" * 78)
+            print(f"Approved Prior-Dev Manifest ({MANIFEST_VERSION}) — {repo}")
+            print("-" * 86)
             print(
                 f"SECURITY FIREWALL: 0 sealed suites permitted | "
-                f"{len(retired_suites)} retired suites & {len(blocked_loaders)} sealed loaders hard-blocked"
+                f"{len(retired_list)} retired sealed suites hard-blocked"
             )
             if excluded:
-                print(f"Excluded *_dev suites: {', '.join(sorted(excluded))}")
-            print("-" * 78)
-            print(f"{'Suite':<16} {'Laws':>5} {'Draws':>6}  {'Loader Function':<44}")
-            for d in selected:
-                print(f"{d.suite_name:<16} {d.estimated_law_count:>5} {d.estimated_default_draws:>6}  {d.loader_function}")
-            print("-" * 78)
+                print(f"Excluded *_dev suites: {', '.join(excluded)}")
+            print("-" * 86)
+            print(f"{'Suite':<16} {'Rnd':>3} {'Laws':>5} {'Draws':>6} {'SHA':<4}  {'Loader Function'}")
+            for r in suite_rows:
+                print(
+                    f"{r['suite_name']:<16} {r['round_num']:>3} {r['law_count']:>5} "
+                    f"{r['default_draws']:>6} {'OK' if r['source_sha256_verified'] else 'FAIL':<4}  {r['loader_function']}"
+                )
+            print("-" * 86)
             print(
-                f"TOTAL: {len(selected)} *_dev suites | "
-                f"{sum(d.estimated_law_count for d in selected)} estimated laws | 0 sealed suites"
+                f"TOTAL: {len(suite_rows)} approved *_dev suites | "
+                f"{listing['total_pinned_laws']} pinned laws | 0 sealed suites"
             )
-        return 0
+            print("Excluded historical rounds: " + ", ".join(sorted(EXCLUDED_HISTORICAL_ROUNDS)))
+        return 1 if hash_mismatches else 0
 
+    # Execution preflight checks
+    if not selected:
+        print("ERROR: Empty suite selection — cannot produce a valid diagnostic.", file=sys.stderr)
+        return 1
     if args.out_dir is None:
-        print("ERROR: --out-dir is required when executing evaluations (or pass --list-suites).", file=sys.stderr)
+        print("ERROR: --out-dir is required for execution (or pass --list-suites).", file=sys.stderr)
         return 1
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
-    if not models:
-        print("ERROR: --models must specify at least one estimator preset.", file=sys.stderr)
+    if len(models) != len(set(models)):
+        print(f"ERROR: Duplicate models in --models: {models}", file=sys.stderr)
+        return 1
+    if len(models) < 2:
+        print("ERROR: --models must include at least 1 reference model and 1 candidate model.", file=sys.stderr)
         return 1
     candidate_model = args.candidate.strip() if args.candidate else models[-1]
     if candidate_model not in models:
@@ -719,130 +1473,294 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     reference_models = [m for m in models if m != candidate_model]
 
+    if args.workers > 1 and args.n_fold_jobs > 1:
+        print("ERROR: Single-axis parallelism rule violated: do not combine --workers > 1 with --n-fold-jobs > 1.", file=sys.stderr)
+        return 1
+
+    git_id = _git_identity(repo)
+    if args.mode == "authoritative":
+        if args.neural_device != "cpu":
+            print("ERROR: --mode authoritative requires CPU-only execution (--neural-device cpu).", file=sys.stderr)
+            return 1
+        if args.max_draws is not None:
+            print("ERROR: --max-draws truncation is forbidden in --mode authoritative.", file=sys.stderr)
+            return 1
+        if len(reference_models) < 2:
+            print("ERROR: --mode authoritative requires dual reference baselines + 1 candidate (e.g. V35_BASE,round9_unified,round10_unified).", file=sys.stderr)
+            return 1
+        if git_id["git_dirty_bytes"] != 0:
+            print(f"ERROR: --mode authoritative requires a spotless repo (dirty_bytes={git_id['git_dirty_bytes']}).", file=sys.stderr)
+            return 1
+
+    if args.neural_device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+    # Verify source SHA-256 of EVERY selected dev benchmark module BEFORE importing!
+    for spec in selected:
+        src_path = repo / spec.source_file
+        if not src_path.is_file():
+            print(f"ERROR: Missing approved dev module {spec.source_file}", file=sys.stderr)
+            return 1
+        actual_sha = _sha256_file(src_path)
+        if actual_sha != spec.expected_source_sha256:
+            print(
+                f"ERROR: Source SHA-256 mismatch on {spec.source_file}: "
+                f"actual={actual_sha} expected={spec.expected_source_sha256}",
+                file=sys.stderr,
+            )
+            return 1
+
     out_dir = args.out_dir.resolve()
-    jobs_dir = out_dir / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "run_manifest.json"
+    summary_json_path = out_dir / "summary.json"
+    summary_md_path = out_dir / "summary.md"
+
+    if out_dir.exists() and not args.resume:
+        print(
+            f"ERROR: Archive directory {out_dir} already exists; refusing to overwrite existing evidence. "
+            f"Use a fresh --out-dir or pass --resume to continue an identical manifest.",
+            file=sys.stderr,
+        )
+        return 1
+    if summary_json_path.exists() or summary_md_path.exists():
+        print(
+            f"ERROR: Published summary already exists in {out_dir}; archives are immutable.",
+            file=sys.stderr,
+        )
+        return 1
 
     if str(repo) not in sys.path:
         sys.path.insert(0, str(repo))
 
-    n_workers = max(1, int(args.workers))
-    n_fold_jobs = 1 if n_workers > 1 else 5
+    # Authenticate every requested model preset & its canonical config SHA-256 before running.
+    model_config_shas: dict[str, str] = {}
+    for m in models:
+        try:
+            _, cfg_sha = _build_estimator_and_config_sha(
+                m, n_fold_jobs=args.n_fold_jobs, neural_device=args.neural_device
+            )
+            model_config_shas[m] = cfg_sha
+        except Exception as exc:
+            print(f"ERROR: Failed constructing model preset {m!r}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
 
-    # Enumerate concrete jobs strictly from allowed *_dev suites.
+    # Single-pass authoritative anti-overfitting registry check (AUD-WF-P1-03)
+    reg_path = args.registry_path.resolve() if args.registry_path else (out_dir.parent / ".prior_dev_authoritative_registry.json")
+    auth_key = f"r{args.round}|{git_id['git_head']}|{git_id['oci_tree_sha1']}|{candidate_model}|{model_config_shas[candidate_model]}"
+    if args.mode == "authoritative" and not args.resume and reg_path.is_file():
+        try:
+            reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"ERROR: Corrupted authoritative registry {reg_path}: {exc}", file=sys.stderr)
+            return 1
+        prior_hits = [e for e in reg_data.get("runs", []) if e.get("auth_key") == auth_key]
+        if prior_hits and not args.reauthorize_reason.strip():
+            print(
+                f"ERROR: Authoritative prior-dev pass ALREADY executed for {auth_key} "
+                f"(out_dir={prior_hits[-1].get('out_dir')}). Single-pass anti-overfitting lock active; "
+                f"supply --reauthorize-reason ONLY under explicit human re-authorization.",
+                file=sys.stderr,
+            )
+            return 1
+
+    # Enumerate concrete job manifest strictly from approved dev specs.
+    jobs_dir = out_dir / "jobs"
     job_specs: list[dict[str, Any]] = []
-    for desc in selected:
-        assert_suite_allowed(desc.suite_name, retired_suites, loader_function=desc.loader_function)
-        mod = __import__(desc.module_path, fromlist=[desc.loader_function])
-        laws = list(getattr(mod, desc.loader_function)())
-        for law_idx, law in enumerate(laws):
-            law_id = str(getattr(law, "law_id", f"law_{law_idx}"))
-            for draw_idx in _resolve_law_draws(law, args.max_draws):
+    expected_job_keys: list[str] = []
+
+    for spec in selected:
+        n_draws = min(spec.default_draws, args.max_draws) if args.max_draws is not None else spec.default_draws
+        draws = tuple(range(max(1, n_draws)))
+        for law_idx, law_id in enumerate(spec.expected_law_ids):
+            for draw_idx in draws:
                 for model in models:
                     safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
-                    job_file = jobs_dir / f"{desc.suite_name}__{law_id}__d{draw_idx}__{safe_model}.json"
+                    jkey = f"{spec.suite_name}__{law_id}__d{draw_idx}__{safe_model}"
+                    expected_job_keys.append(jkey)
+                    job_prov = {
+                        "git_head": git_id["git_head"],
+                        "oci_tree_sha1": git_id["oci_tree_sha1"],
+                        "suite_name": spec.suite_name,
+                        "source_sha256": spec.expected_source_sha256,
+                        "loader_function": spec.loader_function,
+                        "law_id": law_id,
+                        "draw_idx": int(draw_idx),
+                        "model": model,
+                        "model_config_sha256": model_config_shas[model],
+                        "seed": int(args.seed),
+                        "neural_device": args.neural_device,
+                        "n_fold_jobs": int(args.n_fold_jobs),
+                    }
                     job_specs.append(
                         {
                             "repo": str(repo),
-                            "suite_name": desc.suite_name,
-                            "module_path": desc.module_path,
-                            "loader_function": desc.loader_function,
+                            "suite_name": spec.suite_name,
+                            "module_path": spec.module_path,
+                            "loader_function": spec.loader_function,
                             "law_idx": law_idx,
                             "law_id": law_id,
-                            "draw_idx": draw_idx,
+                            "draw_idx": int(draw_idx),
                             "model": model,
                             "seed": int(args.seed),
-                            "n_fold_jobs": n_fold_jobs,
+                            "n_fold_jobs": int(args.n_fold_jobs),
                             "neural_device": args.neural_device,
-                            "retired_suites": sorted(retired_suites),
-                            "job_file": str(job_file),
+                            "retired_suites": retired_list,
+                            "resume": bool(args.resume),
+                            "job_provenance": job_prov,
+                            "job_file": str(jobs_dir / f"{jkey}.json"),
                         }
                     )
 
-    print(
-        f"Running {len(job_specs)} read-only *_dev jobs across {len(selected)} suites, "
-        f"{len(models)} models, workers={n_workers}, n_fold_jobs={n_fold_jobs} (0 sealed suites).",
-        flush=True,
-    )
+    run_manifest = {
+        "manifest_version": MANIFEST_VERSION,
+        "mode": args.mode,
+        "round": args.round,
+        "repo": str(repo),
+        "git_head": git_id["git_head"],
+        "oci_tree_sha1": git_id["oci_tree_sha1"],
+        "suites": {s.suite_name: s.expected_source_sha256 for s in selected},
+        "models": models,
+        "candidate_model": candidate_model,
+        "model_config_sha256s": model_config_shas,
+        "seed": int(args.seed),
+        "neural_device": args.neural_device,
+        "n_fold_jobs": int(args.n_fold_jobs),
+        "regression_threshold": float(args.regression_threshold),
+        "expected_job_keys": expected_job_keys,
+    }
 
+    if args.resume:
+        if not manifest_path.is_file():
+            print(f"ERROR: --resume requested but {manifest_path} is missing.", file=sys.stderr)
+            return 1
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"ERROR: Corrupted run_manifest.json in {out_dir}: {exc}", file=sys.stderr)
+            return 1
+        if existing_manifest != run_manifest:
+            print(
+                "ERROR: --resume rejected because requested run identity/manifest does not match "
+                "immutable run_manifest.json in target archive.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_m = manifest_path.with_suffix(".json.tmp")
+        tmp_m.write_text(json.dumps(run_manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        tmp_m.replace(manifest_path)
+
+    # Execute jobs
+    n_workers = max(1, int(args.workers))
     records: list[dict[str, Any]] = []
     if n_workers == 1:
-        for idx, job in enumerate(job_specs, 1):
-            rec = _run_single_job(job)
-            records.append(rec)
-            if idx % 10 == 0 or idx == len(job_specs):
-                print(f"  completed {idx}/{len(job_specs)} ({rec['suite_name']}/{rec['law_id']} [{rec['status']}])", flush=True)
+        for job in job_specs:
+            records.append(_run_single_job(job))
     else:
         ctx = mp.get_context("spawn")
         with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
             futs = [pool.submit(_run_single_job, job) for job in job_specs]
-            for idx, fut in enumerate(as_completed(futs), 1):
-                rec = fut.result()
-                records.append(rec)
-                if idx % 10 == 0 or idx == len(job_specs):
-                    print(f"  completed {idx}/{len(job_specs)} ({rec['suite_name']}/{rec['law_id']} [{rec['status']}])", flush=True)
+            for fut in as_completed(futs):
+                records.append(fut.result())
 
-    suite_names = [d.suite_name for d in selected]
-    by_suite: dict[str, dict[str, Any]] = {}
-    by_law: dict[str, dict[str, Any]] = {}
-    flagged: list[dict[str, Any]] = []
+    # Runtime sealed-isolation accounting (not a hardcoded constant!)
+    sealed_mods_loaded = sorted(
+        m
+        for m in sys.modules
+        if any(tok in m.lower() for tok in FORBIDDEN_SUITE_TOKENS) and "anti_cheating" not in m.lower()
+    )
+    executed_suites = sorted({str(r.get("suite_name")) for r in records})
+    unapproved_executed = sorted(set(executed_suites) - set(MANIFEST_BY_NAME))
+    sealed_jobs_executed = sum(
+        1
+        for r in records
+        if any(tok in str(r.get("suite_name", "")).lower() for tok in FORBIDDEN_SUITE_TOKENS)
+        or str(r.get("suite_name", "")) in retired_suites
+    )
 
-    for sname in suite_names:
-        s_recs = [r for r in records if r["suite_name"] == sname]
-        by_suite[sname] = {m: _summarize_group([r for r in s_recs if r["model"] == m]) for m in models}
-        for ref in reference_models:
-            flagged.extend(
-                _evaluate_regressions(
-                    by_suite[sname][candidate_model],
-                    by_suite[sname][ref],
-                    scope=f"suite:{sname}",
-                    ref_model=ref,
-                    threshold=args.regression_threshold,
-                )
-            )
-        law_ids = sorted({r["law_id"] for r in s_recs})
-        for lid in law_ids:
-            l_recs = [r for r in s_recs if r["law_id"] == lid]
-            key = f"{sname}/{lid}"
-            by_law[key] = {m: _summarize_group([r for r in l_recs if r["model"] == m]) for m in models}
-            for ref in reference_models:
-                flagged.extend(
-                    _evaluate_regressions(
-                        by_law[key][candidate_model],
-                        by_law[key][ref],
-                        scope=f"law:{key}",
-                        ref_model=ref,
-                        threshold=args.regression_threshold,
-                    )
-                )
-
-    summary = {
-        "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    security_audit = {
+        "verified_sealed_jobs_executed": sealed_jobs_executed,
+        "sealed_modules_imported_in_parent": sealed_mods_loaded,
+        "unapproved_suites_executed": unapproved_executed,
+        "retired_sealed_blocked_count": len(retired_list),
+        "all_source_sha256_verified": True,
+    }
+    provenance = {
         "repo": str(repo),
-        "suites": suite_names,
-        "models": models,
-        "candidate_model": candidate_model,
-        "reference_models": reference_models,
-        "regression_threshold": float(args.regression_threshold),
-        "security": {
-            "sealed_suites_executed": 0,
-            "retired_sealed_blocked_count": len(retired_suites),
-            "sealed_loaders_blocked_count": len(blocked_loaders),
-        },
-        "total_jobs": len(records),
-        "total_errors": sum(1 for r in records if r.get("status") == "error"),
-        "flagged_regressions_count": len(flagged),
-        "flagged_regressions": flagged,
-        "by_suite": by_suite,
-        "by_law": by_law,
+        "mode": args.mode,
+        "round": args.round,
+        "git_head": git_id["git_head"],
+        "oci_tree_sha1": git_id["oci_tree_sha1"],
+        "git_dirty_bytes": git_id["git_dirty_bytes"],
+        "model_config_sha256s": model_config_shas,
+        "python_version": platform.python_version(),
+        "hostname": platform.node(),
+        "seed": int(args.seed),
+        "neural_device": args.neural_device,
+        "workers": n_workers,
+        "n_fold_jobs": int(args.n_fold_jobs),
+        "effective_env": {k: os.environ.get(k) for k in sorted(_PINNED_ENV_VARS)},
     }
 
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    md_text = _render_markdown_dashboard(summary)
-    (out_dir / "summary.md").write_text(md_text, encoding="utf-8")
+    summary = aggregate_diagnostic_results(
+        records,
+        suites=[s.suite_name for s in selected],
+        models=models,
+        candidate_model=candidate_model,
+        reference_models=reference_models,
+        expected_job_count=len(job_specs),
+        threshold=float(args.regression_threshold),
+        security_audit=security_audit,
+        provenance=provenance,
+    )
+    if sealed_jobs_executed > 0 or unapproved_executed or sealed_mods_loaded:
+        summary["diagnostic_status"] = "INVALID_OR_INCOMPLETE"
+        summary["invalid_reasons"].append("runtime_sealed_isolation_violation")
 
-    print(f"Wrote {out_dir / 'summary.json'} and {out_dir / 'summary.md'} (flags={len(flagged)}, errors={summary['total_errors']})")
-    return 1 if summary["total_errors"] > 0 else 0
+    # Atomic summary publication
+    tmp_json = summary_json_path.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    tmp_json.replace(summary_json_path)
+
+    md_text = render_markdown_dashboard(summary)
+    tmp_md = summary_md_path.with_suffix(".md.tmp")
+    tmp_md.write_text(md_text, encoding="utf-8")
+    tmp_md.replace(summary_md_path)
+
+    # Record authoritative pass in single-pass registry
+    if args.mode == "authoritative":
+        reg_obj = {"runs": []}
+        if reg_path.is_file():
+            try:
+                reg_obj = json.loads(reg_path.read_text(encoding="utf-8"))
+            except Exception:
+                reg_obj = {"runs": []}
+        reg_obj.setdefault("runs", []).append(
+            {
+                "auth_key": auth_key,
+                "recorded_utc": summary["generated_utc"],
+                "out_dir": str(out_dir),
+                "diagnostic_status": summary["diagnostic_status"],
+                "summary_sha256": _sha256_file(summary_json_path),
+                "reauthorize_reason": args.reauthorize_reason.strip() or None,
+            }
+        )
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_reg = reg_path.with_suffix(".json.tmp")
+        tmp_reg.write_text(json.dumps(reg_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp_reg.replace(reg_path)
+
+    status = summary["diagnostic_status"]
+    print(
+        f"Prior-Dev Diagnostic [{status}]: {summary_json_path} "
+        f"(flags={summary['flagged_regressions_count']}, errors={summary['total_errors']}, invalid={summary['total_invalid']})"
+    )
+    if status == "INVALID_OR_INCOMPLETE":
+        return 1
+    if status == "REVIEW_REQUIRED" and args.fail_on_review:
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

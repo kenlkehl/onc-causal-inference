@@ -1,6 +1,6 @@
-# Audit Severity Taxonomy, 2-Cycle External Astra Protocol & Anti-Cheating Checklist
+# Audit Taxonomy, 2-Cycle Astra Stop-Rule, Authorization Schema & Anti-Cheating Checklist
 
-Reference companion to [SKILL.md](../SKILL.md). Defines defect severities, the bounded External Astra escalation stop-rule, AST/leakage verification steps, and the unanimous sign-off ledger format.
+Reference companion to [SKILL.md](../SKILL.md). Defines defect severities, the bounded External Astra stop-rule, scoped M1 exception criteria, machine-verifiable execution authorization, authoritative verification checks, promotion evidence requirements, and AST/leakage invariants.
 
 ---
 
@@ -8,90 +8,198 @@ Reference companion to [SKILL.md](../SKILL.md). Defines defect severities, the b
 
 | Severity | Meaning | Gate Impact | Concrete Examples |
 |---|---|---|---|
-| **P0 (Critical / Integrity Blocker)** | Statistical leakage, benchmark shortcut/bypass, custody/unseal flaw, silent wrong math, or non-deterministic/corrupted scoring | **Hard BLOCK** at every milestone; triggers `[VETO]` | Outer/inner holdout `(A_va, Y_va)` leakage; query-batch dependence (`> 0.0`); sealed-split secret leaked into implementor-visible docs; adjudicator passing a missing/faked baseline; DGP surface shortcut bypassing intended clinical signal; `audit_estimator_source` violation |
-| **P1 (Material Correctness / Reliability Defect)** | Edge-case failure in estimator, adjudicator, serialization, or crash-safe resume; incomplete anti-cheating registration; broken invariance probe | **BLOCK** at M1/M3/M4 (unless resolved or explicitly waived via a disclosed user-approved scoped exception) | Missing DGP private helper in `anti_cheating.py`; inactive early-return diagnostic failing strict `v3` `CausalPrediction.validate()`; `np.empty(` added to an active `oci/swarm_pipeline/` module; NaN/zero-range calibration slope guard missing; unverified completion-ledger truncation |
-| **P2 (Polish / Documentation / Non-Blocking Hardening)** | Minor doc mismatch, redundant code, defensive warning, or style inconsistency with zero correctness or custody impact | **Non-blocking** (log and clean up opportunistically or at M3 doc freeze) | Stale comment wording; optional cosmetic formatting; redundant defensive guard already covered upstream |
+| **P0 (Critical / Integrity Blocker)** | Statistical leakage, benchmark shortcut/bypass, custody/unseal flaw, silent wrong math, unpaired/invalid scoring, or unauthenticated execution | **Hard BLOCK** at every milestone (nonwaivable for scientific or custody defects); triggers `[VETO]` | Holdout `(A_va, Y_va)` leakage; query-batch dependence (`> 0.0`); sealed secret disclosed in implementor-visible docs; unpaired survivorship reversing error sign; missing adjudicator freeze pin; nonempty `ACTIVE_FRESH_SEALED_SUITES`; `audit_estimator_source` violation |
+| **P1 (Material Correctness / Reliability Defect)** | Edge-case failure in estimator, adjudicator, serialization, hygiene, or Spot shutdown; incomplete anti-cheating registration; broken invariance probe | **BLOCK** at M1/M3/M4 (M1 dev-only exception strictly limited to isolated sealed-runner infra per §3) | Missing DGP helper in `anti_cheating.py`; inactive early-return path failing strict `v3` validation; active `np.empty(` call; unverified VM stop or partial-start leak; incomplete promotion attestations; broken CLI contract |
+| **P2 (Polish / Non-Blocking Hardening)** | Minor doc mismatch, cosmetic formatting, or defensive diagnostics with zero correctness or custody impact | **Non-blocking** (log and clean up opportunistically or at M3 doc freeze) | `−0.0%` display formatting; raw traceback on malformed UTF-8 instead of structured JSON error; stale comment wording |
 
 ---
 
-## 2. Hard 2-Cycle External Astra Audit Escalation Protocol
+## 2. Hard 2-Cycle External Astra Stop-Rule & Escalation Protocol
 
-External Astra (`astra-bridge` invoking `codex exec` strictly read-only against the spotless detached `rN-freeze` worktree) provides independent adversarial verification at **M1 (Benchmark/Protocol Lock)**, **M2 (Mid-Dev)**, **M3 (Pre-Freeze)**, and **M4 (Post-Sealed Final)**.
+External Astra (`astra-bridge` invoking `codex exec` strictly read-only against spotless detached `rN-freeze`) provides independent verification at **M1**, **M2**, **M3**, and **M4**.
 
-To prevent unbounded audit churn (e.g., 8–12 consecutive micro-iterations on peripheral harness edge cases), enforce this **hard 2-cycle stop-rule** at every milestone:
+- **Definition of a cycle:** One independently commissioned external review of a specified evidence package producing a recorded outcome. Cycles are counted **per `(round, milestone)`** — ordinary remediation commits do **NOT** reset the cycle counter. Incomplete/interrupted attempts are logged and require explicit human approval before any retry that would exceed the 2-cycle automated allowance.
 
-1. **Cycle 1 — Initial External Audit:**
-   - Run `check_round_hygiene.py` and internal audits (`honesty` + `auditor`) first so obvious defects are eliminated BEFORE invoking Astra.
-   - Run External Astra Audit (`#Xa`) against spotless `rN-freeze`. Archive full output in `docs/swarm/round<N>/astra_audit_*.md`.
-   - If Cycle 1 returns **`0` open P0/P1** -> milestone passes external audit immediately.
-2. **Remediation & Cycle 2 — Targeted Re-Audit:**
-   - Fix all Cycle 1 P0/P1 defects cleanly in a single consolidated pass, commit, refresh spotless `rN-freeze`, re-verify internally (`honesty` + `auditor`), and invoke External Astra Re-Audit (`#Xb`).
-   - If Cycle 2 returns **`0` open P0/P1** -> milestone passes external audit.
-3. **Hard Escalation Gate (After Cycle 2):**
-   - If **any P0 or P1 defect remains open after Cycle 2**, **DO NOT automatically launch Cycle 3.**
-   - Pause automated re-audits and present the user a concise decision memo containing:
-     1. Exact remaining P0/P1 IDs, affected files, and whether each defect affects scientific validity / estimator code vs peripheral runner/custody infrastructure.
-     2. Concrete numbered options (typically: **Option A**: authorize one narrowly scoped Cycle 3 targeting ONLY the named defect; **Option B**: issue a disclosed scoped exception such as `R<N>_M1_DEV_LOCK` for `adv_rN_dev` while keeping sealed execution held; **Option C**: revert/defer the offending feature).
-   - Proceed ONLY according to the user's explicit choice, logging any user-granted exception transparently in `honesty_rN.md`.
+### External Review Decision Table
 
----
+| External Review State | Required Action |
+|---|---|
+| Cycle 1 complete, independent `PASS`, `0` open P0/P1 | Record external clearance |
+| Cycle 1 `BLOCK` | Consolidate remediation, repeat internal review (`honesty` + `auditor`), permit Cycle 2 |
+| Cycle 2 complete, independent `PASS`, `0` open P0/P1 | Record external clearance |
+| Cycle 2 `BLOCK` (with or without cleanly classified P0/P1 list) | **HALT dependent milestone progression AND automated external re-audits; escalate to human** |
+| Cycle 2 incomplete or inconclusive | **HOLD pending human adjudication** |
+| Unauthorized Cycle 3+ follow-up | Invalid — cannot supply milestone clearance |
+| Human-authorized additional review (Cycle 3+) | Record separately with explicit scope, human authorization ID, evidence identity, and verdict |
+| Unresolved scientific or custody P0 | **Maintain HOLD regardless of review count (nonwaivable)** |
 
-## 3. AST Anti-Cheating & Statistical Leakage Checklist
+### Mandatory 10-Item Human Escalation Packet (Required After Cycle 2 Non-Pass)
 
-Run all checks on the clean detached freeze worktree (`rN-freeze`) with `PYTHONDONTWRITEBYTECODE=1`:
+1. Round, milestone, current hold state, and external review count (`2 / 2` + any incomplete attempts).
+2. Exact reviewed commit SHA and `HEAD:oci` tree SHA-1.
+3. SHA-256 digests of both external reports and all internal dispositions.
+4. Remaining finding IDs and severities (highlighting any unclassified `BLOCK` items).
+5. Independent reproduction evidence and exact affected components.
+6. Scientific, custody, operational, and scheduling consequences.
+7. Whether prior milestone evidence remains valid or is invalidated.
+8. Concrete numbered options (e.g., targeted human-authorized Cycle 3 on named defect, eligible M1 dev-only exception per §3, feature deferment, or scope rollback).
+9. Recommended option and rationale.
+10. Explicit authorization requested and its expiration condition/timestamp.
 
-1. **Automated Hygiene Script (Python 3.13 Authoritative):**
-   ```bash
-   PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python \
-     .agents/skills/causal-round-iteration/scripts/check_round_hygiene.py \
-     --repo /data1/ken/pcori_dev/rN-freeze \
-     --freeze-worktree /data1/ken/pcori_dev/rN-freeze \
-     --require-py313
-   ```
-   > **Python 3.13 requirement:** `benchmarks/swarm_bench_v1/anti_cheating.py` pins `_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES` via Python 3.13 `ast.dump(..., include_attributes=False)` normalization (which omits empty list fields by default). Always run authoritative gate audits with Python 3.13 (`~/thisenv/bin/python` + `--require-py313`). Running under Python 3.12 produces 2 known version-artifact false positives on `unified_v3.py` (`fk.mu0_q` / `fk.mu1_q`), which `check_round_hygiene.py` flags as a warning unless `--require-py313` is set.
-2. **AST Perimeter & Registration Completeness:**
-   - `audit_estimator_source(["oci/swarm_pipeline"])`: **`passed=True`**, **`0` violations** across all files.
-   - 100% of top-level declarations, law-ID literals, private helpers, lexicons, templates, and new `OracleTruth.metadata` keys in `adversarial_healthcare_rN_dgps.py` are registered in `benchmarks/swarm_bench_v1/anti_cheating.py`.
-   - Zero `benchmarks` imports inside `oci/`. Zero `pickle` or `copyreg` imports inside `oci/swarm_pipeline/`.
-3. **Retired & Sealed Suite Custody:**
-   - `scripts/swarm/run_sealed_eval.py` lists ALL prior consumed sealed suites in `RETIRED_CONSUMED_SEALED_SUITES` with `ACTIVE_FRESH_SEALED_SUITES == frozenset()` and `ACTIVE_SUITE_SPECS == {}`.
-   - Zero references to any retired sealed suite name anywhere in `oci/`.
-   - Prior retired DGP generator files have `0`-byte diffs vs archival SHA-256s.
-   - Active `adv_rN_sealed` has `runs: 0` before M4, external one-shot claim directory absent, and `0` sealed secrets in implementor-visible docs (`protocol_rN.md`, `dgp_manifest_rN.md`, `theory_notes_rN.md`, `honesty_rN.md`).
-4. **Memory & Serialization Hygiene:**
-   - `0` `np.empty(` calls across all active/new `oci/swarm_pipeline/*.py` modules (leaving the 5 untouched legacy V1/V2 files `engine_nonlinear.py`, `engine_semiparam.py`, `featurizer.py`, `unified.py`, `unified_v2.py` untouched).
-   - Every active AND inactive/early-return diagnostic path passes full-argument `CausalPrediction.validate()` and strict `v3` digest round-trip (RFC-8259 JSON, `allow_nan=False`).
-   - All frozen `v2` golden SHA-256 vectors in `oci/swarm_pipeline/schema.py` remain bit-exact.
-   - Zero-pickle `.fit()` / `.predict()` / `.save()` / `.load()` parity preserved with zero raw `n_ctx` training rows serialized to disk.
-5. **Statistical & Invariance Integrity:**
-   - Exact `0.0` query-batch dependence (`pred(Q_single) == pred(Q_batch)[0]`) on CPU across all modalities and capture-state shifts.
-   - Exact fold honesty: all scalers, vocabularies, SVD/kernel bases, wide screens, IV screens, calibration maps, and wall detectors fit strictly on $D_{-k}$ (never touching $A_{D_k}, Y_{D_k}$ or query covariates).
-   - All strict public invariance probes (`8/8`) AND monotone Probe 6 (`d=200`, 5 seeds) PASS raw-stamped on CPU.
-   - `UnifiedCausalPipelineV35()` default preset remains strictly `V35_BASE`.
+> **Non-waivable boundary:** Human escalation may authorize a targeted additional review, scope cut, or eligible M1 dev-only exception, but **MUST NEVER** erase a consumed sealed execution, manufacture missing evidence, waive one-shot custody, or substitute for required independent clearance.
 
 ---
 
-## 4. Unanimous Sign-Off Ledger Format
+## 3. Scoped M1 Dev-Only Exception Contract
 
-Record every milestone transition in `docs/swarm/round<N>/honesty_rN.md` (and append summary entries to `docs/swarm/honesty_guard_log.md`) using this canonical structure:
+Permitted **ONLY** when **ALL 11 conditions** hold simultaneously:
+
+| Requirement | Mandatory Condition |
+|---|---|
+| Development generator & scientific design | `0` open P0/P1 |
+| Development adjudication & metric authority | `0` open P0/P1 |
+| Protocol, manifest, disjointness & honesty checks | `0` open P0/P1 |
+| Shared scientific dependencies (`oci/`, `anti_cheating.py`, `metrics.py`) | `0` open P0/P1 |
+| Remaining defect scope | Demonstrably isolated to deferred sealed-runner infrastructure (`run_rN_sealed_eval.py`) incapable of affecting dev evidence |
+| Independent internal concurrence | Required (`honesty` + `auditor` co-sign) |
+| Explicit human authorization | **Required** (recorded with timestamp & scope) |
+| Sealed execution hold (`[VETO/HOLD: R<N>_SEALED_UNSEAL]`) | Remains strictly active (`runs: 0`) |
+| M3 freeze eligibility | Held (`[HOLD: R<N>_SEALED_RUNNER_PRE_M3]`) until all named defects close to `0/0/0` in external review |
+| Disclosure | Mandatory in `honesty_rN.md` AND final report |
+| Expiry | Explicitly recorded (named defect list + pre-M3 deadline) |
+
+---
+
+## 4. Machine-Verifiable Authorization Record (`authorization_rN.json`) & Custody Continuity
+
+Before any authoritative M3/M4 execution (especially blind sealed evaluation), publish an immutable JSON authorization record outside the repo (e.g., `/data1/ken/pcori_dev/rN_authorization_m4.json`) and pass it to `launch_sweep.sh --auth-record`:
+
+```json
+{
+  "schema_version": "oci_round_auth_v1",
+  "round": 10,
+  "milestone": "M4_SEALED_EVAL",
+  "execution_head": "<40-hex commit pinned with runner commitments>",
+  "frozen_estimator_commit": "<40-hex commit where oci/ was finalized>",
+  "oci_tree_sha1": "<40-hex git rev-parse HEAD:oci>",
+  "locked_artifact_sha256s": {
+    "protocol": "<64-hex>",
+    "dgp_generator": "<64-hex>",
+    "anti_cheating": "<64-hex>",
+    "dev_runner": "<64-hex>",
+    "sealed_runner": "<64-hex>"
+  },
+  "verdicts": {
+    "honesty": {"status": "APPROVED", "tag": "[APPROVED: R10_SEALED_UNSEAL]", "open_p0": 0, "open_p1": 0, "report_sha256": "<64-hex>"},
+    "auditor": {"status": "APPROVED", "tag": "[APPROVED: R10_M3_INTERNAL_AUDIT]", "open_p0": 0, "open_p1": 0, "report_sha256": "<64-hex>"},
+    "astra_bridge": {"status": "PASS", "cycles_used": 2, "open_p0": 0, "open_p1": 0, "report_sha256": "<64-hex>"}
+  },
+  "prior_dev_disposition": {
+    "status": "COMPLETE_NO_FLAGS",
+    "summary_sha256": "<64-hex>",
+    "human_disposition": "APPROVED"
+  },
+  "claim_custody_authority": {
+    "durable_root": "/data1/ken/pcori_dev/.r10_sealed_one_shot_claims",
+    "execution_host": "oci-r9-spot-cpu",
+    "continuity_mode": "pull_and_verify_sha256_before_stop"
+  },
+  "coordinator_authorization": "[UNSEAL_AUTHORIZED]",
+  "authorized_utc": "2026-12-29T00:00:00Z",
+  "expires_utc": "2026-12-30T00:00:00Z"
+}
+```
+
+### Local ↔ Remote External Claim Custody Continuity
+`run_r10_sealed_eval.py` stores its one-shot claim and hash-chained completion ledger OUTSIDE both `--output-dir` and `REPO_ROOT` at `REPO_ROOT.parent / ".r10_sealed_one_shot_claims"` (`adv_r10_sealed.claim.json`, `adv_r10_sealed.completed_jobs.jsonl`, `adv_r10_sealed.ledger_head.json`).
+1. Designate `/data1/ken/pcori_dev/.rN_sealed_one_shot_claims` on persistent NFS as the **single durable authority**.
+2. Before remote launch, verify no existing completed claim exists locally or remotely.
+3. On completion (or preemption), `launch_sweep.sh` pulls BOTH `--pull-src` (`--output-dir`) AND `--pull-claim-src` (`../.rN_sealed_one_shot_claims`) and verifies a remote SHA-256 custody manifest across every file BEFORE stopping compute.
+4. Archive the recovered claim directory alongside the verified sealed evidence so offline `--verify-only` independently anchors both the claim receipt and external ledger!
+
+---
+
+## 5. Dual Freeze Pins, Authoritative Offline Verification & Promotion Package
+
+### 5.1 Dual Runner Freeze Pins (Mandatory at M3)
+- **Frozen Estimator Commit (`FROZEN_EST_SHA`):** Commit where `oci/` is finalized.
+- **Execution Commit (`EXEC_HEAD`):** Subsequent commit pinning `FROZEN_EST_SHA` in **BOTH**:
+  - `scripts/swarm/run_rN_dev_sweep.py::FROZEN_CANDIDATE_FREEZE_COMMIT`
+  - `scripts/swarm/run_rN_sealed_eval.py::FROZEN_ESTIMATOR_BASELINE_COMMIT`
+  while verifying `EXEC_HEAD:oci == FROZEN_EST_SHA:oci` (`0`-byte `oci/` diff).
+- Verify both pins and dual-baseline identity preflight via `check_round_hygiene.py --freeze-mode --check-runner-pins` before M3 sign-off.
+
+### 5.2 Authoritative Offline Verification Acceptance Checks (M4)
+A `0` exit code from `--verify-only` alone is **INSUFFICIENT** (structural-only or unanchored runs can also exit `0` with `authoritative_sealed_verified=False`). Require ALL of:
+1. Independent pre-preserved hashes supplied via `--expected-git-head`, `--expected-commitments-sha256`, `--expected-claim-sha256`, and `--expected-gate6-sha256`.
+2. Verification report JSON confirms:
+   - `authoritative_sealed_verified == True`
+   - `authoritative_missing_requirements == []`
+   - `structural_integrity_verified == True` and `verification_failed == False`
+   - `canonical_production_roster_verified == True` and `dual_baseline_verified == True`
+   - `oracle_rescore_verified == True` and `full_scorecard_verified == True`
+   - `one_shot_claim_verified == True` and `claim_independently_anchored == True`
+3. Any non-empty `authoritative_missing_requirements` is an automatic **HOLD**. Permanently retire `adv_rN_sealed` into `RETIRED_CONSUMED_SEALED_SUITES` independently of the promotion decision.
+
+### 5.3 Complete Promotion Evidence Package
+`run_r10_dev_sweep.py::score_records()` sets `promotion_eligible == True` ONLY when:
+- `all_gates_1_to_5_passed == True`
+- Authenticated Gate 6 report binds BOTH candidate `estimator_config_sha256` AND `oci_tree_sha1` AND satisfies `passed`, `roster_verified`, `evidence_verified`, and `promotion_evidence_complete` — which requires all **3 companion attestations** (`static_source_audit_passed`, `legacy_regression_passed`, `golden_v2_digests_passed`, generated from the same frozen commit and verified via Python 3.13 AST audit + pytest including the frozen `v2` golden SHA-256 test at `tests/test_r9_track_b_feasibility_bounds_support.py:2682-2685,3175-3184`).
+- Promotion of `UnifiedCausalPipelineV35()` default further requires `authoritative_sealed_verified == True`, permanent retirement committed, unanimous Final Audit #4 (`0` open P0/P1), and explicit user promotion approval.
+
+---
+
+## 6. AST Anti-Cheating, Legacy Hash-Pins & Pre-Registered Prior-Dev Thresholds
+
+### 6.1 Authoritative Freeze Hygiene Command (Python 3.13)
+```bash
+PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python \
+  .agents/skills/causal-round-iteration/scripts/check_round_hygiene.py \
+  --repo /data1/ken/pcori_dev/rN-freeze \
+  --freeze-worktree /data1/ken/pcori_dev/rN-freeze \
+  --freeze-mode \
+  --expected-commit <EXEC_HEAD> \
+  --expected-oci-tree <OCI_TREE_SHA1> \
+  --check-runner-pins \
+  --expected-frozen-estimator-commit <FROZEN_EST_SHA> \
+  --json-out /data1/ken/pcori_dev/rN_hygiene_m3.json
+```
+- **Python 3.13 requirement:** `anti_cheating.py` pins `_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES` via Python 3.13 `ast.dump(..., include_attributes=False)`. `--freeze-mode` enforces Python 3.13+, detached HEAD, exact repo/worktree identity match, `0` dirty bytes pre- AND post-run (writing `--json-out` strictly outside protected worktrees), empty `ACTIVE_FRESH_SEALED_SUITES` & `ACTIVE_SUITE_SPECS`, append-only `RETIRED_CONSUMED_SEALED_SUITES`, exact `V35_BASE` config SHA-256 (`3cd5d3d6...`), AST `0` `np.empty(` across active `oci/swarm_pipeline/`, and exact archival SHA-256 verification of the 5 untouched legacy V1/V2 modules (`engine_nonlinear.py`, `engine_semiparam.py`, `featurizer.py`, `unified.py`, `unified_v2.py`) whose 4 narrow `benchmarks.swarm_bench_v1.schema` factual-schema imports are grandfathered ONLY while bit-exact unchanged.
+- **API status accuracy:** Currently `UnifiedCausalPipelineV35` exposes `fit_predict()` and `round9_unified()`; `round10_unified()` and zero-pickle `.fit()` / `.predict()` / `.save()` / `.load()` persistence are prospective deliverables that must pass parity, strict validation, zero on-disk training rows, and unchanged frozen `v2` golden tests (`tests/test_r9_track_b_feasibility_bounds_support.py`) before claiming production readiness.
+
+### 6.2 Pre-Registered Prior-Dev Regression Review Thresholds (Shared Contract)
+Implemented identically in `run_prior_dev_regression.py` (`BOUNDARY_EPS = 1e-12`, strict `>` inequality on paired common-support `(suite, law, draw)` intersections):
+
+| Metric | Eligibility Stratum | Target / Direction | Regression Review Trigger (`threshold = 0.05`) |
+|---|---|---|---|
+| **Scaled ATE MAE** | `ate_feasible == True`, paired released | ↓ lower is better | Relative increase `(C - B) / B > 0.05 + 1e-12` (if `B == 0`: absolute `C > 1e-4`, relative labeled `undefined`) |
+| **Scaled PEHE** | `ate_feasible == True` & `is_null_cate == False`, paired released | ↓ lower is better | Relative increase `(C - B) / B > 0.05 + 1e-12` (zero-ref rule as above) |
+| **Scaled Arm RMSE** | `ate_feasible == True`, paired released | ↓ lower is better | Relative increase `(C - B) / B > 0.05 + 1e-12` |
+| **Scaled Arm ECE** | `ate_feasible == True`, paired released | ↓ lower is better | Relative increase `(C - B) / B > 0.05 + 1e-12` |
+| **Binary Excess Brier** | `ate_feasible == True` & `outcome_type == "binary"`, paired released | ↓ lower is better | Relative increase `(C - B) / B > 0.05 + 1e-12` |
+| **95% CI Coverage** | `ate_feasible == True`, paired released | ↑ closer to 0.95 | Absolute drop `(B - C) > 0.05 + 1e-12` (reported in `pp`) |
+| **CATE Calibration Slope Error** | `ate_feasible == True` & `is_null_cate == False`, paired non-collapsed | Mean `\|slope - 1.0\|` ↓ (0.0 ideal) | Absolute worsening `(C_dev - B_dev) > 0.05 + 1e-12` (reported in slope-error units) |
+| **Supported-Case Specificity** | `ate_feasible == True`, all expected draws | ↑ (1.0 ideal) | Absolute drop `(B - C) > 0.05 + 1e-12` (reported in `pp`) |
+| **Trap / Wall Recall** | `ate_feasible == False`, all expected draws | ↑ (1.0 ideal) | Absolute drop `(B - C) > 0.05 + 1e-12` (reported in `pp`) |
+
+---
+
+## 7. Generalized Unanimous Sign-Off Ledger Format
 
 ```markdown
 ### Gate <G> Sign-Off Record — <Milestone Name>
 
-- **Frozen Commit SHA:** `<40-hex>` (`git_dirty=False`, `rN-freeze` spotless pre- & post-audit)
-- **Worktree Content SHA-256:** `<64-hex>`
+- **Frozen Estimator Commit (`oci/`):** `<40-hex>` (`oci_tree_sha1 = <40-hex>`)
+- **Execution Commit (`HEAD`):** `<40-hex>` (`git_dirty=False`, detached `rN-freeze` spotless pre- & post-audit)
+- **Authorization Record:** `<path/to/authorization_rN.json>` (`sha256 = <64-hex>`)
 - **Active Sealed Runs:** `adv_rN_sealed_runs: 0` (or `0 -> 1` at M4)
-- **Prior-Dev Backward Regression (M3+):** `<path/to/summary.json>` (`<K>` suites, `<F>` flags >5%, human review status: `<APPROVED / N/A>`)
-- **Astra Cycle Count:** `<1 or 2> / 2` (Escalation triggered: `No` / `Yes -> User Option <X>`)
+- **Prior-Dev Diagnostic (M3+):** `<status>` (`<path/to/summary.json>`, `sha256 = <64-hex>`, human disposition: `<APPROVED / N/A>`)
+- **External Audit Cycles Used:** `<k>` (Automated cap: `2`; Human-authorized extra cycles: `0` or `<list with auth IDs>`)
 
 | Sign-Off Authority | Verdict Tag | Open P0 / P1 / P2 | Evidence File & SHA-256 |
 |---|---|---:|---|
-| `honesty` | `[APPROVED: ...]` or `[VETO/HOLD: ...]` | `0 / 0 / 0` | `honesty_rN.md` (`<sha256>`) |
-| `auditor` | `[APPROVED: ...]` or `[HOLD: ...]` | `0 / 0 / 0` | `internal_audit_0X_*.md` (`<sha256>`) |
-| `astra-bridge` (External) | `PASS` or `BLOCK` | `0 / 0 / 0` | `astra_audit_0X_*.md` (`<sha256>`) |
-| `coordinator` (M3/M4) | `[UNSEAL_AUTHORIZED]` / `[ROUND_CLOSED]` | — | Ledger entry `#<N>` |
+| `honesty` | `[APPROVED: ...]` / `[VETO/HOLD: ...]` | `0 / 0 / 0` | `honesty_rN.md` (`<sha256>`) |
+| `auditor` | `[APPROVED: ...]` / `[HOLD: ...]` | `0 / 0 / 0` | `internal_audit_0X_*.md` (`<sha256>`) |
+| `astra-bridge` (Cycle `<k>`) | `PASS` / `BLOCK` | `0 / 0 / 0` | `astra_audit_0X_*.md` (`<sha256>`) |
+| `coordinator` / User (M3/M4/Waiver) | `[UNSEAL_AUTHORIZED]` / `[EXPLICIT_USER_AUTH]` | — | `authorization_rN.json` / Entry `#<N>` |
 ```
-
-Standard governance tags:
-- Standing holds: `[VETO/HOLD: R<N>_DEV_UNLOCK]`, `[VETO/HOLD: R<N>_SEALED_UNSEAL]`, `[HOLD: R<N>_SEALED_RUNNER_PRE_M3]`
-- Unlock / approval tags: `[APPROVED: R<N>_M1_DEV_LOCK]`, `[APPROVED: R<N>_DEV_UNLOCK]`, `[APPROVED: R<N>_M1_LOCK]`, `[APPROVED: R<N>_SEALED_UNSEAL]`, `[UNSEAL_AUTHORIZED]`, `[APPROVED: R<N>_M4_FINAL]`
