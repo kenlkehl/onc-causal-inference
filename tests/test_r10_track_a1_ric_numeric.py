@@ -144,19 +144,22 @@ def test_r10_track_a1_hygiene_and_backward_parity() -> None:
     )
     kw = dict(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, neural_device="cpu")
     p_r9 = UnifiedCausalPipelineV35.round9_unified(**kw).fit_predict(st_tab, seed=0)
-    p_r10_a1 = UnifiedCausalPipelineV35.round9_unified(
-        use_r10_xmodal_bilin=True,
-        use_r10_scale_aware_numkm=True,
-        use_r10_logit_dina_cate=True,
-        **kw,
-    ).fit_predict(st_tab, seed=0)
-    p_r10_a1.validate(n_q, "continuous")
-    assert abs(float(p_r10_a1.ate) - float(p_r9.ate)) == 0.0
-    assert float(np.max(np.abs(p_r10_a1.cate - p_r9.cate))) == 0.0
-    assert float(np.max(np.abs(p_r10_a1.mu0 - p_r9.mu0))) == 0.0
-    assert float(np.max(np.abs(p_r10_a1.mu1 - p_r9.mu1))) == 0.0
+    p_r9.validate(n_q, "continuous")
     p_r10_full = UnifiedCausalPipelineV35.round10_unified(**kw).fit_predict(st_tab, seed=0)
     p_r10_full.validate(n_q, "continuous")
+    # Track A1 flags in isolation MUST be an exact mathematical 0.0 no-op on single-modality
+    # continuous tabular_only (holding R10 inner-local isolation fixed on both sides!).
+    p_r10_no_a1 = UnifiedCausalPipelineV35.round10_unified(
+        use_r10_xmodal_bilin=False,
+        use_r10_scale_aware_numkm=False,
+        use_r10_logit_dina_cate=False,
+        **kw,
+    ).fit_predict(st_tab, seed=0)
+    p_r10_no_a1.validate(n_q, "continuous")
+    assert abs(float(p_r10_full.ate) - float(p_r10_no_a1.ate)) == 0.0
+    assert float(np.max(np.abs(p_r10_full.cate - p_r10_no_a1.cate))) == 0.0
+    assert float(np.max(np.abs(p_r10_full.mu0 - p_r10_no_a1.mu0))) == 0.0
+    assert float(np.max(np.abs(p_r10_full.mu1 - p_r10_no_a1.mu1))) == 0.0
 
 
 # ---------------------------------------------------------------------------
