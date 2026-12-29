@@ -116,9 +116,19 @@ def _fit_ridge_logistic(
     s_y = 2.0 * y_bin - 1.0
     n_tr, d_cov = X_tr.shape
 
-    def _fit_one(X_f: np.ndarray, s_f: np.ndarray, reg_v: float, b_init: np.ndarray | None = None) -> np.ndarray:
+    def _fit_one(
+        X_f: np.ndarray,
+        s_f: np.ndarray,
+        reg_v: float,
+        b_init: np.ndarray | None = None,
+        p_init: float | None = None,
+    ) -> np.ndarray:
         n_ff = float(len(s_f))
-        p_f = float(np.clip(0.5 * (float(np.mean(s_f)) + 1.0), 1e-4, 1.0 - 1e-4))
+        p_f = (
+            float(p_init)
+            if p_init is not None
+            else float(np.clip(0.5 * (float(np.mean(s_f)) + 1.0), 1e-4, 1.0 - 1e-4))
+        )
         b0 = np.zeros(d_cov + 1, dtype=np.float64) if b_init is None else b_init.copy()
         if b_init is None:
             b0[0] = math.log(p_f / (1.0 - p_f))
@@ -166,7 +176,7 @@ def _fit_ridge_logistic(
                 best_reg = reg_c
         reg_use = best_reg
 
-    b_hat = _fit_one(X_tr, s_y, reg_use)
+    b_hat = _fit_one(X_tr, s_y, reg_use, p_init=p_bar)
     return np.clip(expit(np.clip(X_va @ b_hat[1:] + b_hat[0], -25.0, 25.0)), 1e-4, 1.0 - 1e-4)
 
 
@@ -367,7 +377,7 @@ def _fit_ridge_cox_cloglog_hazards(
     ev_raw_for_ties: np.ndarray | None = None,
     Z_eval: np.ndarray | None = None,
     l2: float = 6.0,
-    cv_l2: bool = True,
+    cv_l2: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit exact-jump-time Kalbfleisch-Prentice discrete-tie cloglog hazards (P0-03).
 
@@ -740,6 +750,7 @@ def _fit_predict_rmst_fold_dr(
     *,
     max_bins: int = 16,
     eta_g: float = 0.03,
+    cv_l2: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact-jump-time Robins-Rotnitzky RMST DR estimator on [0, 1] strictly from arm training rows."""
     _ = max_bins
@@ -749,7 +760,7 @@ def _fit_predict_rmst_fold_dr(
     if t_tr.size < 2 or n_va == 0:
         return np.zeros(n_va, dtype=np.float64), np.zeros(n_va, dtype=np.float64)
     tau, _, h_va, _ = _fit_ridge_cox_cloglog_hazards(
-        Zt_arm, t_tr, (ev_tr == 1) & (t_tr < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0
+        Zt_arm, t_tr, (ev_tr == 1) & (t_tr < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0, cv_l2=cv_l2
     )
     c_times, _, lc_va, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
@@ -759,6 +770,7 @@ def _fit_predict_rmst_fold_dr(
         ev_raw_for_ties=ev_tr,
         Z_eval=Zv_all,
         l2=6.0,
+        cv_l2=cv_l2,
     )
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
     ev_va_c = np.where(t_va_c >= 1.0, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
@@ -810,6 +822,7 @@ def _fit_predict_rmst_cond_horizon_dr(
     g_thr: float = 0.05,
     max_bins: int = 16,
     eta_g: float = 0.03,
+    cv_l2: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact-jump-time conditional-horizon DR RMST(t_max(X)) & S^+(t_max(X)) on [0, 1] (P0-03).
 
@@ -842,6 +855,7 @@ def _fit_predict_rmst_cond_horizon_dr(
         is_censoring=False,
         Z_eval=Zv_all,
         l2=6.0,
+        cv_l2=cv_l2,
     )
     c_times, lc_marg, lc_both, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
@@ -851,6 +865,7 @@ def _fit_predict_rmst_cond_horizon_dr(
         ev_raw_for_ties=ev_tr_c,
         Z_eval=Z_eval_both,
         l2=6.0,
+        cv_l2=cv_l2,
     )
     lc_va = lc_both[:n_va]
     lc_tr = lc_both[n_va:]
@@ -918,6 +933,7 @@ def _fit_predict_rmst_landmark_dr(
     t_max: float,
     max_bins: int = 16,
     eta_g: float = 0.03,
+    cv_l2: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact-jump-time cross-fitted DR RMST(t_max) and landmark survival S^+(t_max) on [0, t_max]."""
     _ = max_bins
@@ -930,7 +946,7 @@ def _fit_predict_rmst_landmark_dr(
     t_tr_c = np.clip(np.asarray(t_arm, dtype=np.float64), 0.0, 1.0)
     ev_tr_c = np.where(t_tr_c >= 1.0, np.int8(0), np.asarray(ev_arm, dtype=np.int8)).astype(np.int8)
     tau, _, h_va, _ = _fit_ridge_cox_cloglog_hazards(
-        Zt_arm, t_tr_c, (ev_tr_c == 1) & (t_tr_c < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0
+        Zt_arm, t_tr_c, (ev_tr_c == 1) & (t_tr_c < 1.0), is_censoring=False, Z_eval=Zv_all, l2=6.0, cv_l2=cv_l2
     )
     c_times, _, lc_va, _ = _fit_ridge_cox_cloglog_hazards(
         Zt_arm,
@@ -940,6 +956,7 @@ def _fit_predict_rmst_landmark_dr(
         ev_raw_for_ties=ev_tr_c,
         Z_eval=Zv_all,
         l2=6.0,
+        cv_l2=cv_l2,
     )
     t_va_c = np.clip(np.asarray(t_va_all, dtype=np.float64), 0.0, 1.0)
     ev_va_c = np.where(t_va_c >= 1.0, np.int8(0), np.asarray(ev_va_all, dtype=np.int8)).astype(np.int8)
@@ -1309,6 +1326,7 @@ def _fold_local_arm_scores(
         int,
         tuple[np.ndarray, np.ndarray, Mapping[str, slice] | Sequence[tuple[str, int, int]] | None],
     ] | None = None,
+    cv_l2: bool = False,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -1447,12 +1465,12 @@ def _fold_local_arm_scores(
                 if s_local_ok:
                     used_s_any = True
                     if s_va_idx.size > 0:
-                        e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0, cv_l2=True), eta_b, 1.0 - eta_b)
+                        e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0, cv_l2=cv_l2), eta_b, 1.0 - eta_b)
                         Zt_arm = Zt_s[is_arm_s]
                         a_s_va = a_int[s_va_idx]
                         ind_va = (a_s_va == arm_val).astype(np.float64)
                         if outcome_type == "binary":
-                            mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0, cv_l2=True)
+                            mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0, cv_l2=cv_l2)
                             y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
                         elif outcome_type == "rmst":
                             assert t_norm_ctx is not None and ev_ctx is not None
@@ -1465,6 +1483,7 @@ def _fold_local_arm_scores(
                                 ev_ctx[s_va_idx],
                                 a_s_va == arm_val,
                                 eta_g=0.03,
+                                cv_l2=cv_l2,
                             )
                             mu_va = np.clip(mu_va, 0.0, 1.0)
                         else:
@@ -1599,6 +1618,7 @@ def _fold_local_arm_scores(
                         t_str_va_cap=t_str_va_cap,
                         g_thr=0.05,
                         eta_g=0.03,
+                        cv_l2=cv_l2,
                     )
                     m_min_t_max_tr = float(np.min(t_max_tr) * h_sc) if t_max_tr.size > 0 else 0.0
                     fold_tr_metrics[ki]["min_t_max_tr"] = m_min_t_max_tr
@@ -1610,7 +1630,7 @@ def _fold_local_arm_scores(
                             used_s_any = True
                         ua_ok = True
                     else:
-                        e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0, cv_l2=True), eta_b, 1.0 - eta_b)
+                        e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0, cv_l2=cv_l2), eta_b, 1.0 - eta_b)
                         ind_u_va = in_a_va.astype(np.float64)
                         w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
                         if all_full_tr:
@@ -1623,6 +1643,7 @@ def _fold_local_arm_scores(
                                 ev_ctx[u_va_idx],
                                 in_a_va,
                                 eta_g=0.03,
+                                cv_l2=cv_l2,
                             )
                             mu_full_va = np.clip(mu_full_va, 0.0, 1.0)
                             xi_full_va = mu_full_va + w_inv * (y_full_va - mu_full_va)
@@ -1722,6 +1743,7 @@ def compute_stratified_identification_bounds(
         tuple[np.ndarray, np.ndarray, Mapping[str, slice] | Sequence[tuple[str, int, int]] | None],
     ] | None = None,
     require_explicit_fold_partitions: bool = False,
+    use_cv_l2: bool = False,
 ) -> dict[str, Any]:
     """Compute fold-local covariate-stratified identification bounds + valid population CIs.
 
@@ -1812,12 +1834,12 @@ def compute_stratified_identification_bounds(
             xi0_lo, _, _, _, sm0, ok0, _, _, _, _, _, _, _, _ = _fold_local_arm_scores(
                 0, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
-                block_slices=block_slices,
+                block_slices=block_slices, cv_l2=bool(use_cv_l2),
             )
             xi1_lo, _, _, _, sm1, ok1, _, _, _, _, _, _, _, _ = _fold_local_arm_scores(
                 1, folds_use, fp_ov, a_int, y_raw, z_dummy, None, None, X_ctx,
                 outcome_type="continuous", is_global_fail=False, positivity_failed=True,
-                block_slices=block_slices,
+                block_slices=block_slices, cv_l2=bool(use_cv_l2),
             )
             if ok0 and ok1 and sm0 > 0.0 and sm1 > 0.0:
                 diff_ov = xi1_lo[s_both] - xi0_lo[s_both]
@@ -1963,13 +1985,13 @@ def compute_stratified_identification_bounds(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm0, h_scale=h_scale,
-            block_slices=block_slices, fold_x_blocks=fold_x_blocks,
+            block_slices=block_slices, fold_x_blocks=fold_x_blocks, cv_l2=bool(use_cv_l2),
         )
         a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1, tw1, tm1, hc1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm1, h_scale=h_scale,
-            block_slices=block_slices, fold_x_blocks=fold_x_blocks,
+            block_slices=block_slices, fold_x_blocks=fold_x_blocks, cv_l2=bool(use_cv_l2),
         )
         arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
         arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}

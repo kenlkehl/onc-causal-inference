@@ -36,11 +36,14 @@ from oci.swarm_pipeline.neural_numeric import (
     parse_patient_numeric_mentions,
 )
 from oci.swarm_pipeline.persistence import (
+    _canonical_json_sha256,
     _dec_predictor,
     _enc_predictor,
     _ArrayStoreWriter,
     _LGBStoreWriter,
+    compute_saved_state_digest,
     compute_single_file_tokenizer_sha256,
+    load_fitted_state,
     verify_and_resolve_encoder_dir,
 )
 from oci.swarm_pipeline.schema import (
@@ -755,16 +758,25 @@ def test_privacy_zero_n_ctx_arrays_and_security_tamper_rejection(tmp_path: Path)
     with pytest.raises(ValueError, match="format_version"):
         UnifiedCausalPipelineV35.load(bad_ver_zip)
 
-    # 5. Disallowed estimator_class -> rejected
+    def _write_mutated_zip(target_zp: Path, mut_m: dict, *, rehash_state: bool = True, npz_b: bytes = npz_raw, lgb_b: bytes = lgb_raw.encode("utf-8")) -> Path:
+        m_copy = json.loads(json.dumps(mut_m))
+        if rehash_state and isinstance(m_copy.get("state"), dict):
+            m_copy["state_sha256"] = _canonical_json_sha256(m_copy["state"])
+        m_copy["arrays_sha256"] = hashlib.sha256(npz_b).hexdigest() if npz_b is not npz_raw else m_copy["arrays_sha256"]
+        m_copy["lgb_models_sha256"] = hashlib.sha256(lgb_b).hexdigest() if lgb_b != lgb_raw.encode("utf-8") else m_copy["lgb_models_sha256"]
+        with zipfile.ZipFile(target_zp, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(m_copy).encode("utf-8"))
+            zf.writestr("arrays.npz", npz_b)
+            zf.writestr("lgb_models.json", lgb_b)
+        return target_zp
+
+    # 5. Disallowed estimator_class -> rejected (both without & with updated state_sha256!)
     bad_cls_m = json.loads(manifest_raw)
     bad_cls_m["state"]["estimator_class"] = "os.system"
-    bad_cls_zip = tmp_path / "bad_cls.zip"
-    with zipfile.ZipFile(bad_cls_zip, "w") as zf:
-        zf.writestr("manifest.json", json.dumps(bad_cls_m).encode("utf-8"))
-        zf.writestr("arrays.npz", npz_raw)
-        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
+    with pytest.raises(ValueError, match="state_sha256 mismatch"):
+        UnifiedCausalPipelineV35.load(_write_mutated_zip(tmp_path / "bad_cls_unhashed.zip", bad_cls_m, rehash_state=False))
     with pytest.raises(ValueError, match="estimator_class"):
-        UnifiedCausalPipelineV35.load(bad_cls_zip)
+        UnifiedCausalPipelineV35.load(_write_mutated_zip(tmp_path / "bad_cls.zip", bad_cls_m, rehash_state=True))
 
     # 6. ZipSlip member -> rejected
     slip_zip = tmp_path / "zipslip.zip"
@@ -835,24 +847,14 @@ def test_privacy_zero_n_ctx_arrays_and_security_tamper_rejection(tmp_path: Path)
     # 10. Un-allowlisted estimator_config kwarg -> rejected fail-closed!
     bad_cfg_m = json.loads(manifest_raw)
     bad_cfg_m["state"]["estimator_config"]["note_embedder"] = "evil_injected"
-    bad_cfg_zip = tmp_path / "bad_cfg_kwarg.zip"
-    with zipfile.ZipFile(bad_cfg_zip, "w") as zf:
-        zf.writestr("manifest.json", json.dumps(bad_cfg_m).encode("utf-8"))
-        zf.writestr("arrays.npz", npz_raw)
-        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
     with pytest.raises(ValueError, match="Disallowed estimator_config keys"):
-        UnifiedCausalPipelineV35.load(bad_cfg_zip)
+        UnifiedCausalPipelineV35.load(_write_mutated_zip(tmp_path / "bad_cfg_kwarg.zip", bad_cfg_m))
 
     # 11. Unsupported experimental flag enabled in saved manifest -> rejected fail-closed!
     bad_exp_m = json.loads(manifest_raw)
     bad_exp_m["state"]["estimator_config"]["use_neural_mil"] = True
-    bad_exp_zip = tmp_path / "bad_exp_flag.zip"
-    with zipfile.ZipFile(bad_exp_zip, "w") as zf:
-        zf.writestr("manifest.json", json.dumps(bad_exp_m).encode("utf-8"))
-        zf.writestr("arrays.npz", npz_raw)
-        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
     with pytest.raises(ValueError, match="unsupported experimental flag"):
-        UnifiedCausalPipelineV35.load(bad_exp_zip)
+        UnifiedCausalPipelineV35.load(_write_mutated_zip(tmp_path / "bad_exp_flag.zip", bad_exp_m))
 
     # 12. Duplicate JSON key in manifest.json -> rejected fail-closed!
     dup_key_raw = manifest_raw.replace('"format_version":', '"format_version": "dup", "format_version":', 1)
@@ -868,13 +870,200 @@ def test_privacy_zero_n_ctx_arrays_and_security_tamper_rejection(tmp_path: Path)
     null_ate_m = json.loads(manifest_raw)
     assert null_ate_m["state"]["abstained"] is False
     null_ate_m["state"]["ate"] = None
-    null_ate_zip = tmp_path / "null_ate.zip"
-    with zipfile.ZipFile(null_ate_zip, "w") as zf:
-        zf.writestr("manifest.json", json.dumps(null_ate_m).encode("utf-8"))
-        zf.writestr("arrays.npz", npz_raw)
-        zf.writestr("lgb_models.json", lgb_raw.encode("utf-8"))
     with pytest.raises(ValueError, match="Non-abstained saved model requires finite numeric 'ate'"):
-        UnifiedCausalPipelineV35.load(null_ate_zip)
+        UnifiedCausalPipelineV35.load(_write_mutated_zip(tmp_path / "null_ate.zip", null_ate_m))
+
+
+def test_aud10_m3_p1_02_strict_state_schema_coupled_inference_npz_and_archive_digest(tmp_path: Path) -> None:
+    """AUD10-M3-P1-02: Strict saved-state schema, coupled SE/CI consistency, internal NPZ checks, & archive digest."""
+    st_bin, _, _ = _make_tabular_studies(seed=88, n=160, nq=10, d=6)
+    est = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    )
+    est.fit(st_bin, seed=19)
+    zp = tmp_path / "model_p1_02.zip"
+    dp = tmp_path / "model_p1_02_dir"
+    est.save(zp)
+    est.save(dp, as_directory=True)
+
+    # 1. Independently retained archive digest: identical across .zip & directory modes, enforces tamper auth!
+    dig_zip = compute_saved_state_digest(zp)
+    dig_dir = compute_saved_state_digest(dp)
+    assert len(dig_zip) == 64 and dig_zip == dig_dir
+    st_ok = load_fitted_state(zp, expected_digest=dig_zip)
+    assert st_ok.study_id == st_bin.study_id
+    with pytest.raises(ValueError, match="expected_digest"):
+        load_fitted_state(zp, expected_digest="not-a-valid-sha256")
+
+    with zipfile.ZipFile(zp, "r") as zf:
+        manifest_raw = zf.read("manifest.json").decode("utf-8")
+        npz_raw = zf.read("arrays.npz")
+        lgb_raw = zf.read("lgb_models.json")
+    manifest = json.loads(manifest_raw)
+
+    def _pack(m_obj: dict, *, npz_b: bytes = npz_raw, lgb_b: bytes = lgb_raw, rehash: bool = True, name: str) -> Path:
+        mc = json.loads(json.dumps(m_obj))
+        mc["arrays_sha256"] = hashlib.sha256(npz_b).hexdigest()
+        mc["lgb_models_sha256"] = hashlib.sha256(lgb_b).hexdigest()
+        if rehash and isinstance(mc.get("state"), dict):
+            mc["state_sha256"] = _canonical_json_sha256(mc["state"])
+        out_p = tmp_path / name
+        with zipfile.ZipFile(out_p, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(mc).encode("utf-8"))
+            zf.writestr("arrays.npz", npz_b)
+            zf.writestr("lgb_models.json", lgb_b)
+        return out_p
+
+    # Schema-valid edit with updated state_sha256 still rejected when expected_digest is pinned!
+    m_sid = json.loads(manifest_raw)
+    m_sid["state"]["study_id"] = "tampered_study_id"
+    zp_sid = _pack(m_sid, name="tamper_sid.zip")
+    with pytest.raises(ValueError, match="archive digest mismatch"):
+        load_fitted_state(zp_sid, expected_digest=dig_zip)
+
+    # 2. Astra §3.9 Attack A: tampered ate_se = 0.0 (unchanged CI) -> REJECTED!
+    m_se0 = json.loads(manifest_raw)
+    m_se0["state"]["ate_se"] = 0.0
+    with pytest.raises(ValueError, match="ate_se"):
+        UnifiedCausalPipelineV35.load(_pack(m_se0, name="tamper_se0.zip"))
+
+    # 3. Astra §3.9 Attack B: tampered collapsed CI = [ate, ate] (unchanged ate_se) -> REJECTED!
+    m_ci0 = json.loads(manifest_raw)
+    m_ci0["state"]["ate_ci_low"] = m_ci0["state"]["ate"]
+    m_ci0["state"]["ate_ci_high"] = m_ci0["state"]["ate"]
+    with pytest.raises(ValueError, match="ATE CI"):
+        UnifiedCausalPipelineV35.load(_pack(m_ci0, name="tamper_ci0.zip"))
+
+    # 4. Coordinated Attack C: BOTH ate_se = 0.0 AND CI = [ate, ate] -> STILL REJECTED!
+    m_both = json.loads(manifest_raw)
+    m_both["state"]["ate_se"] = 0.0
+    m_both["state"]["ate_ci_low"] = m_both["state"]["ate"]
+    m_both["state"]["ate_ci_high"] = m_both["state"]["ate"]
+    with pytest.raises(ValueError, match="ate_se"):
+        UnifiedCausalPipelineV35.load(_pack(m_both, name="tamper_both.zip"))
+
+    # 5. Coordinated Attack D: inflated ate_se with matching CI -> REJECTED against SE component upper bound!
+    m_inf_se = json.loads(manifest_raw)
+    se_big = float(m_inf_se["state"]["ate_se"]) * 3.0
+    tc_v = float(m_inf_se["state"]["base_extra_template"]["t_crit"])
+    ate_v = float(m_inf_se["state"]["ate"])
+    m_inf_se["state"]["ate_se"] = se_big
+    m_inf_se["state"]["ate_ci_low"] = ate_v - tc_v * se_big
+    m_inf_se["state"]["ate_ci_high"] = ate_v + tc_v * se_big
+    with pytest.raises(ValueError, match="exceeds recorded SE component upper bound"):
+        UnifiedCausalPipelineV35.load(_pack(m_inf_se, name="tamper_se_inflate.zip"))
+
+    # 6. Tampered ATE inconsistent with (psi1 - psi0) * out_scale -> REJECTED!
+    m_ate = json.loads(manifest_raw)
+    m_ate["state"]["ate"] = float(m_ate["state"]["ate"]) + 0.05
+    with pytest.raises(ValueError, match="inconsistent with \\(psi1 - psi0\\)"):
+        UnifiedCausalPipelineV35.load(_pack(m_ate, name="tamper_ate.zip"))
+
+    # 7. Tampered t_crit inconsistent with nu_eff -> REJECTED!
+    m_tc = json.loads(manifest_raw)
+    m_tc["state"]["base_extra_template"]["t_crit"] = 1.0
+    with pytest.raises(ValueError, match="t_crit"):
+        UnifiedCausalPipelineV35.load(_pack(m_tc, name="tamper_tcrit.zip"))
+
+    # 8. Malformed scalar types (string-to-bool, string-to-number, bool-to-int, wrong config type) -> ALL REJECTED at load()!
+    for idx_t, (mut_fn, pat) in enumerate(
+        (
+            (lambda s: s.__setitem__("abstained", "false"), "abstained must be a boolean"),
+            (lambda s: s.__setitem__("d_manual", "6"), "d_manual must be an integer"),
+            (lambda s: s.__setitem__("seed", True), "seed must be an integer"),
+            (lambda s: s.__setitem__("selected_alpha", "0.5"), "selected_alpha must be a finite number"),
+            (lambda s: s.__setitem__("eta_clip_eff", 0.9), "eta_clip_eff must be < 0.5"),
+            (lambda s: s.__setitem__("out_scale", -1.0), "out_scale must be > 0"),
+            (lambda s: s.__setitem__("outcome_type", "survival"), "Invalid manifest.state.outcome_type"),
+            (lambda s: s["estimator_config"].__setitem__("use_r10_iv_gate_i3", "false"), "must be a boolean"),
+        )
+    ):
+        mt = json.loads(manifest_raw)
+        mut_fn(mt["state"])
+        with pytest.raises(ValueError, match=pat):
+            UnifiedCausalPipelineV35.load(_pack(mt, name=f"bad_type_{idx_t}.zip"))
+
+    # 9. Unexpected keys in manifest root, state, positivity_spec, and missing required state key -> ALL REJECTED!
+    m_extra_root = json.loads(manifest_raw)
+    m_extra_root["unexpected_root_key"] = 123
+    with pytest.raises(ValueError, match="Unexpected key"):
+        UnifiedCausalPipelineV35.load(_pack(m_extra_root, name="extra_root.zip"))
+
+    m_extra_state = json.loads(manifest_raw)
+    m_extra_state["state"]["unexpected_state_key"] = 123
+    with pytest.raises(ValueError, match="Unexpected key"):
+        UnifiedCausalPipelineV35.load(_pack(m_extra_state, name="extra_state.zip"))
+
+    m_miss = json.loads(manifest_raw)
+    del m_miss["state"]["eta_clip_eff"]
+    with pytest.raises(ValueError, match="Missing required key"):
+        UnifiedCausalPipelineV35.load(_pack(m_miss, name="miss_state.zip"))
+
+    # 10. Duplicate internal NPZ member (EVEN WITH MATCHING arrays_sha256!) -> REJECTED!
+    dup_npz_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(npz_raw), "r") as zin, zipfile.ZipFile(dup_npz_buf, "w") as zout:
+        infos = zin.infolist()
+        assert len(infos) >= 1
+        for info in infos:
+            zout.writestr(info.filename, zin.read(info.filename))
+        # Append duplicate of first internal .npy member
+        zout.writestr(infos[0].filename, zin.read(infos[0].filename))
+    with pytest.raises(ValueError, match="duplicate internal zip member"):
+        UnifiedCausalPipelineV35.load(_pack(manifest, npz_b=dup_npz_buf.getvalue(), name="dup_internal_npz.zip"))
+
+    # 11. Unexpected internal NPZ member (bad filename & unreferenced canonical filename, matching arrays_sha256!) -> REJECTED!
+    extra_npy_buf = io.BytesIO()
+    np.save(extra_npy_buf, np.array([1.0, 2.0], dtype=np.float64), allow_pickle=False)
+    extra_npy_bytes = extra_npy_buf.getvalue()
+
+    bad_name_npz = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(npz_raw), "r") as zin, zipfile.ZipFile(bad_name_npz, "w") as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr("evil_extra.npy", extra_npy_bytes)
+    with pytest.raises(ValueError, match="Unexpected internal member"):
+        UnifiedCausalPipelineV35.load(_pack(manifest, npz_b=bad_name_npz.getvalue(), name="bad_name_npz.zip"))
+
+    unref_npz = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(npz_raw), "r") as zin, zipfile.ZipFile(unref_npz, "w") as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr("a999999.npy", extra_npy_bytes)
+    with pytest.raises(ValueError, match="Unexpected unreferenced internal arrays.npz"):
+        UnifiedCausalPipelineV35.load(_pack(manifest, npz_b=unref_npz.getvalue(), name="unref_npz.zip"))
+
+    # 12. Unexpected unreferenced lgb_models.json entry (with matching lgb_models_sha256!) -> REJECTED!
+    lgb_extra = json.loads(lgb_raw.decode("utf-8"))
+    lgb_extra["lgb999999"] = "dummy_tree_payload"
+    lgb_extra_b = json.dumps(lgb_extra, sort_keys=True).encode("utf-8")
+    with pytest.raises(ValueError, match="Unexpected unreferenced lgb_models.json"):
+        UnifiedCausalPipelineV35.load(_pack(manifest, lgb_b=lgb_extra_b, name="unref_lgb.zip"))
+
+    # 13. Withheld abstained model with fabricated finite ATE -> REJECTED!
+    rng = np.random.default_rng(77)
+    n_sp, nq_sp = 30, 6
+    st_ab = FactualStudy(
+        study_id="ab_p1_02",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=np.array([1, 1, 1] + [0] * (n_sp - 3), dtype=np.int8),
+        Y_ctx=rng.binomial(1, 0.4, size=n_sp).astype(np.float64),
+        n_q=nq_sp,
+        X_manual_ctx=rng.normal(size=(n_sp, 4)),
+        X_manual_q=rng.normal(size=(nq_sp, 4)),
+    )
+    est_ab = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_ab, seed=3)
+    zp_ab = tmp_path / "ab_valid.zip"
+    est_ab.save(zp_ab)
+    with zipfile.ZipFile(zp_ab, "r") as zf:
+        m_ab = json.loads(zf.read("manifest.json").decode("utf-8"))
+        npz_ab = zf.read("arrays.npz")
+        lgb_ab = zf.read("lgb_models.json")
+    m_ab["state"]["ate"] = 0.25
+    with pytest.raises(ValueError, match="Withheld abstained saved model must have ate=None"):
+        UnifiedCausalPipelineV35.load(_pack(m_ab, npz_b=npz_ab, lgb_b=lgb_ab, name="ab_tamper_ate.zip"))
 
 
 # ---------------------------------------------------------------------------
