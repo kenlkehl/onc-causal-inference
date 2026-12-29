@@ -64,12 +64,14 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
 
 ## Milestone 3 — Clean Freeze, Prior-`*_dev` Backward Regression & Pre-Freeze Audit
 
-1. **Separate Frozen Estimator Commit vs Execution Commit & Pin BOTH Runners:**
+Milestone 3 separates **Pre-Diagnostic Freeze Identity (M3a)** from **Pre-Unseal Authorization (M3b)** so the authorization record cleanly binds the completed historical diagnostic without circularity:
+
+1. **M3a — Separate Frozen Estimator Commit vs Execution Commit & Pin BOTH Runners:**
    - Merge all approved tracks onto the integration branch and record the **Frozen Estimator Commit** (`FROZEN_EST_SHA`, finalizing `oci/` and `HEAD:oci`).
    - Pin `FROZEN_EST_SHA` in **BOTH** runners (required so paired baseline authentication succeeds during blind scoring!):
      1. `FROZEN_CANDIDATE_FREEZE_COMMIT` in `scripts/swarm/run_rN_dev_sweep.py`
      2. `FROZEN_ESTIMATOR_BASELINE_COMMIT` in `scripts/swarm/run_rN_sealed_eval.py`
-   - Commit the pin update (creating the **Execution Commit** `EXEC_HEAD`, verifying `EXEC_HEAD:oci == FROZEN_EST_SHA:oci` with `0`-byte `oci/` diff), refresh spotless detached `/data1/ken/pcori_dev/rN-freeze` at `EXEC_HEAD`, and run authoritative hygiene + no-fit dual-baseline pin preflight:
+   - Commit the pin update (creating the **Execution Commit** `EXEC_HEAD`, verifying `EXEC_HEAD:oci == FROZEN_EST_SHA:oci` with `0`-byte `oci/` diff), refresh spotless detached `/data1/ken/pcori_dev/rN-freeze` at `EXEC_HEAD`, and run authoritative freeze hygiene + dual runner pin verification:
      ```bash
      PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python \
        .agents/skills/causal-round-iteration/scripts/check_round_hygiene.py \
@@ -82,7 +84,7 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
        --expected-frozen-estimator-commit <FROZEN_EST_SHA> \
        --json-out /data1/ken/pcori_dev/rN_hygiene_m3.json
      ```
-2. **Mandatory Single Read-Only Backward-Regression Pass (Reviewed Dev-Only Manifest):**
+2. **M3a — Mandatory Single Read-Only Backward-Regression Pass (Reviewed Dev-Only Manifest):**
    - Execute [run_prior_dev_regression.py](./scripts/run_prior_dev_regression.py) **EXACTLY ONCE** in `--mode authoritative` on the frozen candidate vs prior champion vs `V35_BASE` across the reviewed prior-round `*_dev` manifest (`adv_r1_dev`, `adv_r2_dev`, `adv_power_dev`, `adv_r3_dev`, `adv_r4_dev`, `adv_r5_dev`, `adv_r9_dev` for Round 10; R6–R8 are explicitly excluded because they lack comparable `get_*_dev_laws` and have only permanently retired sealed suites):
      ```bash
      # Inspect approved static dev-only manifest and verify 0 sealed suites:
@@ -90,7 +92,7 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
        .agents/skills/causal-round-iteration/scripts/run_prior_dev_regression.py \
        --list-suites --round 10
 
-     # Single authoritative read-only diagnostic pass (fresh output dir, CPU-locked):
+     # Single authoritative read-only diagnostic pass (fresh output dir, CPU-locked, threshold locked at 0.05):
      PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python \
        .agents/skills/causal-round-iteration/scripts/run_prior_dev_regression.py \
        --mode authoritative \
@@ -101,9 +103,9 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
        --out-dir /data1/ken/pcori_dev/r10_prior_dev_m3_<EXEC_HEAD_SHORT>
      ```
    - **Governance Policy:** Diagnostic ONLY — NEVER hill-climbed on during M2. Three explicit statuses: `COMPLETE_NO_FLAGS`, `REVIEW_REQUIRED` (any paired common-support metric crossing pre-registered thresholds in [audit-and-anti-cheating.md](./references/audit-and-anti-cheating.md) triggers explicit human review), and `INVALID_OR_INCOMPLETE` (hard nonzero blocker). Any substantive post-review estimator edit invalidates the freeze and requires an explicitly disclosed re-freeze decision.
-3. **Unanimous Pre-Freeze Audit & Machine-Verifiable Authorization Record:**
+3. **M3b — Unanimous Pre-Freeze Audit & Machine-Verifiable Pre-Unseal Authorization:**
    - Complete internal (`honesty` + `auditor`) + External Astra Pre-Freeze Audit #3 on spotless `rN-freeze` (**2-cycle hard stop**).
-   - Unanimous `0` open P0/P1 clearance + human prior-dev disposition + coordinator `[UNSEAL_AUTHORIZED]` MUST be captured in a machine-verifiable **`authorization_rN.json`** binding `execution_head`, `frozen_estimator_commit`, `oci_tree_sha1`, locked artifact SHA-256s, all three verdicts, prior-dev disposition, and single durable claim custody location (validated by `launch_sweep.sh --auth-record`).
+   - Once the diagnostic has a valid disposition AND all three Pre-Freeze audits report `0` open P0/P1, publish the machine-verifiable **`authorization_rN.json`** binding `execution_head`, `frozen_estimator_commit`, `oci_tree_sha1`, all 5 locked artifact SHA-256s, all three verdicts, `prior_dev_disposition` (incl. `summary_sha256` & human disposition), `claim_custody_authority`, and coordinator `[UNSEAL_AUTHORIZED]`, and validate it via `check_round_hygiene.py --auth-record` and `launch_sweep.sh --auth-record`.
 
 ---
 
@@ -124,7 +126,7 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
        --expected-gate6-sha256 <GATE6_SHA256> \
        --report-out /data1/ken/pcori_dev/r10_sealed_verification_report.json
      ```
-   - Explicitly assert `authoritative_sealed_verified == True`, `authoritative_missing_requirements == []`, `canonical_production_roster_verified == True`, `dual_baseline_verified == True`, `oracle_rescore_verified == True`, `full_scorecard_verified == True`, `one_shot_claim_verified == True`, and `claim_independently_anchored == True`. Any missing condition is a **HOLD**.
+   - Explicitly assert ALL of the following fields in `verification_report.json` (verbatim keys from `scripts/swarm/run_r10_sealed_eval.py:9831-9887`): `authoritative_sealed_verified == True`, `authoritative_missing_requirements == []`, `structural_integrity_verified == True`, `verification_failed == False`, `exact_roster_verified == True`, `canonical_production_roster_verified == True`, `dual_baseline_verified == True`, `oracle_rescore_verified == True`, `full_scorecard_verified == True`, `one_shot_claim_verified == True`, `one_shot_claim_independently_anchored == True`, and `external_ledger_verified == True`. Any missing condition is a **HOLD**.
 3. **Permanent Retirement (Independent of Promotion Outcome):**
    - **Immediately append `adv_rN_sealed` to `RETIRED_CONSUMED_SEALED_SUITES`** in `scripts/swarm/run_sealed_eval.py` (keeping `ACTIVE_FRESH_SEALED_SUITES == frozenset()` and `ACTIVE_SUITE_SPECS == {}`) regardless of pass/fail.
 4. **Final Audit & Promotion Gate:**

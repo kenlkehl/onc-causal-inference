@@ -97,26 +97,27 @@ Before launching any authoritative remote sweep on a Spot VM, verify:
   --pull-src '~/onc-causal-inference-swarm-lab/r10_sealed_out' \
   --pull-dst /data1/ken/pcori_dev/r10_sealed_out \
   --pull-claim-src '~/.r10_sealed_one_shot_claims' \
-  --pull-claim-dst /data1/ken/pcori_dev/r10_sealed_claim_archive \
+  --pull-claim-dst /data1/ken/pcori_dev/.r10_sealed_one_shot_claims \
   --command "~/thisenv/bin/python scripts/swarm/run_r10_sealed_eval.py --confirm-sealed-unseal --expected-git-head <EXEC_HEAD> --output-dir r10_sealed_out --n-workers 160 --run-gate6-probes" \
   --dry-run
 ```
-*(Note: When `REPO_ROOT` on the VM is `~/onc-causal-inference-swarm-lab`, `REPO_ROOT.parent / ".r10_sealed_one_shot_claims"` resolves to `~/.r10_sealed_one_shot_claims`!)*
+*(Note: When `REPO_ROOT` on the VM is `~/onc-causal-inference-swarm-lab`, `REPO_ROOT.parent / ".r10_sealed_one_shot_claims"` resolves to `~/.r10_sealed_one_shot_claims`. Pulling to `/data1/ken/pcori_dev/.r10_sealed_one_shot_claims` places the recovered claim & ledger directly at the single canonical durable authority beside `/data1/ken/pcori_dev/r10-freeze`, AND `launch_sweep.sh` unwraps recursive transfer nesting so `--pull-dst` directly contains `emission_commitments.jsonl`, `predictions/`, `jobs/`, `scorecard.json`, and `one_shot_execution_claim.json` matching `--verify-only --output-dir /data1/ken/pcori_dev/r10_sealed_out` verbatim!)*
 
 ### 3.3 Pre-Shutdown Custody Verification & Failure / Preemption Recovery State Machine
 1. **Remote Custody Manifest:** Before returning, the static launcher hashes EVERY file inside `--pull-src` (`predictions/*.npz`, `jobs/*.json`, `emission_commitments.jsonl`, `scorecard.json`, `gate6_probes.json`, `one_shot_execution_claim.json`) AND `--pull-claim-src` (`adv_r10_sealed.claim.json`, `adv_r10_sealed.completed_jobs.jsonl`, `adv_r10_sealed.ledger_head.json`) into a run-specific SHA-256 custody manifest.
-2. **Local Authenticated Pull:** `launch_sweep.sh` pulls both directories plus the custody manifest, asserts `>= 1` newly delivered file per requested directory, and recomputes every SHA-256 locally. Any missing file or digest mismatch stops compute (preserving the VM's persistent boot disk for recovery!) and exits **`87`**.
-3. **Guaranteed Terminal Shutdown:** The `EXIT`/`INT`/`TERM` trap is armed **BEFORE** `gcloud compute instances start` (reconciling partial starts!), performs bounded stop retries, and polls `gcloud compute instances describe --format="value(status)"` until exact **`TERMINATED`** (rejecting `RUNNING`, `STOPPING`, `STAGING`, or `UNKNOWN` with exit code **`86`** + escalation banner).
+2. **Fresh-Staging Authenticated Pull (Zero Stale-File Acceptance, Zero Double Nesting):** `launch_sweep.sh` requires `--pull-dst` and `--pull-claim-dst` to be non-existent or empty (refusing pre-populated destinations so stale local files can never pass custody!), pulls into a fresh per-run staging directory, verifies `>= 1` delivered file and 100% SHA-256 match against the remote custody manifest, promotes the exact unwrapped root cleanly into `--pull-dst` / `--pull-claim-dst`, and retains `<dst>.custody_manifest_<run_id>.json` for audit provenance. Any missing file or digest mismatch stops compute (preserving the VM's persistent boot disk for recovery!) and exits **`87`**.
+3. **Guaranteed Terminal Shutdown:** Before starting, `launch_sweep.sh` requires initial VM status to equal exact **`TERMINATED`** (refusing `RUNNING`, `STOPPING`, `STAGING`, `PROVISIONING`, or `UNKNOWN` with exit **`85`**!). The `EXIT`/`INT`/`TERM` trap is armed **BEFORE** `gcloud compute instances start` (reconciling partial starts!), performs bounded stop retries, and polls `gcloud compute instances describe --format="value(status)"` until exact **`TERMINATED`** (rejecting any non-`TERMINATED` final status with exit **`86`** + escalation banner).
 4. **Spot Preemption Recovery (Claim-Aware):**
    - If Spot preempts mid-run: do **NOT** start a fresh run or delete the external claim!
-   - Inspect the recovered `<suite>.claim.json` (`status == "in_progress"`) and `<suite>.ledger_head.json` on persistent disk.
-   - Re-launch ONLY on the identical `<EXEC_HEAD>` / `<OCI_TREE_SHA1>` with explicit `--resume-interrupted-run` so `run_r10_sealed_eval.py` verifies bit-identical provenance & ledger continuity and completes remaining jobs without violating one-shot custody.
+   - Inspect the recovered `<suite>.claim.json` (accepting `"in_progress"` or `"interrupted"` claim states per `run_r10_sealed_eval.py:7633-7646`) and `<suite>.ledger_head.json` on persistent disk.
+   - Re-launch ONLY on the identical `<EXEC_HEAD>` / `<OCI_TREE_SHA1>` and original output directory with explicit `--resume-interrupted-run` so `run_r10_sealed_eval.py` verifies bit-identical provenance & ledger continuity and completes remaining jobs without violating one-shot custody.
 5. **Post-Run Verification:**
    ```bash
    # Confirm zero stray running VMs:
    gcloud compute instances list --project=profile-notes --filter="status=RUNNING"
 
-   # Authoritative offline read-only verification (assert authoritative_sealed_verified == True!):
+   # Authoritative offline read-only verification (assert authoritative_sealed_verified == True,
+   # one_shot_claim_independently_anchored == True, and external_ledger_verified == True!):
    PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python scripts/swarm/run_r10_sealed_eval.py \
      --verify-only \
      --output-dir /data1/ken/pcori_dev/r10_sealed_out \

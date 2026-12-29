@@ -64,10 +64,13 @@ Reference companion to [SKILL.md](../SKILL.md). Every user-facing report MUST be
 - Explicitly states these runs are **diagnostic-only** and were strictly excluded
   from candidate tuning or model selection.
 - Lists the approved historical dev inventory, explicitly documents excluded
-  historical rounds/stress banks (e.g., R6–R8) with rationale, reports diagnostic
-  completeness status (`COMPLETE_NO_FLAGS` / `REVIEW_REQUIRED`), paired common-support
-  suite table (with both reference & candidate absolutes, deltas, and denominators),
-  every >5% review flag, and the recorded human review disposition.
+  historical rounds/stress banks (e.g., R6–R8) with rationale, reports ALL THREE
+  possible diagnostic outcomes (`COMPLETE_NO_FLAGS` / `REVIEW_REQUIRED` /
+  `INVALID_OR_INCOMPLETE` — flagging invalid/incomplete evidence as a blocker),
+  paired common-support suite tables (with metric-specific common denominators,
+  both reference & candidate absolutes, relative error `%`, coverage/rate `pp`,
+  calibration `|slope−1|`, and zero-reference absolute deltas), every pre-registered
+  material-change flag, and the recorded human review disposition.
 
 ## 5. Custody, Independent Verification & Permanent Retirement
 - Authorization record digest, one-shot execution accounting (`runs: 0 -> 1`),
@@ -123,32 +126,50 @@ def blob_sha(rel: str) -> str:
     data = subprocess.check_output(["git", "-C", str(repo), "show", f"{args.commit}:{rel}"])
     return hashlib.sha256(data).hexdigest()
 
-def symbols_in_range(src: str, s: int, e: int) -> set[str]:
-    names: set[str] = set()
+def symbol_in_range(src: str, sym: str, s: int, e: int) -> bool:
     try:
         tree = ast.parse(src)
     except SyntaxError:
-        return names
+        return False
+    parts = [p for p in sym.split(".") if p]
+    if len(parts) == 2:
+        cls_name, meth_name = parts
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                c_ln, c_end = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0)
+                if not (c_end < s or c_ln > e):
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == meth_name:
+                            m_ln, m_end = getattr(item, "lineno", 0), getattr(item, "end_lineno", 0)
+                            if not (m_end < s or m_ln > e):
+                                return True
+        return False
+    leaf = parts[-1]
     for node in ast.walk(tree):
         ln = getattr(node, "lineno", None)
         end_ln = getattr(node, "end_lineno", ln)
-        if ln is None or end_ln is None:
+        if ln is None or end_ln is None or end_ln < s or ln > e:
             continue
-        if not (end_ln < s or ln > e):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-            elif isinstance(node, ast.Name):
-                names.add(node.id)
-            elif isinstance(node, ast.Attribute):
-                names.add(node.attr)
-    return names
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == leaf:
+            return True
+        if isinstance(node, ast.Name) and node.id == leaf:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == leaf:
+            return True
+    return False
 
 bad_links = []
-sym_re = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*(?:\(\))?)`\s*\(\[[^\]]+\]\(file://")
-link_re = re.compile(r"(?:`([A-Za-z_][A-Za-z0-9_.]*)(?:\(\))?`\s*\()?(?:\[[^\]]+\]\()file://([^)#\s]+)(?:#L(\d+)(?:-L(\d+))?)?\)")
+link_re = re.compile(
+    r"(?:`([A-Za-z_][A-Za-z0-9_.]*)(?:\(\))?`\s*\()?"
+    r"\[([^\]]+)\]\(file://([^)#\s]+)(#[^)\s]*)?\)"
+)
+inner_sym_re = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)(?:\(\))?`")
 
 for m in link_re.finditer(text):
-    adj_sym, raw_path, s_str, e_str = m.group(1), m.group(2), m.group(3), m.group(4)
+    adj_sym, label_txt, raw_path, raw_frag = m.group(1), m.group(2), m.group(3), m.group(4)
+    if not adj_sym:
+        im = inner_sym_re.search(label_txt)
+        adj_sym = im.group(1) if im else None
     canon = pathlib.Path(urllib.parse.unquote(raw_path)).resolve()
     try:
         rel = canon.relative_to(repo).as_posix()
@@ -166,17 +187,20 @@ for m in link_re.finditer(text):
         continue
     src = canon.read_text(encoding="utf-8")
     n_lines = len(src.splitlines())
-    if canon.suffix == ".py" and not s_str:
+    if canon.suffix == ".py" and not raw_frag:
         bad_links.append((rel, "MISSING_REQUIRED_SOURCE_LINE_ANCHOR"))
         continue
-    if s_str:
-        s, e = int(s_str), int(e_str or s_str)
+    if raw_frag:
+        fm = re.fullmatch(r"#L(\d+)(?:-L(\d+))?", raw_frag)
+        if not fm:
+            bad_links.append((f"{rel}{raw_frag}", "MALFORMED_LINE_ANCHOR"))
+            continue
+        s, e = int(fm.group(1)), int(fm.group(2) or fm.group(1))
         if s < 1 or e < s or e > n_lines:
             bad_links.append((f"{rel}#L{s}-L{e}", f"OUT_OF_BOUNDS(1..{n_lines})"))
             continue
         if adj_sym and canon.suffix == ".py":
-            leaf = adj_sym.split(".")[-1]
-            if leaf not in symbols_in_range(src, s, e):
+            if not symbol_in_range(src, adj_sym, s, e):
                 bad_links.append((f"{adj_sym}@{rel}#L{s}-L{e}", "SYMBOL_NOT_FOUND_IN_RANGE"))
 
 # 2. Normalize Unicode signs & screen banned jargon + ambiguous metric phrasing

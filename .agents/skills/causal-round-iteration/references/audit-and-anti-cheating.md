@@ -70,9 +70,11 @@ Permitted **ONLY** when **ALL 11 conditions** hold simultaneously:
 
 ---
 
-## 4. Machine-Verifiable Authorization Record (`authorization_rN.json`) & Custody Continuity
+## 4. Two-Phase M3 Sequencing, Machine-Verifiable Authorization (`authorization_rN.json`) & Custody Continuity
 
-Before any authoritative M3/M4 execution (especially blind sealed evaluation), publish an immutable JSON authorization record outside the repo (e.g., `/data1/ken/pcori_dev/rN_authorization_m4.json`) and pass it to `launch_sweep.sh --auth-record`:
+To eliminate M3 circularity, separate **Pre-Diagnostic Freeze Identity (M3a)** from **Pre-Unseal Authorization (M3b)**:
+1. **M3a (Pre-Diagnostic Freeze Identity):** Finalize `oci/`, pin both runners, refresh detached `rN-freeze`, pass `check_round_hygiene.py --freeze-mode --expected-commit <EXEC_HEAD> --expected-oci-tree <OCI_TREE> --check-runner-pins --expected-frozen-estimator-commit <FROZEN_EST_SHA>`, and execute the single authoritative prior-dev diagnostic (`run_prior_dev_regression.py --mode authoritative`, which registers its attempt in `.prior_dev_authoritative_registry.json` prior to job execution).
+2. **M3b (Pre-Unseal Authorization):** Only AFTER the diagnostic finishes cleanly with human disposition AND all three Pre-Freeze audits pass (`0` open P0/P1), publish the immutable `authorization_rN.json` outside the repo (e.g., `/data1/ken/pcori_dev/rN_authorization_m4.json`) and validate it via `check_round_hygiene.py --auth-record` and `launch_sweep.sh --auth-record` before M4 blind execution:
 
 ```json
 {
@@ -130,16 +132,16 @@ Before any authoritative M3/M4 execution (especially blind sealed evaluation), p
 - Verify both pins and dual-baseline identity preflight via `check_round_hygiene.py --freeze-mode --check-runner-pins` before M3 sign-off.
 
 ### 5.2 Authoritative Offline Verification Acceptance Checks (M4)
-A `0` exit code from `--verify-only` alone is **INSUFFICIENT** (structural-only or unanchored runs can also exit `0` with `authoritative_sealed_verified=False`). Require ALL of:
+A `0` exit code from `--verify-only` alone is **INSUFFICIENT** (structural-only or unanchored runs can also exit `0` with `authoritative_sealed_verified=False`). Require ALL of the exact fields emitted by `scripts/swarm/run_r10_sealed_eval.py:9831-9887`:
 1. Independent pre-preserved hashes supplied via `--expected-git-head`, `--expected-commitments-sha256`, `--expected-claim-sha256`, and `--expected-gate6-sha256`.
-2. Verification report JSON confirms:
+2. Verification report JSON confirms EVERY key:
    - `authoritative_sealed_verified == True`
    - `authoritative_missing_requirements == []`
    - `structural_integrity_verified == True` and `verification_failed == False`
-   - `canonical_production_roster_verified == True` and `dual_baseline_verified == True`
+   - `exact_roster_verified == True`, `canonical_production_roster_verified == True`, and `dual_baseline_verified == True`
    - `oracle_rescore_verified == True` and `full_scorecard_verified == True`
-   - `one_shot_claim_verified == True` and `claim_independently_anchored == True`
-3. Any non-empty `authoritative_missing_requirements` is an automatic **HOLD**. Permanently retire `adv_rN_sealed` into `RETIRED_CONSUMED_SEALED_SUITES` independently of the promotion decision.
+   - `one_shot_claim_verified == True`, `one_shot_claim_independently_anchored == True`, and `external_ledger_verified == True`
+3. Any non-empty `authoritative_missing_requirements` or `external_ledger_verified != True` is an automatic **HOLD**. Permanently retire `adv_rN_sealed` into `RETIRED_CONSUMED_SEALED_SUITES` independently of the promotion decision.
 
 ### 5.3 Complete Promotion Evidence Package
 `run_r10_dev_sweep.py::score_records()` sets `promotion_eligible == True` ONLY when:
@@ -164,7 +166,13 @@ PYTHONDONTWRITEBYTECODE=1 ~/thisenv/bin/python \
   --expected-frozen-estimator-commit <FROZEN_EST_SHA> \
   --json-out /data1/ken/pcori_dev/rN_hygiene_m3.json
 ```
-- **Python 3.13 requirement:** `anti_cheating.py` pins `_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES` via Python 3.13 `ast.dump(..., include_attributes=False)`. `--freeze-mode` enforces Python 3.13+, detached HEAD, exact repo/worktree identity match, `0` dirty bytes pre- AND post-run (writing `--json-out` strictly outside protected worktrees), empty `ACTIVE_FRESH_SEALED_SUITES` & `ACTIVE_SUITE_SPECS`, append-only `RETIRED_CONSUMED_SEALED_SUITES`, exact `V35_BASE` config SHA-256 (`3cd5d3d6...`), AST `0` `np.empty(` across active `oci/swarm_pipeline/`, and exact archival SHA-256 verification of the 5 untouched legacy V1/V2 modules (`engine_nonlinear.py`, `engine_semiparam.py`, `featurizer.py`, `unified.py`, `unified_v2.py`) whose 4 narrow `benchmarks.swarm_bench_v1.schema` factual-schema imports are grandfathered ONLY while bit-exact unchanged.
+- **Python 3.13 requirement:** `anti_cheating.py` pins `_FROZEN_UNIFIED_V3_TRUSTED_REGION_TUPLES` via Python 3.13 `ast.dump(..., include_attributes=False)`. `--freeze-mode` enforces Python 3.13+, detached HEAD on both `--repo` and `--freeze-worktree`, mandatory `--expected-commit` and `--expected-oci-tree`, `0` dirty bytes pre- AND post-run (including after writing `--json-out` strictly outside protected worktrees), empty `ACTIVE_FRESH_SEALED_SUITES` & `ACTIVE_SUITE_SPECS` (with zero post-declaration AST mutations), append-only `RETIRED_CONSUMED_SEALED_SUITES`, exact `V35_BASE` config SHA-256 (`3cd5d3d6...`), AST `0` `np.empty(` across active `oci/swarm_pipeline/`, and exact presence + archival SHA-256 verification of all `5/5` untouched legacy V1/V2 modules (`engine_nonlinear.py`, `engine_semiparam.py`, `featurizer.py`, `unified.py`, `unified_v2.py`) whose 4 narrow `benchmarks.swarm_bench_v1.schema` factual-schema imports are grandfathered ONLY while all 5 files exist bit-exact unchanged.
+- **Complete Scientific, Archival & Leakage Audit Checklist (Mandatory Across M1–M4):**
+  1. **AST Perimeter & Registration Completeness:** `audit_estimator_source(["oci/swarm_pipeline"])` returns `passed=True`, `0` violations under Python 3.13; 100% of new DGP module names, law IDs, private helpers, lexicons, templates, and `OracleTruth.metadata` keys registered in `anti_cheating.py`; zero `benchmarks` imports in active/new `oci/`; zero `pickle`/`copyreg` imports in `oci/swarm_pipeline/`.
+  2. **Retired Generator & Custody Immutability:** Verify `0`-byte archival SHA-256 diff across ALL 10 prior retired DGP generator files (`R1..R9` + `Power`); zero references to any retired suite or untouched `adv_r9_prose_sealed` in `oci/`; `adv_rN_sealed_runs == 0` prior to M4; zero sealed specifics in implementor-visible docs.
+  3. **Full-Argument Validation & Active/Inactive Serialization Parity:** Exercise EVERY active AND inactive/early-return diagnostic branch (including low-censoring small-$n$ RMST paths) through full-argument `CausalPrediction.validate(study.n_q, study.outcome_type, horizon=..., n_ctx=..., ctx_outcome_scale=..., a_ctx=..., y_lo_ctx=..., y_hi_ctx=..., seed=..., n_folds=...)` AND strict `v3` digest round-trip (RFC-8259 JSON, `allow_nan=False`), keeping all 4 frozen `v2` golden SHA-256 vectors (`tests/test_r9_track_b_feasibility_bounds_support.py:2682-2685,3175-3184`) bit-exact.
+  4. **Decomposed Fold-Local Honesty:** Independently verify `0.0` outer-fold `(A_va, Y_va)` and inner-fold `(A_iva, Y_iva)` leakage across preprocessing/scaling/imputation, vocabularies/SVD/numeric clustering, wide & IV feature screening, propensity/Riesz/outcome/CATE learners, arm & midpoint calibration, and positivity/RMST follow-up wall detectors.
+  5. **Scientific Invariances & Probes:** Raw-stamped CPU-locked (`CUDA_VISIBLE_DEVICES=""`) verification of exact `0.0` query-batch independence (`pred(Q_single) == pred(Q_batch)[0]`), treatment-label swap equivariance, continuous affine equivariance, RMST horizon-scale equivariance, all 8 strict public invariance probes, and monotone Probe 6 (`d=200`, 5 seeds).
 - **API status accuracy:** Currently `UnifiedCausalPipelineV35` exposes `fit_predict()` and `round9_unified()`; `round10_unified()` and zero-pickle `.fit()` / `.predict()` / `.save()` / `.load()` persistence are prospective deliverables that must pass parity, strict validation, zero on-disk training rows, and unchanged frozen `v2` golden tests (`tests/test_r9_track_b_feasibility_bounds_support.py`) before claiming production readiness.
 
 ### 6.2 Pre-Registered Prior-Dev Regression Review Thresholds (Shared Contract)

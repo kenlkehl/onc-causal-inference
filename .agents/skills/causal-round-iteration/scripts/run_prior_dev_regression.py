@@ -65,6 +65,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import datetime as dt
 import hashlib
+import inspect
 import json
 import math
 import multiprocessing as mp
@@ -80,6 +81,7 @@ MANIFEST_VERSION = "prior_dev_manifest_v2"
 CHECKPOINT_SCHEMA_VERSION = "prior_dev_job_v2"
 SUMMARY_SCHEMA_VERSION = "prior_dev_summary_v2"
 
+AUTHORITATIVE_REGRESSION_THRESHOLD = 0.05
 BOUNDARY_EPS = 1e-12
 ZERO_REF_ABS_TOL = 1e-4
 
@@ -489,8 +491,140 @@ def _safe_score_prediction(pred: Any, truth: Any, *, model_name: str) -> tuple[d
     return row, eif_avail, (None if eif_avail else "structurally_non_identified_wall")
 
 
+def _detect_sealed_modules_in_process() -> list[str]:
+    """Return any sealed/locked/tier2 benchmark module names imported into this process."""
+    return sorted(
+        m
+        for m in sys.modules
+        if any(tok in m.lower() for tok in FORBIDDEN_SUITE_TOKENS) and "anti_cheating" not in m.lower()
+    )
+
+
+def _ctx_bounds_for_validate(study: Any) -> tuple[Any, Any]:
+    """Compute exact normalized context outcome bounds (y_lo_ctx, y_hi_ctx) for full-arg validate()."""
+    import numpy as np
+
+    outcome_type = str(getattr(study, "outcome_type", ""))
+    if outcome_type == "binary":
+        y = np.asarray(study.Y_ctx, dtype=np.float64)
+        return y, y
+    if outcome_type == "rmst":
+        if (
+            getattr(study, "event_time_ctx", None) is None
+            or getattr(study, "event_indicator_ctx", None) is None
+            or getattr(study, "rmst_horizon", None) is None
+        ):
+            raise ValueError("RMST study missing event_time_ctx, event_indicator_ctx, or rmst_horizon")
+        h_val = float(study.rmst_horizon)
+        if not (math.isfinite(h_val) and h_val > 0.0):
+            raise ValueError(f"RMST horizon must be finite and > 0, got {h_val!r}")
+        t_norm = np.asarray(study.event_time_ctx, dtype=np.float64) / h_val
+        y_lo = np.clip(t_norm, 0.0, 1.0) * h_val
+        observed = (np.asarray(study.event_indicator_ctx) == 1) & (t_norm < 1.0 - 1e-12)
+        y_hi = np.where(observed, y_lo, h_val)
+        return y_lo, y_hi
+    return None, None
+
+
+def validate_causal_prediction(
+    pred: Any,
+    study: Any,
+    *,
+    truth: Any = None,
+    seed: int = 0,
+    n_folds: int = 5,
+) -> bool:
+    """AUD-WF-C2-P1-01: Call CausalPrediction.validate(n_q, outcome_type, ...) matching schema.py."""
+    if not hasattr(pred, "validate") or not callable(pred.validate):
+        return False
+
+    import numpy as np
+
+    raw_horizon = getattr(truth, "horizon", None) if truth is not None else None
+    if raw_horizon is None:
+        raw_horizon = getattr(study, "rmst_horizon", None)
+    horizon = float(raw_horizon) if raw_horizon is not None else None
+
+    outcome_type = str(study.outcome_type)
+    if outcome_type == "binary":
+        ctx_outcome_scale = 1.0
+    elif outcome_type == "rmst" and horizon is not None:
+        ctx_outcome_scale = float(horizon)
+    else:
+        ctx_outcome_scale = max(float(np.std(study.Y_ctx, ddof=0)), 1e-12)
+
+    val_params = inspect.signature(pred.validate).parameters
+    if "y_lo_ctx" in val_params:
+        y_lo_ctx, y_hi_ctx = _ctx_bounds_for_validate(study)
+        val_kw: dict[str, Any] = {
+            "horizon": horizon,
+            "n_ctx": study.n_ctx,
+            "ctx_outcome_scale": ctx_outcome_scale,
+            "a_ctx": study.A_ctx,
+            "y_lo_ctx": y_lo_ctx,
+            "y_hi_ctx": y_hi_ctx,
+        }
+        if "seed" in val_params:
+            val_kw["seed"] = int(seed)
+        if "n_folds" in val_params:
+            val_kw["n_folds"] = int(n_folds)
+        pred.validate(study.n_q, study.outcome_type, **val_kw)
+    else:
+        pred.validate(study.n_q, study.outcome_type, horizon=horizon)
+    return True
+
+
+def _validate_record_scientific_contract(rec: Mapping[str, Any]) -> tuple[bool, str]:
+    """AUD-WF-P0-05/07: Enforce outer identity, release consistency & required finite metrics."""
+    if not isinstance(rec, Mapping):
+        return False, "record is not a mapping"
+    status = rec.get("status")
+    if status not in ("scored", "abstained"):
+        return False, f"record status {status!r} is not valid ('scored'|'abstained')"
+
+    for str_field in ("suite_name", "law_id", "model"):
+        v = rec.get(str_field)
+        if not isinstance(v, str) or not v.strip():
+            return False, f"record missing non-empty string field {str_field!r}"
+
+    draw_idx = rec.get("draw_idx")
+    if type(draw_idx) is not int or draw_idx < 0:
+        return False, f"record has invalid draw_idx={draw_idx!r}"
+
+    withheld = rec.get("point_estimate_withheld")
+    if not isinstance(withheld, bool):
+        return False, f"record point_estimate_withheld must be bool, got {withheld!r}"
+    if status == "scored" and withheld is not False:
+        return False, "contradictory record: status=='scored' with point_estimate_withheld==True"
+    if status == "abstained" and withheld is not True:
+        return False, "contradictory record: status=='abstained' with point_estimate_withheld==False"
+
+    worker_sealed = rec.get("worker_sealed_modules_imported")
+    if worker_sealed is not None:
+        if not isinstance(worker_sealed, list) or any(not isinstance(x, str) for x in worker_sealed):
+            return False, "record has malformed worker_sealed_modules_imported"
+        if worker_sealed:
+            return False, f"worker imported forbidden sealed module(s): {worker_sealed}"
+
+    if status == "scored":
+        for req_field in ("ate_abs_err_norm", "cov95_pop_ate", "arm_rmse_norm", "arm_ece_norm"):
+            if _strict_finite_float(rec.get(req_field)) is None:
+                return False, f"scored record missing/nonfinite required metric {req_field!r}"
+        cov_val = _strict_finite_float(rec.get("cov95_pop_ate"))
+        if cov_val is None or cov_val < -BOUNDARY_EPS or cov_val > 1.0 + BOUNDARY_EPS:
+            return False, f"scored record cov95_pop_ate out of [0, 1]: {rec.get('cov95_pop_ate')!r}"
+        if not bool(rec.get("is_null_cate", False)):
+            if _strict_finite_float(rec.get("pehe_norm")) is None:
+                return False, "scored non-null-CATE record missing/nonfinite pehe_norm"
+        if str(rec.get("outcome_type", "")) == "binary":
+            if _strict_finite_float(rec.get("binary_excess_brier")) is None:
+                return False, "scored binary record missing/nonfinite binary_excess_brier"
+
+    return True, "ok"
+
+
 def _validate_checkpoint_record(rec: Any, expected_prov: Mapping[str, Any]) -> tuple[bool, str]:
-    """AUD-WF-P0-07: Strict provenance authentication before reusing any cached checkpoint."""
+    """AUD-WF-P0-07: Strict provenance, outer-identity & scientific-contract check before checkpoint reuse."""
     if not isinstance(rec, dict):
         return False, "checkpoint is not a JSON object"
     if rec.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
@@ -501,8 +635,23 @@ def _validate_checkpoint_record(rec: Any, expected_prov: Mapping[str, Any]) -> t
     for k, exp_v in expected_prov.items():
         if prov.get(k) != exp_v:
             return False, f"checkpoint provenance mismatch on {k}: got {prov.get(k)!r} expected {exp_v!r}"
-    if rec.get("status") not in ("scored", "abstained"):
-        return False, f"checkpoint status {rec.get('status')!r} is not reusable"
+    # Outer fields MUST match expected provenance verbatim (prevents outer-field spoofing on resume).
+    if rec.get("suite_name") != expected_prov.get("suite_name"):
+        return False, f"checkpoint outer suite_name {rec.get('suite_name')!r} != {expected_prov.get('suite_name')!r}"
+    if rec.get("law_id") != expected_prov.get("law_id"):
+        return False, f"checkpoint outer law_id {rec.get('law_id')!r} != {expected_prov.get('law_id')!r}"
+    if type(rec.get("draw_idx")) is not int or rec.get("draw_idx") != int(expected_prov["draw_idx"]):
+        return False, f"checkpoint outer draw_idx {rec.get('draw_idx')!r} != {expected_prov.get('draw_idx')!r}"
+    if rec.get("model") != expected_prov.get("model"):
+        return False, f"checkpoint outer model {rec.get('model')!r} != {expected_prov.get('model')!r}"
+    if str(rec.get("eval_condition", "factual")) != str(expected_prov.get("eval_condition", "factual")):
+        return False, (
+            f"checkpoint outer eval_condition {rec.get('eval_condition')!r} != "
+            f"{expected_prov.get('eval_condition', 'factual')!r}"
+        )
+    ok_contract, reason_contract = _validate_record_scientific_contract(rec)
+    if not ok_contract:
+        return False, f"checkpoint failed scientific contract: {reason_contract}"
     return True, "ok"
 
 
@@ -531,9 +680,11 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
                 "suite_name": job["suite_name"],
                 "law_id": job["law_id"],
                 "draw_idx": int(job["draw_idx"]),
+                "eval_condition": str(job.get("eval_condition", "factual")),
                 "model": job["model"],
                 "status": "invalid",
                 "error": f"Pre-existing checkpoint {job_file.name} found without --resume",
+                "worker_sealed_modules_imported": _detect_sealed_modules_in_process(),
             }
         try:
             cached = json.loads(job_file.read_text(encoding="utf-8"))
@@ -545,9 +696,11 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
                 "suite_name": job["suite_name"],
                 "law_id": job["law_id"],
                 "draw_idx": int(job["draw_idx"]),
+                "eval_condition": str(job.get("eval_condition", "factual")),
                 "model": job["model"],
                 "status": "invalid",
                 "error": f"Malformed checkpoint {job_file.name} preserved unmodified: {type(exc).__name__}: {exc}",
+                "worker_sealed_modules_imported": _detect_sealed_modules_in_process(),
             }
         ok_cp, reason_cp = _validate_checkpoint_record(cached, expected_prov)
         if not ok_cp:
@@ -558,11 +711,18 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
                 "suite_name": job["suite_name"],
                 "law_id": job["law_id"],
                 "draw_idx": int(job["draw_idx"]),
+                "eval_condition": str(job.get("eval_condition", "factual")),
                 "model": job["model"],
                 "status": "invalid",
                 "error": f"Checkpoint identity mismatch on {job_file.name}: {reason_cp}",
+                "worker_sealed_modules_imported": _detect_sealed_modules_in_process(),
             }
-        return cached
+        # Merge current worker's sealed-module audit with cached record without mutating archive file.
+        resumed = dict(cached)
+        resumed["worker_sealed_modules_imported"] = sorted(
+            set(cached.get("worker_sealed_modules_imported") or []) | set(_detect_sealed_modules_in_process())
+        )
+        return resumed
 
     t0 = time.perf_counter()
     try:
@@ -583,9 +743,14 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError(f"Model config digest drift for {job['model']}: {cfg_sha} != {expected_prov['model_config_sha256']}")
 
         pred = est.fit_predict(study, seed=int(job["seed"]))
-        # Full-argument contract validation whenever supported by CausalPrediction.validate()
-        if hasattr(pred, "validate"):
-            pred.validate(study)
+        # Full-argument contract validation matching oci/swarm_pipeline/schema.py:443-456.
+        validate_causal_prediction(
+            pred,
+            study,
+            truth=truth,
+            seed=int(job["seed"]),
+            n_folds=int(getattr(est, "n_folds", 5)),
+        )
 
         row, eif_avail, eif_unavail_reason = _safe_score_prediction(pred, truth, model_name=str(job["model"]))
 
@@ -651,6 +816,7 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
             "suite_name": job["suite_name"],
             "law_id": actual_law_id,
             "draw_idx": int(job["draw_idx"]),
+            "eval_condition": str(job.get("eval_condition", "factual")),
             "model": str(job["model"]),
             "status": status,
             "error": metric_err,
@@ -671,6 +837,7 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
             "binary_excess_brier": bin_excess_brier,
             "cate_cal_slope": cate_slope,
             "cate_cal_slope_abs_err": cate_slope_abs_err,
+            "worker_sealed_modules_imported": _detect_sealed_modules_in_process(),
             "wall_sec": round(time.perf_counter() - t0, 3),
         }
     except Exception as exc:
@@ -680,10 +847,12 @@ def _run_single_job(job: dict[str, Any]) -> dict[str, Any]:
             "suite_name": job["suite_name"],
             "law_id": str(job["law_id"]),
             "draw_idx": int(job["draw_idx"]),
+            "eval_condition": str(job.get("eval_condition", "factual")),
             "model": str(job["model"]),
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
             "traceback_tail": traceback.format_exc().splitlines()[-6:],
+            "worker_sealed_modules_imported": _detect_sealed_modules_in_process(),
             "wall_sec": round(time.perf_counter() - t0, 3),
         }
 
@@ -712,7 +881,7 @@ def _mean_strict(vals: Sequence[Any]) -> float | None:
 def format_relative_error_delta(
     cand: float | None, ref: float | None
 ) -> tuple[float | None, float | None, str]:
-    """AUD-WF-P1-08 / P2-02: Unambiguous error delta with exact tie & zero-reference rules."""
+    """AUD-WF-P1-08 / P2-02: Unambiguous error delta decoupling full-precision stats from display rounding."""
     c = _strict_finite_float(cand)
     r = _strict_finite_float(ref)
     if c is None or r is None:
@@ -724,8 +893,11 @@ def format_relative_error_delta(
         sign = "+" if abs_diff > 0 else "−"
         return None, abs_diff, f"undefined (ref=0; {sign}{abs(abs_diff):.4f} abs)"
     rel = (c - r) / abs(r)
-    if abs(rel) < 5e-5 or abs(c - r) <= BOUNDARY_EPS:
+    if abs(abs_diff) <= BOUNDARY_EPS:
         return 0.0, 0.0, "0.0% error"
+    # Display rounding only: suppress signed "-0.0% error" while keeping full-precision rel & abs_diff.
+    if round(abs(rel) * 100.0, 1) == 0.0:
+        return rel, abs_diff, "0.0% error"
     sign = "+" if rel > 0 else "−"
     return rel, abs_diff, f"{sign}{abs(rel) * 100.0:.1f}% error"
 
@@ -736,8 +908,10 @@ def format_pp_delta(cand: float | None, ref: float | None) -> tuple[float | None
     if c is None or r is None:
         return None, "N/A"
     diff = c - r
-    if abs(diff) < 5e-5:
+    if abs(diff) <= BOUNDARY_EPS:
         return 0.0, "0.0 pp"
+    if round(abs(diff) * 100.0, 1) == 0.0:
+        return diff, "0.0 pp"
     sign = "+" if diff > 0 else "−"
     return diff, f"{sign}{abs(diff) * 100.0:.1f} pp"
 
@@ -748,8 +922,10 @@ def format_slope_err_delta(cand: float | None, ref: float | None) -> tuple[float
     if c is None or r is None:
         return None, "N/A"
     diff = c - r
-    if abs(diff) < 5e-5:
+    if abs(diff) <= BOUNDARY_EPS:
         return 0.0, "0.000 slope-err"
+    if round(abs(diff), 3) == 0.0:
+        return diff, "0.000 slope-err"
     sign = "+" if diff > 0 else "−"
     return diff, f"{sign}{abs(diff):.3f} slope-err"
 
@@ -792,20 +968,32 @@ def compare_paired_records(
     ref_model: str,
     threshold: float,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """AUD-WF-P0-06 / P1-08 / P1-09: Strict paired common-support comparison on (suite, law, draw)."""
-    cand_map: dict[tuple[str, str, int], Mapping[str, Any]] = {}
-    ref_map: dict[tuple[str, str, int], Mapping[str, Any]] = {}
+    """AUD-WF-P0-06 / P1-08 / P1-09: Strict paired common-support comparison on (suite, law, draw, condition)."""
+    cand_map: dict[tuple[str, str, int, str], Mapping[str, Any]] = {}
+    ref_map: dict[tuple[str, str, int, str], Mapping[str, Any]] = {}
     for r in cand_records:
-        cand_map[(str(r["suite_name"]), str(r["law_id"]), int(r["draw_idx"]))] = r
+        key = (
+            str(r["suite_name"]),
+            str(r["law_id"]),
+            int(r["draw_idx"]),
+            str(r.get("eval_condition", "factual")),
+        )
+        cand_map[key] = r
     for r in ref_records:
-        ref_map[(str(r["suite_name"]), str(r["law_id"]), int(r["draw_idx"]))] = r
+        key = (
+            str(r["suite_name"]),
+            str(r["law_id"]),
+            int(r["draw_idx"]),
+            str(r.get("eval_condition", "factual")),
+        )
+        ref_map[key] = r
 
     common_keys = sorted(set(cand_map) & set(ref_map))
     valid_pairs = [
         (cand_map[k], ref_map[k])
         for k in common_keys
-        if cand_map[k].get("status") in ("scored", "abstained")
-        and ref_map[k].get("status") in ("scored", "abstained")
+        if _validate_record_scientific_contract(cand_map[k])[0]
+        and _validate_record_scientific_contract(ref_map[k])[0]
     ]
     feasible_pairs = [
         (c, r) for c, r in valid_pairs if c.get("ate_feasible", True) and r.get("ate_feasible", True)
@@ -827,6 +1015,11 @@ def compare_paired_records(
         for c, r in common_ate_released
         if (not c.get("is_null_cate", False)) and (not r.get("is_null_cate", False))
     ]
+    common_cate_opened = [
+        (c, r)
+        for c, r in common_cate_released
+        if (not c.get("cate_abstained", False)) and (not r.get("cate_abstained", False))
+    ]
     common_binary_released = [
         (c, r)
         for c, r in common_ate_released
@@ -834,7 +1027,7 @@ def compare_paired_records(
     ]
     common_slope_pairs = [
         (c, r)
-        for c, r in common_cate_released
+        for c, r in common_cate_opened
         if _strict_finite_float(c.get("cate_cal_slope_abs_err")) is not None
         and _strict_finite_float(r.get("cate_cal_slope_abs_err")) is not None
     ]
@@ -1059,6 +1252,7 @@ def compare_paired_records(
         "n_common_ate_released": len(common_ate_released),
         "n_common_laws_ate_released": len(common_laws_ate),
         "n_common_cate_released": len(common_cate_released),
+        "n_common_cate_opened": len(common_cate_opened),
         "n_common_binary_released": len(common_binary_released),
         "candidate_coverage": cand_own,
         "reference_coverage": ref_own,
@@ -1079,6 +1273,7 @@ def aggregate_diagnostic_results(
     threshold: float,
     security_audit: Mapping[str, Any],
     provenance: Mapping[str, Any],
+    expected_job_identities: Sequence[tuple[str, str, int, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Build complete, deterministic diagnostic summary with 3 explicit statuses."""
     # Sort deterministically regardless of parallel worker completion order (AUD-WF-P1-11).
@@ -1087,7 +1282,8 @@ def aggregate_diagnostic_results(
         key=lambda r: (
             str(r.get("suite_name", "")),
             str(r.get("law_id", "")),
-            int(r.get("draw_idx", -1)),
+            int(r.get("draw_idx", -1)) if isinstance(r.get("draw_idx"), int) and not isinstance(r.get("draw_idx"), bool) else -1,
+            str(r.get("eval_condition", "factual")),
             str(r.get("model", "")),
         ),
     )
@@ -1109,6 +1305,62 @@ def aggregate_diagnostic_results(
     if n_invalid > 0:
         invalid_reasons.append(f"invalid_records({n_invalid})")
 
+    # Enforce strict record scientific contract, duplicate-identity check & exact scope membership.
+    requested_suite_set = set(suites)
+    requested_model_set = set(models)
+    seen_identities: set[tuple[str, str, int, str, str]] = set()
+    dup_identities: list[str] = []
+    unselected_suites_seen: set[str] = set()
+    unexpected_models_seen: set[str] = set()
+    contract_failures: list[str] = []
+
+    for r in sorted_recs:
+        sname_r = str(r.get("suite_name", ""))
+        model_r = str(r.get("model", ""))
+        if sname_r not in requested_suite_set:
+            unselected_suites_seen.add(sname_r)
+        if model_r not in requested_model_set:
+            unexpected_models_seen.add(model_r)
+
+        d_raw = r.get("draw_idx")
+        d_int = d_raw if type(d_raw) is int else -1
+        ident = (sname_r, str(r.get("law_id", "")), d_int, str(r.get("eval_condition", "factual")), model_r)
+        if ident in seen_identities:
+            dup_identities.append(f"{sname_r}/{ident[1]}/d{d_int}/{model_r}")
+        else:
+            seen_identities.add(ident)
+
+        if r.get("status") not in ("error", "invalid"):
+            ok_c, reason_c = _validate_record_scientific_contract(r)
+            if not ok_c:
+                contract_failures.append(f"{sname_r}/{ident[1]}/d{d_int}/{model_r}: {reason_c}")
+
+    if dup_identities:
+        invalid_reasons.append(f"duplicate_job_identity({len(dup_identities)})")
+    if unselected_suites_seen:
+        invalid_reasons.append(f"unselected_suite_returned({sorted(unselected_suites_seen)})")
+    if unexpected_models_seen:
+        invalid_reasons.append(f"unexpected_model_returned({sorted(unexpected_models_seen)})")
+    if contract_failures:
+        invalid_reasons.append(f"invalid_record_contract({len(contract_failures)})")
+        n_invalid += len(contract_failures)
+
+    if expected_job_identities is not None:
+        exp_set = set(expected_job_identities)
+        if seen_identities != exp_set:
+            missing_n = len(exp_set - seen_identities)
+            extra_n = len(seen_identities - exp_set)
+            invalid_reasons.append(f"job_identity_set_mismatch(missing={missing_n},extra={extra_n})")
+
+    # Security audit enforcement inside aggregator as well (prevents silent green dashboards).
+    if int(security_audit.get("verified_sealed_jobs_executed", 0)) > 0:
+        invalid_reasons.append("runtime_sealed_isolation_violation")
+    if security_audit.get("unapproved_suites_executed"):
+        invalid_reasons.append("runtime_sealed_isolation_violation")
+    for mod_key in ("sealed_modules_imported", "sealed_modules_imported_in_parent", "sealed_modules_imported_in_workers"):
+        if security_audit.get(mod_key):
+            invalid_reasons.append("runtime_sealed_isolation_violation")
+
     by_suite_models: dict[str, dict[str, Any]] = {}
     by_suite_paired: dict[str, dict[str, Any]] = {}
     by_law_paired: dict[str, dict[str, Any]] = {}
@@ -1117,23 +1369,48 @@ def aggregate_diagnostic_results(
     total_common_ate_released = 0
     for sname in suites:
         s_recs = [r for r in sorted_recs if r.get("suite_name") == sname]
-        by_suite_models[sname] = {
-            m: summarize_model_records([r for r in s_recs if r.get("model") == m]) for m in models
-        }
+        by_suite_models[sname] = {}
+        for m in models:
+            m_recs = [r for r in s_recs if r.get("model") == m]
+            if not m_recs:
+                invalid_reasons.append(f"missing_model_records({sname}:{m})")
+            by_suite_models[sname][m] = summarize_model_records(m_recs)
+
         cand_s = [r for r in s_recs if r.get("model") == candidate_model]
+        cand_keys_s = {
+            (str(r.get("suite_name")), str(r.get("law_id")), int(r.get("draw_idx", -1)), str(r.get("eval_condition", "factual")))
+            for r in cand_s
+            if type(r.get("draw_idx")) is int
+        }
         by_suite_paired[sname] = {}
         for ref in reference_models:
             ref_s = [r for r in s_recs if r.get("model") == ref]
+            ref_keys_s = {
+                (str(r.get("suite_name")), str(r.get("law_id")), int(r.get("draw_idx", -1)), str(r.get("eval_condition", "factual")))
+                for r in ref_s
+                if type(r.get("draw_idx")) is int
+            }
+            if cand_keys_s != ref_keys_s:
+                invalid_reasons.append(
+                    f"missing_paired_model_records({sname}:cand={len(cand_keys_s)},{ref}={len(ref_keys_s)})"
+                )
             comp, s_flags = compare_paired_records(
                 cand_s, ref_s, scope=f"suite:{sname}", ref_model=ref, threshold=threshold
             )
             by_suite_paired[sname][ref] = comp
             flagged.extend(s_flags)
             total_common_ate_released += comp["n_common_ate_released"]
-            # Check for missing/nonfinite metrics on common released draws
+            # Check for missing/nonfinite required metrics across ALL 6 core paired metrics!
             if comp["n_common_ate_feasible_pairs"] > 0 and comp["n_common_ate_released"] == 0:
                 invalid_reasons.append(f"zero_common_released_ate_draws({sname} vs {ref})")
-            for mkey in ("ate_mae_norm", "arm_rmse_norm", "arm_ece_norm", "cov95_pop_ate"):
+            for mkey in (
+                "ate_mae_norm",
+                "pehe_norm",
+                "arm_rmse_norm",
+                "arm_ece_norm",
+                "binary_excess_brier",
+                "cov95_pop_ate",
+            ):
                 mobj = comp["metrics"][mkey]
                 if mobj["n_common"] > 0 and (mobj["candidate"] is None or mobj["reference"] is None):
                     invalid_reasons.append(f"nonfinite_required_metric({sname}:{mkey} vs {ref})")
@@ -1151,6 +1428,17 @@ def aggregate_diagnostic_results(
                 )
                 by_law_paired[lkey][ref] = lcomp
                 flagged.extend(l_flags)
+                for mkey in (
+                    "ate_mae_norm",
+                    "pehe_norm",
+                    "arm_rmse_norm",
+                    "arm_ece_norm",
+                    "binary_excess_brier",
+                    "cov95_pop_ate",
+                ):
+                    mobj = lcomp["metrics"][mkey]
+                    if mobj["n_common"] > 0 and (mobj["candidate"] is None or mobj["reference"] is None):
+                        invalid_reasons.append(f"nonfinite_required_metric({lkey}:{mkey} vs {ref})")
 
     if suites and reference_models and total_common_ate_released == 0:
         if "zero_common_released_ate_draws_overall" not in invalid_reasons:
@@ -1280,11 +1568,12 @@ def render_markdown_dashboard(summary: Mapping[str, Any]) -> str:
             pehe = m["pehe_norm"]
             arm = m["arm_rmse_norm"]
             cov = m["cov95_pop_ate"]
+            pehe_n_note = f" (n={pehe['n_common']})" if pehe["n_common"] != comp["n_common_ate_released"] else ""
             lines.append(
                 f"| `{_esc_md(sname)}` | {comp['n_common_ate_released']} ({comp['n_common_laws_ate_released']}) | "
                 f"{cc['n_released']}/{cc['n_jobs']} | {rc['n_released']}/{rc['n_jobs']} | "
                 f"{_fmt_num(ate['reference'])} / {_fmt_num(ate['candidate'])} | {_esc_md(ate['formatted'])} | "
-                f"{_fmt_num(pehe['reference'])} / {_fmt_num(pehe['candidate'])} | {_esc_md(pehe['formatted'])} | "
+                f"{_fmt_num(pehe['reference'])} / {_fmt_num(pehe['candidate'])}{pehe_n_note} | {_esc_md(pehe['formatted'])} | "
                 f"{_fmt_num(arm['reference'])} / {_fmt_num(arm['candidate'])} | {_esc_md(arm['formatted'])} | "
                 f"{_fmt_num(cov['reference'], 3)} / {_fmt_num(cov['candidate'], 3)} | {_esc_md(cov['formatted'])} |"
             )
@@ -1296,6 +1585,33 @@ def render_markdown_dashboard(summary: Mapping[str, Any]) -> str:
     lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _load_authoritative_registry_strict(reg_path: Path) -> dict[str, Any]:
+    """AUD-WF-C2-P1-02: Load single-pass registry strictly; NEVER overwrite a corrupt/unreadable ledger."""
+    if not reg_path.exists():
+        return {"schema_version": "prior_dev_auth_registry_v1", "runs": []}
+    if not reg_path.is_file():
+        raise RuntimeError(f"Authoritative registry path is not a regular file: {reg_path}")
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unreadable or corrupted authoritative registry {reg_path} (refusing to overwrite): "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        raise RuntimeError(
+            f"Malformed authoritative registry {reg_path} (expected JSON object with 'runs' list; refusing to overwrite)"
+        )
+    return data
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def _select_suites(
@@ -1477,16 +1793,43 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: Single-axis parallelism rule violated: do not combine --workers > 1 with --n-fold-jobs > 1.", file=sys.stderr)
         return 1
 
+    if not math.isfinite(float(args.regression_threshold)) or float(args.regression_threshold) <= 0.0:
+        print(f"ERROR: --regression-threshold must be finite and > 0, got {args.regression_threshold!r}.", file=sys.stderr)
+        return 1
+
     git_id = _git_identity(repo)
     if args.mode == "authoritative":
+        if abs(float(args.regression_threshold) - AUTHORITATIVE_REGRESSION_THRESHOLD) > BOUNDARY_EPS:
+            print(
+                f"ERROR: --mode authoritative locks --regression-threshold to "
+                f"{AUTHORITATIVE_REGRESSION_THRESHOLD} (refusing override {args.regression_threshold!r}).",
+                file=sys.stderr,
+            )
+            return 1
+        if int(args.n_fold_jobs) != 1:
+            print(
+                f"ERROR: --mode authoritative requires --n-fold-jobs 1 (got {args.n_fold_jobs}).",
+                file=sys.stderr,
+            )
+            return 1
         if args.neural_device != "cpu":
             print("ERROR: --mode authoritative requires CPU-only execution (--neural-device cpu).", file=sys.stderr)
             return 1
         if args.max_draws is not None:
             print("ERROR: --max-draws truncation is forbidden in --mode authoritative.", file=sys.stderr)
             return 1
-        if len(reference_models) < 2:
-            print("ERROR: --mode authoritative requires dual reference baselines + 1 candidate (e.g. V35_BASE,round9_unified,round10_unified).", file=sys.stderr)
+        if len(models) != 3 or len(reference_models) != 2:
+            print(
+                "ERROR: --mode authoritative requires exact 3-model roster (2 reference baselines + 1 candidate, "
+                "e.g. V35_BASE,round9_unified,round10_unified).",
+                file=sys.stderr,
+            )
+            return 1
+        if candidate_model.lower() in ("v35_base", "base", "default"):
+            print(
+                f"ERROR: --mode authoritative refuses V35_BASE alias as --candidate ({candidate_model!r}).",
+                file=sys.stderr,
+            )
             return 1
         if git_id["git_dirty_bytes"] != 0:
             print(f"ERROR: --mode authoritative requires a spotless repo (dirty_bytes={git_id['git_dirty_bytes']}).", file=sys.stderr)
@@ -1522,7 +1865,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    if summary_json_path.exists() or summary_md_path.exists():
+    if summary_json_path.exists() ^ summary_md_path.exists():
+        print(
+            f"ERROR: Interrupted partial summary publication detected in {out_dir} "
+            f"(summary.json={summary_json_path.exists()}, summary.md={summary_md_path.exists()}); "
+            f"refusing to resume or overwrite partial archive.",
+            file=sys.stderr,
+        )
+        return 1
+    if summary_json_path.exists() and summary_md_path.exists():
         print(
             f"ERROR: Published summary already exists in {out_dir}; archives are immutable.",
             file=sys.stderr,
@@ -1544,29 +1895,57 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: Failed constructing model preset {m!r}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
 
-    # Single-pass authoritative anti-overfitting registry check (AUD-WF-P1-03)
+    if args.mode == "authoritative" and len(set(model_config_shas.values())) != len(models):
+        print(
+            f"ERROR: --mode authoritative requires 3 distinct canonical model configs, "
+            f"but duplicate config SHA-256 detected: {model_config_shas}",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Single-pass authoritative anti-overfitting registry check (AUD-WF-P1-03 / C2-P1-02):
+    # Strictly parse on BOTH fresh and --resume runs; NEVER silently overwrite a corrupt registry!
     reg_path = args.registry_path.resolve() if args.registry_path else (out_dir.parent / ".prior_dev_authoritative_registry.json")
     auth_key = f"r{args.round}|{git_id['git_head']}|{git_id['oci_tree_sha1']}|{candidate_model}|{model_config_shas[candidate_model]}"
-    if args.mode == "authoritative" and not args.resume and reg_path.is_file():
+    attempt_id: str | None = None
+    if args.mode == "authoritative":
         try:
-            reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(f"ERROR: Corrupted authoritative registry {reg_path}: {exc}", file=sys.stderr)
+            reg_data = _load_authoritative_registry_strict(reg_path)
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         prior_hits = [e for e in reg_data.get("runs", []) if e.get("auth_key") == auth_key]
-        if prior_hits and not args.reauthorize_reason.strip():
-            print(
-                f"ERROR: Authoritative prior-dev pass ALREADY executed for {auth_key} "
-                f"(out_dir={prior_hits[-1].get('out_dir')}). Single-pass anti-overfitting lock active; "
-                f"supply --reauthorize-reason ONLY under explicit human re-authorization.",
-                file=sys.stderr,
-            )
-            return 1
+        if args.resume:
+            matching_out = [e for e in prior_hits if e.get("out_dir") == str(out_dir)]
+            if not matching_out:
+                print(
+                    f"ERROR: --resume in --mode authoritative requires a prior in-progress registry entry "
+                    f"for {auth_key} at {out_dir} in {reg_path}.",
+                    file=sys.stderr,
+                )
+                return 1
+            if any(e.get("status", "completed") == "completed" for e in matching_out):
+                print(
+                    f"ERROR: Authoritative prior-dev pass for {auth_key} at {out_dir} is ALREADY completed.",
+                    file=sys.stderr,
+                )
+                return 1
+            attempt_id = str(matching_out[-1].get("attempt_id") or "")
+        else:
+            if prior_hits and not args.reauthorize_reason.strip():
+                print(
+                    f"ERROR: Authoritative prior-dev pass ALREADY registered for {auth_key} "
+                    f"(status={prior_hits[-1].get('status', 'completed')}, out_dir={prior_hits[-1].get('out_dir')}). "
+                    f"Single-pass anti-overfitting lock active; supply --reauthorize-reason ONLY under explicit human re-authorization.",
+                    file=sys.stderr,
+                )
+                return 1
 
     # Enumerate concrete job manifest strictly from approved dev specs.
     jobs_dir = out_dir / "jobs"
     job_specs: list[dict[str, Any]] = []
     expected_job_keys: list[str] = []
+    expected_job_identities: list[tuple[str, str, int, str, str]] = []
 
     for spec in selected:
         n_draws = min(spec.default_draws, args.max_draws) if args.max_draws is not None else spec.default_draws
@@ -1577,6 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
                     safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
                     jkey = f"{spec.suite_name}__{law_id}__d{draw_idx}__{safe_model}"
                     expected_job_keys.append(jkey)
+                    expected_job_identities.append((spec.suite_name, law_id, int(draw_idx), "factual", model))
                     job_prov = {
                         "git_head": git_id["git_head"],
                         "oci_tree_sha1": git_id["oci_tree_sha1"],
@@ -1585,6 +1965,7 @@ def main(argv: list[str] | None = None) -> int:
                         "loader_function": spec.loader_function,
                         "law_id": law_id,
                         "draw_idx": int(draw_idx),
+                        "eval_condition": "factual",
                         "model": model,
                         "model_config_sha256": model_config_shas[model],
                         "seed": int(args.seed),
@@ -1600,6 +1981,7 @@ def main(argv: list[str] | None = None) -> int:
                             "law_idx": law_idx,
                             "law_id": law_id,
                             "draw_idx": int(draw_idx),
+                            "eval_condition": "factual",
                             "model": model,
                             "seed": int(args.seed),
                             "n_fold_jobs": int(args.n_fold_jobs),
@@ -1647,9 +2029,26 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         jobs_dir.mkdir(parents=True, exist_ok=True)
-        tmp_m = manifest_path.with_suffix(".json.tmp")
-        tmp_m.write_text(json.dumps(run_manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-        tmp_m.replace(manifest_path)
+        _write_json_atomic(manifest_path, run_manifest)
+        # Register authoritative pass BEFORE executing any job (closes interrupted-attempt peeking!).
+        if args.mode == "authoritative":
+            try:
+                reg_obj = _load_authoritative_registry_strict(reg_path)
+            except RuntimeError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            attempt_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{os.getpid()}"
+            reg_obj["runs"].append(
+                {
+                    "attempt_id": attempt_id,
+                    "auth_key": auth_key,
+                    "status": "in_progress",
+                    "started_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "out_dir": str(out_dir),
+                    "reauthorize_reason": args.reauthorize_reason.strip() or None,
+                }
+            )
+            _write_json_atomic(reg_path, reg_obj)
 
     # Execute jobs
     n_workers = max(1, int(args.workers))
@@ -1664,14 +2063,20 @@ def main(argv: list[str] | None = None) -> int:
             for fut in as_completed(futs):
                 records.append(fut.result())
 
-    # Runtime sealed-isolation accounting (not a hardcoded constant!)
-    sealed_mods_loaded = sorted(
-        m
-        for m in sys.modules
-        if any(tok in m.lower() for tok in FORBIDDEN_SUITE_TOKENS) and "anti_cheating" not in m.lower()
+    # Runtime sealed-isolation accounting across BOTH parent AND all spawned worker processes!
+    sealed_mods_parent = _detect_sealed_modules_in_process()
+    sealed_mods_workers = sorted(
+        {
+            str(m)
+            for r in records
+            for m in (r.get("worker_sealed_modules_imported") or [])
+            if isinstance(m, str) and m.strip()
+        }
     )
+    sealed_mods_all = sorted(set(sealed_mods_parent) | set(sealed_mods_workers))
+    selected_suite_names = [s.suite_name for s in selected]
     executed_suites = sorted({str(r.get("suite_name")) for r in records})
-    unapproved_executed = sorted(set(executed_suites) - set(MANIFEST_BY_NAME))
+    unapproved_executed = sorted(set(executed_suites) - set(selected_suite_names))
     sealed_jobs_executed = sum(
         1
         for r in records
@@ -1681,7 +2086,9 @@ def main(argv: list[str] | None = None) -> int:
 
     security_audit = {
         "verified_sealed_jobs_executed": sealed_jobs_executed,
-        "sealed_modules_imported_in_parent": sealed_mods_loaded,
+        "sealed_modules_imported": sealed_mods_all,
+        "sealed_modules_imported_in_parent": sealed_mods_parent,
+        "sealed_modules_imported_in_workers": sealed_mods_workers,
         "unapproved_suites_executed": unapproved_executed,
         "retired_sealed_blocked_count": len(retired_list),
         "all_source_sha256_verified": True,
@@ -1705,7 +2112,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = aggregate_diagnostic_results(
         records,
-        suites=[s.suite_name for s in selected],
+        suites=selected_suite_names,
         models=models,
         candidate_model=candidate_model,
         reference_models=reference_models,
@@ -1713,43 +2120,53 @@ def main(argv: list[str] | None = None) -> int:
         threshold=float(args.regression_threshold),
         security_audit=security_audit,
         provenance=provenance,
+        expected_job_identities=expected_job_identities,
     )
-    if sealed_jobs_executed > 0 or unapproved_executed or sealed_mods_loaded:
-        summary["diagnostic_status"] = "INVALID_OR_INCOMPLETE"
-        summary["invalid_reasons"].append("runtime_sealed_isolation_violation")
 
-    # Atomic summary publication
-    tmp_json = summary_json_path.with_suffix(".json.tmp")
-    tmp_json.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-    tmp_json.replace(summary_json_path)
-
+    # Atomic summary publication: stage BOTH temp files completely before replacing either.
     md_text = render_markdown_dashboard(summary)
     tmp_md = summary_md_path.with_suffix(".md.tmp")
+    tmp_json = summary_json_path.with_suffix(".json.tmp")
     tmp_md.write_text(md_text, encoding="utf-8")
+    tmp_json.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     tmp_md.replace(summary_md_path)
+    tmp_json.replace(summary_json_path)
 
-    # Record authoritative pass in single-pass registry
+    # Update authoritative pass in single-pass registry strictly (never clobbering a corrupt file).
     if args.mode == "authoritative":
-        reg_obj = {"runs": []}
-        if reg_path.is_file():
-            try:
-                reg_obj = json.loads(reg_path.read_text(encoding="utf-8"))
-            except Exception:
-                reg_obj = {"runs": []}
-        reg_obj.setdefault("runs", []).append(
-            {
-                "auth_key": auth_key,
-                "recorded_utc": summary["generated_utc"],
-                "out_dir": str(out_dir),
-                "diagnostic_status": summary["diagnostic_status"],
-                "summary_sha256": _sha256_file(summary_json_path),
-                "reauthorize_reason": args.reauthorize_reason.strip() or None,
-            }
-        )
-        reg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_reg = reg_path.with_suffix(".json.tmp")
-        tmp_reg.write_text(json.dumps(reg_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        tmp_reg.replace(reg_path)
+        try:
+            reg_obj = _load_authoritative_registry_strict(reg_path)
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        updated = False
+        for entry in reversed(reg_obj["runs"]):
+            if (
+                entry.get("auth_key") == auth_key
+                and entry.get("out_dir") == str(out_dir)
+                and (not attempt_id or entry.get("attempt_id") == attempt_id)
+                and entry.get("status") == "in_progress"
+            ):
+                entry["status"] = "completed"
+                entry["completed_utc"] = summary["generated_utc"]
+                entry["diagnostic_status"] = summary["diagnostic_status"]
+                entry["summary_sha256"] = _sha256_file(summary_json_path)
+                updated = True
+                break
+        if not updated:
+            reg_obj["runs"].append(
+                {
+                    "attempt_id": attempt_id,
+                    "auth_key": auth_key,
+                    "status": "completed",
+                    "completed_utc": summary["generated_utc"],
+                    "out_dir": str(out_dir),
+                    "diagnostic_status": summary["diagnostic_status"],
+                    "summary_sha256": _sha256_file(summary_json_path),
+                    "reauthorize_reason": args.reauthorize_reason.strip() or None,
+                }
+            )
+        _write_json_atomic(reg_path, reg_obj)
 
     status = summary["diagnostic_status"]
     print(

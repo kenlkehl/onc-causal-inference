@@ -302,6 +302,157 @@ def _path_is_inside(candidate: Path, parent: Path) -> bool:
         return False
 
 
+def _find_symbol_mutations_ast(
+    tree: ast.Module, watched_names: frozenset[str]
+) -> list[str]:
+    """AUD-WF-P0-08: Detect re-declarations or post-declaration mutations of frozen registries."""
+    violations: list[str] = []
+    first_decl_nodes: dict[str, ast.AST] = {}
+    decl_counts: dict[str, int] = {nm: 0 for nm in watched_names}
+
+    for node in tree.body:
+        name = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            name = node.targets[0].id
+        if name in watched_names:
+            decl_counts[name] += 1
+            if name not in first_decl_nodes:
+                first_decl_nodes[name] = node
+            else:
+                violations.append(
+                    f"Duplicate top-level assignment to {name} at line {getattr(node, 'lineno', '?')}"
+                )
+
+    allowed_decl_ids = {id(n) for n in first_decl_nodes.values()}
+    mutating_methods = frozenset(
+        {
+            "add",
+            "update",
+            "discard",
+            "remove",
+            "clear",
+            "pop",
+            "popitem",
+            "setdefault",
+            "append",
+            "extend",
+            "insert",
+            "intersection_update",
+            "difference_update",
+            "symmetric_difference_update",
+        }
+    )
+
+    def _walk_target(tgt: ast.AST, lineno: Any) -> None:
+        if isinstance(tgt, ast.Name) and tgt.id in watched_names:
+            violations.append(f"Post-declaration assignment/deletion of {tgt.id} at line {lineno}")
+        elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id in watched_names:
+            violations.append(f"Subscript mutation of {tgt.value.id} at line {lineno}")
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for elt in tgt.elts:
+                _walk_target(elt, lineno)
+
+    for node in ast.walk(tree):
+        if id(node) in allowed_decl_ids:
+            continue
+        lineno = getattr(node, "lineno", "?")
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                _walk_target(t, lineno)
+        elif isinstance(node, ast.AnnAssign):
+            _walk_target(node.target, lineno)
+        elif isinstance(node, ast.AugAssign):
+            _walk_target(node.target, lineno)
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                _walk_target(t, lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in mutating_methods
+                and isinstance(func.value, ast.Name)
+                and func.value.id in watched_names
+            ):
+                violations.append(
+                    f"Mutating method call {func.value.id}.{func.attr}() at line {lineno}"
+                )
+            elif isinstance(func, ast.Name) and func.id == "setattr" and len(node.args) >= 2:
+                arg1 = node.args[1]
+                if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str) and arg1.value in watched_names:
+                    violations.append(f"Dynamic setattr() targeting {arg1.value} at line {lineno}")
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr in ("update", "__setitem__", "pop", "setdefault")
+                and isinstance(func.value, ast.Call)
+                and isinstance(func.value.func, ast.Name)
+                and func.value.func.id == "globals"
+            ):
+                violations.append(f"Dynamic globals().{func.attr}() mutation at line {lineno}")
+
+    return violations
+
+
+def _git_verify_commit_and_oci(
+    repo: Path, commit_sha: str, expected_oci_tree: str | None
+) -> tuple[bool, str | None, list[str]]:
+    """Verify commit_sha resolves to a real Git commit object, is an ancestor of HEAD, and matches HEAD:oci."""
+    errs: list[str] = []
+    t_p = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-t", commit_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if t_p.returncode != 0:
+        return False, None, [f"Pinned SHA {commit_sha} not found in git: {t_p.stderr.strip()}"]
+    obj_type = t_p.stdout.strip()
+    if obj_type != "commit":
+        return False, None, [f"Pinned SHA {commit_sha} is git object type {obj_type!r}, expected 'commit'"]
+
+    anc_p = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit_sha, "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if anc_p.returncode != 0:
+        errs.append(f"Pinned commit {commit_sha} is not an ancestor of HEAD")
+
+    p_oci = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"{commit_sha}:oci"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p_oci.returncode != 0:
+        errs.append(f"Pinned commit {commit_sha}:oci not resolvable: {p_oci.stderr.strip()}")
+        return False, None, errs
+
+    pin_oci_tree = p_oci.stdout.strip()
+    if expected_oci_tree is not None and pin_oci_tree != expected_oci_tree:
+        errs.append(f"Estimator tree drift: pinned {commit_sha}:oci ({pin_oci_tree}) != HEAD:oci ({expected_oci_tree})")
+    return (not errs), pin_oci_tree, errs
+
+
+def _parse_utc_iso(raw: Any, field_name: str) -> tuple[dt.datetime | None, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, f"Missing or non-string {field_name}"
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None, f"Invalid ISO-8601 timestamp in {field_name}: {raw!r}"
+    if parsed.tzinfo is None:
+        return None, f"{field_name} must include explicit UTC timezone: {raw!r}"
+    return parsed.astimezone(dt.timezone.utc), None
+
+
 def check_anti_cheating_and_retired(repo: Path) -> tuple[dict[str, Any], list[str]]:
     """AUD-WF-P0-08: Verify canonical run_sealed_eval.py has complete append-only retired set + empty active registries."""
     ac_path = _locate_anti_cheating(repo)
@@ -388,6 +539,22 @@ def check_anti_cheating_and_retired(repo: Path) -> tuple[dict[str, Any], list[st
                         f"ACTIVE_SUITE_SPECS must be empty, found keys: {active_specs_keys}"
                     )
 
+        # 4. Detect ANY post-declaration re-assignment or in-place mutation of the 3 registries!
+        _, s_tree, s_err = _safe_read_and_parse(sealed_runner_path)
+        if s_err is None and s_tree is not None:
+            muts = _find_symbol_mutations_ast(
+                s_tree,
+                frozenset(
+                    {
+                        "RETIRED_CONSUMED_SEALED_SUITES",
+                        "ACTIVE_FRESH_SEALED_SUITES",
+                        "ACTIVE_SUITE_SPECS",
+                    }
+                ),
+            )
+            for m in muts:
+                errors.append(f"Post-declaration registry mutation in run_sealed_eval.py: {m}")
+
     result = {
         "name": "anti_cheating_and_retired_registry",
         "status": "PASS" if not errors else "FAIL",
@@ -434,6 +601,11 @@ def check_legacy_file_hashes(repo: Path) -> tuple[dict[str, Any], set[str]]:
             )
 
     errors: list[str] = []
+    if missing:
+        errors.append(
+            f"Missing {len(missing)}/{len(LEGACY_V1_V2_EXPECTED_SHA256S)} required frozen legacy V1/V2 file(s): "
+            f"{sorted(missing)}"
+        )
     if mismatches:
         errors.append(
             f"Modified frozen legacy V1/V2 file(s) ({[m['file'] for m in mismatches]}); "
@@ -444,7 +616,7 @@ def check_legacy_file_hashes(repo: Path) -> tuple[dict[str, Any], set[str]]:
         "status": "PASS" if not errors else "FAIL",
         "verified_count": len(verified_legacy),
         "expected_count": len(LEGACY_V1_V2_EXPECTED_SHA256S),
-        "missing_legacy_files": missing,
+        "missing_legacy_files": sorted(missing),
         "modified_legacy_files": mismatches,
         "errors": errors,
     }
@@ -700,14 +872,37 @@ def _compute_ast_v35_default_config(uv3_path: Path) -> tuple[dict[str, Any] | No
     return eff, digest, errors
 
 
+def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(verdicts, dict):
+        return [f"Missing {field_label} object"]
+    for role, ok_statuses in (
+        ("honesty", ("APPROVED",)),
+        ("auditor", ("APPROVED",)),
+        ("astra_bridge", ("PASS", "APPROVED")),
+    ):
+        v = verdicts.get(role)
+        if not isinstance(v, dict):
+            errs.append(f"Missing {field_label} verdict for {role}")
+            continue
+        if v.get("status") not in ok_statuses:
+            errs.append(f"{field_label}.{role}.status is {v.get('status')!r}, expected {ok_statuses}")
+        if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
+            errs.append(f"{field_label}.{role} has nonzero open_p0/open_p1")
+        if not isinstance(v.get("report_sha256"), str) or not _HEX64_RE.match(str(v.get("report_sha256"))):
+            errs.append(f"{field_label}.{role} missing 64-hex report_sha256")
+    return errs
+
+
 def check_default_preset(
     repo: Path,
     *,
     allow_promoted: bool,
     freeze_mode: bool,
     promotion_auth_record: Path | None,
+    retired_suites: list[str],
 ) -> dict[str, Any]:
-    """AUD-WF-P1-07: Authenticate complete V35_BASE effective default config SHA-256."""
+    """AUD-WF-P1-07 / C2-P0-01: Authenticate V35_BASE digest OR cryptographically bound promotion record."""
     uv3_path = _locate_unified_v3(repo)
     if uv3_path is None:
         return {
@@ -726,19 +921,85 @@ def check_default_preset(
         if promotion_auth_record is not None:
             try:
                 pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
-                promo_auth_ok = bool(
-                    isinstance(pdata, dict)
-                    and pdata.get("promotion_eligible") is True
-                    and pdata.get("authoritative_sealed_verified") is True
-                    and pdata.get("explicit_user_promotion_approved") is True
-                )
-                if not promo_auth_ok:
-                    errors.append(
-                        f"--promotion-auth-record {promotion_auth_record} lacks required True fields "
-                        f"(promotion_eligible, authoritative_sealed_verified, explicit_user_promotion_approved)"
-                    )
             except Exception as exc:
                 errors.append(f"Failed reading --promotion-auth-record: {type(exc).__name__}: {exc}")
+                pdata = None
+            if pdata is not None:
+                p_errs: list[str] = []
+                if not isinstance(pdata, dict):
+                    p_errs.append("--promotion-auth-record must be a JSON object")
+                else:
+                    if pdata.get("schema_version") != "oci_promotion_auth_v1":
+                        p_errs.append(
+                            f"promotion_auth schema_version={pdata.get('schema_version')!r} "
+                            f"(expected 'oci_promotion_auth_v1')"
+                        )
+                    rnd = pdata.get("round")
+                    if type(rnd) is not int or rnd < 1:
+                        p_errs.append(f"promotion_auth invalid/missing integer round={rnd!r}")
+
+                    ginfo = _git_info(repo)
+                    for hk in ("execution_head", "oci_tree_sha1"):
+                        hv = pdata.get(hk)
+                        if not isinstance(hv, str) or not _HEX40_RE.match(hv):
+                            p_errs.append(f"promotion_auth invalid/missing 40-hex {hk!r}")
+                    if ginfo.get("ok"):
+                        if pdata.get("execution_head") != ginfo["head_sha"]:
+                            p_errs.append(
+                                f"promotion_auth execution_head ({pdata.get('execution_head')}) != "
+                                f"HEAD ({ginfo['head_sha']})"
+                            )
+                        if pdata.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
+                            p_errs.append(
+                                f"promotion_auth oci_tree_sha1 ({pdata.get('oci_tree_sha1')}) != "
+                                f"HEAD:oci ({ginfo['oci_tree_sha1']})"
+                            )
+                    else:
+                        p_errs.append(f"promotion_auth cannot bind git identity: {ginfo.get('error')}")
+
+                    cfg_sha = pdata.get("approved_default_config_sha256")
+                    if not isinstance(cfg_sha, str) or not _HEX64_RE.match(cfg_sha):
+                        p_errs.append("promotion_auth invalid/missing 64-hex approved_default_config_sha256")
+                    elif actual_sha is None or cfg_sha != actual_sha:
+                        p_errs.append(
+                            f"promotion_auth approved_default_config_sha256 ({cfg_sha}) != "
+                            f"live UnifiedCausalPipelineV35 config digest ({actual_sha})"
+                        )
+
+                    for bkey in (
+                        "promotion_eligible",
+                        "authoritative_sealed_verified",
+                        "explicit_user_promotion_approved",
+                    ):
+                        if pdata.get(bkey) is not True:
+                            p_errs.append(f"promotion_auth requires {bkey} == True")
+
+                    ret_suite = pdata.get("retired_sealed_suite")
+                    if not isinstance(ret_suite, str) or not ret_suite.strip():
+                        p_errs.append("promotion_auth missing retired_sealed_suite")
+                    elif ret_suite not in set(retired_suites):
+                        p_errs.append(
+                            f"promotion_auth retired_sealed_suite {ret_suite!r} is NOT retired in "
+                            f"RETIRED_CONSUMED_SEALED_SUITES"
+                        )
+
+                    ref_str = pdata.get("user_approval_ref")
+                    if not isinstance(ref_str, str) or not ref_str.strip():
+                        p_errs.append("promotion_auth missing non-empty user_approval_ref")
+
+                    _, ts_err = _parse_utc_iso(pdata.get("approved_utc"), "promotion_auth.approved_utc")
+                    if ts_err:
+                        p_errs.append(ts_err)
+
+                    p_errs.extend(
+                        _validate_unanimous_verdicts(
+                            pdata.get("final_audit_verdicts"), field_label="final_audit_verdicts"
+                        )
+                    )
+                if p_errs:
+                    errors.extend(p_errs)
+                else:
+                    promo_auth_ok = True
         elif freeze_mode:
             errors.append("--allow-promoted in --freeze-mode requires a valid --promotion-auth-record")
     else:
@@ -819,10 +1080,19 @@ def check_freeze_identity_and_cleanliness(
                 f"--freeze-worktree is dirty ({freeze_git['status_bytes']} bytes): "
                 f"{freeze_git['dirty_entries_preview'][:5]}"
             )
-        if freeze_mode and not freeze_git["detached_head"]:
-            errors.append(
-                f"--freeze-mode requires detached HEAD, but worktree is attached to branch {freeze_git['branch']!r}"
-            )
+        if freeze_mode:
+            if not repo_git["detached_head"]:
+                errors.append(
+                    f"--freeze-mode requires detached HEAD on --repo, but it is attached to branch {repo_git['branch']!r}"
+                )
+            if not freeze_git["detached_head"]:
+                errors.append(
+                    f"--freeze-mode requires detached HEAD on --freeze-worktree, but it is attached to branch {freeze_git['branch']!r}"
+                )
+            if expected_commit is None:
+                errors.append("--freeze-mode requires explicit --expected-commit <40-hex>")
+            if expected_oci_tree is None:
+                errors.append("--freeze-mode requires explicit --expected-oci-tree <40-hex>")
         if expected_commit is not None:
             if not _HEX40_RE.match(expected_commit):
                 errors.append(f"--expected-commit is not valid 40-hex: {expected_commit!r}")
@@ -846,6 +1116,7 @@ def check_freeze_identity_and_cleanliness(
         "freeze_worktree": str(target_freeze),
         "head_sha": freeze_git.get("head_sha"),
         "oci_tree_sha1": freeze_git.get("oci_tree_sha1"),
+        "repo_detached_head": repo_git.get("detached_head"),
         "detached_head": freeze_git.get("detached_head"),
         "repo_status_bytes_pre": repo_git.get("status_bytes"),
         "freeze_status_bytes_pre": freeze_git.get("status_bytes"),
@@ -925,32 +1196,21 @@ def check_runner_freeze_pins(
             if sealed_pin and sealed_pin != expected_frozen_estimator_commit:
                 errors.append(f"Sealed pin {sealed_pin} != expected {expected_frozen_estimator_commit}")
 
-    # Verify pinned estimator commit exists in git and has identical `oci` tree to HEAD:oci.
+    # Verify pinned estimator commit is a genuine Git commit object (not a raw tree SHA),
+    # is an ancestor of HEAD, and has identical `oci` tree to HEAD:oci.
     pin_oci_tree: str | None = None
     head_oci_tree: str | None = None
     if dev_pin and sealed_pin and dev_pin == sealed_pin and _HEX40_RE.match(dev_pin):
-        p_oci = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", f"{dev_pin}:oci"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
         h_oci = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD:oci"],
             capture_output=True,
             text=True,
             check=False,
         )
-        if p_oci.returncode != 0:
-            errors.append(f"Pinned estimator commit {dev_pin} not resolvable in git: {p_oci.stderr.strip()}")
-        else:
-            pin_oci_tree = p_oci.stdout.strip()
         if h_oci.returncode == 0:
             head_oci_tree = h_oci.stdout.strip()
-        if pin_oci_tree and head_oci_tree and pin_oci_tree != head_oci_tree:
-            errors.append(
-                f"Estimator tree drift: pinned {dev_pin}:oci ({pin_oci_tree}) != HEAD:oci ({head_oci_tree})"
-            )
+        _, pin_oci_tree, pin_errs = _git_verify_commit_and_oci(repo, dev_pin, head_oci_tree)
+        errors.extend(pin_errs)
 
     return {
         "name": "dual_runner_freeze_pins",
@@ -965,7 +1225,7 @@ def check_runner_freeze_pins(
 
 
 def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dict[str, Any]:
-    """AUD-WF-P0-01: Validate machine-verifiable authorization_rN.json against live repo identity."""
+    """AUD-WF-P0-01: Validate full machine-verifiable authorization_rN.json against live repo identity."""
     if auth_record_path is None:
         return {
             "name": "authorization_record",
@@ -1000,6 +1260,13 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
 
     if rec.get("schema_version") != "oci_round_auth_v1":
         errors.append(f"Unexpected schema_version={rec.get('schema_version')!r} (expected 'oci_round_auth_v1')")
+    rnd = rec.get("round")
+    if type(rnd) is not int or rnd < 1:
+        errors.append(f"Invalid or missing integer round={rnd!r}")
+    milestone = rec.get("milestone")
+    if not isinstance(milestone, str) or not milestone.strip():
+        errors.append("Missing non-empty milestone")
+
     ginfo = _git_info(repo)
     for k in ("execution_head", "frozen_estimator_commit", "oci_tree_sha1"):
         val = rec.get(k)
@@ -1010,48 +1277,59 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
             errors.append(f"execution_head {rec.get('execution_head')} != repo HEAD {ginfo['head_sha']}")
         if rec.get("oci_tree_sha1") and rec.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
             errors.append(f"oci_tree_sha1 {rec.get('oci_tree_sha1')} != HEAD:oci {ginfo['oci_tree_sha1']}")
-
-    verdicts = rec.get("verdicts")
-    if not isinstance(verdicts, dict):
-        errors.append("Missing verdicts object")
+        est_c = rec.get("frozen_estimator_commit")
+        if isinstance(est_c, str) and _HEX40_RE.match(est_c):
+            _, _, est_errs = _git_verify_commit_and_oci(repo, est_c, ginfo.get("oci_tree_sha1"))
+            errors.extend(est_errs)
     else:
-        for role, ok_statuses in (
-            ("honesty", ("APPROVED",)),
-            ("auditor", ("APPROVED",)),
-            ("astra_bridge", ("PASS", "APPROVED")),
-        ):
-            v = verdicts.get(role)
-            if not isinstance(v, dict):
-                errors.append(f"Missing verdict for {role}")
-                continue
-            if v.get("status") not in ok_statuses:
-                errors.append(f"Verdict for {role} is {v.get('status')!r}, expected {ok_statuses}")
-            if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
-                errors.append(f"Verdict for {role} has nonzero open_p0/open_p1")
-            if not isinstance(v.get("report_sha256"), str) or not _HEX64_RE.match(str(v.get("report_sha256"))):
-                errors.append(f"Verdict for {role} missing 64-hex report_sha256")
+        errors.append(f"Cannot verify authorization git identity: {ginfo.get('error')}")
+
+    locked = rec.get("locked_artifact_sha256s")
+    if not isinstance(locked, dict):
+        errors.append("Missing locked_artifact_sha256s object")
+    else:
+        for lk in ("protocol", "dgp_generator", "anti_cheating", "dev_runner", "sealed_runner"):
+            lv = locked.get(lk)
+            if not isinstance(lv, str) or not _HEX64_RE.match(lv):
+                errors.append(f"locked_artifact_sha256s missing valid 64-hex digest for {lk!r}")
+
+    errors.extend(_validate_unanimous_verdicts(rec.get("verdicts"), field_label="verdicts"))
 
     pdd = rec.get("prior_dev_disposition")
     if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
         errors.append("Missing or invalid prior_dev_disposition (must be COMPLETE_NO_FLAGS or REVIEW_REQUIRED)")
-    elif pdd.get("status") == "REVIEW_REQUIRED" and pdd.get("human_disposition") != "APPROVED":
-        errors.append("prior_dev_disposition is REVIEW_REQUIRED without human_disposition == 'APPROVED'")
+    else:
+        if not isinstance(pdd.get("summary_sha256"), str) or not _HEX64_RE.match(str(pdd.get("summary_sha256"))):
+            errors.append("prior_dev_disposition missing 64-hex summary_sha256")
+        hdisp = pdd.get("human_disposition")
+        if pdd.get("status") == "REVIEW_REQUIRED" and hdisp != "APPROVED":
+            errors.append("prior_dev_disposition is REVIEW_REQUIRED without human_disposition == 'APPROVED'")
+        elif pdd.get("status") == "COMPLETE_NO_FLAGS" and hdisp not in ("APPROVED", "N/A"):
+            errors.append("prior_dev_disposition human_disposition must be 'APPROVED' or 'N/A'")
+
+    custody = rec.get("claim_custody_authority")
+    if not isinstance(custody, dict):
+        errors.append("Missing claim_custody_authority object")
+    else:
+        for ck in ("durable_root", "execution_host", "continuity_mode"):
+            cv = custody.get(ck)
+            if not isinstance(cv, str) or not cv.strip():
+                errors.append(f"claim_custody_authority missing non-empty {ck!r}")
 
     if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
         errors.append("Missing coordinator_authorization == '[UNSEAL_AUTHORIZED]'")
 
-    exp = rec.get("expires_utc")
-    if not isinstance(exp, str):
-        errors.append("Missing expires_utc")
-    else:
-        try:
-            exp_dt = dt.datetime.fromisoformat(exp.replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                errors.append("expires_utc must include UTC timezone")
-            elif exp_dt <= dt.datetime.now(dt.timezone.utc):
-                errors.append(f"Authorization record expired at {exp}")
-        except ValueError:
-            errors.append(f"Invalid expires_utc timestamp: {exp!r}")
+    auth_dt, auth_err = _parse_utc_iso(rec.get("authorized_utc"), "authorized_utc")
+    if auth_err:
+        errors.append(auth_err)
+    exp_dt, exp_err = _parse_utc_iso(rec.get("expires_utc"), "expires_utc")
+    if exp_err:
+        errors.append(exp_err)
+    if auth_dt is not None and exp_dt is not None:
+        if auth_dt >= exp_dt:
+            errors.append("authorized_utc must be strictly earlier than expires_utc")
+    if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
+        errors.append(f"Authorization record expired at {rec.get('expires_utc')}")
 
     return {
         "name": "authorization_record",
@@ -1231,6 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_promoted=args.allow_promoted,
             freeze_mode=args.freeze_mode,
             promotion_auth_record=args.promotion_auth_record.resolve() if args.promotion_auth_record else None,
+            retired_suites=retired,
         )
     )
     c_freeze, _ = check_freeze_identity_and_cleanliness(
@@ -1242,19 +1521,17 @@ def main(argv: list[str] | None = None) -> int:
         json_out=json_out,
     )
     checks.append(c_freeze)
-    checks.append(
-        check_runner_freeze_pins(
-            repo,
-            enabled=args.check_runner_pins,
-            round_num=args.round,
-            expected_frozen_estimator_commit=args.expected_frozen_estimator_commit,
-        )
+    c_pins = check_runner_freeze_pins(
+        repo,
+        enabled=args.check_runner_pins,
+        round_num=args.round,
+        expected_frozen_estimator_commit=args.expected_frozen_estimator_commit,
     )
-    checks.append(
-        check_authorization_record(
-            repo, args.auth_record.resolve() if args.auth_record is not None else None
-        )
+    checks.append(c_pins)
+    c_auth = check_authorization_record(
+        repo, args.auth_record.resolve() if args.auth_record is not None else None
     )
+    checks.append(c_auth)
     checks.append(
         check_ast_anti_cheating(
             repo,
@@ -1264,47 +1541,59 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
 
-    # Post-check cleanliness re-verification (guarantees running checks left 0 dirty bytes).
-    if freeze_path is not None or args.freeze_mode:
+    def _recheck_post_cleanliness(stage_label: str) -> None:
+        if freeze_path is None and not args.freeze_mode:
+            return
         target_freeze = freeze_path if freeze_path is not None else repo
         post_repo = _git_info(repo)
         post_freeze = post_repo if target_freeze.resolve() == repo.resolve() else _git_info(target_freeze)
         post_errors: list[str] = []
         if post_repo.get("ok") and post_repo["status_bytes"] != 0:
-            post_errors.append(f"--repo dirty post-audit ({post_repo['status_bytes']} bytes)")
+            post_errors.append(f"--repo dirty {stage_label} ({post_repo['status_bytes']} bytes)")
         if post_freeze.get("ok") and post_freeze["status_bytes"] != 0:
-            post_errors.append(f"--freeze-worktree dirty post-audit ({post_freeze['status_bytes']} bytes)")
+            post_errors.append(f"--freeze-worktree dirty {stage_label} ({post_freeze['status_bytes']} bytes)")
         c_freeze["repo_status_bytes_post"] = post_repo.get("status_bytes")
         c_freeze["freeze_status_bytes_post"] = post_freeze.get("status_bytes")
         if post_errors:
             c_freeze["errors"].extend(post_errors)
             c_freeze["status"] = "FAIL"
 
-    failed = [c["name"] for c in checks if c["status"] == "FAIL"]
-    warned = [c["name"] for c in checks if c["status"] == "WARN"]
-    skipped = [c["name"] for c in checks if c["status"] == "SKIPPED"]
-    overall_passed = len(failed) == 0
-    authoritative_freeze_passed = bool(
-        args.freeze_mode
-        and overall_passed
-        and not warned
-        and sys.version_info >= (3, 13)
-        and c_freeze.get("status") == "PASS"
-        and c_freeze.get("detached_head") is True
-        and "repo_ast_anti_cheating" not in skipped
-    )
+    # Post-check cleanliness re-verification (guarantees running checks left 0 dirty bytes).
+    _recheck_post_cleanliness("post-audit")
 
-    payload = {
-        "repo": str(repo),
-        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-        "freeze_mode": bool(args.freeze_mode),
-        "passed": overall_passed,
-        "authoritative_freeze_passed": authoritative_freeze_passed,
-        "failed_checks": failed,
-        "warned_checks": warned,
-        "skipped_checks": skipped,
-        "checks": checks,
-    }
+    def _build_payload() -> tuple[dict[str, Any], bool, bool, list[str], list[str], list[str]]:
+        failed_l = [c["name"] for c in checks if c["status"] == "FAIL"]
+        warned_l = [c["name"] for c in checks if c["status"] == "WARN"]
+        skipped_l = [c["name"] for c in checks if c["status"] == "SKIPPED"]
+        overall_ok = len(failed_l) == 0
+        auth_freeze_ok = bool(
+            args.freeze_mode
+            and overall_ok
+            and not warned_l
+            and sys.version_info >= (3, 13)
+            and c_freeze.get("status") == "PASS"
+            and c_freeze.get("repo_detached_head") is True
+            and c_freeze.get("detached_head") is True
+            and args.expected_commit is not None
+            and args.expected_oci_tree is not None
+            and "repo_ast_anti_cheating" not in skipped_l
+        )
+        pl = {
+            "repo": str(repo),
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "freeze_mode": bool(args.freeze_mode),
+            "passed": overall_ok,
+            "authoritative_freeze_passed": auth_freeze_ok,
+            "runner_pins_verified": c_pins.get("status") == "PASS",
+            "auth_record_verified": c_auth.get("status") == "PASS",
+            "failed_checks": failed_l,
+            "warned_checks": warned_l,
+            "skipped_checks": skipped_l,
+            "checks": checks,
+        }
+        return pl, overall_ok, auth_freeze_ok, failed_l, warned_l, skipped_l
+
+    payload, overall_passed, authoritative_freeze_passed, failed, warned, skipped = _build_payload()
 
     if json_out is not None:
         # Refuse to write inside protected repo/freeze worktree even if validation failed above.
@@ -1314,6 +1603,9 @@ def main(argv: list[str] | None = None) -> int:
             tmp = json_out.with_suffix(json_out.suffix + ".tmp")
             tmp.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
             tmp.replace(json_out)
+            # Re-verify cleanliness AFTER writing --json-out (catches symlink/bind-mount pollution).
+            _recheck_post_cleanliness("post-json-out")
+            payload, overall_passed, authoritative_freeze_passed, failed, warned, skipped = _build_payload()
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=False))
