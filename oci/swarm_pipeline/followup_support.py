@@ -9,17 +9,18 @@ patients. Neither test establishes a structural zero in follow-up probability.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+import math
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit
-from scipy.stats import hypergeom, ksone
+from scipy.stats import binom, hypergeom, ksone, norm
 
 from .encounter_features import ENCOUNTER_MODES, EncounterMode, fit_encounter_features
 from .observed_variation import observed_variation
 from .phrase_factors import fit_sentence_factors, sentence_set
-from .round3_components import effective_supported_horizon, km_censor_survival_at
+from .round3_components import effective_supported_horizon, group_km_times, km_censor_survival_at
 from .schema import FactualStudy, PatientHistory
 
 # Cover the interior of [0, H] at the existing 32-bin RMST resolution.
@@ -29,6 +30,12 @@ _INTERACTION_MULTIPLICITY = 4 * len(_LANDMARKS)
 _CONTINUOUS_GBDT_LANDMARKS = frozenset(i / 32 for i in (4, 8, 12, 16, 20, 24, 28))
 # Two grid steps cover one full bin before a visit falling between landmarks.
 _VISIT_WINDOW = 2 / 32
+# Round 10 Track B2 compact 8-landmark grid (covers early, mid, and late walls up to 30/32)
+_R10_LANDMARKS = tuple(i / 32 for i in (4, 8, 12, 16, 20, 24, 28, 30))
+_R10_MULTIPLICITY = 4 * len(_R10_LANDMARKS)
+_R10_VISIT_WINDOW = 4 / 32
+_R10_MIN_COUNT = 10
+_R10_MIN_IMPACT = 0.008
 _MAX_LEVELS = 8
 _ALPHA = 0.05
 # Retain the existing V3.5 absolute support, near-exhaustion and impact scales.
@@ -47,6 +54,8 @@ class FollowupScreen:
     hits: list[tuple[dict[str, Any], np.ndarray]] = field(default_factory=list)
     oof_masks: dict[int, np.ndarray] = field(default_factory=dict)
     fold_partitions: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
+    query_spec: dict[str, Any] | None = None
+    query_tnum_specs: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -69,6 +78,8 @@ class _Fold:
     n_mod: int = 0
     unknown_mod: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
     blocks: tuple[tuple[str, int, int, tuple[tuple[np.ndarray, np.ndarray], ...]], ...] = ()
+    transform_spec: dict[str, Any] | None = None
+    tnum_spec: Any = None
 
 
 def _missing_groups(missing: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
@@ -127,7 +138,12 @@ def _structured(x: np.ndarray, train: np.ndarray) -> np.ndarray:
     return _manual_design(x, train)[0]
 
 
-def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _manual_design(
+    x: np.ndarray,
+    train: np.ndarray,
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Fit numeric scales, discrete levels and missing indicators on training rows.
 
     Use a symmetric ridge penalty on all indicators of a repeated, low-cardinality
@@ -137,8 +153,10 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
     obs = np.isfinite(x)
     present = obs[train]
     count = present.sum(axis=0)
+    n_tr = int(len(train))
     blocks = []
     unknown = []
+    col_specs: list[dict[str, Any]] = []
     for j in np.flatnonzero(observed_variation(x[train])):
         col = x[:, j]
         fitted = col[train[present[:, j]]]
@@ -151,26 +169,190 @@ def _manual_design(x: np.ndarray, train: np.ndarray) -> tuple[np.ndarray, np.nda
             values = codes[:, None] == np.arange(start, len(levels), dtype=np.int8)
             mean = values[train].sum(axis=0) / len(fitted)
             block = np.where(seen[:, None], values - mean, 0.0)
+            if return_spec:
+                col_specs.append(
+                    {
+                        "col_idx": int(j),
+                        "kind": "cat",
+                        "levels": [float(v) for v in levels.tolist()],
+                        "start": int(start),
+                        "mean": [float(v) for v in mean.tolist()],
+                        "count_eq_n": bool(int(count[j]) == n_tr),
+                    }
+                )
         else:
             seen = obs[:, j]
-            block = np.where(seen, col - fitted.mean(), 0.0)[:, None]
+            mu_j = float(fitted.mean())
+            block = np.where(seen, col - mu_j, 0.0)[:, None]
+            if return_spec:
+                col_specs.append(
+                    {
+                        "col_idx": int(j),
+                        "kind": "cont",
+                        "mean": mu_j,
+                        "count_eq_n": bool(int(count[j]) == n_tr),
+                    }
+                )
         # Missingness observed during training has its own fitted indicator.
         unseen = ~seen & (obs[:, j] | (count[j] == len(train)))
         blocks.append(block)
         unknown.append(np.broadcast_to(unseen[:, None], block.shape))
     missing = (count > 0) & (count < len(train))
+    miss_cols = [int(j) for j in np.flatnonzero(missing).tolist()]
+    miss_rates = [float(count[j] / len(train)) for j in miss_cols]
     if np.any(missing):
         blocks.append(obs[:, missing] - count[missing] / len(train))
         unknown.append(np.zeros_like(blocks[-1], dtype=bool))
     if not blocks:
-        return np.zeros((len(x), 0)), np.zeros((len(x), 0), dtype=bool)
+        empty_z = np.zeros((len(x), 0), dtype=np.float64)
+        empty_u = np.zeros((len(x), 0), dtype=bool)
+        if return_spec:
+            return empty_z, empty_u, {"empty": True, "n_in": int(x.shape[1])}
+        return empty_z, empty_u
     centered = np.column_stack(blocks)
     scale = np.sqrt(np.mean(np.square(centered[train]), axis=0))
     varying = np.isfinite(scale) & (scale > 0)
     # Stable summation order for the optimizer, even under column permutations.
     order = sorted(np.flatnonzero(varying), key=lambda j: centered[train, j].tobytes())
     result: np.ndarray = np.clip(centered[:, order] / scale[order], -5.0, 5.0)
-    return result, np.column_stack(unknown)[:, order]
+    u_out = np.column_stack(unknown)[:, order]
+    if return_spec:
+        spec = {
+            "empty": len(order) == 0,
+            "n_in": int(x.shape[1]),
+            "cols": col_specs,
+            "missing_cols": miss_cols,
+            "missing_rates": miss_rates,
+            "order": [int(idx) for idx in order],
+            "scale": [float(scale[idx]) for idx in order],
+        }
+        return result, u_out, spec
+    return result, u_out
+
+
+def _transform_manual_design_spec(
+    spec: Mapping[str, Any] | None,
+    x_new: np.ndarray | None,
+    n_rows: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent zero-n_ctx transform matching _manual_design bit-identically."""
+    if spec is None or bool(spec.get("empty", True)) or n_rows == 0:
+        d_out = 0 if (spec is None or bool(spec.get("empty", True))) else len(spec.get("order", ()))
+        return np.zeros((n_rows, d_out), dtype=np.float64), np.zeros((n_rows, d_out), dtype=bool)
+    if x_new is None or x_new.ndim != 2 or x_new.shape[0] != n_rows:
+        d_out = len(spec["order"])
+        return np.zeros((n_rows, d_out), dtype=np.float64), np.ones((n_rows, d_out), dtype=bool)
+    obs = np.isfinite(x_new)
+    blocks: list[np.ndarray] = []
+    unknown: list[np.ndarray] = []
+    for cs in spec["cols"]:
+        j = int(cs["col_idx"])
+        col = np.asarray(x_new[:, j], dtype=np.float64)
+        obs_j = obs[:, j]
+        if cs["kind"] == "cat":
+            levels = np.asarray(cs["levels"], dtype=np.float64)
+            codes = _match_levels(col, levels)
+            seen = codes >= 0
+            start = int(cs["start"])
+            values = codes[:, None] == np.arange(start, len(levels), dtype=np.int8)
+            mean = np.asarray(cs["mean"], dtype=np.float64)
+            block = np.where(seen[:, None], values - mean[None, :], 0.0)
+        else:
+            seen = obs_j
+            block = np.where(seen, col - float(cs["mean"]), 0.0)[:, None]
+        unseen = (~seen) & (obs_j | bool(cs["count_eq_n"]))
+        blocks.append(block)
+        unknown.append(np.broadcast_to(unseen[:, None], block.shape))
+    miss_cols = spec.get("missing_cols", ())
+    if miss_cols:
+        miss_rates = np.asarray(spec["missing_rates"], dtype=np.float64)
+        m_idx = np.asarray(miss_cols, dtype=np.int64)
+        m_blk = obs[:, m_idx].astype(np.float64) - miss_rates[None, :]
+        blocks.append(m_blk)
+        unknown.append(np.zeros_like(m_blk, dtype=bool))
+    centered = np.column_stack(blocks)
+    order = np.asarray(spec["order"], dtype=np.int64)
+    scale = np.asarray(spec["scale"], dtype=np.float64)
+    z_out = np.clip(centered[:, order] / scale[None, :], -5.0, 5.0)
+    u_out = np.column_stack(unknown)[:, order]
+    return z_out, u_out
+
+
+def _fit_sentence_factor_spec(train_sets: Sequence[frozenset[str]]) -> dict[str, Any] | None:
+    """Capture strictly O(vocab)-sized sentence factor projection (ZERO n_ctx rows)."""
+    from collections import Counter
+    from .phrase_factors import _incidence, _pca_directions
+
+    n_obs = sum(bool(row) for row in train_sets)
+    freq = Counter(s for row in train_sets for s in row)
+    minimum = max(3, int(np.ceil(n_obs * 0.005)))
+    candidates = [s for s, count in freq.items() if minimum <= count <= n_obs - minimum]
+    if n_obs < 16 or len(candidates) < 2:
+        return None
+    candidates.sort(key=lambda s: (-freq[s], s))
+    vocab_list = candidates[:512]
+    vocab = {s: j for j, s in enumerate(vocab_list)}
+    tr = _incidence(train_sets, vocab)
+    present = tr.any(axis=1)
+    n_obs = int(present.sum())
+    mean = tr[present].mean(axis=0)
+    varying = (mean > 0.0) & (mean < 1.0)
+    if n_obs < 16 or varying.sum() < 2:
+        return None
+    kept_idx = np.flatnonzero(varying)
+    vocab_kept = [vocab_list[int(j)] for j in kept_idx.tolist()]
+    mean_k = mean[varying]
+    sd_k = np.sqrt(mean_k * (1.0 - mean_k))
+    raw = tr[:, varying]
+    counts = raw.sum(axis=0)
+    denom = np.sqrt(counts * (n_obs - counts))
+    cross = n_obs * (raw.T @ raw) - np.outer(counts, counts)
+    weights = _pca_directions(cross / np.outer(denom, denom), n_obs)
+    if weights.shape[1] == 0:
+        return None
+    tol = (
+        np.finfo(weights.dtype).eps
+        * max(n_obs, len(weights))
+        * np.max(np.abs(weights), axis=0)
+    )
+    weights[np.abs(weights) <= tol] = 0.0
+    return {
+        "vocab": vocab_kept,
+        "mean": [float(v) for v in mean_k.tolist()],
+        "sd": [float(v) for v in sd_k.tolist()],
+        "weights": [[float(x) for x in row] for row in weights.tolist()],
+    }
+
+
+def _transform_sentence_factor_spec(
+    spec: Mapping[str, Any] | None,
+    eval_sets: Sequence[frozenset[str]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent sentence-factor transform matching fit_sentence_factors bit-identically."""
+    n_rows = len(eval_sets)
+    if spec is None:
+        return np.zeros((n_rows, 0), dtype=np.float64), np.zeros((n_rows, 0), dtype=bool)
+    from .phrase_factors import _incidence
+
+    vocab_list = list(spec["vocab"])
+    weights = np.asarray(spec["weights"], dtype=np.float64)
+    p = int(weights.shape[1]) if weights.ndim == 2 else 0
+    if n_rows == 0 or p == 0:
+        return np.zeros((n_rows, p), dtype=np.float64), np.zeros((n_rows, p), dtype=bool)
+    vocab = {str(s): j for j, s in enumerate(vocab_list)}
+    ev = _incidence(eval_sets, vocab)
+    mean = np.asarray(spec["mean"], dtype=np.float64)
+    sd = np.asarray(spec["sd"], dtype=np.float64)
+    ze = (ev - mean[None, :]) / sd[None, :]
+    used = weights != 0.0
+    eval_known = (ev > 0.0) @ used
+    scores = np.clip(
+        np.einsum("ij,jk->ik", np.ascontiguousarray(ze), weights, optimize=False),
+        -5.0,
+        5.0,
+    )
+    z_out = np.where(eval_known, scores, 0.0)
+    return z_out, ~eval_known
 
 
 def _latest_finite_value(series: Any) -> float:
@@ -199,7 +381,9 @@ def _ts_design(
     raw_ctx: tuple[PatientHistory, ...],
     raw_q: tuple[PatientHistory, ...],
     train: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Training-only extraction of latest finite lab/vital/PRO values + missingness."""
     n_tot = len(raw_ctx) + len(raw_q)
     keys_set: set[tuple[str, str]] = set()
@@ -211,7 +395,11 @@ def _ts_design(
                     if seq:
                         keys_set.add((stream, str(name)))
     if not keys_set:
-        return np.zeros((n_tot, 0), dtype=np.float64), np.zeros((n_tot, 0), dtype=bool)
+        z0 = np.zeros((n_tot, 0), dtype=np.float64)
+        u0 = np.zeros((n_tot, 0), dtype=bool)
+        if return_spec:
+            return z0, u0, None
+        return z0, u0
     keys = sorted(keys_set)
     all_h = raw_ctx + raw_q
     mat = np.full((n_tot, len(keys)), np.nan, dtype=np.float64)
@@ -221,6 +409,9 @@ def _ts_design(
             mapping = stream_maps[stream]
             if mapping and name in mapping:
                 mat[row_idx, col_idx] = _latest_finite_value(mapping[name])
+    if return_spec:
+        z_ts, u_ts, d_spec = _manual_design(mat, train, return_spec=True)
+        return z_ts, u_ts, {"keys": [[str(s), str(nm)] for s, nm in keys], "design": d_spec}
     return _manual_design(mat, train)
 
 
@@ -228,12 +419,18 @@ def _modality_presence_design(
     raw_ctx: tuple[PatientHistory, ...],
     raw_q: tuple[PatientHistory, ...],
     train: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    *,
+    return_spec: bool = False,
+) -> tuple[Any, ...]:
     """Training-only stream-presence indicators across clinical history modalities."""
     all_h = raw_ctx + raw_q
     n_tot = len(all_h)
     if not n_tot:
-        return np.zeros((0, 0), dtype=np.float64), np.zeros((0, 0), dtype=bool)
+        z0 = np.zeros((0, 0), dtype=np.float64)
+        u0 = np.zeros((0, 0), dtype=bool)
+        if return_spec:
+            return z0, u0, None
+        return z0, u0
     mat = np.zeros((n_tot, 6), dtype=np.float64)
     for row_idx, h in enumerate(all_h):
         mat[row_idx, 0] = 1.0 if h.notes else 0.0
@@ -242,6 +439,8 @@ def _modality_presence_design(
         mat[row_idx, 3] = 1.0 if h.pros else 0.0
         mat[row_idx, 4] = 1.0 if h.encounters else 0.0
         mat[row_idx, 5] = 1.0 if h.encounters is None else 0.0
+    if return_spec:
+        return _manual_design(mat, train, return_spec=True)
     return _manual_design(mat, train)
 
 
@@ -252,6 +451,9 @@ def _make_folds(
     encounter_mode: EncounterMode = "off",
     encounter_rich: bool = False,
     include_multimodal: bool = False,
+    num_cache: Any | None = None,
+    num_km_kwargs: Mapping[str, Any] | None = None,
+    capture_transform_specs: bool = False,
 ) -> list[_Fold]:
     if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
         raise ValueError(f"Unknown encounter_mode {encounter_mode!r}")
@@ -277,12 +479,21 @@ def _make_folds(
     for k in np.unique(folds):
         train = np.flatnonzero(folds != k)
         valid = np.flatnonzero(folds == k)
-        z, unknown = _manual_design(x, train)
+        t_spec: dict[str, Any] | None = {"blocks_order": []} if capture_transform_specs else None
+        tnum_model_k: Any = None
+        if capture_transform_specs:
+            z, unknown, man_spec = _manual_design(x, train, return_spec=True)
+        else:
+            z, unknown = _manual_design(x, train)
+            man_spec = None
         zt, zv, zq = z[train], z[valid], z[n:]
         unknown_manual = _missing_groups(unknown[n:])
         fold_blocks: list[tuple[str, int, int, tuple[tuple[np.ndarray, np.ndarray], ...]]] = []
         if zt.shape[1] > 0:
             fold_blocks.append(("manual", 0, zt.shape[1], unknown_manual))
+            if t_spec is not None:
+                t_spec["manual"] = man_spec
+                t_spec["blocks_order"].append("manual")
         ts_start = zt.shape[1]
         n_ts = 0
         unknown_ts: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
@@ -290,7 +501,11 @@ def _make_folds(
         n_mod = 0
         unknown_mod: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         if include_multimodal and use_hist:
-            z_ts, u_ts = _ts_design(raw_ctx, raw_q, train)
+            if capture_transform_specs:
+                z_ts, u_ts, ts_spec = _ts_design(raw_ctx, raw_q, train, return_spec=True)
+            else:
+                z_ts, u_ts = _ts_design(raw_ctx, raw_q, train)
+                ts_spec = None
             n_ts = z_ts.shape[1]
             if n_ts:
                 ts_start = zt.shape[1]
@@ -299,7 +514,14 @@ def _make_folds(
                 zq = np.column_stack((zq, z_ts[n:]))
                 unknown_ts = _missing_groups(u_ts[n:])
                 fold_blocks.append(("ts", ts_start, ts_start + n_ts, unknown_ts))
-            z_mod, u_mod = _modality_presence_design(raw_ctx, raw_q, train)
+                if t_spec is not None:
+                    t_spec["ts"] = ts_spec
+                    t_spec["blocks_order"].append("ts")
+            if capture_transform_specs:
+                z_mod, u_mod, mod_spec = _modality_presence_design(raw_ctx, raw_q, train, return_spec=True)
+            else:
+                z_mod, u_mod = _modality_presence_design(raw_ctx, raw_q, train)
+                mod_spec = None
             n_mod = z_mod.shape[1]
             if n_mod:
                 mod_start = zt.shape[1]
@@ -308,6 +530,9 @@ def _make_folds(
                 zq = np.column_stack((zq, z_mod[n:]))
                 unknown_mod = _missing_groups(u_mod[n:])
                 fold_blocks.append(("mod", mod_start, mod_start + n_mod, unknown_mod))
+                if t_spec is not None:
+                    t_spec["mod"] = mod_spec
+                    t_spec["blocks_order"].append("mod")
         enc_start = zt.shape[1]
         n_enc = 0
         unknown_encounters: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
@@ -344,11 +569,30 @@ def _make_folds(
                 zq = np.column_stack((zq, eq))
                 unknown_encounters = _missing_groups(enc_unknown)
                 fold_blocks.append(("enc", enc_start, enc_start + n_enc, unknown_encounters))
+                if t_spec is not None:
+                    t_spec["enc"] = {
+                        "names": list(enc_map.names),
+                        "groups": list(enc_map.groups),
+                        "mode": str(enc_map._mode),
+                        "terms": [[int(src), str(val)] for src, val in enc_map._terms],
+                        "keep": [int(j) for j in enc_map._keep],
+                        "means": [float(v) for v in enc_map._means],
+                        "scales": [float(v) for v in enc_map._scales],
+                        "rich": bool(enc_map._rich),
+                        "pairs": [[str(a_p), str(b_p)] for a_p, b_p in enc_map._pairs],
+                        "rate_priors": [float(v) for v in enc_map._rate_priors],
+                        "state_has_nan": {
+                            str(st_k): [bool(b) for b in arr_v.tolist()]
+                            for st_k, arr_v in state_has_nan.items()
+                        },
+                    }
+                    t_spec["blocks_order"].append("enc")
         missing_groups: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
         p = 0
         if ctx:
+            tr_sets = [ctx[i] for i in train]
             ft, fe, _, known = fit_sentence_factors(
-                [ctx[i] for i in train],
+                tr_sets,
                 [ctx[i] for i in valid] + query,
                 return_known=True,
                 axis_known=True,
@@ -364,6 +608,49 @@ def _make_folds(
                 zq = np.column_stack((zq, np.where(missing, 0.0, fe[len(valid) :])))
                 missing_groups = _missing_groups(missing)
                 fold_blocks.append(("text", txt_start, txt_start + p, missing_groups))
+                if t_spec is not None:
+                    t_spec["text"] = _fit_sentence_factor_spec(tr_sets)
+                    t_spec["blocks_order"].append("text")
+        if (
+            include_multimodal
+            and num_cache is not None
+            and bool(getattr(num_cache, "active", False))
+        ):
+            from .neural_numeric import fit_transform_fold_num_km
+
+            km_kw = dict(num_km_kwargs or {})
+            if capture_transform_specs:
+                km_kw["return_model"] = True
+            fn_res = fit_transform_fold_num_km(
+                num_cache.ctx,
+                num_cache.query,
+                train,
+                valid,
+                **km_kw,
+            )
+            if fn_res.Z_tr.shape[1] > 0:
+                z_num_all = np.vstack([fn_res.Z_tr, fn_res.Z_va, fn_res.Z_q])
+                if capture_transform_specs:
+                    z_num_std, u_num, tnum_des = _manual_design(
+                        z_num_all, np.arange(len(train), dtype=np.int64), return_spec=True
+                    )
+                else:
+                    z_num_std, u_num = _manual_design(z_num_all, np.arange(len(train), dtype=np.int64))
+                    tnum_des = None
+                n_tnum = z_num_std.shape[1]
+                if n_tnum > 0:
+                    tnum_start = zt.shape[1]
+                    n_tr_f = len(train)
+                    n_va_f = len(valid)
+                    zt = np.column_stack((zt, z_num_std[:n_tr_f]))
+                    zv = np.column_stack((zv, z_num_std[n_tr_f : n_tr_f + n_va_f]))
+                    zq = np.column_stack((zq, z_num_std[n_tr_f + n_va_f :]))
+                    unknown_tnum = _missing_groups(u_num[n_tr_f + n_va_f :])
+                    fold_blocks.append(("tnum", tnum_start, tnum_start + n_tnum, unknown_tnum))
+                    if t_spec is not None:
+                        t_spec["tnum"] = tnum_des
+                        t_spec["blocks_order"].append("tnum")
+                        tnum_model_k = getattr(fn_res, "fitted_model", None)
         result.append(
             _Fold(
                 train,
@@ -384,6 +671,8 @@ def _make_folds(
                 n_mod,
                 unknown_mod,
                 tuple(fold_blocks),
+                transform_spec=t_spec,
+                tnum_spec=tnum_model_k,
             )
         )
     return result
@@ -469,26 +758,102 @@ def _core(
     observed: np.ndarray,
     *,
     frac_cap: float = 0.05,
+    min_count: int = _MIN_COUNT,
+    prevalence_calibrated: bool = False,
 ) -> float | None:
     """Largest majority-withdrawal score prefix with near-exhaustion.
 
     Use only coarse status and context scores. Include tied scores together.
     The risk fraction here selects a candidate. Reverse KM is checked separately.
     """
-    idx = np.flatnonzero((withdrawn | observed) & (p >= 0.5))
-    if len(idx) < _MIN_COUNT:
+    elig = withdrawn | observed
+    if prevalence_calibrated:
+        n_elig = int(elig.sum())
+        if n_elig < int(min_count):
+            return None
+        p_bar = float(withdrawn[elig].sum()) / float(n_elig)
+        p_min = min(0.85, p_bar + 0.05)
+    else:
+        p_min = 0.5
+    idx = np.flatnonzero(elig & (p >= p_min))
+    if len(idx) < int(min_count):
         return None
     idx = idx[np.argsort(-p[idx])]
     n = np.arange(1, len(idx) + 1)
     remaining = np.cumsum(observed[idx])
     end = np.r_[np.diff(p[idx]) != 0, True]
+    if prevalence_calibrated:
+        # Prefer the largest pure zero-residual prefix for the detection core so Signature 2
+        # exhaustion and interior corroboration remain survivor-free on narrow walls; fall back
+        # to cap_use=0.10 when boundary noise prevents an exact remaining==0 prefix.
+        ok_pure = end & ((n - remaining) >= int(min_count)) & (remaining == 0)
+        if ok_pure.any():
+            return float(p[idx[ok_pure][-1]])
+        cap_use = max(float(frac_cap), 0.10)
+        g_cap = max(_G_FLOOR, cap_use)
+        ok = (
+            end
+            & ((n - remaining) >= int(min_count))
+            & (remaining <= np.maximum(1, cap_use * n))
+            & (remaining <= g_cap * n)
+        )
+        return float(p[idx[ok][-1]]) if ok.any() else None
     ok = (
         end
-        & ((n - remaining) >= _MIN_COUNT)
+        & ((n - remaining) >= int(min_count))
         & (remaining <= np.maximum(1, float(frac_cap) * n))
         & (remaining <= _G_FLOOR * n)
     )
     return float(p[idx[ok][-1]]) if ok.any() else None
+
+
+def _bayes_wall_boundary_cut(
+    p_in: np.ndarray,
+    w_tr: np.ndarray,
+    o_tr: np.ndarray,
+    core_cut: float,
+    *,
+    beta: float = 0.50,
+) -> float:
+    """Strictly training-local Bayes posterior wall boundary cut below a detected core cut.
+
+    Given an inner-OOF withdrawal probability vector ``p_in`` on training rows ``D_{-k}``
+    and a high-purity core cut ``core_cut``, estimates the complement withdrawal rate
+    ``q_comp`` on ``p_in < 0.5`` and scans downward along sorted eligible rows down to
+    the Bayes posterior midpoint ``tau_min = max(0.55, q_comp + beta * (1 - q_comp))``,
+    stopping at the natural phase transition where a local 14-row window's observed rate
+    exceeds ``0.45 * (1 - q_comp)`` or cumulative observed rate exceeds
+    ``min(0.18, 0.28 * (1 - q_comp))``. Never raises the cut above ``core_cut``.
+    """
+    elig = w_tr | o_tr
+    if not np.any(elig):
+        return float(core_cut)
+    below = elig & (p_in < 0.5)
+    q_comp = float(w_tr[below].mean()) if int(below.sum()) >= 10 else float(w_tr[elig].mean())
+    tau_min = max(0.55, q_comp + float(beta) * (1.0 - q_comp))
+    if float(core_cut) <= tau_min:
+        return float(core_cut)
+    idx = np.flatnonzero(elig & (p_in >= tau_min))
+    if len(idx) == 0:
+        return float(core_cut)
+    idx = idx[np.argsort(-p_in[idx])]
+    obs_seq = o_tr[idx].astype(np.float64)
+    max_loc_obs = 0.45 * (1.0 - q_comp)
+    w_len = 14
+    stop_pos = len(idx)
+    if len(idx) >= w_len:
+        win_obs = np.convolve(obs_seq, np.ones(w_len, dtype=np.float64), mode="valid") / float(w_len)
+        bad = np.flatnonzero(win_obs > max_loc_obs)
+        if len(bad):
+            stop_pos = int(bad[0]) + w_len // 2
+    n_seq = np.arange(1, len(idx) + 1, dtype=np.float64)
+    cum_obs = np.cumsum(obs_seq) / n_seq
+    max_cum = min(0.18, 0.28 * (1.0 - q_comp))
+    end = np.r_[np.diff(p_in[idx]) != 0, True]
+    ok = end & (np.arange(len(idx)) < stop_pos) & (cum_obs <= max_cum)
+    if not ok.any():
+        return float(core_cut)
+    return float(min(float(core_cut), float(p_in[idx[ok][-1]])))
 
 
 def _oof_group_for_hit(
@@ -710,6 +1075,258 @@ def _screen_block_cols(
     return sel, corrs[sel]
 
 
+def _km_event_survival_at(t_norm: np.ndarray, ev: np.ndarray, t_eval: float) -> float:
+    """Kaplan-Meier event survival S(t_eval) under event-before-censoring tie order."""
+    if len(t_norm) == 0:
+        return 1.0
+    t_g = group_km_times(t_norm)
+    is_ev = (ev == 1) & (t_g < 1.0)
+    if not np.any(is_ev):
+        return 1.0
+    times, counts = np.unique(t_g[is_ev], return_counts=True)
+    # Failures precede withdrawals at a tie -> all rows with t_g >= ut are at risk.
+    at_risk = len(t_g) - np.searchsorted(np.sort(t_g), times, side="left")
+    s_curve = np.cumprod(1.0 - counts / np.maximum(at_risk, 1))
+    end = int(np.searchsorted(times, float(t_eval) + 1e-12, side="right"))
+    return float(s_curve[end - 1]) if end else 1.0
+
+
+def _rev_logrank_stats_single_slice(
+    t_arm: np.ndarray,
+    ev_arm: np.ndarray,
+    inside_arm: np.ndarray,
+    v: float,
+) -> tuple[float, float, float]:
+    """Return ``(obs_minus_exp, var_sum, p_one_sided)`` for reverse log-rank up to v.
+
+    Uses the event-before-censoring risk set matching ``_km_censor_curve``:
+    at each unique censoring time ``ut <= v`` (with ``ut < 1.0``), patients at risk
+    for censoring are those with ``t > ut`` OR ``(t == ut and ev == 0)``.
+    Exact mean zero under ``C _|_ X`` for arbitrary differential event mortality ``S(t | X)``.
+    """
+    n_arm = len(t_arm)
+    if n_arm < 4:
+        return 0.0, 0.0, 1.0
+    g_sub = np.asarray(inside_arm, dtype=bool)
+    if not g_sub.any() or g_sub.all():
+        return 0.0, 0.0, 1.0
+    t_g = group_km_times(t_arm)
+    ev_g = np.asarray(ev_arm, dtype=np.int8)
+    is_c = (ev_g == 0) & (t_g < 1.0) & (t_g <= float(v))
+    if not is_c.any():
+        return 0.0, 0.0, 1.0
+    obs_minus_exp = 0.0
+    var_sum = 0.0
+    for ut in np.unique(t_g[is_c]):
+        at_risk = (t_g > ut) | ((t_g == ut) & (ev_g == 0))
+        n_j = int(at_risk.sum())
+        if n_j <= 1:
+            continue
+        n1_j = int((at_risk & g_sub).sum())
+        if n1_j <= 0 or n1_j >= n_j:
+            continue
+        cens_j = is_c & (t_g == ut)
+        d_j = int(cens_j.sum())
+        if d_j <= 0 or d_j >= n_j:
+            continue
+        d1_j = int((cens_j & g_sub).sum())
+        obs_minus_exp += float(d1_j) - float(d_j) * (float(n1_j) / float(n_j))
+        var_sum += (
+            float(n1_j)
+            * float(n_j - n1_j)
+            * float(d_j)
+            * float(n_j - d_j)
+            / (float(n_j) * float(n_j) * float(n_j - 1))
+        )
+    if var_sum <= 1e-12 or obs_minus_exp <= 0.0:
+        return obs_minus_exp, var_sum, 1.0
+    z_stat = obs_minus_exp / math.sqrt(var_sum)
+    return obs_minus_exp, var_sum, float(min(1.0, max(0.0, norm.sf(z_stat))))
+
+
+def _combine_stratified_rev_logrank(
+    ome_list: Sequence[float],
+    var_list: Sequence[float],
+    tails: Sequence[float],
+    *,
+    se_inflation: float = 1.20,
+) -> float:
+    """Combine held-out fold reverse log-rank statistics via conservative stratified Mantel-Haenszel.
+
+    Requires BOTH:
+      1. Strict majority of folds (r = K // 2 + 1) independently show positive enrichment
+         ``p_k < 0.05`` (prevents single-fold fluke triggers).
+      2. Pooled stratified-by-fold Mantel-Haenszel z-statistic ``sum(O_k - E_k) / (c * sqrt(sum V_k))``
+         with conservative overlapping-fold SE inflation ``c = 1.20`` (exceeding Nadeau-Bengio
+         ``sqrt(1 + 1/(K-1)) = 1.118`` for K=5).
+    Falls back to exact Markov majority-fold bound if majority corroboration fails.
+    """
+    k_n = len(tails)
+    if k_n == 0:
+        return 1.0
+    st = sorted(float(min(1.0, max(0.0, p))) for p in tails)
+    req = k_n // 2 + 1
+    p_ruger = min(1.0, float(k_n) * st[req - 1] / float(req))
+    n_pos_sig = sum(1 for ome, p in zip(ome_list, tails) if ome > 0.0 and p < 0.05)
+    if n_pos_sig < req:
+        return p_ruger
+    tot_ome = float(sum(ome_list))
+    tot_var = float(sum(max(v_k, 0.0) for v_k in var_list))
+    if tot_var <= 1e-12 or tot_ome <= 0.0:
+        return 1.0
+    z_mh = tot_ome / (float(se_inflation) * math.sqrt(tot_var))
+    p_mh = float(min(1.0, max(0.0, norm.sf(z_mh))))
+    return min(p_ruger, p_mh)
+
+
+def _rev_logrank_p_fold_local(
+    data: list[_Fold],
+    inside_by_fold: list[np.ndarray],
+    ma: np.ndarray,
+    t: np.ndarray,
+    event: np.ndarray,
+    v: float,
+) -> tuple[float, list[float]]:
+    """Held-out stratified Mantel-Haenszel reverse log-rank test (zero validation cut search)."""
+    omes: list[float] = []
+    vs: list[float] = []
+    tails: list[float] = []
+    for fold, inside_va in zip(data, inside_by_fold):
+        arm_va = ma[fold.valid]
+        rows = fold.valid[arm_va]
+        inside_arm = np.asarray(inside_va[arm_va], dtype=bool)
+        ome_k, var_k, p_k = _rev_logrank_stats_single_slice(t[rows], event[rows], inside_arm, v)
+        omes.append(ome_k)
+        vs.append(var_k)
+        tails.append(p_k)
+    return _combine_stratified_rev_logrank(omes, vs, tails), tails
+
+
+def _inner_rev_logrank_p_from_oof(
+    in_folds: np.ndarray,
+    p_in: np.ndarray,
+    cut_in: float,
+    ma_tr: np.ndarray,
+    t_tr: np.ndarray,
+    ev_tr: np.ndarray,
+    v: float,
+    n_inner: int = 5,
+) -> float:
+    """Strictly training-internal reverse log-rank enrichment p-value across inner folds."""
+    omes: list[float] = []
+    vs: list[float] = []
+    tails: list[float] = []
+    for ki in range(n_inner):
+        va_arm = (in_folds == ki) & ma_tr
+        if int(va_arm.sum()) < 4:
+            omes.append(0.0)
+            vs.append(0.0)
+            tails.append(1.0)
+            continue
+        inside_arm = p_in[va_arm] >= float(cut_in)
+        ome_k, var_k, p_k = _rev_logrank_stats_single_slice(t_tr[va_arm], ev_tr[va_arm], inside_arm, v)
+        omes.append(ome_k)
+        vs.append(var_k)
+        tails.append(p_k)
+    return _combine_stratified_rev_logrank(omes, vs, tails)
+
+
+def _is_horizon_exhausted_sub(
+    t_sub: np.ndarray,
+    ev_sub: np.ndarray,
+    *,
+    min_cens: int = 5,
+) -> bool:
+    """True iff subgroup has zero patients at risk at H and empirically exhausted censoring."""
+    if len(t_sub) < 3:
+        return False
+    if int(np.sum(t_sub >= 1.0 - 1e-12)) > 0:
+        return False
+    g_h = km_censor_survival_at(t_sub, ev_sub, 1.0)
+    if g_h == 0.0:
+        return True
+    # Event-before-censoring KM stays slightly > 0 when the single largest time is an event
+    # (ev == 1, t < H) after >= min_cens earlier withdrawals with zero patients reaching H.
+    n_cens = int(np.sum((ev_sub == 0) & (t_sub < 1.0 - 1e-12)))
+    return bool(n_cens >= int(min_cens) and float(np.max(t_sub)) < 1.0 - 1e-12 and g_h < 0.12)
+
+
+def _eval_signature2_exhaustion(
+    *,
+    p_rev_lr: float,
+    family_size: int,
+    t_arm_cell: np.ndarray,
+    ev_arm_cell: np.ndarray,
+    t_arm_core: np.ndarray,
+    ev_arm_core: np.ndarray,
+    t_arm_comp: np.ndarray,
+    ev_arm_comp: np.ndarray,
+    n_elig_cell: int,
+    k_obs_cell: int,
+    n_elig_comp: int,
+    k_obs_comp: int,
+    fraction: float,
+    n_elig_core: int = 0,
+    k_obs_core: int = 0,
+    alpha_sig2: float = 0.025,
+    alpha_binom: float = 0.05,
+) -> tuple[bool, float, dict[str, Any]]:
+    """Mortality-invariant Signature 2 conditional horizon-exhaustion check.
+
+    Requires simultaneously:
+      1. Reverse log-rank enrichment ``family_size * p_rev_lr < alpha_sig2``.
+      2. Empirical horizon exhaustion in subgroup and D_{-k}-core:
+         ``G_KM(H^- | cell) < _G_FLOOR`` AND ``_is_horizon_exhausted_sub(core)`` (zero at risk at H).
+      3. Survival-adjusted boundary-depletion rejection against practical floor
+         ``g0 = min(0.25, 0.50 * G_comp) >= 0.08`` with exact competing-risks floor
+         ``q_null = min(S_hat * g0 / (S_hat * g0 + 1 - g0), 0.50 * q_comp) >= 0.05``
+         on cell OR (when core is strictly survivor-free with >= 8 eligible rows) on core.
+    """
+    p_rev_adj = min(1.0, float(family_size) * float(p_rev_lr))
+    g_h_cell = km_censor_survival_at(t_arm_cell, ev_arm_cell, 1.0)
+    g_h_core = km_censor_survival_at(t_arm_core, ev_arm_core, 1.0) if len(t_arm_core) >= 3 else 1.0
+    n_risk_h_core = int(np.sum(t_arm_core >= 1.0 - 1e-12)) if len(t_arm_core) >= 3 else 1
+    core_exhausted = _is_horizon_exhausted_sub(t_arm_core, ev_arm_core, min_cens=5)
+    g_comp = km_censor_survival_at(t_arm_comp, ev_arm_comp, fraction) if len(t_arm_comp) > 0 else 0.0
+    q_comp = float(k_obs_comp) / float(n_elig_comp) if n_elig_comp > 0 else 0.0
+    s_hat = max(0.05, _km_event_survival_at(t_arm_cell, ev_arm_cell, fraction))
+    g0 = min(0.25, 0.50 * float(g_comp))
+    q_null = min((s_hat * g0) / max(s_hat * g0 + (1.0 - g0), 1e-12), 0.50 * q_comp)
+    p_binom = float(binom.cdf(int(k_obs_cell), int(n_elig_cell), float(q_null))) if (n_elig_cell > 0 and q_null > 0.0) else 1.0
+    p_binom_core = (
+        float(binom.cdf(int(k_obs_core), int(n_elig_core), float(q_null)))
+        if (n_elig_core >= 8 and q_null > 0.0)
+        else 1.0
+    )
+    binom_ok = bool(
+        p_binom <= float(alpha_binom)
+        or (int(k_obs_core) == 0 and int(n_elig_core) >= 8 and p_binom_core <= float(alpha_binom) and p_binom <= 0.20)
+    )
+    passed = bool(
+        p_rev_adj < float(alpha_sig2)
+        and g_h_cell < _G_FLOOR
+        and core_exhausted
+        and g0 >= 0.08
+        and q_null >= 0.05
+        and binom_ok
+    )
+    info = {
+        "rev_logrank_p_raw": float(p_rev_lr),
+        "rev_logrank_p_adj": float(p_rev_adj),
+        "sig2_g_h_cell": float(g_h_cell),
+        "sig2_g_h_core": float(g_h_core),
+        "sig2_n_risk_h_core": int(n_risk_h_core),
+        "sig2_g_comp": float(g_comp),
+        "sig2_s_hat": float(s_hat),
+        "sig2_g0": float(g0),
+        "sig2_q_null": float(q_null),
+        "sig2_binom_p": float(p_binom),
+        "sig2_binom_p_core": float(p_binom_core),
+        "sig2_passed": passed,
+    }
+    return passed, p_rev_adj, info
+
+
 def _fit_eval_fold_linear_candidate(
     f: _Fold,
     w_tr: np.ndarray,
@@ -717,7 +1334,9 @@ def _fit_eval_fold_linear_candidate(
     elig_tr: np.ndarray,
     *,
     frac_cap: float = 0.04,
-) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    min_count: int = _MIN_COUNT,
+    prevalence_calibrated: bool = False,
+) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
     """Strictly training-fitted screened ridge + inner-5-fold cut_k for fold f."""
     n_tr = len(f.train)
     n_va = len(f.valid)
@@ -730,6 +1349,8 @@ def _fit_eval_fold_linear_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
+            None,
         )
     in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
     p_in = np.full(n_tr, 0.5, dtype=np.float64)
@@ -751,7 +1372,18 @@ def _fit_eval_fold_linear_candidate(
         p_in[va_i] = expit(
             np.einsum("ij,j->i", f.x_train[va_i][:, sel_i], b_in[1:], optimize=False) + b_in[0]
         ).round(10)
-    cut_k = _core(p_in, w_tr, o_tr, frac_cap=frac_cap) if inner_ok else None
+    cut_k = (
+        _core(
+            p_in,
+            w_tr,
+            o_tr,
+            frac_cap=frac_cap,
+            min_count=min_count,
+            prevalence_calibrated=prevalence_calibrated,
+        )
+        if inner_ok
+        else None
+    )
     if cut_k is None:
         return (
             None,
@@ -759,7 +1391,20 @@ def _fit_eval_fold_linear_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
+            None,
         )
+    in_core_mask = (p_in >= float(cut_k)) & elig_tr
+    if np.any(in_core_mask):
+        p_in_sel = p_in[in_core_mask]
+        core_cut_k = float(np.quantile(p_in_sel, 0.25 if prevalence_calibrated else 0.50))
+    else:
+        core_cut_k = float(cut_k)
+    bound_cut_k = (
+        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+        if prevalence_calibrated
+        else float(cut_k)
+    )
     if d_tot > 128:
         sel, _ = _screen_block_cols(f.x_train, elig_tr, w_tr, 128)
     else:
@@ -770,9 +1415,13 @@ def _fit_eval_fold_linear_candidate(
     lam = max(1.0, float(len(sel)) / 20.0)
     b_full = _ridge_penalized(x_tr_s[elig_tr], w_tr[elig_tr], lam)
     p_tr_k = expit(np.einsum("ij,j->i", x_tr_s, b_full[1:], optimize=False) + b_full[0]).round(10)
+    if prevalence_calibrated:
+        tr_core_m = (p_tr_k >= float(cut_k)) & elig_tr
+        if int(np.sum(tr_core_m)) >= 6:
+            core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
     p_va_k = expit(np.einsum("ij,j->i", x_va_s, b_full[1:], optimize=False) + b_full[0]).round(10)
     if n_q == 0:
-        return cut_k, p_tr_k, p_va_k, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+        return bound_cut_k, p_tr_k, p_va_k, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), core_cut_k, float(cut_k)
     q_lin = np.einsum("ij,j->i", x_q_s, b_full[1:], optimize=False) + b_full[0]
     lo, hi = q_lin.copy(), q_lin.copy()
     sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
@@ -793,7 +1442,7 @@ def _fit_eval_fold_linear_candidate(
                 contrib = blk_x_tr @ w_miss
                 lo[rows] += min(0.0, float(contrib.min()))
                 hi[rows] += max(0.0, float(contrib.max()))
-    return cut_k, p_tr_k, p_va_k, expit(lo).round(10), expit(hi).round(10)
+    return bound_cut_k, p_tr_k, p_va_k, expit(lo).round(10), expit(hi).round(10), core_cut_k, float(cut_k)
 
 
 def _fit_bagged_depth2_gbdt(
@@ -802,23 +1451,32 @@ def _fit_bagged_depth2_gbdt(
     *,
     seeds: tuple[int, ...] = _GBDT_BAG_SEEDS,
     n_estimators: int = 55,
+    max_depth: int = 2,
+    num_leaves: int = 4,
+    r10_leaf_floor: bool = False,
 ) -> list[Any]:
-    """Deterministic depth-2 LightGBM ensemble for general 2-way cross-modality conjunctions."""
+    """Deterministic depth-2/3 LightGBM ensemble for general cross-modality conjunctions."""
     from lightgbm import LGBMClassifier
 
     n_fit = len(y_fit)
-    min_child = max(6, min(12, n_fit // 12))
+    min_child = (
+        max(6, min(10, n_fit // 15))
+        if r10_leaf_floor
+        else max(6, min(12, n_fit // 12))
+    )
+    sub_frac = 0.90 if r10_leaf_floor else 0.85
+    col_frac = 1.0 if r10_leaf_floor else 0.85
     models: list[Any] = []
     for sd in seeds:
         clf = LGBMClassifier(
             n_estimators=n_estimators,
             learning_rate=0.08,
-            max_depth=2,
-            num_leaves=4,
+            max_depth=int(max_depth),
+            num_leaves=int(num_leaves),
             min_child_samples=min_child,
-            subsample=0.85,
+            subsample=sub_frac,
             subsample_freq=1,
-            colsample_bytree=0.85,
+            colsample_bytree=col_frac,
             reg_alpha=0.1,
             reg_lambda=2.0,
             random_state=sd,
@@ -1081,8 +1739,11 @@ def _fit_eval_fold_block_index_gbdt_candidate(
     elig_tr: np.ndarray,
     *,
     frac_cap: float = 0.06,
-) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Strictly training-fitted symmetric block-index stacked depth-2 GBDT + leak-free cut_k."""
+    min_count: int = _MIN_COUNT,
+    prevalence_calibrated: bool = False,
+    use_r10_followup_wall: bool = False,
+) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
+    """Strictly training-fitted symmetric block-index stacked depth-2/3 GBDT + leak-free cut_k."""
     n_tr = len(f.train)
     n_va = len(f.valid)
     n_q = len(f.x_query)
@@ -1096,8 +1757,12 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
+            None,
         )
 
+    gbdt_depth = 3 if use_r10_followup_wall else 2
+    gbdt_leaves = 6 if use_r10_followup_wall else 4
     in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
     p_in = np.full(n_tr, 0.5, dtype=np.float64)
     inner_ok = True
@@ -1121,11 +1786,28 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             inner_ok = False
             break
         models_i = _fit_bagged_depth2_gbdt(
-            Z_tr_i, y_i, seeds=(_GBDT_BAG_SEEDS[0],), n_estimators=55
+            Z_tr_i,
+            y_i,
+            seeds=(_GBDT_BAG_SEEDS[:2] if use_r10_followup_wall else (_GBDT_BAG_SEEDS[0],)),
+            n_estimators=(45 if use_r10_followup_wall else 55),
+            max_depth=gbdt_depth,
+            num_leaves=gbdt_leaves,
+            r10_leaf_floor=use_r10_followup_wall,
         )
         p_in[va_i] = _predict_bagged_gbdt(models_i, Z_va_i)
 
-    cut_k = _core(p_in, w_tr, o_tr, frac_cap=frac_cap) if inner_ok else None
+    cut_k = (
+        _core(
+            p_in,
+            w_tr,
+            o_tr,
+            frac_cap=frac_cap,
+            min_count=min_count,
+            prevalence_calibrated=prevalence_calibrated,
+        )
+        if inner_ok
+        else None
+    )
     if cut_k is None:
         return (
             None,
@@ -1133,7 +1815,20 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
+            None,
         )
+    in_core_mask = (p_in >= float(cut_k)) & elig_tr
+    if np.any(in_core_mask):
+        p_in_sel = p_in[in_core_mask]
+        core_cut_k = float(np.quantile(p_in_sel, 0.25 if use_r10_followup_wall else 0.50))
+    else:
+        core_cut_k = float(cut_k)
+    bound_cut_k = (
+        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+        if use_r10_followup_wall
+        else float(cut_k)
+    )
 
     Z_fit, [Z_tr_all, Z_va, Z_q], F_q_lo, F_q_hi = _build_block_index_matrices(
         f, elig_tr, w_tr, [f.x_train, f.x_valid, f.x_query], eval_query_brackets=True
@@ -1145,12 +1840,25 @@ def _fit_eval_fold_block_index_gbdt_candidate(
             np.zeros(n_va, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
             np.zeros(n_q, dtype=np.float64),
+            None,
+            None,
         )
-    models_full = _fit_bagged_depth2_gbdt(Z_fit, w_tr[elig_tr].astype(np.int32), n_estimators=55)
+    models_full = _fit_bagged_depth2_gbdt(
+        Z_fit,
+        w_tr[elig_tr].astype(np.int32),
+        n_estimators=(45 if use_r10_followup_wall else 55),
+        max_depth=gbdt_depth,
+        num_leaves=gbdt_leaves,
+        r10_leaf_floor=use_r10_followup_wall,
+    )
     p_tr_k = _predict_bagged_gbdt(models_full, Z_tr_all)
+    if use_r10_followup_wall:
+        tr_core_m = (p_tr_k >= float(cut_k)) & elig_tr
+        if int(np.sum(tr_core_m)) >= 6:
+            core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
     p_va_k = _predict_bagged_gbdt(models_full, Z_va)
     p_q_lo_k, p_q_hi_k = _bracket_gbdt_queries(models_full, Z_q, F_q_lo, F_q_hi)
-    return cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k
+    return bound_cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, float(cut_k)
 
 
 def _evaluate_fold_local_family(
@@ -1171,6 +1879,7 @@ def _evaluate_fold_local_family(
     recent: np.ndarray | None,
     start: float,
     family_size: int,
+    use_r10_followup_wall: bool = False,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, tuple[np.ndarray, np.ndarray]], np.ndarray] | None:
     """Fit one fold-local candidate family strictly inside each f.train and score held-out folds."""
     eligible = withdrawn | observed
@@ -1178,9 +1887,14 @@ def _evaluate_fold_local_family(
     n_q = len(data[0].x_query)
     n_folds = len(data)
     required = n_folds // 2 + 1
+    min_cnt_full = _R10_MIN_COUNT if use_r10_followup_wall else _MIN_COUNT
+    min_cnt_tr = max(6, int(round(min_cnt_full * 0.65))) if use_r10_followup_wall else _MIN_COUNT
+    min_imp = _R10_MIN_IMPACT if use_r10_followup_wall else _MIN_IMPACT
 
     inside_by_fold: list[np.ndarray] = []
     group = np.zeros(n_tot, dtype=bool)
+    detect_group = np.zeros(n_tot, dtype=bool)
+    core_group = np.zeros(n_tot, dtype=bool)
     oof_score = np.zeros(n_tot, dtype=np.float64)
     q_lo_votes = np.zeros(n_q, dtype=np.int64)
     q_hi_votes = np.zeros(n_q, dtype=np.int64)
@@ -1196,12 +1910,25 @@ def _evaluate_fold_local_family(
         o_tr = observed[f.train]
         elig_tr = eligible[f.train]
         if family_name == "linear":
-            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k = _fit_eval_fold_linear_candidate(
-                f, w_tr, o_tr, elig_tr, frac_cap=0.05
+            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, det_cut_k = _fit_eval_fold_linear_candidate(
+                f,
+                w_tr,
+                o_tr,
+                elig_tr,
+                frac_cap=0.05,
+                min_count=min_cnt_tr,
+                prevalence_calibrated=use_r10_followup_wall,
             )
         else:
-            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k = _fit_eval_fold_block_index_gbdt_candidate(
-                f, w_tr, o_tr, elig_tr, frac_cap=0.06
+            cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, det_cut_k = _fit_eval_fold_block_index_gbdt_candidate(
+                f,
+                w_tr,
+                o_tr,
+                elig_tr,
+                frac_cap=0.06,
+                min_count=min_cnt_tr,
+                prevalence_calibrated=use_r10_followup_wall,
+                use_r10_followup_wall=use_r10_followup_wall,
             )
         if cut_k is None:
             n_missed += 1
@@ -1220,6 +1947,10 @@ def _evaluate_fold_local_family(
             u_tr_k = p_tr_k >= float(cut_k)
             inside_va = p_va_k >= float(cut_k)
             group[f.valid] = inside_va
+            if det_cut_k is not None:
+                detect_group[f.valid] = p_va_k >= float(det_cut_k)
+            if core_cut_k is not None:
+                core_group[f.valid] = p_va_k >= float(core_cut_k)
             oof_score[f.valid] = p_va_k
             if n_q > 0:
                 q_lo_votes += (p_q_lo_k >= float(cut_k)).astype(np.int64)
@@ -1231,7 +1962,7 @@ def _evaluate_fold_local_family(
     if len(active_cuts) < required:
         return None
     cell = group & ma
-    if int(np.sum(withdrawn & group)) < _MIN_COUNT or not np.any(cell):
+    if int(np.sum(withdrawn & group)) < min_cnt_full or not np.any(cell):
         return None
     mass = float(group.mean())
     evidence: dict[str, Any] = {}
@@ -1239,7 +1970,7 @@ def _evaluate_fold_local_family(
         assert recent is not None
         n_recent = int((recent & group).sum())
         impact = mass * float(np.mean(recent[cell] * (1.0 - t[cell])))
-        raw, tails = _visit_p_fold_local(data, inside_by_fold, recent, observed)
+        raw_sig1, tails = _visit_p_fold_local(data, inside_by_fold, recent, observed)
         evidence = {
             "timing_test": "held_out_visit_enrichment_fold_local",
             "visit_start_fraction": max(0.0, start),
@@ -1248,14 +1979,71 @@ def _evaluate_fold_local_family(
             "visit_fold_p_after_cut_search": tails,
             "visit_folds_required": required,
         }
-        sufficient = n_recent >= _MIN_COUNT and impact >= _MIN_IMPACT
+        sig1_sufficient = n_recent >= min_cnt_full and impact >= min_imp
     else:
-        raw = _timing_p(t[group & withdrawn], v)
+        raw_sig1 = _timing_p(t[group & withdrawn], v)
         evidence = {"timing_test": "continuous_shape_4_ks"}
-        sufficient = True
+        sig1_sufficient = True
 
-    p_adj = min(1.0, float(family_size) * float(raw))
-    g = km_censor_survival_at(t[cell], event[cell], fraction)
+    p_adj_sig1 = min(1.0, float(family_size) * float(raw_sig1))
+    if not use_r10_followup_wall:
+        p_adj = p_adj_sig1
+        sufficient = sig1_sufficient
+    else:
+        # Round 10 Dual-Signature Bonferroni-halved (alpha/2 = 0.025 each -> total FWER <= 0.05):
+        # Signature 1 (timing/visit spike) OR Signature 2 (mortality-invariant reverse log-rank +
+        # horizon exhaustion + survival-adjusted boundary-depletion test).
+        sig1_hit = bool(sig1_sufficient and p_adj_sig1 < 0.5 * _ALPHA)
+        p_rev_raw, rev_tails = _rev_logrank_p_fold_local(data, inside_by_fold, ma, t, event, v)
+        comp = ma & ~group
+        det_cell = (detect_group & ma) if np.any(detect_group & ma) else cell
+        core_cell = core_group & ma
+        sig2_hit, p_adj_sig2, sig2_info = _eval_signature2_exhaustion(
+            p_rev_lr=p_rev_raw,
+            family_size=family_size,
+            t_arm_cell=t[det_cell],
+            ev_arm_cell=event[det_cell],
+            t_arm_core=t[core_cell],
+            ev_arm_core=event[core_cell],
+            t_arm_comp=t[comp],
+            ev_arm_comp=event[comp],
+            n_elig_cell=int((eligible & det_cell).sum()),
+            k_obs_cell=int((observed & det_cell).sum()),
+            n_elig_comp=int((eligible & comp).sum()),
+            k_obs_comp=int((observed & comp).sum()),
+            fraction=fraction,
+            n_elig_core=int((eligible & core_cell).sum()),
+            k_obs_core=int((observed & core_cell).sum()),
+            alpha_sig2=0.5 * _ALPHA,
+            alpha_binom=0.05,
+        )
+        evidence.update(sig2_info)
+        evidence["rev_logrank_fold_p"] = rev_tails
+        evidence["sig1_adjusted_p"] = float(p_adj_sig1)
+        if sig1_hit and sig2_hit:
+            p_adj = min(1.0, 2.0 * min(p_adj_sig1, p_adj_sig2))
+            evidence["trigger_signature"] = "dual_sig1_and_sig2"
+            sufficient = True
+        elif sig1_hit:
+            p_adj = min(1.0, 2.0 * p_adj_sig1)
+            evidence["trigger_signature"] = "sig1_timing_or_visit"
+            sufficient = True
+        elif sig2_hit:
+            p_adj = min(1.0, 2.0 * p_adj_sig2)
+            evidence["timing_test"] = "held_out_reverse_logrank_horizon_exhaustion"
+            evidence["trigger_signature"] = "sig2_rev_logrank_exhaustion"
+            sufficient = True
+        else:
+            p_adj = min(1.0, 2.0 * min(p_adj_sig1 if sig1_sufficient else 1.0, p_adj_sig2))
+            evidence["trigger_signature"] = "none"
+            sufficient = False
+
+    g_cell = km_censor_survival_at(t[cell], event[cell], fraction)
+    g = (
+        km_censor_survival_at(t[core_group & ma], event[core_group & ma], fraction)
+        if (use_r10_followup_wall and np.any(core_group & ma))
+        else g_cell
+    )
     width = float(np.mean(censored[cell] * (1.0 - t[cell])))
     summary = {
         **evidence,
@@ -1267,8 +2055,10 @@ def _evaluate_fold_local_family(
         "n_withdrawn_by_landmark": int(np.sum(withdrawn & group)),
         "n_at_risk_after_landmark": int(np.sum(observed & group)),
         "censor_survival_at_landmark": g,
+        "censor_survival_at_landmark_wall": g_cell,
         "target_impact_fraction": mass * width,
         "_sufficient": bool(sufficient),
+        "_core_group": (core_group.copy() if use_r10_followup_wall else None),
     }
     q_possible = q_hi_votes >= required
     q_definite = q_lo_votes >= required
@@ -1316,6 +2106,7 @@ def _fit_fold_local_arm_partition(
     arm: int,
     *,
     interaction_screen: bool = True,
+    use_r10_followup_wall: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Select winning (family, landmark, cutoff) & partition STRICTLY inside D_{-k} (Audit #2a P0-01).
 
@@ -1337,37 +2128,48 @@ def _fit_fold_local_arm_partition(
     ev_c = np.asarray(ev_tr, dtype=np.int8)
     ma_tr = np.asarray(a_tr, dtype=np.int64) == int(arm)
     cens_tr = (ev_c == 0) & (t_c < 1.0)
-    min_cnt_tr = max(8, int(round(_MIN_COUNT * 0.8)))
+    base_min_cnt = _R10_MIN_COUNT if use_r10_followup_wall else _MIN_COUNT
+    min_cnt_tr = max(6, int(round(base_min_cnt * 0.65))) if use_r10_followup_wall else max(8, int(round(base_min_cnt * 0.8)))
+    min_imp_tr = _R10_MIN_IMPACT if use_r10_followup_wall else _MIN_IMPACT
+    visit_win_tr = _R10_VISIT_WINDOW if use_r10_followup_wall else _VISIT_WINDOW
+    landmarks_tr = _R10_LANDMARKS if (use_r10_followup_wall and interaction_screen) else _LANDMARKS
     if int(np.sum(cens_tr & ma_tr)) < min_cnt_tr or not np.any(ma_tr):
         return z_tr, z_va, meta_none
 
     tied_tr = bool(np.any(np.diff(np.sort(t_c[cens_tr])) <= 1e-12))
-    fam_size = _INTERACTION_MULTIPLICITY if interaction_screen else _MULTIPLICITY
+    fam_size = (
+        _R10_MULTIPLICITY
+        if (use_r10_followup_wall and interaction_screen)
+        else (_INTERACTION_MULTIPLICITY if interaction_screen else _MULTIPLICITY)
+    )
     fams = ("linear", "block_index_gbdt2") if interaction_screen else ("linear",)
+    gbdt_depth = 3 if use_r10_followup_wall else 2
+    gbdt_leaves = 6 if use_r10_followup_wall else 4
     d_tot = f.x_train.shape[1]
 
     best_corrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
     best_uncorrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
 
-    for fraction in _LANDMARKS:
+    for fraction in landmarks_tr:
         v = fraction + 1e-12
         w_tr = ma_tr & (t_c <= v) & cens_tr
         o_tr = ma_tr & (t_c > v)
         if min(int(w_tr.sum()), int(o_tr.sum())) < min_cnt_tr:
             continue
         elig_tr = w_tr | o_tr
-        start = fraction - _VISIT_WINDOW
+        start = fraction - visit_win_tr
         recent_tr: np.ndarray | None = None
         if tied_tr:
             recent_tr = w_tr if start <= 0 else (w_tr & (t_c > start + 1e-12))
-            if int(recent_tr.sum()) < min_cnt_tr:
+            if (not use_r10_followup_wall) and int(recent_tr.sum()) < min_cnt_tr:
                 continue
 
         in5 = _canonical_inner_folds(f.x_train, w_tr, o_tr, elig_tr, n_inner=5)
         lin_had_cand = False
         for fam_idx, fam_name in enumerate(fams):
             if (
-                fam_name == "block_index_gbdt2"
+                (not use_r10_followup_wall)
+                and fam_name == "block_index_gbdt2"
                 and (not tied_tr)
                 and (fraction not in _CONTINUOUS_GBDT_LANDMARKS)
                 and (not lin_had_cand)
@@ -1421,57 +2223,152 @@ def _fit_fold_local_arm_partition(
                         inner_ok = False
                         break
                     models_i = _fit_bagged_depth2_gbdt(
-                        Z_tr_i, y_i, seeds=(_GBDT_BAG_SEEDS[0],), n_estimators=55
+                        Z_tr_i,
+                        y_i,
+                        seeds=(_GBDT_BAG_SEEDS[:2] if use_r10_followup_wall else (_GBDT_BAG_SEEDS[0],)),
+                        n_estimators=(45 if use_r10_followup_wall else 55),
+                        max_depth=gbdt_depth,
+                        num_leaves=gbdt_leaves,
+                        r10_leaf_floor=use_r10_followup_wall,
                     )
                     p_in[va_i] = _predict_bagged_gbdt(models_i, Z_va_i)
                 frac_cap = 0.06
 
             if not inner_ok:
                 continue
-            cut_in = _core(p_in, w_tr, o_tr, frac_cap=frac_cap)
-            if cut_in is None:
+            cut_core_in = _core(
+                p_in,
+                w_tr,
+                o_tr,
+                frac_cap=frac_cap,
+                min_count=(min_cnt_tr if use_r10_followup_wall else _MIN_COUNT),
+                prevalence_calibrated=use_r10_followup_wall,
+            )
+            if cut_core_in is None:
                 continue
             if fam_name == "linear":
                 lin_had_cand = True
+            cut_in = (
+                _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_core_in), beta=0.50)
+                if use_r10_followup_wall
+                else float(cut_core_in)
+            )
             grp_in = p_in >= float(cut_in)
             cell_in = grp_in & ma_tr
             if int(np.sum(w_tr & grp_in)) < min_cnt_tr or not np.any(cell_in):
                 continue
             mass_in = float(grp_in.mean())
-            if tied_tr:
-                assert recent_tr is not None
-                n_rec_in = int((recent_tr & grp_in).sum())
-                imp_rec = mass_in * float(np.mean(recent_tr[cell_in] * (1.0 - t_c[cell_in])))
-                if n_rec_in < min_cnt_tr or imp_rec < _MIN_IMPACT:
-                    continue
-                raw_in = _inner_visit_p_from_oof(in5, p_in, float(cut_in), recent_tr, o_tr, n_inner=5)
+            if use_r10_followup_wall:
+                core_elig_in = (p_in >= float(cut_core_in)) & elig_tr
+                core_cut_in = (
+                    float(np.quantile(p_in[core_elig_in], 0.25))
+                    if int(core_elig_in.sum()) >= 6
+                    else float(cut_core_in)
+                )
+                core_in = cell_in & (p_in >= core_cut_in)
+                int_cut = (
+                    float(np.median(p_in[core_in]))
+                    if int(core_in.sum()) >= 20
+                    else float(core_cut_in)
+                )
+                interior_in = core_in & (p_in >= int_cut)
             else:
-                raw_in = _timing_p(t_c[grp_in & w_tr], v)
-            p_adj_in = min(1.0, float(fam_size) * float(raw_in))
-            g_in = km_censor_survival_at(t_c[cell_in], ev_c[cell_in], fraction)
+                int_cut = float(np.median(p_in[grp_in & elig_tr]))
+                interior_in = cell_in & (p_in >= int_cut)
+                core_in = interior_in
+            if not use_r10_followup_wall:
+                if tied_tr:
+                    assert recent_tr is not None
+                    n_rec_in = int((recent_tr & grp_in).sum())
+                    imp_rec = mass_in * float(np.mean(recent_tr[cell_in] * (1.0 - t_c[cell_in])))
+                    if n_rec_in < min_cnt_tr or imp_rec < min_imp_tr:
+                        continue
+                    raw_in = _inner_visit_p_from_oof(in5, p_in, float(cut_in), recent_tr, o_tr, n_inner=5)
+                else:
+                    raw_in = _timing_p(t_c[grp_in & w_tr], v)
+                p_adj_in = min(1.0, float(fam_size) * float(raw_in))
+            else:
+                sig1_ok_in = False
+                p_adj_s1_in = 1.0
+                if tied_tr:
+                    assert recent_tr is not None
+                    n_rec_in = int((recent_tr & grp_in).sum())
+                    imp_rec = mass_in * float(np.mean(recent_tr[cell_in] * (1.0 - t_c[cell_in])))
+                    if n_rec_in >= min_cnt_tr and imp_rec >= min_imp_tr:
+                        raw_s1 = _inner_visit_p_from_oof(in5, p_in, float(cut_in), recent_tr, o_tr, n_inner=5)
+                        p_adj_s1_in = min(1.0, float(fam_size) * float(raw_s1))
+                        sig1_ok_in = p_adj_s1_in < 0.5 * _ALPHA
+                else:
+                    raw_s1 = _timing_p(t_c[grp_in & w_tr], v)
+                    p_adj_s1_in = min(1.0, float(fam_size) * float(raw_s1))
+                    sig1_ok_in = p_adj_s1_in < 0.5 * _ALPHA
+                p_rev_in = _inner_rev_logrank_p_from_oof(in5, p_in, float(cut_in), ma_tr, t_c, ev_c, v, n_inner=5)
+                comp_in = ma_tr & ~grp_in
+                det_in = cell_in & (p_in >= float(cut_core_in))
+                det_use = det_in if np.any(det_in) else cell_in
+                sig2_ok_in, p_adj_s2_in, _ = _eval_signature2_exhaustion(
+                    p_rev_lr=p_rev_in,
+                    family_size=fam_size,
+                    t_arm_cell=t_c[det_use],
+                    ev_arm_cell=ev_c[det_use],
+                    t_arm_core=t_c[core_in],
+                    ev_arm_core=ev_c[core_in],
+                    t_arm_comp=t_c[comp_in],
+                    ev_arm_comp=ev_c[comp_in],
+                    n_elig_cell=int((elig_tr & det_use).sum()),
+                    k_obs_cell=int((o_tr & det_use).sum()),
+                    n_elig_comp=int((elig_tr & comp_in).sum()),
+                    k_obs_comp=int((o_tr & comp_in).sum()),
+                    fraction=fraction,
+                    n_elig_core=int((elig_tr & core_in).sum()),
+                    k_obs_core=int((o_tr & core_in).sum()),
+                    alpha_sig2=0.5 * _ALPHA,
+                    alpha_binom=0.06,
+                )
+                if not (sig1_ok_in or sig2_ok_in):
+                    continue
+                p_adj_in = min(
+                    1.0,
+                    2.0 * min(p_adj_s1_in if sig1_ok_in else 1.0, p_adj_s2_in if sig2_ok_in else 1.0),
+                )
+
+            g_in = (
+                km_censor_survival_at(t_c[core_in], ev_c[core_in], fraction)
+                if (use_r10_followup_wall and np.any(core_in))
+                else km_censor_survival_at(t_c[cell_in], ev_c[cell_in], fraction)
+            )
             width_in = float(np.mean(cens_tr[cell_in] * (1.0 - t_c[cell_in])))
-            if p_adj_in >= _ALPHA or g_in >= _G_FLOOR or (mass_in * width_in) < _MIN_IMPACT:
+            if p_adj_in >= _ALPHA or g_in >= _G_FLOOR or (mass_in * width_in) < min_imp_tr:
                 continue
 
-            int_cut = float(np.median(p_in[grp_in & elig_tr]))
-            interior_in = cell_in & (p_in >= int_cut)
             rem_in = interior_in & o_tr
             res_in = rem_in & ((ev_c == 1) | (t_c >= 1.0 - 1e-12))
             g_end_in = km_censor_survival_at(t_c[interior_in], ev_c[interior_in], 1.0)
-            withhold_in = bool(rem_in.sum() <= 1 and not res_in.any() and g_end_in == 0.0)
-            cand_key = (p_adj_in, fraction, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
+            withhold_in = bool(
+                (rem_in.sum() <= 1 and not res_in.any() and g_end_in == 0.0)
+                or (
+                    use_r10_followup_wall
+                    and rem_in.sum() == 0
+                    and not res_in.any()
+                    and _is_horizon_exhausted_sub(t_c[interior_in], ev_c[interior_in], min_cens=5)
+                )
+            )
+            imp_in = float(mass_in * width_in)
+            rank_p_in = 0.0 if (use_r10_followup_wall and p_adj_in < 1e-4) else float(p_adj_in)
+            tie_in = -round(imp_in, 6) if use_r10_followup_wall else float(fam_idx)
+            cand_key = (rank_p_in, float(fraction), tie_in, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
             if withhold_in:
-                if best_corrob is None or cand_key[:3] < best_corrob[:3]:
+                if best_corrob is None or cand_key[:4] < best_corrob[:4]:
                     best_corrob = cand_key
             else:
-                if best_uncorrob is None or cand_key[:3] < best_uncorrob[:3]:
+                if best_uncorrob is None or cand_key[:4] < best_uncorrob[:4]:
                     best_uncorrob = cand_key
 
     chosen = best_corrob if best_corrob is not None else best_uncorrob
     if chosen is None:
         return z_tr, z_va, meta_none
 
-    _, win_frac, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
+    _, win_frac, _, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
     if win_fam == "linear":
         if d_tot > 128:
             sel, _ = _screen_block_cols(f.x_train, win_elig_tr, win_w_tr, 128)
@@ -1490,7 +2387,14 @@ def _fit_fold_local_arm_partition(
         )
         if Z_fit.shape[1] == 0:
             return z_tr, z_va, meta_none
-        models_full = _fit_bagged_depth2_gbdt(Z_fit, win_w_tr[win_elig_tr].astype(np.int32), n_estimators=55)
+        models_full = _fit_bagged_depth2_gbdt(
+            Z_fit,
+            win_w_tr[win_elig_tr].astype(np.int32),
+            n_estimators=(45 if use_r10_followup_wall else 55),
+            max_depth=gbdt_depth,
+            num_leaves=gbdt_leaves,
+            r10_leaf_floor=use_r10_followup_wall,
+        )
         p_tr_w = _predict_bagged_gbdt(models_full, Z_tr_all)
         p_va_w = _predict_bagged_gbdt(models_full, Z_va)
 
@@ -1498,7 +2402,7 @@ def _fit_fold_local_arm_partition(
     u_va_out = (p_va_w >= float(win_cut)).astype(bool)
     return u_tr_out, u_va_out, {
         "selected_family": win_fam,
-        "selected_landmark": float(win_frac),
+        "selected_landmark": (None if win_frac is None else float(win_frac)),
         "cut": float(win_cut),
         "withhold": bool(best_corrob is not None),
     }
@@ -1517,6 +2421,9 @@ def fit_fold_local_followup_partitions(
     prespecified_strata: np.ndarray | None = None,
     g_min_threshold: float = 0.03,
     min_at_risk_h: int = 5,
+    use_r10_followup_wall: bool = False,
+    num_cache: Any | None = None,
+    num_km_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[
     dict[int, tuple[np.ndarray, np.ndarray]],
     dict[int, tuple[np.ndarray, np.ndarray]],
@@ -1540,6 +2447,8 @@ def fit_fold_local_followup_partitions(
         encounter_mode=encounter_mode,
         encounter_rich=encounter_rich,
         include_multimodal=interaction_screen,
+        num_cache=(num_cache if use_r10_followup_wall else None),
+        num_km_kwargs=(num_km_kwargs if use_r10_followup_wall else None),
     )
     fp_by_arm: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = {0: {}, 1: {}}
     wl_by_arm: dict[int, dict[int, list[tuple[np.ndarray, np.ndarray]]]] = {0: {}, 1: {}}
@@ -1595,7 +2504,13 @@ def fit_fold_local_followup_partitions(
 
             # 3. Strictly D_{-k}-only learned follow-up support partition
             fu_tr, fu_va, _ = _fit_fold_local_arm_partition(
-                f, a_tr, t_tr, ev_tr, arm, interaction_screen=interaction_screen
+                f,
+                a_tr,
+                t_tr,
+                ev_tr,
+                arm,
+                interaction_screen=interaction_screen,
+                use_r10_followup_wall=use_r10_followup_wall,
             )
             if bool(np.any(fu_tr)):
                 leaves_k.append((fu_tr, fu_va))
@@ -1606,6 +2521,525 @@ def fit_fold_local_followup_partitions(
             wl_by_arm[arm][k_id] = leaves_k
 
     return fp_by_arm[0], fp_by_arm[1], wl_by_arm[0], wl_by_arm[1]
+
+
+def _compact_lgb_tree(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip LightGBM tree_structure to pure finite decision rules (zero count metadata)."""
+    if "leaf_value" in node:
+        return {"leaf_value": float(node["leaf_value"])}
+    return {
+        "split_feature": int(node["split_feature"]),
+        "threshold": float(node["threshold"]),
+        "decision_type": str(node.get("decision_type", "<=")),
+        "left_child": _compact_lgb_tree(node["left_child"]),
+        "right_child": _compact_lgb_tree(node["right_child"]),
+    }
+
+
+def _export_arm_query_model(
+    *,
+    arm: int,
+    family_name: str,
+    data: list[_Fold],
+    withdrawn: np.ndarray,
+    observed: np.ndarray,
+    use_r10_followup_wall: bool,
+    cut_legacy: float | None = None,
+) -> dict[str, Any]:
+    """Export strictly O(d) zero-n_ctx fold-local wall classifiers for one withheld arm."""
+    eligible = withdrawn | observed
+    n_folds = len(data)
+    required = n_folds // 2 + 1
+    min_cnt_full = _R10_MIN_COUNT if use_r10_followup_wall else _MIN_COUNT
+    min_cnt_tr = max(6, int(round(min_cnt_full * 0.65))) if use_r10_followup_wall else _MIN_COUNT
+    fold_models: list[dict[str, Any]] = []
+
+    if family_name == "legacy_linear":
+        for fi, f in enumerate(data):
+            tr = eligible[f.train]
+            b = _ridge(f.x_train[tr], withdrawn[f.train[tr]])
+            col_min = [float(v) for v in np.min(f.x_train, axis=0).tolist()] if f.x_train.shape[1] else []
+            col_max = [float(v) for v in np.max(f.x_train, axis=0).tolist()] if f.x_train.shape[1] else []
+            blk_all: dict[str, list[float]] = {}
+            for bname, s, e, _ in f.blocks:
+                if e > s:
+                    c_all = f.x_train[:, s:e] @ b[1 + s : 1 + e]
+                    blk_all[str(bname)] = [min(0.0, float(c_all.min())), max(0.0, float(c_all.max()))]
+            fold_models.append(
+                {
+                    "fold_idx": int(fi),
+                    "beta": [float(v) for v in b.tolist()],
+                    "col_min": col_min,
+                    "col_max": col_max,
+                    "blk_all": blk_all,
+                }
+            )
+        return {
+            "arm": int(arm),
+            "family": "legacy_linear",
+            "cut_legacy": float(cut_legacy) if cut_legacy is not None else 1.0,
+            "n_folds": int(n_folds),
+            "fold_models": fold_models,
+        }
+
+    if family_name == "linear":
+        for fi, f in enumerate(data):
+            w_tr = withdrawn[f.train]
+            o_tr = observed[f.train]
+            elig_tr = eligible[f.train]
+            cut_k, _, _, _, _, _, _ = _fit_eval_fold_linear_candidate(
+                f,
+                w_tr,
+                o_tr,
+                elig_tr,
+                frac_cap=0.05,
+                min_count=min_cnt_tr,
+                prevalence_calibrated=use_r10_followup_wall,
+            )
+            if cut_k is None:
+                continue
+            d_tot = int(f.x_train.shape[1])
+            if d_tot > 128:
+                sel, _ = _screen_block_cols(f.x_train, elig_tr, w_tr, 128)
+            else:
+                sel = np.arange(d_tot, dtype=np.int64)
+            x_tr_s = f.x_train[:, sel]
+            lam = max(1.0, float(len(sel)) / 20.0)
+            b_full = _ridge_penalized(x_tr_s[elig_tr], w_tr[elig_tr], lam)
+            col_min = [float(v) for v in np.min(x_tr_s, axis=0).tolist()] if x_tr_s.shape[1] else []
+            col_max = [float(v) for v in np.max(x_tr_s, axis=0).tolist()] if x_tr_s.shape[1] else []
+            sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
+            blk_all = {}
+            for bname, s, e, _ in f.blocks:
+                pairs = [(sel_pos[c], c) for c in range(s, e) if c in sel_pos]
+                if pairs:
+                    w_b = np.asarray([b_full[1 + pos] for pos, _ in pairs], dtype=np.float64)
+                    c_all = f.x_train[:, [c for _, c in pairs]] @ w_b
+                    blk_all[str(bname)] = [min(0.0, float(c_all.min())), max(0.0, float(c_all.max()))]
+            fold_models.append(
+                {
+                    "fold_idx": int(fi),
+                    "cut_k": float(cut_k),
+                    "sel": [int(v) for v in sel.tolist()],
+                    "beta": [float(v) for v in b_full.tolist()],
+                    "col_min": col_min,
+                    "col_max": col_max,
+                    "blk_all": blk_all,
+                }
+            )
+        return {
+            "arm": int(arm),
+            "family": "linear",
+            "required_votes": int(required),
+            "fold_models": fold_models,
+        }
+
+    # family_name == "block_index_gbdt2"
+    gbdt_depth = 3 if use_r10_followup_wall else 2
+    gbdt_leaves = 6 if use_r10_followup_wall else 4
+    for fi, f in enumerate(data):
+        w_tr = withdrawn[f.train]
+        o_tr = observed[f.train]
+        elig_tr = eligible[f.train]
+        cut_k, _, _, _, _, _, _ = _fit_eval_fold_block_index_gbdt_candidate(
+            f,
+            w_tr,
+            o_tr,
+            elig_tr,
+            frac_cap=0.06,
+            min_count=min_cnt_tr,
+            prevalence_calibrated=use_r10_followup_wall,
+            use_r10_followup_wall=use_r10_followup_wall,
+        )
+        if cut_k is None:
+            continue
+        Z_fit, _, _, _ = _build_block_index_matrices(f, elig_tr, w_tr, [], eval_query_brackets=False)
+        if Z_fit.shape[1] == 0:
+            continue
+        models_full = _fit_bagged_depth2_gbdt(
+            Z_fit,
+            w_tr[elig_tr].astype(np.int32),
+            n_estimators=(45 if use_r10_followup_wall else 55),
+            max_depth=gbdt_depth,
+            num_leaves=gbdt_leaves,
+            r10_leaf_floor=use_r10_followup_wall,
+        )
+        gbdt_trees = [
+            [_compact_lgb_tree(t_info["tree_structure"]) for t_info in clf.booster_.dump_model()["tree_info"]]
+            for clf in models_full
+        ]
+        # Capture exact O(d) block ridge projections + top raw columns (matching _build_block_index_matrices)
+        idx_fit = np.flatnonzero(elig_tr)
+        y_fit = w_tr[idx_fit]
+        x_fit_all = f.x_train[idx_fit]
+        block_specs: list[dict[str, Any]] = []
+        for bname, s, e, _ in sorted(f.blocks, key=lambda b: b[0]):
+            if e <= s:
+                continue
+            xb_tr = f.x_train[:, s:e]
+            sel_b, corrs_b = _screen_block_cols(xb_tr, elig_tr, w_tr, _BLOCK_INDEX_MAX_COLS)
+            if len(sel_b) == 0:
+                continue
+            xb_fit = x_fit_all[:, s:e][:, sel_b]
+            scale_b = np.sqrt(np.mean(np.square(xb_fit), axis=0))
+            scale_b = np.where(np.isfinite(scale_b) & (scale_b > 1.0), scale_b, 1.0)
+            xb_fit_u = np.clip(xb_fit / scale_b, -5.0, 5.0)
+            lam_b = max(1.0, float(len(sel_b)) / 8.0)
+            b_full = _ridge_penalized(xb_fit_u, y_fit, lam_b)
+            xb_tr_u = np.clip(xb_tr[:, sel_b] / scale_b, -5.0, 5.0)
+            c_all_b = xb_tr_u @ b_full[1:]
+            raw_ord = sorted(
+                range(len(sel_b)),
+                key=lambda pos: (-round(float(corrs_b[pos]), 10), xb_fit[:, pos].round(8).tobytes()),
+            )[: min(len(sel_b), _BLOCK_RAW_MAX_COLS)]
+            raw_ord_canon = sorted(raw_ord, key=lambda pos: xb_fit[:, pos].round(8).tobytes())
+            raw_ljs = [int(sel_b[pos]) for pos in raw_ord_canon]
+            raw_mins = [min(0.0, float(xb_tr[:, lj].min())) for lj in raw_ljs]
+            raw_maxs = [max(0.0, float(xb_tr[:, lj].max())) for lj in raw_ljs]
+            block_specs.append(
+                {
+                    "name": str(bname),
+                    "sel_b": [int(v) for v in sel_b.tolist()],
+                    "scale_b": [float(v) for v in scale_b.tolist()],
+                    "beta": [float(v) for v in b_full.tolist()],
+                    "col_min_u": [float(v) for v in np.min(xb_tr_u, axis=0).tolist()],
+                    "col_max_u": [float(v) for v in np.max(xb_tr_u, axis=0).tolist()],
+                    "all_miss": [min(0.0, float(c_all_b.min())), max(0.0, float(c_all_b.max()))],
+                    "raw_ljs": raw_ljs,
+                    "raw_min": raw_mins,
+                    "raw_max": raw_maxs,
+                }
+            )
+        fold_models.append(
+            {
+                "fold_idx": int(fi),
+                "cut_k": float(cut_k),
+                "block_specs": block_specs,
+                "gbdt_trees": gbdt_trees,
+            }
+        )
+    return {
+        "arm": int(arm),
+        "family": "block_index_gbdt2",
+        "required_votes": int(required),
+        "fold_models": fold_models,
+    }
+
+
+def _transform_fold_query_spec(
+    ft_spec: Mapping[str, Any],
+    X_manual_eval: np.ndarray | None,
+    histories_eval: Sequence[PatientHistory] | None,
+    n_rows: int,
+    *,
+    tnum_spec: Any | None = None,
+    q_mentions: Any | None = None,
+) -> tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]:
+    """Row-independent zero-n_ctx feature reconstruction matching _make_folds query design."""
+    from .encounter_features import EncounterFeatureMap
+
+    parts: list[np.ndarray] = []
+    block_map: dict[str, tuple[int, int, np.ndarray]] = {}
+    col_off = 0
+    hists_use: tuple[PatientHistory, ...] = (
+        tuple(histories_eval)
+        if histories_eval is not None
+        else ((PatientHistory(),) * n_rows)
+    )
+    for bname in ft_spec.get("blocks_order", ()):
+        if bname == "manual":
+            z_m, u_m = _transform_manual_design_spec(ft_spec.get("manual"), X_manual_eval, n_rows)
+            if z_m.shape[1] > 0:
+                parts.append(z_m)
+                block_map["manual"] = (col_off, col_off + z_m.shape[1], u_m)
+                col_off += z_m.shape[1]
+        elif bname == "ts":
+            ts_d = ft_spec.get("ts")
+            if isinstance(ts_d, Mapping):
+                keys = list(ts_d.get("keys", ()))
+                mat_ts = np.full((n_rows, len(keys)), np.nan, dtype=np.float64)
+                for row_idx, h in enumerate(hists_use):
+                    stream_maps = {"labs": h.labs, "vitals": h.vitals, "pros": h.pros}
+                    for c_i, (stream, name) in enumerate(keys):
+                        mp = stream_maps.get(str(stream))
+                        if mp and str(name) in mp:
+                            mat_ts[row_idx, c_i] = _latest_finite_value(mp[str(name)])
+                z_ts, u_ts = _transform_manual_design_spec(ts_d.get("design"), mat_ts, n_rows)
+                if z_ts.shape[1] > 0:
+                    parts.append(z_ts)
+                    block_map["ts"] = (col_off, col_off + z_ts.shape[1], u_ts)
+                    col_off += z_ts.shape[1]
+        elif bname == "mod":
+            mat_mod = np.zeros((n_rows, 6), dtype=np.float64)
+            for row_idx, h in enumerate(hists_use):
+                mat_mod[row_idx, 0] = 1.0 if h.notes else 0.0
+                mat_mod[row_idx, 1] = 1.0 if h.labs else 0.0
+                mat_mod[row_idx, 2] = 1.0 if h.vitals else 0.0
+                mat_mod[row_idx, 3] = 1.0 if h.pros else 0.0
+                mat_mod[row_idx, 4] = 1.0 if h.encounters else 0.0
+                mat_mod[row_idx, 5] = 1.0 if h.encounters is None else 0.0
+            z_mod, u_mod = _transform_manual_design_spec(ft_spec.get("mod"), mat_mod, n_rows)
+            if z_mod.shape[1] > 0:
+                parts.append(z_mod)
+                block_map["mod"] = (col_off, col_off + z_mod.shape[1], u_mod)
+                col_off += z_mod.shape[1]
+        elif bname == "enc":
+            ed = ft_spec.get("enc")
+            if isinstance(ed, Mapping):
+                enc_map = EncounterFeatureMap(
+                    names=tuple(str(s) for s in ed["names"]),
+                    groups=tuple(str(s) for s in ed["groups"]),
+                    _mode=ed["mode"],
+                    _terms=tuple((int(src), str(val)) for src, val in ed["terms"]),
+                    _keep=tuple(int(j) for j in ed["keep"]),
+                    _means=tuple(float(v) for v in ed["means"]),
+                    _scales=tuple(float(v) for v in ed["scales"]),
+                    _rich=bool(ed["rich"]),
+                    _pairs=tuple((str(a_p), str(b_p)) for a_p, b_p in ed["pairs"]),
+                    _rate_priors=tuple(float(v) for v in ed["rate_priors"]),
+                )
+                eq = enc_map.transform(hists_use)
+                q_raw = enc_map.support_values(hists_use)
+                shn = {
+                    str(st_k): np.asarray(arr_v, dtype=bool)
+                    for st_k, arr_v in ed.get("state_has_nan", {}).items()
+                }
+                u_enc = np.zeros(q_raw.shape, dtype=bool)
+                for qi, hq in enumerate(hists_use):
+                    st = _feed_state(hq)
+                    if st not in shn:
+                        u_enc[qi, :] = True
+                    else:
+                        u_enc[qi, :] = np.isnan(q_raw[qi]) & (~shn[st])
+                eq = np.where(u_enc, 0.0, eq)
+                if eq.shape[1] > 0:
+                    parts.append(eq)
+                    block_map["enc"] = (col_off, col_off + eq.shape[1], u_enc)
+                    col_off += eq.shape[1]
+        elif bname == "text":
+            eval_sets = [sentence_set(h) for h in hists_use]
+            z_txt, u_txt = _transform_sentence_factor_spec(ft_spec.get("text"), eval_sets)
+            if z_txt.shape[1] > 0:
+                parts.append(z_txt)
+                block_map["text"] = (col_off, col_off + z_txt.shape[1], u_txt)
+                col_off += z_txt.shape[1]
+        elif bname == "tnum":
+            tnum_des = ft_spec.get("tnum")
+            if tnum_spec is not None and bool(getattr(tnum_spec, "active", False)) and q_mentions is not None:
+                z_val_q, _, _, _ = tnum_spec.transform(q_mentions, n_rows)
+                z_tn, u_tn = _transform_manual_design_spec(tnum_des, z_val_q, n_rows)
+            else:
+                z_tn, u_tn = _transform_manual_design_spec(tnum_des, None, n_rows)
+            if z_tn.shape[1] > 0:
+                parts.append(z_tn)
+                block_map["tnum"] = (col_off, col_off + z_tn.shape[1], u_tn)
+                col_off += z_tn.shape[1]
+
+    if not parts:
+        return np.zeros((n_rows, 0), dtype=np.float64), block_map
+    return np.column_stack(parts), block_map
+
+
+def _eval_compact_gbdt_bounds(
+    gbdt_trees: Sequence[Sequence[Mapping[str, Any]]],
+    F_q: np.ndarray,
+    F_q_lo: np.ndarray,
+    F_q_hi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row-independent exact interval evaluation of compact bagged LightGBM trees."""
+    n_q = int(F_q.shape[0])
+    if n_q == 0 or not gbdt_trees:
+        return np.zeros(n_q, dtype=np.float64), np.zeros(n_q, dtype=np.float64)
+    n_models = float(len(gbdt_trees))
+    p_lo = np.zeros(n_q, dtype=np.float64)
+    p_hi = np.zeros(n_q, dtype=np.float64)
+    for qi in range(n_q):
+        lo_r = np.minimum(F_q_lo[qi], F_q[qi])
+        hi_r = np.maximum(F_q_hi[qi], F_q[qi])
+        sum_lo = 0.0
+        sum_hi = 0.0
+        for trees in gbdt_trees:
+            m_lo = 0.0
+            m_hi = 0.0
+            for root in trees:
+                t_lo, t_hi = _tree_node_interval(root, lo_r, hi_r)
+                m_lo += t_lo
+                m_hi += t_hi
+            sum_lo += float(expit(m_lo))
+            sum_hi += float(expit(m_hi))
+        p_lo[qi] = sum_lo / n_models
+        p_hi[qi] = sum_hi / n_models
+    return p_lo.round(10), p_hi.round(10)
+
+
+def _bracket_linear_delta(
+    w_sub: np.ndarray,
+    miss_sub: np.ndarray,
+    cmin_sub: np.ndarray,
+    cmax_sub: np.ndarray,
+    all_bounds: Sequence[float] | None,
+) -> tuple[float, float]:
+    """Exact single-axis / all-missing and valid conservative multi-axis bracket (zero n_ctx)."""
+    if not np.any(miss_sub):
+        return 0.0, 0.0
+    if np.all(miss_sub) and all_bounds is not None and len(all_bounds) == 2:
+        return float(all_bounds[0]), float(all_bounds[1])
+    w_m = w_sub[miss_sub]
+    mn_m = cmin_sub[miss_sub]
+    mx_m = cmax_sub[miss_sub]
+    p1 = w_m * mn_m
+    p2 = w_m * mx_m
+    lo_d = min(0.0, float(np.sum(np.minimum(p1, p2))))
+    hi_d = max(0.0, float(np.sum(np.maximum(p1, p2))))
+    return lo_d, hi_d
+
+
+def evaluate_followup_query_spec(
+    spec: Mapping[str, Any] | None,
+    X_manual_eval: np.ndarray | None,
+    histories_eval: Sequence[PatientHistory] | None,
+    n_rows: int,
+    *,
+    tnum_specs: Sequence[Any] | None = None,
+    q_mentions: Any | None = None,
+) -> np.ndarray:
+    """Row-independent zero-n_ctx evaluation matching screen_followup_support().warning."""
+    out = np.zeros(n_rows, dtype=bool)
+    if spec is None or n_rows == 0:
+        return out
+    arms = spec.get("arms") or ()
+    folds_spec = spec.get("folds") or ()
+    if not arms or not folds_spec:
+        return out
+
+    # Reconstruct each needed fold's query design matrix once
+    fold_cache: dict[int, tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]] = {}
+
+    def _get_fold(fi: int) -> tuple[np.ndarray, dict[str, tuple[int, int, np.ndarray]]]:
+        if fi not in fold_cache:
+            tn_sp = tnum_specs[fi] if (tnum_specs is not None and fi < len(tnum_specs)) else None
+            fold_cache[fi] = _transform_fold_query_spec(
+                folds_spec[fi],
+                X_manual_eval,
+                histories_eval,
+                n_rows,
+                tnum_spec=tn_sp,
+                q_mentions=q_mentions,
+            )
+        return fold_cache[fi]
+
+    for arm_d in arms:
+        fam = str(arm_d.get("family", ""))
+        fms = arm_d.get("fold_models") or ()
+        if not fms:
+            continue
+        if fam == "legacy_linear":
+            n_f = max(int(arm_d.get("n_folds", len(fms))), 1)
+            upper = np.zeros(n_rows, dtype=np.float64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                xq, bmap = _get_fold(fi)
+                beta = np.asarray(fm["beta"], dtype=np.float64)
+                cmin = np.asarray(fm["col_min"], dtype=np.float64)
+                cmax = np.asarray(fm["col_max"], dtype=np.float64)
+                blk_all = fm.get("blk_all", {})
+                q_lin = np.einsum("ij,j->i", xq, beta[1:], optimize=False) + beta[0]
+                hi = q_lin.copy()
+                for bname, (s, e, u_blk) in bmap.items():
+                    if not np.any(u_blk):
+                        continue
+                    w_b = beta[1 + s : 1 + e]
+                    for qi in np.flatnonzero(np.any(u_blk, axis=1)).tolist():
+                        _, d_hi = _bracket_linear_delta(w_b, u_blk[qi], cmin[s:e], cmax[s:e], blk_all.get(bname))
+                        hi[qi] += d_hi
+                upper += expit(hi) / float(n_f)
+            out |= upper.round(10) >= float(arm_d["cut_legacy"])
+        elif fam == "linear":
+            req = int(arm_d["required_votes"])
+            hi_votes = np.zeros(n_rows, dtype=np.int64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                cut_k = float(fm["cut_k"])
+                sel = np.asarray(fm["sel"], dtype=np.int64)
+                beta = np.asarray(fm["beta"], dtype=np.float64)
+                cmin = np.asarray(fm["col_min"], dtype=np.float64)
+                cmax = np.asarray(fm["col_max"], dtype=np.float64)
+                blk_all = fm.get("blk_all", {})
+                xq, bmap = _get_fold(fi)
+                xq_s = xq[:, sel]
+                q_lin = np.einsum("ij,j->i", xq_s, beta[1:], optimize=False) + beta[0]
+                hi = q_lin.copy()
+                sel_pos = {int(col): pos for pos, col in enumerate(sel.tolist())}
+                for bname, (s, e, u_blk) in bmap.items():
+                    if not np.any(u_blk):
+                        continue
+                    pairs = [(sel_pos[c], c - s) for c in range(s, e) if c in sel_pos]
+                    if not pairs:
+                        continue
+                    pos_arr = np.asarray([p_i for p_i, _ in pairs], dtype=np.int64)
+                    lj_arr = np.asarray([lj for _, lj in pairs], dtype=np.int64)
+                    w_b = beta[1 + pos_arr]
+                    mn_b = cmin[pos_arr]
+                    mx_b = cmax[pos_arr]
+                    for qi in np.flatnonzero(np.any(u_blk[:, lj_arr], axis=1)).tolist():
+                        _, d_hi = _bracket_linear_delta(w_b, u_blk[qi, lj_arr], mn_b, mx_b, blk_all.get(bname))
+                        hi[qi] += d_hi
+                hi_votes += (expit(hi).round(10) >= cut_k).astype(np.int64)
+            out |= hi_votes >= req
+        elif fam == "block_index_gbdt2":
+            req = int(arm_d["required_votes"])
+            hi_votes = np.zeros(n_rows, dtype=np.int64)
+            for fm in fms:
+                fi = int(fm["fold_idx"])
+                cut_k = float(fm["cut_k"])
+                xq, bmap = _get_fold(fi)
+                idx_cols: list[np.ndarray] = []
+                idx_lo_cols: list[np.ndarray] = []
+                idx_hi_cols: list[np.ndarray] = []
+                raw_cols: list[np.ndarray] = []
+                raw_lo_cols: list[np.ndarray] = []
+                raw_hi_cols: list[np.ndarray] = []
+                for bs in fm["block_specs"]:
+                    bname = str(bs["name"])
+                    if bname not in bmap:
+                        continue
+                    s, e, u_blk = bmap[bname]
+                    xb_q = xq[:, s:e]
+                    sel_b = np.asarray(bs["sel_b"], dtype=np.int64)
+                    scale_b = np.asarray(bs["scale_b"], dtype=np.float64)
+                    beta_b = np.asarray(bs["beta"], dtype=np.float64)
+                    cmin_u = np.asarray(bs["col_min_u"], dtype=np.float64)
+                    cmax_u = np.asarray(bs["col_max_u"], dtype=np.float64)
+                    all_m = bs.get("all_miss")
+                    mat_u = np.clip(xb_q[:, sel_b] / scale_b[None, :], -5.0, 5.0)
+                    z_q_b = (np.einsum("ij,j->i", mat_u, beta_b[1:], optimize=False) + beta_b[0]).round(8)
+                    z_lo = z_q_b.copy()
+                    z_hi = z_q_b.copy()
+                    u_sel = u_blk[:, sel_b]
+                    for qi in np.flatnonzero(np.any(u_sel, axis=1)).tolist():
+                        d_lo, d_hi = _bracket_linear_delta(beta_b[1:], u_sel[qi], cmin_u, cmax_u, all_m)
+                        z_lo[qi] += d_lo
+                        z_hi[qi] += d_hi
+                    idx_cols.append(z_q_b)
+                    idx_lo_cols.append(z_lo.round(8))
+                    idx_hi_cols.append(z_hi.round(8))
+                    for lj, r_min, r_max in zip(bs["raw_ljs"], bs["raw_min"], bs["raw_max"], strict=True):
+                        col_q = xb_q[:, int(lj)]
+                        c_lo = np.where(u_blk[:, int(lj)], float(r_min), col_q)
+                        c_hi = np.where(u_blk[:, int(lj)], float(r_max), col_q)
+                        raw_cols.append(col_q)
+                        raw_lo_cols.append(c_lo)
+                        raw_hi_cols.append(c_hi)
+                all_c = idx_cols + raw_cols
+                if not all_c:
+                    continue
+                F_q = np.column_stack(all_c).astype(np.float64, copy=False)
+                F_lo = np.column_stack(idx_lo_cols + raw_lo_cols).astype(np.float64, copy=False)
+                F_hi = np.column_stack(idx_hi_cols + raw_hi_cols).astype(np.float64, copy=False)
+                _, p_hi_k = _eval_compact_gbdt_bounds(fm["gbdt_trees"], F_q, F_lo, F_hi)
+                hi_votes += (p_hi_k >= cut_k).astype(np.int64)
+            out |= hi_votes >= req
+    return out
 
 
 def screen_followup_support(
@@ -1619,6 +3053,10 @@ def screen_followup_support(
     encounter_rich: bool = False,
     interaction_screen: bool = False,
     compute_fold_partitions: bool = True,
+    use_r10_followup_wall: bool = False,
+    num_cache: Any | None = None,
+    num_km_kwargs: Mapping[str, Any] | None = None,
+    capture_query_spec: bool = False,
 ) -> FollowupScreen:
     """Supplement the standard V3.5 checks. Use only validated RMST inputs."""
     if not isinstance(encounter_mode, str) or encounter_mode not in ENCOUNTER_MODES:
@@ -1627,28 +3065,43 @@ def screen_followup_support(
         raise ValueError(f"encounter_rich must be a bool, got {encounter_rich!r}")
     if not isinstance(interaction_screen, bool):
         raise ValueError(f"interaction_screen must be a bool, got {interaction_screen!r}")
+    if not isinstance(use_r10_followup_wall, bool):
+        raise ValueError(f"use_r10_followup_wall must be a bool, got {use_r10_followup_wall!r}")
+    r10_active = bool(use_r10_followup_wall and interaction_screen)
+    landmarks_use = _R10_LANDMARKS if r10_active else _LANDMARKS
+    visit_win_use = _R10_VISIT_WINDOW if r10_active else _VISIT_WINDOW
+    min_cnt_use = _R10_MIN_COUNT if r10_active else _MIN_COUNT
+    min_imp_use = _R10_MIN_IMPACT if r10_active else _MIN_IMPACT
     h = float(study.rmst_horizon)
     t = np.clip(t_norm, 0.0, 1.0)
     t[t >= 1.0 - 1e-12] = 1.0
     censored = (event == 0) & (t < 1.0)
     tied = bool(np.any(np.diff(np.sort(t[censored])) <= 1e-12))
-    family_size = _INTERACTION_MULTIPLICITY if interaction_screen else _MULTIPLICITY
+    family_size = (
+        _R10_MULTIPLICITY
+        if r10_active
+        else (_INTERACTION_MULTIPLICITY if interaction_screen else _MULTIPLICITY)
+    )
     warning = np.zeros(study.n_q, dtype=bool)
     definite = np.zeros_like(warning)
     advisory = np.zeros_like(warning)
     diag: dict[str, Any] = {
         "active": False,
         "fallback_reason": None,
-        "n_landmarks": len(_LANDMARKS),
+        "n_landmarks": len(landmarks_use),
         "n_arm_landmarks_fitted": 0,
         "n_solver_failures": 0,
         "n_timing_tests": 0,
         "family_size": family_size,
         "alpha": _ALPHA,
         "calibration": (
-            "held_out_visit_enrichment_exchangeable_labels"
-            if tied
-            else "continuous_independent_timing_smooth_shape_4_reference"
+            "dual_signature_held_out_timing_and_reverse_logrank"
+            if r10_active
+            else (
+                "held_out_visit_enrichment_exchangeable_labels"
+                if tied
+                else "continuous_independent_timing_smooth_shape_4_reference"
+            )
         ),
         "withdrawal_ties": tied,
         "query_ambiguous": warning.tolist(),
@@ -1662,7 +3115,7 @@ def screen_followup_support(
         "strongest_warning_by_arm": {"arm0": None, "arm1": None},
     }
     result = FollowupScreen(diag, warning)
-    if censored.sum() < _MIN_COUNT:
+    if censored.sum() < min_cnt_use:
         diag["fallback_reason"] = "too_few_withdrawals"
         return result
     data = _make_folds(
@@ -1671,7 +3124,11 @@ def screen_followup_support(
         encounter_mode=encounter_mode,
         encounter_rich=encounter_rich,
         include_multimodal=interaction_screen,
+        num_cache=(num_cache if r10_active else None),
+        num_km_kwargs=(num_km_kwargs if r10_active else None),
+        capture_transform_specs=bool(capture_query_spec),
     )
+    arm_query_specs: list[dict[str, Any]] = []
     diag["phrase_axes_per_fold"] = [f.n_factors for f in data]
     if encounter_mode != "off":
         diag["encounter_mode"] = encounter_mode
@@ -1703,6 +3160,7 @@ def screen_followup_support(
         ma = a == arm
         n_arm = int(ma.sum())
         strongest = None
+        strongest_wh = False
         if not interaction_screen:
             for fraction in _LANDMARKS:
                 # Keep precise withdrawal times out of the subgroup learner.
@@ -1788,23 +3246,24 @@ def screen_followup_support(
                         None,
                     )
         else:
-            for fraction in _LANDMARKS:
+            for fraction in landmarks_use:
                 v = fraction + 1e-12
                 withdrawn = ma & (t <= v) & censored
                 observed = ma & (t > v)
-                if min(withdrawn.sum(), observed.sum()) < _MIN_COUNT:
+                if min(withdrawn.sum(), observed.sum()) < min_cnt_use:
                     continue
-                start = fraction - _VISIT_WINDOW
+                start = fraction - visit_win_use
                 recent: np.ndarray | None = None
                 if tied:
                     recent = withdrawn if start <= 0 else withdrawn & (t > start + 1e-12)
-                    # Exact mathematical skip: recent & group is a subset of recent.
-                    if int(recent.sum()) < _MIN_COUNT:
+                    # Exact mathematical skip when Signature 2 is inactive: recent & group <= recent.
+                    if (not r10_active) and int(recent.sum()) < min_cnt_use:
                         continue
                 lin_had_cand = False
                 for fam_name in ("linear", "block_index_gbdt2"):
                     if (
-                        fam_name == "block_index_gbdt2"
+                        (not r10_active)
+                        and fam_name == "block_index_gbdt2"
                         and (not tied)
                         and (fraction not in _CONTINUOUS_GBDT_LANDMARKS)
                         and (not lin_had_cand)
@@ -1828,6 +3287,7 @@ def screen_followup_support(
                             recent=recent,
                             start=start,
                             family_size=family_size,
+                            use_r10_followup_wall=r10_active,
                         )
                     except _Nonconvergence:
                         diag["n_solver_failures"] += 1
@@ -1839,6 +3299,7 @@ def screen_followup_support(
                         lin_had_cand = True
                     summary, group, margin, q_possible, q_definite, f_parts, g_oof = cand
                     sufficient = bool(summary.pop("_sufficient"))
+                    c_core_grp = summary.pop("_core_group", None)
                     p_adj = float(summary["adjusted_timing_p"])
                     g = float(summary["censor_survival_at_landmark"])
                     impact_tot = float(summary["target_impact_fraction"])
@@ -1850,47 +3311,124 @@ def screen_followup_support(
                         not sufficient
                         or p_adj >= _ALPHA
                         or g >= _G_FLOOR
-                        or impact_tot < _MIN_IMPACT
+                        or impact_tot < min_imp_use
                     ):
                         continue
                     diag["n_warning_landmarks"] += 1
-                    if strongest is None or p_adj < strongest[0]["adjusted_timing_p"]:
-                        strongest = (
-                            summary,
-                            group,
-                            margin,
-                            withdrawn,
-                            observed,
-                            q_possible,
-                            q_definite,
-                            f_parts,
-                            g_oof,
+                    cand_tuple = (
+                        summary,
+                        group,
+                        margin,
+                        withdrawn,
+                        observed,
+                        q_possible,
+                        q_definite,
+                        f_parts,
+                        g_oof,
+                        c_core_grp,
+                    )
+                    if r10_active:
+                        # Prefer corroborated landmarks over uncorroborated earlier landmarks
+                        # (matching _fit_fold_local_arm_partition) so an early partial cutoff
+                        # never masks a later horizon-exhausted landmark.
+                        c_cell = group & ma
+                        if c_core_grp is not None and np.any(c_core_grp & ma):
+                            c_int = c_cell & c_core_grp
+                            if int(c_int.sum()) >= 20:
+                                c_int = c_int & (margin >= float(np.median(margin[c_int])))
+                        else:
+                            c_int_cut = float(np.median(margin[group & (withdrawn | observed)]))
+                            c_int = c_cell & (margin >= c_int_cut)
+                        c_rem = c_int & observed
+                        c_res = c_rem & ((event == 1) | (t == 1.0))
+                        c_gend = km_censor_survival_at(t[c_int], event[c_int], 1.0)
+                        c_wh = bool(
+                            (c_rem.sum() <= 1 and not c_res.any() and c_gend == 0.0)
+                            or (
+                                c_rem.sum() == 0
+                                and not c_res.any()
+                                and _is_horizon_exhausted_sub(t[c_int], event[c_int], min_cens=5)
+                            )
                         )
+                        c_rank = (
+                            0.0 if p_adj < 1e-4 else p_adj,
+                            -round(impact_tot, 6),
+                        )
+                        if strongest is None:
+                            strongest = cand_tuple
+                            strongest_wh = c_wh
+                        elif c_wh and not strongest_wh:
+                            strongest = cand_tuple
+                            strongest_wh = True
+                        elif c_wh == strongest_wh:
+                            s_p = float(strongest[0]["adjusted_timing_p"])
+                            s_imp = float(strongest[0]["target_impact_fraction"])
+                            s_rank = (0.0 if s_p < 1e-4 else s_p, -round(s_imp, 6))
+                            if c_rank < s_rank:
+                                strongest = cand_tuple
+                    elif strongest is None or p_adj < strongest[0]["adjusted_timing_p"]:
+                        strongest = cand_tuple
 
         if strongest is None:
             continue
-        (
-            summary,
-            group,
-            score_for_interior,
-            withdrawn,
-            observed,
-            possible,
-            definite_hit,
-            direct_f_parts,
-            direct_g_oof,
-        ) = strongest
+        if len(strongest) == 10:
+            (
+                summary,
+                group,
+                score_for_interior,
+                withdrawn,
+                observed,
+                possible,
+                definite_hit,
+                direct_f_parts,
+                direct_g_oof,
+                core_grp_win,
+            ) = strongest
+        else:
+            (
+                summary,
+                group,
+                score_for_interior,
+                withdrawn,
+                observed,
+                possible,
+                definite_hit,
+                direct_f_parts,
+                direct_g_oof,
+            ) = strongest
+            core_grp_win = None
         cell = group & ma
         # Corroborate the loss in the higher-risk half, away from the score
         # boundary. One person cannot supply an empirical tail variance. A
         # single observed post-landmark restricted outcome vetoes withholding.
         # This is an empirical precaution, not a second calibrated test.
-        interior_cut = float(np.median(score_for_interior[group & (withdrawn | observed)]))
-        interior = cell & (score_for_interior >= interior_cut)
+        if r10_active and core_grp_win is not None and np.any(core_grp_win & ma):
+            interior = cell & core_grp_win
+            if int(interior.sum()) >= 20:
+                interior_cut = float(np.median(score_for_interior[interior]))
+                interior = interior & (score_for_interior >= interior_cut)
+            else:
+                core_elig_w = core_grp_win & (withdrawn | observed)
+                interior_cut = (
+                    float(np.min(score_for_interior[core_elig_w]))
+                    if np.any(core_elig_w)
+                    else float(np.median(score_for_interior[group & (withdrawn | observed)]))
+                )
+        else:
+            interior_cut = float(np.median(score_for_interior[group & (withdrawn | observed)]))
+            interior = cell & (score_for_interior >= interior_cut)
         remaining = interior & observed
         resolved = remaining & ((event == 1) | (t == 1.0))
         g_end = km_censor_survival_at(t[interior], event[interior], 1.0)
-        withhold = bool(remaining.sum() <= 1 and not resolved.any() and g_end == 0.0)
+        withhold = bool(
+            (remaining.sum() <= 1 and not resolved.any() and g_end == 0.0)
+            or (
+                r10_active
+                and remaining.sum() == 0
+                and not resolved.any()
+                and _is_horizon_exhausted_sub(t[interior], event[interior], min_cens=5)
+            )
+        )
         corroboration = {
             **summary,
             "interior_score_cut": interior_cut,
@@ -1943,6 +3481,19 @@ def screen_followup_support(
             "arm_joint_mass": float(cell.mean()),
         }
         result.hits.append((hit, group))
+        if capture_query_spec:
+            fam_win = str(summary.get("model_family", "legacy_linear")) if interaction_screen else "legacy_linear"
+            arm_query_specs.append(
+                _export_arm_query_model(
+                    arm=arm,
+                    family_name=fam_win,
+                    data=data,
+                    withdrawn=withdrawn,
+                    observed=observed,
+                    use_r10_followup_wall=r10_active,
+                    cut_legacy=(None if interaction_screen else float(summary["score_cut"])),
+                )
+            )
         if not compute_fold_partitions:
             continue
         if interaction_screen:
@@ -1960,6 +3511,7 @@ def screen_followup_support(
                     event[f_k.train],
                     arm,
                     interaction_screen=True,
+                    use_r10_followup_wall=r10_active,
                 )
                 f_parts_loc[k_id] = (ut_k, uv_k)
                 g_oof_loc[f_k.valid] = uv_k
@@ -1982,4 +3534,10 @@ def screen_followup_support(
     diag["query_ambiguous"] = (warning & ~definite).tolist()
     diag["n_warning_queries"] = int(warning.sum())
     diag["n_hits"] = len(result.hits)
+    if capture_query_spec and arm_query_specs:
+        result.query_spec = {
+            "folds": [f.transform_spec for f in data],
+            "arms": arm_query_specs,
+        }
+        result.query_tnum_specs = [f.tnum_spec for f in data]
     return result

@@ -163,26 +163,28 @@ def _mock_r9_extra(
     }
     n_sup_rows = (3 * n_ctx) // 4
     n_unsup_rows = n_ctx - n_sup_rows
-    n_tr_k = n_ctx - (n_ctx // 5)
-    n_sup_tr_k = min(n_tr_k, max(16, (3 * n_tr_k) // 4))
-    tr_metric_ok: dict[str, Any] = {
-        "n_sup_tr": n_sup_tr_k,
-        "ess_rb_tr": 0.85,
-        "f_ext_tr": 0.0,
-        "km_g_h_tr": None,
-        "has_residual_wall_tr": False,
-        "global_arm_failed_tr": False,
-        "n_unsup_arm_tr": max(0, n_tr_k - n_sup_tr_k),
-        "ess_unsup_tr": None,
-        "t_pool_tr": None,
-        "min_elig_t_raw_tr": None,
-        "t_fb_tr": None,
-        "min_t_max_tr": None,
-        "all_full_demoted_tr": False,
-        "case_ua_eligible_tr": False,
-        "has_censoring_tr": False,
-        "n_at_risk_h_tr": None,
-    }
+    def _tr_metric_for(fk_i: int, n_arm_tot: int) -> dict[str, Any]:
+        n_va_a = (n_arm_tot // 5) + (1 if fk_i < (n_arm_tot % 5) else 0)
+        n_tr_a = max(0, n_arm_tot - n_va_a)
+        n_sup_a = min(n_tr_a, max(10, (3 * n_tr_a) // 4)) if n_tr_a >= 10 else n_tr_a
+        return {
+            "n_sup_tr": n_sup_a,
+            "ess_rb_tr": 0.85,
+            "f_ext_tr": 0.0,
+            "km_g_h_tr": None,
+            "has_residual_wall_tr": False,
+            "global_arm_failed_tr": False,
+            "n_unsup_arm_tr": max(0, n_tr_a - n_sup_a),
+            "ess_unsup_tr": None,
+            "t_pool_tr": None,
+            "min_elig_t_raw_tr": None,
+            "t_fb_tr": None,
+            "min_t_max_tr": None,
+            "all_full_demoted_tr": False,
+            "case_ua_eligible_tr": False,
+            "has_censoring_tr": False,
+            "n_at_risk_h_tr": None,
+        }
     if state == "S1":
         from oci.swarm_pipeline.stratified_bounds import _sparse_boundary_valid_ci
 
@@ -269,7 +271,7 @@ def _mock_r9_extra(
                 "ctx_fold_ids": fold_ids,
                 "fold_arm_supported_counts": fold_sup_cnts,
                 "fold_demoted_arms": [[False, False] for _ in range(5)],
-                "fold_arm_tr_support_metrics": [[dict(tr_metric_ok), dict(tr_metric_ok)] for _ in range(5)],
+                "fold_arm_tr_support_metrics": [[_tr_metric_for(fk, n0), _tr_metric_for(fk, n1)] for fk in range(5)],
                 "crossover_fallback": False,
                 "degenerate_fallback": False,
                 "stratified_assumptions": "positivity_wall",

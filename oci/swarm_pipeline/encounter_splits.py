@@ -169,6 +169,8 @@ class EncounterSplits:
         self.available = any(h.encounters is not None for h in self.ctx)
         self.support: tuple[np.ndarray, np.ndarray] | None = None
         self.diagnostics: tuple[View, View] | None = None
+        self.diagnostic_model: EncounterFeatureMap | None = None
+        self.outer_models: dict[int, EncounterFeatureMap | None] = {}
         self.trace: dict[str, Any] = {
             "mode": mode,
             "context": _counts(context, n),
@@ -202,6 +204,7 @@ class EncounterSplits:
             rich=self.rich,
             max_terms=self.max_terms,
         )
+        self.diagnostic_model = model
         self.trace["diagnostic_widths"] = _widths(model)
         if model.names:
             # Preserve unknowns for exact categorical support. Prediction
@@ -256,6 +259,7 @@ class EncounterSplits:
                     "inactive_reason": reason,
                 }
             )
+        self.outer_models[int(k)] = model
         return views, local
 
     def report(self) -> dict[str, Any]:

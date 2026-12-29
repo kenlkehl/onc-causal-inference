@@ -105,31 +105,68 @@ def _fit_ridge_logistic(
     X_va: np.ndarray,
     *,
     l2: float = 2.0,
+    cv_l2: bool = False,
 ) -> np.ndarray:
-    """Exact label-flip-symmetric L2-penalized logistic regression."""
+    """Exact label-flip-symmetric L2-penalized logistic regression (with optional O(d)-invariant 3-fold CV)."""
     n_va = X_va.shape[0]
     p_bar = float(np.clip(np.mean(y_tr), 1e-4, 1.0 - 1e-4))
     if X_tr.shape[1] == 0 or float(np.std(y_tr)) < 1e-12 or len(y_tr) < 4:
         return np.full(n_va, p_bar, dtype=np.float64)
     y_bin = np.asarray(y_tr, dtype=np.float64)
     s_y = 2.0 * y_bin - 1.0
-    b0 = np.zeros(X_tr.shape[1] + 1, dtype=np.float64)
-    b0[0] = math.log(p_bar / (1.0 - p_bar))
-    n_f = float(len(y_bin))
-    reg = float(l2)
+    n_tr, d_cov = X_tr.shape
 
-    def obj(b: np.ndarray) -> tuple[float, np.ndarray]:
-        eta = X_tr @ b[1:] + b[0]
-        loss = float(np.mean(np.logaddexp(0.0, -s_y * eta))) + 0.5 * (reg / n_f) * float(np.dot(b[1:], b[1:]))
-        prob_neg = expit(-s_y * eta)
-        g_eta = (-s_y * prob_neg) / n_f
-        grad = np.zeros_like(b)
-        grad[0] = float(np.sum(g_eta))
-        grad[1:] = X_tr.T @ g_eta + (reg / n_f) * b[1:]
-        return loss, grad
+    def _fit_one(X_f: np.ndarray, s_f: np.ndarray, reg_v: float, b_init: np.ndarray | None = None) -> np.ndarray:
+        n_ff = float(len(s_f))
+        p_f = float(np.clip(0.5 * (float(np.mean(s_f)) + 1.0), 1e-4, 1.0 - 1e-4))
+        b0 = np.zeros(d_cov + 1, dtype=np.float64) if b_init is None else b_init.copy()
+        if b_init is None:
+            b0[0] = math.log(p_f / (1.0 - p_f))
 
-    res = minimize(obj, b0, method="L-BFGS-B", jac=True, options={"ftol": 1e-10, "maxiter": 120})
-    b_hat = res.x if (res.success and np.all(np.isfinite(res.x))) else b0
+        def obj(b: np.ndarray) -> tuple[float, np.ndarray]:
+            eta = X_f @ b[1:] + b[0]
+            loss = float(np.mean(np.logaddexp(0.0, -s_f * eta))) + 0.5 * (reg_v / n_ff) * float(np.dot(b[1:], b[1:]))
+            prob_neg = expit(-s_f * eta)
+            g_eta = (-s_f * prob_neg) / n_ff
+            grad = np.zeros_like(b)
+            grad[0] = float(np.sum(g_eta))
+            grad[1:] = X_f.T @ g_eta + (reg_v / n_ff) * b[1:]
+            return loss, grad
+
+        res = minimize(obj, b0, method="L-BFGS-B", jac=True, options={"ftol": 1e-10, "maxiter": 120})
+        return res.x if (res.success and np.all(np.isfinite(res.x))) else b0
+
+    reg_use = float(l2)
+    n_pos = int(np.sum(y_bin >= 0.5))
+    n_neg = n_tr - n_pos
+    if cv_l2 and n_tr >= 24 and min(n_pos, n_neg) >= 6:
+        # Exact O(d)-rotation, col-perm, and label-flip-invariant 3-fold inner split
+        rn2 = np.sum(X_tr * X_tr, axis=1)
+        in3 = np.zeros(n_tr, dtype=np.int64)
+        for lbl_m in (y_bin < 0.5, y_bin >= 0.5):
+            idx_l = np.flatnonzero(lbl_m)
+            ord_l = sorted(idx_l.tolist(), key=lambda r: (round(float(rn2[r]), 8), int(r)))
+            for pos, r in enumerate(ord_l):
+                in3[r] = pos % 3
+        grid = (250.0, 60.0, 15.0, float(l2))
+        warm = [None, None, None]
+        best_reg = grid[0]
+        best_ll = float("inf")
+        for reg_c in grid:
+            ll_sum = 0.0
+            for m in range(3):
+                tr_m = in3 != m
+                va_m = in3 == m
+                bm = _fit_one(X_tr[tr_m], s_y[tr_m], reg_c, b_init=warm[m])
+                warm[m] = bm
+                eta_v = np.clip(X_tr[va_m] @ bm[1:] + bm[0], -25.0, 25.0)
+                ll_sum += float(np.sum(np.logaddexp(0.0, -s_y[va_m] * eta_v)))
+            if ll_sum < best_ll - 1e-9:
+                best_ll = ll_sum
+                best_reg = reg_c
+        reg_use = best_reg
+
+    b_hat = _fit_one(X_tr, s_y, reg_use)
     return np.clip(expit(np.clip(X_va @ b_hat[1:] + b_hat[0], -25.0, 25.0)), 1e-4, 1.0 - 1e-4)
 
 
@@ -330,12 +367,16 @@ def _fit_ridge_cox_cloglog_hazards(
     ev_raw_for_ties: np.ndarray | None = None,
     Z_eval: np.ndarray | None = None,
     l2: float = 6.0,
+    cv_l2: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit exact-jump-time Kalbfleisch-Prentice discrete-tie cloglog hazards (P0-03).
 
     Uses ALL distinct observed jump times (ZERO grid coarsening), with events strictly
     preceding censoring ONLY at exact ties T_i == C_i. When covariates are absent or
     fitted beta == 0, reduces bit-identically to exact Kaplan-Meier / reverse-KM!
+    With ``cv_l2=True``, selects ``l2`` (or exact KM ``beta = 0``) strictly inside
+    training rows via O(d)-rotation/col-perm/horizon-invariant 3-fold Verweij-van
+    Houwelingen CV partial log-likelihood to prevent noisy high-dim IPCW explosions.
 
     Returns ``(jump_times, h0_marg, h_eval, n_risk_at_jump)`` where:
       - ``jump_times``: ascending unique jump times in ``[0, 1)`` (length M),
@@ -373,7 +414,8 @@ def _fit_ridge_cox_cloglog_hazards(
     d_cov = int(Zt.shape[1]) if (Zt.ndim == 2) else 0
     beta_hat = np.zeros(d_cov, dtype=np.float64)
     mu_z = np.mean(Zt, axis=0) if (d_cov > 0 and n_tr > 0) else np.zeros(d_cov, dtype=np.float64)
-    if d_cov > 0 and n_tr >= 12 and int(np.sum(ind)) >= 3:
+    n_ev_tot = int(np.sum(ind))
+    if d_cov > 0 and n_tr >= 12 and n_ev_tot >= 3:
         Zc = Zt - mu_z[None, :]
         # Vectorized O(n) Breslow partial log-likelihood via contiguous sorted suffix sums
         if is_censoring and ev_raw_for_ties is not None:
@@ -385,39 +427,129 @@ def _fit_ridge_cox_cloglog_hazards(
         ev_s = ev_raw_for_ties[order] if (is_censoring and ev_raw_for_ties is not None) else None
         ind_s = ind[order].astype(np.float64)
         Zc_s = Zc[order]
-        r_starts = np.zeros(m_jumps, dtype=np.int64)
-        for m_i, tj in enumerate(jumps):
-            if is_censoring and ev_s is not None:
-                lo_i = int(np.searchsorted(t_s, tj, side="left"))
-                while lo_i < n_tr and float(t_s[lo_i]) == float(tj) and int(ev_s[lo_i]) == 1:
-                    lo_i += 1
-                r_starts[m_i] = lo_i
-            else:
-                r_starts[m_i] = int(np.searchsorted(t_s, tj, side="left"))
-        valid_j = (d_counts > 0.0) & (r_starts < n_tr)
-        r_starts_v = r_starts[valid_j]
-        d_counts_v = d_counts[valid_j]
-        reg = float(l2)
-        inv_n = 1.0 / float(n_tr)
 
-        def _cox_obj(b: np.ndarray) -> tuple[float, np.ndarray]:
-            eta = np.clip(Zc_s @ b, -15.0, 15.0)
+        def _build_cox_index(
+            t_arr: np.ndarray, ind_arr: np.ndarray, ev_arr: np.ndarray | None
+        ) -> tuple[np.ndarray, np.ndarray]:
+            n_loc = int(t_arr.size)
+            ind_b = ind_arr > 0.5
+            if not np.any(ind_b):
+                return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+            j_loc = np.unique(t_arr[ind_b])
+            rs_loc = np.zeros(j_loc.size, dtype=np.int64)
+            dc_loc = np.zeros(j_loc.size, dtype=np.float64)
+            for mi, t_val in enumerate(j_loc):
+                at_v = t_arr == t_val
+                dc_loc[mi] = float(np.sum(at_v & ind_b))
+                lo_i = int(np.searchsorted(t_arr, t_val, side="left"))
+                if is_censoring and ev_arr is not None:
+                    while lo_i < n_loc and float(t_arr[lo_i]) == float(t_val) and int(ev_arr[lo_i]) == 1:
+                        lo_i += 1
+                rs_loc[mi] = lo_i
+            ok_v = (dc_loc > 0.0) & (rs_loc < n_loc)
+            return rs_loc[ok_v], dc_loc[ok_v]
+
+        def _breslow_ll(
+            Z_arr: np.ndarray, ind_arr: np.ndarray, rs_v: np.ndarray, dc_v: np.ndarray, b_v: np.ndarray
+        ) -> float:
+            if rs_v.size == 0:
+                return 0.0
+            eta = np.clip(Z_arr @ b_v, -15.0, 15.0)
             exp_e = np.exp(eta)
             suf_sum = np.cumsum(exp_e[::-1])[::-1]
-            s_r = np.maximum(suf_sum[r_starts_v], 1e-300)
-            loss = (
-                0.5 * reg * inv_n * float(np.dot(b, b))
-                - inv_n * (float(np.dot(ind_s, eta)) - float(np.dot(d_counts_v, np.log(s_r))))
-            )
-            w_start = np.zeros(n_tr, dtype=np.float64)
-            np.add.at(w_start, r_starts_v, d_counts_v / s_r)
-            g_eta = inv_n * (np.cumsum(w_start) * exp_e - ind_s)
-            grad = Zc_s.T @ g_eta + reg * inv_n * b
-            return loss, grad
+            s_r = np.maximum(suf_sum[rs_v], 1e-300)
+            return float(np.dot(ind_arr, eta) - np.dot(dc_v, np.log(s_r)))
 
-        res = minimize(_cox_obj, np.zeros(d_cov, dtype=np.float64), method="L-BFGS-B", jac=True, options={"ftol": 1e-9, "maxiter": 80})
-        if res.success and np.all(np.isfinite(res.x)):
-            beta_hat = res.x
+        def _fit_cox_b(
+            Z_arr: np.ndarray,
+            ind_arr: np.ndarray,
+            rs_v: np.ndarray,
+            dc_v: np.ndarray,
+            reg_v: float,
+            b_init: np.ndarray | None = None,
+        ) -> np.ndarray:
+            n_loc = int(Z_arr.shape[0])
+            if rs_v.size == 0 or n_loc == 0:
+                return np.zeros(d_cov, dtype=np.float64)
+            inv_loc = 1.0 / float(n_loc)
+            b0 = np.zeros(d_cov, dtype=np.float64) if b_init is None else b_init.copy()
+
+            def _cox_obj(b: np.ndarray) -> tuple[float, np.ndarray]:
+                eta = np.clip(Z_arr @ b, -15.0, 15.0)
+                exp_e = np.exp(eta)
+                suf_sum = np.cumsum(exp_e[::-1])[::-1]
+                s_r = np.maximum(suf_sum[rs_v], 1e-300)
+                loss = (
+                    0.5 * reg_v * inv_loc * float(np.dot(b, b))
+                    - inv_loc * (float(np.dot(ind_arr, eta)) - float(np.dot(dc_v, np.log(s_r))))
+                )
+                w_start = np.zeros(n_loc, dtype=np.float64)
+                np.add.at(w_start, rs_v, dc_v / s_r)
+                g_eta = inv_loc * (np.cumsum(w_start) * exp_e - ind_arr)
+                grad = Z_arr.T @ g_eta + reg_v * inv_loc * b
+                return loss, grad
+
+            res = minimize(_cox_obj, b0, method="L-BFGS-B", jac=True, options={"ftol": 1e-9, "maxiter": 80})
+            return res.x if (res.success and np.all(np.isfinite(res.x))) else np.zeros(d_cov, dtype=np.float64)
+
+        r_starts_v, d_counts_v = _build_cox_index(t_s, ind_s, ev_s)
+        use_km_null = False
+        reg_best = float(l2)
+        b_warm_full: np.ndarray | None = None
+        if cv_l2 and n_tr >= 24 and n_ev_tot >= 9:
+            # Exact O(d)-rotation, col-perm, and horizon-scaling invariant 3-fold inner split
+            rn2_s = np.sum(Zc_s * Zc_s, axis=1)
+            in3_s = np.zeros(n_tr, dtype=np.int64)
+            for lbl_m in (ind_s < 0.5, ind_s >= 0.5):
+                idx_l = np.flatnonzero(lbl_m)
+                ord_l = sorted(
+                    idx_l.tolist(),
+                    key=lambda r: (round(float(t_s[r]), 10), round(float(rn2_s[r]), 8), int(order[r])),
+                )
+                for pos, r in enumerate(ord_l):
+                    in3_s[r] = pos % 3
+            fold_pre: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            for m in range(3):
+                tr_m = in3_s != m
+                Zm = Zc_s[tr_m]
+                im = ind_s[tr_m]
+                evm = ev_s[tr_m] if ev_s is not None else None
+                rsm, dcm = _build_cox_index(t_s[tr_m], im, evm)
+                fold_pre.append((Zm, im, rsm, dcm))
+            b_zero = np.zeros(d_cov, dtype=np.float64)
+            ll_full_0 = _breslow_ll(Zc_s, ind_s, r_starts_v, d_counts_v, b_zero)
+            cv_ll_null = sum(
+                ll_full_0 - _breslow_ll(Zm, im, rsm, dcm, b_zero)
+                for Zm, im, rsm, dcm in fold_pre
+            )
+            l2_grid = (400.0, 100.0, 25.0, float(l2))
+            warm_f: list[np.ndarray | None] = [None, None, None]
+            best_cv_ll = cv_ll_null + 0.5
+            found_better = False
+            best_warm_avg: np.ndarray | None = None
+            for reg_c in l2_grid:
+                cv_ll_c = 0.0
+                b_list: list[np.ndarray] = []
+                for m, (Zm, im, rsm, dcm) in enumerate(fold_pre):
+                    bm = _fit_cox_b(Zm, im, rsm, dcm, reg_c, b_init=warm_f[m])
+                    warm_f[m] = bm
+                    b_list.append(bm)
+                    cv_ll_c += _breslow_ll(Zc_s, ind_s, r_starts_v, d_counts_v, bm) - _breslow_ll(Zm, im, rsm, dcm, bm)
+                if cv_ll_c > best_cv_ll + 1e-9:
+                    best_cv_ll = cv_ll_c
+                    reg_best = reg_c
+                    found_better = True
+                    best_warm_avg = np.mean(np.vstack(b_list), axis=0)
+            if not found_better:
+                use_km_null = True
+            else:
+                b_warm_full = best_warm_avg
+        elif cv_l2:
+            # Small-event fallback: scale ridge penalty safely with covariate dimension
+            reg_best = max(float(l2), 2.0 * float(d_cov))
+
+        if not use_km_null:
+            beta_hat = _fit_cox_b(Zc_s, ind_s, r_starts_v, d_counts_v, reg_best, b_init=b_warm_full)
 
     if n_eval == 0:
         return jumps, h0_marg, np.zeros((0, m_jumps), dtype=np.float64), n_risk
@@ -1315,12 +1447,12 @@ def _fold_local_arm_scores(
                 if s_local_ok:
                     used_s_any = True
                     if s_va_idx.size > 0:
-                        e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0), eta_b, 1.0 - eta_b)
+                        e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0, cv_l2=True), eta_b, 1.0 - eta_b)
                         Zt_arm = Zt_s[is_arm_s]
                         a_s_va = a_int[s_va_idx]
                         ind_va = (a_s_va == arm_val).astype(np.float64)
                         if outcome_type == "binary":
-                            mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0)
+                            mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0, cv_l2=True)
                             y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
                         elif outcome_type == "rmst":
                             assert t_norm_ctx is not None and ev_ctx is not None
@@ -1478,7 +1610,7 @@ def _fold_local_arm_scores(
                             used_s_any = True
                         ua_ok = True
                     else:
-                        e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0), eta_b, 1.0 - eta_b)
+                        e_u_va = np.clip(_fit_ridge_logistic(Zt_u, y_pu_tr, Zv_u, l2=3.0, cv_l2=True), eta_b, 1.0 - eta_b)
                         ind_u_va = in_a_va.astype(np.float64)
                         w_inv = ind_u_va / np.maximum(e_u_va, eta_b)
                         if all_full_tr:
