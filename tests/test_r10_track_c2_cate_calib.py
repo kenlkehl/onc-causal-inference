@@ -269,18 +269,44 @@ def test_t3a_3family_stack_eliminates_tree_dilution_and_preserves_exact_invarian
     # Well-calibrated direction without bagging noise stays strictly 1.0!
     g_cal_b, _, _ = _eb_bagged_cate_scale_oof(1.05 * tau_true, W, rc, cate_bag_var_oof=None)
     assert g_cal_b == 1.0
-    # Sweep 3 bounded regime (binary/RMST, alpha_star = 0.7 -> scaled (alpha_star^2) * v_bag):
-    # recovers damped 0.7x direction cleanly while remaining exact Y <-> 1 - Y label-swap invariant!
+    # Sweep 3/4 bounded regime (binary/RMST, alpha_star in {0.48, 0.70} -> scaled (alpha_star^2)*v_bag):
+    # recovers damped sub-unit alpha_star cleanly with scale-consistent ceiling 2.35/max(alpha_star, 0.35)
+    # and min_gamma_1f=0.92 while remaining exact Y <-> 1 - Y label-swap invariant!
     d_bnd_07 = 0.7 * d_noisy_1f
     v_bag_07 = (0.7 * 0.7) * v_bag_true
     g_b07, raw_b07, t_b07 = _eb_bagged_cate_scale_oof(
-        d_bnd_07, W, rc, cate_bag_var_oof=v_bag_07, gamma_max=1.85, c_up=2.0, min_gamma_bag=1.08
+        d_bnd_07,
+        W,
+        rc,
+        cate_bag_var_oof=v_bag_07,
+        gamma_max=min(3.2, 2.35 / 0.7),
+        c_up=0.50,
+        max_amb_frac=0.42,
+        min_gamma_1f=0.92,
+        min_gamma_bag=1.05,
     )
-    assert 1.35 <= g_b07 <= 1.85 and t_b07 > 2.0
+    assert 1.45 <= g_b07 <= 3.2 and t_b07 > 2.0
     g_b07_ls, raw_b07_ls, t_b07_ls = _eb_bagged_cate_scale_oof(
-        -d_bnd_07, W, -rc, cate_bag_var_oof=v_bag_07, gamma_max=1.85, c_up=2.0, min_gamma_bag=1.08
+        -d_bnd_07,
+        W,
+        -rc,
+        cate_bag_var_oof=v_bag_07,
+        gamma_max=min(3.2, 2.35 / 0.7),
+        c_up=0.50,
+        max_amb_frac=0.42,
+        min_gamma_1f=0.92,
+        min_gamma_bag=1.05,
     )
     assert abs(g_b07_ls - g_b07) <= 1e-12 and abs(raw_b07_ls - raw_b07) <= 1e-12 and abs(t_b07_ls - t_b07) <= 1e-12
+    # Sweep 4: 1-fold-calibrated (gamma_1f ~ 0.97) bounded direction with genuine K-fold bagging variance
+    # recovers under min_gamma_1f=0.92, max_amb_frac=0.42 (while continuous min_gamma_1f=1.05 stays 1.0!)
+    d_cal_bag = 0.85 * tau_true + rng.normal(0.0, math.sqrt(0.14), size=n)
+    v_bag_hi = np.full(n, 0.22, dtype=np.float64)
+    g_cont_veto, _, _ = _eb_bagged_cate_scale_oof(d_cal_bag, W, rc, cate_bag_var_oof=v_bag_hi)
+    g_bnd_rec, _, _ = _eb_bagged_cate_scale_oof(
+        d_cal_bag, W, rc, cate_bag_var_oof=v_bag_hi, gamma_max=2.35, c_up=0.50, max_amb_frac=0.42, min_gamma_1f=0.92, min_gamma_bag=1.05
+    )
+    assert g_cont_veto == 1.0 and g_bnd_rec > 1.08
 
 
 # ---------------------------------------------------------------------------
@@ -750,8 +776,8 @@ def test_t3_rmst_strict_v3_and_horizon_swap_invariance() -> None:
     assert float(abs(p_q1.mu0[0] - pred.mu0[0])) == 0.0
     assert float(abs(p_q1.cate[0] - pred.cate[0])) == 0.0
 
-    # Sweep 3: .fit()/.predict() parity for opened RMST (post-gate gamma_bag_deploy) & binary
-    # (Stage-6 logit_moment + bounded gamma_bag_deploy + Stage-4 pre_bin_recal)!
+    # Sweep 3/4: .fit()/.predict()/.save()/.load() parity for opened RMST (post-gate gamma_bag_deploy) &
+    # binary (Stage-6 logit_moment + log-odds fold pooling + bounded gamma_bag_deploy + Stage-4 pre_bin_recal)!
     est_r_fp = _fast_est("round10_unified")
     est_r_fp.fit(st, seed=0)
     pred_r_fp = est_r_fp.predict(st)
@@ -759,6 +785,7 @@ def test_t3_rmst_strict_v3_and_horizon_swap_invariance() -> None:
     np.testing.assert_allclose(pred_r_fp.mu1, pred.mu1, atol=1e-6)
     np.testing.assert_allclose(pred_r_fp.cate, pred.cate, atol=1e-6)
 
+    import tempfile
     rng_b = np.random.default_rng(405)
     Xb = rng_b.normal(size=(260, 6))
     Ab = (rng_b.uniform(size=260) < expit(0.4 * Xb[:, 0])).astype(np.int8)
@@ -774,3 +801,11 @@ def test_t3_rmst_strict_v3_and_horizon_swap_invariance() -> None:
     np.testing.assert_allclose(pred_b2.mu0, pred_b1.mu0, atol=1e-6)
     np.testing.assert_allclose(pred_b2.mu1, pred_b1.mu1, atol=1e-6)
     np.testing.assert_allclose(pred_b2.cate, pred_b1.cate, atol=1e-6)
+    with tempfile.TemporaryDirectory() as td:
+        p_zip = Path(td) / "bin_lo_pool.zip"
+        est_b2.save(p_zip)
+        est_b3 = UnifiedCausalPipelineV35.load(p_zip)
+        pred_b3 = est_b3.predict(st_b)
+        np.testing.assert_allclose(pred_b3.mu0, pred_b2.mu0, atol=1e-12)
+        np.testing.assert_allclose(pred_b3.mu1, pred_b2.mu1, atol=1e-12)
+        np.testing.assert_allclose(pred_b3.cate, pred_b2.cate, atol=1e-12)

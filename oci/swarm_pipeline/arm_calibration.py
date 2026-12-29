@@ -2310,9 +2310,9 @@ def fit_binary_outer_oof_shared_calibrator(
         and b_mid_1f_eff >= 0.85
     ):
         k_out = max(int(n_outer_folds), 2)
-        v_bag = (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.5)
+        v_bag = (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
         if v_bag > 0.0:
-            kappa_raw = float(min(1.35, v_tot / max(v_tot - v_bag, 0.74 * v_tot)))
+            kappa_raw = float(min(1.50, v_tot / max(v_tot - v_bag, 0.66 * v_tot)))
             if abs(b_mid_1f_eff - 1.0) <= 1e-9 and beta_raw < 1.0:
                 kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
             else:
