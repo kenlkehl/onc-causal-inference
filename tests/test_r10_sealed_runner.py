@@ -73,7 +73,11 @@ def _stamp_mock_sealed_job_prov(
         else (
             mod.FROZEN_R9_DEFAULT_CONFIG_SHA256
             if variant == "round9_unified"
-            else hashlib.sha256(f"mock|{variant}|{prov['git_head']}".encode("utf-8")).hexdigest()
+            else (
+                mod.FROZEN_R10_DEFAULT_CONFIG_SHA256
+                if variant == "round10_unified"
+                else hashlib.sha256(f"mock|{variant}|{prov['git_head']}".encode("utf-8")).hexdigest()
+            )
         )
     )
     rec["overrides"] = {}
@@ -118,6 +122,7 @@ def _mock_clean_provenance() -> dict[str, Any]:
         "baseline_config_provenance": {
             "v35_base_default_config_sha256": mod.FROZEN_V35_DEFAULT_CONFIG_SHA256,
             "round9_unified_default_config_sha256": mod.FROZEN_R9_DEFAULT_CONFIG_SHA256,
+            "round10_unified_default_config_sha256": mod.FROZEN_R10_DEFAULT_CONFIG_SHA256,
             "archival_r9_oci_tree_sha1": mod.FROZEN_R9_OCI_TREE_SHA1,
         },
         "clinical_encoder_provenance": {
@@ -2152,6 +2157,17 @@ def test_astra_m1c_p1_06_structural_prefix_verification_and_p1_07_exception_acco
         expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
     )
     assert ok_bp is False and "round9_unified_default_config_sha256" in msg_bp
+    # AUD10-M1M-P1-01: round10_unified_default_config_sha256 tampering MUST also fail closed!
+    bad_prov_r10 = _mock_clean_provenance()
+    bad_prov_r10["baseline_config_provenance"]["round10_unified_default_config_sha256"] = "0" * 64
+    ok_r10p, msg_r10p = mod.verify_clean_frozen_provenance(
+        bad_prov_r10,
+        expected_git_head=_MOCK_HEAD,
+        expected_manifest_sha256=_MOCK_MANIFEST,
+        expected_generator_sha256=_MOCK_GENERATOR,
+        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+    )
+    assert ok_r10p is False and "round10_unified_default_config_sha256" in msg_r10p
 
 
 # ---------------------------------------------------------------------------
@@ -4234,7 +4250,11 @@ mod.publish_sealed_job_artifacts(
     monkeypatch.setattr(
         dev_adj,
         "_compute_estimator_config_sha256",
-        lambda est, v: hashlib.sha256(f"mock|{v}|{prov['git_head']}".encode("utf-8")).hexdigest(),
+        lambda est, v: (
+            mod.FROZEN_V35_DEFAULT_CONFIG_SHA256
+            if v == "v35_base"
+            else (mod.FROZEN_R9_DEFAULT_CONFIG_SHA256 if v == "round9_unified" else mod.FROZEN_R10_DEFAULT_CONFIG_SHA256)
+        ),
     )
 
     exc_locations = ("before_live_npz", "during_commit_install", "after_commit_before_return")
@@ -5283,7 +5303,11 @@ mod.publish_sealed_job_artifacts(
         monkeypatch.setattr(
             dev_adj_d,
             "_compute_estimator_config_sha256",
-            lambda est, v: hashlib.sha256(f"mock|{v}|{prov['git_head']}".encode("utf-8")).hexdigest(),
+            lambda est, v: (
+                mod.FROZEN_V35_DEFAULT_CONFIG_SHA256
+                if v == "v35_base"
+                else (mod.FROZEN_R9_DEFAULT_CONFIG_SHA256 if v == "round9_unified" else mod.FROZEN_R10_DEFAULT_CONFIG_SHA256)
+            ),
         )
 
         def _fail_commit_install(src: Path, dst: Path, *, expected_sha256: str) -> None:
@@ -5698,7 +5722,11 @@ def _spawned_worker(cfg):
         "arrays": {"mu0_pred": kw["pred"].mu0.tolist(), "mu1_pred": kw["pred"].mu1.tolist(), "cate_pred": kw["pred"].cate.tolist()},
         "diagnostics": {"abstained": False},
     }
-    dev_adj._compute_estimator_config_sha256 = lambda est, v: hashlib.sha256(f"mock|{v}|{prov['git_head']}".encode("utf-8")).hexdigest()
+    dev_adj._compute_estimator_config_sha256 = lambda est, v: (
+        mod.FROZEN_V35_DEFAULT_CONFIG_SHA256
+        if v == "v35_base"
+        else (mod.FROZEN_R9_DEFAULT_CONFIG_SHA256 if v == "round9_unified" else mod.FROZEN_R10_DEFAULT_CONFIG_SHA256)
+    )
 
     def _wait_release():
         paused_flag.write_text(json.dumps({"worker_pid": os.getpid()}), encoding="utf-8")
@@ -9137,6 +9165,20 @@ def test_astra_m1m_receipt_history_partial_fields_and_exact_rfc_truncation(
                 "trunc_est_cfg_with_final",
                 lambda d: (json.dumps({**d, "estimator_config_sha256": "f" * 64}, indent=2, sort_keys=True, allow_nan=False)[:-1]).encode("utf-8"),
                 True,
+            ),
+            # AUD10-M1M-P1-01: round10_unified job temp with wrong completed checkpoint_config_sha256
+            # truncated between 'c' (checkpoint_config_sha256) and 'e' (estimator_config_sha256),
+            # WITHOUT any final job.json present -> MUST refuse deletion via pinned FROZEN_R10_DEFAULT_CONFIG_SHA256!
+            (
+                "trunc_r10_ckpt_before_est_cfg",
+                lambda d: (
+                    '{\n  "checkpoint_config_sha256": "'
+                    + ("a" * 64)
+                    + '",\n  "claim_id": "'
+                    + str(d["claim_id"])
+                    + '"'
+                ).encode("utf-8"),
+                False,
             ),
             (
                 "trunc_metrics_ate_only",

@@ -106,17 +106,21 @@ EXPECTED_ENCODER_TOKENIZER_BUNDLE_SHA256 = (
 EXPECTED_ENCODER_TOKENIZER_JSON_SHA256 = (
     "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748"
 )
-# Pinned at M3 pre-freeze commit (fail-closed until 40-hex pinned!)
-FROZEN_ESTIMATOR_BASELINE_COMMIT: str = "PENDING_M3_FREEZE_COMMIT"
+# Pinned at M3 pre-freeze commit (`M3_ESTIMATOR_FREEZE_SHA`).
+FROZEN_ESTIMATOR_BASELINE_COMMIT: str = "da10c06b181fcef2af639d6084ced5c279235723"
 FROZEN_R9_BASELINE_COMMIT: str = "5a8fd5769d97db9aac069d4461b56c88ae3bd84b"
 FROZEN_R9_OCI_TREE_SHA1: str = "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387"
-# P0-03: Canonical algorithmic default-configuration SHA-256 commitments computed directly
-# from UnifiedCausalPipelineV35() and UnifiedCausalPipelineV35.round9_unified() at 5a8fd576.
+# P0-03 / AUD10-M1M-P1-01: Canonical algorithmic default-configuration SHA-256 commitments computed
+# directly from UnifiedCausalPipelineV35() and round9_unified() at 5a8fd576, and round10_unified()
+# at M3_ESTIMATOR_FREEZE_SHA (da10c06b).
 FROZEN_V35_DEFAULT_CONFIG_SHA256: str = (
     "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
 )
 FROZEN_R9_DEFAULT_CONFIG_SHA256: str = (
     "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3"
+)
+FROZEN_R10_DEFAULT_CONFIG_SHA256: str = (
+    "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8"
 )
 _LEDGER_HEAD_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -1056,6 +1060,9 @@ def capture_r10_sealed_provenance(
     r9_cfg_sha = _dev_cfg._compute_estimator_config_sha256(
         _build_r10_estimator("round9_unified", verify_default_config=False), "round9_unified"
     )
+    r10_cfg_sha = _dev_cfg._compute_estimator_config_sha256(
+        _build_r10_estimator("round10_unified", verify_default_config=False), "round10_unified"
+    )
 
     return {
         "suite": SUITE_NAME,
@@ -1075,6 +1082,7 @@ def capture_r10_sealed_provenance(
         "baseline_config_provenance": {
             "v35_base_default_config_sha256": v35_cfg_sha,
             "round9_unified_default_config_sha256": r9_cfg_sha,
+            "round10_unified_default_config_sha256": r10_cfg_sha,
             "archival_r9_oci_tree_sha1": FROZEN_R9_OCI_TREE_SHA1,
         },
         "clinical_encoder_provenance": {
@@ -1258,6 +1266,11 @@ def verify_clean_frozen_provenance(
         return (
             False,
             f"round9_unified_default_config_sha256 mismatch: got {bcfg.get('round9_unified_default_config_sha256')!r}",
+        )
+    if str(bcfg.get("round10_unified_default_config_sha256") or "") != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+        return (
+            False,
+            f"round10_unified_default_config_sha256 mismatch: got {bcfg.get('round10_unified_default_config_sha256')!r}",
         )
     if str(bcfg.get("archival_r9_oci_tree_sha1") or "") != FROZEN_R9_OCI_TREE_SHA1:
         return (
@@ -2642,6 +2655,8 @@ def _check_partial_json_contradictions(
                 _fail("contradicts v35_base 'estimator_config_sha256'")
             if variant == "round9_unified" and ecfg != FROZEN_R9_DEFAULT_CONFIG_SHA256:
                 _fail("contradicts round9_unified 'estimator_config_sha256'")
+            if variant == "round10_unified" and ecfg != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+                _fail("contradicts round10_unified 'estimator_config_sha256'")
         if "checkpoint_config_sha256" in comp:
             ckpt = comp["checkpoint_config_sha256"]
             if not isinstance(ckpt, str) or not _HEX64_RE.match(ckpt):
@@ -2651,6 +2666,8 @@ def _check_partial_json_contradictions(
                 est_cfg_eff = FROZEN_V35_DEFAULT_CONFIG_SHA256
             elif variant == "round9_unified":
                 est_cfg_eff = FROZEN_R9_DEFAULT_CONFIG_SHA256
+            elif variant == "round10_unified":
+                est_cfg_eff = FROZEN_R10_DEFAULT_CONFIG_SHA256
             elif isinstance(comp.get("estimator_config_sha256"), str) and _HEX64_RE.match(
                 comp["estimator_config_sha256"]
             ):
@@ -3145,6 +3162,10 @@ def _verify_uncommitted_json_entry(
         if variant == "round9_unified" and jdoc.get("estimator_config_sha256") != FROZEN_R9_DEFAULT_CONFIG_SHA256:
             raise RuntimeError(
                 f"Refusing uncommitted staging cleanup at {stage_dir}: round9_unified estimator_config_sha256 mismatch in {entry.name!r}"
+            )
+        if variant == "round10_unified" and jdoc.get("estimator_config_sha256") != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+            raise RuntimeError(
+                f"Refusing uncommitted staging cleanup at {stage_dir}: round10_unified estimator_config_sha256 mismatch in {entry.name!r}"
             )
         pa = jdoc.get("prediction_artifact")
         if (
@@ -3674,6 +3695,8 @@ def _cleanup_uncommitted_stage_dir(
         seen_est_cfg_shas.add(FROZEN_V35_DEFAULT_CONFIG_SHA256)
     elif variant == "round9_unified":
         seen_est_cfg_shas.add(FROZEN_R9_DEFAULT_CONFIG_SHA256)
+    elif variant == "round10_unified":
+        seen_est_cfg_shas.add(FROZEN_R10_DEFAULT_CONFIG_SHA256)
     seen_json_full_npz_shas: set[str] = set()
     seen_json_pref_npz_shas: set[str] = set()
     seen_bundle_job_shas: set[str] = set()
@@ -5615,14 +5638,18 @@ def _build_r10_estimator(variant: str, *, verify_default_config: bool = True) ->
         est = UnifiedCausalPipelineV35.round10_unified(**base_kw)
     else:
         raise ValueError(f"Unsupported variant={variant!r}")
-    if verify_default_config and variant in ("v35_base", "round9_unified"):
+    if verify_default_config and variant in ("v35_base", "round9_unified", "round10_unified"):
         from scripts.swarm import run_r10_dev_sweep as _dev_cfg
 
         got_sha = _dev_cfg._compute_estimator_config_sha256(est, variant)
         exp_sha = (
             FROZEN_V35_DEFAULT_CONFIG_SHA256
             if variant == "v35_base"
-            else FROZEN_R9_DEFAULT_CONFIG_SHA256
+            else (
+                FROZEN_R9_DEFAULT_CONFIG_SHA256
+                if variant == "round9_unified"
+                else FROZEN_R10_DEFAULT_CONFIG_SHA256
+            )
         )
         if got_sha != exp_sha:
             raise RuntimeError(
@@ -9236,6 +9263,10 @@ def _verify_sealed_run_impl(
             raise ValueError(
                 f"Job round9_unified estimator_config_sha256 mismatch for {ck}: got {rec.get('estimator_config_sha256')!r}"
             )
+        if variant == "round10_unified" and rec.get("estimator_config_sha256") != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+            raise ValueError(
+                f"Job round10_unified estimator_config_sha256 mismatch for {ck}: got {rec.get('estimator_config_sha256')!r}"
+            )
         if rec.get("overrides") != {}:
             raise ValueError(f"Non-empty overrides on sealed job {ck}: {rec.get('overrides')!r}")
         _dev_ck_struct._verify_record_checkpoint_config_sha256(
@@ -9504,6 +9535,8 @@ def _verify_sealed_run_impl(
                 fresh_est_cfg = FROZEN_V35_DEFAULT_CONFIG_SHA256
             elif variant == "round9_unified":
                 fresh_est_cfg = FROZEN_R9_DEFAULT_CONFIG_SHA256
+            elif variant == "round10_unified":
+                fresh_est_cfg = FROZEN_R10_DEFAULT_CONFIG_SHA256
             else:
                 from scripts.swarm import run_r10_dev_sweep as _dev_cfg_s
 

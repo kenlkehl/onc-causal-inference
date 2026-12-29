@@ -37,7 +37,10 @@ import scripts.swarm.run_r10_dev_sweep as adj
 _SYNTH_MANIFEST_SHA256 = hashlib.sha256(b"synth_r10_dev_manifest_v1").hexdigest()
 _SYNTH_CAND_COMMIT = adj._git_head_sha()
 _SYNTH_CAND_OCI_TREE = adj._git_oci_tree_sha1(_SYNTH_CAND_COMMIT)
-_SYNTH_CAND_EST_CFG = hashlib.sha256(b"synth|round10_unified").hexdigest()
+_SYNTH_CAND_EST_CFG = (
+    adj._live_candidate_config_sha256({})
+    or hashlib.sha256(b"synth|round10_unified").hexdigest()
+)
 
 
 @dataclass(frozen=True)
@@ -328,7 +331,7 @@ def _make_released_rec(
     control_kind: str = "factual",
     variant: str = "round10_unified",
     commit_sha: str = _SYNTH_CAND_COMMIT,
-    oci_tree_sha1: str = adj.FROZEN_R9_OCI_TREE_SHA1,
+    oci_tree_sha1: str | None = None,
     manifest_sha256: str = _SYNTH_MANIFEST_SHA256,
     ate_err_scaled: float = 0.02,
     cate_scale: float = 0.98,
@@ -341,6 +344,8 @@ def _make_released_rec(
     degenerate_arm: bool = False,
 ) -> dict[str, Any]:
     """Build a 100% physically & arithmetically self-consistent synthetic released record."""
+    if oci_tree_sha1 is None:
+        oci_tree_sha1 = _SYNTH_CAND_OCI_TREE if variant == "round10_unified" else adj.FROZEN_R9_OCI_TREE_SHA1
     ora_canon = lw.expected_oracle(d)
     scale = float(ora_canon["outcome_scale"])
     horizon = ora_canon["horizon"]
@@ -571,7 +576,11 @@ def _make_released_rec(
         else (
             adj.FROZEN_R9_DEFAULT_CONFIG_SHA256
             if variant == "round9_unified"
-            else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+            else (
+                _SYNTH_CAND_EST_CFG
+                if variant == "round10_unified"
+                else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+            )
         )
     )
     pred_dig = hashlib.sha256(f"pred|{variant}|{lw.law_id}|{d}|{control_kind}".encode()).hexdigest()
@@ -676,7 +685,7 @@ def _make_trap_s1_rec(
     *,
     variant: str = "round10_unified",
     commit_sha: str = _SYNTH_CAND_COMMIT,
-    oci_tree_sha1: str = adj.FROZEN_R9_OCI_TREE_SHA1,
+    oci_tree_sha1: str | None = None,
     manifest_sha256: str = _SYNTH_MANIFEST_SHA256,
     strat_bound: list[float] | None = None,
     strat_ci: list[float] | None = None,
@@ -686,6 +695,8 @@ def _make_trap_s1_rec(
     all_reasons_override: list[str] | None = None,
     fabricated_cont_manski: bool = False,
 ) -> dict[str, Any]:
+    if oci_tree_sha1 is None:
+        oci_tree_sha1 = _SYNTH_CAND_OCI_TREE if variant == "round10_unified" else adj.FROZEN_R9_OCI_TREE_SHA1
     kind = str(lw.ate_infeasibility_kind)
     reason = reason_override if reason_override is not None else adj.GATE4_REASON_FAMILIES[kind][0]
     all_reasons = list(all_reasons_override) if all_reasons_override is not None else [reason]
@@ -761,7 +772,11 @@ def _make_trap_s1_rec(
         else (
             adj.FROZEN_R9_DEFAULT_CONFIG_SHA256
             if variant == "round9_unified"
-            else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+            else (
+                _SYNTH_CAND_EST_CFG
+                if variant == "round10_unified"
+                else hashlib.sha256(f"synth|{variant}".encode()).hexdigest()
+            )
         )
     )
     pred_dig = hashlib.sha256(f"pred|{variant}|{lw.law_id}|{d}|s1".encode()).hexdigest()
@@ -2437,32 +2452,53 @@ def _build_complete_synth_gate6_report(
 
 
 def test_astra_m1d_p0_03_all_residual_dual_baseline_bypass_vectors_blocked() -> None:
-    """P0-03 + AUD10-M1C-P1-01/02: Reproduce EVERY residual dual-baseline bypass from Astra Audit #1c on BOTH profiles."""
+    """P0-03 + AUD10-M1C-P1-01/02 + AUD10-M2-P2-04: Reproduce EVERY residual dual-baseline bypass from Astra Audit #1c on BOTH profiles."""
     g6_full = _build_complete_synth_gate6_report()
     head_sha = adj._git_head_sha()
     head_oci = adj._git_oci_tree_sha1(head_sha)
-    assert head_oci == adj.FROZEN_R9_OCI_TREE_SHA1, "M1 checkout oci/ tree must match archival 5a8fd576:oci"
+    arch_sha = head_sha if head_oci == adj.FROZEN_R9_OCI_TREE_SHA1 else adj.FROZEN_R9_BASELINE_COMMIT
+    arch_oci = adj._git_oci_tree_sha1(arch_sha)
+    assert arch_oci == adj.FROZEN_R9_OCI_TREE_SHA1
 
     for prof in ("dev", "d8_strict"):
         laws, cand, base, r9 = _make_passing_profile_suite(prof)
         first_ident = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible)
         first_bin = next(f"{lw.law_id}__d0__factual" for lw in laws if lw.ate_feasible and lw.outcome_type == "binary")
 
-        # (0) Reproduction 4 & AUD10-M1C-P1-01/02: Clean M1 execution HEAD (byte-identical oci/ to 5a8fd576:oci)
-        # MUST pass both default AND explicit expected_r9_commit_sha=head_sha!
+        # (0) Reproduction 4 & AUD10-M1C-P1-01/02: Clean archival-oci execution commit (byte-identical oci/ to 5a8fd576:oci)
+        # MUST pass both default AND explicit expected_r9_commit_sha=arch_sha!
         b_head = json.loads(json.dumps(base))
         r9_head = json.loads(json.dumps(r9))
         for rec in list(b_head.values()) + list(r9_head.values()):
-            rec["commit_sha"] = head_sha
-            rec["oci_tree_sha1"] = head_oci
+            rec["commit_sha"] = arch_sha
+            rec["oci_tree_sha1"] = arch_oci
             _stamp_synth_checkpoint_sha(rec)
         sc_head_def = adj.score_records(cand, b_head, r9_base_all=r9_head, laws=laws, threshold_profile=prof, gate6_report=g6_full)
         assert _gates_bits(sc_head_def) == "11111" and sc_head_def["promotion_eligible"] is True
         sc_head_exp = adj.score_records(
             cand, b_head, r9_base_all=r9_head, laws=laws, threshold_profile=prof,
-            expected_v35_commit_sha=head_sha, expected_r9_commit_sha=head_sha,
+            expected_v35_commit_sha=arch_sha, expected_r9_commit_sha=arch_sha,
         )
         assert _gates_bits(sc_head_exp) == "11111"
+        # Post-M1 / M3 checkout: modified-oci HEAD as baseline MUST FAIL without pinned frozen-candidate anchor,
+        # and PASS when anchored to pinned FROZEN_CANDIDATE_FREEZE_COMMIT!
+        if head_oci != adj.FROZEN_R9_OCI_TREE_SHA1:
+            b_m3, r9_m3 = json.loads(json.dumps(base)), json.loads(json.dumps(r9))
+            for rec in list(b_m3.values()) + list(r9_m3.values()):
+                rec["commit_sha"] = head_sha
+                rec["oci_tree_sha1"] = head_oci
+                _stamp_synth_checkpoint_sha(rec)
+            sc_m3_unanch = adj.score_records(cand, b_m3, r9_base_all=r9_m3, laws=laws, threshold_profile=prof, gate6_report=g6_full)
+            assert _gates_bits(sc_m3_unanch) == "00000"
+            if (
+                adj._HEX40_STRICT_RE.match(adj.FROZEN_CANDIDATE_FREEZE_COMMIT)
+                and adj._git_oci_tree_sha1(adj.FROZEN_CANDIDATE_FREEZE_COMMIT) == head_oci
+            ):
+                sc_m3_anch = adj.score_records(
+                    cand, b_m3, r9_base_all=r9_m3, laws=laws, threshold_profile=prof, gate6_report=g6_full,
+                    expected_frozen_candidate_commit_sha=adj.FROZEN_CANDIDATE_FREEZE_COMMIT,
+                )
+                assert _gates_bits(sc_m3_anch) == "11111" and sc_m3_anch["promotion_eligible"] is True
 
         # (1) Remove estimator_config_sha256 throughout either baseline -> REJECTED!
         for target in ("v35", "r9"):
