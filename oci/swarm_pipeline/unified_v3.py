@@ -16867,6 +16867,16 @@ def _fit_outer_fold_universe(
         in_folds = _swap_symmetric_folds(A_tr_int, M_in, seed=seed + 101 + fold_k * 31)
     uniq_in = np.unique(in_folds)
 
+    use_r10_inner_local = bool(
+        use_r10_xmodal_bilin
+        or use_r10_logit_dina_cate
+        or use_r10_small_n_rmst
+        or use_r10_cate_family_eb
+        or use_r10_bin_logodds_cal
+        or use_r10_prop_null_cand
+        or use_r10_oal_propensity
+    )
+
     def _is_small_n_r9(a_vec: np.ndarray) -> bool:
         if not use_arm_calibration:
             return False
@@ -16876,33 +16886,39 @@ def _fit_outer_fold_universe(
         n1_a = int(np.sum(a_vec >= 0.5))
         return min(n_a - n1_a, n1_a) < 20
 
-    def _filter_low_dof_e_names(names: Sequence[str], a_vec: np.ndarray) -> list[str]:
+    pi_min_tr = min(float(np.mean(A_tr)), 1.0 - float(np.mean(A_tr)))
+    # General Gate-I1 small-n regime (opt-in Round 9 mode only; bare V35_BASE unchanged):
+    # when n_tr < 50 or min(n0_tr, n1_tr) < 20, restrict outer full-tr propensity/outcome stacks
+    # strictly to low-DOF regularized linear/ridge learners and apply an adaptive prevalence-scaled
+    # propensity floor min(0.15, 0.45 * pi_min_tr). Under Round 10 (use_r10_inner_local=True), inner
+    # folds evaluate small-n eligibility strictly on inner-training rows D_{-m} (zero held-out A_tr[iva]
+    # leakage), while round9_unified() preserves bit-exact archival 5a8fd576 parity!
+    small_n_r9 = _is_small_n_r9(A_tr)
+    eta_clip_k = max(0.005, min(0.015, 0.10 * pi_min_tr, 0.5 / math.sqrt(max(float(n_tr), 1.0))))
+    if small_n_r9:
+        eta_clip_k = max(eta_clip_k, min(0.15, 0.45 * pi_min_tr))
+
+    def _is_small_n_r9_inner(a_vec: np.ndarray) -> bool:
+        return _is_small_n_r9(a_vec) if use_r10_inner_local else small_n_r9
+
+    def _filter_low_dof_e_names(names: Sequence[str], a_vec: np.ndarray, *, is_outer: bool = False) -> list[str]:
         out_n = list(names)
-        if _is_small_n_r9(a_vec):
+        is_sm = small_n_r9 if is_outer else _is_small_n_r9_inner(a_vec)
+        if is_sm:
             allow = ("e_block", "e_l1", "e_null") if use_r10_prop_null_cand else ("e_block", "e_l1")
             low = [nm for nm in out_n if nm in allow]
             if low:
                 return low
         return out_n
 
-    def _filter_low_dof_m_names(names: Sequence[str], a_vec: np.ndarray) -> list[str]:
+    def _filter_low_dof_m_names(names: Sequence[str], a_vec: np.ndarray, *, is_outer: bool = False) -> list[str]:
         out_n = list(names)
-        if _is_small_n_r9(a_vec):
+        is_sm = small_n_r9 if is_outer else _is_small_n_r9_inner(a_vec)
+        if is_sm:
             low = [nm for nm in out_n if nm in ("m_block", "m_block_pool", "m_l1", "m_sparse", "m_lasso")]
             if low:
                 return low
         return out_n
-
-    pi_min_tr = min(float(np.mean(A_tr)), 1.0 - float(np.mean(A_tr)))
-    # General Gate-I1 small-n regime (opt-in Round 9 mode only; bare V35_BASE unchanged):
-    # when n_tr < 50 or min(n0_tr, n1_tr) < 20, restrict outer full-tr propensity/outcome stacks
-    # strictly to low-DOF regularized linear/ridge learners and apply an adaptive prevalence-scaled
-    # propensity floor min(0.15, 0.45 * pi_min_tr). Inner folds evaluate _is_small_n_r9 strictly on
-    # their own inner-training rows D_{-m} (zero held-out inner-validation A_tr[iva] leakage).
-    small_n_r9 = _is_small_n_r9(A_tr)
-    eta_clip_k = max(0.005, min(0.015, 0.10 * pi_min_tr, 0.5 / math.sqrt(max(float(n_tr), 1.0))))
-    if small_n_r9:
-        eta_clip_k = max(eta_clip_k, min(0.15, 0.45 * pi_min_tr))
 
     # Strictly I_m-free inner-fold MIL feature helpers (EXACT 0.0 downstream inner-fold decoupling!)
     # - "superlearner": MIL predictions (e_mil, m_mil, mil_eff, mil_t, b_mil) enter strictly as
@@ -17179,6 +17195,8 @@ def _fit_outer_fold_universe(
     A_prop_tr = (1.0 - A_tr) if flip_prop_phys else A_tr
 
     def _local_prop_flip(rows: np.ndarray) -> bool:
+        if not use_r10_inner_local:
+            return flip_prop_phys
         return bool(use_cross_modal_riesz and len(rows) > 0 and float(A_tr[int(rows[0])]) > 0.5)
 
     def _orient_a_local(rows: np.ndarray, flip: bool) -> np.ndarray:
@@ -17216,7 +17234,7 @@ def _fit_outer_fold_universe(
         # A supervised representation on src can depend on both halves of src.
         bf_base = bf_tr_base if bf_tr_base is not None else bf_tr
         flip_src = _local_prop_flip(src)
-        small_n_src = _is_small_n_r9(A_tr[src])
+        small_n_src = _is_small_n_r9_inner(A_tr[src])
         a_src = _orient_a_local(src, flip_src)
         a_src_int = (1 - A_tr_int[src]) if flip_src else A_tr_int[src]
         eta_src = _auxiliary_clip(a_src, small_n_floor=use_arm_calibration)
@@ -17427,7 +17445,7 @@ def _fit_outer_fold_universe(
         raise RuntimeError(f"[fold {fold_k}] Propensity inner-CV write count violation")
     e_names_all = sorted(e_in_base)
     _assert_complete_fold_dict(e_in_base, e_names_all, n_tr, stage=f"fold{fold_k}_prop_in")
-    e_names = _filter_low_dof_e_names(e_names_all, A_tr)
+    e_names = _filter_low_dof_e_names(e_names_all, A_tr, is_outer=True)
     E_in_mat_outer_src = e_in_base_arm0 if flip_prop_phys else e_in_base
     E_in_mat = np.column_stack([E_in_mat_outer_src[nm] for nm in e_names])
 
@@ -17836,7 +17854,11 @@ def _fit_outer_fold_universe(
         e_mj_arm0 = e_arm0_mj_by_fold if e_arm0_mj_by_fold else None
         sub_cal_arm1 = sub_calibration or None
         sub_cal_arm0 = sub_cal_arm0_map or None
-        phys_kw = {"t_phys_tr": A_prop_tr} if use_cross_modal_riesz else {}
+        phys_kw = (
+            {"t_phys_tr": A_prop_tr, "local_phys_orientation": use_r10_inner_local}
+            if use_cross_modal_riesz
+            else {}
+        )
         alpha1_va_k, alpha1_in_k, riesz_w1_k, riesz_ess1_k = fit_calibrated_riesz_sl_arm(
             X_tr_xa_r,
             X_va_xa_r,
@@ -18335,7 +18357,7 @@ def _fit_outer_fold_universe(
         m_names_all = sorted(set(m0_in_base) & set(m1_in_base))
         _assert_complete_fold_dict(m0_in_base, m_names_all, n_tr, stage=f"fold{fold_k}_arm0_in")
         _assert_complete_fold_dict(m1_in_base, m_names_all, n_tr, stage=f"fold{fold_k}_arm1_in")
-        m_names = _filter_low_dof_m_names(m_names_all, A_tr)
+        m_names = _filter_low_dof_m_names(m_names_all, A_tr, is_outer=True)
         M0_in = np.column_stack([m0_in_base[nm] for nm in m_names])
         M1_in = np.column_stack([m1_in_base[nm] for nm in m_names])
 
@@ -18895,6 +18917,7 @@ def _fit_outer_fold_universe(
             mu1_in=mu1_in,
             in_folds=in_folds,
             eta_clip=eta_clip_k,
+            eta_clip_by_fold=eta_mj_by_fold or None,
         )
 
     # 4. Inner-OOF TMLE & Orthogonal Residuals strictly inside tr (ZERO va contact!)

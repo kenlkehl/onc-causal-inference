@@ -5304,6 +5304,7 @@ def fit_calibrated_riesz_sl_arm(
     e_phys_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     sub_calibration_phys: Mapping[int, CalibrationFolds] | None = None,
     use_r10_xmodal_bilin: bool = False,
+    local_phys_orientation: bool = False,
     extra_pools_tr: Sequence[tuple[str, np.ndarray]] | None = None,
     extra_pools_va: Sequence[tuple[str, np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float], float]:
@@ -5599,12 +5600,15 @@ def fit_calibrated_riesz_sl_arm(
                 # O(d_p) pool rotation invariance, A <-> 1 - A swap equivariance, and exact 0.0
                 # inner-fold isolation (orient physical arm strictly from training row s_itr[0]).
                 if t_phys_s is not None:
-                    t_loc_itr = t_s[s_itr]
-                    t_phys_itr = (
-                        (1.0 - t_loc_itr)
-                        if (t_loc_itr.size > 0 and float(t_loc_itr[0]) > 0.5)
-                        else t_loc_itr
-                    )
+                    if local_phys_orientation:
+                        t_loc_itr = t_s[s_itr]
+                        t_phys_itr = (
+                            (1.0 - t_loc_itr)
+                            if (t_loc_itr.size > 0 and float(t_loc_itr[0]) > 0.5)
+                            else t_loc_itr
+                        )
+                    else:
+                        t_phys_itr = t_phys_s[s_itr]
                 else:
                     t_phys_itr = None
                 e_xa_itr_c = _strict_xa_loo_propensity(
@@ -6076,12 +6080,15 @@ def fit_calibrated_riesz_sl_arm(
             x_fit, x_eval = X_tr_xa[itr], X_tr_xa[iva]
             m_pools = pool_slices
         if t_phys_tr is not None:
-            t_loc_m = t_f[itr]
-            t_phys_m = (
-                (1.0 - t_loc_m)
-                if (t_loc_m.size > 0 and float(t_loc_m[0]) > 0.5)
-                else t_loc_m
-            )
+            if local_phys_orientation:
+                t_loc_m = t_f[itr]
+                t_phys_m = (
+                    (1.0 - t_loc_m)
+                    if (t_loc_m.size > 0 and float(t_loc_m[0]) > 0.5)
+                    else t_loc_m
+                )
+            else:
+                t_phys_m = t_phys_tr[itr]
         else:
             t_phys_m = None
         e_phys_itr_m = (

@@ -1333,6 +1333,7 @@ def fit_fold_local_oal_propensity_blend(
     mu1_in: np.ndarray,
     in_folds: np.ndarray,
     eta_clip: float,
+    eta_clip_by_fold: Mapping[int, float] | None = None,
     Z_extra_tr: np.ndarray | None = None,
     Z_extra_va: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]:
@@ -1494,8 +1495,13 @@ def fit_fold_local_oal_propensity_blend(
             continue
         if itr.size == 0:
             return e_va_arr, a0_va_out, a1_va_out, diag
+        eta_m = (
+            max(float(eta_clip_by_fold[int(m_f)]), 1e-4)
+            if (eta_clip_by_fold is not None and int(m_f) in eta_clip_by_fold)
+            else eta_c
+        )
         if itr.size < 8 or int(np.sum(a_tr[itr] == 0)) < 3 or int(np.sum(a_tr[itr] == 1)) < 3:
-            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_c, 1.0 - eta_c))
+            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_m, 1.0 - eta_m))
             for lam in lam_grid:
                 e_oal_in_by_lam[lam][iva] = p_bar_m
             continue
@@ -1504,7 +1510,7 @@ def fit_fold_local_oal_propensity_blend(
         r2_lin_folds.append(r2_m)
         sel_m, s_m = _oal_scaled_subset(omega_m)
         if sel_m.size == 0:
-            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_c, 1.0 - eta_c))
+            p_bar_m = float(np.clip(np.mean(a_tr[itr]), eta_m, 1.0 - eta_m))
             for lam in lam_grid:
                 e_oal_in_by_lam[lam][iva] = p_bar_m
             continue
@@ -1512,7 +1518,7 @@ def fit_fold_local_oal_propensity_blend(
         Zs_iva = Z_tr[iva][:, sel_m] * s_m[None, :]
         for lam in lam_grid:
             p_iva = _fit_swap_sym_l2_logistic_diag(Zs_itr, a_tr[itr], Zs_iva, lam=lam)
-            e_oal_in_by_lam[lam][iva] = np.clip(p_iva, eta_c, 1.0 - eta_c)
+            e_oal_in_by_lam[lam][iva] = np.clip(p_iva, eta_m, 1.0 - eta_m)
 
     if not omega_folds or any(not np.all(np.isfinite(e_oal_in_by_lam[lam])) for lam in lam_grid):
         return e_va_arr, a0_va_out, a1_va_out, diag

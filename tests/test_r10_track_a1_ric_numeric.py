@@ -1121,6 +1121,8 @@ def test_r10_aud10_m3_p0_01_inner_fold_isolation_and_p0_02b_p2_01(
                 "alpha1_in": np.asarray(kwargs["alpha1_in"], dtype=np.float64).copy(),
                 "mu0_in": np.asarray(kwargs["mu0_in"], dtype=np.float64).copy(),
                 "mu1_in": np.asarray(kwargs["mu1_in"], dtype=np.float64).copy(),
+                "eta_clip": float(kwargs["eta_clip"]),
+                "eta_clip_by_fold": dict(kwargs.get("eta_clip_by_fold") or {}),
             }
         )
         return orig_oal(**kwargs)
@@ -1175,6 +1177,43 @@ def test_r10_aud10_m3_p0_01_inner_fold_isolation_and_p0_02b_p2_01(
         for k_arr in ("e_in", "alpha0_in", "alpha1_in", "mu0_in", "mu1_in"):
             diff_m = float(np.max(np.abs(cap_21[k_arr][iva0] - cap_19[k_arr][iva0])))
             assert diff_m == 0.0, f"AUD10-M3-P0-01 leak (M_in={m_in}) on {k_arr}[iva0]: {diff_m}"
+        # Verify inner OAL clipping uses strictly itr-local eta_clip_by_fold[0] (exact 0.0 diff even
+        # when outer eta_clip jumps from 0.015 to ~0.11875 across the 21 -> 19 boundary!).
+        assert cap_21["eta_clip"] != cap_19["eta_clip"]
+        assert cap_21["eta_clip_by_fold"][0] == cap_19["eta_clip_by_fold"][0]
+        seen_oal_21_19: list[list[np.ndarray]] = []
+        orig_z_b = feas_mod._dropped_propensity_resid_coupling_z
+
+        def _spy_z_b(e_in_c: np.ndarray, e_o_in: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+            seen_oal_21_19[-1].append(np.asarray(e_o_in, dtype=np.float64).copy())
+            return orig_z_b(e_in_c, e_o_in, *args, **kwargs)
+
+        monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", _spy_z_b)
+        e_hi_21 = np.clip(expit(3.0 * X_all[:n_tr, 1]), 0.02, 0.98)
+        for a_cur_b, cap_cur_b in ((A_21, cap_21), (A_19, cap_19)):
+            seen_oal_21_19.append([])
+            orig_oal(
+                X_tr=X_all[:n_tr],
+                X_va=X_all[n_tr : n_tr + n_va],
+                a_tr_int=a_cur_b,
+                y_tr=Y_cont,
+                e_in=e_hi_21,
+                e_va=e_hi_21[:n_va],
+                alpha0_in=1.0 / (1.0 - e_hi_21),
+                alpha1_in=1.0 / e_hi_21,
+                alpha0_va=1.0 / (1.0 - e_hi_21[:n_va]),
+                alpha1_va=1.0 / e_hi_21[:n_va],
+                mu0_in=cap_cur_b["mu0_in"],
+                mu1_in=cap_cur_b["mu1_in"],
+                in_folds=in_f,
+                eta_clip=cap_cur_b["eta_clip"],
+                eta_clip_by_fold=cap_cur_b["eta_clip_by_fold"],
+            )
+        monkeypatch.setattr(feas_mod, "_dropped_propensity_resid_coupling_z", orig_z_b)
+        assert len(seen_oal_21_19[0]) == 4 and len(seen_oal_21_19[1]) == 4
+        for arr_21, arr_19 in zip(seen_oal_21_19[0], seen_oal_21_19[1], strict=True):
+            diff_oal_clip = float(np.max(np.abs(arr_21[iva0] - arr_19[iva0])))
+            assert diff_oal_clip == 0.0, f"AUD10-M3-P0-01 OAL inner clip leak (M_in={m_in}): {diff_oal_clip}"
 
     # ------------------------------------------------------------------
     # 2. AUD10-M3-P0-01 (Part B): A_tr[0] flip when row 0 is in held-out
