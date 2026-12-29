@@ -2987,6 +2987,8 @@ def _validate_estimator_config_types(est_cfg: Mapping[str, Any]) -> None:
         elif k in _ESTIMATOR_CFG_OPT_STR_KEYS:
             if v is not None and (not isinstance(v, str) or not v.strip()):
                 raise ValueError(f"{ctx}.{k} must be a non-empty string or null, got {type(v).__name__} ({v!r})")
+        else:
+            raise ValueError(f"Disallowed estimator_config keys in {ctx}: [{k!r}]")
 
 
 def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
@@ -3442,23 +3444,13 @@ def _read_and_verify_archive(
     return body, arrs, lgbs, archive_digest
 
 
-def compute_saved_state_digest(path: str | Path) -> str:
-    """Compute an independently retainable SHA-256 digest covering canonical state + arrays + LGB payloads.
-
-    Produces the exact same 64-hex digest for atomic ``.zip`` and directory saves of the same state,
-    after enforcing full fail-closed archive, NPZ, LightGBM, and scientific state schema validation.
-    """
-    _, _, _, archive_digest = _read_and_verify_archive(path)
-    return archive_digest
-
-
-def load_fitted_state(
+def _load_fitted_state_with_digest(
     path: str | Path,
     *,
     expected_digest: str | None = None,
-) -> FittedCohortState:
-    """Load and SHA-256-verify FittedCohortState from atomic .zip archive or directory."""
-    body, raw_arrs, raw_lgbs, _ = _read_and_verify_archive(path, expected_digest=expected_digest)
+) -> tuple[FittedCohortState, str]:
+    """Load, decode, and fully verify FittedCohortState (including _TrackingStore consumption) + canonical digest."""
+    body, raw_arrs, raw_lgbs, archive_digest = _read_and_verify_archive(path, expected_digest=expected_digest)
     arrs = _TrackingStore(raw_arrs)
     lgbs = _TrackingStore(raw_lgbs)
 
@@ -3544,6 +3536,26 @@ def load_fitted_state(
     unused_lgb = sorted(set(raw_lgbs.keys()) - lgbs.used)
     if unused_lgb:
         raise ValueError(f"Unexpected unreferenced lgb_models.json entry(ies): {unused_lgb}")
+    return state, archive_digest
+
+
+def compute_saved_state_digest(path: str | Path) -> str:
+    """Compute an independently retainable SHA-256 digest covering canonical state + arrays + LGB payloads.
+
+    Produces the exact same 64-hex digest for atomic ``.zip`` and directory saves of the same state,
+    after enforcing full fail-closed archive, NPZ, LightGBM, schema, decode, and member-consumption validation.
+    """
+    _, archive_digest = _load_fitted_state_with_digest(path)
+    return archive_digest
+
+
+def load_fitted_state(
+    path: str | Path,
+    *,
+    expected_digest: str | None = None,
+) -> FittedCohortState:
+    """Load and SHA-256-verify FittedCohortState from atomic .zip archive or directory."""
+    state, _ = _load_fitted_state_with_digest(path, expected_digest=expected_digest)
     return state
 
 

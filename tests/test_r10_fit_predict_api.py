@@ -1024,20 +1024,34 @@ def test_aud10_m3_p1_02_strict_state_schema_coupled_inference_npz_and_archive_di
     with pytest.raises(ValueError, match="Unexpected internal member"):
         UnifiedCausalPipelineV35.load(_pack(manifest, npz_b=bad_name_npz.getvalue(), name="bad_name_npz.zip"))
 
+    m_extra_cfg = json.loads(manifest_raw)
+    m_extra_cfg["state"]["estimator_config"]["unexpected_cfg_key"] = 42
+    zp_extra_cfg = _pack(m_extra_cfg, name="extra_cfg.zip")
+    with pytest.raises(ValueError, match="Disallowed estimator_config keys"):
+        load_fitted_state(zp_extra_cfg)
+    with pytest.raises(ValueError, match="Disallowed estimator_config keys"):
+        compute_saved_state_digest(zp_extra_cfg)
+
     unref_npz = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(npz_raw), "r") as zin, zipfile.ZipFile(unref_npz, "w") as zout:
         for info in zin.infolist():
             zout.writestr(info.filename, zin.read(info.filename))
         zout.writestr("a999999.npy", extra_npy_bytes)
+    zp_unref_npz = _pack(manifest, npz_b=unref_npz.getvalue(), name="unref_npz.zip")
     with pytest.raises(ValueError, match="Unexpected unreferenced internal arrays.npz"):
-        UnifiedCausalPipelineV35.load(_pack(manifest, npz_b=unref_npz.getvalue(), name="unref_npz.zip"))
+        UnifiedCausalPipelineV35.load(zp_unref_npz)
+    with pytest.raises(ValueError, match="Unexpected unreferenced internal arrays.npz"):
+        compute_saved_state_digest(zp_unref_npz)
 
     # 12. Unexpected unreferenced lgb_models.json entry (with matching lgb_models_sha256!) -> REJECTED!
     lgb_extra = json.loads(lgb_raw.decode("utf-8"))
     lgb_extra["lgb999999"] = "dummy_tree_payload"
     lgb_extra_b = json.dumps(lgb_extra, sort_keys=True).encode("utf-8")
+    zp_unref_lgb = _pack(manifest, lgb_b=lgb_extra_b, name="unref_lgb.zip")
     with pytest.raises(ValueError, match="Unexpected unreferenced lgb_models.json"):
-        UnifiedCausalPipelineV35.load(_pack(manifest, lgb_b=lgb_extra_b, name="unref_lgb.zip"))
+        UnifiedCausalPipelineV35.load(zp_unref_lgb)
+    with pytest.raises(ValueError, match="Unexpected unreferenced lgb_models.json"):
+        compute_saved_state_digest(zp_unref_lgb)
 
     # 13. Withheld abstained model with fabricated finite ATE -> REJECTED!
     rng = np.random.default_rng(77)
