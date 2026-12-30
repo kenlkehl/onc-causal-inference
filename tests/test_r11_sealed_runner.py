@@ -963,6 +963,12 @@ def test_r11_sealed_source_guards_and_canonical_880_roster_constants(tmp_path: P
                 assert "adversarial_healthcare_r11_dgps" not in alias.name
 
     assert mod.SUITE_NAME == "adv_r11_sealed"
+    assert mod.EXPECTED_MANIFEST_SHA256 == "39a05809741ee002bac5c0d71e399f336305359969050a0303cabb6e11fefb4c"
+    assert mod.EXPECTED_GENERATOR_SHA256 == "5ff191c2523c421027b14b4ec164076855e34c7747e21cb9608562f03dab5362"
+    gen_bytes_sha = hashlib.sha256(
+        (REPO_ROOT / "benchmarks" / "swarm_bench_v1" / "adversarial_healthcare_r11_dgps.py").read_bytes()
+    ).hexdigest()
+    assert gen_bytes_sha == mod.EXPECTED_GENERATOR_SHA256
     assert mod.EXPECTED_N_LAWS == 34
     assert mod.EXPECTED_N_DRAWS == 8
     assert mod.EXPECTED_VARIANTS == ("round11_unified", "v35_base", "round10_unified")
@@ -1546,6 +1552,27 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
     rm_p.write_text(json.dumps(rm_d), encoding="utf-8")
     with pytest.raises(mod.SealedVerificationError, match="without gate6_probes.json"):
         mod.verify_sealed_run(no_g6_dir, **_verify_kw(info, expected_gate6_sha256=None))
+
+    # Strict RFC-8259 duplicate-key smuggling on run_meta.json & companion_attestations.json MUST fail closed!
+    dup_meta_dir = tmp_path / "r11_dup_meta"
+    shutil.copytree(run_dir, dup_meta_dir)
+    rm_raw = (dup_meta_dir / "run_meta.json").read_text(encoding="utf-8").strip()
+    assert rm_raw.endswith("}")
+    (dup_meta_dir / "run_meta.json").write_text(rm_raw[:-1] + ', "n_errors": 0}', encoding="utf-8")
+    with pytest.raises(mod.SealedVerificationError, match="Duplicate JSON object key"):
+        mod.verify_sealed_run(dup_meta_dir, **_verify_kw(info))
+
+    dup_ca_p = tmp_path / "dup_ca_preclaim.json"
+    dup_ca_p.write_text(
+        '{"schema_version": "r11_companion_attestations_v1", '
+        f'"git_head": "{_MOCK_HEAD}", "oci_tree_sha1": "{_MOCK_OCI_TREE}", '
+        f'"estimator_config_sha256": "{_MOCK_R11_CFG}", "variant": "round11_unified", '
+        '"static_source_audit_passed": false, "static_source_audit_passed": true, '
+        '"legacy_regression_passed": true, "golden_v2_digests_passed": true}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON object key"):
+        dev_adj.validate_and_load_companion_attestations(dup_ca_p)
 
 
 # ---------------------------------------------------------------------------
