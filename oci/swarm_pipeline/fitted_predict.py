@@ -20,6 +20,7 @@ from .arm_calibration import (
     _LOGIT_CLIP,
     _apply_beta_cal_binary,
     _apply_logit_cal,
+    _apply_monotone_spline_binary,
     _smooth_interior_prob,
     _solve_1d_logit_moment_shift,
 )
@@ -2666,6 +2667,19 @@ class CalibratorSpec:
             out = expit(np.clip(self.a + self.b * (zc - self.z_center), -self.logit_cap, self.logit_cap))
         elif k == "beta_cal":
             out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2)
+        elif k == "monotone_spline":
+            assert self.x_thresholds is not None and self.y_thresholds is not None
+            out = _apply_monotone_spline_binary(
+                arr,
+                self.a,
+                self.b,
+                self.z_center,
+                self.scale,
+                self.x_thresholds,
+                self.y_thresholds,
+                eps=self.logit_eps,
+                logit_cap=self.logit_cap,
+            )
         elif k == "logodds_stack":
             ec = np.clip(arr, _BIN_EPS, 1.0 - _BIN_EPS)
             el = logit(ec)
@@ -2680,6 +2694,19 @@ class CalibratorSpec:
                     acc += wc * logit(p_c)
                 elif sk == "beta_cal":
                     p_c = _apply_beta_cal_binary(ec, ps[0], ps[1], ps[2])
+                    acc += wc * logit(p_c)
+                elif sk == "monotone_spline":
+                    p_c = _apply_monotone_spline_binary(
+                        ec,
+                        ps[0],
+                        ps[1],
+                        ps[2],
+                        ps[3],
+                        np.asarray(ps[4:8], dtype=np.float64),
+                        np.asarray(ps[8:12], dtype=np.float64),
+                        eps=_BIN_EPS,
+                        logit_cap=_LOGIT_CLIP,
+                    )
                     acc += wc * logit(p_c)
             out = np.clip(expit(np.clip(acc, -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
         else:
@@ -4206,8 +4233,14 @@ def predict_from_fitted_state(
             final_shift = 0.0
         else:
             use_lo_pool = bool(
-                state.outcome_type == "binary"
-                and bool(state.estimator_config.get("use_r10_bin_logodds_cal", False))
+                (
+                    state.outcome_type == "binary"
+                    and bool(state.estimator_config.get("use_r10_bin_logodds_cal", False))
+                )
+                or (
+                    state.outcome_type == "rmst"
+                    and bool(state.estimator_config.get("use_r11_arm_calibration", False))
+                )
             )
             if use_lo_pool:
                 u0_sel = expit(np.mean(logit(np.clip(u0_sel_kf, 1e-4, 1.0 - 1e-4)), axis=0))

@@ -104,6 +104,44 @@ def _paired_improvement_z(loss_base: np.ndarray, loss_cand: np.ndarray) -> tuple
     return mean_d, mean_d / max(se_d, 1e-15)
 
 
+def _paired_improvement_z_mad(
+    loss_base: np.ndarray,
+    loss_cand: np.ndarray,
+    *,
+    clip_k: float = 4.5,
+) -> tuple[float, float]:
+    """Outlier-guarded paired improvement z-statistic for noisy DR/AIPCW pseudo-outcomes.
+
+    Computes raw mean improvement ``mean(loss_base - loss_cand)`` AND symmetric MAD-winsorized
+    paired z-statistic (clipping extreme row differences at ``median +/- clip_k * 1.4826 * MAD``).
+    Requires BOTH raw mean improvement > 0 and winsorized mean > 0 to return positive z so a
+    single heavy-censored AIPCW outlier can neither fabricate a spurious gain nor mask a real one.
+    """
+    diff = np.asarray(loss_base, dtype=np.float64) - np.asarray(loss_cand, dtype=np.float64)
+    n = int(diff.size)
+    if n < 2 or not np.all(np.isfinite(diff)):
+        return 0.0, 0.0
+    mean_raw = float(np.mean(diff))
+    med = float(np.median(diff))
+    mad_sd = float(np.median(np.abs(diff - med))) * _MAD_TO_SD
+    if math.isfinite(mad_sd) and mad_sd > 1e-12:
+        lo_c = med - float(clip_k) * mad_sd
+        hi_c = med + float(clip_k) * mad_sd
+        diff_w = np.clip(diff, lo_c, hi_c)
+    else:
+        diff_w = diff
+    mean_w = float(np.mean(diff_w))
+    sd_w = float(np.std(diff_w, ddof=1))
+    if sd_w <= 1e-12:
+        if mean_raw > 1e-12 and mean_w > 1e-12:
+            return mean_raw, float("inf")
+        return mean_raw, (-float("inf") if mean_raw < -1e-12 else 0.0)
+    z_w = mean_w / max(sd_w / math.sqrt(float(n)), 1e-15)
+    if mean_raw <= 0.0 or mean_w <= 0.0:
+        return mean_raw, min(0.0, float(z_w))
+    return mean_raw, float(z_w)
+
+
 def _fit_logit_quasi_binomial(
     eta: np.ndarray,
     y: np.ndarray,
@@ -278,6 +316,262 @@ def _apply_beta_cal_binary(p_in: np.ndarray, a: float, b1: float, b2: float) -> 
     pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
     th = np.clip(a + b1 * np.log(pc) - b2 * np.log1p(-pc), -_LOGIT_CLIP, _LOGIT_CLIP)
     return np.clip(expit(th), _BIN_EPS, 1.0 - _BIN_EPS)
+
+
+def _monotone_ispline_basis_from_u(u: np.ndarray) -> np.ndarray:
+    """Exact mirror-symmetric 4-basis C^1 quadratic Ramsay I-spline on t(u) = 0.5*(1 + tanh(0.85*u)).
+
+    The 0.85 scaling maps interior knots {1/3, 2/3} directly onto the standard-normal tertiles
+    u = +/- 0.41, placing equal density across all spline intervals. Every basis column I_m is C^1
+    smooth, non-decreasing on R, takes values in [0, 1], and satisfies exact mirror symmetry
+    ``I_m(-u) == 1.0 - I_{3 - m}(u)`` for m in {0, 1, 2, 3}.
+    """
+    u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
+    t = 0.5 * (1.0 + np.tanh(0.85 * np.clip(u_arr, -16.0, 16.0)))
+    s = 3.0 * t
+    s_rev = 3.0 - s
+    out = np.zeros((u_arr.size, 4), dtype=np.float64)
+    # I_0: derivative supported on [0, 1/3]
+    out[:, 0] = np.where(s < 1.0, 1.0 - (1.0 - np.minimum(s, 1.0)) ** 2, 1.0)
+    # I_1: derivative supported on [0, 2/3], symmetric tent peak at 1/3
+    out[:, 1] = np.where(
+        s <= 1.0,
+        0.5 * s * s,
+        np.where(s < 2.0, 1.0 - 0.5 * (2.0 - s) ** 2, 1.0),
+    )
+    # I_2: exact mirror of I_1 (I_2(t) == 1 - I_1(1 - t))
+    out[:, 2] = 1.0 - np.where(
+        s_rev <= 1.0,
+        0.5 * s_rev * s_rev,
+        np.where(s_rev < 2.0, 1.0 - 0.5 * (2.0 - s_rev) ** 2, 1.0),
+    )
+    # I_3: exact mirror of I_0 (I_3(t) == 1 - I_0(1 - t))
+    out[:, 3] = np.where(s > 2.0, (np.maximum(s - 2.0, 0.0)) ** 2, 0.0)
+    return out
+
+
+def _apply_monotone_spline_binary(
+    p_in: np.ndarray,
+    a: float,
+    c0: float,
+    eta_bar: float,
+    s_eta: float,
+    i_bars: np.ndarray,
+    c_coefs: np.ndarray,
+    *,
+    eps: float = _BIN_EPS,
+    logit_cap: float = _LOGIT_CLIP,
+) -> np.ndarray:
+    """Apply smooth strictly monotone quadratic Ramsay I-spline log-odds calibrator."""
+    arr = np.asarray(p_in, dtype=np.float64)
+    if arr.size == 0:
+        return arr.copy()
+    pc = np.clip(arr.reshape(-1), eps, 1.0 - eps)
+    eta = logit(pc)
+    se = max(float(s_eta), 1e-6)
+    dz = eta - float(eta_bar)
+    u = dz / se
+    B = _monotone_ispline_basis_from_u(u)
+    ib = np.asarray(i_bars, dtype=np.float64).reshape(4)
+    cc = np.asarray(c_coefs, dtype=np.float64).reshape(4)
+    lin = float(a) + float(c0) * dz + se * ((B - ib[None, :]) @ cc)
+    out = np.clip(expit(np.clip(lin, -logit_cap, logit_cap)), eps, 1.0 - eps)
+    return out.reshape(arr.shape)
+
+
+def _projected_newton_box_polish(
+    x_init: np.ndarray,
+    val_grad_hess: Callable[[np.ndarray], tuple[float, np.ndarray, np.ndarray]],
+    lo: np.ndarray,
+    hi: np.ndarray,
+    *,
+    max_iter: int = 10,
+) -> np.ndarray:
+    """Active-set projected Newton polish driving strictly convex box-constrained optima to ~1e-14."""
+    x = np.clip(np.asarray(x_init, dtype=np.float64).copy(), lo, hi)
+    for _ in range(max_iter):
+        v_cur, g, H = val_grad_hess(x)
+        if not (math.isfinite(v_cur) and np.all(np.isfinite(g)) and np.all(np.isfinite(H))):
+            break
+        # Projected gradient norm check for active-set optimality
+        at_lo = (x <= lo + 1e-13) & (g >= 0.0)
+        at_hi = (x >= hi - 1e-13) & (g <= 0.0)
+        free = ~(at_lo | at_hi)
+        if not np.any(free):
+            break
+        pg_norm = float(np.max(np.abs(g[free])))
+        if pg_norm <= 1e-13:
+            break
+        idx = np.where(free)[0]
+        H_ff = H[np.ix_(idx, idx)]
+        g_f = g[idx]
+        try:
+            step_f = np.linalg.solve(H_ff + 1e-12 * np.eye(len(idx), dtype=np.float64), -g_f)
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(step_f)):
+            break
+        d_full = np.zeros_like(x)
+        d_full[idx] = step_f
+        accepted = False
+        alpha = 1.0
+        for _ in range(12):
+            x_try = np.clip(x + alpha * d_full, lo, hi)
+            v_try, _, _ = val_grad_hess(x_try)
+            if math.isfinite(v_try) and v_try <= v_cur + 1e-15:
+                x = x_try
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+    return x
+
+
+def _fit_monotone_spline_binary(
+    p_in: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+    *,
+    lam_alpha: float = 1e-4,
+    lam_c0: float = 1e-3,
+    lam_nl: float = 0.005,
+    c0_bounds: tuple[float, float] = (0.15, 2.40),
+    c_max: float = 6.0,
+    alpha_bounds: tuple[float, float] = (-10.0, 10.0),
+) -> tuple[float, float, float, float, np.ndarray, np.ndarray]:
+    """Globally strictly convex, exact Y <-> 1 - Y equivariant monotone I-spline log-odds calibrator.
+
+    Fits ``expit(a + c0*(eta - eta_bar) + s_eta * sum_m c_m*(I_m(u) - i_bar_m))`` with ``c0 >= c0_lo``,
+    ``c_m >= 0`` and quadratic ridge toward linear Platt (``c0 -> 1``, ``c_m -> 0``). Symmetrizes forward
+    and label-flipped solutions after active-set Newton polish for exact ``Y <-> 1 - Y`` equivariance.
+    """
+    n = max(int(len(y)), 1)
+    inv_n = 1.0 / float(n)
+    pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
+    eta = logit(pc)
+    w_sum = max(float(np.sum(w)), 1e-12)
+    eta_bar = float(np.sum(w * eta) / w_sum)
+    dz = eta - eta_bar
+    s_eta = max(math.sqrt(max(float(np.sum(w * dz * dz) / w_sum), 0.0)), 0.25)
+    u = dz / s_eta
+    B = _monotone_ispline_basis_from_u(u)
+    i_bars = (w @ B) / w_sum
+    Bc = s_eta * (B - i_bars[None, :])
+
+    lo_vec = np.array([float(alpha_bounds[0]), float(c0_bounds[0]), 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    hi_vec = np.array([float(alpha_bounds[1]), float(c0_bounds[1]), float(c_max), float(c_max), float(c_max), float(c_max)], dtype=np.float64)
+    pen_diag = np.array([lam_alpha, lam_c0, lam_nl, lam_nl, lam_nl, lam_nl], dtype=np.float64)
+
+    def _solve_one(
+        dz_v: np.ndarray,
+        Bc_v: np.ndarray,
+        y_v: np.ndarray,
+        eb_v: float,
+    ) -> tuple[float, float, np.ndarray] | None:
+        X_des = np.column_stack([np.ones(n, dtype=np.float64), dz_v, Bc_v])
+        x_prior = np.array([eb_v, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+            th = X_des @ par
+            p = expit(th)
+            rw = w * (p - y_v)
+            diff_p = par - x_prior
+            val = float(np.sum(w * (np.logaddexp(0.0, th) - y_v * th))) * inv_n + 0.5 * float(np.sum(pen_diag * diff_p * diff_p))
+            g = (X_des.T @ rw) * inv_n + pen_diag * diff_p
+            return val, g
+
+        def _vgh(par: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            th = X_des @ par
+            p = expit(th)
+            rw = w * (p - y_v)
+            wt = w * p * (1.0 - p)
+            diff_p = par - x_prior
+            val = float(np.sum(w * (np.logaddexp(0.0, th) - y_v * th))) * inv_n + 0.5 * float(np.sum(pen_diag * diff_p * diff_p))
+            g = (X_des.T @ rw) * inv_n + pen_diag * diff_p
+            H = (X_des.T * wt[None, :]) @ X_des * inv_n + np.diag(pen_diag)
+            return val, g, H
+
+        v0 = _obj(x_prior)[0]
+        bounds = [(float(lo_vec[j]), float(hi_vec[j])) for j in range(6)]
+        res = minimize(
+            _obj,
+            x_prior,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"ftol": 0.0, "gtol": 1e-13, "maxiter": 400},
+        )
+        if np.all(np.isfinite(res.x)):
+            x_pol = _projected_newton_box_polish(res.x, _vgh, lo_vec, hi_vec, max_iter=10)
+            v_pol = _obj(x_pol)[0]
+            if math.isfinite(v_pol) and v_pol <= v0 + 1e-12:
+                return float(x_pol[0]), float(x_pol[1]), x_pol[2:6].copy()
+        return None
+
+    sol_f = _solve_one(dz, Bc, y, eta_bar)
+    sol_r = _solve_one(-dz, -Bc[:, ::-1], 1.0 - y, -eta_bar)
+    if sol_f is not None and sol_r is not None:
+        a_sym = 0.5 * (sol_f[0] - sol_r[0])
+        c0_sym = 0.5 * (sol_f[1] + sol_r[1])
+        cc_sym = 0.5 * (sol_f[2] + sol_r[2][::-1])
+        return float(a_sym), float(c0_sym), float(eta_bar), float(s_eta), i_bars, cc_sym
+    if sol_f is not None:
+        return sol_f[0], sol_f[1], float(eta_bar), float(s_eta), i_bars, sol_f[2]
+    if sol_r is not None:
+        return -sol_r[0], sol_r[1], float(eta_bar), float(s_eta), i_bars, sol_r[2][::-1].copy()
+    return float(eta_bar), 1.0, float(eta_bar), float(s_eta), i_bars, np.zeros(4, dtype=np.float64)
+
+
+def _fit_continuous_mean_debias_eb(
+    mu_s: np.ndarray,
+    y_s: np.ndarray,
+    w: np.ndarray,
+) -> float:
+    """1-DOF James-Stein weighted residual-mean debiasing shift (exact signed-affine & swap equivariant)."""
+    r = np.asarray(y_s, dtype=np.float64) - np.asarray(mu_s, dtype=np.float64)
+    w_arr = np.asarray(w, dtype=np.float64)
+    w_sum = max(float(np.sum(w_arr)), 1e-12)
+    delta = float(np.sum(w_arr * r)) / w_sum
+    if not math.isfinite(delta):
+        return 0.0
+    se2 = float(np.sum((w_arr * w_arr) * ((r - delta) ** 2))) / (w_sum * w_sum)
+    se = math.sqrt(max(se2, 0.0))
+    if se <= 1e-12:
+        return float(delta)
+    t2 = (delta / se) ** 2
+    w_js = t2 / (t2 + 1.0)
+    return float(w_js * delta)
+
+
+def _fit_logit_intercept_fixed_slope(
+    eta: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+    beta_fixed: float,
+    *,
+    lam_alpha: float = 1e-4,
+    alpha_bounds: tuple[float, float] = (-8.0, 8.0),
+) -> float:
+    """Strictly convex 1D logit-intercept solve with fixed slope ``beta_fixed`` via exact brentq."""
+    n = max(int(len(eta)), 1)
+    inv_n = 1.0 / float(n)
+    b_eta = float(beta_fixed) * np.asarray(eta, dtype=np.float64)
+    a_lo, a_hi = float(alpha_bounds[0]), float(alpha_bounds[1])
+
+    def _grad(a_v: float) -> float:
+        p = expit(np.clip(a_v + b_eta, -_LOGIT_CLIP, _LOGIT_CLIP))
+        return float(np.sum(w * (p - y))) * inv_n + lam_alpha * a_v
+
+    g_lo = _grad(a_lo)
+    g_hi = _grad(a_hi)
+    if not (math.isfinite(g_lo) and math.isfinite(g_hi)):
+        return 0.0
+    if g_lo >= 0.0:
+        return a_lo
+    if g_hi <= 0.0:
+        return a_hi
+    return float(brentq(_grad, a_lo, a_hi, xtol=1e-13, rtol=1e-14, maxiter=128))
 
 
 def _apply_logit_cal(eta: np.ndarray, alpha: float, beta: float, eta_center: float, eps: float) -> np.ndarray:
@@ -520,6 +814,8 @@ def calibrate_arm_predictions(
     outcome_type: str,
     use_r10_logodds_stack: bool = False,
     use_r10_low_ess_cont_ridge: bool = False,
+    use_r11_arm_calibration: bool = False,
+    ev_tr: np.ndarray | None = None,
 ) -> ArmCalibrationResult:
     """Stage-A strictly fold-local importance-weighted arm nuisance calibration.
 
@@ -592,9 +888,14 @@ def calibrate_arm_predictions(
 
         iso_eligible = bool(ess_a >= 100.0 and k_eff >= 20.0 and min(k0, k1) >= 20)
         beta_eligible = bool(ess_a >= 60.0 and k_eff >= 12.0 and min(k0, k1) >= 12)
+        spline_eligible = bool(
+            use_r11_arm_calibration and use_r10_logodds_stack and ess_a >= 75.0 and k_eff >= 22.0 and min(k0, k1) >= 20
+        )
         base_cands_l = ["temperature", "platt"]
         if beta_eligible:
             base_cands_l.append("beta_cal")
+        if spline_eligible:
+            base_cands_l.append("monotone_spline")
         if iso_eligible:
             base_cands_l.append("regularized_isotonic")
         base_cands = tuple(base_cands_l)
@@ -656,6 +957,19 @@ def calibrate_arm_predictions(
                     )
                     oof_p[("beta_cal", cap_q)][iva] = _apply_beta_cal_binary(mu_ac[iva], a_b, b1_b, b2_b)
 
+                if spline_eligible:
+                    lam_nl_itr = max(2e-3, 0.25 / max(k_eff_itr, 25.0))
+                    a_sp, c0_sp, eb_sp, se_sp, ib_sp, cc_sp = _fit_monotone_spline_binary(
+                        mu_ac[itr],
+                        y_itr,
+                        w_itr,
+                        lam_c0=lam_b_itr,
+                        lam_nl=lam_nl_itr,
+                    )
+                    oof_p[("monotone_spline", cap_q)][iva] = _apply_monotone_spline_binary(
+                        mu_ac[iva], a_sp, c0_sp, eb_sp, se_sp, ib_sp, cc_sp
+                    )
+
                 if iso_eligible:
                     eps_iso = 0.5 / float(max(ess_itr, 1.0) + 1.0)
                     iso = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(
@@ -684,8 +998,16 @@ def calibrate_arm_predictions(
             # with exact Brier non-degradation shrinkback (eliminates z-gate cliff cleanly!).
             id_nll = cv_losses_key[("identity", None)]
             id_brier = brier_mean[("identity", None)]
-            stack_names = ("identity", "temperature", "platt", "beta_cal") if beta_eligible else ("identity", "temperature", "platt")
-            stack_dofs = np.array([0.0, 1.0, 2.0, 3.0] if beta_eligible else [0.0, 1.0, 2.0], dtype=np.float64)
+            stack_names_l = ["identity", "temperature", "platt"]
+            stack_dofs_l = [0.0, 1.0, 2.0]
+            if beta_eligible:
+                stack_names_l.append("beta_cal")
+                stack_dofs_l.append(3.0)
+            if spline_eligible:
+                stack_names_l.append("monotone_spline")
+                stack_dofs_l.append(4.0)
+            stack_names = tuple(stack_names_l)
+            stack_dofs = np.array(stack_dofs_l, dtype=np.float64)
             best_cq: float | None = None
             best_lam = np.zeros(len(stack_names), dtype=np.float64)
             best_lam[0] = 1.0
@@ -859,6 +1181,34 @@ def calibrate_arm_predictions(
                     logodds_terms_spec.append((wc, "beta_cal", [float(a_f), float(b1_f), float(b2_f)]))
                     for ei, ec in enumerate(eval_clipped):
                         p_c = _apply_beta_cal_binary(ec, a_f, b1_f, b2_f)
+                        eval_eta_acc[ei] += wc * logit(p_c)
+                elif nm == "monotone_spline":
+                    lam_nl_fit = max(2e-3, 0.25 / max(k_eff_fit, 25.0))
+                    a_sp, c0_sp, eb_sp, se_sp, ib_sp, cc_sp = _fit_monotone_spline_binary(
+                        mu_ac,
+                        y_a,
+                        w_fit,
+                        lam_c0=lam_b_fit,
+                        lam_nl=lam_nl_fit,
+                    )
+                    comp_params["monotone_spline"] = {
+                        "alpha": a_sp,
+                        "c0": c0_sp,
+                        "eta_bar": eb_sp,
+                        "s_eta": se_sp,
+                        "c_coefs": [float(x) for x in cc_sp],
+                    }
+                    logodds_terms_spec.append(
+                        (
+                            wc,
+                            "monotone_spline",
+                            [float(a_sp), float(c0_sp), float(eb_sp), float(se_sp)]
+                            + [float(x) for x in ib_sp]
+                            + [float(x) for x in cc_sp],
+                        )
+                    )
+                    for ei, ec in enumerate(eval_clipped):
+                        p_c = _apply_monotone_spline_binary(ec, a_sp, c0_sp, eb_sp, se_sp, ib_sp, cc_sp)
                         eval_eta_acc[ei] += wc * logit(p_c)
 
             out_arrs = tuple(
@@ -1037,6 +1387,11 @@ def calibrate_arm_predictions(
         if len(uniq) < 2:
             return _identity_result("single_cv_fold")
 
+        ev_a = (
+            np.asarray(ev_tr, dtype=np.float64).reshape(-1)[fin_arm]
+            if (ev_tr is not None and len(ev_tr) == mask.size)
+            else None
+        )
         oof_m: dict[tuple[str, float | None], np.ndarray] = {("identity", None): mu_ac.copy()}
         for cq in cap_opts:
             oof_m[("logit_temp", cq)] = np.full(n_a, np.nan, dtype=np.float64)
@@ -1050,12 +1405,21 @@ def calibrate_arm_predictions(
                     if key[0] != "identity":
                         oof_m[key][iva] = mu_ac[iva]
                 continue
+            n_ev_itr = float(np.sum(ev_a[itr] > 0.5)) if ev_a is not None else float(np.sum(itr))
             for cq in cap_opts:
-                w_itr, _ = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cq)
-                a_t, b_t, c_t = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="temperature")
+                w_itr, ess_itr = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cq)
+                if use_r11_arm_calibration:
+                    lam_b_r = max(5e-3, 0.35 / max(min(ess_itr, max(n_ev_itr, 10.0)), 12.0))
+                    a_t, b_t, c_t = _fit_logit_quasi_binomial(
+                        eta_a[itr], y_a[itr], w_itr, mode="temperature", lam_beta=lam_b_r, beta_bounds=(0.45, 2.60)
+                    )
+                    a_p, b_p, c_p = _fit_logit_quasi_binomial(
+                        eta_a[itr], y_a[itr], w_itr, mode="platt", lam_beta=lam_b_r, beta_bounds=(0.45, 2.60)
+                    )
+                else:
+                    a_t, b_t, c_t = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="temperature")
+                    a_p, b_p, c_p = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="platt")
                 oof_m[("logit_temp", cq)][iva] = _apply_logit_cal(eta_a[iva], a_t, b_t, c_t, _RMST_EPS)
-
-                a_p, b_p, c_p = _fit_logit_quasi_binomial(eta_a[itr], y_a[itr], w_itr, mode="platt")
                 oof_m[("logit_platt", cq)][iva] = _apply_logit_cal(eta_a[iva], a_p, b_p, c_p, _RMST_EPS)
 
         mse_row_k: dict[tuple[str, float | None], np.ndarray] = {
@@ -1068,13 +1432,20 @@ def calibrate_arm_predictions(
 
         chosen_key = ("identity", None)
         best_loss = cv_losses_k[chosen_key]
+        chosen_z = 0.0
         for cq in cap_opts:
             for nm in ("logit_temp", "logit_platt"):
                 k_c = (nm, cq)
-                imp, z_imp = _paired_improvement_z(mse_row_k[("identity", None)], mse_row_k[k_c])
-                if imp > 0.0 and z_imp >= 1.5 and cv_losses_k[k_c] < best_loss - 1e-12:
+                if use_r11_arm_calibration:
+                    imp, z_imp = _paired_improvement_z_mad(mse_row_k[("identity", None)], mse_row_k[k_c])
+                    z_thr = 0.85
+                else:
+                    imp, z_imp = _paired_improvement_z(mse_row_k[("identity", None)], mse_row_k[k_c])
+                    z_thr = 1.5
+                if imp > 0.0 and z_imp >= z_thr and cv_losses_k[k_c] < best_loss - 1e-12:
                     chosen_key = k_c
                     best_loss = cv_losses_k[k_c]
+                    chosen_z = float(z_imp)
 
         chosen, chosen_cap = chosen_key
         cap_used = chosen_cap is not None
@@ -1087,9 +1458,21 @@ def calibrate_arm_predictions(
                 n_arm=n_a,
                 transform_spec={"kind": "identity", "clip_lo": _RMST_EPS, "clip_hi": 1.0 - _RMST_EPS},
             )
-        w_fit, _ = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
+        w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
         fit_mode = "temperature" if chosen == "logit_temp" else "platt"
-        a_f, b_f, c_f = _fit_logit_quasi_binomial(eta_a, y_a, w_fit, mode=fit_mode)
+        if use_r11_arm_calibration:
+            n_ev_all = float(np.sum(ev_a > 0.5)) if ev_a is not None else float(n_a)
+            lam_b_fit_r = max(5e-3, 0.35 / max(min(ess_fit, max(n_ev_all, 10.0)), 12.0))
+            a_f, b_f, c_f = _fit_logit_quasi_binomial(
+                eta_a, y_a, w_fit, mode=fit_mode, lam_beta=lam_b_fit_r, beta_bounds=(0.45, 2.60)
+            )
+            if chosen_z < 1.5 and math.isfinite(chosen_z):
+                w_eb_r = (chosen_z * chosen_z) / (chosen_z * chosen_z + 1.0)
+                b_f = float(1.0 + w_eb_r * (b_f - 1.0))
+                if fit_mode == "platt":
+                    a_f = _fit_logit_intercept_fixed_slope(eta_a, y_a, w_fit, b_f)
+        else:
+            a_f, b_f, c_f = _fit_logit_quasi_binomial(eta_a, y_a, w_fit, mode=fit_mode)
         out_arrs = tuple(
             _apply_logit_cal(logit(np.clip(e, _RMST_EPS, 1.0 - _RMST_EPS)), a_f, b_f, c_f, _RMST_EPS)
             for e in eval_list
@@ -1143,7 +1526,12 @@ def calibrate_arm_predictions(
         return _identity_result("single_cv_fold")
 
     iso_eligible = bool(ess_a >= 150.0)
-    base_cont = ("affine_wls", "heteroskedastic_gls_huber", "isotonic_cont") if iso_eligible else ("affine_wls", "heteroskedastic_gls_huber")
+    base_cont_l = ["affine_wls", "heteroskedastic_gls_huber"]
+    if use_r11_arm_calibration:
+        base_cont_l.append("mean_debias_eb")
+    if iso_eligible:
+        base_cont_l.append("isotonic_cont")
+    base_cont = tuple(base_cont_l)
     oof_c: dict[tuple[str, float | None], np.ndarray] = {("identity", None): m_s.copy()}
     for cq in cap_opts:
         for nm in base_cont:
@@ -1165,13 +1553,19 @@ def calibrate_arm_predictions(
             w_itr, ess_itr = _normalize_arm_weights(w_a[itr], int(np.sum(itr)), cap_quantile=cq)
             lam_c_itr = (1.0 / max(ess_itr, 5.0)) if (use_r10_low_ess_cont_ridge and ess_itr < 50.0) else 0.0
             lam_b_itr_c = max(1e-3, lam_c_itr)
-            a_w, b_w = _fit_continuous_affine_wls(mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_c_itr)
+            # Round 11: never bias continuous intercept toward 0 (keep slope shrinkage only!)
+            lam_a_itr_c = 0.0 if use_r11_arm_calibration else lam_c_itr
+            a_w, b_w = _fit_continuous_affine_wls(mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_a_itr_c)
             oof_c[("affine_wls", cq)][iva] = (a_w + b_w * mi_va) * sc_i + loc_i
 
             a_g, b_g = _fit_continuous_heteroskedastic_gls_huber(
-                mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_c_itr
+                mi_tr, yi_tr, w_itr, lam_beta=lam_b_itr_c, lam_alpha=lam_a_itr_c
             )
             oof_c[("heteroskedastic_gls_huber", cq)][iva] = (a_g + b_g * mi_va) * sc_i + loc_i
+
+            if use_r11_arm_calibration:
+                a_deb = _fit_continuous_mean_debias_eb(mi_tr, yi_tr, w_itr)
+                oof_c[("mean_debias_eb", cq)][iva] = (a_deb + mi_va) * sc_i + loc_i
 
             if iso_eligible:
                 iso = IsotonicRegression(increasing=True, out_of_bounds="clip").fit(
@@ -1187,6 +1581,7 @@ def calibrate_arm_predictions(
 
     best_key = ("identity", None)
     best_loss = cv_losses_c[best_key]
+    best_z_c = 0.0
     for cq in cap_opts:
         for nm in ("affine_wls", "heteroskedastic_gls_huber"):
             k_c = (nm, cq)
@@ -1194,6 +1589,26 @@ def calibrate_arm_predictions(
             if imp > 0.0 and z_imp >= 1.5 and cv_losses_c[k_c] < best_loss - 1e-12:
                 best_key = k_c
                 best_loss = cv_losses_c[k_c]
+                best_z_c = float(z_imp)
+
+    if use_r11_arm_calibration and best_key[0] == "identity":
+        # Soft continuous-EB fallback when strong 2-DOF z >= 1.5 did not fire:
+        # compare 1-DOF James-Stein residual-mean debiasing (z >= 0.65) and EB-shrunk slope (z >= 0.75).
+        for cq in cap_opts:
+            k_deb = ("mean_debias_eb", cq)
+            imp_d, z_d = _paired_improvement_z(mse_row_c[("identity", None)], mse_row_c[k_deb])
+            if imp_d > 0.0 and z_d >= 0.65 and cv_losses_c[k_deb] < best_loss - 1e-12:
+                best_key = k_deb
+                best_loss = cv_losses_c[k_deb]
+                best_z_c = float(z_d)
+        for cq in cap_opts:
+            for nm in ("affine_wls", "heteroskedastic_gls_huber"):
+                k_c = (nm, cq)
+                imp, z_imp = _paired_improvement_z(mse_row_c[("identity", None)], mse_row_c[k_c])
+                if imp > 0.0 and z_imp >= 0.75 and cv_losses_c[k_c] < best_loss - 1e-12:
+                    best_key = k_c
+                    best_loss = cv_losses_c[k_c]
+                    best_z_c = float(z_imp)
 
     chosen_key = best_key
     if iso_eligible:
@@ -1217,8 +1632,25 @@ def calibrate_arm_predictions(
     w_fit, ess_fit = _normalize_arm_weights(w_a, n_a, cap_quantile=chosen_cap)
     lam_c_fit = (1.0 / max(ess_fit, 5.0)) if (use_r10_low_ess_cont_ridge and ess_fit < 50.0) else 0.0
     lam_b_fit_c = max(1e-3, lam_c_fit)
+    lam_a_fit_c = 0.0 if use_r11_arm_calibration else lam_c_fit
+    if chosen == "mean_debias_eb":
+        a_f = _fit_continuous_mean_debias_eb(m_s, y_s, w_fit)
+        b_f = 1.0
+        out_arrs = tuple((a_f + ((e - loc_a) / sc_a)) * sc_a + loc_a for e in eval_list)
+        return ArmCalibrationResult(
+            chosen=chosen,
+            transformed=out_arrs,
+            params={"alpha_std": a_f, "beta": b_f, "stage_a_ess": float(ess_a), "stage_a_weight_cap_used": cap_used},
+            cv_losses=cv_losses,
+            n_arm=n_a,
+            transform_spec={"kind": "scaled_affine", "a": float(a_f), "b": float(b_f), "loc": float(loc_a), "scale": float(sc_a)},
+        )
     if chosen == "affine_wls":
-        a_f, b_f = _fit_continuous_affine_wls(m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_c_fit)
+        a_f, b_f = _fit_continuous_affine_wls(m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_a_fit_c)
+        if use_r11_arm_calibration and best_z_c < 1.5 and math.isfinite(best_z_c):
+            w_eb_c = (best_z_c * best_z_c) / (best_z_c * best_z_c + 1.25)
+            b_f = float(1.0 + w_eb_c * (b_f - 1.0))
+            a_f = _fit_continuous_mean_debias_eb(b_f * m_s, y_s, w_fit)
         out_arrs = tuple((a_f + b_f * ((e - loc_a) / sc_a)) * sc_a + loc_a for e in eval_list)
         return ArmCalibrationResult(
             chosen=chosen,
@@ -1230,8 +1662,12 @@ def calibrate_arm_predictions(
         )
     if chosen == "heteroskedastic_gls_huber":
         a_f, b_f = _fit_continuous_heteroskedastic_gls_huber(
-            m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_c_fit
+            m_s, y_s, w_fit, lam_beta=lam_b_fit_c, lam_alpha=lam_a_fit_c
         )
+        if use_r11_arm_calibration and best_z_c < 1.5 and math.isfinite(best_z_c):
+            w_eb_c = (best_z_c * best_z_c) / (best_z_c * best_z_c + 1.25)
+            b_f = float(1.0 + w_eb_c * (b_f - 1.0))
+            a_f = _fit_continuous_mean_debias_eb(b_f * m_s, y_s, w_fit)
         out_arrs = tuple((a_f + b_f * ((e - loc_a) / sc_a)) * sc_a + loc_a for e in eval_list)
         return ArmCalibrationResult(
             chosen=chosen,
@@ -1381,6 +1817,9 @@ def calibrate_continuous_midpoint_once(
     in_folds: np.ndarray | None,
     *,
     use_r10_low_ess_cont_ridge: bool = False,
+    use_r11_arm_calibration: bool = False,
+    w0_in: np.ndarray | None = None,
+    w1_in: np.ndarray | None = None,
     spec_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Shared fold-local continuous midpoint GLS+Huber calibration (fixed across alphas; zero CATE distortion)."""
@@ -1407,7 +1846,21 @@ def calibrate_continuous_midpoint_once(
 
     a_arr = np.asarray(A_tr, dtype=np.float64)
     e_arr = np.clip(np.asarray(e_tr, dtype=np.float64), 0.02, 0.98)
-    w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
+    if (
+        use_r11_arm_calibration
+        and w0_in is not None
+        and w1_in is not None
+        and len(w0_in) == n_tr
+        and len(w1_in) == n_tr
+    ):
+        w0_c = np.asarray(w0_in, dtype=np.float64).reshape(-1)
+        w1_c = np.asarray(w1_in, dtype=np.float64).reshape(-1)
+        if np.all(np.isfinite(w0_c)) and np.all(np.isfinite(w1_c)) and np.all(w0_c > 0.0) and np.all(w1_c > 0.0):
+            w_raw = 0.5 * (a_arr * w1_c + (1.0 - a_arr) * w0_c)
+        else:
+            w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
+    else:
+        w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
     y_mid = np.asarray(Y_tr, dtype=np.float64) - (a_arr - 0.5) * np.asarray(tau_tr, dtype=np.float64)
     res = calibrate_arm_predictions(
         mu_tr=bc_tr,
@@ -1418,6 +1871,7 @@ def calibrate_continuous_midpoint_once(
         mu_evals=(bc_tr, bc_va, bc_q),
         outcome_type="continuous",
         use_r10_low_ess_cont_ridge=use_r10_low_ess_cont_ridge,
+        use_r11_arm_calibration=use_r11_arm_calibration,
     )
     if spec_out is not None and res.transform_spec is not None:
         spec_out.clear()
@@ -1440,6 +1894,10 @@ def calibrate_rmst_midpoint_once(
     e_tr: np.ndarray,
     in_folds: np.ndarray | None,
     *,
+    use_r11_arm_calibration: bool = False,
+    w0_in: np.ndarray | None = None,
+    w1_in: np.ndarray | None = None,
+    ev_tr: np.ndarray | None = None,
     spec_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Shared fold-local DR quasi-binomial RMST midpoint calibration (fixed across alphas)."""
@@ -1454,10 +1912,24 @@ def calibrate_rmst_midpoint_once(
         return bc_tr, bc_va, bc_q, {"chosen": "identity", "reason": "insufficient_rmst_midpoint_support"}
 
     # Construct counterfactual midpoint DR target Y_mid = Y_dr - (A - 0.5) * tau_const
-    # weighted by stabilized inverse treatment probability so both arms contribute equally.
+    # weighted by stabilized inverse treatment probability (or Riesz weights in R11) so both arms contribute equally.
     a_arr = np.asarray(A_tr, dtype=np.float64)
     e_arr = np.clip(np.asarray(e_tr, dtype=np.float64), 0.02, 0.98)
-    w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
+    if (
+        use_r11_arm_calibration
+        and w0_in is not None
+        and w1_in is not None
+        and len(w0_in) == n_tr
+        and len(w1_in) == n_tr
+    ):
+        w0_c = np.asarray(w0_in, dtype=np.float64).reshape(-1)
+        w1_c = np.asarray(w1_in, dtype=np.float64).reshape(-1)
+        if np.all(np.isfinite(w0_c)) and np.all(np.isfinite(w1_c)) and np.all(w0_c > 0.0) and np.all(w1_c > 0.0):
+            w_raw = 0.5 * (a_arr * w1_c + (1.0 - a_arr) * w0_c)
+        else:
+            w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
+    else:
+        w_raw = 0.5 * (a_arr / e_arr + (1.0 - a_arr) / (1.0 - e_arr))
     y_mid_dr = np.asarray(Y_tr_dr, dtype=np.float64) - (a_arr - 0.5) * np.clip(
         np.asarray(tau_tr, dtype=np.float64), -0.96, 0.96
     )
@@ -1469,6 +1941,8 @@ def calibrate_rmst_midpoint_once(
         in_folds=in_folds,
         mu_evals=(bc_tr, bc_va, bc_q),
         outcome_type="rmst",
+        use_r11_arm_calibration=use_r11_arm_calibration,
+        ev_tr=ev_tr,
     )
     if spec_out is not None and res.transform_spec is not None:
         spec_out.clear()
@@ -1916,6 +2390,7 @@ def stabilize_riesz_fold_refit_ess(
     eta_clip: float,
     *,
     min_ess_ratio: float = 0.60,
+    max_weight_share: float | None = None,
 ) -> tuple[np.ndarray, float]:
     """Label-free outer-fold Riesz weight ESS guard using strictly X_va-only propensities.
 
@@ -1923,9 +2398,9 @@ def stabilize_riesz_fold_refit_ess(
     that crashes within-arm Kish ESS relative to the propensity-anchor weight ``1 / e_arm_va``.
     Computes the exact label-free expected within-arm Kish ESS under ``P(A = a | X_i) = e_a(X_i)``:
         ``ESS_exp(alpha; e) = (sum_i e_i * alpha_i)^2 / sum_i e_i * alpha_i^2``.
-    Whenever ``ESS_exp(alpha_va) < min_ess_ratio * ESS_exp(anc_va)``, smoothly shrinks
-    ``alpha_va`` toward ``anc_va`` by exact 1D bisection ``(1 - th) * alpha_va + th * anc_va``
-    until the expected ESS floor is met.
+    Whenever ``ESS_exp(alpha_va) < min_ess_ratio * ESS_exp(anc_va)`` (or optional
+    ``max_weight_share`` is exceeded), smoothly shrinks ``alpha_va`` toward ``anc_va`` by exact
+    1D bisection ``(1 - th) * alpha_va + th * anc_va`` until all constraints are met.
     Exact ``0.0`` ``(A_va, Y_va)`` isolation, exact ``A <-> 1 - A`` swap symmetry when called
     identically on arms 0 and 1, and exact ``0.0`` query-batch independence.
     """
@@ -1944,9 +2419,18 @@ def stabilize_riesz_fold_refit_ess(
         den = float(np.sum(ec * (w_vec * w_vec)))
         return (num * num) / max(den, 1e-12) if (math.isfinite(num) and math.isfinite(den) and den > 0.0) else 0.0
 
+    def _share_ok(w_vec: np.ndarray) -> bool:
+        if max_weight_share is None:
+            return True
+        ew = ec * w_vec
+        tot = float(np.sum(ew))
+        if tot <= 1e-12:
+            return True
+        return float(np.max(ew) / tot) <= float(max_weight_share) + 1e-12
+
     ess_anc = _exp_ess(anc)
     ess_al = _exp_ess(al_c)
-    if ess_anc <= 1e-12 or ess_al >= float(min_ess_ratio) * ess_anc:
+    if ess_anc <= 1e-12 or (ess_al >= float(min_ess_ratio) * ess_anc and _share_ok(al_c)):
         return al_c, 0.0
 
     lo_th, hi_th = 0.0, 1.0
@@ -1954,7 +2438,7 @@ def stabilize_riesz_fold_refit_ess(
     for _ in range(36):
         mid_th = 0.5 * (lo_th + hi_th)
         cand = (1.0 - mid_th) * al_c + mid_th * anc
-        if _exp_ess(cand) >= target:
+        if _exp_ess(cand) >= target and _share_ok(cand):
             hi_th = mid_th
         else:
             lo_th = mid_th
@@ -1974,6 +2458,8 @@ def fit_binary_outer_oof_shared_calibrator(
     alpha_star: float,
     n_outer_folds: int = 5,
     inner_logit_diff_var: float = 0.0,
+    use_r11_arm_calibration: bool = False,
+    overlap_logit_var: float | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Stage-4 post-gate binary shared-slope OOF + Krogh-Vedelsby bagging calibrator.
 
@@ -2057,13 +2543,29 @@ def fit_binary_outer_oof_shared_calibrator(
 
     lam_b = max(2e-3, 0.20 / max(k_eff, 20.0))
     lam_bdiff = 3.0 * lam_b
+    lam_nl_sp = max(2e-3, 0.25 / max(k_eff, 25.0))
     lam_a = 1e-4
     b_lo, b_hi = (0.55, 2.25)
     beta_eligible = bool(k_eff >= 25.0 and min(n0, n1) >= 24)
+    spline_eligible = bool(use_r11_arm_calibration and k_eff >= 25.0 and min(n0, n1) >= 24)
 
     lp_c = lp_all - lp_bar
     lq_c = lq_all - lq_bar
     dz_all = lp_c - lq_c
+    s_eta_sp = max(math.sqrt(max(v_tot, 0.0)), 0.25)
+    if spline_eligible:
+        if is_const:
+            B_all = _monotone_ispline_basis_from_u(dz_all / s_eta_sp)
+            i_bars_sp = np.mean(B_all, axis=0)
+        else:
+            B0_sp = _monotone_ispline_basis_from_u(((lp0 - lq0) - z_c) / s_eta_sp)
+            B1_sp = _monotone_ispline_basis_from_u(((lp1 - lq1) - z_c) / s_eta_sp)
+            i_bars_sp = 0.5 * (np.mean(B0_sp, axis=0) + np.mean(B1_sp, axis=0))
+            B_all = np.where(m1[:, None], B1_sp, B0_sp)
+        Bc_all = s_eta_sp * (B_all - i_bars_sp[None, :])
+    else:
+        i_bars_sp = np.zeros(4, dtype=np.float64)
+        Bc_all = np.zeros((n, 4), dtype=np.float64)
 
     def _fit_ic_only(dz_i: np.ndarray, a_i: np.ndarray, y_i: np.ndarray, w_i: np.ndarray) -> tuple[float, float]:
         inv_ni = 1.0 / float(max(len(y_i), 1))
@@ -2207,6 +2709,67 @@ def fit_binary_outer_oof_shared_calibrator(
             0.5 * (b2_f + b1_r),
         )
 
+    def _fit_shared_spline_one(
+        dz_s: np.ndarray, Bc_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray
+    ) -> tuple[float, float, float, np.ndarray]:
+        n_s = max(int(len(y_s)), 1)
+        inv_ns = 1.0 / float(n_s)
+        sgn = np.where(a_s >= 0.5, 1.0, -1.0)
+        X_des = np.column_stack([np.ones(n_s, dtype=np.float64), 0.5 * sgn, dz_s, Bc_s])
+        x_prior = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        pen_diag = np.array([2.0 * lam_a, 0.5 * lam_a, lam_b, lam_nl_sp, lam_nl_sp, lam_nl_sp, lam_nl_sp], dtype=np.float64)
+        lo_s = np.array([-8.0, -16.0, 0.15, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        hi_s = np.array([8.0, 16.0, b_hi, 6.0, 6.0, 6.0, 6.0], dtype=np.float64)
+
+        def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+            th = X_des @ par
+            p = expit(th)
+            rw = w_s * (p - y_s)
+            diff_p = par - x_prior
+            val = float(np.sum(w_s * (np.logaddexp(0.0, th) - y_s * th))) * inv_ns + 0.5 * float(np.sum(pen_diag * diff_p * diff_p))
+            g = (X_des.T @ rw) * inv_ns + pen_diag * diff_p
+            return val, g
+
+        def _vgh(par: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            th = X_des @ par
+            p = expit(th)
+            rw = w_s * (p - y_s)
+            wt = w_s * p * (1.0 - p)
+            diff_p = par - x_prior
+            val = float(np.sum(w_s * (np.logaddexp(0.0, th) - y_s * th))) * inv_ns + 0.5 * float(np.sum(pen_diag * diff_p * diff_p))
+            g = (X_des.T @ rw) * inv_ns + pen_diag * diff_p
+            H = (X_des.T * wt[None, :]) @ X_des * inv_ns + np.diag(pen_diag)
+            return val, g, H
+
+        v0 = _obj(x_prior)[0]
+        bounds = [(float(lo_s[j]), float(hi_s[j])) for j in range(7)]
+        res = minimize(
+            _obj,
+            x_prior,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"ftol": 0.0, "gtol": 1e-13, "maxiter": 400},
+        )
+        if np.all(np.isfinite(res.x)):
+            x_pol = _projected_newton_box_polish(res.x, _vgh, lo_s, hi_s, max_iter=10)
+            v_pol = _obj(x_pol)[0]
+            if math.isfinite(v_pol) and v_pol <= v0 + 1e-12:
+                return float(x_pol[0]), float(x_pol[1]), float(x_pol[2]), x_pol[3:7].copy()
+        return 0.0, 0.0, 1.0, np.zeros(4, dtype=np.float64)
+
+    def _fit_shared_spline_sym(
+        dz_s: np.ndarray, Bc_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray
+    ) -> tuple[float, float, float, np.ndarray]:
+        am_f, ad_f, c0_f, cc_f = _fit_shared_spline_one(dz_s, Bc_s, a_s, y_s, w_s)
+        am_r, ad_r, c0_r, cc_r = _fit_shared_spline_one(-dz_s, -Bc_s[:, ::-1], a_s, 1.0 - y_s, w_s)
+        return (
+            0.5 * (am_f - am_r),
+            0.5 * (ad_f - ad_r),
+            0.5 * (c0_f + c0_r),
+            0.5 * (cc_f + cc_r[::-1]),
+        )
+
     cv_f = _make_arm_cv_folds(folds, y_arr, is_binary=True)
     uniq = np.unique(cv_f)
     if len(uniq) < 2:
@@ -2215,6 +2778,7 @@ def fit_binary_outer_oof_shared_calibrator(
     oof_id = np.full(n, np.nan, dtype=np.float64)
     oof_cal = np.full(n, np.nan, dtype=np.float64)
     oof_beta = np.full(n, np.nan, dtype=np.float64)
+    oof_spline = np.full(n, np.nan, dtype=np.float64)
     for fv in uniq:
         itr = cv_f != fv
         iva = cv_f == fv
@@ -2223,6 +2787,7 @@ def fit_binary_outer_oof_shared_calibrator(
             oof_id[iva] = p_fb
             oof_cal[iva] = p_fb
             oof_beta[iva] = p_fb
+            oof_spline[iva] = p_fb
             continue
         w_itr = w_all[itr] / max(float(np.mean(w_all[itr])), 1e-12)
         sgn_iva = np.where(a_arr[iva] >= 0.5, 1.0, -1.0)
@@ -2250,6 +2815,16 @@ def fit_binary_outer_oof_shared_calibrator(
             )
         else:
             oof_beta[iva] = oof_cal[iva]
+
+        if spline_eligible:
+            am_s, ad_s, c0_i, cc_i = _fit_shared_spline_sym(dz_all[itr], Bc_all[itr], a_arr[itr], y_arr[itr], w_itr)
+            oof_spline[iva] = np.clip(
+                expit(np.clip(am_s + 0.5 * ad_s * sgn_iva + c0_i * dz_all[iva] + Bc_all[iva] @ cc_i, -_LOGIT_CLIP, _LOGIT_CLIP)),
+                _BIN_EPS,
+                1.0 - _BIN_EPS,
+            )
+        else:
+            oof_spline[iva] = oof_cal[iva]
 
     def _proper_score_evidence(p_base: np.ndarray, p_cand: np.ndarray) -> tuple[float, float, float, float, float]:
         nll_b = w_all * (-(y_arr * np.log(p_base) + (1.0 - y_arr) * np.log1p(-p_base)))
@@ -2299,17 +2874,50 @@ def fit_binary_outer_oof_shared_calibrator(
             if abs(b1_1f - b2_1f) > 1e-4:
                 chosen_family = "beta_cal"
 
+    z_spline_vs_param = 0.0
+    c0_1f = beta_1f
+    cc_1f = np.zeros(4, dtype=np.float64)
+    if spline_eligible:
+        oof_ref_sp = oof_beta if chosen_family == "beta_cal" else oof_cal
+        z_sp, _, _, _, _ = _proper_score_evidence(oof_ref_sp, oof_spline)
+        z_s0, _, _, _, _ = _proper_score_evidence(oof_id, oof_spline)
+        z_spline_vs_param = float(z_sp)
+        if z_sp >= 0.85 and z_s0 > 0.0:
+            _, _, c0_raw, cc_raw = _fit_shared_spline_sym(dz_all, Bc_all, a_arr, y_arr, w_all)
+            if float(np.max(cc_raw)) > 1e-4:
+                z_lin = max(z_p, z_s0)
+                w_lin = (z_lin * z_lin) / (z_lin * z_lin + 0.25)
+                w_sp = (z_sp * z_sp) / (z_sp * z_sp + 1.0)
+                c0_1f = float(np.clip(1.0 + w_lin * (c0_raw - 1.0), 0.15, b_hi))
+                cc_1f = np.clip(w_sp * cc_raw, 0.0, 6.0)
+                if float(np.max(cc_1f)) > 1e-4:
+                    chosen_family = "monotone_spline"
+
     # Strictly context-only Krogh-Vedelsby K-fold logit-bagging de-attenuation:
     # Guard against amplifying already over-dispersed 1-fold models when beta_1f stayed at 1.0.
     kappa_bag = 1.0
-    b_mid_1f_eff = 0.5 * (b1_1f + b2_1f)
-    if (
+    b_mid_1f_eff = float(c0_1f) if chosen_family == "monotone_spline" else 0.5 * (b1_1f + b2_1f)
+    k_out = max(int(n_outer_folds), 2)
+    if use_r11_arm_calibration:
+        # Exact overlap-calibrated K-fold bagging variance: 3 overlapping 2/3-of-D_{-k} models
+        # scale to K-outer-fold bagging variance by 2 / K (avoiding the 3x-12x disjoint 1/3 inflation).
+        v_bag = 0.0
+        if overlap_logit_var is not None and math.isfinite(float(overlap_logit_var)) and float(overlap_logit_var) > 0.0:
+            v_bag = (2.0 / float(k_out)) * float(overlap_logit_var)
+        elif math.isfinite(float(inner_logit_diff_var)) and float(inner_logit_diff_var) > 0.0:
+            v_bag = (1.0 / 3.0) * (2.0 / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
+        if v_bag > 0.0 and beta_raw >= 0.88 and b_mid_1f_eff >= 0.88:
+            kappa_raw = float(min(1.35, v_tot / max(v_tot - v_bag, 0.74 * v_tot)))
+            if abs(b_mid_1f_eff - 1.0) <= 1e-9 and beta_raw < 1.0:
+                kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
+            else:
+                kappa_bag = kappa_raw
+    elif (
         math.isfinite(float(inner_logit_diff_var))
         and float(inner_logit_diff_var) > 0.0
         and beta_raw >= 0.85
         and b_mid_1f_eff >= 0.85
     ):
-        k_out = max(int(n_outer_folds), 2)
         v_bag = (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
         if v_bag > 0.0:
             kappa_raw = float(min(1.50, v_tot / max(v_tot - v_bag, 0.66 * v_tot)))
@@ -2317,6 +2925,56 @@ def fit_binary_outer_oof_shared_calibrator(
                 kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
             else:
                 kappa_bag = kappa_raw
+
+    if chosen_family == "monotone_spline":
+        c0_deploy = float(np.clip(c0_1f * kappa_bag, 0.15, 2.35))
+        cc_deploy = np.clip(cc_1f * kappa_bag, 0.0, 6.0)
+        # Effective average slope of spline for downstream CATE damping coordination
+        beta_deploy = float(c0_deploy + 0.25 * float(np.sum(cc_deploy)))
+        is_active = bool(abs(c0_deploy - 1.0) > 1e-3 or float(np.max(cc_deploy)) > 1e-4)
+        diag = {
+            "active": is_active,
+            "family": "monotone_spline" if is_active else "logit_platt",
+            "is_const": is_const,
+            "beta_raw": float(beta_raw),
+            "beta_1f": float(b_mid_1f_eff),
+            "b1_raw": float(b1_raw),
+            "b2_raw": float(b2_raw),
+            "b1_deploy": float(c0_deploy),
+            "b2_deploy": float(c0_deploy),
+            "c_coefs_deploy": [float(x) for x in cc_deploy],
+            "kappa_bag": float(kappa_bag),
+            "beta_deploy": float(beta_deploy),
+            "z_center": float(z_c),
+            "imp_nll": float(imp_nll),
+            "z_imp": float(z_imp),
+            "imp_brier": float(imp_br),
+            "z_brier": float(z_br),
+            "z_eff": float(z_p),
+            "z_beta_vs_platt": float(z_beta_vs_platt),
+            "z_spline_vs_param": float(z_spline_vs_param),
+            "brier_id": float(br_id),
+            "brier_cal": float(br_cal),
+            "v_tot": float(v_tot),
+            "inner_logit_diff_var": float(inner_logit_diff_var),
+            "overlap_logit_var": (None if overlap_logit_var is None else float(overlap_logit_var)),
+        }
+        if not is_active:
+            return None, diag
+        spec = {
+            "kind": "monotone_spline",
+            "a": float(z_c),
+            "b": float(c0_deploy),
+            "z_center": float(z_c),
+            "scale": float(s_eta_sp),
+            "x_thresholds": np.ascontiguousarray(i_bars_sp, dtype=np.float64),
+            "y_thresholds": np.ascontiguousarray(cc_deploy, dtype=np.float64),
+            "logit_eps": eps,
+            "logit_cap": _LOGIT_CLIP,
+            "clip_lo": _BIN_EPS,
+            "clip_hi": 1.0 - _BIN_EPS,
+        }
+        return spec, diag
 
     b1_deploy = float(np.clip(b1_1f * kappa_bag, 0.55, 2.35))
     b2_deploy = float(np.clip(b2_1f * kappa_bag, 0.55, 2.35))
@@ -2341,10 +2999,12 @@ def fit_binary_outer_oof_shared_calibrator(
         "z_brier": float(z_br),
         "z_eff": float(z_p),
         "z_beta_vs_platt": float(z_beta_vs_platt),
+        "z_spline_vs_param": float(z_spline_vs_param),
         "brier_id": float(br_id),
         "brier_cal": float(br_cal),
         "v_tot": float(v_tot),
         "inner_logit_diff_var": float(inner_logit_diff_var),
+        "overlap_logit_var": (None if overlap_logit_var is None else float(overlap_logit_var)),
     }
     if not is_active:
         return None, diag
@@ -2377,6 +3037,269 @@ def fit_binary_outer_oof_shared_calibrator(
     return spec, diag
 
 
+def fit_rmst_outer_oof_shared_calibrator(
+    u0_ctx: np.ndarray,
+    u1_ctx: np.ndarray,
+    A_ctx: np.ndarray,
+    Y_dr_ctx: np.ndarray,
+    w0_ctx: np.ndarray | None,
+    w1_ctx: np.ndarray | None,
+    folds: np.ndarray | None,
+    *,
+    ev_ctx: np.ndarray | None = None,
+    alpha_star: float,
+    n_outer_folds: int = 5,
+    inner_logit_diff_var: float = 0.0,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Stage-4 post-gate RMST shared-slope DR quasi-binomial + Krogh-Vedelsby bagging calibrator.
+
+    Operates strictly on horizon-normalized ``(0, 1)`` context predictions and outer-OOF
+    Robins-Rotnitzky AIPCW RMST pseudo-outcomes ``Y_dr_ctx`` (ZERO query contact!).
+    Minimizes the globally strictly convex DR quasi-binomial objective
+        ``mean(w * (log(1 + exp(th)) - Y_dr * th)) + 0.5*lam_a*(2*am^2 + 0.5*ad^2) + 0.5*lam_b*(b - 1)^2``
+    whose Hessian is strictly positive definite even when ``Y_dr_ctx`` exits ``[0, 1]`` under censoring,
+    with effective-event-aware ridge ``lam_b = max(5e-3, 0.40 / max(min(ess_w, n_ev), 15))``,
+    MAD-guarded outer-CV paired DR-MSE evidence, continuous James-Stein shrinkage ``z^2 / (z^2 + 0.50)``,
+    and context-only Krogh-Vedelsby bagging de-attenuation.
+    Returns ``(logit_platt_spec_or_None, diag_dict)`` preserving exact ``A <-> 1 - A`` swap
+    equivariance, exact horizon-scale equivariance, strict ``(0, H)`` bounds (0 degenerate arms),
+    exact ``0.0`` query-batch independence, and ``.fit()/.predict()/.save()/.load()`` parity.
+    """
+    u0 = np.asarray(u0_ctx, dtype=np.float64).reshape(-1)
+    u1 = np.asarray(u1_ctx, dtype=np.float64).reshape(-1)
+    a_arr = np.asarray(A_ctx, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(Y_dr_ctx, dtype=np.float64).reshape(-1)
+    n = int(y_arr.size)
+    m0 = a_arr < 0.5
+    m1 = ~m0
+    n0, n1 = int(np.sum(m0)), int(np.sum(m1))
+    if (
+        n < 36
+        or min(n0, n1) < 12
+        or not (np.all(np.isfinite(u0)) and np.all(np.isfinite(u1)) and np.all(np.isfinite(y_arr)))
+        or float(np.std(y_arr)) <= 1e-12
+    ):
+        return None, {"active": False, "reason": "insufficient_rmst_support"}
+
+    eps = _RMST_EPS
+    is_const = bool(float(alpha_star) <= 0.0)
+    if is_const:
+        p_f = np.clip(_smooth_interior_prob(0.5 * (u0 + u1), eps=eps), eps, 1.0 - eps)
+        eta_f = logit(p_f)
+        z_c = float(np.mean(eta_f))
+        v_tot = float(np.var(eta_f))
+    else:
+        p0_c = np.clip(_smooth_interior_prob(u0, eps=eps), eps, 1.0 - eps)
+        p1_c = np.clip(_smooth_interior_prob(u1, eps=eps), eps, 1.0 - eps)
+        eta0 = logit(p0_c)
+        eta1 = logit(p1_c)
+        z_c = 0.5 * (float(np.mean(eta0)) + float(np.mean(eta1)))
+        eta_f = np.where(m1, eta1, eta0)
+        v_tot = 0.5 * (float(np.var(eta0)) + float(np.var(eta1)))
+
+    if (not math.isfinite(v_tot)) or v_tot <= 1e-6 or float(np.std(eta_f)) <= 1e-4:
+        return None, {"active": False, "reason": "near_constant_rmst_logit"}
+
+    w0_raw = np.ones(n, dtype=np.float64) if (w0_ctx is None or len(w0_ctx) != n) else np.asarray(w0_ctx, dtype=np.float64)
+    w1_raw = np.ones(n, dtype=np.float64) if (w1_ctx is None or len(w1_ctx) != n) else np.asarray(w1_ctx, dtype=np.float64)
+    w_all = np.ones(n, dtype=np.float64)
+    w_all[m0], _ = _normalize_arm_weights(w0_raw[m0], n0, cap_quantile=0.95)
+    w_all[m1], _ = _normalize_arm_weights(w1_raw[m1], n1, cap_quantile=0.95)
+    w_all /= max(float(np.mean(w_all)), 1e-12)
+    ess_w = float((np.sum(w_all) ** 2) / max(float(np.sum(w_all * w_all)), 1e-12))
+
+    if ev_ctx is not None and len(ev_ctx) == n:
+        ev_arr = np.asarray(ev_ctx, dtype=np.float64).reshape(-1)
+        n_ev = float(np.sum(np.isfinite(ev_arr) & (ev_arr > 0.5)))
+    else:
+        n_ev = float(n)
+    n_eff = min(ess_w, max(n_ev, 12.0))
+    if n_eff < 15.0:
+        return None, {"active": False, "reason": "low_rmst_eff_support", "n_eff": float(n_eff)}
+
+    lam_b = max(5e-3, 0.40 / max(n_eff, 15.0))
+    lam_a = 1e-4
+    b_lo, b_hi = (0.55, 2.50)
+    dz_all = eta_f - z_c
+
+    def _fit_ic_only(dz_i: np.ndarray, a_i: np.ndarray, y_i: np.ndarray, w_i: np.ndarray) -> tuple[float, float]:
+        inv_ni = 1.0 / float(max(len(y_i), 1))
+        sgn_i = np.where(a_i >= 0.5, 1.0, -1.0)
+
+        def _solve_ic(sgn_v: np.ndarray) -> tuple[float, float]:
+            def _obj_ic(par: np.ndarray) -> tuple[float, np.ndarray]:
+                am, ad = float(par[0]), float(par[1])
+                th = am + 0.5 * ad * sgn_v + dz_i
+                p = expit(th)
+                rw = w_i * (p - y_i)
+                val = float(np.sum(w_i * (np.logaddexp(0.0, th) - y_i * th))) * inv_ni + 0.5 * lam_a * (
+                    2.0 * am * am + 0.5 * ad * ad
+                )
+                g = np.array(
+                    [
+                        float(np.sum(rw)) * inv_ni + 2.0 * lam_a * am,
+                        0.5 * float(np.sum(rw * sgn_v)) * inv_ni + 0.5 * lam_a * ad,
+                    ],
+                    dtype=np.float64,
+                )
+                return val, g
+
+            r_ic = minimize(
+                _obj_ic,
+                np.zeros(2, dtype=np.float64),
+                jac=True,
+                method="L-BFGS-B",
+                bounds=[(-8.0, 8.0), (-16.0, 16.0)],
+                options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 150},
+            )
+            if np.all(np.isfinite(r_ic.x)):
+                return float(r_ic.x[0]), float(r_ic.x[1])
+            return 0.0, 0.0
+
+        am_f, ad_f = _solve_ic(sgn_i)
+        am_s, ad_s = _solve_ic(-sgn_i)
+        return 0.5 * (am_f + am_s), 0.5 * (ad_f - ad_s)
+
+    def _fit_shared_slope(dz_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray) -> tuple[float, float, float]:
+        inv_ns = 1.0 / float(max(len(y_s), 1))
+        sgn_s = np.where(a_s >= 0.5, 1.0, -1.0)
+
+        def _solve_one(sgn_v: np.ndarray) -> tuple[float, float, float]:
+            def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+                am, ad, bb = float(par[0]), float(par[1]), float(par[2])
+                th = am + 0.5 * ad * sgn_v + bb * dz_s
+                p = expit(th)
+                rw = w_s * (p - y_s)
+                val = (
+                    float(np.sum(w_s * (np.logaddexp(0.0, th) - y_s * th))) * inv_ns
+                    + 0.5 * lam_a * (2.0 * am * am + 0.5 * ad * ad)
+                    + 0.5 * lam_b * (bb - 1.0) ** 2
+                )
+                g = np.array(
+                    [
+                        float(np.sum(rw)) * inv_ns + 2.0 * lam_a * am,
+                        0.5 * float(np.sum(rw * sgn_v)) * inv_ns + 0.5 * lam_a * ad,
+                        float(np.sum(rw * dz_s)) * inv_ns + lam_b * (bb - 1.0),
+                    ],
+                    dtype=np.float64,
+                )
+                return val, g
+
+            x0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            v0 = _obj(x0)[0]
+            res = minimize(
+                _obj,
+                x0,
+                jac=True,
+                method="L-BFGS-B",
+                bounds=[(-8.0, 8.0), (-16.0, 16.0), (b_lo, b_hi)],
+                options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 200},
+            )
+            if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0 + 1e-12)):
+                return float(res.x[0]), float(res.x[1]), float(np.clip(res.x[2], b_lo, b_hi))
+            return 0.0, 0.0, 1.0
+
+        am_f, ad_f, b_f = _solve_one(sgn_s)
+        am_sw, ad_sw, b_sw = _solve_one(-sgn_s)
+        return 0.5 * (am_f + am_sw), 0.5 * (ad_f - ad_sw), 0.5 * (b_f + b_sw)
+
+    cv_f = _make_arm_cv_folds(folds, y_arr, is_binary=False)
+    uniq = np.unique(cv_f)
+    if len(uniq) < 2:
+        return None, {"active": False, "reason": "single_cv_fold"}
+
+    oof_id = np.full(n, np.nan, dtype=np.float64)
+    oof_cal = np.full(n, np.nan, dtype=np.float64)
+    for fv in uniq:
+        itr = cv_f != fv
+        iva = cv_f == fv
+        if int(np.sum(itr)) < 16 or min(int(np.sum(itr & m0)), int(np.sum(itr & m1))) < 4:
+            p_fb = np.clip(expit(np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
+            oof_id[iva] = p_fb
+            oof_cal[iva] = p_fb
+            continue
+        w_itr = w_all[itr] / max(float(np.mean(w_all[itr])), 1e-12)
+        sgn_iva = np.where(a_arr[iva] >= 0.5, 1.0, -1.0)
+
+        am0, ad0 = _fit_ic_only(dz_all[itr], a_arr[itr], y_arr[itr], w_itr)
+        oof_id[iva] = np.clip(
+            expit(np.clip(am0 + 0.5 * ad0 * sgn_iva + dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)),
+            eps,
+            1.0 - eps,
+        )
+
+        am_c, ad_c, b_c_i = _fit_shared_slope(dz_all[itr], a_arr[itr], y_arr[itr], w_itr)
+        oof_cal[iva] = np.clip(
+            expit(np.clip(am_c + 0.5 * ad_c * sgn_iva + b_c_i * dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)),
+            eps,
+            1.0 - eps,
+        )
+
+    mse_id = w_all * (y_arr - oof_id) ** 2
+    mse_cal = w_all * (y_arr - oof_cal) ** 2
+    imp_mse, z_dr = _paired_improvement_z_mad(mse_id, mse_cal)
+    _, _, beta_raw = _fit_shared_slope(dz_all, a_arr, y_arr, w_all)
+
+    if imp_mse > 0.0 and z_dr > 0.0:
+        z2 = z_dr * z_dr
+        w_eb = z2 / (z2 + 0.50)
+        beta_1f = float(1.0 + w_eb * (beta_raw - 1.0))
+    else:
+        beta_1f = 1.0
+
+    # Strictly context-only sample-size-adjusted Krogh-Vedelsby K-fold bagging de-attenuation
+    kappa_bag = 1.0
+    k_out = max(int(n_outer_folds), 2)
+    if (
+        math.isfinite(float(inner_logit_diff_var))
+        and float(inner_logit_diff_var) > 0.0
+        and beta_raw >= 0.85
+        and beta_1f >= 0.85
+    ):
+        v_bag = (1.0 / 3.0) * (2.0 / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
+        if v_bag > 0.0:
+            kappa_raw = float(min(1.35, v_tot / max(v_tot - v_bag, 0.74 * v_tot)))
+            if abs(beta_1f - 1.0) <= 1e-9 and beta_raw < 1.0:
+                kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
+            else:
+                kappa_bag = kappa_raw
+
+    beta_deploy = float(np.clip(beta_1f * kappa_bag, 0.55, 2.60))
+    is_active = bool(abs(beta_deploy - 1.0) > 1e-3)
+    diag = {
+        "active": is_active,
+        "family": "logit_platt",
+        "is_const": is_const,
+        "n_eff": float(n_eff),
+        "n_ev": float(n_ev),
+        "beta_raw": float(beta_raw),
+        "beta_1f": float(beta_1f),
+        "kappa_bag": float(kappa_bag),
+        "beta_deploy": float(beta_deploy),
+        "z_center": float(z_c),
+        "imp_dr_mse": float(imp_mse),
+        "z_dr_mse": float(z_dr),
+        "mse_id": float(np.mean(mse_id)),
+        "mse_cal": float(np.mean(mse_cal)),
+        "v_tot": float(v_tot),
+        "inner_logit_diff_var": float(inner_logit_diff_var),
+    }
+    if not is_active:
+        return None, diag
+
+    spec = {
+        "kind": "logit_platt",
+        "a": float(z_c),
+        "b": float(beta_deploy),
+        "z_center": float(z_c),
+        "logit_eps": eps,
+        "logit_cap": _LOGIT_CLIP,
+        "clip_lo": eps,
+        "clip_hi": 1.0 - eps,
+    }
+    return spec, diag
+
+
 __all__ = [
     "ArmCalibrationResult",
     "calibrate_arm_predictions",
@@ -2384,6 +3307,7 @@ __all__ = [
     "calibrate_deployed_arm_pair",
     "calibrate_rmst_midpoint_once",
     "fit_binary_outer_oof_shared_calibrator",
+    "fit_rmst_outer_oof_shared_calibrator",
     "project_logit_moment_arms",
     "stabilize_riesz_fold_refit_ess",
 ]
