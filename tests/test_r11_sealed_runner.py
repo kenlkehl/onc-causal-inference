@@ -725,7 +725,8 @@ def _fmt_verdict_block(
     milestone: str = "M3_PREFREEZE",
     open_p0: int = 0,
     open_p1: int = 0,
-    cycles_used: int | None = None,
+    cycles_used: Any = None,
+    verdict_utc: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema_version": "oci_audit_verdict_v1",
@@ -741,6 +742,8 @@ def _fmt_verdict_block(
     }
     if cycles_used is not None:
         payload["cycles_used"] = cycles_used
+    if verdict_utc is not None:
+        payload["verdict_utc"] = verdict_utc
     return "```json\n" + json.dumps(payload, indent=2, sort_keys=True) + "\n```\n"
 
 
@@ -3076,3 +3079,42 @@ def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path
     _reset_valid_reports()
     aud_p.write_text(f"# Auditor\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head='1' * 40, oci_tree=oci_p6)}", encoding="utf-8")
     assert _eval_all_three("aud_wrong_head") == (False, False, False)
+
+    # 4. AUD11-P8-P0-02 + AUD11-P8-P1-01: 3-validator parity on optional verdict_utc (valid ACCEPTED,
+    # impossible calendar date REJECTED) AND rejection of `cycles_used` on non-astra_bridge roles!
+    _reset_valid_reports()
+    hon_p.write_text(
+        f"# Honesty\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head_p6, oci_tree=oci_p6, verdict_utc='2026-12-30T18:00:00Z')}",
+        encoding="utf-8",
+    )
+    aud_p.write_text(
+        f"# Auditor\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p6, oci_tree=oci_p6, verdict_utc='2026-12-30T18:00:01Z')}",
+        encoding="utf-8",
+    )
+    ast_p.write_text(
+        f"# Astra\n{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head_p6, oci_tree=oci_p6, cycles_used=2, verdict_utc='2026-12-30T18:00:02Z')}",
+        encoding="utf-8",
+    )
+    assert _eval_all_three("valid_verdict_utc_all3") == (True, True, True)
+
+    _reset_valid_reports()
+    hon_p.write_text(
+        f"# Honesty\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head_p6, oci_tree=oci_p6, verdict_utc='2026-02-30T25:99:99Z')}",
+        encoding="utf-8",
+    )
+    assert _eval_all_three("impossible_verdict_utc") == (False, False, False)
+
+    for bad_cu in ("garbage", 1):
+        _reset_valid_reports()
+        hon_p.write_text(
+            f"# Honesty\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head_p6, oci_tree=oci_p6, cycles_used=bad_cu)}",
+            encoding="utf-8",
+        )
+        assert _eval_all_three(f"hon_extra_cycles_{bad_cu}") == (False, False, False)
+
+        _reset_valid_reports()
+        aud_p.write_text(
+            f"# Auditor\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p6, oci_tree=oci_p6, cycles_used=bad_cu)}",
+            encoding="utf-8",
+        )
+        assert _eval_all_three(f"aud_extra_cycles_{bad_cu}") == (False, False, False)
