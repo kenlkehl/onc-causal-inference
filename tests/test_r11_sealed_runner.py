@@ -715,9 +715,39 @@ def _write_companion_and_gate6(
     return g6_sha, ca_sha, g6_loaded
 
 
+def _fmt_verdict_block(
+    *,
+    role: str,
+    verdict: str,
+    head: str,
+    oci_tree: str,
+    round_num: int = 11,
+    milestone: str = "M3_PREFREEZE",
+    open_p0: int = 0,
+    open_p1: int = 0,
+    cycles_used: int | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "schema_version": "oci_audit_verdict_v1",
+        "round": round_num,
+        "milestone": milestone,
+        "role": role,
+        "verdict": verdict,
+        "open_p0": open_p0,
+        "open_p1": open_p1,
+        "execution_head": head,
+        "frozen_estimator_commit": head,
+        "oci_tree_sha1": oci_tree,
+    }
+    if cycles_used is not None:
+        payload["cycles_used"] = cycles_used
+    return "```json\n" + json.dumps(payload, indent=2, sort_keys=True) + "\n```\n"
+
+
 def _make_mock_sealed_auth_repo(tmp_path: Path, *, prov: Mapping[str, Any], name: str = "mock_sealed_repo") -> Path:
     """Create a self-contained tmp_path repo mirror with all 5 live locked artifacts,
-    3 canonical Round 11 M3 approval reports, and 3 unrelated dummy docs (zero REPO_ROOT writes!)."""
+    3 canonical Round 11 M3 approval reports (with terminal EOF oci_audit_verdict_v1 blocks),
+    and 3 unrelated dummy docs (zero REPO_ROOT writes!)."""
     mr = tmp_path / name
     mr.mkdir(parents=True, exist_ok=True)
     for rel in mod._LOCKED_ARTIFACT_RELPATHS.values():
@@ -727,9 +757,9 @@ def _make_mock_sealed_auth_repo(tmp_path: Path, *, prov: Mapping[str, Any], name
     head = str(prov["git_head"])
     oci = str(prov["oci_tree_sha1"])
     for rel, body in (
-        ("docs/swarm/round11/honesty_r11.md", f"# Honesty R11\n[APPROVED: R11_SEALED_UNSEAL]\nHEAD: {head}\nOCI: {oci}\n"),
-        ("docs/swarm/round11/internal_audit_03_prefreeze.md", f"# Internal Audit 03\n[APPROVED: R11_M3_INTERNAL_AUDIT]\nHEAD: {head}\nOCI: {oci}\n"),
-        ("docs/swarm/round11/astra_audit_03_prefreeze.md", f"# PASS — Round 11 M3\nHEAD: {head}\nOCI: {oci}\n**FINAL VERDICT — PASS**\n"),
+        ("docs/swarm/round11/honesty_r11.md", f"# Honesty R11\n\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head, oci_tree=oci)}"),
+        ("docs/swarm/round11/internal_audit_03_prefreeze.md", f"# Internal Audit 03\n\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head, oci_tree=oci)}"),
+        ("docs/swarm/round11/astra_audit_03_prefreeze.md", f"# PASS — Round 11 M3\n\n{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head, oci_tree=oci, cycles_used=2)}"),
         ("README.md", "# unrelated readme\n"),
         ("NOTES.md", "# unrelated notes\n"),
         ("OTHER.md", "# unrelated other\n"),
@@ -2383,15 +2413,18 @@ def test_hg11_p3_p0_01_noncanonical_claim_root_and_offline_auth_bindings(tmp_pat
 
 
 def test_astra11_c3_p0_04_variant_loader_rejects_duplicate_and_bad_keys(tmp_path: Path) -> None:
-    """ASTRA11-M1-P0-04 (Cycle 3): _load_variant_jobs MUST reject colliding job_keys across files,
-    filename/job_key mismatches, and non-strict-int draw_idx!"""
+    """ASTRA11-M1-P0-04 (Cycle 3 + Cycle 4): _load_variant_jobs MUST reject colliding job_keys
+    across files, filename/job_key mismatches, non-strict-int draw_idx, AND distinct filename-matching
+    declared keys that encode identical canonical (law_id, draw_idx, control_kind) components!"""
     vdir = tmp_path / "jobs" / "round11_unified"
     vdir.mkdir(parents=True)
     (vdir / "law1__d0__factual.json").write_text(
-        json.dumps({"job_key": "law1__d0__factual", "draw_idx": 0}), encoding="utf-8"
+        json.dumps({"job_key": "law1__d0__factual", "law_id": "law1", "draw_idx": 0, "control_kind": "factual"}),
+        encoding="utf-8",
     )
     (vdir / "law1__d0__factual_dup.json").write_text(
-        json.dumps({"job_key": "law1__d0__factual", "draw_idx": 0}), encoding="utf-8"
+        json.dumps({"job_key": "law1__d0__factual", "law_id": "law1", "draw_idx": 0, "control_kind": "factual"}),
+        encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Duplicate job_key"):
         mod._load_variant_jobs(vdir)
@@ -2399,10 +2432,25 @@ def test_astra11_c3_p0_04_variant_loader_rejects_duplicate_and_bad_keys(tmp_path
     vdir2 = tmp_path / "jobs2" / "round11_unified"
     vdir2.mkdir(parents=True)
     (vdir2 / "law1__d0__factual.json").write_text(
-        json.dumps({"job_key": "law1__d0__factual", "draw_idx": "0"}), encoding="utf-8"
+        json.dumps({"job_key": "law1__d0__factual", "law_id": "law1", "draw_idx": "0", "control_kind": "factual"}),
+        encoding="utf-8",
     )
     with pytest.raises(ValueError, match="non-strict-int"):
         mod._load_variant_jobs(vdir2)
+
+    # Cycle 4: Two distinct filename-matching declared keys encoding identical (law_id, draw_idx, control_kind)!
+    vdir3 = tmp_path / "jobs3" / "round11_unified"
+    vdir3.mkdir(parents=True)
+    (vdir3 / "law1__d0__factual.json").write_text(
+        json.dumps({"job_key": "law1__d0__factual", "law_id": "law1", "draw_idx": 0, "control_kind": "factual"}),
+        encoding="utf-8",
+    )
+    (vdir3 / "alias_law1_d0.json").write_text(
+        json.dumps({"job_key": "alias_law1_d0", "law_id": "law1", "draw_idx": 0, "control_kind": "factual"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disagrees with canonical tuple key|Duplicate canonical job tuple"):
+        mod._load_variant_jobs(vdir3)
 
 
 def test_astra11_c3_p0_07_approval_reports_chronology_and_5artifact_offline_binding(
@@ -2806,24 +2854,55 @@ def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_pertu
     assert rep_ok["full_scorecard_verified"] is True
     assert rep_ok["authoritative_sealed_verified"] is True
 
-    # 2) 1-byte tamper in scorecard_r11_strict.md MUST fail closed!
+    # 2) 1-byte tamper AND complete deletion of scorecard_r11_strict.md MUST fail closed with full_scorecard_verified=False!
     md_p.write_bytes(orig_md_bytes + b" ")
     try:
-        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*md|scorecard_r11_strict.md"):
+        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*md|scorecard_r11_strict.md") as exc_md_t:
             _run_verify(orig_out, orig_claims, claim_sha)
+        assert exc_md_t.value.accounting["full_scorecard_verified"] is False
+        assert exc_md_t.value.accounting["authoritative_sealed_verified"] is False
+        md_p.unlink()
+        with pytest.raises(mod.SealedVerificationError, match="Missing required scorecard_r11_strict.md") as exc_md_m:
+            _run_verify(orig_out, orig_claims, claim_sha)
+        assert exc_md_m.value.accounting["full_scorecard_verified"] is False
+        assert exc_md_m.value.accounting["authoritative_sealed_verified"] is False
     finally:
         md_p.write_bytes(orig_md_bytes)
 
-    # 3) 1-byte tamper in per_law_r11_strict.csv MUST fail closed!
+    # 3) 1-byte tamper AND complete deletion of per_law_r11_strict.csv MUST fail closed with full_scorecard_verified=False!
     csv_p.write_bytes(orig_csv_bytes + b" ")
     try:
-        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*csv|per_law_r11_strict.csv"):
+        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*csv|per_law_r11_strict.csv") as exc_csv_t:
             _run_verify(orig_out, orig_claims, claim_sha)
+        assert exc_csv_t.value.accounting["full_scorecard_verified"] is False
+        assert exc_csv_t.value.accounting["authoritative_sealed_verified"] is False
+        csv_p.unlink()
+        with pytest.raises(mod.SealedVerificationError, match="Missing required per_law_r11_strict.csv") as exc_csv_m:
+            _run_verify(orig_out, orig_claims, claim_sha)
+        assert exc_csv_m.value.accounting["full_scorecard_verified"] is False
+        assert exc_csv_m.value.accounting["authoritative_sealed_verified"] is False
     finally:
         csv_p.write_bytes(orig_csv_bytes)
 
+    # 3b) Relocated copy with missing .md or .csv MUST ALSO fail closed with full_scorecard_verified=False!
+    reloc_miss_out = tmp_path / "reloc_miss_art" / "sealed_out"
+    reloc_miss_claims = tmp_path / "reloc_miss_art" / ".r11_sealed_one_shot_claims"
+    shutil.copytree(orig_out, reloc_miss_out)
+    shutil.copytree(orig_claims, reloc_miss_claims)
+    for miss_name in ("scorecard_r11_strict.md", "per_law_r11_strict.csv"):
+        mp = reloc_miss_out / miss_name
+        mb = mp.read_bytes()
+        mp.unlink()
+        try:
+            with pytest.raises(mod.SealedVerificationError, match=f"Missing required {miss_name}") as exc_rm:
+                _run_verify(reloc_miss_out, reloc_miss_claims, claim_sha)
+            assert exc_rm.value.accounting["full_scorecard_verified"] is False
+            assert exc_rm.value.accounting["authoritative_sealed_verified"] is False
+        finally:
+            mp.write_bytes(mb)
+
     # 4) 5e-10 perturbation in scorecard_r11_strict.json (with re-hashed scorecard_sha256 in claim!)
-    # MUST fail closed BOTH natively AND when relocated!
+    # MUST fail closed BOTH natively AND when relocated with explicit full_scorecard_verified=False!
     sc_tampered = json.loads(orig_sc_bytes.decode("utf-8"))
     sc_tampered["gates"]["gate1"]["ate_mae_ident"]["cand_common"] = float(
         sc_tampered["gates"]["gate1"]["ate_mae_ident"]["cand_common"]
@@ -2836,18 +2915,22 @@ def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_pertu
         mod._atomic_write_json(cp, cd)
     tampered_claim_sha = mod._sha256_file(orig_out / mod.ONE_SHOT_CLAIM_FILENAME)
 
-    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact"):
+    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact") as exc_nat5:
         _run_verify(orig_out, orig_claims, tampered_claim_sha)
+    assert exc_nat5.value.accounting["full_scorecard_verified"] is False
+    assert exc_nat5.value.accounting["authoritative_sealed_verified"] is False
 
-    # Relocated copy with the same 5e-10 perturbation MUST ALSO fail closed!
+    # Relocated copy with the same 5e-10 perturbation MUST ALSO fail closed with full_scorecard_verified=False!
     reloc_out = tmp_path / "reloc_exact" / "sealed_out"
     reloc_claims = tmp_path / "reloc_exact" / ".r11_sealed_one_shot_claims"
     shutil.copytree(orig_out, reloc_out)
     shutil.copytree(orig_claims, reloc_claims)
     shutil.rmtree(orig_out)
     shutil.rmtree(orig_claims)
-    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact"):
+    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact") as exc_rel5:
         _run_verify(reloc_out, reloc_claims, tampered_claim_sha)
+    assert exc_rel5.value.accounting["full_scorecard_verified"] is False
+    assert exc_rel5.value.accounting["authoritative_sealed_verified"] is False
 
 
 def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path) -> None:
@@ -2892,17 +2975,15 @@ def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path
 
     def _reset_valid_reports() -> None:
         hon_p.write_text(
-            f"# Honesty R11\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
-            f"- **Final Ruling:** `honesty-r11` LIFTS its standing pre-freeze hold and emits **`[APPROVED: R11_SEALED_UNSEAL]`**.\n",
+            f"# Honesty R11\n\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head_p6, oci_tree=oci_p6)}",
             encoding="utf-8",
         )
         aud_p.write_text(
-            f"# Internal Audit 03 Pre-Freeze\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
-            f"- **FINAL VERDICT:** **`[APPROVED: R11_M3_INTERNAL_AUDIT]`**\n",
+            f"# Internal Audit 03 Pre-Freeze\n\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p6, oci_tree=oci_p6)}",
             encoding="utf-8",
         )
         ast_p.write_text(
-            f"## **PASS — Round 11 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **Verdict:** PASS\n",
+            f"## **PASS — Round 11 Pre-Freeze**\n\n{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head_p6, oci_tree=oci_p6, cycles_used=2)}",
             encoding="utf-8",
         )
 
@@ -2949,60 +3030,49 @@ def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path
         )
         return ok_crh, ok_sr, (lp.returncode == 0)
 
-    # 1. Valid bold/bullet PASS headers (## **PASS — ...**, **Verdict:** PASS, **FINAL VERDICT:** PASS) -> ALL ACCEPT!
-    for tag, body in (
-        ("bold_hdr_pass", f"## **PASS — Round 11 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"),
-        ("bold_verdict_pass", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n**Verdict:** PASS\n"),
-        ("bold_fv_pass", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **FINAL VERDICT:** PASS\n"),
-    ):
-        _reset_valid_reports()
-        ast_p.write_text(body, encoding="utf-8")
-        assert _eval_all_three(tag) == (True, True, True), f"Valid Astra PASS {tag} falsely rejected!"
+    # 1. Clean terminal oci_audit_verdict_v1 reports (including multi-pass Pass 1 HOLD -> Pass 2 APPROVED at EOF) -> ALL ACCEPT!
+    _reset_valid_reports()
+    assert _eval_all_three("clean_json_verdict_ok") == (True, True, True)
+    aud_p.write_text(
+        f"# Auditor\n## Pass 1\n{_fmt_verdict_block(role='auditor', verdict='HOLD', head=head_p6, oci_tree=oci_p6, open_p0=1)}\n"
+        f"## Pass 2\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p6, oci_tree=oci_p6)}\n  \n",
+        encoding="utf-8",
+    )
+    assert _eval_all_three("multipass_json_ok") == (True, True, True)
 
-    # 2. Blocked Astra with bold headers/bullets + prose `### PASS criteria` -> ALL REJECT!
-    for tag, body in (
-        ("bold_blk_hdr", f"## **BLOCK — ESCALATE TO HUMAN**\nHEAD: {head_p6}\nOCI: {oci_p6}\n### PASS criteria\n"),
-        ("bold_verdict_blk", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n**Verdict:** BLOCK\n### PASS criteria\n"),
-        ("bullet_verdict_blk", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **Verdict:** BLOCK\n## **PASS**\n"),
-        ("prose_pass_only", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n### PASS criteria\n"),
+    # 2. EVERY Cycle-3 P0-07 trailing revocation attack across ALL 3 roles -> ALL REJECT across ALL 3 validators!
+    for role_lbl, rp_target, base_role, base_verdict, cyc in (
+        ("hon", hon_p, "honesty", "APPROVED", None),
+        ("aud", aud_p, "auditor", "APPROVED", None),
+        ("ast", ast_p, "astra_bridge", "PASS", 2),
     ):
-        _reset_valid_reports()
-        ast_p.write_text(body, encoding="utf-8")
-        assert _eval_all_three(tag) == (False, False, False), f"Invalid Astra {tag} falsely accepted!"
+        valid_body = f"# Report\n\n{_fmt_verdict_block(role=base_role, verdict=base_verdict, head=head_p6, oci_tree=oci_p6, cycles_used=cyc)}"
+        for rev_tag, rev_tail in (
+            ("verdict_withdrawn", "\n**Verdict:** WITHDRAWN\n"),
+            ("verdict_hold", "\n**Verdict:** HOLD\n"),
+            ("approval_revoked", "\n**Approval revoked.**\n"),
+            ("bullet_block", "\n- **BLOCK**\n"),
+            ("blockquote_block", "\n> ## **BLOCK**\n"),
+            ("trailing_veto", "\n> **`[VETO/HOLD: R11_SEALED_UNSEAL]` — STRICTLY ACTIVE**\n"),
+            ("superseding_hold_block", f"\n{_fmt_verdict_block(role=base_role, verdict='HOLD', head=head_p6, oci_tree=oci_p6, open_p0=1, cycles_used=cyc)}"),
+        ):
+            _reset_valid_reports()
+            rp_target.write_text(valid_body + rev_tail, encoding="utf-8")
+            assert _eval_all_three(f"{role_lbl}_{rev_tag}") == (False, False, False), f"{role_lbl}/{rev_tag} falsely accepted!"
 
-    # 3. Vetoed Honesty (bold/unquoted veto banner + prose `requires [APPROVED: ...] before unsealing`) -> ALL REJECT!
-    for tag, body in (
-        (
-            "hon_bold_veto_prose",
-            f"# Honesty\n> **`[VETO/HOLD: R11_SEALED_UNSEAL]`** — **STRICTLY ACTIVE**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
-            f"Gate 3 requires [APPROVED: R11_SEALED_UNSEAL] before unsealing.\n",
-        ),
-        (
-            "hon_unquoted_veto_prose",
-            f"# Honesty\n**`[VETO/HOLD: R11_SEALED_UNSEAL]`** — **STRICTLY ACTIVE**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
-            f"Gate 3 requires [APPROVED: R11_SEALED_UNSEAL] before unsealing.\n",
-        ),
-        (
-            "hon_trailing_bold_blk",
-            f"# Honesty\nHEAD: {head_p6}\nOCI: {oci_p6}\n- Pass 1: `[APPROVED: R11_SEALED_UNSEAL]`\n- **Verdict:** BLOCK\n",
-        ),
-    ):
-        _reset_valid_reports()
-        hon_p.write_text(body, encoding="utf-8")
-        assert _eval_all_three(tag) == (False, False, False), f"Vetoed Honesty {tag} falsely accepted!"
+    # 3. Prose-only report (no terminal JSON block), swapped role, non-zero open_p0, wrong commit -> ALL REJECT!
+    _reset_valid_reports()
+    hon_p.write_text(f"# Honesty\n[APPROVED: R11_SEALED_UNSEAL]\nHEAD: {head_p6}\nOCI: {oci_p6}\n", encoding="utf-8")
+    assert _eval_all_three("hon_prose_only") == (False, False, False)
 
-    # 4. Blocked Auditor (`## **BLOCK — M3 Pre-Freeze**` + prose `must obtain [APPROVED: ...]`, OR trailing `## **BLOCK**`) -> ALL REJECT!
-    for tag, body in (
-        (
-            "aud_bold_blk_prose",
-            f"## **BLOCK — M3 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
-            f"To pass, the next pass must obtain [APPROVED: R11_M3_INTERNAL_AUDIT].\n",
-        ),
-        (
-            "aud_trailing_bold_blk",
-            f"# Auditor\nHEAD: {head_p6}\nOCI: {oci_p6}\n- Pass 1: `[APPROVED: R11_M3_INTERNAL_AUDIT]`\n## **BLOCK — Reopened**\n",
-        ),
-    ):
-        _reset_valid_reports()
-        aud_p.write_text(body, encoding="utf-8")
-        assert _eval_all_three(tag) == (False, False, False), f"Blocked Auditor {tag} falsely accepted!"
+    _reset_valid_reports()
+    hon_p.write_text(f"# Honesty\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p6, oci_tree=oci_p6)}", encoding="utf-8")
+    assert _eval_all_three("hon_swapped_role") == (False, False, False)
+
+    _reset_valid_reports()
+    ast_p.write_text(f"# Astra\n{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head_p6, oci_tree=oci_p6, open_p0=1, cycles_used=2)}", encoding="utf-8")
+    assert _eval_all_three("ast_nonzero_p0") == (False, False, False)
+
+    _reset_valid_reports()
+    aud_p.write_text(f"# Auditor\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head='1' * 40, oci_tree=oci_p6)}", encoding="utf-8")
+    assert _eval_all_three("aud_wrong_head") == (False, False, False)

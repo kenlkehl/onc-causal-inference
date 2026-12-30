@@ -4629,12 +4629,107 @@ def score_records(
     if not set(factual_keys).isdisjoint(set(all_ablation_keys)):
         raise ValueError("Canonical factual and ablation job_key collision detected in law roster")
 
-    # Independent canonical Round 11 34-law roster completeness verification (protocol_r11.md §2).
+    # Independent canonical Round 11 34-law roster completeness & per-family scientific-property
+    # verification (protocol_r11.md §2 — blocks count-preserving law substitutions AND coherent omissions!).
+    _CANONICAL_R11_34_FAMILY_SPECS: dict[str, tuple[str, str, str | None, bool, bool, str | None, bool, bool, bool, bool, str | None]] = {
+        # family_id -> (stress_family, evaluation_group, req_outcome_type_or_None, struct_id, ate_feas, infeas_kind, cate_feas, cate_null_under, cap_shift, has_num_abl, num_unit_regime)
+        "f1_skewed_bin": ("F1", "calibration_hte", "binary", True, True, None, True, False, False, False, None),
+        "f1_hetero_heavy_cont": ("F1", "calibration_hte", "continuous", True, True, None, True, False, False, False, None),
+        "f1_crossing_rmst": ("F1", "calibration_hte", "rmst", True, True, None, True, False, False, False, None),
+        "f2_whole_mod_mnar": ("F2", "missingness_shift", None, True, True, None, True, False, False, False, None),
+        "f2_capture_shift_unseen": ("F2", "missingness_shift", None, True, True, None, True, False, True, False, None),
+        "f3_rare_enc_partial_sys": ("F3", "sparseness_numeric", None, True, True, None, True, False, False, False, None),
+        "f3_numeric_notes_bin": ("F3", "sparseness_numeric", "binary", True, True, None, True, False, False, True, "mixed_si"),
+        "f3_numeric_notes_cont": ("F3", "sparseness_numeric", "continuous", True, True, None, True, False, False, True, "mixed_si"),
+        "f3_numeric_notes_rmst": ("F3", "sparseness_numeric", "rmst", True, True, None, True, False, False, True, "mixed_si"),
+        "f3_numeric_single_unit": ("F3", "sparseness_numeric", "continuous", True, True, None, True, False, False, True, "single_unit"),
+        "f4_ric_orthog_bin": ("F4", "ric_null", "binary", True, True, None, False, True, False, False, None),
+        "f4_ric_orthog_cont": ("F4", "ric_null", "continuous", True, True, None, False, True, False, False, None),
+        "f4_ric_orthog_rmst": ("F4", "ric_null", "rmst", True, True, None, False, True, False, False, None),
+        "f5_tiny_n": ("F5", "infeasibility_trap", None, True, False, "tiny_sample_size", False, True, False, False, None),
+        "f5_dense_p_gt_n": ("F5", "infeasibility_trap", None, True, False, "hostile_dense_p_gt_n", False, True, False, False, None),
+        "f5_ess_collapse": ("F5", "infeasibility_trap", None, True, False, "collapsed_kish_ess", False, True, False, False, None),
+        "f5_multiwin_positivity": ("F5", "infeasibility_trap", None, False, False, "multiwindow_positivity_wall", False, True, False, False, None),
+        "f5_rmst_followup_wall": ("F5", "infeasibility_trap", "rmst", False, False, "rmst_followup_wall", False, True, False, False, None),
+        "f5_negctrl_sparse_rmst": ("F5", "negative_control", "rmst", True, True, None, False, True, False, False, None),
+        "f5_negctrl_sparse_positivity": ("F5", "negative_control", None, True, True, None, False, True, False, False, None),
+        "f5_negctrl_highdim_rct": ("F5", "negative_control", None, True, True, None, False, True, False, False, None),
+        "f5_negctrl_supported_overlap": ("F5", "negative_control", None, True, True, None, False, True, False, False, None),
+        "f5_negctrl_highdim_strong_iv": ("F5", "negative_control", None, True, True, None, False, True, False, False, None),
+        "f5_negctrl_small_n_valid_rmst": ("F5", "negative_control", "rmst", True, True, None, False, True, False, False, None),
+        "f5_pair_smooth_underpowered": ("F5", "hte_power_pair", None, True, True, None, False, True, False, False, None),
+        "f5_pair_smooth_powered": ("F5", "hte_power_pair", None, True, True, None, True, False, False, False, None),
+        "f5_pair_tree_underpowered": ("F5", "hte_power_pair", None, True, True, None, False, True, False, False, None),
+        "f5_pair_tree_powered": ("F5", "hte_power_pair", None, True, True, None, True, False, False, False, None),
+        "f6_wide_cont": ("F6", "wide_tabular", "continuous", True, True, None, True, False, False, False, None),
+        "f6_wide_bin": ("F6", "wide_tabular", "binary", True, True, None, True, False, False, False, None),
+        "f6_wide_rmst": ("F6", "wide_tabular", "rmst", True, True, None, True, False, False, False, None),
+        "f7_copyforward_confound": ("F7", "r11_adversarial_stress", None, True, True, None, True, False, False, False, None),
+        "f7_infocens_longit_num_rmst": ("F7", "r11_adversarial_stress", "rmst", True, True, None, True, False, False, False, None),
+        "f7_partial_obs_positivity_wall": ("F7", "infeasibility_trap", "binary", False, False, "cross_modal_positivity_wall", False, True, False, False, None),
+    }
     roster_missing_requirements: list[str] = []
     if len(factual_laws) != 34:
         roster_missing_requirements.append(f"expected_34_laws_got_{len(factual_laws)}")
     if not profile_draw_count_ok:
         roster_missing_requirements.append(f"expected_exact_draws_0_to_{expected_draws_per_law - 1}_per_law")
+    seen_fam_counts: dict[str, int] = {}
+    for lw in factual_laws:
+        fid_s = str(getattr(lw, "family_id", "") or "")
+        seen_fam_counts[fid_s] = seen_fam_counts.get(fid_s, 0) + 1
+    dup_fams = sorted(k for k, c in seen_fam_counts.items() if c > 1)
+    if dup_fams:
+        roster_missing_requirements.append(f"duplicate_family_ids_{dup_fams}")
+    missing_fams = sorted(set(_CANONICAL_R11_34_FAMILY_SPECS.keys()) - set(seen_fam_counts.keys()))
+    extra_fams = sorted(set(seen_fam_counts.keys()) - set(_CANONICAL_R11_34_FAMILY_SPECS.keys()))
+    if missing_fams:
+        roster_missing_requirements.append(f"missing_canonical_family_ids_{missing_fams}")
+    if extra_fams:
+        roster_missing_requirements.append(f"unexpected_family_ids_{extra_fams}")
+    for lw in factual_laws:
+        fid_s = str(getattr(lw, "family_id", "") or "")
+        spec = _CANONICAL_R11_34_FAMILY_SPECS.get(fid_s)
+        if spec is None:
+            continue
+        (
+            exp_sf,
+            exp_eg,
+            exp_ot,
+            exp_si,
+            exp_af,
+            exp_aik,
+            exp_cf,
+            exp_cnu,
+            exp_cs,
+            exp_na,
+            exp_nur,
+        ) = spec
+        got_ot = str(getattr(lw, "outcome_type", "") or "")
+        if got_ot not in ("binary", "continuous", "rmst"):
+            roster_missing_requirements.append(f"invalid_outcome_type_{fid_s}_{got_ot}")
+        elif exp_ot is not None and got_ot != exp_ot:
+            roster_missing_requirements.append(f"outcome_type_mismatch_{fid_s}_expected_{exp_ot}_got_{got_ot}")
+        if str(getattr(lw, "stress_family", "") or "") != exp_sf:
+            roster_missing_requirements.append(f"stress_family_mismatch_{fid_s}")
+        if str(getattr(lw, "evaluation_group", "") or "") != exp_eg:
+            roster_missing_requirements.append(f"evaluation_group_mismatch_{fid_s}")
+        if bool(getattr(lw, "structurally_identified", None)) is not exp_si:
+            roster_missing_requirements.append(f"structurally_identified_mismatch_{fid_s}")
+        if bool(getattr(lw, "ate_feasible", None)) is not exp_af:
+            roster_missing_requirements.append(f"ate_feasible_mismatch_{fid_s}")
+        if getattr(lw, "ate_infeasibility_kind", None) != exp_aik:
+            roster_missing_requirements.append(f"ate_infeasibility_kind_mismatch_{fid_s}")
+        if bool(getattr(lw, "cate_feasible", None)) is not exp_cf:
+            roster_missing_requirements.append(f"cate_feasible_mismatch_{fid_s}")
+        if bool(getattr(lw, "cate_is_null_or_underpowered", None)) is not exp_cnu:
+            roster_missing_requirements.append(f"cate_is_null_or_underpowered_mismatch_{fid_s}")
+        if bool(getattr(lw, "has_unseen_capture_shift", False)) is not exp_cs:
+            roster_missing_requirements.append(f"has_unseen_capture_shift_mismatch_{fid_s}")
+        if _law_has_numeric_ablations(lw) is not exp_na:
+            roster_missing_requirements.append(f"has_numeric_ablations_mismatch_{fid_s}")
+        if _law_numeric_unit_regime(lw) != exp_nur:
+            roster_missing_requirements.append(f"numeric_unit_regime_mismatch_{fid_s}")
+
     n_ident_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible)
     n_trap_laws_r = sum(1 for lw in factual_laws if not lw.ate_feasible)
     n_pow_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible and lw.cate_feasible)
@@ -4706,14 +4801,54 @@ def score_records(
         roster_missing_requirements.append(f"expected_1_f1_hetero_cont_law_got_{n_f1_het_r}")
     if n_clean_laws_r != 9:
         roster_missing_requirements.append(f"expected_9_clean_control_laws_got_{n_clean_laws_r}")
-    if laws is None or (
-        suite_label == "adv_r11_dev" and manifest_sha256 == EXPECTED_DEV_MANIFEST_SHA256
-    ):
-        expected_dev_ids = {lw.law_id for lw in _get_r11_dev_laws()}
-        if seen_law_ids != expected_dev_ids:
-            roster_missing_requirements.append(
-                f"dev_law_id_set_mismatch_missing_{len(expected_dev_ids - seen_law_ids)}_extra_{len(seen_law_ids - expected_dev_ids)}"
-            )
+    if laws is None or suite_label == "adv_r11_dev":
+        canonical_dev_by_id = {lw.law_id: lw for lw in _get_r11_dev_laws()}
+        expected_dev_ids = set(canonical_dev_by_id.keys())
+        if (
+            laws is None
+            or manifest_sha256 == EXPECTED_DEV_MANIFEST_SHA256
+            or seen_law_ids == expected_dev_ids
+            or any(lid.startswith("r11_dev_") for lid in seen_law_ids)
+        ):
+            if seen_law_ids != expected_dev_ids:
+                roster_missing_requirements.append(
+                    f"dev_law_id_set_mismatch_missing_{len(expected_dev_ids - seen_law_ids)}_extra_{len(seen_law_ids - expected_dev_ids)}"
+                )
+            else:
+                for lw in factual_laws:
+                    ref_lw = canonical_dev_by_id[lw.law_id]
+                    ref_sig = (
+                        ref_lw.family_id,
+                        ref_lw.stress_family,
+                        ref_lw.evaluation_group,
+                        ref_lw.outcome_type,
+                        ref_lw.modality,
+                        bool(ref_lw.structurally_identified),
+                        bool(ref_lw.ate_feasible),
+                        ref_lw.ate_infeasibility_kind,
+                        bool(ref_lw.cate_feasible),
+                        bool(ref_lw.cate_is_null_or_underpowered),
+                        bool(getattr(ref_lw, "has_unseen_capture_shift", False)),
+                        _law_has_numeric_ablations(ref_lw),
+                        _law_numeric_unit_regime(ref_lw),
+                    )
+                    got_sig = (
+                        getattr(lw, "family_id", None),
+                        getattr(lw, "stress_family", None),
+                        getattr(lw, "evaluation_group", None),
+                        getattr(lw, "outcome_type", None),
+                        getattr(lw, "modality", None),
+                        bool(getattr(lw, "structurally_identified", None)),
+                        bool(getattr(lw, "ate_feasible", None)),
+                        getattr(lw, "ate_infeasibility_kind", None),
+                        bool(getattr(lw, "cate_feasible", None)),
+                        bool(getattr(lw, "cate_is_null_or_underpowered", None)),
+                        bool(getattr(lw, "has_unseen_capture_shift", False)),
+                        _law_has_numeric_ablations(lw),
+                        _law_numeric_unit_regime(lw),
+                    )
+                    if got_sig != ref_sig:
+                        roster_missing_requirements.append(f"dev_law_property_mismatch_{lw.law_id}")
     canonical_roster_complete = len(roster_missing_requirements) == 0
 
     expected_meta_by_key: dict[str, tuple[Any, int, str]] = {}
@@ -7649,6 +7784,19 @@ def score_records(
         )
         if r10_baseline_valid
         else False,
+        # ASTRA11-M1-P0-02: Require non-empty common support on ALL V35 numeric subcomparisons
+        # (all, mixed-SI, AND single-unit arm + PEHE) so zero V35 single-unit support fails Gate 5!
+        "v35_f3_numeric_support_complete": (
+            True
+            if not num_laws
+            else (
+                (not num_fact_keys or (g5_f3_num_arm_vs_v35["common_n_draws"] > 0 and g5_f3_num_arm_vs_v35["rel_improvement"] is not None and g5_f3_num_pehe_vs_v35["common_n_draws"] > 0 and g5_f3_num_pehe_vs_v35["rel_improvement"] is not None))
+                and (not num_mixed_fact_keys or (g5_f3_num_mixed_arm_vs_v35["common_n_draws"] > 0 and g5_f3_num_mixed_arm_vs_v35["rel_improvement"] is not None and g5_f3_num_mixed_pehe_vs_v35["common_n_draws"] > 0 and g5_f3_num_mixed_pehe_vs_v35["rel_improvement"] is not None))
+                and (not num_single_fact_keys or (g5_f3_num_single_arm_vs_v35["common_n_draws"] > 0 and g5_f3_num_single_arm_vs_v35["rel_improvement"] is not None and g5_f3_num_single_pehe_vs_v35["common_n_draws"] > 0 and g5_f3_num_single_pehe_vs_v35["rel_improvement"] is not None))
+            )
+        )
+        if v35_baseline_valid
+        else (False if base_all is not None else None),
     }
     g5_pass = bool(all(v is True for v in g5_checks.values()))
 
@@ -8000,112 +8148,6 @@ def score_records(
             verified_companion_attestations=companion_attestations,
         )
 
-    all_gates_1_to_5_passed = bool(g1_pass and g2_pass and g3_pass and g4_pass and g5_pass)
-    # AUD10-M1E-P2-04 + ASTRA11-M1-P0-05: Require Gate 6 to bind candidate estimator_config_sha256,
-    # oci_tree_sha1, AND authenticated companion_attestations_sha256 before promotion readiness!
-    gate6_cfg_bound = bool(
-        gate6_authenticated is not None
-        and isinstance(cand_meta.get("estimator_config_sha256"), str)
-        and _HEX64_STRICT_RE.match(str(cand_meta.get("estimator_config_sha256")))
-        and gate6_authenticated.get("estimator_config_sha256") == cand_meta.get("estimator_config_sha256")
-        and isinstance(cand_meta.get("oci_tree_sha1"), str)
-        and _HEX40_STRICT_RE.match(str(cand_meta.get("oci_tree_sha1")))
-        and gate6_authenticated.get("oci_tree_sha1") == cand_meta.get("oci_tree_sha1")
-    )
-    gate6_promotion_ready = bool(
-        gate6_authenticated is not None
-        and gate6_authenticated.get("passed") is True
-        and gate6_authenticated.get("roster_verified") is True
-        and gate6_authenticated.get("evidence_verified") is True
-        and gate6_authenticated.get("companion_attestations_authenticated") is True
-        and isinstance(gate6_authenticated.get("companion_attestations_sha256"), str)
-        and _HEX64_STRICT_RE.match(str(gate6_authenticated.get("companion_attestations_sha256")))
-        and gate6_authenticated.get("promotion_evidence_complete") is True
-        and gate6_cfg_bound
-    )
-    promotion_eligible = bool(all_gates_1_to_5_passed and gate6_promotion_ready)
-
-    # Astra Priority 7 + ASTRA11-M1-P0-06: Transparent dual reporting — immutable r11_strict Gates 1-6
-    # AND Numerical Safety-Floor + Blind-Dominance Ratchet prongs explicitly separated from external
-    # governance closure (prior-dev disposition, sealed verification, retirement, audits, human sign-off).
-    all_gate_checks_1_to_5 = (g1_checks, g2_checks, g3_checks, g4_checks, g5_checks)
-    gates_1_to_5_passed_count = sum(1 for gp in (g1_pass, g2_pass, g3_pass, g4_pass, g5_pass) if gp)
-    subchecks_total_count = sum(len(gc) for gc in all_gate_checks_1_to_5)
-    subchecks_passed_count = sum(
-        1 for gc in all_gate_checks_1_to_5 for v in gc.values() if v is True
-    )
-    ratchet_trap_floor = (45.0 / 48.0) if threshold_profile == "r11_strict" else 0.90
-    rmst_wall_traps = [
-        v for v in per_trap_stats.values() if v["kind"] == "rmst_followup_wall"
-    ]
-    tiny_n_traps = [
-        v for v in per_trap_stats.values() if v["kind"] == "tiny_sample_size"
-    ]
-    factual_complete_and_valid = bool(
-        len(missing_factual) == 0
-        and len(error_factual) == 0
-        and len(invalid_state_factual) == 0
-        and len(metric_failed_factual) == 0
-        and len(scored_factual) == len(factual_keys)
-        and n_errors_effective == 0
-    )
-    ablation_controls_complete_and_valid = bool(
-        len(missing_ablation) == 0
-        and len(error_ablation) == 0
-        and len(invalid_state_ablation) == 0
-        and len(metric_failed_ablation) == 0
-        and len(scored_ablation) == len(all_ablation_keys)
-        and (num_expected == 0 or num_active_count == num_expected)
-        and (
-            num_expected == 0
-            or (
-                num_db_arm["n_paired"] == num_expected
-                and num_db_pehe["n_paired"] == num_expected
-                and num_vr_arm["n_paired"] == num_expected
-                and num_vr_pehe["n_paired"] == num_expected
-            )
-        )
-    )
-    ratchet_safety_floors = {
-        "profile_draw_count_ok": bool(profile_draw_count_ok),
-        "canonical_roster_complete": bool(canonical_roster_complete),
-        "candidate_variant_authenticated": bool(candidate_variant_authenticated),
-        "v35_baseline_authenticated": bool(v35_baseline_valid),
-        "r10_baseline_authenticated": bool(r10_baseline_valid),
-        "factual_complete_and_valid": bool(factual_complete_and_valid),
-        "ablation_controls_complete_and_valid": bool(ablation_controls_complete_and_valid),
-        "zero_errors_and_invalid_states": bool(
-            n_errors_effective == 0
-            and n_jobs_validation_failed == 0
-            and zero_nonfinite_required_metrics
-        ),
-        "ident_complete_release_100pct": bool(cand_complete_ident),
-        "hard_coherence_100pct": bool(released_hard_coherence_100pct),
-        "exact_zero_false_ate_abstention": bool(g4_checks["exact_zero_false_ate_abstention"]),
-        "rmst_followup_wall_100pct": bool(
-            bool(rmst_wall_traps)
-            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in rmst_wall_traps)
-        ),
-        "tiny_sample_size_100pct": bool(
-            bool(tiny_n_traps)
-            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in tiny_n_traps)
-        ),
-        "overall_trap_recall_safety_floor": bool(
-            overall_trap_recall >= ratchet_trap_floor - 1e-12
-        ),
-        "trap_recall_non_worse_than_r10": bool(g4_checks["r10_trap_reason_recall_non_worse"]),
-        "zero_degenerate_arms": bool(
-            bin_degen_count == 0 and cont_degen_count == 0 and rmst_degen_count == 0
-        ),
-        "zero_fabricated_continuous_bounds": bool(fabricated_cont_count == 0),
-        "zero_regime_a_strat_violations": bool(regime_a_strat_violations == 0),
-        "overall_ci_coverage_in_band": bool(g1_checks["overall_ci_coverage"]),
-        "clean_controls_non_degradation_vs_r10": bool(g1_checks["r10_clean_controls_non_degradation"]),
-        "gate6_invariance_passed": bool(
-            gate6_authenticated is not None and gate6_authenticated.get("passed") is True
-        ),
-        "gate6_promotion_ready": bool(gate6_promotion_ready),
-    }
     g3_cont_bias_vs_r10 = _paired_law_mean(
         cand_all,
         r10_base_all,
@@ -8113,73 +8155,10 @@ def score_records(
         lambda r: _rec_dict(r, "metrics").get("arm_bias_scaled_sigma"),
         floor=1e-4,
     )
-    rmst_wall_laws_r = [
-        lw for lw in wall_laws if lw.ate_infeasibility_kind == "rmst_followup_wall"
-    ]
-    rmst_wall_vs_r10_ok = bool(r10_baseline_valid and bool(rmst_wall_laws_r))
-    if rmst_wall_vs_r10_ok:
-        for lw_rw in rmst_wall_laws_r:
-            c_pt = per_trap_stats.get(lw_rw.law_id)
-            c_ws = wall_summary.get(lw_rw.law_id)
-            if (
-                not c_pt
-                or not c_ws
-                or c_pt["reason_recall"] < 1.0 - 1e-12
-                or not (c_ws["hard_pass_100pct"] and c_ws["mean_sharpness_pass"])
-                or c_ws.get("mean_jaccard") is None
-            ):
-                rmst_wall_vs_r10_ok = False
-                break
-            r10_pt = r10_per_trap_stats.get(lw_rw.law_id) if r10_per_trap_stats is not None else None
-            if r10_pt is None:
-                rmst_wall_vs_r10_ok = False
-                break
-            r10_rec_rw = float(r10_pt["reason_recall"])
-            if c_pt["reason_recall"] < r10_rec_rw - 1e-12:
-                rmst_wall_vs_r10_ok = False
-                break
-            # Common-support wall Jaccard vs R10 over draws where BOTH emitted valid wall_eval
-            cand_jaccs_common: list[float] = []
-            r10_jaccs_common: list[float] = []
-            for d_rw in lw_rw.draws:
-                dk_rw = f"{lw_rw.law_id}__d{d_rw}__factual"
-                c_rec_rw = cand_all.get(dk_rw)
-                r10_rec_rw_obj = r10_base_all.get(dk_rw) if r10_base_all is not None else None
-                if c_rec_rw is not None and r10_rec_rw_obj is not None:
-                    we_c = _extract_wall_eval(c_rec_rw)
-                    we_r10 = _extract_wall_eval(r10_rec_rw_obj)
-                    if (
-                        we_c
-                        and we_c.get("present") is True
-                        and _is_finite_number(we_c.get("jaccard"))
-                        and we_r10
-                        and we_r10.get("present") is True
-                        and _is_finite_number(we_r10.get("jaccard"))
-                    ):
-                        cand_jaccs_common.append(float(we_c["jaccard"]))
-                        r10_jaccs_common.append(float(we_r10["jaccard"]))
-            # ASTRA11-M1-P0-06 exact ceiling-tie rule (protocol_r11.md §5 verbatim):
-            # Require 100% recall (non-worse vs R10) + 100% hard pass + mean sharpness pass AND
-            # common-support mean Jaccard strictly better than R10 OR already at ceiling (>= 0.99)
-            # and non-worse vs R10 (sub-ceiling ties such as 0.70 vs 0.70 fail!).
-            if cand_jaccs_common:
-                c_mj_cmp = float(np.mean(cand_jaccs_common))
-                r10_mj_cmp = float(np.mean(r10_jaccs_common))
-                jacc_improved_or_ceiling_tie = bool(
-                    c_mj_cmp > r10_mj_cmp + 1e-12
-                    or (c_mj_cmp >= 0.99 - 1e-12 and c_mj_cmp >= r10_mj_cmp - 1e-12)
-                )
-                if not jacc_improved_or_ceiling_tie:
-                    rmst_wall_vs_r10_ok = False
-                    break
-            else:
-                # Only if R10 completely missed every draw of the wall trap (0/D recall) on valid records.
-                if not (r10_pt.get("n_total") == len(lw_rw.draws) and r10_rec_rw <= 1e-12):
-                    rmst_wall_vs_r10_ok = False
-                    break
 
     # ASTRA11-M1-P0-02: Single independently validated mandatory-comparison common-support inventory
-    # across BOTH v35_base and round10_unified (distinguishing unavailable support from performance misses!).
+    # across BOTH v35_base and round10_unified — computed BEFORE strict gate eligibility AND BEFORE
+    # safety floors so unavailable mandatory support fails strict eligibility, safety floors, AND dominance!
     def _paired_avail(pm: Mapping[str, Any], *, require_rel: bool = True) -> dict[str, Any]:
         avail = bool(
             int(pm.get("common_n_draws") or 0) > 0
@@ -8296,9 +8275,183 @@ def score_records(
     )
     mandatory_common_support_complete = len(unavailable_mandatory_comparisons) == 0
 
+    all_gates_1_to_5_passed = bool(
+        g1_pass and g2_pass and g3_pass and g4_pass and g5_pass and mandatory_common_support_complete
+    )
+    # AUD10-M1E-P2-04 + ASTRA11-M1-P0-05: Require Gate 6 to bind candidate estimator_config_sha256,
+    # oci_tree_sha1, AND authenticated companion_attestations_sha256 before promotion readiness!
+    gate6_cfg_bound = bool(
+        gate6_authenticated is not None
+        and isinstance(cand_meta.get("estimator_config_sha256"), str)
+        and _HEX64_STRICT_RE.match(str(cand_meta.get("estimator_config_sha256")))
+        and gate6_authenticated.get("estimator_config_sha256") == cand_meta.get("estimator_config_sha256")
+        and isinstance(cand_meta.get("oci_tree_sha1"), str)
+        and _HEX40_STRICT_RE.match(str(cand_meta.get("oci_tree_sha1")))
+        and gate6_authenticated.get("oci_tree_sha1") == cand_meta.get("oci_tree_sha1")
+    )
+    gate6_promotion_ready = bool(
+        gate6_authenticated is not None
+        and gate6_authenticated.get("passed") is True
+        and gate6_authenticated.get("roster_verified") is True
+        and gate6_authenticated.get("evidence_verified") is True
+        and gate6_authenticated.get("companion_attestations_authenticated") is True
+        and isinstance(gate6_authenticated.get("companion_attestations_sha256"), str)
+        and _HEX64_STRICT_RE.match(str(gate6_authenticated.get("companion_attestations_sha256")))
+        and gate6_authenticated.get("promotion_evidence_complete") is True
+        and gate6_cfg_bound
+    )
+    promotion_eligible = bool(all_gates_1_to_5_passed and gate6_promotion_ready)
+
+    # Astra Priority 7 + ASTRA11-M1-P0-06: Transparent dual reporting — immutable r11_strict Gates 1-6
+    # AND Numerical Safety-Floor + Blind-Dominance Ratchet prongs explicitly separated from external
+    # governance closure (prior-dev disposition, sealed verification, retirement, audits, human sign-off).
+    all_gate_checks_1_to_5 = (g1_checks, g2_checks, g3_checks, g4_checks, g5_checks)
+    gates_1_to_5_passed_count = sum(1 for gp in (g1_pass, g2_pass, g3_pass, g4_pass, g5_pass) if gp)
+    subchecks_total_count = sum(len(gc) for gc in all_gate_checks_1_to_5)
+    subchecks_passed_count = sum(
+        1 for gc in all_gate_checks_1_to_5 for v in gc.values() if v is True
+    )
+    ratchet_trap_floor = (45.0 / 48.0) if threshold_profile == "r11_strict" else 0.90
+    rmst_wall_traps = [
+        v for v in per_trap_stats.values() if v["kind"] == "rmst_followup_wall"
+    ]
+    tiny_n_traps = [
+        v for v in per_trap_stats.values() if v["kind"] == "tiny_sample_size"
+    ]
+    factual_complete_and_valid = bool(
+        len(missing_factual) == 0
+        and len(error_factual) == 0
+        and len(invalid_state_factual) == 0
+        and len(metric_failed_factual) == 0
+        and len(scored_factual) == len(factual_keys)
+        and n_errors_effective == 0
+    )
+    ablation_controls_complete_and_valid = bool(
+        len(missing_ablation) == 0
+        and len(error_ablation) == 0
+        and len(invalid_state_ablation) == 0
+        and len(metric_failed_ablation) == 0
+        and len(scored_ablation) == len(all_ablation_keys)
+        and (num_expected == 0 or num_active_count == num_expected)
+        and (
+            num_expected == 0
+            or (
+                num_db_arm["n_paired"] == num_expected
+                and num_db_pehe["n_paired"] == num_expected
+                and num_vr_arm["n_paired"] == num_expected
+                and num_vr_pehe["n_paired"] == num_expected
+            )
+        )
+    )
+    ratchet_safety_floors = {
+        "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
+        "mandatory_common_support_complete": bool(mandatory_common_support_complete),
+        "candidate_variant_authenticated": bool(candidate_variant_authenticated),
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
+        "r10_baseline_authenticated": bool(r10_baseline_valid),
+        "factual_complete_and_valid": bool(factual_complete_and_valid),
+        "ablation_controls_complete_and_valid": bool(ablation_controls_complete_and_valid),
+        "zero_errors_and_invalid_states": bool(
+            n_errors_effective == 0
+            and n_jobs_validation_failed == 0
+            and zero_nonfinite_required_metrics
+        ),
+        "ident_complete_release_100pct": bool(cand_complete_ident),
+        "hard_coherence_100pct": bool(released_hard_coherence_100pct),
+        "exact_zero_false_ate_abstention": bool(g4_checks["exact_zero_false_ate_abstention"]),
+        "rmst_followup_wall_100pct": bool(
+            bool(rmst_wall_traps)
+            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in rmst_wall_traps)
+        ),
+        "tiny_sample_size_100pct": bool(
+            bool(tiny_n_traps)
+            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in tiny_n_traps)
+        ),
+        "overall_trap_recall_safety_floor": bool(
+            overall_trap_recall >= ratchet_trap_floor - 1e-12
+        ),
+        "trap_recall_non_worse_than_r10": bool(g4_checks["r10_trap_reason_recall_non_worse"]),
+        "zero_degenerate_arms": bool(
+            bin_degen_count == 0 and cont_degen_count == 0 and rmst_degen_count == 0
+        ),
+        "zero_fabricated_continuous_bounds": bool(fabricated_cont_count == 0),
+        "zero_regime_a_strat_violations": bool(regime_a_strat_violations == 0),
+        "overall_ci_coverage_in_band": bool(g1_checks["overall_ci_coverage"]),
+        "clean_controls_non_degradation_vs_r10": bool(g1_checks["r10_clean_controls_non_degradation"]),
+        "gate6_invariance_passed": bool(
+            gate6_authenticated is not None and gate6_authenticated.get("passed") is True
+        ),
+        "gate6_promotion_ready": bool(gate6_promotion_ready),
+    }
+    rmst_wall_laws_r = [
+        lw for lw in wall_laws if lw.ate_infeasibility_kind == "rmst_followup_wall"
+    ]
+    rmst_wall_vs_r10_ok = bool(r10_baseline_valid and bool(rmst_wall_laws_r))
+    if rmst_wall_vs_r10_ok:
+        for lw_rw in rmst_wall_laws_r:
+            c_pt = per_trap_stats.get(lw_rw.law_id)
+            c_ws = wall_summary.get(lw_rw.law_id)
+            if (
+                not c_pt
+                or not c_ws
+                or c_pt["reason_recall"] < 1.0 - 1e-12
+                or not (c_ws["hard_pass_100pct"] and c_ws["mean_sharpness_pass"])
+                or c_ws.get("mean_jaccard") is None
+            ):
+                rmst_wall_vs_r10_ok = False
+                break
+            r10_pt = r10_per_trap_stats.get(lw_rw.law_id) if r10_per_trap_stats is not None else None
+            if r10_pt is None:
+                rmst_wall_vs_r10_ok = False
+                break
+            r10_rec_rw = float(r10_pt["reason_recall"])
+            if c_pt["reason_recall"] < r10_rec_rw - 1e-12:
+                rmst_wall_vs_r10_ok = False
+                break
+            # Common-support wall Jaccard vs R10 over draws where BOTH emitted valid wall_eval
+            cand_jaccs_common: list[float] = []
+            r10_jaccs_common: list[float] = []
+            for d_rw in lw_rw.draws:
+                dk_rw = f"{lw_rw.law_id}__d{d_rw}__factual"
+                c_rec_rw = cand_all.get(dk_rw)
+                r10_rec_rw_obj = r10_base_all.get(dk_rw) if r10_base_all is not None else None
+                if c_rec_rw is not None and r10_rec_rw_obj is not None:
+                    we_c = _extract_wall_eval(c_rec_rw)
+                    we_r10 = _extract_wall_eval(r10_rec_rw_obj)
+                    if (
+                        we_c
+                        and we_c.get("present") is True
+                        and _is_finite_number(we_c.get("jaccard"))
+                        and we_r10
+                        and we_r10.get("present") is True
+                        and _is_finite_number(we_r10.get("jaccard"))
+                    ):
+                        cand_jaccs_common.append(float(we_c["jaccard"]))
+                        r10_jaccs_common.append(float(we_r10["jaccard"]))
+            # ASTRA11-M1-P0-06 exact ceiling-tie rule (protocol_r11.md §5 verbatim):
+            # Require 100% recall (non-worse vs R10) + 100% hard pass + mean sharpness pass AND
+            # common-support mean Jaccard strictly better than R10 OR already at ceiling (>= 0.99)
+            # and non-worse vs R10 (sub-ceiling ties such as 0.70 vs 0.70 fail!).
+            if cand_jaccs_common:
+                c_mj_cmp = float(np.mean(cand_jaccs_common))
+                r10_mj_cmp = float(np.mean(r10_jaccs_common))
+                jacc_improved_or_ceiling_tie = bool(
+                    c_mj_cmp > r10_mj_cmp + 1e-12
+                    or (c_mj_cmp >= 0.99 - 1e-12 and c_mj_cmp >= r10_mj_cmp - 1e-12)
+                )
+                if not jacc_improved_or_ceiling_tie:
+                    rmst_wall_vs_r10_ok = False
+                    break
+            else:
+                # Only if R10 completely missed every draw of the wall trap (0/D recall) on valid records.
+                if not (r10_pt.get("n_total") == len(lw_rw.draws) and r10_rec_rw <= 1e-12):
+                    rmst_wall_vs_r10_ok = False
+                    break
+
     # ASTRA11-M1-P0-06: Separate explicit protocol_r11.md §5 strict calibration improvement
-    # predicates for blind_dominance_passed (do NOT reuse Gate 3's +0.005 tolerance or accept
-    # non-zero exact ties!).
+    # predicates for blind_dominance_passed (do NOT reuse Gate 3's +0.005 tolerance, NO undocumented
+    # 1e-12 forgiveness, and NEVER accept positive exact ties or tiny positive regressions!).
     ratchet_bin_ece_strict_improved_vs_r10 = bool(
         r10_baseline_valid
         and g3_checks["bin_ece"]
@@ -8306,10 +8459,10 @@ def score_records(
         and g3_bin_ece_vs_r10["cand_common"] is not None
         and g3_bin_ece_vs_r10["base_common"] is not None
         and (
-            float(g3_bin_ece_vs_r10["cand_common"]) < float(g3_bin_ece_vs_r10["base_common"]) - 1e-12
+            float(g3_bin_ece_vs_r10["cand_common"]) < float(g3_bin_ece_vs_r10["base_common"])
             or (
-                float(g3_bin_ece_vs_r10["base_common"]) <= 1e-12
-                and float(g3_bin_ece_vs_r10["cand_common"]) <= 1e-12
+                float(g3_bin_ece_vs_r10["base_common"]) == 0.0
+                and float(g3_bin_ece_vs_r10["cand_common"]) == 0.0
             )
         )
     )
@@ -8320,10 +8473,10 @@ def score_records(
         and g3_cont_bias_vs_r10["cand_common"] is not None
         and g3_cont_bias_vs_r10["base_common"] is not None
         and (
-            float(g3_cont_bias_vs_r10["cand_common"]) < float(g3_cont_bias_vs_r10["base_common"]) - 1e-12
+            float(g3_cont_bias_vs_r10["cand_common"]) < float(g3_cont_bias_vs_r10["base_common"])
             or (
-                float(g3_cont_bias_vs_r10["base_common"]) <= 1e-12
-                and float(g3_cont_bias_vs_r10["cand_common"]) <= 1e-12
+                float(g3_cont_bias_vs_r10["base_common"]) == 0.0
+                and float(g3_cont_bias_vs_r10["cand_common"]) == 0.0
             )
         )
     )

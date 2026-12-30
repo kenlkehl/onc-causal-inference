@@ -1196,124 +1196,134 @@ def _validate_unanimous_verdicts(
                             elif require_canonical_report_evidence and round_num is not None:
                                 rtext = rp_full.read_text(encoding="utf-8", errors="replace")
                                 rn = int(round_num)
-                                head_short = str(expected_head or "")[:8]
-                                frozen_short = str(expected_frozen_commit or "")[:8]
-                                oci_short = str(expected_oci_tree or "")[:8]
-                                if head_short or frozen_short:
-                                    if not (
-                                        (head_short and head_short in rtext)
-                                        or (frozen_short and frozen_short in rtext)
-                                    ):
+                                if rn >= 11:
+                                    # ASTRA11-M1-P0-07 (Cycle 4): Unambiguous machine-readable terminal EOF
+                                    # RFC-8259 JSON verdict block (`oci_audit_verdict_v1`) with ZERO non-whitespace
+                                    # trailing characters permitted after the closing fence!
+                                    r_stripped = rtext.rstrip(" \t\r\n")
+                                    raw_lines = r_stripped.splitlines()
+                                    if not raw_lines or raw_lines[-1].strip() != "```":
                                         errs.append(
-                                            f"{field_label}.{role}.report_path={rp_raw!r} does not reference "
-                                            f"authorized execution_head/frozen_estimator_commit"
+                                            f"{field_label}.{role} report {rp_raw!r} must terminate with a fenced "
+                                            "```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
                                         )
-                                if oci_short and oci_short not in rtext:
-                                    errs.append(
-                                        f"{field_label}.{role}.report_path={rp_raw!r} does not reference "
-                                        f"authorized oci_tree_sha1 ({oci_short})"
-                                    )
-                                md_strip_re = re.compile(r"[*`]+|(?<!\w)_+|_+(?!\w)")
-                                rlines_md = [md_strip_re.sub("", ln_s).strip() for ln_s in rtext.splitlines()]
-                                neg_line_re = re.compile(
-                                    r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
-                                    r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
-                                    r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|REQUIRES?|MUST\s+OBTAIN|"
-                                    r"BEFORE\s+UNSEALING|REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
-                                    r"(?:^|[|:—–-]\s*)(?:HOLD|BLOCK|VETO|REJECT)\b|"
-                                    r"\bHOLD\s*\()"
-                                )
-                                caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
-                                lifts_hold_re = re.compile(
-                                    r"(?i)\blifts?\s+(?:its\s+)?(?:standing\s+)?(?:pre-freeze\s+)?hold\b"
-                                )
-                                trailing_revoke_re = re.compile(
-                                    rf"(?im)(?:\[VETO/HOLD:\s*R{rn}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
-                                    r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
-                                    r"^#+\s*BLOCK\b|^(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b|"
-                                    r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
-                                )
-
-                                def _line_negated(ln_m: str) -> bool:
-                                    ln_n = lifts_hold_re.sub("lifts", ln_m)
-                                    return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
-
-                                if role == "honesty":
-                                    veto_banner_re = re.compile(
-                                        rf"(?i)^(?:>\s*)?(?:-\s*)?\[VETO/HOLD:\s*R{rn}_SEALED_UNSEAL\]\s*"
-                                        r"(?:\([^)\n]*\)\s*)?(?:[-—:]\s*)?(?:REMAINS\s+)?"
-                                        r"(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b"
-                                    )
-                                    g3_hold_row_re = re.compile(
-                                        r"(?i)^\|\s*Gate\s*3\b.*\|\s*(?:HOLD|VETO|BLOCK|PENDING)\b"
-                                    )
-                                    has_standing_veto = any(bool(veto_banner_re.match(ln_m)) for ln_m in rlines_md)
-                                    has_g3_hold_row = any(bool(g3_hold_row_re.match(ln_m)) for ln_m in rlines_md)
-                                    hon_tok = f"[APPROVED: R{rn}_SEALED_UNSEAL]"
-                                    hon_ok_idxs = [
-                                        i
-                                        for i, ln_m in enumerate(rlines_md)
-                                        if not ln_m.startswith("|")
-                                        and hon_tok in ln_m
-                                        and not _line_negated(ln_m)
-                                    ]
-                                    hon_tail_revoked = (
-                                        bool(trailing_revoke_re.search("\n".join(rlines_md[hon_ok_idxs[-1] + 1 :])))
-                                        if hon_ok_idxs
-                                        else True
-                                    )
-                                    if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
-                                        errs.append(
-                                            f"{field_label}.honesty report {rp_raw!r} lacks active un-revoked "
-                                            f"'{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN"
-                                        )
-                                elif role == "auditor":
-                                    aud_toks = (
-                                        f"[APPROVED: R{rn}_M3_INTERNAL_AUDIT]",
-                                        "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
-                                        f"[APPROVED: R{rn}_SEALED_UNSEAL]",
-                                    )
-                                    has_top_block = any(
-                                        bool(re.match(r"(?i)^#+\s*BLOCK\b", ln_m)) for ln_m in rlines_md
-                                    )
-                                    aud_ok_idxs = [
-                                        i
-                                        for i, ln_m in enumerate(rlines_md)
-                                        if not ln_m.startswith("|")
-                                        and any(tok in ln_m for tok in aud_toks)
-                                        and not _line_negated(ln_m)
-                                    ]
-                                    aud_tail_revoked = (
-                                        bool(trailing_revoke_re.search("\n".join(rlines_md[aud_ok_idxs[-1] + 1 :])))
-                                        if aud_ok_idxs
-                                        else True
-                                    )
-                                    if has_top_block or not aud_ok_idxs or aud_tail_revoked:
-                                        errs.append(
-                                            f"{field_label}.auditor report {rp_raw!r} lacks unambiguous "
-                                            f"active M3 pre-freeze APPROVED verdict or contains active BLOCK/HOLD/WITHDRAWN"
-                                        )
-                                elif role == "astra_bridge":
-                                    pass_line_re = re.compile(
-                                        r"(?i)^(?:#+\s*(?:PASS|APPROVED)(?:\s*$|\s*[-—:|(])|"
-                                        r"(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*(?:PASS|APPROVED)\b)"
-                                    )
-                                    blk_line_re = re.compile(
-                                        r"(?i)(?:^(?:#+\s*BLOCK\b|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b)|"
-                                        r"\bwithhold\s+\[APPROVED:)"
-                                    )
-                                    has_pass = any(
-                                        (not ln_m.startswith("|"))
-                                        and bool(pass_line_re.match(ln_m))
-                                        and not _line_negated(ln_m)
-                                        for ln_m in rlines_md
-                                    )
-                                    has_block = any(bool(blk_line_re.search(ln_m)) for ln_m in rlines_md)
-                                    if not has_pass or has_block:
-                                        errs.append(
-                                            f"{field_label}.astra_bridge report {rp_raw!r} lacks explicit "
-                                            f"PASS/APPROVED verdict or contains BLOCK"
-                                        )
+                                    else:
+                                        open_idx: int | None = None
+                                        for idx_l in range(len(raw_lines) - 2, -1, -1):
+                                            ls = raw_lines[idx_l].strip()
+                                            if ls == "```json":
+                                                open_idx = idx_l
+                                                break
+                                            if ls.startswith("```"):
+                                                break
+                                        if open_idx is None:
+                                            errs.append(
+                                                f"{field_label}.{role} report {rp_raw!r} missing terminal fenced "
+                                                "```json oci_audit_verdict_v1 block"
+                                            )
+                                        else:
+                                            raw_vjson = "\n".join(raw_lines[open_idx + 1 : -1])
+                                            try:
+                                                vblk = _strict_rfc8259_loads(
+                                                    raw_vjson, label=f"{field_label}.{role} verdict block"
+                                                )
+                                            except Exception as exc_vb:
+                                                errs.append(
+                                                    f"{field_label}.{role} report {rp_raw!r} terminal JSON verdict block invalid: {exc_vb}"
+                                                )
+                                                vblk = None
+                                            if vblk is not None:
+                                                req_vkeys = {
+                                                    "schema_version",
+                                                    "round",
+                                                    "milestone",
+                                                    "role",
+                                                    "verdict",
+                                                    "open_p0",
+                                                    "open_p1",
+                                                    "execution_head",
+                                                    "frozen_estimator_commit",
+                                                    "oci_tree_sha1",
+                                                }
+                                                if role == "astra_bridge":
+                                                    req_vkeys.add("cycles_used")
+                                                allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+                                                if not isinstance(vblk, dict):
+                                                    errs.append(
+                                                        f"{field_label}.{role} report {rp_raw!r} terminal JSON verdict block must be an object"
+                                                    )
+                                                else:
+                                                    miss_vk = sorted(req_vkeys - set(vblk.keys()))
+                                                    extra_vk = sorted(set(vblk.keys()) - allowed_vkeys)
+                                                    if miss_vk or extra_vk:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block keys invalid "
+                                                            f"(missing={miss_vk}, extra={extra_vk})"
+                                                        )
+                                                    if vblk.get("schema_version") != "oci_audit_verdict_v1":
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block schema_version="
+                                                            f"{vblk.get('schema_version')!r} != 'oci_audit_verdict_v1'"
+                                                        )
+                                                    if type(vblk.get("round")) is not int or vblk.get("round") != rn:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block round="
+                                                            f"{vblk.get('round')!r} != {rn}"
+                                                        )
+                                                    if vblk.get("milestone") not in ("M3_PREFREEZE", "M4_SEALED_EVAL"):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block milestone="
+                                                            f"{vblk.get('milestone')!r} invalid"
+                                                        )
+                                                    if vblk.get("role") != role:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block role="
+                                                            f"{vblk.get('role')!r} != {role!r}"
+                                                        )
+                                                    if (
+                                                        vblk.get("verdict") not in ok_statuses
+                                                        or vblk.get("verdict") != v.get("status")
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block verdict="
+                                                            f"{vblk.get('verdict')!r} does not match expected {v.get('status')!r}"
+                                                        )
+                                                    if (
+                                                        type(vblk.get("open_p0")) is not int
+                                                        or vblk.get("open_p0") != 0
+                                                        or type(vblk.get("open_p1")) is not int
+                                                        or vblk.get("open_p1") != 0
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block open_p0/open_p1 must be strict 0"
+                                                        )
+                                                    if expected_head and vblk.get("execution_head") != expected_head:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block execution_head mismatch"
+                                                        )
+                                                    if (
+                                                        expected_frozen_commit
+                                                        and vblk.get("frozen_estimator_commit") != expected_frozen_commit
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block frozen_estimator_commit mismatch"
+                                                        )
+                                                    if expected_oci_tree and vblk.get("oci_tree_sha1") != expected_oci_tree:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block oci_tree_sha1 mismatch"
+                                                        )
+                                                    if role == "astra_bridge":
+                                                        bcu = vblk.get("cycles_used")
+                                                        if type(bcu) is not int or bcu not in (1, 2) or bcu != v.get("cycles_used"):
+                                                            errs.append(
+                                                                f"{field_label}.{role} report {rp_raw!r} verdict block cycles_used={bcu!r} mismatch"
+                                                            )
+                                                    if "verdict_utc" in vblk:
+                                                        vu = vblk.get("verdict_utc")
+                                                        if not isinstance(vu, str) or not _UTC_RFC3339_RE.match(vu):
+                                                            errs.append(
+                                                                f"{field_label}.{role} report {rp_raw!r} verdict block invalid verdict_utc={vu!r}"
+                                                            )
     return errs
 
 

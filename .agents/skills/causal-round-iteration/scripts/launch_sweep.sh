@@ -358,77 +358,66 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
     if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
         sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
     rtext = rp_full.read_text(encoding="utf-8", errors="replace")
-    h8 = rec["execution_head"][:8]
-    f8 = rec["frozen_estimator_commit"][:8]
-    o8 = rec["oci_tree_sha1"][:8]
-    if h8 not in rtext and f8 not in rtext:
-        sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized execution_head/frozen_estimator_commit")
-    if o8 not in rtext:
-        sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized oci_tree_sha1 ({o8})")
-    md_strip_re = re.compile(r"[*`]+|(?<!\w)_+|_+(?!\w)")
-    rlines_md = [md_strip_re.sub("", ln_s).strip() for ln_s in rtext.splitlines()]
-    neg_line_re = re.compile(
-        r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
-        r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
-        r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|REQUIRES?|MUST\s+OBTAIN|"
-        r"BEFORE\s+UNSEALING|REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
-        r"(?:^|[|:—–-]\s*)(?:HOLD|BLOCK|VETO|REJECT)\b|"
-        r"\bHOLD\s*\()"
-    )
-    caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
-    lifts_hold_re = re.compile(r"(?i)\blifts?\s+(?:its\s+)?(?:standing\s+)?(?:pre-freeze\s+)?hold\b")
-    trailing_revoke_re = re.compile(
-        rf"(?im)(?:\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
-        r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
-        r"^#+\s*BLOCK\b|^(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b|"
-        r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
-    )
-    def _line_negated(ln_m):
-        ln_n = lifts_hold_re.sub("lifts", ln_m)
-        return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
-
-    if role == "honesty":
-        veto_banner_re = re.compile(
-            rf"(?i)^(?:>\s*)?(?:-\s*)?\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]\s*"
-            r"(?:\([^)\n]*\)\s*)?(?:[-—:]\s*)?(?:REMAINS\s+)?"
-            r"(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b"
-        )
-        g3_hold_row_re = re.compile(r"(?i)^\|\s*Gate\s*3\b.*\|\s*(?:HOLD|VETO|BLOCK|PENDING)\b")
-        has_standing_veto = any(bool(veto_banner_re.match(ln_m)) for ln_m in rlines_md)
-        has_g3_hold_row = any(bool(g3_hold_row_re.match(ln_m)) for ln_m in rlines_md)
-        hon_tok = f"[APPROVED: R{rnd}_SEALED_UNSEAL]"
-        hon_ok_idxs = [
-            i for i, ln_m in enumerate(rlines_md)
-            if not ln_m.startswith("|") and hon_tok in ln_m and not _line_negated(ln_m)
-        ]
-        hon_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines_md[hon_ok_idxs[-1] + 1:]))) if hon_ok_idxs else True
-        if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
-            sys.exit(f"ERROR: --auth-record honesty report {rp!r} lacks active un-revoked '{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN")
-    elif role == "auditor":
-        aud_toks = (
-            f"[APPROVED: R{rnd}_M3_INTERNAL_AUDIT]",
-            "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
-            f"[APPROVED: R{rnd}_SEALED_UNSEAL]",
-        )
-        has_top_block = any(bool(re.match(r"(?i)^#+\s*BLOCK\b", ln_m)) for ln_m in rlines_md)
-        aud_ok_idxs = [
-            i for i, ln_m in enumerate(rlines_md)
-            if not ln_m.startswith("|") and any(t in ln_m for t in aud_toks) and not _line_negated(ln_m)
-        ]
-        aud_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines_md[aud_ok_idxs[-1] + 1:]))) if aud_ok_idxs else True
-        if has_top_block or not aud_ok_idxs or aud_tail_revoked:
-            sys.exit(f"ERROR: --auth-record auditor report {rp!r} lacks active M3 APPROVED verdict or contains active BLOCK/HOLD/WITHDRAWN")
-    elif role == "astra_bridge":
-        pass_line_re = re.compile(
-            r"(?i)^(?:#+\s*(?:PASS|APPROVED)(?:\s*$|\s*[-—:|(])|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*(?:PASS|APPROVED)\b)"
-        )
-        blk_line_re = re.compile(
-            r"(?i)(?:^(?:#+\s*BLOCK\b|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b)|\bwithhold\s+\[APPROVED:)"
-        )
-        has_pass = any((not ln_m.startswith("|")) and bool(pass_line_re.match(ln_m)) and not _line_negated(ln_m) for ln_m in rlines_md)
-        has_blk = any(bool(blk_line_re.search(ln_m)) for ln_m in rlines_md)
-        if not has_pass or has_blk:
-            sys.exit(f"ERROR: --auth-record astra_bridge report {rp!r} lacks explicit PASS/APPROVED verdict or contains BLOCK")
+    if rnd >= 11:
+        # ASTRA11-M1-P0-07 (Cycle 4): Machine-readable terminal EOF RFC-8259 JSON verdict block
+        # (`oci_audit_verdict_v1`) with ZERO trailing non-whitespace characters allowed after closing fence!
+        r_stripped = rtext.rstrip(" \t\r\n")
+        raw_lines = r_stripped.splitlines()
+        if not raw_lines or raw_lines[-1].strip() != "```":
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)")
+        open_idx = None
+        for idx_l in range(len(raw_lines) - 2, -1, -1):
+            ls = raw_lines[idx_l].strip()
+            if ls == "```json":
+                open_idx = idx_l
+                break
+            if ls.startswith("```"):
+                break
+        if open_idx is None:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} missing terminal fenced ```json oci_audit_verdict_v1 block")
+        try:
+            vblk = _strict_loads("\n".join(raw_lines[open_idx + 1 : -1]))
+        except Exception as exc_vb:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} invalid terminal JSON verdict block: {exc_vb}")
+        req_vkeys = {
+            "schema_version", "round", "milestone", "role", "verdict",
+            "open_p0", "open_p1", "execution_head", "frozen_estimator_commit", "oci_tree_sha1",
+        }
+        if role == "astra_bridge":
+            req_vkeys.add("cycles_used")
+        allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+        if not isinstance(vblk, dict):
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} terminal JSON verdict block must be an object")
+        miss_vk = sorted(req_vkeys - set(vblk.keys()))
+        extra_vk = sorted(set(vblk.keys()) - allowed_vkeys)
+        if miss_vk or extra_vk:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block keys invalid (missing={miss_vk}, extra={extra_vk})")
+        if vblk.get("schema_version") != "oci_audit_verdict_v1":
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block schema_version={vblk.get('schema_version')!r} != 'oci_audit_verdict_v1'")
+        if type(vblk.get("round")) is not int or vblk.get("round") != rnd:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block round={vblk.get('round')!r} != {rnd}")
+        if vblk.get("milestone") not in ("M3_PREFREEZE", "M4_SEALED_EVAL"):
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block milestone={vblk.get('milestone')!r} invalid")
+        if vblk.get("role") != role:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block role={vblk.get('role')!r} != {role!r}")
+        if vblk.get("verdict") not in allowed or vblk.get("verdict") != v.get("status"):
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block verdict={vblk.get('verdict')!r} != expected {v.get('status')!r}")
+        if type(vblk.get("open_p0")) is not int or vblk.get("open_p0") != 0 or type(vblk.get("open_p1")) is not int or vblk.get("open_p1") != 0:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block open_p0/open_p1 must be strict 0")
+        if vblk.get("execution_head") != rec["execution_head"]:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block execution_head mismatch")
+        if vblk.get("frozen_estimator_commit") != rec["frozen_estimator_commit"]:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block frozen_estimator_commit mismatch")
+        if vblk.get("oci_tree_sha1") != rec["oci_tree_sha1"]:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block oci_tree_sha1 mismatch")
+        if role == "astra_bridge":
+            bcu = vblk.get("cycles_used")
+            if type(bcu) is not int or bcu not in (1, 2) or bcu != v.get("cycles_used"):
+                sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block cycles_used={bcu!r} mismatch")
+        if "verdict_utc" in vblk:
+            vu = vblk.get("verdict_utc")
+            if not isinstance(vu, str) or not utc_re.match(vu):
+                sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block invalid verdict_utc={vu!r}")
 
 pdd = rec.get("prior_dev_disposition")
 if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
@@ -714,6 +703,26 @@ if [[ -n "$REMOTE_DIRTY" ]]; then
   exit 13
 fi
 EOF
+  fi
+
+  # ASTRA11-M1-C2-P0-10 (Cycle 4): Enforce remote WORKDIR sibling vs authorized durable_root
+  # BEFORE custody trap and BEFORE workload execution across ALL accepted continuity modes
+  # (pull_and_verify_sha256_before_stop, single_host_durable_claim, AND relocated_authenticated_claim),
+  # even when --pull-claim-src is omitted!
+  if [[ -n "$AUTH_DURABLE_ROOT" ]]; then
+    cat <<EOF
+AUTH_DURABLE_ROOT_EXPECTED=$(printf '%q' "$AUTH_DURABLE_ROOT")
+EOF
+    cat <<'AUTHDIRCHECK'
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$WORKDIR_RESOLVED" "$AUTH_DURABLE_ROOT_EXPECTED" <<'PY'
+import pathlib, sys
+wd = pathlib.Path(sys.argv[1]).expanduser().resolve()
+auth_p = pathlib.Path(sys.argv[2]).resolve()
+exp_sib = (wd.parent / auth_p.name).resolve()
+if exp_sib != auth_p:
+    sys.exit(f"ERROR: Remote WORKDIR sibling claim root ({exp_sib}) != authorized durable_root ({auth_p})")
+PY
+AUTHDIRCHECK
   fi
 
   # ASTRA11-M1-P1-06 + C2-P0-10: Register remote SHA-256 custody manifest generator on EXIT trap

@@ -537,120 +537,115 @@ def validate_and_load_authorization_record(
                     f"Authorization record verdicts.{role}.report_path={rpath_s!r} missing or SHA-256 mismatch"
                 )
             rtext = rp_full.read_text(encoding="utf-8", errors="replace")
-            h8 = exec_head[:8]
-            f8 = frozen_est[:8]
-            o8 = oci_tree[:8]
-            if h8 not in rtext and f8 not in rtext:
+            # ASTRA11-M1-P0-07 (Cycle 4): Unambiguous machine-readable terminal EOF RFC-8259 JSON
+            # verdict block (`oci_audit_verdict_v1`) with ZERO trailing non-whitespace text allowed!
+            r_stripped = rtext.rstrip(" \t\r\n")
+            raw_lines = r_stripped.splitlines()
+            if not raw_lines or raw_lines[-1].strip() != "```":
                 raise ValueError(
-                    f"Authorization record verdicts.{role} report {rpath_s!r} does not reference "
-                    f"authorized execution_head/frozen_estimator_commit"
+                    f"Authorization record verdicts.{role} report {rpath_s!r} must terminate with a fenced "
+                    "```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
                 )
-            if o8 not in rtext:
+            open_idx: int | None = None
+            for idx_l in range(len(raw_lines) - 2, -1, -1):
+                ls = raw_lines[idx_l].strip()
+                if ls == "```json":
+                    open_idx = idx_l
+                    break
+                if ls.startswith("```"):
+                    break
+            if open_idx is None:
                 raise ValueError(
-                    f"Authorization record verdicts.{role} report {rpath_s!r} does not reference "
-                    f"authorized oci_tree_sha1 ({o8})"
+                    f"Authorization record verdicts.{role} report {rpath_s!r} missing terminal fenced "
+                    "```json oci_audit_verdict_v1 block"
                 )
-            md_strip_re = re.compile(r"[*`]+|(?<!\w)_+|_+(?!\w)")
-            rlines_md = [md_strip_re.sub("", ln_s).strip() for ln_s in rtext.splitlines()]
-            neg_line_re = re.compile(
-                r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
-                r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
-                r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|REQUIRES?|MUST\s+OBTAIN|"
-                r"BEFORE\s+UNSEALING|REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
-                r"(?:^|[|:—–-]\s*)(?:HOLD|BLOCK|VETO|REJECT)\b|"
-                r"\bHOLD\s*\()"
+            vblk = _strict_rfc8259_loads(
+                "\n".join(raw_lines[open_idx + 1 : -1]),
+                label=f"verdicts.{role} terminal verdict block",
             )
-            caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
-            lifts_hold_re = re.compile(
-                r"(?i)\blifts?\s+(?:its\s+)?(?:standing\s+)?(?:pre-freeze\s+)?hold\b"
-            )
-            trailing_revoke_re = re.compile(
-                rf"(?im)(?:\[VETO/HOLD:\s*R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
-                r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
-                r"^#+\s*BLOCK\b|^(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b|"
-                r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
-            )
-
-            def _line_negated(ln_m: str) -> bool:
-                ln_n = lifts_hold_re.sub("lifts", ln_m)
-                return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
-
-            if role == "honesty":
-                veto_banner_re = re.compile(
-                    rf"(?i)^(?:>\s*)?(?:-\s*)?\[VETO/HOLD:\s*R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL\]\s*"
-                    r"(?:\([^)\n]*\)\s*)?(?:[-—:]\s*)?(?:REMAINS\s+)?"
-                    r"(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b"
+            req_vkeys = {
+                "schema_version",
+                "round",
+                "milestone",
+                "role",
+                "verdict",
+                "open_p0",
+                "open_p1",
+                "execution_head",
+                "frozen_estimator_commit",
+                "oci_tree_sha1",
+            }
+            if role == "astra_bridge":
+                req_vkeys.add("cycles_used")
+            allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+            if not isinstance(vblk, Mapping):
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} terminal JSON verdict block must be an object"
                 )
-                g3_hold_row_re = re.compile(
-                    r"(?i)^\|\s*Gate\s*3\b.*\|\s*(?:HOLD|VETO|BLOCK|PENDING)\b"
+            miss_vk = sorted(req_vkeys - set(vblk.keys()))
+            extra_vk = sorted(set(vblk.keys()) - allowed_vkeys)
+            if miss_vk or extra_vk:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block keys invalid "
+                    f"(missing={miss_vk}, extra={extra_vk})"
                 )
-                has_standing_veto = any(bool(veto_banner_re.match(ln_m)) for ln_m in rlines_md)
-                has_g3_hold_row = any(bool(g3_hold_row_re.match(ln_m)) for ln_m in rlines_md)
-                hon_tok = f"[APPROVED: R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL]"
-                hon_ok_idxs = [
-                    i
-                    for i, ln_m in enumerate(rlines_md)
-                    if not ln_m.startswith("|")
-                    and hon_tok in ln_m
-                    and not _line_negated(ln_m)
-                ]
-                hon_tail_revoked = (
-                    bool(trailing_revoke_re.search("\n".join(rlines_md[hon_ok_idxs[-1] + 1 :])))
-                    if hon_ok_idxs
-                    else True
+            if vblk.get("schema_version") != "oci_audit_verdict_v1":
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block schema_version="
+                    f"{vblk.get('schema_version')!r} != 'oci_audit_verdict_v1'"
                 )
-                if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
+            if not _is_strict_int(vblk.get("round")) or int(vblk["round"]) != EXPECTED_ROUND_NUMBER:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block round="
+                    f"{vblk.get('round')!r} != {EXPECTED_ROUND_NUMBER}"
+                )
+            if vblk.get("milestone") not in ("M3_PREFREEZE", "M4_SEALED_EVAL"):
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block milestone="
+                    f"{vblk.get('milestone')!r} invalid"
+                )
+            if vblk.get("role") != role:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block role="
+                    f"{vblk.get('role')!r} != {role!r}"
+                )
+            allowed_verdicts = ("PASS", "APPROVED") if role == "astra_bridge" else ("APPROVED",)
+            if vblk.get("verdict") not in allowed_verdicts or vblk.get("verdict") != rv.get("status"):
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block verdict="
+                    f"{vblk.get('verdict')!r} != expected {rv.get('status')!r}"
+                )
+            if (
+                not _is_strict_int(vblk.get("open_p0"))
+                or int(vblk["open_p0"]) != 0
+                or not _is_strict_int(vblk.get("open_p1"))
+                or int(vblk["open_p1"]) != 0
+            ):
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block open_p0/open_p1 must be strict 0"
+                )
+            if vblk.get("execution_head") != exec_head:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block execution_head mismatch"
+                )
+            if vblk.get("frozen_estimator_commit") != frozen_est:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block frozen_estimator_commit mismatch"
+                )
+            if vblk.get("oci_tree_sha1") != oci_tree:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} verdict block oci_tree_sha1 mismatch"
+                )
+            if role == "astra_bridge":
+                bcu = vblk.get("cycles_used")
+                if not _is_strict_int(bcu) or int(bcu) not in (1, 2) or int(bcu) != rv.get("cycles_used"):
                     raise ValueError(
-                        f"Authorization record honesty report {rpath_s!r} lacks active un-revoked "
-                        f"'{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN"
+                        f"Authorization record verdicts.{role} report {rpath_s!r} verdict block cycles_used={bcu!r} mismatch"
                     )
-            elif role == "auditor":
-                aud_toks = (
-                    f"[APPROVED: R{EXPECTED_ROUND_NUMBER}_M3_INTERNAL_AUDIT]",
-                    "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
-                    f"[APPROVED: R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL]",
+            if "verdict_utc" in vblk:
+                parse_canonical_utc_timestamp(
+                    vblk.get("verdict_utc"), label=f"verdicts.{role}.verdict_block.verdict_utc"
                 )
-                has_top_block = any(
-                    bool(re.match(r"(?i)^#+\s*BLOCK\b", ln_m)) for ln_m in rlines_md
-                )
-                aud_ok_idxs = [
-                    i
-                    for i, ln_m in enumerate(rlines_md)
-                    if not ln_m.startswith("|")
-                    and any(tok in ln_m for tok in aud_toks)
-                    and not _line_negated(ln_m)
-                ]
-                aud_tail_revoked = (
-                    bool(trailing_revoke_re.search("\n".join(rlines_md[aud_ok_idxs[-1] + 1 :])))
-                    if aud_ok_idxs
-                    else True
-                )
-                if has_top_block or not aud_ok_idxs or aud_tail_revoked:
-                    raise ValueError(
-                        f"Authorization record auditor report {rpath_s!r} lacks active M3 APPROVED "
-                        "verdict or contains active BLOCK/HOLD/WITHDRAWN"
-                    )
-            elif role == "astra_bridge":
-                pass_line_re = re.compile(
-                    r"(?i)^(?:#+\s*(?:PASS|APPROVED)(?:\s*$|\s*[-—:|(])|"
-                    r"(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*(?:PASS|APPROVED)\b)"
-                )
-                blk_line_re = re.compile(
-                    r"(?i)(?:^(?:#+\s*BLOCK\b|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b)|"
-                    r"\bwithhold\s+\[APPROVED:)"
-                )
-                has_pass = any(
-                    (not ln_m.startswith("|"))
-                    and bool(pass_line_re.match(ln_m))
-                    and not _line_negated(ln_m)
-                    for ln_m in rlines_md
-                )
-                has_blk = any(bool(blk_line_re.search(ln_m)) for ln_m in rlines_md)
-                if not has_pass or has_blk:
-                    raise ValueError(
-                        f"Authorization record astra_bridge report {rpath_s!r} lacks explicit "
-                        "PASS/APPROVED verdict or contains BLOCK"
-                    )
 
     pdd = doc.get("prior_dev_disposition")
     if not isinstance(pdd, Mapping):
@@ -9268,6 +9263,8 @@ def verify_sealed_run(
         "relocation_binding": None,
         "structural_integrity_verified": False,
         "authoritative_sealed_verified": False,
+        "scorecard_recomputed": False,
+        "full_scorecard_verified": False,
         "verification_failed": False,
         "archive_level_failure": False,
         "metadata_invalid": False,
@@ -11013,37 +11010,49 @@ def _verify_sealed_run_impl(
                 f"reconstructed_sha256={_sha256_bytes(reconstructed_json_bytes)}"
             )
         md_disk_path = output_dir / "scorecard_r11_strict.md"
-        if md_disk_path.is_file():
-            md_fresh = dev_adj.render_scorecard_markdown(sc_fresh_render)
-            if sc_fresh_render.get("suite") == SUITE_NAME:
-                md_fresh = md_fresh.replace("**Manifest SHA-256:**", "**Sealed Manifest SHA-256:**")
-            md_fresh_bytes = md_fresh.encode("utf-8")
-            md_disk_bytes = md_disk_path.read_bytes()
-            if md_fresh_bytes != md_disk_bytes:
-                raise ValueError(
-                    "Byte-exact scorecard_r11_strict.md reconstruction mismatch: "
-                    f"disk_sha256={_sha256_bytes(md_disk_bytes)} != "
-                    f"reconstructed_sha256={_sha256_bytes(md_fresh_bytes)}"
-                )
+        if not md_disk_path.is_file():
+            raise ValueError(
+                f"Missing required scorecard_r11_strict.md at {md_disk_path} during byte-exact offline verification"
+            )
+        md_fresh = dev_adj.render_scorecard_markdown(sc_fresh_render)
+        if sc_fresh_render.get("suite") == SUITE_NAME:
+            md_fresh = md_fresh.replace("**Manifest SHA-256:**", "**Sealed Manifest SHA-256:**")
+        md_fresh_bytes = md_fresh.encode("utf-8")
+        md_disk_bytes = md_disk_path.read_bytes()
+        if md_fresh_bytes != md_disk_bytes:
+            raise ValueError(
+                "Byte-exact scorecard_r11_strict.md reconstruction mismatch: "
+                f"disk_sha256={_sha256_bytes(md_disk_bytes)} != "
+                f"reconstructed_sha256={_sha256_bytes(md_fresh_bytes)}"
+            )
         csv_disk_path = output_dir / "per_law_r11_strict.csv"
-        if csv_disk_path.is_file() and sc_fresh_render.get("per_law"):
-            rows_r = sc_fresh_render["per_law"]
-            buf_csv = io.StringIO(newline="")
-            w_csv = csv.DictWriter(buf_csv, fieldnames=list(rows_r[0].keys()))
-            w_csv.writeheader()
-            for r_csv in rows_r:
-                w_csv.writerow(r_csv)
-            csv_fresh_bytes = buf_csv.getvalue().encode("utf-8")
-            csv_disk_bytes = csv_disk_path.read_bytes()
-            if csv_fresh_bytes != csv_disk_bytes:
-                raise ValueError(
-                    "Byte-exact per_law_r11_strict.csv reconstruction mismatch: "
-                    f"disk_sha256={_sha256_bytes(csv_disk_bytes)} != "
-                    f"reconstructed_sha256={_sha256_bytes(csv_fresh_bytes)}"
-                )
+        rows_r = sc_fresh_render.get("per_law") or []
+        if not rows_r:
+            raise ValueError(
+                "Recomputed scorecard has empty per_law rows; cannot verify per_law_r11_strict.csv"
+            )
+        if not csv_disk_path.is_file():
+            raise ValueError(
+                f"Missing required per_law_r11_strict.csv at {csv_disk_path} during byte-exact offline verification"
+            )
+        buf_csv = io.StringIO(newline="")
+        w_csv = csv.DictWriter(buf_csv, fieldnames=list(rows_r[0].keys()))
+        w_csv.writeheader()
+        for r_csv in rows_r:
+            w_csv.writerow(r_csv)
+        csv_fresh_bytes = buf_csv.getvalue().encode("utf-8")
+        csv_disk_bytes = csv_disk_path.read_bytes()
+        if csv_fresh_bytes != csv_disk_bytes:
+            raise ValueError(
+                "Byte-exact per_law_r11_strict.csv reconstruction mismatch: "
+                f"disk_sha256={_sha256_bytes(csv_disk_bytes)} != "
+                f"reconstructed_sha256={_sha256_bytes(csv_fresh_bytes)}"
+            )
         scorecard_recomputed = True
         full_scorecard_verified = True
         oracle_rescore_verified = True
+        _acct["scorecard_recomputed"] = True
+        _acct["full_scorecard_verified"] = True
         scorecard_summary = {
             gk: {
                 "passed": bool(sc["gates"][gk]["passed"]),
@@ -11202,6 +11211,7 @@ def _verify_sealed_run_impl(
 
 def _load_variant_jobs(variant_dir: Path) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
+    seen_tuples: dict[tuple[str, int, str], str] = {}
     if not variant_dir.is_dir():
         return records
     for p in sorted(variant_dir.glob("*.json")):
@@ -11217,9 +11227,26 @@ def _load_variant_jobs(variant_dir: Path) -> dict[str, dict[str, Any]]:
             raise ValueError(f"Duplicate job_key {jk!r} colliding inside {variant_dir} (file {p.name})")
         if p.stem != jk:
             raise ValueError(f"Job filename {p.name!r} does not match embedded job_key {jk!r}")
+        lid = rec.get("law_id")
+        if not isinstance(lid, str) or not lid.strip():
+            raise ValueError(f"Malformed job JSON {p}: missing non-empty string law_id")
         di = rec.get("draw_idx")
         if not _is_strict_int(di) or int(di) < 0:
             raise ValueError(f"Malformed job JSON {p}: non-strict-int or negative draw_idx={di!r}")
+        ck = rec.get("control_kind")
+        if not isinstance(ck, str) or not ck.strip():
+            raise ValueError(f"Malformed job JSON {p}: missing non-empty string control_kind")
+        canon_jk = f"{lid}__d{int(di)}__{ck}"
+        if jk != canon_jk:
+            raise ValueError(
+                f"Malformed job JSON {p}: declared job_key {jk!r} disagrees with canonical tuple key {canon_jk!r}"
+            )
+        comp_tup = (lid, int(di), ck)
+        if comp_tup in seen_tuples:
+            raise ValueError(
+                f"Duplicate canonical job tuple {comp_tup!r} colliding across {seen_tuples[comp_tup]!r} and {p.name!r}"
+            )
+        seen_tuples[comp_tup] = p.name
         records[jk] = dict(rec)
     return records
 
