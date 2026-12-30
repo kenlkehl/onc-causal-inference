@@ -2848,3 +2848,161 @@ def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_pertu
     shutil.rmtree(orig_claims)
     with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact"):
         _run_verify(reloc_out, reloc_claims, tampered_claim_sha)
+
+
+def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path) -> None:
+    """HG11-P6-P0-01 + #1614: Inline Markdown bold/italic/backtick emphasis and bullet/blockquote
+    prefixes MUST NOT bypass BLOCK/VETO detection or false-reject valid bold PASS verdicts across
+    ALL 3 oci_round_auth_v1 validators (check_round_hygiene.py, run_r11_sealed_eval.py, launch_sweep.sh)."""
+    import importlib.util
+    import os
+    import subprocess
+
+    hygiene_path = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "check_round_hygiene.py"
+    spec_h = importlib.util.spec_from_file_location("crh_p6_mod", hygiene_path)
+    assert spec_h is not None and spec_h.loader is not None
+    crh_mod = importlib.util.module_from_spec(spec_h)
+    spec_h.loader.exec_module(crh_mod)
+
+    launcher = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "launch_sweep.sh"
+    prov = _mock_clean_provenance()
+    mr = _make_mock_sealed_auth_repo(tmp_path, prov=prov, name="mock_repo_p6_md")
+    (mr / "oci").mkdir(parents=True, exist_ok=True)
+    (mr / "oci" / "placeholder.py").write_text("# mock oci\n", encoding="utf-8")
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=str(mr), env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=str(mr), env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "mock p6 freeze"], cwd=str(mr), env=git_env, check=True)
+    head_p6 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(mr), capture_output=True, text=True, check=True).stdout.strip()
+    oci_p6 = subprocess.run(["git", "rev-parse", "HEAD:oci"], cwd=str(mr), capture_output=True, text=True, check=True).stdout.strip()
+    prov["git_head"] = head_p6
+    prov["frozen_estimator_commit"] = head_p6
+    prov["oci_tree_sha1"] = oci_p6
+    valid_dr = (tmp_path / "custody_p6" / ".r11_sealed_one_shot_claims").resolve()
+
+    hon_p = mr / "docs/swarm/round11/honesty_r11.md"
+    aud_p = mr / "docs/swarm/round11/internal_audit_03_prefreeze.md"
+    ast_p = mr / "docs/swarm/round11/astra_audit_03_prefreeze.md"
+
+    def _reset_valid_reports() -> None:
+        hon_p.write_text(
+            f"# Honesty R11\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
+            f"- **Final Ruling:** `honesty-r11` LIFTS its standing pre-freeze hold and emits **`[APPROVED: R11_SEALED_UNSEAL]`**.\n",
+            encoding="utf-8",
+        )
+        aud_p.write_text(
+            f"# Internal Audit 03 Pre-Freeze\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
+            f"- **FINAL VERDICT:** **`[APPROVED: R11_M3_INTERNAL_AUDIT]`**\n",
+            encoding="utf-8",
+        )
+        ast_p.write_text(
+            f"## **PASS — Round 11 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **Verdict:** PASS\n",
+            encoding="utf-8",
+        )
+
+    def _eval_all_three(tag: str) -> tuple[bool, bool, bool]:
+        ap = tmp_path / f"auth_{tag}.json"
+        _write_mock_auth_record(ap, prov=prov, durable_root=valid_dr, repo_root=mr, use_live_repo_hashes=True)
+        doc = json.loads(ap.read_text(encoding="utf-8"))
+        doc["claim_custody_authority"]["execution_host"] = "mock-vm"
+        ap.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        ok_crh = crh_mod.check_authorization_record(mr, ap, round_num=11).get("status") == "PASS"
+        try:
+            mod.validate_and_load_authorization_record(
+                ap,
+                expected_git_head=head_p6,
+                expected_oci_tree_sha1=oci_p6,
+                expected_frozen_estimator_commit=head_p6,
+                repo_root=mr,
+                verify_live_artifact_hashes=True,
+            )
+            ok_sr = True
+        except ValueError:
+            ok_sr = False
+        lp = subprocess.run(
+            [
+                "bash",
+                str(launcher),
+                "--mode",
+                "gcp-spot",
+                "--vm",
+                "mock-vm",
+                "--repo",
+                str(mr),
+                "--round",
+                "11",
+                "--auth-record",
+                str(ap),
+                "--dry-run",
+                "--command",
+                "echo ok",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return ok_crh, ok_sr, (lp.returncode == 0)
+
+    # 1. Valid bold/bullet PASS headers (## **PASS — ...**, **Verdict:** PASS, **FINAL VERDICT:** PASS) -> ALL ACCEPT!
+    for tag, body in (
+        ("bold_hdr_pass", f"## **PASS — Round 11 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"),
+        ("bold_verdict_pass", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n**Verdict:** PASS\n"),
+        ("bold_fv_pass", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **FINAL VERDICT:** PASS\n"),
+    ):
+        _reset_valid_reports()
+        ast_p.write_text(body, encoding="utf-8")
+        assert _eval_all_three(tag) == (True, True, True), f"Valid Astra PASS {tag} falsely rejected!"
+
+    # 2. Blocked Astra with bold headers/bullets + prose `### PASS criteria` -> ALL REJECT!
+    for tag, body in (
+        ("bold_blk_hdr", f"## **BLOCK — ESCALATE TO HUMAN**\nHEAD: {head_p6}\nOCI: {oci_p6}\n### PASS criteria\n"),
+        ("bold_verdict_blk", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n**Verdict:** BLOCK\n### PASS criteria\n"),
+        ("bullet_verdict_blk", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n- **Verdict:** BLOCK\n## **PASS**\n"),
+        ("prose_pass_only", f"# Audit\nHEAD: {head_p6}\nOCI: {oci_p6}\n### PASS criteria\n"),
+    ):
+        _reset_valid_reports()
+        ast_p.write_text(body, encoding="utf-8")
+        assert _eval_all_three(tag) == (False, False, False), f"Invalid Astra {tag} falsely accepted!"
+
+    # 3. Vetoed Honesty (bold/unquoted veto banner + prose `requires [APPROVED: ...] before unsealing`) -> ALL REJECT!
+    for tag, body in (
+        (
+            "hon_bold_veto_prose",
+            f"# Honesty\n> **`[VETO/HOLD: R11_SEALED_UNSEAL]`** — **STRICTLY ACTIVE**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
+            f"Gate 3 requires [APPROVED: R11_SEALED_UNSEAL] before unsealing.\n",
+        ),
+        (
+            "hon_unquoted_veto_prose",
+            f"# Honesty\n**`[VETO/HOLD: R11_SEALED_UNSEAL]`** — **STRICTLY ACTIVE**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
+            f"Gate 3 requires [APPROVED: R11_SEALED_UNSEAL] before unsealing.\n",
+        ),
+        (
+            "hon_trailing_bold_blk",
+            f"# Honesty\nHEAD: {head_p6}\nOCI: {oci_p6}\n- Pass 1: `[APPROVED: R11_SEALED_UNSEAL]`\n- **Verdict:** BLOCK\n",
+        ),
+    ):
+        _reset_valid_reports()
+        hon_p.write_text(body, encoding="utf-8")
+        assert _eval_all_three(tag) == (False, False, False), f"Vetoed Honesty {tag} falsely accepted!"
+
+    # 4. Blocked Auditor (`## **BLOCK — M3 Pre-Freeze**` + prose `must obtain [APPROVED: ...]`, OR trailing `## **BLOCK**`) -> ALL REJECT!
+    for tag, body in (
+        (
+            "aud_bold_blk_prose",
+            f"## **BLOCK — M3 Pre-Freeze**\nHEAD: {head_p6}\nOCI: {oci_p6}\n"
+            f"To pass, the next pass must obtain [APPROVED: R11_M3_INTERNAL_AUDIT].\n",
+        ),
+        (
+            "aud_trailing_bold_blk",
+            f"# Auditor\nHEAD: {head_p6}\nOCI: {oci_p6}\n- Pass 1: `[APPROVED: R11_M3_INTERNAL_AUDIT]`\n## **BLOCK — Reopened**\n",
+        ),
+    ):
+        _reset_valid_reports()
+        aud_p.write_text(body, encoding="utf-8")
+        assert _eval_all_three(tag) == (False, False, False), f"Blocked Auditor {tag} falsely accepted!"

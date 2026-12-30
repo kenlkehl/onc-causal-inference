@@ -365,13 +365,14 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
         sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized execution_head/frozen_estimator_commit")
     if o8 not in rtext:
         sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized oci_tree_sha1 ({o8})")
-    rlines = rtext.splitlines()
+    md_strip_re = re.compile(r"[*`]+|(?<!\w)_+|_+(?!\w)")
+    rlines_md = [md_strip_re.sub("", ln_s).strip() for ln_s in rtext.splitlines()]
     neg_line_re = re.compile(
         r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
         r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
-        r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|"
-        r"REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
-        r"(?:^|[|:—–-]\s*)\*{0,2}\s*(?:HOLD|BLOCK|VETO|REJECT)\b|"
+        r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|REQUIRES?|MUST\s+OBTAIN|"
+        r"BEFORE\s+UNSEALING|REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
+        r"(?:^|[|:—–-]\s*)(?:HOLD|BLOCK|VETO|REJECT)\b|"
         r"\bHOLD\s*\()"
     )
     caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
@@ -379,31 +380,28 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
     trailing_revoke_re = re.compile(
         rf"(?im)(?:\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
         r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
-        r"^\s*#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|"
-        r"\*{0,2}Verdict\s*[-—:]\s*BLOCK\b|"
-        r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*\*{0,2}\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
+        r"^#+\s*BLOCK\b|^(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b|"
+        r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
     )
-    def _line_negated(ln_s):
-        ln_n = lifts_hold_re.sub("lifts", ln_s)
+    def _line_negated(ln_m):
+        ln_n = lifts_hold_re.sub("lifts", ln_m)
         return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
 
     if role == "honesty":
-        has_standing_veto = bool(
-            re.search(
-                rf"(?im)^\s*>\s*[-*]?\s*\*{0,2}`?\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]`?\*{0,2}"
-                r"\s*(?:[-—:]\s*)?(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b",
-                rtext,
-            )
+        veto_banner_re = re.compile(
+            rf"(?i)^(?:>\s*)?(?:-\s*)?\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]\s*"
+            r"(?:\([^)\n]*\)\s*)?(?:[-—:]\s*)?(?:REMAINS\s+)?"
+            r"(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b"
         )
-        has_g3_hold_row = bool(
-            re.search(r"(?im)^\s*\|\s*\*{0,2}Gate\s*3\b.*\|\s*\*{0,2}(?:HOLD|VETO|BLOCK|PENDING)\b", rtext)
-        )
+        g3_hold_row_re = re.compile(r"(?i)^\|\s*Gate\s*3\b.*\|\s*(?:HOLD|VETO|BLOCK|PENDING)\b")
+        has_standing_veto = any(bool(veto_banner_re.match(ln_m)) for ln_m in rlines_md)
+        has_g3_hold_row = any(bool(g3_hold_row_re.match(ln_m)) for ln_m in rlines_md)
         hon_tok = f"[APPROVED: R{rnd}_SEALED_UNSEAL]"
         hon_ok_idxs = [
-            i for i, ln_s in enumerate(rlines)
-            if not ln_s.lstrip().startswith("|") and hon_tok in ln_s and not _line_negated(ln_s)
+            i for i, ln_m in enumerate(rlines_md)
+            if not ln_m.startswith("|") and hon_tok in ln_m and not _line_negated(ln_m)
         ]
-        hon_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines[hon_ok_idxs[-1] + 1:]))) if hon_ok_idxs else True
+        hon_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines_md[hon_ok_idxs[-1] + 1:]))) if hon_ok_idxs else True
         if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
             sys.exit(f"ERROR: --auth-record honesty report {rp!r} lacks active un-revoked '{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN")
     elif role == "auditor":
@@ -412,20 +410,23 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
             "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
             f"[APPROVED: R{rnd}_SEALED_UNSEAL]",
         )
-        has_top_block = bool(re.search(r"(?im)^\s*#+\s*BLOCK\b", rtext))
+        has_top_block = any(bool(re.match(r"(?i)^#+\s*BLOCK\b", ln_m)) for ln_m in rlines_md)
         aud_ok_idxs = [
-            i for i, ln_s in enumerate(rlines)
-            if not ln_s.lstrip().startswith("|") and any(t in ln_s for t in aud_toks) and not _line_negated(ln_s)
+            i for i, ln_m in enumerate(rlines_md)
+            if not ln_m.startswith("|") and any(t in ln_m for t in aud_toks) and not _line_negated(ln_m)
         ]
-        aud_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines[aud_ok_idxs[-1] + 1:]))) if aud_ok_idxs else True
+        aud_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines_md[aud_ok_idxs[-1] + 1:]))) if aud_ok_idxs else True
         if has_top_block or not aud_ok_idxs or aud_tail_revoked:
             sys.exit(f"ERROR: --auth-record auditor report {rp!r} lacks active M3 APPROVED verdict or contains active BLOCK/HOLD/WITHDRAWN")
     elif role == "astra_bridge":
         pass_line_re = re.compile(
-            r"(?im)^\s*(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|\*{0,2}Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)"
+            r"(?i)^(?:#+\s*(?:PASS|APPROVED)(?:\s*$|\s*[-—:|(])|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*(?:PASS|APPROVED)\b)"
         )
-        has_pass = any((not ln_s.lstrip().startswith("|")) and bool(pass_line_re.search(ln_s)) and not _line_negated(ln_s) for ln_s in rlines)
-        has_blk = bool(re.search(r"(?im)(?:^\s*(?:#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|\*{0,2}Verdict\s*[-—:]\s*BLOCK\b)|\bwithhold\s+`?\[APPROVED:)", rtext))
+        blk_line_re = re.compile(
+            r"(?i)(?:^(?:#+\s*BLOCK\b|(?:>\s*)?(?:-\s+)?(?:FINAL\s+VERDICT|Verdict)\s*[-—:]\s*BLOCK\b)|\bwithhold\s+\[APPROVED:)"
+        )
+        has_pass = any((not ln_m.startswith("|")) and bool(pass_line_re.match(ln_m)) and not _line_negated(ln_m) for ln_m in rlines_md)
+        has_blk = any(bool(blk_line_re.search(ln_m)) for ln_m in rlines_md)
         if not has_pass or has_blk:
             sys.exit(f"ERROR: --auth-record astra_bridge report {rp!r} lacks explicit PASS/APPROVED verdict or contains BLOCK")
 
