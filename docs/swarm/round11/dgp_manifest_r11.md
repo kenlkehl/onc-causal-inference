@@ -19,7 +19,7 @@
 | Artifact | SHA-256 / Value |
 |---|---|
 | `benchmarks/swarm_bench_v1/adversarial_healthcare_r11_dgps.py` SHA-256 (`EXPECTED_GENERATOR_SHA256`) | `3915e8d0379390d061399aa8b70205bdb7fdc5480329e60ac6fe78fca751b22a` |
-| `benchmarks/swarm_bench_v1/anti_cheating.py` SHA-256 | `4ed7c77c2f1866e49eb1560aee49a3d1c2864fb0038c0d49565012cd080503c1` |
+| `benchmarks/swarm_bench_v1/anti_cheating.py` SHA-256 | `1f93da2ddee4dbe23a8c65056e86056b209716ecaadbde7dc1aae56ea444ecb2` |
 | `docs/swarm/round11/protocol_r11.md` SHA-256 | `2a9dca859d064b442fcdf99a12153becf99b787b906312fd3dfb23e6c2444f5c` |
 | `scripts/swarm/run_sealed_eval.py` SHA-256 (`11/11` retired locks intact) | `57e3a96b16e3e3ff5ca5973c0f99906dd8e3928c55983b44ed5be4d7360d0135` |
 | `adv_r11_dev` Manifest SHA-256 (`compute_r11_dev_manifest()`) | `5bc1b1fbe487f2d55d75a4b0d8a1c628fbad99fae65c9990dff0bfc4f26f3dbb` |
