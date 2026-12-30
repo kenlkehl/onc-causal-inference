@@ -1090,6 +1090,7 @@ def _validate_unanimous_verdicts(
     field_label: str,
     repo: Path | None = None,
     verify_report_paths: bool = False,
+    require_astra_cycles_cap: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     if not isinstance(verdicts, dict):
@@ -1110,6 +1111,12 @@ def _validate_unanimous_verdicts(
             continue
         if v.get("status") not in ok_statuses:
             errs.append(f"{field_label}.{role}.status is {v.get('status')!r}, expected {ok_statuses}")
+        if role == "astra_bridge" and (require_astra_cycles_cap or "cycles_used" in v):
+            cu_v = v.get("cycles_used")
+            if type(cu_v) is not int or cu_v not in (1, 2):
+                errs.append(
+                    f"{field_label}.astra_bridge.cycles_used={cu_v!r} must be strict int in {{1, 2}}"
+                )
         p0_v = v.get("open_p0")
         p1_v = v.get("open_p1")
         if type(p0_v) is not int or p0_v != 0 or type(p1_v) is not int or p1_v != 0:
@@ -1128,16 +1135,33 @@ def _validate_unanimous_verdicts(
                 )
             else:
                 seen_shas[rsha] = role
-            if verify_report_paths and repo is not None and v.get("report_path") is not None:
+            if v.get("report_path") is not None:
                 rp_raw = v.get("report_path")
                 if not isinstance(rp_raw, str) or not rp_raw.strip():
                     errs.append(f"{field_label}.{role}.report_path is invalid: {rp_raw!r}")
                 else:
-                    rp_full = (repo / rp_raw).resolve()
-                    if not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                    rp_rel = Path(rp_raw)
+                    if rp_rel.is_absolute() or ".." in rp_rel.parts:
                         errs.append(
-                            f"{field_label}.{role}.report_path={rp_raw!r} missing or SHA-256 mismatch vs report_sha256"
+                            f"{field_label}.{role}.report_path={rp_raw!r} must be a relative in-repo path"
                         )
+                    elif verify_report_paths and repo is not None:
+                        repo_res = repo.resolve()
+                        rp_cand = repo_res / rp_rel
+                        if rp_cand.is_symlink():
+                            errs.append(
+                                f"{field_label}.{role}.report_path={rp_raw!r} must not be a symlink"
+                            )
+                        else:
+                            rp_full = rp_cand.resolve()
+                            if not _path_is_inside(rp_full, repo_res):
+                                errs.append(
+                                    f"{field_label}.{role}.report_path={rp_raw!r} escapes repo root {repo_res}"
+                                )
+                            elif not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                                errs.append(
+                                    f"{field_label}.{role}.report_path={rp_raw!r} missing or SHA-256 mismatch vs report_sha256"
+                                )
     return errs
 
 
@@ -1794,7 +1818,11 @@ def check_authorization_record(
 
     errors.extend(
         _validate_unanimous_verdicts(
-            rec.get("verdicts"), field_label="verdicts", repo=repo, verify_report_paths=True
+            rec.get("verdicts"),
+            field_label="verdicts",
+            repo=repo,
+            verify_report_paths=True,
+            require_astra_cycles_cap=True,
         )
     )
 

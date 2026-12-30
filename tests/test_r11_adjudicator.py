@@ -2056,6 +2056,7 @@ def _make_valid_r11_auth_record(
             },
             "astra_bridge": {
                 "status": "PASS",
+                "cycles_used": 2,
                 "open_p0": 0,
                 "open_p1": 0,
                 "report_sha256": hashlib.sha256(b"astra_r11_report").hexdigest(),
@@ -2609,6 +2610,13 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
         ("bool_open_p0", _mut("bool_open_p0", lambda d: d["verdicts"]["honesty"].__setitem__("open_p0", False))),
         ("bad_continuity", _mut("bad_continuity", lambda d: d["claim_custody_authority"].__setitem__("continuity_mode", "fictional_mode"))),
         ("bad_durable_root", _mut("bad_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", "/tmp/wrong_name"))),
+        ("in_repo_durable_root", _mut("in_repo_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", str(REPO_ROOT / ".r11_sealed_one_shot_claims")))),
+        ("fictional_frozen_commit", _mut("fictional_frozen_commit", lambda d: d.__setitem__("frozen_estimator_commit", "deadbeef" * 5))),
+        ("astra_cycles_3", _mut("astra_cycles_3", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", 3))),
+        ("astra_cycles_missing", _mut("astra_cycles_missing", lambda d: d["verdicts"]["astra_bridge"].pop("cycles_used", None))),
+        ("astra_cycles_bool", _mut("astra_cycles_bool", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", True))),
+        ("abs_report_path", _mut("abs_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "/etc/hostname"))),
+        ("traversal_report_path", _mut("traversal_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "../outside.md"))),
         ("future_auth_utc", _mut("future_auth_utc", lambda d: d.__setitem__("authorized_utc", "2098-01-01T00:00:00Z"))),
         ("expired", _mut("expired", lambda d: d.__setitem__("expires_utc", "2020-01-02T00:00:00Z"))),
     ]
@@ -2684,6 +2692,109 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
             check=False,
         )
         assert pl.returncode != 0, f"Launcher unexpectedly accepted invalid auth ({cname})!"
+
+    # HG11-P3-P1-01(a): Omitting --expected-git-head / --expected-oci-tree in launch_sweep.sh MUST:
+    # (1) STILL reject fictional execution_head == "deadbeef"*5 against live git HEAD; AND
+    # (2) Backfill ACTUAL_HEAD & ACTUAL_OCI checks from authenticated --auth-record on valid runs!
+    bad_exec = _mut("fictional_exec_head", lambda d: d.__setitem__("execution_head", "deadbeef" * 5))
+    pl_no_pin_bad = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--repo",
+            str(REPO_ROOT),
+            "--round",
+            "11",
+            "--auth-record",
+            str(bad_exec),
+            "--command",
+            "echo ok",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pl_no_pin_bad.returncode != 0, "Launcher accepted fictional execution_head when --expected-git-head omitted!"
+
+    pl_no_pin_ok = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--repo",
+            str(REPO_ROOT),
+            "--round",
+            "11",
+            "--auth-record",
+            str(good_auth),
+            "--command",
+            "echo ok",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pl_no_pin_ok.returncode == 0, f"Launcher failed valid auth with omitted CLI pins:\n{pl_no_pin_ok.stderr}"
+    assert f'ACTUAL_HEAD" != "{head}"' in pl_no_pin_ok.stdout
+    assert f'ACTUAL_OCI" != "{oci_tree}"' in pl_no_pin_ok.stdout
+
+
+def test_aud11_p3_p1_01_cate_slope_s2_vs_s3_common_support_no_reversal() -> None:
+    """AUD11-P3-P1-01: common_powered_r10_keys MUST filter to draws where BOTH candidate and R10 are
+    opened (state == 'S3') with finite cate_slope so partial S2-vs-S3 opening NEVER reverses direction!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    pow_laws = [lw for lw in laws if lw.ate_feasible and lw.cate_feasible]
+    target_law = pow_laws[0]
+    cand_mod = dict(cand)
+    r10_mod = dict(r10_base)
+
+    # Other powered laws tied at 1.45 (out-of-band so r10_cate_slope_non_worse compares |cand-1| vs |r10-1|).
+    # On target_law:
+    # - Candidate opens S3 on ALL 4 draws: [1.60, 1.60, 1.00, 1.00] (unconditional mean = 1.30 < 1.40).
+    # - R10 opens S3 ONLY on {0, 1} ([1.40, 1.40]) and validly stays flat S2 on {2, 3} (cate_slope=None).
+    # True common-S3 mean on target_law is 1.60 (cand) vs 1.40 (R10) -> cand is WORSE!
+    for lw in pow_laws:
+        for d in lw.draws:
+            k = f"{lw.law_id}__d{d}__factual"
+            rec_c = json.loads(json.dumps(cand_mod[k]))
+            rec_r = json.loads(json.dumps(r10_mod[k]))
+            if lw.law_id == target_law.law_id:
+                rec_c["metrics"]["cate_slope"] = 1.60 if d in (0, 1) else 1.00
+                if d in (0, 1):
+                    rec_r["metrics"]["cate_slope"] = 1.40
+                else:
+                    rec_r["validation"]["state"] = "S2"
+                    rec_r["decision"]["cate_abstained"] = True
+                    rec_r["metrics"]["cate_slope"] = None
+                    n_q = len(rec_r["arrays"]["cate_pred"])
+                    rec_r["arrays"]["cate_pred"] = [float(rec_r["metrics"]["ate_pred"])] * n_q
+            else:
+                rec_c["metrics"]["cate_slope"] = 1.45
+                rec_r["metrics"]["cate_slope"] = 1.45
+            cand_mod[k] = rec_c
+            r10_mod[k] = rec_r
+
+    sc = adj.score_records(
+        cand_mod,
+        base,
+        r10_base_all=r10_mod,
+        laws=laws,
+        threshold_profile="dev",
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    g2 = sc["gates"]["gate2"]
+    assert g2["cond_slope_common_r10_n_draws"] == len(pow_laws) * 4 - 2
+    assert g2["cond_slope_common_r10_cand"] > g2["cond_slope_common_r10_base"] + 0.005
+    assert g2["checks"]["r10_cate_slope_non_worse"] is False
 
 
 def test_astra11_m1_p0_09_p1_06_launcher_extra_file_rejection_and_nonzero_custody_pull(

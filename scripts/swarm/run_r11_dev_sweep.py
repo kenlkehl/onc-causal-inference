@@ -5955,15 +5955,25 @@ def score_records(
         r10_cate_cond_slope, _, _, _, _, _ = _compute_cate_cond_slope(
             r10_base_all, factual_laws, powered_cate_keys
         )
-    # ASTRA11-M1-P0-03: Strict paired common-support conditional CATE slope vs R10!
+    # ASTRA11-M1-P0-03 + AUD11-P3-P1-01: Strict paired common-support conditional CATE slope vs R10!
+    # Require BOTH candidate and R10 to be validly released, opened (state == "S3"), AND have finite
+    # metrics.cate_slope on the EXACT same (law_id, draw_idx) pairs (zero S2-vs-S3 mixed denominators!).
+    def _is_valid_opened_cate_slope(rec: Mapping[str, Any] | None) -> bool:
+        if not _is_valid_released(rec):
+            return False
+        assert isinstance(rec, Mapping)
+        if _rec_dict(rec, "validation").get("state") != "S3":
+            return False
+        return _is_finite_number(_rec_dict(rec, "metrics").get("cate_slope"))
+
     common_powered_r10_keys: list[str] = (
         [
             k
             for k in powered_cate_keys
             if k in cand_all
             and k in r10_base_all
-            and _is_valid_released(cand_all[k])
-            and _is_valid_released(r10_base_all[k])
+            and _is_valid_opened_cate_slope(cand_all[k])
+            and _is_valid_opened_cate_slope(r10_base_all[k])
         ]
         if r10_base_all is not None
         else []
