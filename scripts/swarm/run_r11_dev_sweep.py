@@ -4642,7 +4642,7 @@ def score_records(
         "f3_numeric_notes_bin": ("F3", "sparseness_numeric", "binary", True, True, None, True, False, False, True, "mixed_si"),
         "f3_numeric_notes_cont": ("F3", "sparseness_numeric", "continuous", True, True, None, True, False, False, True, "mixed_si"),
         "f3_numeric_notes_rmst": ("F3", "sparseness_numeric", "rmst", True, True, None, True, False, False, True, "mixed_si"),
-        "f3_numeric_single_unit": ("F3", "sparseness_numeric", "continuous", True, True, None, True, False, False, True, "single_unit"),
+        "f3_numeric_single_unit": ("F3", "sparseness_numeric", None, True, True, None, True, False, False, True, "single_unit"),
         "f4_ric_orthog_bin": ("F4", "ric_null", "binary", True, True, None, False, True, False, False, None),
         "f4_ric_orthog_cont": ("F4", "ric_null", "continuous", True, True, None, False, True, False, False, None),
         "f4_ric_orthog_rmst": ("F4", "ric_null", "rmst", True, True, None, False, True, False, False, None),

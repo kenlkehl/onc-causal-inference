@@ -1247,7 +1247,7 @@ def _validate_unanimous_verdicts(
                                                 }
                                                 if role == "astra_bridge":
                                                     req_vkeys.add("cycles_used")
-                                                allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+                                                allowed_vkeys = req_vkeys | {"verdict_utc"}
                                                 if not isinstance(vblk, dict):
                                                     errs.append(
                                                         f"{field_label}.{role} report {rp_raw!r} terminal JSON verdict block must be an object"
@@ -1319,10 +1319,13 @@ def _validate_unanimous_verdicts(
                                                                 f"{field_label}.{role} report {rp_raw!r} verdict block cycles_used={bcu!r} mismatch"
                                                             )
                                                     if "verdict_utc" in vblk:
-                                                        vu = vblk.get("verdict_utc")
-                                                        if not isinstance(vu, str) or not _UTC_RFC3339_RE.match(vu):
+                                                        _, vu_err = _parse_utc_iso(
+                                                            vblk.get("verdict_utc"),
+                                                            f"{field_label}.{role}.verdict_block.verdict_utc",
+                                                        )
+                                                        if vu_err is not None:
                                                             errs.append(
-                                                                f"{field_label}.{role} report {rp_raw!r} verdict block invalid verdict_utc={vu!r}"
+                                                                f"{field_label}.{role} report {rp_raw!r} verdict block {vu_err}"
                                                             )
     return errs
 

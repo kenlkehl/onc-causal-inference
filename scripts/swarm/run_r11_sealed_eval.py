@@ -577,7 +577,7 @@ def validate_and_load_authorization_record(
             }
             if role == "astra_bridge":
                 req_vkeys.add("cycles_used")
-            allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+            allowed_vkeys = req_vkeys | {"verdict_utc"}
             if not isinstance(vblk, Mapping):
                 raise ValueError(
                     f"Authorization record verdicts.{role} report {rpath_s!r} terminal JSON verdict block must be an object"

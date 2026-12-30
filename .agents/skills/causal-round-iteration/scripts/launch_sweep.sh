@@ -385,7 +385,7 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
         }
         if role == "astra_bridge":
             req_vkeys.add("cycles_used")
-        allowed_vkeys = req_vkeys | {"cycles_used", "verdict_utc"}
+        allowed_vkeys = req_vkeys | {"verdict_utc"}
         if not isinstance(vblk, dict):
             sys.exit(f"ERROR: --auth-record {role} report {rp!r} terminal JSON verdict block must be an object")
         miss_vk = sorted(req_vkeys - set(vblk.keys()))
@@ -418,6 +418,10 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
             vu = vblk.get("verdict_utc")
             if not isinstance(vu, str) or not utc_re.match(vu):
                 sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block invalid verdict_utc={vu!r}")
+            try:
+                dt.datetime.fromisoformat(vu.replace("Z", "+00:00"))
+            except ValueError:
+                sys.exit(f"ERROR: --auth-record {role} report {rp!r} verdict block invalid calendar verdict_utc={vu!r}")
 
 pdd = rec.get("prior_dev_disposition")
 if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
