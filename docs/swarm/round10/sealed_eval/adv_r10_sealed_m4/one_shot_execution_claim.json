@@ -1,0 +1,52 @@
+{
+  "boot_id": "7405157e-d0d5-4b56-ae4b-0f787d7e4277",
+  "claim_id": "32cb52b085814329a20ab98d69b778a7",
+  "claim_registry_path": "/home/klkehl/.r10_sealed_one_shot_claims/adv_r10_sealed.claim.json",
+  "claimed_utc": "2026-12-29T21:51:08.503420+00:00",
+  "completed_jobs_chain_sha256": "3391af12cfd238b579ee90e92100f24a5ff1b5ae8ecf64f66401f18392fa4474",
+  "completed_jobs_count": 768,
+  "completed_jobs_ledger_sha256": "5e751867e10c9127bbff264b6d7e08b2c60a1b341909993e7f671467f9387eb4",
+  "completed_jobs_ledger_size_bytes": 812707,
+  "completed_utc": "2026-12-30T02:40:09.334091+00:00",
+  "emission_commitments_sha256": "b0cc61d30b115f743dc567e1ae1358dae47c1920553ec195a195bc56a8de0e0a",
+  "encoder_tokenizer_bundle_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+  "encoder_tokenizer_json_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+  "encoder_weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+  "frozen_estimator_commit": "e04e6d02066c63d5b007b8669c02ab7d3323c2da",
+  "gate6_probes_sha256": "9d138313441d60f1cd018a80380653901cc6299d8b0bc3549e8a0395754e440e",
+  "generator_sha256": "5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32",
+  "git_head": "4c2e7506910e872981a9985549ab1df70df6f1ec",
+  "hostname": "oci-r9-spot-cpu.c.profile-notes.internal",
+  "interrupted_reason": null,
+  "interrupted_utc": null,
+  "known_run_nonces": [
+    "32cb52b085814329a20ab98d69b778a7",
+    "b24330dc7dea40d79db9351e6ad5440e"
+  ],
+  "last_progress_utc": "2026-12-30T02:01:18.637544+00:00",
+  "last_resumed_utc": "2026-12-30T00:52:18.495630+00:00",
+  "ledger_head_path": "/home/klkehl/.r10_sealed_one_shot_claims/adv_r10_sealed.ledger_head.json",
+  "ledger_path": "/home/klkehl/.r10_sealed_one_shot_claims/adv_r10_sealed.completed_jobs.jsonl",
+  "manifest_sha256": "8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93",
+  "output_dir": "/home/klkehl/r10_sealed_out/adv_r10_sealed_m4",
+  "pid": 3299,
+  "recovery_count": 1,
+  "recovery_history": [
+    {
+      "evidence": "host_rebooted",
+      "prior_hostname": "oci-r9-spot-cpu.c.profile-notes.internal",
+      "prior_pid": 3367,
+      "prior_run_nonce": "32cb52b085814329a20ab98d69b778a7",
+      "recovered_utc": "2026-12-30T00:52:18.495630+00:00"
+    }
+  ],
+  "run_meta_sha256": "a8efaf5e0bfde1977c9e815535f26e572c5f9e34824bb00a9676a5ec4d1da059",
+  "run_nonce": "b24330dc7dea40d79db9351e6ad5440e",
+  "schema_version": "r10_sealed_one_shot_claim_v1",
+  "scorecard_sha256": "6c4a5204ade331db9f9a92aa6265ce096a65f570ff344e8851d504e3e07abb29",
+  "scoring_locked_utc": "2026-12-30T02:38:56.314532+00:00",
+  "status": "completed",
+  "suite": "adv_r10_sealed",
+  "text_controls_sha256": "a9a3942e1572f23a7e3729f7bce3e39bccc3c231df135d3e3c668fc12dc351df",
+  "worktree_content_sha256": "7a4cf81e0d7d471b22c1bed4fc6ea98873687dc741afe296a1fe5122b2d08b98"
+}

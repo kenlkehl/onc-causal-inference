@@ -1,0 +1,16 @@
+{
+  "runs": [
+    {
+      "attempt_id": "20261229T051818Z_3298",
+      "auth_key": "r10|752cbd8a91c3fe44e3c40da8993060dd45f3f479|463e334ecdef4dea5d80481a7c79fc5924c93f57|round10_unified|c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8",
+      "completed_utc": "2026-12-29T07:51:55Z",
+      "diagnostic_status": "REVIEW_REQUIRED",
+      "out_dir": "/home/klkehl/r10_sweeps/r10_prior_dev_regression_m3",
+      "reauthorize_reason": null,
+      "started_utc": "2026-12-29T05:18:18Z",
+      "status": "completed",
+      "summary_sha256": "fb5b231c0c0878837e91dba8c56d0783432465bec8dce2b919ec4fccd2505dc5"
+    }
+  ],
+  "schema_version": "prior_dev_auth_registry_v1"
+}

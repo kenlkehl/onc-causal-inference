@@ -1,0 +1,12 @@
+{
+  "ast_passed": true,
+  "ast_violations": 0,
+  "golden_rc": 0,
+  "golden_v2_digests_passed": true,
+  "hygiene_rc": 0,
+  "legacy_rc": 0,
+  "legacy_regression_passed": true,
+  "legacy_summary": "150 passed, 2 warnings in 1827.41s (0:30:27)",
+  "static_source_audit_passed": true,
+  "wall_sec": 1907.13
+}

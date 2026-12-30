@@ -1,0 +1,49 @@
+{
+  "blind_sealed_status": "ACTIVE",
+  "calendar_wall_time_sec": 6395.91,
+  "code_provenance": {
+    "adv_r10_sealed_generator_sha256": "5f430c3e2b1ad8c6fb920a27c1a54e8a5d135f1d514841fcf45af32818ddca32",
+    "adv_r10_sealed_manifest_sha256": "8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93",
+    "archival_r9_baseline_commit": "5a8fd5769d97db9aac069d4461b56c88ae3bd84b",
+    "archival_r9_oci_tree_sha1": "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387",
+    "baseline_config_provenance": {
+      "archival_r9_oci_tree_sha1": "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387",
+      "round10_unified_default_config_sha256": "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8",
+      "round9_unified_default_config_sha256": "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3",
+      "v35_base_default_config_sha256": "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
+    },
+    "clinical_encoder_provenance": {
+      "model_path": "/data1/ken/pcori_dev/onc-causal-inference/artifacts/tinyoncbert_6l_384d",
+      "tokenizer_bundle_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+      "tokenizer_json_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+      "weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
+    },
+    "estimator_tree_matches_frozen": true,
+    "frozen_estimator_commit": "e04e6d02066c63d5b007b8669c02ab7d3323c2da",
+    "git_diff_sha256": "clean",
+    "git_dirty": false,
+    "git_head": "4c2e7506910e872981a9985549ab1df70df6f1ec",
+    "git_modified_count": 0,
+    "oci_tree_sha1": "200a5d6d626787d8a3f3310eeb73ed69e59b010d",
+    "suite": "adv_r10_sealed",
+    "untracked_files": [],
+    "untracked_files_count": 0,
+    "untracked_files_sha256": "none",
+    "worktree_content_sha256": "7a4cf81e0d7d471b22c1bed4fc6ea98873687dc741afe296a1fe5122b2d08b98"
+  },
+  "emission_commitments_sha256": "b0cc61d30b115f743dc567e1ae1358dae47c1920553ec195a195bc56a8de0e0a",
+  "gate6_probes_sha256": "9d138313441d60f1cd018a80380653901cc6299d8b0bc3549e8a0395754e440e",
+  "n_draws": 8,
+  "n_errors": 0,
+  "n_jobs_committed": 768,
+  "n_jobs_expected": 768,
+  "n_laws": 30,
+  "n_resumed": 760,
+  "run_end_utc": "2026-12-30T02:38:56.259494+00:00",
+  "run_start_utc": "2026-12-30T00:52:20.353669+00:00",
+  "schema_version": "r10_sealed_eval_v1",
+  "seed": 0,
+  "suite": "adv_r10_sealed",
+  "sum_job_wall_time_sec": 1282134.77,
+  "workers": 160
+}

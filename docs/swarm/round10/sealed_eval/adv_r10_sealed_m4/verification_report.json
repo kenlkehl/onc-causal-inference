@@ -1,0 +1,90 @@
+{
+  "archive_level_failure": false,
+  "authoritative_missing_requirements": [],
+  "authoritative_sealed_verified": true,
+  "canonical_production_roster_verified": true,
+  "dual_baseline_verified": true,
+  "emission_commitments_count": 768,
+  "emission_commitments_sha256": "b0cc61d30b115f743dc567e1ae1358dae47c1920553ec195a195bc56a8de0e0a",
+  "encoder_tokenizer_bundle_sha256": "34a7a2a468c799e380c297d6b092aa3a82e47978411a885d90e9e6dd119cbf8f",
+  "encoder_tokenizer_json_sha256": "9355eae89d401cee6b1f7c9acaf4791191e3b22c918e5f616b6baea13b66e748",
+  "encoder_weights_sha256": "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd",
+  "estimator_tree_matches_frozen": true,
+  "exact_roster_verified": true,
+  "external_ledger_verified": true,
+  "failure_stage": null,
+  "frozen_estimator_commit": "e04e6d02066c63d5b007b8669c02ab7d3323c2da",
+  "full_scorecard_verified": true,
+  "gate6_probes_sha256": "9d138313441d60f1cd018a80380653901cc6299d8b0bc3549e8a0395754e440e",
+  "git_head": "4c2e7506910e872981a9985549ab1df70df6f1ec",
+  "job_claim_identity_verified": true,
+  "manifest_sha256": "8d3e77ebca1b304968f0e20edf087f9ada0c3a0f75789acdcea8af0af1457a93",
+  "metadata_invalid": false,
+  "n_errors": 0,
+  "n_jobs_attempted": 768,
+  "n_jobs_committed": 768,
+  "n_jobs_expected": 768,
+  "n_jobs_failed": 0,
+  "n_jobs_missing": 0,
+  "n_jobs_oracle_rescored": 768,
+  "n_jobs_scored": 768,
+  "n_jobs_validated": 768,
+  "npz_artifacts_verified": 768,
+  "one_shot_claim_independently_anchored": true,
+  "one_shot_claim_sha256": "43bcf250d9eaeef72dc5fe0a73e82f06475f429d21254a6bfac7c005187b0fe8",
+  "one_shot_claim_verified": true,
+  "oracle_rescore_full_arg_count": 528,
+  "oracle_rescore_verified": true,
+  "output_dir": "/home/klkehl/r10_sealed_out/adv_r10_sealed_m4",
+  "provenance_verified": true,
+  "r10_full_arg_validated": 288,
+  "r10_strict_v3_verified": 288,
+  "r9_full_arg_validated": 240,
+  "r9_strict_v3_verified": 240,
+  "roster_complete": true,
+  "schema_version": "r10_sealed_verification_v1",
+  "scorecard_gate_summary": {
+    "gate1": {
+      "failed_checks": [
+        "f4_per_law_bias",
+        "f4_pooled_rms",
+        "f4_ci_coverage"
+      ],
+      "passed": false
+    },
+    "gate2": {
+      "failed_checks": [],
+      "passed": true
+    },
+    "gate3": {
+      "failed_checks": [
+        "bin_ece",
+        "cont_bias",
+        "rmst_slope_and_0_degen"
+      ],
+      "passed": false
+    },
+    "gate4": {
+      "failed_checks": [
+        "per_trap_reason_recall_all_pass",
+        "wall_hard_per_draw_100pct",
+        "wall_mean_sharpness_pass"
+      ],
+      "passed": false
+    },
+    "gate5": {
+      "failed_checks": [],
+      "passed": true
+    }
+  },
+  "scorecard_recomputed": true,
+  "structural_integrity_verified": true,
+  "suite": "adv_r10_sealed",
+  "text_controls_count": 224,
+  "text_controls_oracle_authenticated": true,
+  "text_controls_verified": true,
+  "used_test_hooks": false,
+  "verification_failed": false,
+  "verified_utc": "2026-12-30T02:43:47.186473+00:00",
+  "worktree_content_sha256": "7a4cf81e0d7d471b22c1bed4fc6ea98873687dc741afe296a1fe5122b2d08b98"
+}
