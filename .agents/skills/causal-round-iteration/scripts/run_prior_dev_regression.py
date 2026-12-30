@@ -105,6 +105,7 @@ EXPECTED_RETIRED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_r8_sealed",
         "adv_r9_sealed",
         "adv_r9_prose_sealed",
+        "adv_r10_sealed",
     }
 )
 

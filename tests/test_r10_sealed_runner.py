@@ -1627,16 +1627,53 @@ def test_p1_02f_crash_boundary_one_unanchored_tail_vs_two_tails(tmp_path: Path) 
 
 
 def test_permanent_retirement_guard_blocks_after_protocol_retires(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    """Suite retirement in RETIRED_CONSUMED_SEALED_SUITES causes fail-closed refusal on fresh execution."""
-    monkeypatch.setattr(mod, "_get_retired_sealed_suites", lambda repo_root=mod.REPO_ROOT: frozenset({mod.SUITE_NAME}))
+    """Post-M4 permanent retirement: adv_r10_sealed is permanently locked in
+    RETIRED_CONSUMED_SEALED_SUITES (11/11), causing fail-closed refusal on fresh,
+    resumed, and CLI execution while keeping read-only verify_sealed_run operational."""
+    from scripts.swarm import run_sealed_eval as rse
+
+    live_retired = mod._get_retired_sealed_suites(REPO_ROOT)
+    assert len(live_retired) == 11
+    assert mod.SUITE_NAME in live_retired
+    assert mod.SUITE_NAME in rse.RETIRED_CONSUMED_SEALED_SUITES
+    assert len(rse.RETIRED_CONSUMED_SEALED_SUITES) == 11
+    assert rse.ACTIVE_FRESH_SEALED_SUITES == frozenset()
+    assert rse.ACTIVE_SUITE_SPECS == {}
+
     with pytest.raises(RuntimeError, match="permanently retired"):
         mod.run_r10_sealed_evaluation(
             tmp_path / "out",
             confirm_sealed_unseal=True,
             expected_git_head=_MOCK_HEAD,
         )
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        mod.run_r10_sealed_evaluation(
+            tmp_path / "out",
+            confirm_sealed_unseal=True,
+            resume_interrupted_run=True,
+            expected_git_head=_MOCK_HEAD,
+        )
+    with pytest.raises(RuntimeError, match="permanently retired"):
+        mod.main(
+            [
+                "--confirm-sealed-unseal",
+                "--expected-git-head",
+                _MOCK_HEAD,
+                "--output-dir",
+                str(tmp_path / "out"),
+            ]
+        )
+
+    # Read-only historical verification stays operational after permanent retirement!
+    run_dir = tmp_path / "retired_verify_ok"
+    exp_keys, comm_sha, reg_dir, _claim_sha = _populate_mock_sealed_run(run_dir)
+    rep = mod.verify_sealed_run(
+        run_dir,
+        **_verify_mock_kw(comm_sha=comm_sha, exp_keys=exp_keys, reg_dir=reg_dir),
+    )
+    assert rep["structural_integrity_verified"] is True
 
 
 # ---------------------------------------------------------------------------

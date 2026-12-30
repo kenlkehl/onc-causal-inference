@@ -44,7 +44,7 @@ import re
 import subprocess
 from typing import Any
 
-# Versioned append-only baseline of consumed sealed suites (R1..R9 + Power).
+# Versioned append-only baseline of consumed sealed suites (R1..R10 + Power).
 EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
     {
         "adv_r1_sealed",
@@ -57,6 +57,7 @@ EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         "adv_r7_sealed",
         "adv_r8_sealed",
         "adv_r9_sealed",
+        "adv_r10_sealed",
     }
 )
 

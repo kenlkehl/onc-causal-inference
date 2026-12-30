@@ -75,6 +75,9 @@ RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
         # Round 9 sealed evaluation consumed on 2026-12-27 (26c2d843 + USER Option-B a60fe84f
         # 8-draw serialization hotfix addendum); permanently retired from blind evaluation.
         "adv_r9_sealed",
+        # Round 10 sealed evaluation consumed on 2026-12-29 (4c2e7506, 768/768 ok, recovery_count=1,
+        # authoritative_sealed_verified=True); permanently retired from blind evaluation.
+        "adv_r10_sealed",
     }
 )
 
@@ -1622,6 +1625,8 @@ def merge_sealed_shards(
             raise ValueError("Round 8 is permanently retired in the shared merger")
         if "adv_r9_sealed" in all_shard_suites:
             raise ValueError("Round 9 is permanently retired in the shared merger")
+        if "adv_r10_sealed" in all_shard_suites:
+            raise ValueError("Round 10 is permanently retired in the shared merger")
         known_dev_replay = frozenset({"adv_r5_dev"})
         authorized_merger_suites = ACTIVE_FRESH_SEALED_SUITES | RETIRED_CONSUMED_SEALED_SUITES | known_dev_replay
         unknown_suites = all_shard_suites - authorized_merger_suites

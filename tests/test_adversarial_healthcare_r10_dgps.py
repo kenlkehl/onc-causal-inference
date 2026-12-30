@@ -2444,10 +2444,11 @@ def test_anti_cheating_blocks_all_r10_law_ids_symbols_metadata_and_preserves_pri
         f.write_text(code, encoding="utf-8")
         assert not audit_estimator_source([str(f)]).passed, f"Failed to block snippet {idx}: {code!r}"
 
-    # 4. Prior retired sealed suite lock in run_sealed_eval.py remains 10/10 locked and fail-closed!
+    # 4. Prior retired sealed suite lock in run_sealed_eval.py remains 11/11 locked and fail-closed!
     from scripts.swarm import run_sealed_eval as rse
 
-    assert len(rse.RETIRED_CONSUMED_SEALED_SUITES) == 10
+    assert len(rse.RETIRED_CONSUMED_SEALED_SUITES) == 11
     assert "adv_r9_sealed" in rse.RETIRED_CONSUMED_SEALED_SUITES
+    assert "adv_r10_sealed" in rse.RETIRED_CONSUMED_SEALED_SUITES
     assert rse.ACTIVE_FRESH_SEALED_SUITES == frozenset()
     assert rse.ACTIVE_SUITE_SPECS == {}
