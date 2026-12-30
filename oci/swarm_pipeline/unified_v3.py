@@ -26369,11 +26369,25 @@ class UnifiedCausalPipelineV34(UnifiedCausalPipelineV33):
 
 
 class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
-    """V3.5 research estimator with longitudinal pooling and a residual-loss check.
+    """V3.5 causal inference estimator (production default: promoted ``round10_unified``).
+
+    Following Round 10 blind prospective evaluation (768 jobs), permanent
+    ``11/11`` suite retirement, final archival closure, and explicit human
+    promotion authorization (``docs/swarm/round10/promotion_auth_r10.json``),
+    ``UnifiedCausalPipelineV35()`` defaults to the promoted ``round10_unified``
+    configuration (canonical config SHA-256 ``c05f6421...``).
+
+    Named archival presets preserve bit-exact ``5a8fd576`` behavior and canonical
+    config SHA-256s:
+      - ``UnifiedCausalPipelineV35.v35_base()`` (``3cd5d3d6...``): archival V3.5 Base.
+      - ``UnifiedCausalPipelineV35.round9_unified()`` (``dfc0b8e1...``): archival Round 9.
+      - ``UnifiedCausalPipelineV35.round10_unified()`` (``c05f6421...``): Round 10 preset
+        (identical algorithmic configuration to the promoted default ``UnifiedCausalPipelineV35()``).
 
     The usual frozen TinyOncBERT settings pool token embeddings by mean,
-    long-note chunks by maximum and longitudinal histories by mean and
-    maximum. Multiple-instance learning is optional and off by default.
+    long-note chunks by maximum (up to 20 chunks with positional pooling under the
+    promoted default), and longitudinal histories by mean and maximum.
+    Multiple-instance learning is optional and off by default.
 
     The gate requires factual and arm checks and uses an unweighted
     propensity-residualized loss with half the factual margin. A closed
@@ -26402,7 +26416,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     use_residual_midpoint option holds the observational mean fixed before
     the arm moment projection for binary and continuous outcomes.
     use_joint_support checks for large empty treatment cells in text
-    subgroups ordered by baseline measurements. All are off by default.
+    subgroups ordered by baseline measurements (enabled by default under
+    promoted ``round10_unified``; off in ``v35_base()``).
     Set use_phrase_adjustment=True to include a training-local phrase incidence
     and product learner in the assignment and binary/continuous pooled outcome
     stacks. For RMST only the assignment model is affected directly. The
@@ -26413,15 +26428,17 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
     fold-local inputs. use_phrase_transport adds a soft frozen-encoder
     projection for unfamiliar sentences to that basis. It never supplies
     observed support groups. It requires the default neural text pathway.
-    Set use_followup_support to supplement RMST screening with a conditional
-    withdrawal-timing test and flag possible matches under unfamiliar text.
+    use_followup_support supplements RMST screening with a conditional
+    withdrawal-timing test and flags possible matches under unfamiliar text
+    (enabled by default under promoted ``round10_unified``; off in ``v35_base()``).
 
-    encounter_mode is opt-in. "presence" uses feed, utilization and recording
-    patterns. "bag" adds unordered clinical content and "sequence" adds
-    chronology. The default ignores encounters and warns on a supplied feed.
-    Pass "off" explicitly to run the original comparison without the warning.
-    use_wide_screen optionally reduces wide manual inputs for the binary
-    and continuous stacks. Empirical support retains the raw columns.
+    encounter_mode defaults to ``"sequence"`` (chronology + clinical content) under
+    promoted ``round10_unified``; pass ``"off"`` explicitly (or use
+    ``UnifiedCausalPipelineV35.round10_unified(exclude_cadence=True)``) when
+    combining with ``exclude_cadence=True``, or use ``v35_base()`` for the archival
+    ``encounter_mode=None`` ("off" with warning on supplied feed) behavior.
+    use_wide_screen reduces wide manual inputs for the binary and continuous stacks
+    while retaining raw columns for empirical support.
     """
 
     name: str = "unified_causal_pipeline_v3_5"
@@ -26454,7 +26471,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         note_chunk_pooling: str = "max",
         note_patient_pooling: str = "mean_max",
         note_max_length: int = 256,
-        note_max_chunks_per_note: int = 16,
+        note_max_chunks_per_note: int = 20,
         note_chunk_overlap: int = 24,
         use_neural_mil: bool = False,
         mil_mode: str = "tier1_frozen",
@@ -26478,33 +26495,33 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_sparse_prior: bool = False,
         use_sparse_propensity: bool = False,
         use_residual_midpoint: bool = False,
-        use_joint_support: bool = False,
+        use_joint_support: bool = True,
         use_phrase_adjustment: bool = False,
         use_phrase_balance: bool = False,
         use_phrase_transport: bool = False,
-        use_followup_support: bool = False,
-        encounter_mode: EncounterMode | None = None,
-        encounter_rich_features: bool = False,
-        use_wide_screen: bool = False,
-        use_cross_modal_riesz: bool = False,
-        use_feasibility_gates: bool = False,
-        use_stratified_bounds: bool = False,
-        use_arm_calibration: bool = False,
-        use_modality_presence: bool = False,
-        use_long_note_pos_pooling: bool = False,
-        use_copy_forward_dedup: bool = False,
-        use_paraphrase_numkm: bool = False,
-        use_r9_nonlinear_screen: bool = False,
-        use_r10_xmodal_bilin: bool = False,
-        use_r10_scale_aware_numkm: bool = False,
-        use_r10_logit_dina_cate: bool = False,
-        use_r10_iv_gate_i3: bool = False,
-        use_r10_followup_wall: bool = False,
-        use_r10_min_complement_mass: bool = False,
-        use_r10_small_n_rmst: bool = False,
-        use_r10_cate_family_eb: bool = False,
-        use_r10_bin_logodds_cal: bool = False,
-        use_r10_prop_null_cand: bool = False,
+        use_followup_support: bool = True,
+        encounter_mode: EncounterMode | None = "sequence",
+        encounter_rich_features: bool = True,
+        use_wide_screen: bool = True,
+        use_cross_modal_riesz: bool = True,
+        use_feasibility_gates: bool = True,
+        use_stratified_bounds: bool = True,
+        use_arm_calibration: bool = True,
+        use_modality_presence: bool = True,
+        use_long_note_pos_pooling: bool = True,
+        use_copy_forward_dedup: bool = True,
+        use_paraphrase_numkm: bool = True,
+        use_r9_nonlinear_screen: bool = True,
+        use_r10_xmodal_bilin: bool = True,
+        use_r10_scale_aware_numkm: bool = True,
+        use_r10_logit_dina_cate: bool = True,
+        use_r10_iv_gate_i3: bool = True,
+        use_r10_followup_wall: bool = True,
+        use_r10_min_complement_mass: bool = True,
+        use_r10_small_n_rmst: bool = True,
+        use_r10_cate_family_eb: bool = True,
+        use_r10_bin_logodds_cal: bool = True,
+        use_r10_prop_null_cand: bool = True,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -26605,8 +26622,86 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         )
 
     @classmethod
+    def v35_base(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
+        """Archival V3.5 Base preset preserving exact 5a8fd576 behavior and config SHA-256."""
+        defaults: dict[str, Any] = {
+            "n_folds": 5,
+            "use_neural_text": True,
+            "note_embedder": None,
+            "neural_device": "auto",
+            "rmst_n_bins": 32,
+            "cf_trees": 100,
+            "oof_select_z_margin": None,
+            "oof_gate_level": 0.05,
+            "use_neural_numeric": True,
+            "num_km_max_clusters": 32,
+            "num_km_sim_threshold": 0.70,
+            "cate_gate_bonferroni": 1,
+            "numeric_embedder": None,
+            "exclude_cadence": False,
+            "n_fold_jobs": 5,
+            "note_pooling": "mean",
+            "note_chunk_pooling": "max",
+            "note_patient_pooling": "mean_max",
+            "note_max_length": 256,
+            "note_max_chunks_per_note": 16,
+            "note_chunk_overlap": 24,
+            "use_neural_mil": False,
+            "mil_mode": "tier1_frozen",
+            "mil_model_path": None,
+            "mil_integration_mode": "superlearner",
+            "mil_repr_dim": 6,
+            "mil_replace_note_embedder": None,
+            "mil_inner_folds": 3,
+            "mil_max_chunks_per_patient": 1024,
+            "mil_top_k_chunks": 32,
+            "mil_unfreeze_layers": 6,
+            "mil_max_epochs_tier1": 32,
+            "mil_max_epochs_tier2": 10,
+            "mil_encode_fn": None,
+            "num_km_enable_anisotropy_centering": True,
+            "num_km_preserve_nominal_thresholds": False,
+            "arms_ok_z": 1.0,
+            "use_centered_tensor": False,
+            "use_mkl_signed_interactions": None,
+            "use_sparse_effect": False,
+            "use_sparse_prior": False,
+            "use_sparse_propensity": False,
+            "use_residual_midpoint": False,
+            "use_joint_support": False,
+            "use_phrase_adjustment": False,
+            "use_phrase_balance": False,
+            "use_phrase_transport": False,
+            "use_followup_support": False,
+            "encounter_mode": None,
+            "encounter_rich_features": False,
+            "use_wide_screen": False,
+            "use_cross_modal_riesz": False,
+            "use_feasibility_gates": False,
+            "use_stratified_bounds": False,
+            "use_arm_calibration": False,
+            "use_modality_presence": False,
+            "use_long_note_pos_pooling": False,
+            "use_copy_forward_dedup": False,
+            "use_paraphrase_numkm": False,
+            "use_r9_nonlinear_screen": False,
+            "use_r10_xmodal_bilin": False,
+            "use_r10_scale_aware_numkm": False,
+            "use_r10_logit_dina_cate": False,
+            "use_r10_iv_gate_i3": False,
+            "use_r10_followup_wall": False,
+            "use_r10_min_complement_mass": False,
+            "use_r10_small_n_rmst": False,
+            "use_r10_cate_family_eb": False,
+            "use_r10_bin_logodds_cal": False,
+            "use_r10_prop_null_cand": False,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    @classmethod
     def round9_unified(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
-        """Frozen Round 9 unified entrypoint enabling integrated Track A + Track B upgrades."""
+        """Frozen Round 9 archival preset preserving exact 5a8fd576 behavior and config SHA-256."""
         defaults: dict[str, Any] = {
             "use_arm_calibration": True,
             "use_modality_presence": True,
@@ -26623,15 +26718,25 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_stratified_bounds": True,
             "use_joint_support": True,
             "use_followup_support": True,
+            "use_r10_xmodal_bilin": False,
+            "use_r10_scale_aware_numkm": False,
+            "use_r10_logit_dina_cate": False,
+            "use_r10_iv_gate_i3": False,
+            "use_r10_followup_wall": False,
+            "use_r10_min_complement_mass": False,
+            "use_r10_small_n_rmst": False,
+            "use_r10_cate_family_eb": False,
+            "use_r10_bin_logodds_cal": False,
+            "use_r10_prop_null_cand": False,
         }
         defaults.update(overrides)
         if defaults.get("exclude_cadence") and "encounter_mode" not in overrides:
             defaults["encounter_mode"] = "off"
-        return cls(**defaults)
+        return cls.v35_base(**defaults)
 
     @classmethod
     def round10_unified(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
-        """Round 10 unified entrypoint branched directly atop round9_unified with all opt-in R10 upgrades."""
+        """Round 10 unified preset (also the promoted default of ``UnifiedCausalPipelineV35()``)."""
         defaults: dict[str, Any] = {
             "use_r10_xmodal_bilin": True,
             "use_r10_scale_aware_numkm": True,

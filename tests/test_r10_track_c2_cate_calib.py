@@ -108,6 +108,8 @@ def _fast_est(variant: str, **overrides: Any) -> UnifiedCausalPipelineV35:
         return UnifiedCausalPipelineV35.round10_unified(**base_kw)
     if variant == "round9_unified":
         return UnifiedCausalPipelineV35.round9_unified(**base_kw)
+    if variant == "v35_base":
+        return UnifiedCausalPipelineV35.v35_base(**base_kw)
     return UnifiedCausalPipelineV35(**base_kw)
 
 
@@ -117,7 +119,7 @@ def _fast_est(variant: str, **overrides: Any) -> UnifiedCausalPipelineV35:
 
 
 def test_r10_track_c2_flags_and_arm_calibration_hygiene() -> None:
-    base = UnifiedCausalPipelineV35()
+    base = UnifiedCausalPipelineV35.v35_base()
     assert base.use_r10_cate_family_eb is False
     assert base.use_r10_bin_logodds_cal is False
     assert base.use_r10_prop_null_cand is False
@@ -127,11 +129,13 @@ def test_r10_track_c2_flags_and_arm_calibration_hygiene() -> None:
     assert r9.use_r10_bin_logodds_cal is False
     assert r9.use_r10_prop_null_cand is False
 
+    default_est = UnifiedCausalPipelineV35()
     r10 = UnifiedCausalPipelineV35.round10_unified()
-    assert r10.use_r10_cate_family_eb is True
-    assert r10.use_r10_bin_logodds_cal is True
-    assert r10.use_r10_prop_null_cand is True
-    assert r10.use_arm_calibration is True
+    for est_check in (default_est, r10):
+        assert est_check.use_r10_cate_family_eb is True
+        assert est_check.use_r10_bin_logodds_cal is True
+        assert est_check.use_r10_prop_null_cand is True
+        assert est_check.use_arm_calibration is True
 
     r10_nocad = UnifiedCausalPipelineV35.round10_unified(exclude_cadence=True)
     assert r10_nocad.exclude_cadence is True

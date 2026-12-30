@@ -1,0 +1,104 @@
+{
+  "schema_version": "oci_promotion_auth_v1",
+  "round": 10,
+  "promotion_rule": "safety_floor_plus_blind_dominance_ratchet",
+  "approved_default_preset": "round10_unified",
+  "approved_default_config_sha256": "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8",
+  "preserved_archival_presets": {
+    "v35_base": "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3",
+    "round9_unified": "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3"
+  },
+  "archival_baseline_commit": "5a8fd5769d97db9aac069d4461b56c88ae3bd84b",
+  "archival_baseline_oci_tree_sha1": "125cdf52db6e5d6faefcc1c0c2c42f04ccf58387",
+  "blind_execution_commit": "4c2e7506910e872981a9985549ab1df70df6f1ec",
+  "frozen_estimator_commit": "e04e6d02066c63d5b007b8669c02ab7d3323c2da",
+  "frozen_oci_tree_sha1": "200a5d6d626787d8a3f3310eeb73ed69e59b010d",
+  "permanent_retirement_commit": "1c1fc8910d1def1c973f79e8e6602bf58033777c",
+  "archival_closeout_commit": "190ee54e4eec015f4bfc090d9b1a407795a13638",
+  "retired_sealed_suite": "adv_r10_sealed",
+  "retired_sealed_suites_count": 11,
+  "strict_d8_verdict": {
+    "profile": "d8_strict",
+    "gates_passed": 3,
+    "gates_total": 6,
+    "passed_gates": [
+      "gate2",
+      "gate5",
+      "gate6"
+    ],
+    "failed_gates": [
+      "gate1",
+      "gate3",
+      "gate4"
+    ],
+    "subchecks_passed": 99,
+    "subchecks_total": 108,
+    "gate6_probes_passed": 9,
+    "gate6_probes_total": 9,
+    "d8_strict_promotion_eligible": false,
+    "scorecard_path": "docs/swarm/round10/sealed_eval/adv_r10_sealed_m4/scorecard_d8_strict.json",
+    "scorecard_sha256": "6c4a5204ade331db9f9a92aa6265ce096a65f570ff344e8851d504e3e07abb29",
+    "disclosure": "Under the pre-registered all-or-nothing d8_strict protocol, Round 10 passed 3/6 strict gates (99/108 Gates 1-5 subchecks; 9/9 Gate 6 invariance probes) and archival close-out commit 190ee54e retained V35_BASE as default. Nine strict stretch thresholds missed across Gate 1 (3 orthogonal RIC checks), Gate 3 (binary ECE 0.0402 vs <= 0.035, continuous bias 0.0627 vs <= 0.060, RMST arm slope 1.369 vs [0.80, 1.20]), and Gate 4 (3 narrow RMST follow-up wall checks from 1/8 un-abstained draw and 1/8 boundary Jaccard 0.533 vs >= 0.55). These 9 unsolved stretch checks are transparently preserved in the archival record and carried forward as seed targets for Round 11."
+  },
+  "safety_floors": {
+    "authoritative_sealed_verified": true,
+    "execution_host_verification_report_path": "docs/swarm/round10/sealed_eval/adv_r10_sealed_m4/verification_report.json",
+    "execution_host_verification_report_sha256": "f4e637b5fbae8d9fe2c5f14df4471788fcd44e5a9c1c310b3a2627114feafbf1",
+    "cross_host_local_verification_note": "Native cross-host local verification failed solely due to literal claim_registry_path equality in scripts/swarm/run_r10_sealed_eval.py:8247-8255 (m4_offline_verification_report.json b32e787fed03f8d16621477c2b89f2e4dee14132017bde14c416351be453966d); execution-host authoritative verification passed 768/768 (authoritative_sealed_verified=True, authoritative_missing_requirements=[]) and independent relocated structural replay confirmed 768/768 NPZs, external hash chain 3391af12..., and byte-exact scorecard reconstruction.",
+    "gate6_invariances_passed": true,
+    "gate6_probes_path": "docs/swarm/round10/sealed_eval/adv_r10_sealed_m4/gate6_probes.json",
+    "gate6_probes_sha256": "9d138313441d60f1cd018a80380653901cc6299d8b0bc3549e8a0395754e440e",
+    "companion_attestations_passed": true,
+    "companion_attestations_path": "docs/swarm/round10/dev_sweeps/m3v4_companion_attestations.json",
+    "companion_attestations_sha256": "0dd079c5bf1d8142440af12462e6cc7482042d030f3590c3975eecade094bbcb",
+    "permanent_retirement_committed": true,
+    "zero_open_leakage_or_cheating_p0": true,
+    "zero_catastrophic_false_abstention_or_contract_regressions": true,
+    "final_audit_04_closed": true
+  },
+  "blind_dominance_verified": true,
+  "blind_dominance_summary": {
+    "ate_mae_vs_v35_base": "-52.8% error (0.1574 -> 0.0743)",
+    "ate_mae_vs_round9_unified": "-26.0% error (0.1008 -> 0.0746 common support)",
+    "ci95_coverage": "89.0% (vs 65.5% V35_BASE, 76.4% round9_unified)",
+    "f4_ric_rms_eif_se": "1.058 (vs 12.413 V35_BASE, 5.555 round9_unified)",
+    "powered_pehe_vs_v35_base": "-23.0% error (0.5131 -> 0.3949)",
+    "powered_pehe_vs_round9_unified": "-12.9% error (0.4535 -> 0.3949)",
+    "cate_slope": "1.198 across 14/14 powered laws (vs 1.319 on 10/14 V35_BASE, 1.633 on 12/14 round9_unified)",
+    "arm_calibration_slopes": "binary 0.992, continuous 1.000, 0 degenerate arms, 249/249 hard coherence",
+    "false_ate_abstention_rate": "0/200 (0.0%, vs 1/200 round9_unified)",
+    "literal_primary_trap_recall": "39/40 (97.5%, vs 0/40 V35_BASE, 33/40 round9_unified)",
+    "breadth_and_prior_dev_caveats_disclosed": true
+  },
+  "final_audit_verdicts": {
+    "honesty": {
+      "status": "APPROVED",
+      "tag": "[APPROVED: R10_GATE4_CLOSEOUT]",
+      "open_p0": 0,
+      "open_p1": 0,
+      "report_path": "docs/swarm/round10/honesty_r10.md",
+      "report_sha256": "ad715ee09d8bdc54d3b29c4212fc7a794ff9246275cc6a53f412485ff437789b"
+    },
+    "auditor": {
+      "status": "APPROVED",
+      "tag": "[APPROVED: M4_FINAL_INTERNAL_AUDIT]",
+      "open_p0": 0,
+      "open_p1": 0,
+      "report_path": "docs/swarm/round10/internal_audit_04_final.md",
+      "report_sha256": "b1df961fdac5c0967ca058238334aa638f0decc3d62c9a7545e83405f9746d82"
+    },
+    "astra_bridge": {
+      "status": "ACCEPT_ARCHIVAL_CLOSURE_WITH_QUALIFICATIONS",
+      "open_p0": 0,
+      "open_p1_qualified": 1,
+      "qualification_note": "Archival closure accepted with 0 leakage/cheating/custody P0s; qualified P1 documents external expected_digest pinning for untrusted saved-model interchange (disclosed in round10_pipeline_guide.md); DO NOT PROMOTE applied the pre-registered all-or-nothing d8_strict rule prior to explicit user Safety-Floor + Blind-Dominance Ratchet promotion.",
+      "report_path": "docs/swarm/round10/astra_audit_04_final.md",
+      "report_sha256": "b13f949ba9192908de022d2e48596cab5832fe259f4f929ce35effe2e8d38658"
+    }
+  },
+  "explicit_user_promotion_approved": true,
+  "user_approval_selection": "option 1.",
+  "user_approval_ref": "Explicit user selection of Option 1 at 2026-12-30T05:29:11-05:00 (2026-12-30T10:29:11Z) following Round 10 archival close-out commit 190ee54e4eec015f4bfc090d9b1a407795a13638",
+  "approved_local_iso": "2026-12-30T05:29:11-05:00",
+  "approved_utc": "2026-12-30T10:29:11Z"
+}

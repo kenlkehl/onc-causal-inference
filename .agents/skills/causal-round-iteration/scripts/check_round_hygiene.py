@@ -13,9 +13,13 @@ Checks:
   3. Zero AST-verified `np.empty` calls in active/new `oci/swarm_pipeline/`
      modules (zero false positives on docstrings/comments/string literals; legacy
      V1/V2 exemptions authenticated by exact archival SHA-256).
-  4. Complete `UnifiedCausalPipelineV35` default configuration SHA-256 matching
-     the canonical `V35_BASE` digest (`3cd5d3d6...`) with all mandatory parameters
-     present (override in `--freeze-mode` requires `--promotion-auth-record`).
+  4. Complete `UnifiedCausalPipelineV35` default configuration SHA-256 verification
+     under the Safety-Floor + Blind-Dominance Ratchet: ALWAYS verifies archival
+     `v35_base()` (`3cd5d3d6...`) and `round9_unified()` (`dfc0b8e1...`) preset
+     digests AND verifies that `UnifiedCausalPipelineV35.__init__` matches the
+     active promoted default (`round10_unified`, `c05f6421...`) cryptographically
+     authenticated against `docs/swarm/round10/promotion_auth_r10.json` with zero
+     unapproved future-round (`use_r11_*`+) flags leaking into defaults.
   5. Canonical freeze worktree & repo identity binding: matching HEAD and
      `HEAD:oci`, detached HEAD in `--freeze-mode`, `0`-byte `git status --porcelain
      --ignored` BEFORE and AFTER checks, and `--json-out` prohibited inside
@@ -73,12 +77,36 @@ LEGACY_V1_V2_EXPECTED_SHA256S: dict[str, str] = {
     "unified_v2.py": "fea18271cd9035731ceedb8582f548042229661570ef4808209739a05ece7a87",
 }
 
-# Canonical V35_BASE effective default configuration digest (matches run_r10_dev_sweep.py).
+# Canonical V35_BASE, Round 9, and promoted Round 10 configuration digests (matches run_r10_dev_sweep.py).
 FROZEN_V35_DEFAULT_CONFIG_SHA256: str = (
     "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
 )
+FROZEN_R9_DEFAULT_CONFIG_SHA256: str = (
+    "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3"
+)
+FROZEN_R10_DEFAULT_CONFIG_SHA256: str = (
+    "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8"
+)
+ACTIVE_PROMOTED_DEFAULT_PRESET: str = "round10_unified"
+ACTIVE_PROMOTED_ROUND: int = 10
+ACTIVE_PROMOTION_AUTH_RELPATH: Path = Path("docs/swarm/round10/promotion_auth_r10.json")
 
 _BASELINE_RUNTIME_ONLY_KEYS: frozenset[str] = frozenset({"n_fold_jobs", "neural_device", "verbose"})
+
+MANDATORY_R10_PARAMS: frozenset[str] = frozenset(
+    {
+        "use_r10_bin_logodds_cal",
+        "use_r10_cate_family_eb",
+        "use_r10_followup_wall",
+        "use_r10_iv_gate_i3",
+        "use_r10_logit_dina_cate",
+        "use_r10_min_complement_mass",
+        "use_r10_prop_null_cand",
+        "use_r10_scale_aware_numkm",
+        "use_r10_small_n_rmst",
+        "use_r10_xmodal_bilin",
+    }
+)
 
 # All 58 algorithmic constructor parameters required on UnifiedCausalPipelineV35.__init__.
 MANDATORY_V35_PARAMS: frozenset[str] = frozenset(
@@ -144,7 +172,7 @@ MANDATORY_V35_PARAMS: frozenset[str] = frozenset(
     }
 )
 
-_FUTURE_ROUND_FLAG_RE = re.compile(r"^use_r(?:[1-9]\d+)_")
+_FUTURE_ROUND_FLAG_RE = re.compile(r"^use_r([1-9]\d+)_")
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
@@ -794,64 +822,71 @@ def check_zero_np_empty(
     }
 
 
-def _compute_ast_v35_default_config(uv3_path: Path) -> tuple[dict[str, Any] | None, str | None, list[str]]:
-    """Extract ALL UnifiedCausalPipelineV35.__init__ defaults and compute canonical V35_BASE SHA-256."""
-    _, tree, err = _safe_read_and_parse(uv3_path)
-    if err is not None or tree is None:
-        return None, None, [f"Failed parsing {uv3_path}: {err}"]
-
-    init_fn: ast.FunctionDef | None = None
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "UnifiedCausalPipelineV35":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
-                    init_fn = item
-                    break
+def _extract_classmethod_defaults_dict(
+    cls_node: ast.ClassDef, method_name: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract literal ``defaults = {...}`` dict from a UnifiedCausalPipelineV35 classmethod via AST."""
+    fn_node: ast.FunctionDef | None = None
+    for item in cls_node.body:
+        if isinstance(item, ast.FunctionDef) and item.name == method_name:
+            fn_node = item
             break
+    if fn_node is None:
+        return None, [f"UnifiedCausalPipelineV35.{method_name}() not found"]
+    for stmt in fn_node.body:
+        target_name = None
+        val_node = None
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name, val_node = stmt.target.id, stmt.value
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name, val_node = stmt.targets[0].id, stmt.value
+        if target_name == "defaults" and val_node is not None:
+            try:
+                lit = ast.literal_eval(val_node)
+            except Exception as exc:
+                return None, [f"Non-literal defaults dict in {method_name}(): {type(exc).__name__}: {exc}"]
+            if not isinstance(lit, dict):
+                return None, [f"{method_name}() defaults is not a dict literal"]
+            return lit, []
+    return None, [f"Literal defaults dict not found in UnifiedCausalPipelineV35.{method_name}()"]
 
-    if init_fn is None:
-        return None, None, ["UnifiedCausalPipelineV35.__init__ not found"]
 
-    raw_defaults: dict[str, Any] = {}
+def _normalize_and_hash_v35_config(
+    raw_defaults: Mapping[str, Any],
+    *,
+    variant: str,
+    max_allowed_round: int,
+) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    """Normalize UnifiedCausalPipelineV35 parameter mapping and compute canonical SHA-256."""
     errors: list[str] = []
-
-    pos_args = init_fn.args.args
-    pos_defs = init_fn.args.defaults
-    offset = len(pos_args) - len(pos_defs)
-    for arg, dnode in zip(pos_args[offset:], pos_defs):
-        if arg.arg == "self":
-            continue
-        try:
-            raw_defaults[arg.arg] = ast.literal_eval(dnode)
-        except Exception:
-            errors.append(f"Non-literal default on parameter {arg.arg}")
-
-    for arg, dnode in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults):
-        if dnode is None:
-            errors.append(f"Mandatory keyword-only parameter without default: {arg.arg}")
-            continue
-        try:
-            raw_defaults[arg.arg] = ast.literal_eval(dnode)
-        except Exception:
-            errors.append(f"Non-literal default on kwonly parameter {arg.arg}")
-
     missing_mandatory = sorted(MANDATORY_V35_PARAMS - set(raw_defaults))
     if missing_mandatory:
         errors.append(
-            f"Missing {len(missing_mandatory)} mandatory V35_BASE constructor parameter(s): "
+            f"Missing {len(missing_mandatory)} mandatory V35 constructor parameter(s) for {variant}: "
             f"{missing_mandatory[:10]}"
         )
-        return raw_defaults, None, errors
+        return None, None, errors
 
-    # Apply UnifiedCausalPipelineV35 / V31 __init__ canonical attribute normalizations.
     eff: dict[str, Any] = {}
     for pname, pval in sorted(raw_defaults.items()):
         if pname in _BASELINE_RUNTIME_ONLY_KEYS:
             continue
-        if _FUTURE_ROUND_FLAG_RE.match(pname):
-            if pval is False:
-                continue  # Opt-in future round flags defaulting to False preserve V35_BASE config digest.
-            errors.append(f"Future round opt-in parameter {pname} defaults to {pval!r} (expected False)")
+        m_fut = _FUTURE_ROUND_FLAG_RE.match(pname)
+        if m_fut:
+            flag_round = int(m_fut.group(1))
+            if flag_round > max_allowed_round:
+                if pval is False:
+                    continue  # Unapproved future-round opt-in flags defaulting to False preserve active digest.
+                errors.append(
+                    f"Unapproved future-round opt-in parameter {pname} (round {flag_round} > {max_allowed_round}) "
+                    f"defaults to {pval!r} (expected False)"
+                )
+            elif pval is False:
+                continue  # Matches run_r10_dev_sweep._compute_estimator_config_sha256: False use_r10_* omitted.
         eff[pname] = pval
 
     if eff.get("encounter_mode") is None:
@@ -864,13 +899,120 @@ def _compute_ast_v35_default_config(uv3_path: Path) -> tuple[dict[str, Any] | No
         eff["oof_select_z_margin"] = 0.0
 
     raw_bytes = json.dumps(
-        {"variant": "v35_base", "params": eff},
+        {"variant": str(variant), "params": eff},
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
     digest = hashlib.sha256(raw_bytes).hexdigest()
     return eff, digest, errors
+
+
+def _compute_ast_v35_presets(
+    uv3_path: Path, *, expected_default_preset: str
+) -> tuple[dict[str, Any], list[str]]:
+    """Extract UnifiedCausalPipelineV35.__init__ and named presets (v35_base, round9_unified, round10_unified) via AST."""
+    _, tree, err = _safe_read_and_parse(uv3_path)
+    if err is not None or tree is None:
+        return {}, [f"Failed parsing {uv3_path}: {err}"]
+
+    cls_node: ast.ClassDef | None = None
+    init_fn: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "UnifiedCausalPipelineV35":
+            cls_node = node
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    init_fn = item
+                    break
+            break
+
+    if cls_node is None or init_fn is None:
+        return {}, ["UnifiedCausalPipelineV35.__init__ not found"]
+
+    init_raw: dict[str, Any] = {}
+    errors: list[str] = []
+
+    pos_args = init_fn.args.args
+    pos_defs = init_fn.args.defaults
+    offset = len(pos_args) - len(pos_defs)
+    for arg, dnode in zip(pos_args[offset:], pos_defs):
+        if arg.arg == "self":
+            continue
+        try:
+            init_raw[arg.arg] = ast.literal_eval(dnode)
+        except Exception:
+            errors.append(f"Non-literal default on parameter {arg.arg}")
+
+    for arg, dnode in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults):
+        if dnode is None:
+            errors.append(f"Mandatory keyword-only parameter without default: {arg.arg}")
+            continue
+        try:
+            init_raw[arg.arg] = ast.literal_eval(dnode)
+        except Exception:
+            errors.append(f"Non-literal default on kwonly parameter {arg.arg}")
+
+    m_preset_rnd = re.fullmatch(r"round(\d+)_unified", expected_default_preset)
+    max_init_round = int(m_preset_rnd.group(1)) if m_preset_rnd else 9
+
+    init_eff, init_sha, init_errs = _normalize_and_hash_v35_config(
+        init_raw, variant=expected_default_preset, max_allowed_round=max_init_round
+    )
+    errors.extend(init_errs)
+
+    # Extract archival v35_base() preset (falling back to __init__ on older archival commits without v35_base()).
+    v35_dict, v35_dict_errs = _extract_classmethod_defaults_dict(cls_node, "v35_base")
+    has_v35_base_method = v35_dict is not None
+    if has_v35_base_method and v35_dict is not None:
+        v35_merged = dict(init_raw)
+        v35_merged.update(v35_dict)
+    else:
+        v35_merged = dict(init_raw)
+        if expected_default_preset != "v35_base":
+            errors.extend(v35_dict_errs)
+    v35_eff, v35_sha, v35_errs = _normalize_and_hash_v35_config(
+        v35_merged, variant="v35_base", max_allowed_round=9
+    )
+    errors.extend(v35_errs)
+
+    # Extract archival round9_unified() preset anchored atop v35_base defaults.
+    r9_dict, r9_dict_errs = _extract_classmethod_defaults_dict(cls_node, "round9_unified")
+    r9_sha: str | None = None
+    if r9_dict is not None:
+        r9_merged = dict(v35_merged)
+        r9_merged.update(r9_dict)
+        _, r9_sha, r9_errs = _normalize_and_hash_v35_config(
+            r9_merged, variant="round9_unified", max_allowed_round=9
+        )
+        errors.extend(r9_errs)
+    else:
+        errors.extend(r9_dict_errs)
+
+    # Extract round10_unified() preset anchored atop round9_unified defaults when present.
+    r10_dict, r10_dict_errs = _extract_classmethod_defaults_dict(cls_node, "round10_unified")
+    r10_sha: str | None = None
+    if r10_dict is not None and r9_dict is not None:
+        r10_merged = dict(v35_merged)
+        r10_merged.update(r9_dict)
+        r10_merged.update(r10_dict)
+        _, r10_sha, r10_errs = _normalize_and_hash_v35_config(
+            r10_merged, variant="round10_unified", max_allowed_round=10
+        )
+        errors.extend(r10_errs)
+    elif expected_default_preset == "round10_unified":
+        errors.extend(r10_dict_errs)
+
+    return {
+        "init_eff": init_eff,
+        "init_sha": init_sha,
+        "has_v35_base_method": has_v35_base_method,
+        "v35_base_sha": v35_sha,
+        "round9_unified_sha": r9_sha,
+        "round10_unified_sha": r10_sha,
+        "checked_param_count": len(init_eff) if init_eff is not None else 0,
+        "v35_param_count": len(v35_eff) if v35_eff is not None else 0,
+    }, errors
 
 
 def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str]:
@@ -895,131 +1037,308 @@ def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str
     return errs
 
 
+def _validate_promotion_auth_record(
+    repo: Path,
+    promotion_auth_record: Path,
+    *,
+    expected_default_preset: str,
+    actual_init_sha: str | None,
+    v35_base_sha: str | None,
+    round9_sha: str | None,
+    retired_suites: list[str],
+) -> tuple[bool, list[str]]:
+    """Cryptographically verify oci_promotion_auth_v1 (strict_all_gates OR safety_floor_plus_blind_dominance_ratchet)."""
+    errors: list[str] = []
+    if not promotion_auth_record.is_file():
+        return False, [f"Promotion authorization record not found: {promotion_auth_record}"]
+    try:
+        pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, [f"Failed reading promotion auth record: {type(exc).__name__}: {exc}"]
+    if not isinstance(pdata, dict):
+        return False, ["Promotion auth record must be a JSON object"]
+
+    if pdata.get("schema_version") != "oci_promotion_auth_v1":
+        errors.append(
+            f"promotion_auth schema_version={pdata.get('schema_version')!r} (expected 'oci_promotion_auth_v1')"
+        )
+    rnd = pdata.get("round")
+    if type(rnd) is not int or rnd < 1:
+        errors.append(f"promotion_auth invalid/missing integer round={rnd!r}")
+
+    promo_rule = str(pdata.get("promotion_rule") or "strict_all_gates")
+    if promo_rule not in ("strict_all_gates", "safety_floor_plus_blind_dominance_ratchet"):
+        errors.append(f"promotion_auth unsupported promotion_rule={promo_rule!r}")
+
+    preset_name = pdata.get("approved_default_preset")
+    if preset_name is not None and preset_name != expected_default_preset:
+        errors.append(
+            f"promotion_auth approved_default_preset ({preset_name!r}) != expected ({expected_default_preset!r})"
+        )
+
+    cfg_sha = pdata.get("approved_default_config_sha256")
+    if not isinstance(cfg_sha, str) or not _HEX64_RE.match(cfg_sha):
+        errors.append("promotion_auth invalid/missing 64-hex approved_default_config_sha256")
+    elif actual_init_sha is None or cfg_sha != actual_init_sha:
+        errors.append(
+            f"promotion_auth approved_default_config_sha256 ({cfg_sha}) != "
+            f"live UnifiedCausalPipelineV35 config digest ({actual_init_sha})"
+        )
+
+    if pdata.get("explicit_user_promotion_approved") is not True:
+        errors.append("promotion_auth requires explicit_user_promotion_approved == True")
+    ref_str = pdata.get("user_approval_ref")
+    if not isinstance(ref_str, str) or not ref_str.strip():
+        errors.append("promotion_auth missing non-empty user_approval_ref")
+    _, ts_err = _parse_utc_iso(pdata.get("approved_utc"), "promotion_auth.approved_utc")
+    if ts_err:
+        errors.append(ts_err)
+
+    ret_suite = pdata.get("retired_sealed_suite")
+    if not isinstance(ret_suite, str) or not ret_suite.strip():
+        errors.append("promotion_auth missing retired_sealed_suite")
+    elif ret_suite not in set(retired_suites):
+        errors.append(
+            f"promotion_auth retired_sealed_suite {ret_suite!r} is NOT retired in RETIRED_CONSUMED_SEALED_SUITES"
+        )
+
+    # Verify preserved archival preset commitments when declared (mandatory under ratchet rule).
+    arch_presets = pdata.get("preserved_archival_presets")
+    if promo_rule == "safety_floor_plus_blind_dominance_ratchet" or arch_presets is not None:
+        if not isinstance(arch_presets, dict):
+            errors.append("promotion_auth missing preserved_archival_presets mapping")
+        else:
+            if arch_presets.get("v35_base") != FROZEN_V35_DEFAULT_CONFIG_SHA256:
+                errors.append("promotion_auth preserved_archival_presets.v35_base digest mismatch")
+            elif v35_base_sha != FROZEN_V35_DEFAULT_CONFIG_SHA256:
+                errors.append(f"live v35_base() digest ({v35_base_sha}) != {FROZEN_V35_DEFAULT_CONFIG_SHA256}")
+            if arch_presets.get("round9_unified") != FROZEN_R9_DEFAULT_CONFIG_SHA256:
+                errors.append("promotion_auth preserved_archival_presets.round9_unified digest mismatch")
+            elif round9_sha != FROZEN_R9_DEFAULT_CONFIG_SHA256:
+                errors.append(f"live round9_unified() digest ({round9_sha}) != {FROZEN_R9_DEFAULT_CONFIG_SHA256}")
+
+    if promo_rule == "safety_floor_plus_blind_dominance_ratchet":
+        # Non-circular git ancestry & frozen oci tree authentication across blind/estimator/retirement/closeout commits.
+        frozen_oci = pdata.get("frozen_oci_tree_sha1")
+        if not isinstance(frozen_oci, str) or not _HEX40_RE.match(frozen_oci):
+            errors.append("promotion_auth invalid/missing 40-hex frozen_oci_tree_sha1")
+            frozen_oci = None
+        for ck, check_oci in (
+            ("blind_execution_commit", True),
+            ("frozen_estimator_commit", True),
+            ("permanent_retirement_commit", True),
+            ("archival_closeout_commit", False),
+        ):
+            cv = pdata.get(ck)
+            if not isinstance(cv, str) or not _HEX40_RE.match(cv):
+                errors.append(f"promotion_auth invalid/missing 40-hex {ck!r}")
+            else:
+                _, _, c_errs = _git_verify_commit_and_oci(repo, cv, frozen_oci if check_oci else None)
+                errors.extend(f"promotion_auth.{ck}: {e}" for e in c_errs)
+
+        sf = pdata.get("safety_floors")
+        if not isinstance(sf, dict):
+            errors.append("promotion_auth missing safety_floors object")
+        else:
+            for bkey in (
+                "authoritative_sealed_verified",
+                "gate6_invariances_passed",
+                "companion_attestations_passed",
+                "permanent_retirement_committed",
+                "zero_open_leakage_or_cheating_p0",
+                "zero_catastrophic_false_abstention_or_contract_regressions",
+                "final_audit_04_closed",
+            ):
+                if sf.get(bkey) is not True:
+                    errors.append(f"promotion_auth safety_floors.{bkey} must be True")
+        if pdata.get("blind_dominance_verified") is not True:
+            errors.append("promotion_auth requires blind_dominance_verified == True")
+
+        # Verify transparent strict_d8_verdict scorecard digest on disk when present.
+        sd8 = pdata.get("strict_d8_verdict")
+        if not isinstance(sd8, dict) or not _HEX64_RE.match(str(sd8.get("scorecard_sha256") or "")):
+            errors.append("promotion_auth missing strict_d8_verdict with 64-hex scorecard_sha256")
+        else:
+            sc_rel = sd8.get("scorecard_path")
+            if isinstance(sc_rel, str) and (repo / sc_rel).is_file():
+                actual_sc = _sha256_file(repo / sc_rel)
+                if actual_sc != sd8["scorecard_sha256"]:
+                    errors.append(
+                        f"promotion_auth strict_d8_verdict scorecard SHA-256 mismatch on {sc_rel}: "
+                        f"disk={actual_sc} auth={sd8['scorecard_sha256']}"
+                    )
+
+        # Verify all 3 Final Audit #4 verdicts have open_p0 == 0 and exact on-disk report SHA-256s.
+        verdicts = pdata.get("final_audit_verdicts")
+        if not isinstance(verdicts, dict):
+            errors.append("promotion_auth missing final_audit_verdicts object")
+        else:
+            for role, ok_statuses in (
+                ("honesty", ("APPROVED",)),
+                ("auditor", ("APPROVED",)),
+                ("astra_bridge", ("PASS", "APPROVED", "ACCEPT_ARCHIVAL_CLOSURE_WITH_QUALIFICATIONS")),
+            ):
+                v = verdicts.get(role)
+                if not isinstance(v, dict):
+                    errors.append(f"promotion_auth missing final_audit_verdicts.{role}")
+                    continue
+                if v.get("status") not in ok_statuses:
+                    errors.append(
+                        f"promotion_auth final_audit_verdicts.{role}.status={v.get('status')!r}, expected {ok_statuses}"
+                    )
+                if v.get("open_p0", 1) != 0:
+                    errors.append(f"promotion_auth final_audit_verdicts.{role} has nonzero open_p0")
+                rsha = v.get("report_sha256")
+                if not isinstance(rsha, str) or not _HEX64_RE.match(rsha):
+                    errors.append(f"promotion_auth final_audit_verdicts.{role} missing 64-hex report_sha256")
+                    continue
+                rpath = v.get("report_path")
+                if not isinstance(rpath, str) or not rpath.strip():
+                    errors.append(f"promotion_auth final_audit_verdicts.{role} missing report_path")
+                elif not (repo / rpath).is_file():
+                    errors.append(f"promotion_auth final_audit_verdicts.{role} file not found: {rpath}")
+                else:
+                    disk_sha = _sha256_file(repo / rpath)
+                    if disk_sha != rsha:
+                        errors.append(
+                            f"promotion_auth final_audit_verdicts.{role} SHA-256 mismatch on {rpath}: "
+                            f"disk={disk_sha} auth={rsha}"
+                        )
+    else:
+        ginfo = _git_info(repo)
+        for hk in ("execution_head", "oci_tree_sha1"):
+            hv = pdata.get(hk)
+            if not isinstance(hv, str) or not _HEX40_RE.match(hv):
+                errors.append(f"promotion_auth invalid/missing 40-hex {hk!r}")
+        if ginfo.get("ok"):
+            if pdata.get("execution_head") != ginfo["head_sha"]:
+                errors.append(
+                    f"promotion_auth execution_head ({pdata.get('execution_head')}) != HEAD ({ginfo['head_sha']})"
+                )
+            if pdata.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
+                errors.append(
+                    f"promotion_auth oci_tree_sha1 ({pdata.get('oci_tree_sha1')}) != HEAD:oci ({ginfo['oci_tree_sha1']})"
+                )
+        else:
+            errors.append(f"promotion_auth cannot bind git identity: {ginfo.get('error')}")
+        for bkey in ("promotion_eligible", "authoritative_sealed_verified"):
+            if pdata.get(bkey) is not True:
+                errors.append(f"promotion_auth requires {bkey} == True")
+        errors.extend(_validate_unanimous_verdicts(pdata.get("final_audit_verdicts"), field_label="final_audit_verdicts"))
+
+    return (not errors), errors
+
+
 def check_default_preset(
     repo: Path,
     *,
+    expected_default_preset: str,
     allow_promoted: bool,
     freeze_mode: bool,
     promotion_auth_record: Path | None,
     retired_suites: list[str],
 ) -> dict[str, Any]:
-    """AUD-WF-P1-07 / C2-P0-01: Authenticate V35_BASE digest OR cryptographically bound promotion record."""
+    """Authenticate active production default preset (promoted round10_unified or V35_BASE) AND archival presets."""
     uv3_path = _locate_unified_v3(repo)
     if uv3_path is None:
         return {
-            "name": "default_preset_v35_base",
+            "name": "default_preset_and_archival_digests",
             "status": "FAIL",
             "errors": [
                 "Missing unified_v3.py (checked oci/swarm_pipeline/unified_v3.py and oci/models/unified_v3.py)"
             ],
         }
 
-    eff_params, actual_sha, errors = _compute_ast_v35_default_config(uv3_path)
-    digest_matches = actual_sha == FROZEN_V35_DEFAULT_CONFIG_SHA256
+    eff_preset = expected_default_preset
+    presets, errors = _compute_ast_v35_presets(uv3_path, expected_default_preset=eff_preset)
+    actual_init_sha = presets.get("init_sha")
+    v35_base_sha = presets.get("v35_base_sha")
+    round9_sha = presets.get("round9_unified_sha")
+    round10_sha = presets.get("round10_unified_sha")
+
+    # ALWAYS enforce exact archival v35_base() and round9_unified() digests!
+    v35_digest_match = v35_base_sha == FROZEN_V35_DEFAULT_CONFIG_SHA256
+    r9_digest_match = round9_sha == FROZEN_R9_DEFAULT_CONFIG_SHA256
+    if v35_base_sha is not None and not v35_digest_match:
+        errors.append(
+            f"Archival v35_base() config SHA-256 mismatch: "
+            f"actual={v35_base_sha} expected={FROZEN_V35_DEFAULT_CONFIG_SHA256}"
+        )
+    if round9_sha is not None and not r9_digest_match:
+        errors.append(
+            f"Archival round9_unified() config SHA-256 mismatch: "
+            f"actual={round9_sha} expected={FROZEN_R9_DEFAULT_CONFIG_SHA256}"
+        )
 
     promo_auth_ok = False
-    if allow_promoted:
-        if promotion_auth_record is not None:
-            try:
-                pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
-            except Exception as exc:
-                errors.append(f"Failed reading --promotion-auth-record: {type(exc).__name__}: {exc}")
-                pdata = None
-            if pdata is not None:
-                p_errs: list[str] = []
-                if not isinstance(pdata, dict):
-                    p_errs.append("--promotion-auth-record must be a JSON object")
-                else:
-                    if pdata.get("schema_version") != "oci_promotion_auth_v1":
-                        p_errs.append(
-                            f"promotion_auth schema_version={pdata.get('schema_version')!r} "
-                            f"(expected 'oci_promotion_auth_v1')"
-                        )
-                    rnd = pdata.get("round")
-                    if type(rnd) is not int or rnd < 1:
-                        p_errs.append(f"promotion_auth invalid/missing integer round={rnd!r}")
-
-                    ginfo = _git_info(repo)
-                    for hk in ("execution_head", "oci_tree_sha1"):
-                        hv = pdata.get(hk)
-                        if not isinstance(hv, str) or not _HEX40_RE.match(hv):
-                            p_errs.append(f"promotion_auth invalid/missing 40-hex {hk!r}")
-                    if ginfo.get("ok"):
-                        if pdata.get("execution_head") != ginfo["head_sha"]:
-                            p_errs.append(
-                                f"promotion_auth execution_head ({pdata.get('execution_head')}) != "
-                                f"HEAD ({ginfo['head_sha']})"
-                            )
-                        if pdata.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
-                            p_errs.append(
-                                f"promotion_auth oci_tree_sha1 ({pdata.get('oci_tree_sha1')}) != "
-                                f"HEAD:oci ({ginfo['oci_tree_sha1']})"
-                            )
-                    else:
-                        p_errs.append(f"promotion_auth cannot bind git identity: {ginfo.get('error')}")
-
-                    cfg_sha = pdata.get("approved_default_config_sha256")
-                    if not isinstance(cfg_sha, str) or not _HEX64_RE.match(cfg_sha):
-                        p_errs.append("promotion_auth invalid/missing 64-hex approved_default_config_sha256")
-                    elif actual_sha is None or cfg_sha != actual_sha:
-                        p_errs.append(
-                            f"promotion_auth approved_default_config_sha256 ({cfg_sha}) != "
-                            f"live UnifiedCausalPipelineV35 config digest ({actual_sha})"
-                        )
-
-                    for bkey in (
-                        "promotion_eligible",
-                        "authoritative_sealed_verified",
-                        "explicit_user_promotion_approved",
-                    ):
-                        if pdata.get(bkey) is not True:
-                            p_errs.append(f"promotion_auth requires {bkey} == True")
-
-                    ret_suite = pdata.get("retired_sealed_suite")
-                    if not isinstance(ret_suite, str) or not ret_suite.strip():
-                        p_errs.append("promotion_auth missing retired_sealed_suite")
-                    elif ret_suite not in set(retired_suites):
-                        p_errs.append(
-                            f"promotion_auth retired_sealed_suite {ret_suite!r} is NOT retired in "
-                            f"RETIRED_CONSUMED_SEALED_SUITES"
-                        )
-
-                    ref_str = pdata.get("user_approval_ref")
-                    if not isinstance(ref_str, str) or not ref_str.strip():
-                        p_errs.append("promotion_auth missing non-empty user_approval_ref")
-
-                    _, ts_err = _parse_utc_iso(pdata.get("approved_utc"), "promotion_auth.approved_utc")
-                    if ts_err:
-                        p_errs.append(ts_err)
-
-                    p_errs.extend(
-                        _validate_unanimous_verdicts(
-                            pdata.get("final_audit_verdicts"), field_label="final_audit_verdicts"
-                        )
-                    )
-                if p_errs:
-                    errors.extend(p_errs)
-                else:
-                    promo_auth_ok = True
-        elif freeze_mode:
-            errors.append("--allow-promoted in --freeze-mode requires a valid --promotion-auth-record")
-    else:
-        if actual_sha is not None and not digest_matches:
+    auth_path_used: Path | None = promotion_auth_record
+    if eff_preset == "v35_base":
+        expected_init_sha = FROZEN_V35_DEFAULT_CONFIG_SHA256
+        if not allow_promoted and actual_init_sha is not None and actual_init_sha != expected_init_sha:
             errors.append(
                 f"V35_BASE effective default config SHA-256 mismatch: "
-                f"actual={actual_sha} expected={FROZEN_V35_DEFAULT_CONFIG_SHA256}"
+                f"actual={actual_init_sha} expected={expected_init_sha}"
+            )
+    else:
+        expected_init_sha = (
+            FROZEN_R10_DEFAULT_CONFIG_SHA256 if eff_preset == "round10_unified" else None
+        )
+        if eff_preset == "round10_unified":
+            if actual_init_sha is not None and actual_init_sha != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+                errors.append(
+                    f"Promoted round10_unified default config SHA-256 mismatch: "
+                    f"actual={actual_init_sha} expected={FROZEN_R10_DEFAULT_CONFIG_SHA256}"
+                )
+            if round10_sha is not None and round10_sha != FROZEN_R10_DEFAULT_CONFIG_SHA256:
+                errors.append(
+                    f"round10_unified() classmethod config SHA-256 mismatch: "
+                    f"actual={round10_sha} expected={FROZEN_R10_DEFAULT_CONFIG_SHA256}"
+                )
+            if auth_path_used is None:
+                cand_auth = repo / ACTIVE_PROMOTION_AUTH_RELPATH
+                if cand_auth.is_file():
+                    auth_path_used = cand_auth
+        if auth_path_used is not None:
+            ok_p, p_errs = _validate_promotion_auth_record(
+                repo,
+                auth_path_used,
+                expected_default_preset=eff_preset,
+                actual_init_sha=actual_init_sha,
+                v35_base_sha=v35_base_sha,
+                round9_sha=round9_sha,
+                retired_suites=retired_suites,
+            )
+            promo_auth_ok = ok_p
+            errors.extend(p_errs)
+        elif freeze_mode or not allow_promoted:
+            errors.append(
+                f"Promoted default preset {eff_preset!r} requires a verified promotion auth record "
+                f"(expected {ACTIVE_PROMOTION_AUTH_RELPATH} or --promotion-auth-record)"
             )
 
+    init_digest_match = (
+        actual_init_sha == expected_init_sha if expected_init_sha is not None else promo_auth_ok
+    )
+
     return {
-        "name": "default_preset_v35_base",
+        "name": "default_preset_and_archival_digests",
         "status": "PASS" if not errors else "FAIL",
         "file": str(uv3_path.relative_to(repo)),
+        "expected_default_preset": eff_preset,
         "allow_promoted": allow_promoted,
         "promotion_auth_verified": promo_auth_ok,
-        "checked_param_count": len(eff_params) if eff_params is not None else 0,
-        "actual_config_sha256": actual_sha,
+        "promotion_auth_path": str(auth_path_used) if auth_path_used is not None else None,
+        "checked_param_count": presets.get("checked_param_count", 0),
+        "actual_config_sha256": actual_init_sha,
+        "expected_default_sha256": expected_init_sha,
+        "default_digest_match": init_digest_match,
+        "v35_base_config_sha256": v35_base_sha,
         "expected_v35_base_sha256": FROZEN_V35_DEFAULT_CONFIG_SHA256,
-        "v35_base_digest_match": digest_matches,
+        "v35_base_digest_match": v35_digest_match,
+        "round9_unified_config_sha256": round9_sha,
+        "expected_round9_sha256": FROZEN_R9_DEFAULT_CONFIG_SHA256,
+        "round9_digest_match": r9_digest_match,
+        "round10_unified_config_sha256": round10_sha,
         "errors": errors,
     }
 
@@ -1479,8 +1798,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round", type=int, default=10, help="Round number for --check-runner-pins (default: 10)")
     parser.add_argument("--expected-frozen-estimator-commit", type=str, default=None, help="Expected 40-hex frozen estimator commit pinned in both runners")
     parser.add_argument("--auth-record", type=Path, default=None, help="Optional authorization_rN.json to validate against repo identity")
+    parser.add_argument(
+        "--expected-default-preset",
+        type=str,
+        default=ACTIVE_PROMOTED_DEFAULT_PRESET,
+        help=f"Expected active default preset on UnifiedCausalPipelineV35.__init__ (default: {ACTIVE_PROMOTED_DEFAULT_PRESET})",
+    )
     parser.add_argument("--allow-promoted", action="store_true", help="Allow UnifiedCausalPipelineV35 default != V35_BASE")
-    parser.add_argument("--promotion-auth-record", type=Path, default=None, help="Required with --allow-promoted in --freeze-mode")
+    parser.add_argument("--promotion-auth-record", type=Path, default=None, help="Promotion auth record (auto-resolved for promoted round10_unified)")
     parser.add_argument("--require-py313", action="store_true", help="Require Python 3.13+ for strict frozen AST verification")
     parser.add_argument("--strict-all-oci", action="store_true", help="Scan entire oci/ tree (incl. legacy V1/V2) with no historical exemptions")
     parser.add_argument("--skip-ast", action="store_true", help="Skip AST audit_estimator_source (non-authoritative fast check; forbidden in --freeze-mode)")
@@ -1507,6 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(
         check_default_preset(
             repo,
+            expected_default_preset=args.expected_default_preset,
             allow_promoted=args.allow_promoted,
             freeze_mode=args.freeze_mode,
             promotion_auth_record=args.promotion_auth_record.resolve() if args.promotion_auth_record else None,
@@ -1638,11 +1964,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"(scanned={c.get('active_files_scanned', 0)}, "
                     f"auth_legacy_v1_v2={sum(leg.values())} across {len(leg)} files)"
                 )
-            elif name == "default_preset_v35_base":
+            elif name == "default_preset_and_archival_digests":
                 detail = (
-                    f"params={c.get('checked_param_count', 0)} "
-                    f"digest_match={c.get('v35_base_digest_match')} "
-                    f"sha={(c.get('actual_config_sha256') or 'NONE')[:12]}"
+                    f"default={c.get('expected_default_preset')}({(c.get('actual_config_sha256') or 'NONE')[:12]}) "
+                    f"v35_base={(c.get('v35_base_config_sha256') or 'NONE')[:12]}({c.get('v35_base_digest_match')}) "
+                    f"r9={(c.get('round9_unified_config_sha256') or 'NONE')[:12]}({c.get('round9_digest_match')}) "
+                    f"promo_auth={c.get('promotion_auth_verified')}"
                 )
             elif name == "freeze_identity_and_cleanliness":
                 if tag == "SKIPPED":

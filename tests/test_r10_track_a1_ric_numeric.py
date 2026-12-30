@@ -89,36 +89,41 @@ def test_r10_track_a1_hygiene_and_backward_parity() -> None:
             elif isinstance(node, ast.ImportFrom):
                 assert not (node.module or "").startswith("benchmarks"), f"Forbidden benchmarks import in {rel}"
 
-    # 2. Entrypoint flag parity: V35_BASE and round9_unified strictly untouched
-    base = UnifiedCausalPipelineV35()
+    # 2. Entrypoint flag parity: archival v35_base() and round9_unified() preserved;
+    #    default UnifiedCausalPipelineV35() matches promoted round10_unified()
+    base = UnifiedCausalPipelineV35.v35_base()
     assert base.use_r10_xmodal_bilin is False
     assert base.use_r10_scale_aware_numkm is False
     assert base.use_r10_logit_dina_cate is False
+    assert base.use_arm_calibration is False
+    assert base.encounter_mode == "off"
 
     r9 = UnifiedCausalPipelineV35.round9_unified()
     assert r9.use_r10_xmodal_bilin is False
     assert r9.use_r10_scale_aware_numkm is False
     assert r9.use_r10_logit_dina_cate is False
 
+    default_est = UnifiedCausalPipelineV35()
     r10 = UnifiedCausalPipelineV35.round10_unified()
-    assert r10.use_r10_xmodal_bilin is True
-    assert r10.use_r10_scale_aware_numkm is True
-    assert r10.use_r10_logit_dina_cate is True
-    assert r10.use_r10_iv_gate_i3 is True
-    assert r10.use_r10_followup_wall is True
-    assert r10.use_r10_min_complement_mass is True
-    assert r10.use_r10_small_n_rmst is True
-    assert r10.use_r10_cate_family_eb is True
-    assert r10.use_r10_bin_logodds_cal is True
-    assert r10.use_r10_prop_null_cand is True
-    # Inherits all Round 9 flags cleanly
-    assert r10.use_arm_calibration is True
-    assert r10.use_modality_presence is True
-    assert r10.encounter_mode == "sequence"
-    assert r10.use_cross_modal_riesz is True
-    assert r10.use_paraphrase_numkm is True
-    assert r10.use_r9_nonlinear_screen is True
-    assert r10.use_feasibility_gates is True
+    for est_check in (default_est, r10):
+        assert est_check.use_r10_xmodal_bilin is True
+        assert est_check.use_r10_scale_aware_numkm is True
+        assert est_check.use_r10_logit_dina_cate is True
+        assert est_check.use_r10_iv_gate_i3 is True
+        assert est_check.use_r10_followup_wall is True
+        assert est_check.use_r10_min_complement_mass is True
+        assert est_check.use_r10_small_n_rmst is True
+        assert est_check.use_r10_cate_family_eb is True
+        assert est_check.use_r10_bin_logodds_cal is True
+        assert est_check.use_r10_prop_null_cand is True
+        # Inherits all Round 9 flags cleanly
+        assert est_check.use_arm_calibration is True
+        assert est_check.use_modality_presence is True
+        assert est_check.encounter_mode == "sequence"
+        assert est_check.use_cross_modal_riesz is True
+        assert est_check.use_paraphrase_numkm is True
+        assert est_check.use_r9_nonlinear_screen is True
+        assert est_check.use_feasibility_gates is True
 
     r10_nocad = UnifiedCausalPipelineV35.round10_unified(exclude_cadence=True)
     assert r10_nocad.exclude_cadence is True

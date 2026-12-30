@@ -1749,7 +1749,8 @@ def _build_estimator(variant: str, overrides: Mapping[str, Any]) -> Any:
     base_kw: dict[str, Any] = {"n_fold_jobs": 1, "neural_device": "cpu"}
     base_kw.update(dict(overrides))
     if variant == "v35_base":
-        return UnifiedCausalPipelineV35(**base_kw)
+        v35_ctor = getattr(UnifiedCausalPipelineV35, "v35_base", UnifiedCausalPipelineV35)
+        return v35_ctor(**base_kw)
     if variant == "round9_unified":
         if not hasattr(UnifiedCausalPipelineV35, "round9_unified"):
             raise AttributeError(

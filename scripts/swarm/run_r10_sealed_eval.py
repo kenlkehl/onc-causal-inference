@@ -5623,7 +5623,8 @@ def _build_r10_estimator(variant: str, *, verify_default_config: bool = True) ->
 
     base_kw: dict[str, Any] = {"n_fold_jobs": 1, "neural_device": "cpu"}
     if variant == "v35_base":
-        est = UnifiedCausalPipelineV35(**base_kw)
+        v35_ctor = getattr(UnifiedCausalPipelineV35, "v35_base", UnifiedCausalPipelineV35)
+        est = v35_ctor(**base_kw)
     elif variant == "round9_unified":
         if not hasattr(UnifiedCausalPipelineV35, "round9_unified"):
             raise AttributeError(

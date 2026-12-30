@@ -444,15 +444,19 @@ def _build_estimator_and_config_sha(model_name: str, *, n_fold_jobs: int, neural
 
     kw: dict[str, Any] = {"n_fold_jobs": int(n_fold_jobs), "neural_device": str(neural_device)}
     norm = model_name.strip()
-    if norm.lower() in ("v35_base", "base", "default"):
-        est = UnifiedCausalPipelineV35(**kw)
+    if norm.lower() in ("v35_base", "base"):
+        v35_ctor = getattr(UnifiedCausalPipelineV35, "v35_base", UnifiedCausalPipelineV35)
+        est = v35_ctor(**kw)
         canon_variant = "v35_base"
+    elif norm.lower() == "default":
+        est = UnifiedCausalPipelineV35(**kw)
+        canon_variant = "round10_unified" if bool(getattr(est, "use_r10_xmodal_bilin", False)) else "v35_base"
     elif hasattr(UnifiedCausalPipelineV35, norm) and callable(getattr(UnifiedCausalPipelineV35, norm)):
         est = getattr(UnifiedCausalPipelineV35, norm)(**kw)
         canon_variant = norm
     else:
         raise ValueError(
-            f"Unknown model preset {model_name!r}; expected 'V35_BASE' or a UnifiedCausalPipelineV35 classmethod."
+            f"Unknown model preset {model_name!r}; expected 'V35_BASE', 'default', or a UnifiedCausalPipelineV35 classmethod."
         )
 
     sig = inspect.signature(UnifiedCausalPipelineV35.__init__)

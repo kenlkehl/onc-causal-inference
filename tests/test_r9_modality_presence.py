@@ -224,10 +224,10 @@ def test_e2e_whole_modality_informative_missingness_improves_and_respects_exclud
         "r9_mod_miss", "continuous", "longitudinal_text_only",
         A[:n_ctx], Y, n_q, histories_ctx=hists[:n_ctx], histories_q=hists[n_ctx:],
     )
-    p_base = UnifiedCausalPipelineV35(
+    p_base = UnifiedCausalPipelineV35.v35_base(
         n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, use_modality_presence=False
     ).fit_predict(st, seed=0)
-    p_mod = UnifiedCausalPipelineV35(
+    p_mod = UnifiedCausalPipelineV35.v35_base(
         n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, use_modality_presence=True
     ).fit_predict(st, seed=0)
 
@@ -238,11 +238,11 @@ def test_e2e_whole_modality_informative_missingness_improves_and_respects_exclud
     assert p_mod.extra["capture_state_shift"]["any_unseen_query_capture_state"] is False
 
     # exclude_cadence=True strips modality_presence cleanly -> exact parity with BASE exclude_cadence=True
-    p_ex_base = UnifiedCausalPipelineV35(
+    p_ex_base = UnifiedCausalPipelineV35.v35_base(
         n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False,
         exclude_cadence=True, use_modality_presence=False,
     ).fit_predict(st, seed=0)
-    p_ex_mod = UnifiedCausalPipelineV35(
+    p_ex_mod = UnifiedCausalPipelineV35.v35_base(
         n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False,
         exclude_cadence=True, use_modality_presence=True,
     ).fit_predict(st, seed=0)

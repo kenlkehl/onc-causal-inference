@@ -428,7 +428,7 @@ def test_r8a4b_pipeline_end_to_end_wiring_and_defaults():
     """Pipeline defaults unchanged; use_followup_support + encounter_mode='bag' wires cleanly and preserves 6-key schema."""
     import json
 
-    default_est = u.UnifiedCausalPipelineV35()
+    default_est = u.UnifiedCausalPipelineV35.v35_base()
     assert default_est.encounter_mode == "off"
     assert default_est.encounter_rich_features is False
     assert default_est.use_wide_screen is False
@@ -436,7 +436,7 @@ def test_r8a4b_pipeline_end_to_end_wiring_and_defaults():
     assert default_est.use_cross_modal_riesz is False
 
     s = _encounter_rmst_study(wall=True, seed=0)
-    est = u.UnifiedCausalPipelineV35(
+    est = u.UnifiedCausalPipelineV35.v35_base(
         n_folds=5,
         n_fold_jobs=1,
         use_neural_text=False,

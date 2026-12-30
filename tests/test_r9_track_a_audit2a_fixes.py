@@ -146,7 +146,7 @@ def test_p0_04_bare_v35_base_end_to_end_multimodal_parity() -> None:
         A_ctx=a_tr,
         Y_ctx=y_tr,
     )
-    pred = UnifiedCausalPipelineV35(n_fold_jobs=1).fit_predict(study, seed=0)
+    pred = UnifiedCausalPipelineV35.v35_base(n_fold_jobs=1).fit_predict(study, seed=0)
 
     repo_root = Path(__file__).resolve().parents[1]
     has_m1j = (
@@ -196,7 +196,7 @@ def test_p0_04_bare_v35_base_end_to_end_multimodal_parity() -> None:
             )
             env = dict(os.environ)
             env["PYTHONPATH"] = td
-            out_s = subprocess.check_output([sys.executable, "-c", replay_code], env=env, text=True)
+            out_s = subprocess.check_output([sys.executable, "-c", replay_code], env=env, cwd=td, text=True)
             ref = json.loads(out_s.strip().splitlines()[-1])
         assert abs(float(pred.ate) - ref["ate"]) <= 1e-9
         assert abs(float(pred.ate_se) - ref["ate_se"]) <= 1e-9

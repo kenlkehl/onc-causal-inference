@@ -1254,11 +1254,12 @@ def test_b4_p2_04f_coupled_tr_evidence_and_p2_06f_width_tol():
 
 
 def test_r10_track_b_entrypoint_defaults_and_ast_hygiene():
-    """V35_BASE & round9_unified keep all Track B R10 flags False; round10_unified enables them; 0 AST / np.empty."""
+    """Archival v35_base() & round9_unified() keep Track B R10 flags False; default UnifiedCausalPipelineV35() & round10_unified() enable them; 0 AST / np.empty."""
     from benchmarks.swarm_bench_v1.anti_cheating import audit_estimator_source
 
-    base = UnifiedCausalPipelineV35(use_neural_text=False, use_neural_numeric=False)
+    base = UnifiedCausalPipelineV35.v35_base(use_neural_text=False, use_neural_numeric=False)
     r9 = UnifiedCausalPipelineV35.round9_unified(use_neural_text=False, use_neural_numeric=False)
+    default_est = UnifiedCausalPipelineV35(use_neural_text=False, use_neural_numeric=False)
     r10 = UnifiedCausalPipelineV35.round10_unified(use_neural_text=False, use_neural_numeric=False)
     for flag in (
         "use_r10_iv_gate_i3",
@@ -1268,6 +1269,7 @@ def test_r10_track_b_entrypoint_defaults_and_ast_hygiene():
     ):
         assert getattr(base, flag) is False
         assert getattr(r9, flag) is False
+        assert getattr(default_est, flag) is True
         assert getattr(r10, flag) is True
 
     pipe_dir = Path(__file__).resolve().parent.parent / "oci" / "swarm_pipeline"

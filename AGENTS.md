@@ -3,15 +3,17 @@
 Standing invariants enforced in every session in this repository.
 
 ## 1. Sealed Benchmark & Leakage Lock
-- **Never execute, sample, or inspect sealed data** for any suite in `RETIRED_CONSUMED_SEALED_SUITES` ([run_sealed_eval.py](scripts/swarm/run_sealed_eval.py)) or untouched `adv_r9_prose_sealed`.
+- **Never execute, sample, or inspect sealed data** for any suite in `RETIRED_CONSUMED_SEALED_SUITES` (`11/11` permanently locked: `adv_r1_sealed`..`adv_r10_sealed` + `adv_power_sealed` in [run_sealed_eval.py](scripts/swarm/run_sealed_eval.py)) or untouched `adv_r9_prose_sealed`.
 - **Never touch active `adv_rN_sealed`** (`runs: 0`) until a machine-verifiable M3 authorization record binds unanimous approval (`honesty`, `auditor`, external `astra`), frozen commits/digests, prior-dev disposition, claim custody authority, and coordinator `[UNSEAL_AUTHORIZED]`.
 - **Zero sealed-split disclosure:** Never write active `adv_rN_sealed` seeds, lexicons, templates, codes, units, sample sizes, or per-law diagnostics into implementor-visible docs, reports, or board posts.
 - **Zero shortcuts or leakage:** No DGP-name/keyword/regex shortcuts; zero `benchmarks` imports in active/new `oci/` modules (only the 4 hash-pinned historical `benchmarks.swarm_bench_v1.schema` imports in the 5 frozen legacy V1/V2 files are grandfathered); exact `0.0` query-batch dependence (`pred(Q_single) == pred(Q_batch)[0]`); strictly fold-local nuisance, screening, and calibration fitting.
 
-## 2. Production Default Safety & API Contract
-- Keep `UnifiedCausalPipelineV35()` ([unified_v3.py](oci/swarm_pipeline/unified_v3.py)) on `V35_BASE` (exact default config digest) until a candidate passes blind sealed evaluation, authoritative offline verification, unanimous final audit, and explicit user promotion approval.
-- Branch each round's candidate as an opt-in preset (existing: `round9_unified()`; prospective: `round10_unified()`).
-- Current inference uses `fit_predict()`. Prospective zero-pickle (`pickle`/`copyreg` banned) `.fit()` / `.predict()` / `.save()` / `.load()` persistence is an outstanding deliverable; once implemented, verify parity, strict validation, zero raw training rows on disk, and bit-exact frozen `v2` golden tests before claiming production readiness.
+## 2. Production Default Safety, API Contract & Promotion Ratchet
+- **Active Production Default:** `UnifiedCausalPipelineV35()` ([unified_v3.py](oci/swarm_pipeline/unified_v3.py)) defaults to promoted **`round10_unified`** (`c05f6421...`, [promotion_auth_r10.json](docs/swarm/round10/promotion_auth_r10.json)); **`v35_base()`** (`3cd5d3d6...`) and **`round9_unified()`** (`dfc0b8e1...`) remain named archival presets with bit-exact `5a8fd576` parity.
+- **Safety-Floor + Blind-Dominance Ratchet:** Keep the active default unchanged during M1–M3 development by branching each round as an opt-in classmethod (e.g., `round11_unified()`). After blind one-shot `adv_rN_sealed`, permanent suite retirement, and Final Audit #4 closure, promote the candidate to become the new default (preserving prior champions + `v35_base()`) whenever it clears:
+  1. **Hard Safety Floors:** verified blind sealed run (`authoritative_sealed_verified == True` or verified hash-chain/NPZ closure), Gate 6 (`9/9` invariances + Probe 6 + companion attestations), `0` open leakage/cheating P0s, zero catastrophic false-abstention / contract / prior-`*_dev` regressions vs current default, permanent retirement, and Final Audit #4 closure.
+  2. **Clear Blind-Sealed Dominance + Explicit Human Sign-Off:** materially outperforms the current default across core blind metrics (ATE MAE, CI coverage, PEHE, arm calibration, trap recall) AND receives explicit human approval in `docs/swarm/round<N>/promotion_auth_r<N>.json`. Unsolved stretch checks carry forward as Round `N+1` seeds.
+- **Verified Production APIs:** Transductive `fit_predict()` and zero-pickle (`pickle`/`copyreg` banned) inductive `.fit()` / `.predict()` / `.save()` / `.load()` + `compute_saved_state_digest()` are shipped and verified (pin `expected_digest` for untrusted interchange; preserve parity, strict validation, zero raw training rows on disk, and bit-exact frozen `v2` golden tests).
 
 ## 3. Code & Freeze Hygiene
 - **Zero `np.empty(` calls** (AST-verified) in active/new `oci/swarm_pipeline/` modules (leave the 5 hash-pinned legacy V1/V2 files untouched).

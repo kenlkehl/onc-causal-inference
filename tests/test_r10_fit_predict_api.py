@@ -312,11 +312,13 @@ def _assert_preds_match(p_ref, p_got, *, tol: float = 1e-7, check_masks: bool = 
 
 
 @pytest.mark.parametrize("outcome_idx", [0, 1, 2], ids=["binary", "continuous", "rmst"])
-@pytest.mark.parametrize("variant", ["v35_base", "round9", "round10"])
+@pytest.mark.parametrize("variant", ["default", "v35_base", "round9", "round10"])
 def test_parity_and_save_load_roundtrip(tmp_path: Path, outcome_idx: int, variant: str) -> None:
     st = _make_tabular_studies(seed=42, n=160, nq=14, d=6)[outcome_idx]
-    if variant == "v35_base":
+    if variant == "default":
         est = UnifiedCausalPipelineV35(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1)
+    elif variant == "v35_base":
+        est = UnifiedCausalPipelineV35.v35_base(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1)
     elif variant == "round9":
         est = UnifiedCausalPipelineV35.round9_unified(n_folds=3, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1)
     else:
@@ -1395,3 +1397,27 @@ def test_negative_fail_closed_api_contracts(tmp_path: Path) -> None:
             Y_ctx=np.zeros(10, dtype=np.float64),
             X_manual_ctx=np.zeros((10, 2)),
         ).validate()
+
+
+def test_promoted_default_and_archival_presets_canonical_config_digests() -> None:
+    """UnifiedCausalPipelineV35() defaults to promoted round10_unified while preserving v35_base() and round9_unified()."""
+    from scripts.swarm import run_r10_dev_sweep as dev
+
+    default_est = UnifiedCausalPipelineV35()
+    r10_est = UnifiedCausalPipelineV35.round10_unified()
+    r9_est = UnifiedCausalPipelineV35.round9_unified()
+    v35_est = UnifiedCausalPipelineV35.v35_base()
+
+    assert (
+        dev._compute_estimator_config_sha256(v35_est, "v35_base")
+        == "3cd5d3d612cca7615abc2cc5cc8b5c2f589833691ed5c7c7db4848716cc308d3"
+    )
+    assert (
+        dev._compute_estimator_config_sha256(r9_est, "round9_unified")
+        == "dfc0b8e177972fcb96d28ae2f053f4678e8bd351c220f505d5f424184db59dd3"
+    )
+    expected_r10 = "c05f6421b1cbd33c1afc2e3f31b6e5714a36137a6d92690e4abceb13954497b8"
+    assert dev._compute_estimator_config_sha256(r10_est, "round10_unified") == expected_r10
+    assert dev._compute_estimator_config_sha256(default_est, "round10_unified") == expected_r10
+    assert v35_est._implicit_encounter_mode is True and v35_est.encounter_mode == "off"
+    assert default_est._implicit_encounter_mode is False and default_est.encounter_mode == "sequence"

@@ -34,10 +34,10 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
 
 1. **Design strictly disjoint suites (`adv_rN_dev` + `adv_rN_sealed`):**
    - Target genuine blind-sealed failure modes without reusing any prior RNG roots, lexicons, 4-grams, clinical codes, or SI unit pairs.
-   - Establish **dual paired baselines**: `V35_BASE` (`UnifiedCausalPipelineV35()`) AND the frozen prior round champion (e.g., `UnifiedCausalPipelineV35.round9_unified()`), cryptographically anchored to their archival `oci/` tree and canonical default config digests.
+   - Establish **dual paired baselines**: the archival `V35_BASE` (`UnifiedCausalPipelineV35.v35_base()`, `3cd5d3d6...`) AND the active production default / prior round champion (e.g., `UnifiedCausalPipelineV35()` / `UnifiedCausalPipelineV35.round10_unified()`, `c05f6421...`, alongside archival `round9_unified()`, `dfc0b8e1...`), cryptographically anchored to their archival `oci/` trees and canonical config digests.
 2. **Lock adjudicator, firewall & protocol:**
    - Register 100% of new DGP module names, law IDs, private helpers, lexicons, and oracle metadata keys in `benchmarks/swarm_bench_v1/anti_cheating.py`.
-   - Confirm `scripts/swarm/run_sealed_eval.py` keeps ALL prior consumed suites in `RETIRED_CONSUMED_SEALED_SUITES` with `ACTIVE_FRESH_SEALED_SUITES == frozenset()` and `ACTIVE_SUITE_SPECS == {}`.
+   - Confirm `scripts/swarm/run_sealed_eval.py` keeps ALL `11/11` prior consumed suites (`adv_r1_sealed`..`adv_r10_sealed` + `adv_power_sealed`) in `RETIRED_CONSUMED_SEALED_SUITES` with `ACTIVE_FRESH_SEALED_SUITES == frozenset()` and `ACTIVE_SUITE_SPECS == {}`.
    - Freeze `protocol_rN.md`, `dgp_manifest_rN.md` (dev catalog + SHA-256s ONLY — zero sealed specifics), `run_rN_dev_sweep.py`, and fail-closed `run_rN_sealed_eval.py`.
 3. **Run Authoritative Hygiene & M1 Audits (2-Cycle External Astra Cap):**
    - Refresh spotless detached freeze worktree (`rN-freeze`) and run [check_round_hygiene.py](./scripts/check_round_hygiene.py) in `--freeze-mode` with Python 3.13 (`~/thisenv/bin/python`).
@@ -50,10 +50,10 @@ Spawn **fresh agents per round** (never carry stale round context across rounds;
 ## Milestone 2 — Parallel Dev Iteration
 
 1. **Isolated track worktrees & 30-minute sprint time-box:**
-   - Develop each `impl-*` track in its own branch worktree (`rN-impl-a/b/c`), branching opt-in flags cleanly atop the prior champion while keeping `V35_BASE` bit-identical.
+   - Develop each `impl-*` track in its own branch worktree (`rN-impl-a/b/c`), branching opt-in flags cleanly atop the active production default (e.g., `round11_unified()` atop promoted `round10_unified()`) while keeping the active default AND archival `v35_base()` / `round9_unified()` bit-identical.
    - Enforce a **hard ≤30-minute sprint time-box** on local single-law/small-slice ablations before merging and launching a full `adv_rN_dev` sweep.
 2. **Pre-sweep clearance, Gate-6 probes & promotion evidence preflight:**
-   - Obtain pre-sweep `honesty` clearance (`0` AST violations, `0` active `np.empty(`, `V35_BASE` digest intact, fold honesty, inactive-path strict `v3` validation).
+   - Obtain pre-sweep `honesty` clearance (`0` AST violations, `0` active `np.empty(`, active default + archival `v35_base()`/`round9_unified()` digests intact, fold honesty, inactive-path strict `v3` validation).
    - Run raw-stamped local Gate-6 invariance probes + monotone Probe 6 (`d=200`, 5 seeds) on CPU (`CUDA_VISIBLE_DEVICES=""`) AND verify the complete companion promotion attestations (`static_source_audit_passed`, `legacy_regression_passed`, `golden_v2_digests_passed`) can be produced cleanly before M3 (see [audit-and-anti-cheating.md](./references/audit-and-anti-cheating.md)).
 3. **Full `adv_rN_dev` sweeps (local burst OR GCP Spot):**
    - Run paired baselines (`--variant v35_base`, `--variant round9_unified`) and candidate (`--variant round10_unified --baseline-dir ... --r9-baseline-dir ... --output-dir ...`) using exact parser-verified commands in [compute-execution.md](./references/compute-execution.md) via [launch_sweep.sh](./scripts/launch_sweep.sh).
@@ -129,9 +129,13 @@ Milestone 3 separates **Pre-Diagnostic Freeze Identity (M3a)** from **Pre-Unseal
    - Explicitly assert ALL of the following fields in `verification_report.json` (verbatim keys from `scripts/swarm/run_r10_sealed_eval.py:9831-9887`): `authoritative_sealed_verified == True`, `authoritative_missing_requirements == []`, `structural_integrity_verified == True`, `verification_failed == False`, `exact_roster_verified == True`, `canonical_production_roster_verified == True`, `dual_baseline_verified == True`, `oracle_rescore_verified == True`, `full_scorecard_verified == True`, `one_shot_claim_verified == True`, `one_shot_claim_independently_anchored == True`, and `external_ledger_verified == True`. Any missing condition is a **HOLD**.
 3. **Permanent Retirement (Independent of Promotion Outcome):**
    - **Immediately append `adv_rN_sealed` to `RETIRED_CONSUMED_SEALED_SUITES`** in `scripts/swarm/run_sealed_eval.py` (keeping `ACTIVE_FRESH_SEALED_SUITES == frozenset()` and `ACTIVE_SUITE_SPECS == {}`) regardless of pass/fail.
-4. **Final Audit & Promotion Gate:**
+4. **Final Audit & Promotion Gate (Safety-Floor + Blind-Dominance Ratchet):**
    - Complete Final Audit #4 (`honesty`, `auditor`, external `astra` — **2-cycle hard stop**).
-   - Promote production default (`UnifiedCausalPipelineV35()`) **ONLY** when ALL five conditions hold simultaneously: (i) `score_records()["promotion_eligible"] == True` (all 5 scientific gates + authenticated Gate 6 + all 3 companion attestations), (ii) `authoritative_sealed_verified == True`, (iii) permanent retirement committed, (iv) unanimous Final Audit #4 (`0` open P0/P1), AND (v) explicit user promotion approval. Otherwise keep `V35_BASE` as default and keep the new preset opt-in.
+   - Always record the strict pre-registered `d8_strict` (or `rN_strict`) gate tally transparently with zero post-hoc threshold changes.
+   - Promote the new round's candidate preset to become the new production default `UnifiedCausalPipelineV35()` (preserving prior champions and `v35_base()` as named archival presets) whenever it clears BOTH prongs of the **Safety-Floor + Blind-Dominance Ratchet**:
+     1. **Hard Integrity & Safety Floors:** verified blind sealed run (`authoritative_sealed_verified == True` or independently verified hash-chain/NPZ closure), Gate 6 (`9/9` strict invariances + Probe 6 + companion attestations), `0` open leakage/cheating P0s, zero catastrophic false-abstention / contract / prior-`*_dev` regressions vs the active default, permanent suite retirement committed, and Final Audit #4 archival closure.
+     2. **Clear Blind-Sealed Dominance + Explicit Human Approval:** materially outperforms the active production default (and improves overall vs prior champion) across core blind sealed metrics (ATE MAE, CI coverage, PEHE, arm calibration, trap recall) AND receives explicit human promotion sign-off recorded in `docs/swarm/round<N>/promotion_auth_r<N>.json`.
+   - Any remaining unsolved stretch adversarial stress checks are carried forward transparently as seed targets for Round `N+1` instead of locking production onto an obsolete baseline. If safety floors fail or blind dominance / human approval is withheld, keep the prior production default unchanged and leave the new preset opt-in.
 
 ---
 

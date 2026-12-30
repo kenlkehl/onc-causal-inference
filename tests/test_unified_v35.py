@@ -2994,7 +2994,7 @@ def test_v35_astra60_a60_3_riesz_anchor_holdout_and_cadence_contract() -> None:
         def _first(jobs, **kw):
             uv3._fit_outer_fold_universe(**jobs[0])
 
-        est = UnifiedCausalPipelineV35(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, exclude_cadence=exclude)
+        est = UnifiedCausalPipelineV35.v35_base(n_folds=3, n_fold_jobs=1, use_neural_text=False, use_neural_numeric=False, exclude_cadence=exclude)
         with patch.object(uv3, "fit_calibrated_riesz_sl_arm", _capture), patch.object(uv3, "_execute_outer_fold_universes", _first):
             try:
                 est.fit_predict(st, seed=0)

@@ -69,7 +69,7 @@ def _make_fast_r9_estimator(**kwargs) -> UnifiedCausalPipelineV35:
         encounter_mode="off",
     )
     defaults.update(kwargs)
-    return UnifiedCausalPipelineV35(**defaults)
+    return UnifiedCausalPipelineV35.v35_base(**defaults)
 
 
 def test_track_b_hygiene_ast_and_legacy_defaults():
@@ -84,11 +84,17 @@ def test_track_b_hygiene_ast_and_legacy_defaults():
             if isinstance(node, ast.Attribute) and node.attr == "empty":
                 raise AssertionError(f"Forbidden np.empty in {src_path.name}:{node.lineno}")
 
-    bare = UnifiedCausalPipelineV35()
+    bare = UnifiedCausalPipelineV35.v35_base()
     assert bare.use_feasibility_gates is False
     assert bare.use_stratified_bounds is False
     assert bare.use_wide_screen is False
     assert bare.encounter_mode == "off"
+
+    promoted = UnifiedCausalPipelineV35()
+    assert promoted.use_feasibility_gates is True
+    assert promoted.use_stratified_bounds is True
+    assert promoted.use_wide_screen is True
+    assert promoted.encounter_mode == "sequence"
 
 
 def test_kazi_aoual_exact_permutation_moments_and_invariances():
@@ -2636,7 +2642,7 @@ def test_m1g_p0_f01_e2e_singleton_duplicated_subset_permuted_s3_batch_invariance
         ],
         dtype=np.float64,
     )
-    est = UnifiedCausalPipelineV35(
+    est = UnifiedCausalPipelineV35.v35_base(
         use_feasibility_gates=True, use_stratified_bounds=True, n_fold_jobs=1
     )
 

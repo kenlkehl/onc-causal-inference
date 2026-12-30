@@ -154,7 +154,7 @@ def _ctx_bounds_for_validate(study: FactualStudy) -> tuple[np.ndarray | None, np
 
 
 def test_round9_unified_entrypoint_flags_and_legacy_base_untouched() -> None:
-    base = UnifiedCausalPipelineV35()
+    base = UnifiedCausalPipelineV35.v35_base()
     assert base.use_arm_calibration is False
     assert base.use_modality_presence is False
     assert base.encounter_mode == "off"
@@ -168,6 +168,11 @@ def test_round9_unified_entrypoint_flags_and_legacy_base_untouched() -> None:
     assert base.use_stratified_bounds is False
     assert base.use_joint_support is False
     assert base.use_followup_support is False
+
+    default_est = UnifiedCausalPipelineV35()
+    assert default_est.use_r10_xmodal_bilin is True
+    assert default_est.use_arm_calibration is True
+    assert default_est.encounter_mode == "sequence"
 
     r9 = UnifiedCausalPipelineV35.round9_unified()
     assert r9.use_arm_calibration is True

@@ -19,7 +19,7 @@ Reference companion to [SKILL.md](../SKILL.md). Every user-facing report MUST be
    - **NEVER** publish active or retired sealed benchmark internals (seeds, RNG roots, clinical lexicons, templates, ICD-10-CM/CPT codebooks, SI unit pairs, sample-size schedules, wall orientations, functional coefficients, or prohibited per-law sealed internals) in text, tables, figures, appendices, filenames, or links.
    - Require an independent pre-publication disclosure review confirming zero sealed leaks before release.
 5. **Verified API honesty:**
-   - Document **ONLY** APIs independently demonstrated to exist at the frozen commit (e.g., `UnifiedCausalPipelineV35.fit_predict()`). Label any prospective/unimplemented interface (such as `.fit()`/`.predict()`/`.save()`/`.load()` if not yet implemented) explicitly as future/not yet shipped.
+   - Document **ONLY** APIs independently demonstrated to exist at the frozen commit (e.g., `UnifiedCausalPipelineV35.fit_predict()`, `.fit()`, `.predict()`, `.save()`, `.load()`, `compute_saved_state_digest()`, and named archival presets `v35_base()`, `round9_unified()`, `round10_unified()`). Label any unimplemented future interface explicitly as prospective/not yet shipped.
 
 ---
 
@@ -34,10 +34,11 @@ Reference companion to [SKILL.md](../SKILL.md). Every user-facing report MUST be
   endpoints from 6 pre-index EHR streams).
 - Clear separation of development evidence, historical diagnostic evidence, and
   blind prospective evidence.
-- Explicit **Deployment Decision** box stating whether the candidate:
-  (a) remains experimental, (b) is available as an opt-in preset, (c) passed all
-  pre-registered scientific criteria, (d) received independent clearance, and
-  (e) received explicit production-default promotion approval (or retains V35_BASE).
+- Explicit **Deployment Decision** box stating transparently:
+  (a) the verbatim pre-registered strict gate tally (`d8_strict`/`rN_strict`),
+  (b) whether the candidate passed hard integrity & safety floors and achieved blind-sealed dominance,
+  (c) independent Final Audit #4 determinations (including any qualifications), and
+  (d) whether explicit human promotion authorization (`docs/swarm/round<N>/promotion_auth_r<N>.json`) promoted the candidate to default `UnifiedCausalPipelineV35()` under the Safety-Floor + Blind-Dominance Ratchet (preserving prior champions & `v35_base()` as named archival presets) or kept the prior default.
 
 ## 2. End-to-End Architecture & Component Walkthrough
 - Mermaid `flowchart TD` diagram + Stage-to-Source-File table with verified
