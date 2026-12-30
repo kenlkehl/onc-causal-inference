@@ -46,7 +46,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 # Versioned append-only baseline of consumed sealed suites (R1..R10 + Power).
 EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
@@ -1003,6 +1003,21 @@ def _compute_ast_v35_presets(
     elif expected_default_preset == "round10_unified":
         errors.extend(r10_dict_errs)
 
+    # Optionally extract round11_unified() preset anchored atop round10_unified defaults when present.
+    r11_dict, r11_dict_errs = _extract_classmethod_defaults_dict(cls_node, "round11_unified")
+    r11_sha: str | None = None
+    if r11_dict is not None and r10_dict is not None and r9_dict is not None:
+        r11_merged = dict(v35_merged)
+        r11_merged.update(r9_dict)
+        r11_merged.update(r10_dict)
+        r11_merged.update(r11_dict)
+        _, r11_sha, r11_errs = _normalize_and_hash_v35_config(
+            r11_merged, variant="round11_unified", max_allowed_round=11
+        )
+        errors.extend(r11_errs)
+    elif expected_default_preset == "round11_unified":
+        errors.extend(r11_dict_errs)
+
     return {
         "init_eff": init_eff,
         "init_sha": init_sha,
@@ -1010,6 +1025,7 @@ def _compute_ast_v35_presets(
         "v35_base_sha": v35_sha,
         "round9_unified_sha": r9_sha,
         "round10_unified_sha": r10_sha,
+        "round11_unified_sha": r11_sha,
         "checked_param_count": len(init_eff) if init_eff is not None else 0,
         "v35_param_count": len(v35_eff) if v35_eff is not None else 0,
     }, errors
@@ -1339,6 +1355,7 @@ def check_default_preset(
         "expected_round9_sha256": FROZEN_R9_DEFAULT_CONFIG_SHA256,
         "round9_digest_match": r9_digest_match,
         "round10_unified_config_sha256": round10_sha,
+        "round11_unified_config_sha256": presets.get("round11_unified_sha"),
         "errors": errors,
     }
 
@@ -1466,11 +1483,21 @@ def check_runner_freeze_pins(
 
     dev_pin: str | None = None
     sealed_pin: str | None = None
+    expected_baseline_digests = {
+        "FROZEN_V35_DEFAULT_CONFIG_SHA256": FROZEN_V35_DEFAULT_CONFIG_SHA256,
+        "FROZEN_R9_DEFAULT_CONFIG_SHA256": FROZEN_R9_DEFAULT_CONFIG_SHA256,
+        "FROZEN_R10_DEFAULT_CONFIG_SHA256": FROZEN_R10_DEFAULT_CONFIG_SHA256,
+    }
+    baseline_digests_checked = 0
+    baseline_digests_ok = True
 
     if not dev_runner.is_file():
         errors.append(f"Missing dev runner: {dev_runner.relative_to(repo)}")
     else:
-        vals, bad, err = _extract_top_level_literals(dev_runner, ("FROZEN_CANDIDATE_FREEZE_COMMIT",))
+        target_dev_names = ("FROZEN_CANDIDATE_FREEZE_COMMIT",) + (
+            tuple(expected_baseline_digests.keys()) if round_num >= 11 else ()
+        )
+        vals, bad, err = _extract_top_level_literals(dev_runner, target_dev_names)
         if err:
             errors.append(f"Parse error in {dev_runner.name}: {err}")
         elif "FROZEN_CANDIDATE_FREEZE_COMMIT" in bad:
@@ -1479,11 +1506,27 @@ def check_runner_freeze_pins(
             errors.append(f"Missing FROZEN_CANDIDATE_FREEZE_COMMIT in {dev_runner.name}")
         else:
             dev_pin = vals["FROZEN_CANDIDATE_FREEZE_COMMIT"]
+        if round_num >= 11:
+            for dname, dexp in expected_baseline_digests.items():
+                if dname in bad:
+                    errors.append(f"Malformed {dname} in {dev_runner.name}: {bad[dname]}")
+                    baseline_digests_ok = False
+                elif dname in vals:
+                    baseline_digests_checked += 1
+                    if vals[dname] != dexp:
+                        errors.append(
+                            f"Baseline digest mismatch in {dev_runner.name}::{dname}: "
+                            f"got={vals[dname]!r}, expected={dexp!r}"
+                        )
+                        baseline_digests_ok = False
 
     if not sealed_runner.is_file():
         errors.append(f"Missing sealed runner: {sealed_runner.relative_to(repo)}")
     else:
-        vals, bad, err = _extract_top_level_literals(sealed_runner, ("FROZEN_ESTIMATOR_BASELINE_COMMIT",))
+        target_sealed_names = ("FROZEN_ESTIMATOR_BASELINE_COMMIT",) + (
+            tuple(expected_baseline_digests.keys()) if round_num >= 11 else ()
+        )
+        vals, bad, err = _extract_top_level_literals(sealed_runner, target_sealed_names)
         if err:
             errors.append(f"Parse error in {sealed_runner.name}: {err}")
         elif "FROZEN_ESTIMATOR_BASELINE_COMMIT" in bad:
@@ -1492,6 +1535,19 @@ def check_runner_freeze_pins(
             errors.append(f"Missing FROZEN_ESTIMATOR_BASELINE_COMMIT in {sealed_runner.name}")
         else:
             sealed_pin = vals["FROZEN_ESTIMATOR_BASELINE_COMMIT"]
+        if round_num >= 11:
+            for dname, dexp in expected_baseline_digests.items():
+                if dname in bad:
+                    errors.append(f"Malformed {dname} in {sealed_runner.name}: {bad[dname]}")
+                    baseline_digests_ok = False
+                elif dname in vals:
+                    baseline_digests_checked += 1
+                    if vals[dname] != dexp:
+                        errors.append(
+                            f"Baseline digest mismatch in {sealed_runner.name}::{dname}: "
+                            f"got={vals[dname]!r}, expected={dexp!r}"
+                        )
+                        baseline_digests_ok = False
 
     if dev_pin is not None and not _HEX40_RE.match(dev_pin):
         errors.append(
@@ -1536,10 +1592,13 @@ def check_runner_freeze_pins(
         "name": "dual_runner_freeze_pins",
         "status": "PASS" if not errors else "FAIL",
         "round": round_num,
+        "dev_runner_path": str(dev_runner.relative_to(repo)),
+        "sealed_runner_path": str(sealed_runner.relative_to(repo)),
         "dev_pin": dev_pin,
         "sealed_pin": sealed_pin,
         "pin_oci_tree_sha1": pin_oci_tree,
         "head_oci_tree_sha1": head_oci_tree,
+        "baseline_config_digests_verified": bool(baseline_digests_ok) if baseline_digests_checked > 0 else None,
         "errors": errors,
     }
 
