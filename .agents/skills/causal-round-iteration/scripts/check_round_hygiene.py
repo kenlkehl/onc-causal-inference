@@ -1115,7 +1115,7 @@ def _validate_unanimous_verdicts(
                 re.ASCII,
             ),
             "astra_bridge": re.compile(
-                rf"\Adocs/swarm/round{rn}/astra_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                rf"\Adocs/swarm/round{rn}/astra_audit_03[a-z]?_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
                 re.ASCII,
             ),
         }
@@ -1213,38 +1213,103 @@ def _validate_unanimous_verdicts(
                                         f"{field_label}.{role}.report_path={rp_raw!r} does not reference "
                                         f"authorized oci_tree_sha1 ({oci_short})"
                                     )
+                                rlines = rtext.splitlines()
+                                neg_line_re = re.compile(
+                                    r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
+                                    r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
+                                    r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|"
+                                    r"REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
+                                    r"(?:^|[|:—–-]\s*)\*{0,2}\s*(?:HOLD|BLOCK|VETO|REJECT)\b|"
+                                    r"\bHOLD\s*\()"
+                                )
+                                caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
+                                lifts_hold_re = re.compile(
+                                    r"(?i)\blifts?\s+(?:its\s+)?(?:standing\s+)?(?:pre-freeze\s+)?hold\b"
+                                )
+                                trailing_revoke_re = re.compile(
+                                    rf"(?im)(?:\[VETO/HOLD:\s*R{rn}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
+                                    r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
+                                    r"^\s*#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|"
+                                    r"\*{0,2}Verdict\s*[-—:]\s*BLOCK\b|"
+                                    r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*\*{0,2}\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
+                                )
+
+                                def _line_negated(ln_s: str) -> bool:
+                                    ln_n = lifts_hold_re.sub("lifts", ln_s)
+                                    return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
+
                                 if role == "honesty":
-                                    if f"[APPROVED: R{rn}_SEALED_UNSEAL]" not in rtext:
+                                    has_standing_veto = bool(
+                                        re.search(
+                                            rf"(?im)^\s*>\s*[-*]?\s*\*{0,2}`?\[VETO/HOLD:\s*R{rn}_SEALED_UNSEAL\]`?\*{0,2}"
+                                            r"\s*(?:[-—:]\s*)?(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b",
+                                            rtext,
+                                        )
+                                    )
+                                    has_g3_hold_row = bool(
+                                        re.search(
+                                            r"(?im)^\s*\|\s*\*{0,2}Gate\s*3\b.*\|\s*\*{0,2}(?:HOLD|VETO|BLOCK|PENDING)\b",
+                                            rtext,
+                                        )
+                                    )
+                                    hon_tok = f"[APPROVED: R{rn}_SEALED_UNSEAL]"
+                                    hon_ok_idxs = [
+                                        i
+                                        for i, ln_s in enumerate(rlines)
+                                        if not ln_s.lstrip().startswith("|")
+                                        and hon_tok in ln_s
+                                        and not _line_negated(ln_s)
+                                    ]
+                                    hon_tail_revoked = (
+                                        bool(trailing_revoke_re.search("\n".join(rlines[hon_ok_idxs[-1] + 1 :])))
+                                        if hon_ok_idxs
+                                        else True
+                                    )
+                                    if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
                                         errs.append(
-                                            f"{field_label}.honesty report {rp_raw!r} missing required "
-                                            f"'[APPROVED: R{rn}_SEALED_UNSEAL]' marker"
+                                            f"{field_label}.honesty report {rp_raw!r} lacks active un-revoked "
+                                            f"'{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN"
                                         )
                                 elif role == "auditor":
-                                    has_aud_ok = (
-                                        f"[APPROVED: R{rn}_M3_INTERNAL_AUDIT]" in rtext
-                                        or "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]" in rtext
+                                    aud_toks = (
+                                        f"[APPROVED: R{rn}_M3_INTERNAL_AUDIT]",
+                                        "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
+                                        f"[APPROVED: R{rn}_SEALED_UNSEAL]",
                                     )
-                                    has_aud_block = bool(
-                                        re.search(
-                                            r"(?im)^(?:#+\s*BLOCK\b|.*FINAL VERDICT\s*[-—:]\s*BLOCK\b|.*\[(?:HOLD|REJECT))",
-                                            rtext,
-                                        )
+                                    has_top_block = bool(re.search(r"(?im)^\s*#+\s*BLOCK\b", rtext))
+                                    aud_ok_idxs = [
+                                        i
+                                        for i, ln_s in enumerate(rlines)
+                                        if not ln_s.lstrip().startswith("|")
+                                        and any(tok in ln_s for tok in aud_toks)
+                                        and not _line_negated(ln_s)
+                                    ]
+                                    aud_tail_revoked = (
+                                        bool(trailing_revoke_re.search("\n".join(rlines[aud_ok_idxs[-1] + 1 :])))
+                                        if aud_ok_idxs
+                                        else True
                                     )
-                                    if not has_aud_ok or has_aud_block:
+                                    if has_top_block or not aud_ok_idxs or aud_tail_revoked:
                                         errs.append(
                                             f"{field_label}.auditor report {rp_raw!r} lacks unambiguous "
-                                            f"M3 pre-freeze APPROVED marker or contains BLOCK/HOLD"
+                                            f"active M3 pre-freeze APPROVED verdict or contains active BLOCK/HOLD/WITHDRAWN"
                                         )
                                 elif role == "astra_bridge":
-                                    has_pass = bool(
-                                        re.search(
-                                            r"(?im)^(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)",
-                                            rtext,
-                                        )
+                                    pass_line_re = re.compile(
+                                        r"(?im)^\s*(?:#+\s*(?:PASS|APPROVED)\b|"
+                                        r"\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|"
+                                        r"\*{0,2}Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)"
+                                    )
+                                    has_pass = any(
+                                        (not ln_s.lstrip().startswith("|"))
+                                        and bool(pass_line_re.search(ln_s))
+                                        and not _line_negated(ln_s)
+                                        for ln_s in rlines
                                     )
                                     has_block = bool(
                                         re.search(
-                                            r"(?im)^(?:#+\s*BLOCK\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*BLOCK\b)",
+                                            r"(?im)(?:^\s*(?:#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|"
+                                            r"\*{0,2}Verdict\s*[-—:]\s*BLOCK\b)|\bwithhold\s+`?\[APPROVED:)",
                                             rtext,
                                         )
                                     )

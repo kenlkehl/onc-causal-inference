@@ -3292,7 +3292,7 @@ exit 0
             "--pull-dst",
             str(out_dst_d),
             "--pull-claim-src",
-            "~/.r11_sealed_one_shot_claims",
+            str(auth_claim_dir_d),
             "--pull-claim-dst",
             str(claim_dst_d),
             "--termination-receipt-out",
@@ -3570,3 +3570,232 @@ def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(t
     assert sc_c["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
     assert sc_c["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
     assert sc_c["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+
+def test_pass5_p0_01_p1_01_p1_02_holding_honesty_multipass_auditor_clean9_and_mixed_tilde(
+    tmp_path: Path,
+) -> None:
+    """Pass-5 Regression Suite (`AUD11-P5-P0-01` / `HG11-P5-P0-01`, `HG11-P5-P1-01`, `HG11-P5-P1-02`):
+    1. All 3 auth validators (`check_round_hygiene.py`, `launch_sweep.sh`, `run_r11_sealed_eval.py`) MUST:
+       (a) REJECT a holding `honesty_r11.md` modeled on our live M1 report (standing veto banner +
+           Gate-3 table row mentioning `[APPROVED: R11_SEALED_UNSEAL]` alongside `HOLD`), AND a
+           withdrawn `honesty_r11.md` (Pass 1 `[APPROVED]` superseded by `WITHDRAWN` / `[VETO/HOLD]`);
+       (b) ACCEPT a multi-pass `internal_audit_03_prefreeze.md` (`Pass 1 [HOLD]` -> `Pass 2 Final
+           LIFTS its pre-freeze hold and emits [APPROVED: R11_M3_INTERNAL_AUDIT]`) and letter-suffixed
+           `astra_audit_03b_prefreeze_c2.md`;
+       (c) REJECT an `astra_bridge` report containing `Verdict: BLOCK` or `withhold [APPROVED: ...]`.
+    2. `HG11-P5-P1-01`: Swapping 1 clean-control law for an extra `calibration_hte` law (`n_clean=8 != 9`)
+       MUST fail `canonical_roster_complete`, Gates 1-5, and `numerical_ratchet_passed`.
+    3. `HG11-P5-P1-02`: `launch_sweep.sh --mode gcp-spot --dry-run` MUST reject mixed `~` vs absolute
+       `--workdir` and `--pull-claim-src` directly in local preflight."""
+    import importlib.util
+
+    hygiene_path = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "check_round_hygiene.py"
+    spec_h = importlib.util.spec_from_file_location("crh_pass5_mod", hygiene_path)
+    assert spec_h is not None and spec_h.loader is not None
+    crh_mod = importlib.util.module_from_spec(spec_h)
+    spec_h.loader.exec_module(crh_mod)
+
+    from scripts.swarm import run_r11_sealed_eval as sealed_mod
+
+    launcher = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "launch_sweep.sh"
+    repo_p5, head_p5, oci_p5 = _make_mock_git_repo_for_auth(tmp_path, dirname="mock_repo_pass5")
+    valid_dr = str((tmp_path / "custody_pass5" / ".r11_sealed_one_shot_claims").resolve())
+
+    def _check_all_three(auth_p: Path) -> tuple[bool, bool, bool]:
+        h_res = crh_mod.check_authorization_record(
+            repo_p5,
+            auth_p,
+            round_num=11,
+        )
+        ok_hygiene = h_res.get("status") == "PASS"
+        try:
+            sealed_mod.validate_and_load_authorization_record(
+                auth_p,
+                expected_git_head=head_p5,
+                expected_oci_tree_sha1=oci_p5,
+                expected_frozen_estimator_commit=head_p5,
+                repo_root=repo_p5,
+                verify_live_artifact_hashes=True,
+            )
+            ok_sealed = True
+        except ValueError:
+            ok_sealed = False
+        lp = subprocess.run(
+            [
+                "bash",
+                str(launcher),
+                "--mode",
+                "gcp-spot",
+                "--vm",
+                "mock-vm",
+                "--repo",
+                str(repo_p5),
+                "--round",
+                "11",
+                "--auth-record",
+                str(auth_p),
+                "--dry-run",
+                "--command",
+                "echo ok",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ok_launcher = lp.returncode == 0
+        return ok_hygiene, ok_sealed, ok_launcher
+
+    def _write_auth_with_reports(name: str, *, astra_rel: str = "docs/swarm/round11/astra_audit_03_prefreeze.md") -> Path:
+        ap = _make_valid_r11_auth_record(
+            tmp_path,
+            repo_root=repo_p5,
+            head_override=head_p5,
+            oci_tree_override=oci_p5,
+            filename=name,
+            durable_root=valid_dr,
+        )
+        doc = json.loads(ap.read_text(encoding="utf-8"))
+        for role, rel in (
+            ("honesty", "docs/swarm/round11/honesty_r11.md"),
+            ("auditor", "docs/swarm/round11/internal_audit_03_prefreeze.md"),
+            ("astra_bridge", astra_rel),
+        ):
+            doc["verdicts"][role]["report_path"] = rel
+            doc["verdicts"][role]["report_sha256"] = hashlib.sha256((repo_p5 / rel).read_bytes()).hexdigest()
+        ap.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return ap
+
+    hon_p = repo_p5 / "docs/swarm/round11/honesty_r11.md"
+    aud_p = repo_p5 / "docs/swarm/round11/internal_audit_03_prefreeze.md"
+    ast_p = repo_p5 / "docs/swarm/round11/astra_audit_03_prefreeze.md"
+    orig_hon = hon_p.read_text(encoding="utf-8")
+    orig_aud = aud_p.read_text(encoding="utf-8")
+    orig_ast = ast_p.read_text(encoding="utf-8")
+
+    # 1a-i) Live-style HOLDING honesty_r11.md (veto banner + Gate-3 table row with [APPROVED: R11_SEALED_UNSEAL] & HOLD)
+    hon_p.write_text(
+        f"# Round 11 Honesty Guard\n"
+        f"> - **`[VETO/HOLD: R11_SEALED_UNSEAL]` — STRICTLY ACTIVE (`adv_r11_sealed_runs: 0`)**\n"
+        f"HEAD: {head_p5}\nOCI: {oci_p5}\n"
+        f"| Gate | Desc | Status |\n|---|---|---|\n"
+        f"| **Gate 3 — M3b `[APPROVED: R11_SEALED_UNSEAL]`** | freeze | **HOLD (`[VETO/HOLD: R11_SEALED_UNSEAL]` active)** |\n",
+        encoding="utf-8",
+    )
+    assert _check_all_three(_write_auth_with_reports("auth_hold_hon.json")) == (False, False, False)
+
+    # 1a-ii) Withdrawn honesty_r11.md (Pass 1 [APPROVED] later superseded by WITHDRAWN + [VETO/HOLD])
+    hon_p.write_text(
+        f"# Round 11 Honesty Guard\nHEAD: {head_p5}\nOCI: {oci_p5}\n"
+        f"- Pass 1: honesty-r11 emits `[APPROVED: R11_SEALED_UNSEAL]`.\n"
+        f"- Pass 2: Conditional approval is FORMALLY WITHDRAWN; `[VETO/HOLD: R11_SEALED_UNSEAL]` REMAINS ACTIVE.\n",
+        encoding="utf-8",
+    )
+    assert _check_all_three(_write_auth_with_reports("auth_withdrawn_hon.json")) == (False, False, False)
+    hon_p.write_text(
+        f"# Round 11 Honesty Guard\nHEAD: {head_p5}\nOCI: {oci_p5}\n"
+        f"- Final M3b Ruling: `honesty-r11` LIFTS its standing pre-freeze hold and emits `[APPROVED: R11_SEALED_UNSEAL]`.\n",
+        encoding="utf-8",
+    )
+
+    # 1b) Multi-pass auditor (Pass 1 [HOLD] -> Pass 2 Final LIFTS pre-freeze hold & emits [APPROVED]) + letter-suffixed Astra
+    aud_p.write_text(
+        f"# Internal Audit 03 Pre-Freeze\nHEAD: {head_p5}\nOCI: {oci_p5}\n"
+        f"## Pass 1\n- Verdict: `[HOLD: R11_M3_INTERNAL_AUDIT]` (open blockers).\n"
+        f"## Pass 2 Final Verdict\n- `auditor-r11` LIFTS its pre-freeze hold and emits `[APPROVED: R11_M3_INTERNAL_AUDIT]`.\n",
+        encoding="utf-8",
+    )
+    ast_b_rel = "docs/swarm/round11/astra_audit_03b_prefreeze_c2.md"
+    (repo_p5 / ast_b_rel).write_text(
+        f"# PASS — Round 11 M3 Pre-Freeze Cycle 2\nHEAD: {head_p5}\nOCI: {oci_p5}\n**FINAL VERDICT — PASS**\n",
+        encoding="utf-8",
+    )
+    assert _check_all_three(_write_auth_with_reports("auth_multipass_ok.json", astra_rel=ast_b_rel)) == (True, True, True)
+
+    # 1c-i) astra_bridge with `Verdict: BLOCK` MUST be rejected by ALL 3 validators!
+    ast_p.write_text(
+        f"# PASS — Spoofed Header\nHEAD: {head_p5}\nOCI: {oci_p5}\nVerdict: BLOCK\n",
+        encoding="utf-8",
+    )
+    assert _check_all_three(_write_auth_with_reports("auth_astra_verdict_blk.json")) == (False, False, False)
+
+    # 1c-ii) astra_bridge with `withhold [APPROVED: ...]` MUST be rejected by ALL 3 validators!
+    ast_p.write_text(
+        f"# PASS — Spoofed\nHEAD: {head_p5}\nOCI: {oci_p5}\nWe withhold `[APPROVED: R11_SEALED_UNSEAL]`.\n",
+        encoding="utf-8",
+    )
+    assert _check_all_three(_write_auth_with_reports("auth_astra_withhold.json")) == (False, False, False)
+    hon_p.write_text(orig_hon, encoding="utf-8")
+    aud_p.write_text(orig_aud, encoding="utf-8")
+    ast_p.write_text(orig_ast, encoding="utf-8")
+
+    # 2) HG11-P5-P1-01: Swapping 1 wide_tabular clean control for calibration_hte -> n_clean=8 != 9 MUST FAIL!
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+    swapped_laws = list(laws)
+    wt_idx = next(i for i, lw in enumerate(swapped_laws) if lw.evaluation_group == "wide_tabular")
+    wt_orig = swapped_laws[wt_idx]
+    swapped_laws[wt_idx] = _SynthR11Law(
+        wt_orig.law_id,
+        wt_orig.family_id,
+        wt_orig.stress_family,
+        "calibration_hte",
+        wt_orig.outcome_type,
+        modality=wt_orig.modality,
+        draws=wt_orig.draws,
+        structurally_identified=wt_orig.structurally_identified,
+        ate_feasible=wt_orig.ate_feasible,
+        cate_feasible=wt_orig.cate_feasible,
+        cate_is_null_or_underpowered=wt_orig.cate_is_null_or_underpowered,
+    )
+    sc_cl8 = adj.score_records(
+        cand,
+        base,
+        r10_base_all=r10_base,
+        laws=tuple(swapped_laws),
+        threshold_profile="dev",
+        gate6_report=g6,
+        companion_attestations=ca_doc,
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_cl8["canonical_roster_complete"] is False
+    assert "expected_9_clean_control_laws_got_8" in sc_cl8["roster_missing_requirements"]
+    assert sc_cl8["all_gates_1_to_5_passed"] is False
+    assert sc_cl8["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # 3) HG11-P5-P1-02: Mixed absolute --workdir and tilde --pull-claim-src MUST fail in local preflight!
+    auth_good = _write_auth_with_reports("auth_mixed_tilde.json")
+    for bad_wd, bad_cs in (
+        ("/tmp/fake_repo", "~/.r11_sealed_one_shot_claims"),
+        (str(Path(valid_dr).parent / "repo_work"), "~/.r11_sealed_one_shot_claims"),
+        ("~/repo_work", valid_dr),
+    ):
+        pmix = subprocess.run(
+            [
+                "bash",
+                str(launcher),
+                "--mode",
+                "gcp-spot",
+                "--vm",
+                "mock-vm",
+                "--repo",
+                str(repo_p5),
+                "--workdir",
+                bad_wd,
+                "--pull-claim-src",
+                bad_cs,
+                "--round",
+                "11",
+                "--auth-record",
+                str(auth_good),
+                "--dry-run",
+                "--command",
+                "echo ok",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pmix.returncode != 0, f"Mixed tilde/abs ({bad_wd}, {bad_cs}) unexpectedly passed local preflight!"

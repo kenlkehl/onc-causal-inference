@@ -323,7 +323,7 @@ seen_rshas = {}
 canon_rp_re = {
     "honesty": re.compile(rf"\Adocs/swarm/round{rnd}/honesty_r{rnd}\.md\Z", re.ASCII),
     "auditor": re.compile(rf"\Adocs/swarm/round{rnd}/internal_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z", re.ASCII),
-    "astra_bridge": re.compile(rf"\Adocs/swarm/round{rnd}/astra_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z", re.ASCII),
+    "astra_bridge": re.compile(rf"\Adocs/swarm/round{rnd}/astra_audit_03[a-z]?_prefreeze(?:_c[1-9][0-9]*)?\.md\Z", re.ASCII),
 }
 for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("astra_bridge", ("PASS", "APPROVED"))):
     v = verdicts.get(role)
@@ -365,17 +365,67 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
         sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized execution_head/frozen_estimator_commit")
     if o8 not in rtext:
         sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized oci_tree_sha1 ({o8})")
+    rlines = rtext.splitlines()
+    neg_line_re = re.compile(
+        r"(?i)(?:\[(?:VETO|HOLD|REJECT|BLOCK)\b|"
+        r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED|PENDING|AWAITING|"
+        r"SUPERSEDED|UNMET|NOT\s+APPROVED|ON\s+HOLD|"
+        r"REMAINS\s+(?:STRICTLY\s+)?ACTIVE)\b|"
+        r"(?:^|[|:—–-]\s*)\*{0,2}\s*(?:HOLD|BLOCK|VETO|REJECT)\b|"
+        r"\bHOLD\s*\()"
+    )
+    caps_neg_re = re.compile(r"\b(?:HOLD|BLOCK|VETO)\b")
+    lifts_hold_re = re.compile(r"(?i)\blifts?\s+(?:its\s+)?(?:standing\s+)?(?:pre-freeze\s+)?hold\b")
+    trailing_revoke_re = re.compile(
+        rf"(?im)(?:\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]|\[(?:HOLD|VETO|REJECT|BLOCK)\b|"
+        r"\b(?:WITHDRAWN|WITHHOLD|VETOED|REJECTED|BLOCKED)\b|"
+        r"^\s*#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|"
+        r"\*{0,2}Verdict\s*[-—:]\s*BLOCK\b|"
+        r"\b(?:STATUS|VERDICT|DISPOSITION)\s*[-—:]\s*\*{0,2}\s*(?:HOLD|BLOCK|VETO|WITHDRAWN)\b)"
+    )
+    def _line_negated(ln_s):
+        ln_n = lifts_hold_re.sub("lifts", ln_s)
+        return bool(neg_line_re.search(ln_n) or caps_neg_re.search(ln_n))
+
     if role == "honesty":
-        if f"[APPROVED: R{rnd}_SEALED_UNSEAL]" not in rtext:
-            sys.exit(f"ERROR: --auth-record honesty report {rp!r} missing '[APPROVED: R{rnd}_SEALED_UNSEAL]' marker")
+        has_standing_veto = bool(
+            re.search(
+                rf"(?im)^\s*>\s*[-*]?\s*\*{0,2}`?\[VETO/HOLD:\s*R{rnd}_SEALED_UNSEAL\]`?\*{0,2}"
+                r"\s*(?:[-—:]\s*)?(?:STRICTLY\s+)?(?:ACTIVE|RE-CONFIRMED|HOLD)\b",
+                rtext,
+            )
+        )
+        has_g3_hold_row = bool(
+            re.search(r"(?im)^\s*\|\s*\*{0,2}Gate\s*3\b.*\|\s*\*{0,2}(?:HOLD|VETO|BLOCK|PENDING)\b", rtext)
+        )
+        hon_tok = f"[APPROVED: R{rnd}_SEALED_UNSEAL]"
+        hon_ok_idxs = [
+            i for i, ln_s in enumerate(rlines)
+            if not ln_s.lstrip().startswith("|") and hon_tok in ln_s and not _line_negated(ln_s)
+        ]
+        hon_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines[hon_ok_idxs[-1] + 1:]))) if hon_ok_idxs else True
+        if has_standing_veto or has_g3_hold_row or not hon_ok_idxs or hon_tail_revoked:
+            sys.exit(f"ERROR: --auth-record honesty report {rp!r} lacks active un-revoked '{hon_tok}' verdict or still carries HOLD/VETO/WITHDRAWN")
     elif role == "auditor":
-        has_ok = (f"[APPROVED: R{rnd}_M3_INTERNAL_AUDIT]" in rtext) or ("[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]" in rtext)
-        has_blk = bool(re.search(r"(?im)^(?:#+\s*BLOCK\b|.*FINAL VERDICT\s*[-—:]\s*BLOCK\b|.*\[(?:HOLD|REJECT))", rtext))
-        if not has_ok or has_blk:
-            sys.exit(f"ERROR: --auth-record auditor report {rp!r} lacks M3 APPROVED marker or contains BLOCK/HOLD")
+        aud_toks = (
+            f"[APPROVED: R{rnd}_M3_INTERNAL_AUDIT]",
+            "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]",
+            f"[APPROVED: R{rnd}_SEALED_UNSEAL]",
+        )
+        has_top_block = bool(re.search(r"(?im)^\s*#+\s*BLOCK\b", rtext))
+        aud_ok_idxs = [
+            i for i, ln_s in enumerate(rlines)
+            if not ln_s.lstrip().startswith("|") and any(t in ln_s for t in aud_toks) and not _line_negated(ln_s)
+        ]
+        aud_tail_revoked = bool(trailing_revoke_re.search("\n".join(rlines[aud_ok_idxs[-1] + 1:]))) if aud_ok_idxs else True
+        if has_top_block or not aud_ok_idxs or aud_tail_revoked:
+            sys.exit(f"ERROR: --auth-record auditor report {rp!r} lacks active M3 APPROVED verdict or contains active BLOCK/HOLD/WITHDRAWN")
     elif role == "astra_bridge":
-        has_pass = bool(re.search(r"(?im)^(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)", rtext))
-        has_blk = bool(re.search(r"(?im)^(?:#+\s*BLOCK\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*BLOCK\b)", rtext))
+        pass_line_re = re.compile(
+            r"(?im)^\s*(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|\*{0,2}Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)"
+        )
+        has_pass = any((not ln_s.lstrip().startswith("|")) and bool(pass_line_re.search(ln_s)) and not _line_negated(ln_s) for ln_s in rlines)
+        has_blk = bool(re.search(r"(?im)(?:^\s*(?:#+\s*BLOCK\b|\*{0,2}FINAL\s+VERDICT\s*[-—:]\s*BLOCK\b|\*{0,2}Verdict\s*[-—:]\s*BLOCK\b)|\bwithhold\s+`?\[APPROVED:)", rtext))
         if not has_pass or has_blk:
             sys.exit(f"ERROR: --auth-record astra_bridge report {rp!r} lacks explicit PASS/APPROVED verdict or contains BLOCK")
 
@@ -412,31 +462,38 @@ cm_raw = custody.get("continuity_mode")
 if not isinstance(cm_raw, str) or cm_raw not in continuity_allow:
     sys.exit(f"ERROR: --auth-record claim_custody_authority.continuity_mode={cm_raw!r} not in {sorted(continuity_allow)}")
 
-# ASTRA11-M1-C2-P0-10: Bind --pull-claim-src / --workdir strictly to authorized durable_root!
+# ASTRA11-M1-C2-P0-10 + HG11-P5-P1-02: Bind --pull-claim-src / --workdir strictly to authorized durable_root!
 if mode_val == "gcp-spot":
     if dry_run_flag == 0 and cm_raw == "pull_and_verify_sha256_before_stop" and (not claim_src or not claim_dst):
         sys.exit("ERROR: --auth-record continuity_mode='pull_and_verify_sha256_before_stop' requires --pull-claim-src and --pull-claim-dst on live gcp-spot launches")
+    if workdir_arg and not workdir_arg.startswith("~"):
+        wd_sib = (pathlib.Path(workdir_arg).resolve().parent / exp_claim_dir).resolve()
+        if wd_sib != dr_res:
+            sys.exit(
+                f"ERROR: --workdir sibling claim root ({wd_sib}) != authorized claim_custody_authority.durable_root ({dr_res})"
+            )
     if claim_src:
         cs_pure = pathlib.PurePosixPath(claim_src)
         if ".." in cs_pure.parts or cs_pure.name != exp_claim_dir:
             sys.exit(f"ERROR: --pull-claim-src={claim_src!r} must be canonical path ending with {exp_claim_dir!r}")
-        if not claim_src.startswith("~"):
+        cs_is_tilde = claim_src.startswith("~")
+        wd_is_tilde = bool(workdir_arg) and workdir_arg.startswith("~")
+        if workdir_arg and (cs_is_tilde != wd_is_tilde):
+            sys.exit(
+                f"ERROR: Mixed '~' and absolute paths between --workdir={workdir_arg!r} and --pull-claim-src={claim_src!r} "
+                "cannot be verified locally against authorized claim_custody_authority.durable_root"
+            )
+        if not cs_is_tilde:
             cs_res = pathlib.Path(claim_src).resolve()
             if cs_res != dr_res:
                 sys.exit(
                     f"ERROR: --pull-claim-src={str(cs_res)!r} != authorized claim_custody_authority.durable_root={str(dr_res)!r}"
                 )
-        elif workdir_arg.startswith("~/"):
+        elif wd_is_tilde:
             wd_pure = pathlib.PurePosixPath(workdir_arg)
             if ".." in wd_pure.parts or cs_pure.parent != wd_pure.parent:
                 sys.exit(
                     f"ERROR: --pull-claim-src={claim_src!r} must be the exact sibling {exp_claim_dir!r} of --workdir={workdir_arg!r}"
-                )
-        if workdir_arg and not workdir_arg.startswith("~"):
-            wd_sib = (pathlib.Path(workdir_arg).resolve().parent / exp_claim_dir).resolve()
-            if wd_sib != dr_res:
-                sys.exit(
-                    f"ERROR: --workdir sibling claim root ({wd_sib}) != authorized claim_custody_authority.durable_root ({dr_res})"
                 )
 elif mode_val == "local":
     local_sib = (repo_dir.parent / exp_claim_dir).resolve()

@@ -4704,8 +4704,8 @@ def score_records(
         roster_missing_requirements.append(f"expected_1_f1_skewed_bin_law_got_{n_f1_bin_r}")
     if n_f1_het_r != 1:
         roster_missing_requirements.append(f"expected_1_f1_hetero_cont_law_got_{n_f1_het_r}")
-    if n_clean_laws_r < 1:
-        roster_missing_requirements.append("expected_clean_control_laws")
+    if n_clean_laws_r != 9:
+        roster_missing_requirements.append(f"expected_9_clean_control_laws_got_{n_clean_laws_r}")
     if laws is None or (
         suite_label == "adv_r11_dev" and manifest_sha256 == EXPECTED_DEV_MANIFEST_SHA256
     ):
