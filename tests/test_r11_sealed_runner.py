@@ -740,6 +740,7 @@ def _write_mock_auth_record(
             k: hashlib.sha256(f"mock_locked_{k}".encode("utf-8")).hexdigest()
             for k in mod._LOCKED_ARTIFACT_RELPATHS
         }
+        locked["dgp_generator"] = str(prov["adv_r11_sealed_generator_sha256"])
     doc: dict[str, Any] = {
         "schema_version": mod.AUTHORIZATION_RECORD_SCHEMA_VERSION,
         "round": mod.EXPECTED_ROUND_NUMBER,
@@ -763,6 +764,7 @@ def _write_mock_auth_record(
             },
             "astra_bridge": {
                 "status": "PASS",
+                "cycles_used": 2,
                 "open_p0": 0,
                 "open_p1": 0,
                 "report_sha256": hashlib.sha256(b"mock_astra_r11").hexdigest(),
@@ -800,7 +802,11 @@ def _populate_mock_r11_sealed_run(
     pred_dir = root / "predictions"
     jobs_root = root / "jobs"
     commits_dir = root / "commitments"
-    reg_dir = claim_reg if claim_reg is not None else (root.parent / f"_claim_reg_{root.name}")
+    reg_dir = (
+        claim_reg
+        if claim_reg is not None
+        else (root.parent / f"_claim_holder_{root.name}" / ".r11_sealed_one_shot_claims")
+    )
     handle = mod._acquire_one_shot_execution_claim(
         root, provenance=prov, resume_interrupted_run=False, _claim_root_override=reg_dir
     )
@@ -957,7 +963,9 @@ def _populate_mock_r11_sealed_run(
         g6_sha, ca_sha, _ = _write_companion_and_gate6(
             root, prov=prov, include_companion=include_companion
         )
-    auth_sha = _write_mock_auth_record(root / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov)
+    auth_sha = _write_mock_auth_record(
+        root / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov, durable_root=reg_dir
+    )
 
     now_iso = mod._utc_now_iso()
     meta_path = root / "run_meta.json"
@@ -1091,14 +1099,18 @@ def test_r11_sealed_source_guards_and_canonical_880_roster_constants(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_r11_01_relocated_verification_tamper_split_brain_and_readonly(tmp_path: Path) -> None:
+def test_r11_01_relocated_verification_tamper_split_brain_and_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     orig_out = tmp_path / "spot_vm_disk" / "r11_sealed_eval"
     orig_claims = tmp_path / "spot_vm_disk" / ".r11_sealed_one_shot_claims"
     info = _populate_mock_r11_sealed_run(orig_out, claim_reg=orig_claims)
 
-    # Native structural verification using public `claim_root` (NOT `_claim_root_override`!)
+    # Native structural verification using canonical `_ONE_SHOT_CLAIM_REGISTRY_DIR`!
+    monkeypatch.setattr(mod, "_ONE_SHOT_CLAIM_REGISTRY_DIR", orig_claims)
     before_files = sorted(p.relative_to(orig_out) for p in orig_out.rglob("*"))
     rep_native = mod.verify_sealed_run(orig_out, **_verify_kw(info))
+    monkeypatch.undo()
     after_files = sorted(p.relative_to(orig_out) for p in orig_out.rglob("*"))
     assert before_files == after_files, "--verify-only default must be strictly read-only!"
     assert rep_native["structural_integrity_verified"] is True
@@ -1411,7 +1423,9 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     ca_loaded_nat = dev_adj.validate_and_load_companion_attestations(
         orig_out / mod.COMPANION_ATTESTATIONS_FILENAME
     )
-    auth_sha_nat = _write_mock_auth_record(orig_out / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov)
+    auth_sha_nat = _write_mock_auth_record(
+        orig_out / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov, durable_root=orig_claims
+    )
 
     now_iso = mod._utc_now_iso()
     meta_path = orig_out / "run_meta.json"
@@ -1487,6 +1501,8 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     )
 
     # 1) Native full verification -> native_authoritative & authoritative_sealed_verified == True!
+    orig_canonical_reg = mod._ONE_SHOT_CLAIM_REGISTRY_DIR
+    monkeypatch.setattr(mod, "_ONE_SHOT_CLAIM_REGISTRY_DIR", orig_claims)
     rep_nat = mod.verify_sealed_run(
         orig_out,
         expected_git_head=_MOCK_HEAD,
@@ -1502,6 +1518,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         recompute_scorecard=True,
         claim_root=orig_claims,
     )
+    monkeypatch.setattr(mod, "_ONE_SHOT_CLAIM_REGISTRY_DIR", orig_canonical_reg)
     assert rep_nat["authoritative_sealed_verified"] is True, rep_nat["authoritative_missing_requirements"]
     assert rep_nat["verification_mode"] == "native_authoritative"
     assert rep_nat["claim_location_mode"] == "native"
@@ -1683,7 +1700,7 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
     # AUD11-M1-P1-02 regression: forging promotion_evidence={True,True,True} inside gate6_probes.json
     # WITHOUT companion_attestations.json (and omitting companion_attestations_sha256) MUST fail closed!
     forged_dir = tmp_path / "r11_forged_promo_ev_no_ca"
-    forged_claims = tmp_path / ".r11_forged_claims"
+    forged_claims = tmp_path / "forged_holder" / ".r11_sealed_one_shot_claims"
     info_no_ca = _populate_mock_r11_sealed_run(
         forged_dir, claim_reg=forged_claims, include_gate6=True, include_companion=False
     )
@@ -1769,7 +1786,9 @@ def test_r11_permanent_retirement_guard_live_11_and_simulated_r11(
 # ---------------------------------------------------------------------------
 
 
-def test_r11_claim_interrupt_resume_continuity_and_rfc3339_dual_tokenizer(tmp_path: Path) -> None:
+def test_r11_claim_interrupt_resume_continuity_and_rfc3339_dual_tokenizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Strict RFC-3339 UTC checks
     assert mod.parse_canonical_utc_timestamp("2026-12-30T12:34:56Z", label="test_ts") is not None
     assert mod.parse_canonical_utc_timestamp("2026-12-30T12:34:56.123456+00:00", label="test_ts") is not None
@@ -1950,6 +1969,7 @@ def test_r11_claim_interrupt_resume_continuity_and_rfc3339_dual_tokenizer(tmp_pa
     h2.release()
 
     # Verify both native AND relocated after crash/resume!
+    monkeypatch.setattr(mod, "_ONE_SHOT_CLAIM_REGISTRY_DIR", reg_dir)
     rep = mod.verify_sealed_run(
         out_dir,
         expected_git_head=_MOCK_HEAD,
@@ -1963,6 +1983,7 @@ def test_r11_claim_interrupt_resume_continuity_and_rfc3339_dual_tokenizer(tmp_pa
         recompute_scorecard=False,
         claim_root=reg_dir,
     )
+    monkeypatch.undo()
     assert rep["structural_integrity_verified"] is True
     assert rep["external_ledger_verified"] is True
     assert rep["claim_location_mode"] == "native"
@@ -2043,6 +2064,12 @@ def test_astra11_m1_p0_07_sealed_runner_auth_record_enforcement_and_rejections(
         _bad("bool_open_p1", lambda d: d["verdicts"]["auditor"].__setitem__("open_p1", False)),
         _bad("wrong_host", lambda d: d["claim_custody_authority"].__setitem__("execution_host", "different-host.example")),
         _bad("bad_continuity", lambda d: d["claim_custody_authority"].__setitem__("continuity_mode", "unlisted_mode")),
+        _bad("in_repo_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", str(REPO_ROOT / ".r11_sealed_one_shot_claims"))),
+        _bad("astra_cycles_3", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", 3)),
+        _bad("astra_cycles_missing", lambda d: d["verdicts"]["astra_bridge"].pop("cycles_used", None)),
+        _bad("astra_cycles_bool", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", True)),
+        _bad("abs_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "/etc/hostname")),
+        _bad("traversal_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "../outside.md")),
         _bad("future_auth_utc", lambda d: d.__setitem__("authorized_utc", "2098-01-01T00:00:00Z")),
         _bad("expired_utc", lambda d: d.__setitem__("expires_utc", "2020-01-02T00:00:00Z")),
     ]
@@ -2055,6 +2082,19 @@ def test_astra11_m1_p0_07_sealed_runner_auth_record_enforcement_and_rejections(
                 auth_record_json=bad_p,
             )
     assert claim_called["called"] is False
+
+    # HG11-P3-P1-01(c): In-repo durable_root MUST fail closed even when expected_claim_root=None!
+    in_repo_p = next(p for p in mutations if "in_repo_durable_root" in p.name)
+    with pytest.raises(ValueError, match="strictly outside repo_root"):
+        mod.validate_and_load_authorization_record(
+            in_repo_p,
+            expected_git_head=prov["git_head"],
+            expected_oci_tree_sha1=prov["oci_tree_sha1"],
+            expected_frozen_estimator_commit=prov["frozen_estimator_commit"],
+            repo_root=REPO_ROOT,
+            expected_claim_root=None,
+            verify_live_artifact_hashes=False,
+        )
 
 
 def test_astra11_m1_p0_08_hostname_relocation_and_3file_split_brain(
@@ -2214,3 +2254,71 @@ def test_astra11_m1_p1_05_pre_claim_companion_reconciliation_on_resume(
         )
     assert claim_called["called"] is False
     assert existing_ca.read_bytes() == orig_bytes
+
+
+def test_hg11_p3_p0_01_noncanonical_claim_root_and_offline_auth_bindings(tmp_path: Path) -> None:
+    """HG11-P3-P0-01:
+    1. A synthetic archive on the CURRENT host using a custom/non-canonical `claim_root`
+       (`!= _ONE_SHOT_CLAIM_REGISTRY_DIR`) with `expected_claim_sha256=None` MUST classify as
+       `'relocated'` (NEVER `'native'`) and fail authoritative verification with
+       `'relocated_verification_requires_expected_claim_sha256'`!
+    2. Offline `verify_sealed_run()` MUST reject an `authorization_record.json` whose
+       `claim_custody_authority.durable_root` disagrees with `claim.claim_registry_path` OR whose
+       `locked_artifact_sha256s.dgp_generator` disagrees with `expected_generator_sha256`, even
+       when re-hashed consistently into `run_meta.json` and `one_shot_execution_claim.json`!"""
+    # 1) Non-canonical claim_root on current hostname with expected_claim_sha256=None -> relocated, NOT native!
+    orig_out = tmp_path / "custom_host" / "r11_sealed_out"
+    custom_claims = tmp_path / "custom_host" / ".r11_sealed_one_shot_claims"
+    info = _populate_mock_r11_sealed_run(orig_out, claim_reg=custom_claims)
+    assert custom_claims.resolve() != mod._ONE_SHOT_CLAIM_REGISTRY_DIR.resolve()
+    rep_spoof = mod.verify_sealed_run(
+        orig_out, **_verify_kw(info, expected_claim_sha256=None)
+    )
+    assert rep_spoof["claim_location_mode"] == "relocated"
+    assert rep_spoof["relocation_binding"] is not None
+    assert rep_spoof["authoritative_sealed_verified"] is False
+    assert "relocated_verification_requires_expected_claim_sha256" in rep_spoof["authoritative_missing_requirements"]
+
+    # Helper: mutate authorization_record.json AND re-sign run_meta + claim + external claim so ONLY
+    # the semantic custody/generator binding check inside offline verify_sealed_run() can catch it!
+    def _resign_with_tampered_auth(case_name: str, mut_fn: Any) -> tuple[Path, dict[str, Any]]:
+        out_c = tmp_path / f"tamper_{case_name}" / "r11_sealed_out"
+        clm_c = tmp_path / f"tamper_{case_name}" / ".r11_sealed_one_shot_claims"
+        inf_c = _populate_mock_r11_sealed_run(out_c, claim_reg=clm_c)
+        auth_p = out_c / mod.AUTHORIZATION_RECORD_FILENAME
+        adoc = json.loads(auth_p.read_text(encoding="utf-8"))
+        mut_fn(adoc)
+        new_auth_sha = mod._durable_write_raw_bytes(
+            auth_p, (json.dumps(adoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        )
+        meta_p = out_c / "run_meta.json"
+        mdoc = json.loads(meta_p.read_text(encoding="utf-8"))
+        mdoc["authorization_record_sha256"] = new_auth_sha
+        mod._atomic_write_json(meta_p, mdoc)
+        new_meta_sha = mod._sha256_file(meta_p)
+        for cp in (out_c / mod.ONE_SHOT_CLAIM_FILENAME, clm_c / f"{mod.SUITE_NAME}.claim.json"):
+            cdoc = json.loads(cp.read_text(encoding="utf-8"))
+            cdoc["authorization_record_sha256"] = new_auth_sha
+            cdoc["run_meta_sha256"] = new_meta_sha
+            mod._atomic_write_json(cp, cdoc)
+        inf_c["auth_sha"] = new_auth_sha
+        inf_c["claim_sha"] = mod._sha256_file(out_c / mod.ONE_SHOT_CLAIM_FILENAME)
+        return out_c, inf_c
+
+    # 2a) Mismatched durable_root in authorization_record.json -> offline verify_sealed_run MUST fail!
+    out_dr, inf_dr = _resign_with_tampered_auth(
+        "bad_durable_root",
+        lambda d: d["claim_custody_authority"].__setitem__(
+            "durable_root", "/completely/different/host/.r11_sealed_one_shot_claims"
+        ),
+    )
+    with pytest.raises(mod.SealedVerificationError, match="durable_root"):
+        mod.verify_sealed_run(out_dr, **_verify_kw(inf_dr))
+
+    # 2b) Mismatched locked_artifact_sha256s.dgp_generator in authorization_record.json -> offline verify MUST fail!
+    out_gen, inf_gen = _resign_with_tampered_auth(
+        "bad_dgp_generator",
+        lambda d: d["locked_artifact_sha256s"].__setitem__("dgp_generator", "9" * 64),
+    )
+    with pytest.raises(mod.SealedVerificationError, match="dgp_generator"):
+        mod.verify_sealed_run(out_gen, **_verify_kw(inf_gen))

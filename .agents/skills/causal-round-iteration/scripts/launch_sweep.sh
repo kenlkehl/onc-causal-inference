@@ -170,7 +170,7 @@ validate_auth_record() {
   local claim_src="$8"
   local cmd_str="$9"
   PYTHONDONTWRITEBYTECODE=1 python3 -B - "$auth_file" "$exp_head" "$exp_oci" "$repo_dir" "$mode_val" "$vm_name" "$round_arg" "$claim_src" "$cmd_str" <<'PY'
-import datetime as dt, hashlib, json, math, pathlib, re, socket, sys
+import datetime as dt, hashlib, json, math, pathlib, re, socket, subprocess, sys
 
 auth_path = pathlib.Path(sys.argv[1])
 exp_head = sys.argv[2]
@@ -253,6 +253,42 @@ if exp_head and rec["execution_head"] != exp_head:
 if exp_oci and rec["oci_tree_sha1"] != exp_oci:
     sys.exit(f"ERROR: --auth-record oci_tree_sha1 ({rec['oci_tree_sha1']}) != --expected-oci-tree ({exp_oci})")
 
+def _git_out(*args):
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+p_head = _git_out("rev-parse", "HEAD")
+if p_head.returncode != 0:
+    sys.exit(f"ERROR: --auth-record unable to verify git HEAD at {repo_dir}: {p_head.stderr.strip()}")
+live_head = p_head.stdout.strip()
+if rec["execution_head"] != live_head:
+    sys.exit(f"ERROR: --auth-record execution_head ({rec['execution_head']}) != live git HEAD ({live_head})")
+
+p_oci = _git_out("rev-parse", "HEAD:oci")
+if p_oci.returncode != 0:
+    sys.exit(f"ERROR: --auth-record unable to verify git HEAD:oci at {repo_dir}: {p_oci.stderr.strip()}")
+live_oci = p_oci.stdout.strip()
+if rec["oci_tree_sha1"] != live_oci:
+    sys.exit(f"ERROR: --auth-record oci_tree_sha1 ({rec['oci_tree_sha1']}) != live git HEAD:oci ({live_oci})")
+
+frozen_est = rec["frozen_estimator_commit"]
+p_ft = _git_out("cat-file", "-t", frozen_est)
+if p_ft.returncode != 0 or p_ft.stdout.strip() != "commit":
+    sys.exit(f"ERROR: --auth-record frozen_estimator_commit ({frozen_est}) is not a valid git commit in {repo_dir}")
+p_anc = _git_out("merge-base", "--is-ancestor", frozen_est, rec["execution_head"])
+if p_anc.returncode != 0:
+    sys.exit(f"ERROR: --auth-record frozen_estimator_commit ({frozen_est}) is not an ancestor of execution_head ({rec['execution_head']})")
+p_foci = _git_out("rev-parse", f"{frozen_est}:oci")
+if p_foci.returncode != 0 or p_foci.stdout.strip() != rec["oci_tree_sha1"]:
+    sys.exit(
+        f"ERROR: --auth-record frozen_estimator_commit:oci ({p_foci.stdout.strip() if p_foci.returncode == 0 else 'MISSING'}) "
+        f"!= oci_tree_sha1 ({rec['oci_tree_sha1']})"
+    )
+
 locked = rec.get("locked_artifact_sha256s")
 expected_locked_paths = {
     "protocol": f"docs/swarm/round{rnd}/protocol_r{rnd}.md",
@@ -282,6 +318,10 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
     v = verdicts.get(role)
     if not isinstance(v, dict) or v.get("status") not in allowed:
         sys.exit(f"ERROR: --auth-record verdict for {role} not in {allowed}")
+    if role == "astra_bridge":
+        cu = v.get("cycles_used")
+        if type(cu) is not int or cu not in (1, 2):
+            sys.exit(f"ERROR: --auth-record astra_bridge.cycles_used={cu!r} must be strict integer in {{1, 2}}")
     if type(v.get("open_p0")) is not int or v["open_p0"] != 0 or type(v.get("open_p1")) is not int or v["open_p1"] != 0:
         sys.exit(f"ERROR: --auth-record {role} open_p0/open_p1 must be strict integer 0")
     rsha = v.get("report_sha256")
@@ -294,7 +334,15 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
         rp = v.get("report_path")
         if not isinstance(rp, str) or not rp.strip():
             sys.exit(f"ERROR: --auth-record {role} invalid report_path={rp!r}")
-        rp_full = (repo_dir / rp).resolve()
+        rp_rel = pathlib.Path(rp)
+        if rp_rel.is_absolute() or ".." in rp_rel.parts:
+            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must be a relative in-repo path")
+        rp_cand = repo_dir / rp_rel
+        if rp_cand.is_symlink():
+            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must not be a symlink")
+        rp_full = rp_cand.resolve()
+        if not rp_full.is_relative_to(repo_dir):
+            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} escapes repo_dir {repo_dir}")
         if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
             sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
 
@@ -318,6 +366,9 @@ if not isinstance(dr_raw, str) or not dr_raw.strip():
 dr_p = pathlib.Path(dr_raw)
 if not dr_p.is_absolute() or ".." in dr_p.parts or dr_p.name != exp_claim_dir:
     sys.exit(f"ERROR: --auth-record claim_custody_authority.durable_root={dr_raw!r} must be canonical absolute path ending with {exp_claim_dir!r}")
+dr_res = dr_p.resolve()
+if dr_res.is_relative_to(repo_dir) or repo_dir.is_relative_to(dr_res):
+    sys.exit(f"ERROR: --auth-record claim_custody_authority.durable_root={dr_raw!r} must lie strictly outside repo_dir {repo_dir}")
 eh_raw = custody.get("execution_host")
 if not isinstance(eh_raw, str) or not host_re.match(eh_raw):
     sys.exit(f"ERROR: --auth-record invalid claim_custody_authority.execution_host={eh_raw!r}")
@@ -357,6 +408,19 @@ PY
 
 if [[ -n "$AUTH_RECORD" ]]; then
   validate_auth_record "$AUTH_RECORD" "$EXPECTED_GIT_HEAD" "$EXPECTED_OCI_TREE" "$REPO" "$MODE" "$VM" "$ROUND_NUM" "$PULL_CLAIM_SRC" "$CMD"
+  # HG11-P3-P1-01: Backfill EXPECTED_GIT_HEAD and EXPECTED_OCI_TREE from authenticated --auth-record
+  # whenever CLI pins were omitted, so remote/local execution ALWAYS enforces commit & oci-tree pins!
+  if [[ -z "$EXPECTED_GIT_HEAD" || -z "$EXPECTED_OCI_TREE" ]]; then
+    AUTH_BACKFILL="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(d["execution_head"]); print(d["oci_tree_sha1"])' "$AUTH_RECORD")"
+    AUTH_HEAD_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '1p')"
+    AUTH_OCI_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '2p')"
+    if [[ -z "$EXPECTED_GIT_HEAD" ]]; then
+      EXPECTED_GIT_HEAD="$AUTH_HEAD_VAL"
+    fi
+    if [[ -z "$EXPECTED_OCI_TREE" ]]; then
+      EXPECTED_OCI_TREE="$AUTH_OCI_VAL"
+    fi
+  fi
 fi
 
 # Format an argv array unambiguously for dry-run logging.

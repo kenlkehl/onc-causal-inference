@@ -329,6 +329,7 @@ def validate_and_load_authorization_record(
     expected_git_head: str | None = None,
     expected_oci_tree_sha1: str | None = None,
     expected_frozen_estimator_commit: str | None = None,
+    expected_generator_sha256: str | None = None,
     repo_root: Path = REPO_ROOT,
     expected_execution_host: str | None = None,
     expected_claim_root: Path | None = None,
@@ -424,6 +425,13 @@ def validate_and_load_authorization_record(
                     f"Authorization record locked_artifact_sha256s.{ak}={av!r} disagrees with live "
                     f"{rel_p} SHA-256={disk_sha!r}"
                 )
+    if expected_generator_sha256 is not None:
+        exp_gen_s = str(expected_generator_sha256).strip()
+        if not _is_nonzero_hex64(exp_gen_s) or locked.get("dgp_generator") != exp_gen_s:
+            raise ValueError(
+                f"Authorization record locked_artifact_sha256s.dgp_generator={locked.get('dgp_generator')!r} "
+                f"!= expected {exp_gen_s!r}"
+            )
 
     verdicts = doc.get("verdicts")
     if not isinstance(verdicts, Mapping):
@@ -443,6 +451,11 @@ def validate_and_load_authorization_record(
             if st_v not in ("PASS", "APPROVED"):
                 raise ValueError(
                     f"Authorization record verdicts.{role}.status={st_v!r} must be 'PASS' or 'APPROVED'"
+                )
+            cu_v = rv.get("cycles_used")
+            if not _is_strict_int(cu_v) or int(cu_v) not in (1, 2):
+                raise ValueError(
+                    f"Authorization record verdicts.astra_bridge.cycles_used={cu_v!r} must be strict int in {{1, 2}}"
                 )
         else:
             if st_v != "APPROVED":
@@ -471,8 +484,22 @@ def validate_and_load_authorization_record(
             rpath_s = rv["report_path"]
             if not isinstance(rpath_s, str) or not rpath_s.strip():
                 raise ValueError(f"Authorization record verdicts.{role}.report_path invalid: {rpath_s!r}")
+            rp_rel = Path(rpath_s)
+            if rp_rel.is_absolute() or ".." in rp_rel.parts:
+                raise ValueError(
+                    f"Authorization record verdicts.{role}.report_path={rpath_s!r} must be a relative in-repo path"
+                )
             if verify_live_artifact_hashes:
-                rp_full = (repo_res / rpath_s).resolve()
+                rp_raw = repo_res / rp_rel
+                if rp_raw.is_symlink():
+                    raise ValueError(
+                        f"Authorization record verdicts.{role}.report_path={rpath_s!r} must not be a symlink"
+                    )
+                rp_full = rp_raw.resolve()
+                if not _is_path_inside(rp_full, repo_res):
+                    raise ValueError(
+                        f"Authorization record verdicts.{role}.report_path={rpath_s!r} escapes repo root {repo_res}"
+                    )
                 if not rp_full.is_file() or _sha256_file(rp_full) != rsha:
                     raise ValueError(
                         f"Authorization record verdicts.{role}.report_path={rpath_s!r} missing or SHA-256 mismatch"
@@ -518,6 +545,10 @@ def validate_and_load_authorization_record(
     if dr_p.name != exp_claim_dirname:
         raise ValueError(
             f"Authorization record claim_custody_authority.durable_root basename={dr_p.name!r} != {exp_claim_dirname!r}"
+        )
+    if _is_path_inside(dr_p, repo_res) or _is_path_inside(repo_res, dr_p):
+        raise ValueError(
+            f"Authorization record claim_custody_authority.durable_root={dr_p} must lie strictly outside repo_root {repo_res}"
         )
     if expected_claim_root is not None and dr_p.resolve() != Path(expected_claim_root).resolve():
         raise ValueError(
@@ -8802,11 +8833,15 @@ def _verify_one_shot_execution_claim(
                 f"External claim filename mismatch: reg={reg_path_res.name!r}, "
                 f"recorded={p_claimed_reg.name!r}, expected={expected_claim_name!r}"
             )
-        # ASTRA11-M1-P0-08: Bind native mode strictly to BOTH execution hostname AND canonical paths!
+        # ASTRA11-M1-P0-08 + HG11-P3-P0-01: Bind native mode strictly to execution hostname,
+        # exact canonical _ONE_SHOT_CLAIM_REGISTRY_DIR, AND canonical claim/output paths!
+        # Any non-canonical/custom claim_root (!= _ONE_SHOT_CLAIM_REGISTRY_DIR) is ALWAYS "relocated"
+        # and MUST require --expected-claim-sha256!
         current_hostname = socket.gethostname()
         is_native = bool(
             str(host_val).strip() == current_hostname
             and p_claimed_reg.resolve() == reg_path_res
+            and reg_path_res.parent == _ONE_SHOT_CLAIM_REGISTRY_DIR.resolve()
             and Path(claim_out_dir).resolve() == out_dir_res
         )
         if is_native:
@@ -9577,14 +9612,27 @@ def _verify_sealed_run_impl(
     auth_record_doc: dict[str, Any] | None = None
     if auth_file_sha is not None:
         _acct["failure_stage"] = "authorization_record"
+        auth_exp_claim_root = (
+            Path(str(claim_doc["claim_registry_path"])).parent
+            if isinstance(claim_doc, Mapping) and claim_doc.get("claim_registry_path")
+            else None
+        )
+        auth_exp_out_dir = (
+            Path(str(claim_doc["output_dir"]))
+            if isinstance(claim_doc, Mapping) and claim_doc.get("output_dir")
+            else output_dir
+        )
         auth_record_doc = validate_and_load_authorization_record(
             auth_path,
             expected_git_head=exp_head,
             expected_oci_tree_sha1=exp_oci_tree,
             expected_frozen_estimator_commit=exp_frozen_commit,
+            expected_generator_sha256=(str(exp_gen) if exp_gen is not None else None),
             expected_execution_host=(
                 str(claim_doc["hostname"]) if isinstance(claim_doc, Mapping) and claim_doc.get("hostname") else None
             ),
+            expected_claim_root=auth_exp_claim_root,
+            expected_output_dir=auth_exp_out_dir,
             expected_sha256=auth_file_sha,
             verify_live_artifact_hashes=False,
             check_window_against_utc=t_st,
@@ -10935,6 +10983,7 @@ def run_r11_sealed_evaluation(
         expected_git_head=str(prov["git_head"]),
         expected_oci_tree_sha1=str(prov["oci_tree_sha1"]),
         expected_frozen_estimator_commit=str(prov["frozen_estimator_commit"]),
+        expected_generator_sha256=EXPECTED_GENERATOR_SHA256,
         repo_root=REPO_ROOT,
         expected_execution_host=socket.gethostname(),
         expected_claim_root=_ONE_SHOT_CLAIM_REGISTRY_DIR,
