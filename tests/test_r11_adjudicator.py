@@ -1695,6 +1695,113 @@ def test_r11_02_companion_attestations_positive_and_all_negative_rejections(tmp_
     assert sc_inc["promotion_eligible"] is False
 
 
+def test_aud11_m1_p1_01_cli_score_only_attaches_companion_to_existing_gate6_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AUD11-M1-P1-01 regression: attaching --companion-attestations-json via CLI --score-only
+    to an existing gate6 JSON (both --gate6-json AND out_dir/gate6_probes.json) MUST clear stale
+    promotion_evidence_complete=False before re-normalizing and yield gate6_promotion_ready=True!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+
+    def _write_dir(d: Path, rmap: dict[str, dict[str, Any]]) -> None:
+        jdir = d / "jobs"
+        jdir.mkdir(parents=True, exist_ok=True)
+        for jk, rec in rmap.items():
+            adj._atomic_write_json(jdir / f"{jk}.json", rec)
+        first = next(iter(rmap.values()))
+        jman = adj._write_jobs_sha256_manifest(
+            d, commit_sha=str(first["commit_sha"]), variant=str(first["variant"])
+        )
+        assert jman is not None
+        adj._atomic_write_json(
+            d / "run_meta.json",
+            {
+                "variant": str(first["variant"]),
+                "commit_sha": str(first["commit_sha"]),
+                "oci_tree_sha1": str(first["oci_tree_sha1"]),
+                "estimator_config_sha256": str(first["estimator_config_sha256"]),
+                "jobs_manifest_sha256": str(jman["aggregate_sha256"]),
+                "n_errors": 0,
+                "git_dirty": False,
+                "git_dirty_start": False,
+                "git_dirty_end": False,
+                "git_head_start": str(first["commit_sha"]),
+                "git_head_end": str(first["commit_sha"]),
+                "git_head_matches_commit_sha": True,
+                "git_modified_count": 0,
+                "git_diff_sha256_start": "clean",
+                "git_diff_sha256_end": "clean",
+                "untracked_files_count_start": 0,
+                "untracked_files_sha256_start": "none",
+            },
+        )
+
+    cand_dir = tmp_path / "cand_run"
+    base_dir = tmp_path / "v35_run"
+    r10_dir = tmp_path / "r10_run"
+    _write_dir(cand_dir, cand)
+    _write_dir(base_dir, base)
+    _write_dir(r10_dir, r10_base)
+
+    # Pre-existing normalized Gate 6 JSON WITHOUT companion evidence (promotion_evidence_complete=False!)
+    g6_no_ca = _make_passing_gate6_report(companion_doc=None)
+    assert g6_no_ca["promotion_evidence_complete"] is False
+    g6_ext_p = tmp_path / "external_gate6.json"
+    adj._atomic_write_json(g6_ext_p, g6_no_ca)
+    ca_p = _make_passing_companion_attestations(tmp_path)
+
+    monkeypatch.setattr(adj, "_get_r11_dev_laws", lambda: laws)
+    monkeypatch.setattr(adj, "_get_r11_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+
+    # Path A: explicit --gate6-json + --companion-attestations-json
+    rc_a = adj.main(
+        [
+            "--score-only",
+            "--output-dir",
+            str(cand_dir),
+            "--baseline-dir",
+            str(base_dir),
+            "--r10-baseline-dir",
+            str(r10_dir),
+            "--gate6-json",
+            str(g6_ext_p),
+            "--companion-attestations-json",
+            str(ca_p),
+            "--threshold-profile",
+            "dev",
+        ]
+    )
+    assert rc_a == 0
+    sc_a = json.loads((cand_dir / "scorecard.json").read_text(encoding="utf-8"))
+    assert sc_a["all_gates_1_to_5_passed"] is True
+    assert sc_a["gate6_promotion_ready"] is True
+    assert sc_a["promotion_eligible"] is True
+    assert sc_a["gates"]["gate6"]["promotion_evidence_complete"] is True
+
+    # Path B: existing out_dir/gate6_probes.json (without companion) + --companion-attestations-json
+    adj._atomic_write_json(cand_dir / "gate6_probes.json", g6_no_ca)
+    rc_b = adj.main(
+        [
+            "--score-only",
+            "--output-dir",
+            str(cand_dir),
+            "--baseline-dir",
+            str(base_dir),
+            "--r10-baseline-dir",
+            str(r10_dir),
+            "--companion-attestations-json",
+            str(ca_p),
+            "--threshold-profile",
+            "dev",
+        ]
+    )
+    assert rc_b == 0
+    sc_b = json.loads((cand_dir / "scorecard.json").read_text(encoding="utf-8"))
+    assert sc_b["gate6_promotion_ready"] is True
+    assert sc_b["promotion_eligible"] is True
+    assert sc_b["gates"]["gate6"]["promotion_evidence_complete"] is True
+
+
 # ---------------------------------------------------------------------------
 # 7. Hygiene (`check_round_hygiene.py --round 11`) & Launcher (`launch_sweep.sh`)
 # ---------------------------------------------------------------------------

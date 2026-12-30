@@ -1574,6 +1574,51 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
     with pytest.raises(ValueError, match="Duplicate JSON object key"):
         dev_adj.validate_and_load_companion_attestations(dup_ca_p)
 
+    # AUD11-M1-P1-02 regression: forging promotion_evidence={True,True,True} inside gate6_probes.json
+    # WITHOUT companion_attestations.json (and omitting companion_attestations_sha256) MUST fail closed!
+    forged_dir = tmp_path / "r11_forged_promo_ev_no_ca"
+    forged_claims = tmp_path / ".r11_forged_claims"
+    info_no_ca = _populate_mock_r11_sealed_run(
+        forged_dir, claim_reg=forged_claims, include_gate6=True, include_companion=False
+    )
+    assert info_no_ca["ca_sha"] is None
+    assert not (forged_dir / mod.COMPANION_ATTESTATIONS_FILENAME).exists()
+    # Forge promotion_evidence inside gate6_probes.json and re-sign run_meta + claim hashes!
+    g6_fp = forged_dir / "gate6_probes.json"
+    g6_fd = json.loads(g6_fp.read_text(encoding="utf-8"))
+    g6_fd["promotion_evidence"] = {
+        "static_source_audit_passed": True,
+        "legacy_regression_passed": True,
+        "golden_v2_digests_passed": True,
+    }
+    g6_fd["promotion_evidence_complete"] = True
+    mod._atomic_write_json(g6_fp, g6_fd)
+    new_g6_sha = mod._sha256_file(g6_fp)
+    rm_fp = forged_dir / "run_meta.json"
+    rm_fd = json.loads(rm_fp.read_text(encoding="utf-8"))
+    rm_fd["gate6_probes_sha256"] = new_g6_sha
+    mod._atomic_write_json(rm_fp, rm_fd)
+    new_rm_sha = mod._sha256_file(rm_fp)
+    cl_fp = forged_dir / mod.ONE_SHOT_CLAIM_FILENAME
+    cl_fd = json.loads(cl_fp.read_text(encoding="utf-8"))
+    cl_fd["gate6_probes_sha256"] = new_g6_sha
+    cl_fd["run_meta_sha256"] = new_rm_sha
+    cl_raw = (json.dumps(cl_fd, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    cl_fp.write_bytes(cl_raw)
+    (forged_claims / f"{mod.SUITE_NAME}.claim.json").write_bytes(cl_raw)
+    new_cl_sha = mod._sha256_file(cl_fp)
+    with pytest.raises(mod.SealedVerificationError, match="unauthenticated promotion_evidence"):
+        mod.verify_sealed_run(
+            forged_dir,
+            **_verify_kw(
+                info_no_ca,
+                claim_root=forged_claims,
+                expected_claim_sha256=new_cl_sha,
+                expected_gate6_sha256=new_g6_sha,
+                expected_companion_attestations_sha256=None,
+            ),
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. Permanent Retirement Guardrails (Live 11/11 + Simulated 12/12 R11 Retirement)
