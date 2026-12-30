@@ -1,0 +1,50 @@
+{
+  "schema_version": "oci_human_escalation_auth_v1",
+  "authorization_id": "R11-M1-CYCLE3-AUTH-20261230T164404Z",
+  "round": 11,
+  "milestone": "M1_LOCK",
+  "selected_option": "Option 1 (Targeted Human-Authorized Cycle 3 External Astra Review)",
+  "user_reply": "1",
+  "authorized_utc": "2026-12-30T16:44:04Z",
+  "expires_utc": "2026-12-31T23:59:59Z",
+  "prior_cycles_used": 2,
+  "authorized_additional_cycles": 1,
+  "target_report_path": "docs/swarm/round11/astra_audit_01_m1_c3.md",
+  "cycle2_commit_sha": "0ab03a48d0a7b86d1695c7d2f811b6b5ccb9d6b1",
+  "cycle2_oci_tree_sha1": "d363d72a17e0d79743a1b4edcac9057bb5d59816",
+  "cycle1_report_sha256": "3bd629f654c68fb26a14b9bdc60b5e106e32f1257f615e17193ac4253ca170cd",
+  "cycle2_report_sha256": "4abf97469b7c67efbc5eca7feb797d47d658a9aa758bc01276a3b40bb7bb59e9",
+  "scoped_findings": [
+    "ASTRA11-M1-P0-02",
+    "ASTRA11-M1-P0-03",
+    "ASTRA11-M1-P0-04",
+    "ASTRA11-M1-P0-06",
+    "ASTRA11-M1-P0-07",
+    "ASTRA11-M1-C2-P0-10",
+    "ASTRA11-M1-P1-06",
+    "ASTRA11-M1-C2-P1-07"
+  ],
+  "scoped_mutable_files": [
+    "scripts/swarm/run_r11_dev_sweep.py",
+    "scripts/swarm/run_r11_sealed_eval.py",
+    ".agents/skills/causal-round-iteration/scripts/check_round_hygiene.py",
+    ".agents/skills/causal-round-iteration/scripts/launch_sweep.sh",
+    "tests/test_r11_adjudicator.py",
+    "tests/test_r11_sealed_runner.py"
+  ],
+  "protected_untouched_foundations": [
+    "oci/",
+    "benchmarks/swarm_bench_v1/adversarial_healthcare_r11_dgps.py",
+    "benchmarks/swarm_bench_v1/anti_cheating.py",
+    "docs/swarm/round11/protocol_r11.md",
+    "docs/swarm/round11/dgp_manifest_r11.md",
+    "scripts/swarm/run_sealed_eval.py",
+    "scripts/swarm/run_r10_dev_sweep.py",
+    "scripts/swarm/run_r10_sealed_eval.py"
+  ],
+  "preconditions_before_cycle3": [
+    "All 8 scoped findings closed and backed by dedicated negative regression tests",
+    "Renewed independent internal 0/0/0 co-sign by honesty-r11 and auditor-r11 on spotless detached r11-freeze"
+  ],
+  "waivers_conferred": "NONE — confers no waiver of M1 clearance, dev unlock, sealed unseal, or promotion; [VETO/HOLD: R11_DEV_UNLOCK] and [VETO/HOLD: R11_SEALED_UNSEAL] remain strictly active until Cycle 3 PASS."
+}

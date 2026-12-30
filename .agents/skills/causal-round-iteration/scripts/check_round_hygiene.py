@@ -43,10 +43,63 @@ import ast
 import datetime as dt
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Mapping
+
+_AUTHORIZATION_CONTINUITY_MODES: frozenset[str] = frozenset(
+    {
+        "pull_and_verify_sha256_before_stop",
+        "single_host_durable_claim",
+        "relocated_authenticated_claim",
+    }
+)
+_AUTHORIZATION_HOST_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?\Z", re.ASCII)
+_CANONICAL_RFC3339_UTC_RE = re.compile(
+    r"\A(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"T"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,6}))?"
+    r"(?P<tz>Z|\+00:00)\Z",
+    re.ASCII,
+)
+
+
+def _strict_rfc8259_loads(raw_text: str, *, label: str = "JSON") -> Any:
+    """Strict RFC-8259 JSON parser rejecting NaN/Infinity/-Infinity, float overflow (1e999), AND duplicate keys."""
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
+
+    def _reject_nonfinite_float(tok: str) -> float:
+        val = float(tok)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float literal {tok!r} rejected in {label}")
+        return val
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON object key {k!r} rejected in {label}")
+            out[k] = v
+        return out
+
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_const,
+        parse_float=_reject_nonfinite_float,
+        object_pairs_hook=_reject_dup_keys,
+    )
+
+
+def _is_nonzero_hex40(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX40_RE.match(val)) and val != ("0" * 40)
+
+
+def _is_nonzero_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val)) and val != ("0" * 64)
 
 # Versioned append-only baseline of consumed sealed suites (R1..R10 + Power).
 EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
@@ -471,8 +524,8 @@ def _git_verify_commit_and_oci(
 
 
 def _parse_utc_iso(raw: Any, field_name: str) -> tuple[dt.datetime | None, str | None]:
-    if not isinstance(raw, str) or not raw.strip():
-        return None, f"Missing or non-string {field_name}"
+    if not isinstance(raw, str) or not _CANONICAL_RFC3339_UTC_RE.match(raw):
+        return None, f"Invalid canonical RFC-3339 UTC timestamp in {field_name}: {raw!r}"
     try:
         parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -1003,6 +1056,21 @@ def _compute_ast_v35_presets(
     elif expected_default_preset == "round10_unified":
         errors.extend(r10_dict_errs)
 
+    # Optionally extract round11_unified() preset anchored atop round10_unified defaults when present.
+    r11_dict, r11_dict_errs = _extract_classmethod_defaults_dict(cls_node, "round11_unified")
+    r11_sha: str | None = None
+    if r11_dict is not None and r10_dict is not None and r9_dict is not None:
+        r11_merged = dict(v35_merged)
+        r11_merged.update(r9_dict)
+        r11_merged.update(r10_dict)
+        r11_merged.update(r11_dict)
+        _, r11_sha, r11_errs = _normalize_and_hash_v35_config(
+            r11_merged, variant="round11_unified", max_allowed_round=11
+        )
+        errors.extend(r11_errs)
+    elif expected_default_preset == "round11_unified":
+        errors.extend(r11_dict_errs)
+
     return {
         "init_eff": init_eff,
         "init_sha": init_sha,
@@ -1010,15 +1078,47 @@ def _compute_ast_v35_presets(
         "v35_base_sha": v35_sha,
         "round9_unified_sha": r9_sha,
         "round10_unified_sha": r10_sha,
+        "round11_unified_sha": r11_sha,
         "checked_param_count": len(init_eff) if init_eff is not None else 0,
         "v35_param_count": len(v35_eff) if v35_eff is not None else 0,
     }, errors
 
 
-def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str]:
+def _validate_unanimous_verdicts(
+    verdicts: Any,
+    *,
+    field_label: str,
+    repo: Path | None = None,
+    verify_report_paths: bool = False,
+    require_astra_cycles_cap: bool = False,
+    round_num: int | None = None,
+    expected_head: str | None = None,
+    expected_frozen_commit: str | None = None,
+    expected_oci_tree: str | None = None,
+    require_canonical_report_evidence: bool = False,
+) -> list[str]:
     errs: list[str] = []
     if not isinstance(verdicts, dict):
         return [f"Missing {field_label} object"]
+    expected_roles = ("honesty", "auditor", "astra_bridge")
+    extra_roles = sorted(set(verdicts.keys()) - set(expected_roles))
+    if extra_roles:
+        errs.append(f"Unexpected {field_label} role(s): {extra_roles}")
+    seen_shas: dict[str, str] = {}
+    canonical_report_patterns: dict[str, re.Pattern[str]] = {}
+    if require_canonical_report_evidence and round_num is not None:
+        rn = int(round_num)
+        canonical_report_patterns = {
+            "honesty": re.compile(rf"\Adocs/swarm/round{rn}/honesty_r{rn}\.md\Z", re.ASCII),
+            "auditor": re.compile(
+                rf"\Adocs/swarm/round{rn}/internal_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+            "astra_bridge": re.compile(
+                rf"\Adocs/swarm/round{rn}/astra_audit_03[a-z]?_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+        }
     for role, ok_statuses in (
         ("honesty", ("APPROVED",)),
         ("auditor", ("APPROVED",)),
@@ -1030,10 +1130,203 @@ def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str
             continue
         if v.get("status") not in ok_statuses:
             errs.append(f"{field_label}.{role}.status is {v.get('status')!r}, expected {ok_statuses}")
-        if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
-            errs.append(f"{field_label}.{role} has nonzero open_p0/open_p1")
-        if not isinstance(v.get("report_sha256"), str) or not _HEX64_RE.match(str(v.get("report_sha256"))):
-            errs.append(f"{field_label}.{role} missing 64-hex report_sha256")
+        if role == "astra_bridge" and (require_astra_cycles_cap or "cycles_used" in v):
+            cu_v = v.get("cycles_used")
+            if type(cu_v) is not int or cu_v not in (1, 2):
+                errs.append(
+                    f"{field_label}.astra_bridge.cycles_used={cu_v!r} must be strict int in {{1, 2}}"
+                )
+        p0_v = v.get("open_p0")
+        p1_v = v.get("open_p1")
+        if type(p0_v) is not int or p0_v != 0 or type(p1_v) is not int or p1_v != 0:
+            errs.append(
+                f"{field_label}.{role} open_p0/open_p1 must be strict integer 0 "
+                f"(got open_p0={p0_v!r}, open_p1={p1_v!r})"
+            )
+        rsha = v.get("report_sha256")
+        if not _is_nonzero_hex64(rsha):
+            errs.append(f"{field_label}.{role} missing valid non-zero 64-hex report_sha256")
+        else:
+            assert isinstance(rsha, str)
+            if rsha in seen_shas:
+                errs.append(
+                    f"{field_label}.{role}.report_sha256 duplicates {field_label}.{seen_shas[rsha]}.report_sha256"
+                )
+            else:
+                seen_shas[rsha] = role
+            rp_raw = v.get("report_path")
+            if require_canonical_report_evidence and rp_raw is None:
+                errs.append(
+                    f"{field_label}.{role}.report_path is mandatory for canonical M4 approval evidence"
+                )
+            elif rp_raw is not None:
+                if not isinstance(rp_raw, str) or not rp_raw.strip():
+                    errs.append(f"{field_label}.{role}.report_path is invalid: {rp_raw!r}")
+                else:
+                    rp_rel = Path(rp_raw)
+                    if rp_rel.is_absolute() or ".." in rp_rel.parts:
+                        errs.append(
+                            f"{field_label}.{role}.report_path={rp_raw!r} must be a relative in-repo path"
+                        )
+                    elif (
+                        role in canonical_report_patterns
+                        and not canonical_report_patterns[role].match(rp_rel.as_posix())
+                    ):
+                        errs.append(
+                            f"{field_label}.{role}.report_path={rp_raw!r} does not match canonical "
+                            f"round {round_num} {role} approval report path"
+                        )
+                    elif verify_report_paths and repo is not None:
+                        repo_res = repo.resolve()
+                        rp_cand = repo_res / rp_rel
+                        if rp_cand.is_symlink():
+                            errs.append(
+                                f"{field_label}.{role}.report_path={rp_raw!r} must not be a symlink"
+                            )
+                        else:
+                            rp_full = rp_cand.resolve()
+                            if not _path_is_inside(rp_full, repo_res):
+                                errs.append(
+                                    f"{field_label}.{role}.report_path={rp_raw!r} escapes repo root {repo_res}"
+                                )
+                            elif not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                                errs.append(
+                                    f"{field_label}.{role}.report_path={rp_raw!r} missing or SHA-256 mismatch vs report_sha256"
+                                )
+                            elif require_canonical_report_evidence and round_num is not None:
+                                rtext = rp_full.read_text(encoding="utf-8", errors="replace")
+                                rn = int(round_num)
+                                if rn >= 11:
+                                    # ASTRA11-M1-P0-07 (Cycle 4): Unambiguous machine-readable terminal EOF
+                                    # RFC-8259 JSON verdict block (`oci_audit_verdict_v1`) with ZERO non-whitespace
+                                    # trailing characters permitted after the closing fence!
+                                    r_stripped = rtext.rstrip(" \t\r\n")
+                                    raw_lines = r_stripped.splitlines()
+                                    if not raw_lines or raw_lines[-1].strip() != "```":
+                                        errs.append(
+                                            f"{field_label}.{role} report {rp_raw!r} must terminate with a fenced "
+                                            "```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
+                                        )
+                                    else:
+                                        open_idx: int | None = None
+                                        for idx_l in range(len(raw_lines) - 2, -1, -1):
+                                            ls = raw_lines[idx_l].strip()
+                                            if ls == "```json":
+                                                open_idx = idx_l
+                                                break
+                                            if ls.startswith("```"):
+                                                break
+                                        if open_idx is None:
+                                            errs.append(
+                                                f"{field_label}.{role} report {rp_raw!r} missing terminal fenced "
+                                                "```json oci_audit_verdict_v1 block"
+                                            )
+                                        else:
+                                            raw_vjson = "\n".join(raw_lines[open_idx + 1 : -1])
+                                            try:
+                                                vblk = _strict_rfc8259_loads(
+                                                    raw_vjson, label=f"{field_label}.{role} verdict block"
+                                                )
+                                            except Exception as exc_vb:
+                                                errs.append(
+                                                    f"{field_label}.{role} report {rp_raw!r} terminal JSON verdict block invalid: {exc_vb}"
+                                                )
+                                                vblk = None
+                                            if vblk is not None:
+                                                req_vkeys = {
+                                                    "schema_version",
+                                                    "round",
+                                                    "milestone",
+                                                    "role",
+                                                    "verdict",
+                                                    "open_p0",
+                                                    "open_p1",
+                                                    "execution_head",
+                                                    "frozen_estimator_commit",
+                                                    "oci_tree_sha1",
+                                                }
+                                                if role == "astra_bridge":
+                                                    req_vkeys.add("cycles_used")
+                                                allowed_vkeys = req_vkeys | {"verdict_utc"}
+                                                if not isinstance(vblk, dict):
+                                                    errs.append(
+                                                        f"{field_label}.{role} report {rp_raw!r} terminal JSON verdict block must be an object"
+                                                    )
+                                                else:
+                                                    miss_vk = sorted(req_vkeys - set(vblk.keys()))
+                                                    extra_vk = sorted(set(vblk.keys()) - allowed_vkeys)
+                                                    if miss_vk or extra_vk:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block keys invalid "
+                                                            f"(missing={miss_vk}, extra={extra_vk})"
+                                                        )
+                                                    if vblk.get("schema_version") != "oci_audit_verdict_v1":
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block schema_version="
+                                                            f"{vblk.get('schema_version')!r} != 'oci_audit_verdict_v1'"
+                                                        )
+                                                    if type(vblk.get("round")) is not int or vblk.get("round") != rn:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block round="
+                                                            f"{vblk.get('round')!r} != {rn}"
+                                                        )
+                                                    if vblk.get("milestone") not in ("M3_PREFREEZE", "M4_SEALED_EVAL"):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block milestone="
+                                                            f"{vblk.get('milestone')!r} invalid"
+                                                        )
+                                                    if vblk.get("role") != role:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block role="
+                                                            f"{vblk.get('role')!r} != {role!r}"
+                                                        )
+                                                    if (
+                                                        vblk.get("verdict") not in ok_statuses
+                                                        or vblk.get("verdict") != v.get("status")
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block verdict="
+                                                            f"{vblk.get('verdict')!r} does not match expected {v.get('status')!r}"
+                                                        )
+                                                    if (
+                                                        type(vblk.get("open_p0")) is not int
+                                                        or vblk.get("open_p0") != 0
+                                                        or type(vblk.get("open_p1")) is not int
+                                                        or vblk.get("open_p1") != 0
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block open_p0/open_p1 must be strict 0"
+                                                        )
+                                                    if expected_head and vblk.get("execution_head") != expected_head:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block execution_head mismatch"
+                                                        )
+                                                    if (
+                                                        expected_frozen_commit
+                                                        and vblk.get("frozen_estimator_commit") != expected_frozen_commit
+                                                    ):
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block frozen_estimator_commit mismatch"
+                                                        )
+                                                    if expected_oci_tree and vblk.get("oci_tree_sha1") != expected_oci_tree:
+                                                        errs.append(
+                                                            f"{field_label}.{role} report {rp_raw!r} verdict block oci_tree_sha1 mismatch"
+                                                        )
+                                                    if role == "astra_bridge":
+                                                        bcu = vblk.get("cycles_used")
+                                                        if type(bcu) is not int or bcu not in (1, 2) or bcu != v.get("cycles_used"):
+                                                            errs.append(
+                                                                f"{field_label}.{role} report {rp_raw!r} verdict block cycles_used={bcu!r} mismatch"
+                                                            )
+                                                    if "verdict_utc" in vblk:
+                                                        _, vu_err = _parse_utc_iso(
+                                                            vblk.get("verdict_utc"),
+                                                            f"{field_label}.{role}.verdict_block.verdict_utc",
+                                                        )
+                                                        if vu_err is not None:
+                                                            errs.append(
+                                                                f"{field_label}.{role} report {rp_raw!r} verdict block {vu_err}"
+                                                            )
     return errs
 
 
@@ -1052,7 +1345,10 @@ def _validate_promotion_auth_record(
     if not promotion_auth_record.is_file():
         return False, [f"Promotion authorization record not found: {promotion_auth_record}"]
     try:
-        pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
+        pdata = _strict_rfc8259_loads(
+            promotion_auth_record.read_text(encoding="utf-8"),
+            label=f"promotion_auth {promotion_auth_record}",
+        )
     except Exception as exc:
         return False, [f"Failed reading promotion auth record: {type(exc).__name__}: {exc}"]
     if not isinstance(pdata, dict):
@@ -1339,6 +1635,7 @@ def check_default_preset(
         "expected_round9_sha256": FROZEN_R9_DEFAULT_CONFIG_SHA256,
         "round9_digest_match": r9_digest_match,
         "round10_unified_config_sha256": round10_sha,
+        "round11_unified_config_sha256": presets.get("round11_unified_sha"),
         "errors": errors,
     }
 
@@ -1466,11 +1763,21 @@ def check_runner_freeze_pins(
 
     dev_pin: str | None = None
     sealed_pin: str | None = None
+    expected_baseline_digests = {
+        "FROZEN_V35_DEFAULT_CONFIG_SHA256": FROZEN_V35_DEFAULT_CONFIG_SHA256,
+        "FROZEN_R9_DEFAULT_CONFIG_SHA256": FROZEN_R9_DEFAULT_CONFIG_SHA256,
+        "FROZEN_R10_DEFAULT_CONFIG_SHA256": FROZEN_R10_DEFAULT_CONFIG_SHA256,
+    }
+    baseline_digests_checked = 0
+    baseline_digests_ok = True
 
     if not dev_runner.is_file():
         errors.append(f"Missing dev runner: {dev_runner.relative_to(repo)}")
     else:
-        vals, bad, err = _extract_top_level_literals(dev_runner, ("FROZEN_CANDIDATE_FREEZE_COMMIT",))
+        target_dev_names = ("FROZEN_CANDIDATE_FREEZE_COMMIT",) + (
+            tuple(expected_baseline_digests.keys()) if round_num >= 11 else ()
+        )
+        vals, bad, err = _extract_top_level_literals(dev_runner, target_dev_names)
         if err:
             errors.append(f"Parse error in {dev_runner.name}: {err}")
         elif "FROZEN_CANDIDATE_FREEZE_COMMIT" in bad:
@@ -1479,11 +1786,27 @@ def check_runner_freeze_pins(
             errors.append(f"Missing FROZEN_CANDIDATE_FREEZE_COMMIT in {dev_runner.name}")
         else:
             dev_pin = vals["FROZEN_CANDIDATE_FREEZE_COMMIT"]
+        if round_num >= 11:
+            for dname, dexp in expected_baseline_digests.items():
+                if dname in bad:
+                    errors.append(f"Malformed {dname} in {dev_runner.name}: {bad[dname]}")
+                    baseline_digests_ok = False
+                elif dname in vals:
+                    baseline_digests_checked += 1
+                    if vals[dname] != dexp:
+                        errors.append(
+                            f"Baseline digest mismatch in {dev_runner.name}::{dname}: "
+                            f"got={vals[dname]!r}, expected={dexp!r}"
+                        )
+                        baseline_digests_ok = False
 
     if not sealed_runner.is_file():
         errors.append(f"Missing sealed runner: {sealed_runner.relative_to(repo)}")
     else:
-        vals, bad, err = _extract_top_level_literals(sealed_runner, ("FROZEN_ESTIMATOR_BASELINE_COMMIT",))
+        target_sealed_names = ("FROZEN_ESTIMATOR_BASELINE_COMMIT",) + (
+            tuple(expected_baseline_digests.keys()) if round_num >= 11 else ()
+        )
+        vals, bad, err = _extract_top_level_literals(sealed_runner, target_sealed_names)
         if err:
             errors.append(f"Parse error in {sealed_runner.name}: {err}")
         elif "FROZEN_ESTIMATOR_BASELINE_COMMIT" in bad:
@@ -1492,6 +1815,19 @@ def check_runner_freeze_pins(
             errors.append(f"Missing FROZEN_ESTIMATOR_BASELINE_COMMIT in {sealed_runner.name}")
         else:
             sealed_pin = vals["FROZEN_ESTIMATOR_BASELINE_COMMIT"]
+        if round_num >= 11:
+            for dname, dexp in expected_baseline_digests.items():
+                if dname in bad:
+                    errors.append(f"Malformed {dname} in {sealed_runner.name}: {bad[dname]}")
+                    baseline_digests_ok = False
+                elif dname in vals:
+                    baseline_digests_checked += 1
+                    if vals[dname] != dexp:
+                        errors.append(
+                            f"Baseline digest mismatch in {sealed_runner.name}::{dname}: "
+                            f"got={vals[dname]!r}, expected={dexp!r}"
+                        )
+                        baseline_digests_ok = False
 
     if dev_pin is not None and not _HEX40_RE.match(dev_pin):
         errors.append(
@@ -1536,16 +1872,25 @@ def check_runner_freeze_pins(
         "name": "dual_runner_freeze_pins",
         "status": "PASS" if not errors else "FAIL",
         "round": round_num,
+        "dev_runner_path": str(dev_runner.relative_to(repo)),
+        "sealed_runner_path": str(sealed_runner.relative_to(repo)),
         "dev_pin": dev_pin,
         "sealed_pin": sealed_pin,
         "pin_oci_tree_sha1": pin_oci_tree,
         "head_oci_tree_sha1": head_oci_tree,
+        "baseline_config_digests_verified": bool(baseline_digests_ok) if baseline_digests_checked > 0 else None,
         "errors": errors,
     }
 
 
-def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dict[str, Any]:
-    """AUD-WF-P0-01: Validate full machine-verifiable authorization_rN.json against live repo identity."""
+def check_authorization_record(
+    repo: Path,
+    auth_record_path: Path | None,
+    *,
+    round_num: int = 10,
+    expected_execution_host: str | None = None,
+) -> dict[str, Any]:
+    """AUD-WF-P0-01 + ASTRA11-M1-P0-07: Validate machine-verifiable oci_round_auth_v1 against live repo identity & artifacts."""
     if auth_record_path is None:
         return {
             "name": "authorization_record",
@@ -1554,21 +1899,24 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
         }
 
     errors: list[str] = []
-    if not auth_record_path.is_file():
+    if auth_record_path.is_symlink() or not auth_record_path.is_file():
         return {
             "name": "authorization_record",
             "status": "FAIL",
             "path": str(auth_record_path),
-            "errors": [f"Authorization record not found: {auth_record_path}"],
+            "errors": [f"Authorization record not found or invalid file: {auth_record_path}"],
         }
     try:
-        rec = json.loads(auth_record_path.read_text(encoding="utf-8"))
+        rec = _strict_rfc8259_loads(
+            auth_record_path.read_text(encoding="utf-8"),
+            label=f"authorization_record {auth_record_path}",
+        )
     except Exception as exc:
         return {
             "name": "authorization_record",
             "status": "FAIL",
             "path": str(auth_record_path),
-            "errors": [f"Failed parsing JSON: {type(exc).__name__}: {exc}"],
+            "errors": [f"Failed parsing strict RFC-8259 JSON: {type(exc).__name__}: {exc}"],
         }
     if not isinstance(rec, dict):
         return {
@@ -1581,46 +1929,79 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     if rec.get("schema_version") != "oci_round_auth_v1":
         errors.append(f"Unexpected schema_version={rec.get('schema_version')!r} (expected 'oci_round_auth_v1')")
     rnd = rec.get("round")
-    if type(rnd) is not int or rnd < 1:
-        errors.append(f"Invalid or missing integer round={rnd!r}")
+    if type(rnd) is not int or rnd != int(round_num):
+        errors.append(f"Invalid or mismatched integer round={rnd!r} (expected {int(round_num)})")
     milestone = rec.get("milestone")
-    if not isinstance(milestone, str) or not milestone.strip():
-        errors.append("Missing non-empty milestone")
+    if milestone != "M4_SEALED_EVAL":
+        errors.append(f"Invalid milestone={milestone!r} (expected exact 'M4_SEALED_EVAL')")
 
     ginfo = _git_info(repo)
     for k in ("execution_head", "frozen_estimator_commit", "oci_tree_sha1"):
         val = rec.get(k)
-        if not isinstance(val, str) or not _HEX40_RE.match(val):
-            errors.append(f"Invalid or missing 40-hex field {k!r}")
+        if not _is_nonzero_hex40(val):
+            errors.append(f"Invalid, zero, or missing 40-hex field {k!r}")
     if ginfo.get("ok"):
         if rec.get("execution_head") and rec.get("execution_head") != ginfo["head_sha"]:
             errors.append(f"execution_head {rec.get('execution_head')} != repo HEAD {ginfo['head_sha']}")
         if rec.get("oci_tree_sha1") and rec.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
             errors.append(f"oci_tree_sha1 {rec.get('oci_tree_sha1')} != HEAD:oci {ginfo['oci_tree_sha1']}")
         est_c = rec.get("frozen_estimator_commit")
-        if isinstance(est_c, str) and _HEX40_RE.match(est_c):
+        if _is_nonzero_hex40(est_c):
             _, _, est_errs = _git_verify_commit_and_oci(repo, est_c, ginfo.get("oci_tree_sha1"))
             errors.extend(est_errs)
     else:
         errors.append(f"Cannot verify authorization git identity: {ginfo.get('error')}")
 
     locked = rec.get("locked_artifact_sha256s")
+    expected_locked_paths = {
+        "protocol": f"docs/swarm/round{int(round_num)}/protocol_r{int(round_num)}.md",
+        "dgp_generator": f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{int(round_num)}_dgps.py",
+        "anti_cheating": "benchmarks/swarm_bench_v1/anti_cheating.py",
+        "dev_runner": f"scripts/swarm/run_r{int(round_num)}_dev_sweep.py",
+        "sealed_runner": f"scripts/swarm/run_r{int(round_num)}_sealed_eval.py",
+    }
     if not isinstance(locked, dict):
         errors.append("Missing locked_artifact_sha256s object")
     else:
-        for lk in ("protocol", "dgp_generator", "anti_cheating", "dev_runner", "sealed_runner"):
+        extra_lk = sorted(set(locked.keys()) - set(expected_locked_paths.keys()))
+        if extra_lk:
+            errors.append(f"Unexpected locked_artifact_sha256s key(s): {extra_lk}")
+        for lk, rel_p in expected_locked_paths.items():
             lv = locked.get(lk)
-            if not isinstance(lv, str) or not _HEX64_RE.match(lv):
-                errors.append(f"locked_artifact_sha256s missing valid 64-hex digest for {lk!r}")
+            if not _is_nonzero_hex64(lv):
+                errors.append(f"locked_artifact_sha256s missing valid non-zero 64-hex digest for {lk!r}")
+                continue
+            art_file = repo / rel_p
+            if not art_file.is_file():
+                errors.append(f"locked_artifact_sha256s.{lk} target missing on disk: {rel_p}")
+            else:
+                disk_sha = _sha256_file(art_file)
+                if disk_sha != lv:
+                    errors.append(
+                        f"locked_artifact_sha256s.{lk} ({lv}) != live {rel_p} SHA-256 ({disk_sha})"
+                    )
 
-    errors.extend(_validate_unanimous_verdicts(rec.get("verdicts"), field_label="verdicts"))
+    errors.extend(
+        _validate_unanimous_verdicts(
+            rec.get("verdicts"),
+            field_label="verdicts",
+            repo=repo,
+            verify_report_paths=True,
+            require_astra_cycles_cap=True,
+            round_num=int(round_num),
+            expected_head=str(rec.get("execution_head") or ""),
+            expected_frozen_commit=str(rec.get("frozen_estimator_commit") or ""),
+            expected_oci_tree=str(rec.get("oci_tree_sha1") or ""),
+            require_canonical_report_evidence=True,
+        )
+    )
 
     pdd = rec.get("prior_dev_disposition")
     if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
         errors.append("Missing or invalid prior_dev_disposition (must be COMPLETE_NO_FLAGS or REVIEW_REQUIRED)")
     else:
-        if not isinstance(pdd.get("summary_sha256"), str) or not _HEX64_RE.match(str(pdd.get("summary_sha256"))):
-            errors.append("prior_dev_disposition missing 64-hex summary_sha256")
+        if not _is_nonzero_hex64(pdd.get("summary_sha256")):
+            errors.append("prior_dev_disposition missing valid non-zero 64-hex summary_sha256")
         hdisp = pdd.get("human_disposition")
         if pdd.get("status") == "REVIEW_REQUIRED" and hdisp != "APPROVED":
             errors.append("prior_dev_disposition is REVIEW_REQUIRED without human_disposition == 'APPROVED'")
@@ -1631,10 +2012,32 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     if not isinstance(custody, dict):
         errors.append("Missing claim_custody_authority object")
     else:
-        for ck in ("durable_root", "execution_host", "continuity_mode"):
-            cv = custody.get(ck)
-            if not isinstance(cv, str) or not cv.strip():
-                errors.append(f"claim_custody_authority missing non-empty {ck!r}")
+        dr_raw = custody.get("durable_root")
+        exp_claim_dir = f".r{int(round_num)}_sealed_one_shot_claims"
+        if not isinstance(dr_raw, str) or not dr_raw.strip():
+            errors.append("claim_custody_authority missing non-empty 'durable_root'")
+        else:
+            dr_p = Path(dr_raw)
+            if not dr_p.is_absolute() or ".." in dr_p.parts:
+                errors.append(f"claim_custody_authority.durable_root must be canonical absolute path: {dr_raw!r}")
+            elif dr_p.name != exp_claim_dir:
+                errors.append(
+                    f"claim_custody_authority.durable_root basename={dr_p.name!r} != {exp_claim_dir!r}"
+                )
+            elif _path_is_inside(dr_p, repo):
+                errors.append(f"claim_custody_authority.durable_root must lie outside repo: {dr_raw!r}")
+        eh_raw = custody.get("execution_host")
+        if not isinstance(eh_raw, str) or not _AUTHORIZATION_HOST_RE.match(eh_raw):
+            errors.append(f"claim_custody_authority invalid 'execution_host': {eh_raw!r}")
+        elif expected_execution_host is not None and eh_raw != expected_execution_host.strip():
+            errors.append(
+                f"claim_custody_authority.execution_host={eh_raw!r} != expected {expected_execution_host.strip()!r}"
+            )
+        cm_raw = custody.get("continuity_mode")
+        if not isinstance(cm_raw, str) or cm_raw not in _AUTHORIZATION_CONTINUITY_MODES:
+            errors.append(
+                f"claim_custody_authority.continuity_mode={cm_raw!r} not in {sorted(_AUTHORIZATION_CONTINUITY_MODES)}"
+            )
 
     if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
         errors.append("Missing coordinator_authorization == '[UNSEAL_AUTHORIZED]'")
@@ -1645,10 +2048,13 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     exp_dt, exp_err = _parse_utc_iso(rec.get("expires_utc"), "expires_utc")
     if exp_err:
         errors.append(exp_err)
+    now_utc = dt.datetime.now(dt.timezone.utc)
     if auth_dt is not None and exp_dt is not None:
         if auth_dt >= exp_dt:
             errors.append("authorized_utc must be strictly earlier than expires_utc")
-    if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
+    if auth_dt is not None and auth_dt > now_utc:
+        errors.append(f"Authorization record not yet valid (authorized_utc={rec.get('authorized_utc')!r} is in the future)")
+    if exp_dt is not None and exp_dt <= now_utc:
         errors.append(f"Authorization record expired at {rec.get('expires_utc')}")
 
     return {
@@ -1798,6 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round", type=int, default=10, help="Round number for --check-runner-pins (default: 10)")
     parser.add_argument("--expected-frozen-estimator-commit", type=str, default=None, help="Expected 40-hex frozen estimator commit pinned in both runners")
     parser.add_argument("--auth-record", type=Path, default=None, help="Optional authorization_rN.json to validate against repo identity")
+    parser.add_argument("--expected-execution-host", type=str, default=None, help="Optional expected execution_host bound in --auth-record")
     parser.add_argument(
         "--expected-default-preset",
         type=str,
@@ -1856,7 +2263,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     checks.append(c_pins)
     c_auth = check_authorization_record(
-        repo, args.auth_record.resolve() if args.auth_record is not None else None
+        repo,
+        args.auth_record.resolve() if args.auth_record is not None else None,
+        round_num=args.round,
+        expected_execution_host=args.expected_execution_host,
     )
     checks.append(c_auth)
     checks.append(

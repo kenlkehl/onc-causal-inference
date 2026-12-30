@@ -1401,7 +1401,7 @@ def test_negative_fail_closed_api_contracts(tmp_path: Path) -> None:
 
 def test_promoted_default_and_archival_presets_canonical_config_digests() -> None:
     """UnifiedCausalPipelineV35() defaults to promoted round10_unified while preserving v35_base() and round9_unified()."""
-    from scripts.swarm import run_r10_dev_sweep as dev
+    from scripts.swarm import run_r11_dev_sweep as dev
 
     default_est = UnifiedCausalPipelineV35()
     r10_est = UnifiedCausalPipelineV35.round10_unified()
