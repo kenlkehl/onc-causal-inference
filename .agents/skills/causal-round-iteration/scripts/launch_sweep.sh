@@ -30,13 +30,16 @@ CUDA_DEVS=""
 EXPECTED_GIT_HEAD=""
 EXPECTED_OCI_TREE=""
 AUTH_RECORD=""
+TERMINATION_RECEIPT_OUT=""
 MAX_RUNTIME_SEC=0
 DRY_RUN=0
 
-# Configurable stop retry/poll controls (override in tests for fast mock runs).
+# Configurable stop & SSH/SCP readiness retry controls (override in tests for fast mock runs).
 STOP_RETRIES="${SWEEP_STOP_RETRIES:-3}"
 STOP_POLL_ATTEMPTS="${SWEEP_STOP_POLL_ATTEMPTS:-24}"
 STOP_POLL_INTERVAL="${SWEEP_STOP_POLL_INTERVAL_SEC:-5}"
+SSH_READY_RETRIES="${SWEEP_SSH_READY_RETRIES:-12}"
+SSH_READY_INTERVAL="${SWEEP_SSH_READY_INTERVAL_SEC:-5}"
 
 usage() {
   cat <<'EOF'
@@ -58,6 +61,7 @@ Options:
   --expected-git-head <40-hex>   Required git HEAD SHA-1 verified before workload execution
   --expected-oci-tree <40-hex>   Required git HEAD:oci tree SHA-1 verified before workload execution
   --auth-record <json_path>      Machine-verifiable authorization_rN.json validated before launch
+  --termination-receipt-out <p>  Save final `gcloud ... describe --format=json` TERMINATED receipt atomically on exit trap
   --max-runtime-sec <sec>        Optional independent VM-side timeout ceiling (seconds)
   --cuda-visible-devices <val>   CUDA_VISIBLE_DEVICES value (default: "" for CPU-locked determinism)
   --dry-run                      Print exact structured commands & static script without executing
@@ -82,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --expected-git-head) EXPECTED_GIT_HEAD="${2:-}"; shift 2 ;;
     --expected-oci-tree) EXPECTED_OCI_TREE="${2:-}"; shift 2 ;;
     --auth-record) AUTH_RECORD="${2:-}"; shift 2 ;;
+    --termination-receipt-out) TERMINATION_RECEIPT_OUT="${2:-}"; shift 2 ;;
     --max-runtime-sec) MAX_RUNTIME_SEC="${2:-0}"; shift 2 ;;
     --cuda-visible-devices) CUDA_DEVS="${2:-}"; shift 2 ;;
     --keep-running)
@@ -133,6 +138,16 @@ fi
 
 if ! [[ "$MAX_RUNTIME_SEC" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --max-runtime-sec must be a non-negative integer, got '$MAX_RUNTIME_SEC'." >&2
+  exit 2
+fi
+
+if ! [[ "$SSH_READY_RETRIES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: SWEEP_SSH_READY_RETRIES must be a positive integer, got '$SSH_READY_RETRIES'." >&2
+  exit 2
+fi
+
+if ! [[ "$SSH_READY_INTERVAL" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: SWEEP_SSH_READY_INTERVAL_SEC must be a non-negative integer, got '$SSH_READY_INTERVAL'." >&2
   exit 2
 fi
 
@@ -322,6 +337,7 @@ LOCAL_MANIFEST="${SCRIPT_DIR}/custody_manifest_${VM}_${RUN_ID}.json"
 
 # Exact structured gcloud command arrays (shared between live run & dry-run!).
 CMD_DESCRIBE=(gcloud compute instances describe "$VM" "--zone=$ZONE" "--project=$PROJECT" "--format=value(status)")
+CMD_DESCRIBE_JSON=(gcloud compute instances describe "$VM" "--zone=$ZONE" "--project=$PROJECT" "--format=json")
 CMD_START=(gcloud compute instances start "$VM" "--zone=$ZONE" "--project=$PROJECT")
 CMD_SCP_LAUNCHER=(gcloud compute scp "$LOCAL_LAUNCHER" "${VM}:~/${REMOTE_LAUNCHER}" "--zone=$ZONE" "--project=$PROJECT")
 # Clean prefix-matchable SSH shape: zero $(...), zero backticks, zero {}!
@@ -461,7 +477,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  1. [OWNERSHIP CHECK: REQUIRE EXACT TERMINATED] $(fmt_argv "${CMD_DESCRIBE[@]}")"
   echo "  2. [ARM EXIT/INT/TERM TRAP BEFORE START]"
   echo "  3. [START] $(fmt_argv "${CMD_START[@]}")"
-  echo "  4. [STAGE] $(fmt_argv "${CMD_SCP_LAUNCHER[@]}")"
+  echo "  4. [STAGE WITH BOUNDED SSH/SCP READINESS RETRY (${SSH_READY_RETRIES}x/${SSH_READY_INTERVAL}s)] $(fmt_argv "${CMD_SCP_LAUNCHER[@]}")"
   echo "  5. [RUN]   $(fmt_argv "${CMD_SSH_RUN[@]}")"
   if [[ -n "$PULL_SRC" ]]; then
     CMD_PULL_OUT=(gcloud compute scp --recurse "${VM}:${PULL_SRC}" "${PULL_DST}.staging_${RUN_ID}" "--zone=$ZONE" "--project=$PROJECT")
@@ -477,6 +493,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   fi
   echo " 10. [EXIT TRAP — STOP WITH RETRIES] $(fmt_argv "${CMD_STOP[@]}")"
   echo " 11. [EXIT TRAP — POLL UNTIL TERMINATED] $(fmt_argv "${CMD_DESCRIBE[@]}")"
+  if [[ -n "$TERMINATION_RECEIPT_OUT" ]]; then
+    echo " 12. [EXIT TRAP — SAVE TERMINATION RECEIPT] $(fmt_argv "${CMD_DESCRIBE_JSON[@]}") -> $(printf '%q' "$TERMINATION_RECEIPT_OUT")"
+  fi
   exit 0
 fi
 
@@ -567,6 +586,43 @@ reconcile_and_stop_vm() {
     done
 
     echo "[launch_sweep] Final verified VM status for $VM: $cur_status"
+    if [[ -n "$TERMINATION_RECEIPT_OUT" ]]; then
+      local receipt_dir
+      receipt_dir="$(dirname "$TERMINATION_RECEIPT_OUT")"
+      mkdir -p "$receipt_dir"
+      local tmp_receipt="${TERMINATION_RECEIPT_OUT}.tmp.$$"
+      rm -f "$tmp_receipt"
+      if "${CMD_DESCRIBE_JSON[@]}" > "$tmp_receipt" 2>/dev/null; then
+        local receipt_status
+        if receipt_status="$(PYTHONDONTWRITEBYTECODE=1 python3 -B - "$tmp_receipt" "$cur_status" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+expected_status = sys.argv[2]
+raw = p.read_text(encoding="utf-8")
+doc = json.loads(raw)
+if not isinstance(doc, dict):
+    sys.exit("termination receipt is not a JSON object")
+st = str(doc.get("status") or "")
+if not st:
+    sys.exit("termination receipt missing status field")
+if expected_status == "TERMINATED" and st != "TERMINATED":
+    sys.exit(f"termination receipt status={st!r} != 'TERMINATED'")
+print(st)
+PY
+)"; then
+          mv "$tmp_receipt" "$TERMINATION_RECEIPT_OUT"
+          echo "[launch_sweep] Saved termination receipt to $TERMINATION_RECEIPT_OUT (status=$receipt_status)"
+        else
+          rm -f "$tmp_receipt"
+          echo "ERROR: Failed validating termination JSON receipt for $VM at $TERMINATION_RECEIPT_OUT!" >&2
+          final_rc=86
+        fi
+      else
+        rm -f "$tmp_receipt"
+        echo "ERROR: Failed capturing termination JSON receipt for $VM via gcloud describe --format=json!" >&2
+        final_rc=86
+      fi
+    fi
     if [[ "$cur_status" != "TERMINATED" ]]; then
       echo "CRITICAL ESCALATION: Spot VM $VM NOT confirmed TERMINATED (final status: '$cur_status')! Check GCP immediately!" >&2
       final_rc=86
@@ -584,8 +640,26 @@ echo "[launch_sweep] Starting Spot VM $VM ($ZONE / $PROJECT)..."
 VM_TOUCHED=1
 "${CMD_START[@]}"
 
-echo "[launch_sweep] Staging unique static launcher to ${VM}:~/${REMOTE_LAUNCHER}..."
-"${CMD_SCP_LAUNCHER[@]}"
+echo "[launch_sweep] Staging unique static launcher to ${VM}:~/${REMOTE_LAUNCHER} (up to ${SSH_READY_RETRIES} SSH/SCP readiness attempts)..."
+scp_attempt=1
+scp_ok=0
+while [[ "$scp_attempt" -le "$SSH_READY_RETRIES" ]]; do
+  if "${CMD_SCP_LAUNCHER[@]}"; then
+    scp_ok=1
+    break
+  fi
+  if [[ "$scp_attempt" -lt "$SSH_READY_RETRIES" ]]; then
+    echo "[launch_sweep] SSH/SCP not ready yet on $VM (attempt ${scp_attempt}/${SSH_READY_RETRIES}); retrying in ${SSH_READY_INTERVAL}s..." >&2
+    if [[ "$SSH_READY_INTERVAL" -gt 0 ]]; then
+      sleep "$SSH_READY_INTERVAL"
+    fi
+  fi
+  scp_attempt=$((scp_attempt + 1))
+done
+if [[ "$scp_ok" -ne 1 ]]; then
+  echo "ERROR: Failed staging launcher to ${VM}:~/${REMOTE_LAUNCHER} after ${SSH_READY_RETRIES} SSH/SCP readiness attempts." >&2
+  exit 88
+fi
 
 echo "[launch_sweep] Executing remote static launcher (~/${REMOTE_LAUNCHER})..."
 "${CMD_SSH_RUN[@]}"
