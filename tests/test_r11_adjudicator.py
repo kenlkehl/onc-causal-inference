@@ -246,10 +246,10 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_tiny",
-            "f5_trap_tiny_n",
+            "f5_tiny_n",
             "F5",
             "infeasibility_trap",
-            "binary",
+            "rmst",
             draws=ds,
             structurally_identified=True,
             ate_feasible=False,
@@ -259,7 +259,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_dense",
-            "f5_trap_dense_p_gt_n",
+            "f5_dense_p_gt_n",
             "F5",
             "infeasibility_trap",
             "continuous",
@@ -272,7 +272,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_ess",
-            "f5_trap_ess_collapse",
+            "f5_ess_collapse",
             "F5",
             "infeasibility_trap",
             "binary",
@@ -285,7 +285,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_pos_wall",
-            "f5_trap_multiwin_positivity",
+            "f5_multiwin_positivity",
             "F5",
             "infeasibility_trap",
             "binary",
@@ -299,7 +299,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_rmst_wall",
-            "f5_trap_rmst_followup_wall",
+            "f5_rmst_followup_wall",
             "F5",
             "infeasibility_trap",
             "rmst",
@@ -313,9 +313,9 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_smooth_pow",
-            "f5_pair_smooth_hte_powered",
+            "f5_pair_smooth_powered",
             "F5",
-            "hte_pair",
+            "hte_power_pair",
             "continuous",
             draws=ds,
             cate_feasible=True,
@@ -323,9 +323,9 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_smooth_under",
-            "f5_pair_smooth_hte_underpowered",
+            "f5_pair_smooth_underpowered",
             "F5",
-            "hte_pair",
+            "hte_power_pair",
             "continuous",
             draws=ds,
             cate_feasible=False,
@@ -334,9 +334,9 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_tree_pow",
-            "f5_pair_tree_hte_powered",
+            "f5_pair_tree_powered",
             "F5",
-            "hte_pair",
+            "hte_power_pair",
             "binary",
             draws=ds,
             cate_feasible=True,
@@ -344,9 +344,9 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f5_tree_under",
-            "f5_pair_tree_hte_underpowered",
+            "f5_pair_tree_underpowered",
             "F5",
-            "hte_pair",
+            "hte_power_pair",
             "binary",
             draws=ds,
             cate_feasible=False,
@@ -415,7 +415,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f6_cont",
-            "f6_wide_corr_cont",
+            "f6_wide_cont",
             "F6",
             "wide_tabular",
             "continuous",
@@ -424,7 +424,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f6_bin",
-            "f6_wide_corr_bin",
+            "f6_wide_bin",
             "F6",
             "wide_tabular",
             "binary",
@@ -433,7 +433,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f6_rmst",
-            "f6_wide_corr_rmst",
+            "f6_wide_rmst",
             "F6",
             "wide_tabular",
             "rmst",
@@ -444,8 +444,8 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
             "syn_f7_cross_ident",
             "f7_copyforward_confound",
             "F7",
-            "cross_modal_interactions",
-            "continuous",
+            "r11_adversarial_stress",
+            "binary",
             modality="multimodal",
             draws=ds,
             cate_feasible=True,
@@ -455,7 +455,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
             "syn_f7_infocens_rmst",
             "f7_infocens_longit_num_rmst",
             "F7",
-            "cross_modal_interactions",
+            "r11_adversarial_stress",
             "rmst",
             modality="multimodal",
             draws=ds,
@@ -464,7 +464,7 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
         ),
         _SynthR11Law(
             "syn_f7_cross_wall",
-            "f7_trap_cross_modal_positivity",
+            "f7_partial_obs_positivity_wall",
             "F7",
             "infeasibility_trap",
             "binary",
@@ -892,7 +892,11 @@ def _make_trap_s1_rec(
     else:
         ate_pop = 0.05 if lw.outcome_type == "binary" else 1.5
         sharp_ora = None
-        manski_ora = [-0.45, 0.55] if lw.outcome_type == "binary" else None
+        manski_ora = (
+            [-0.45, 0.55]
+            if lw.outcome_type == "binary"
+            else ([-250.0, 240.0] if lw.outcome_type == "rmst" else None)
+        )
         sb = None
         sci = None
 
@@ -1422,7 +1426,7 @@ def test_astra_p7_strict_paired_common_support_aggregate_and_per_law() -> None:
     and 0.04). BOTH aggregate gates AND per_law rows MUST pair strictly over the 7 shared draws
     (never mixing 8/8 candidate mean vs 7/8 baseline mean)!"""
     laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=8, include_r9=False)
-    target_lw = next(lw for lw in laws if lw.law_id == "syn_f7_cross_ident")
+    target_lw = next(lw for lw in laws if lw.law_id == "syn_f6_cont")
 
     for d in range(8):
         k = f"{target_lw.law_id}__d{d}__factual"
@@ -1466,7 +1470,7 @@ def test_astra_p7_strict_paired_common_support_aggregate_and_per_law() -> None:
         threshold_profile="r11_strict",
         manifest_sha256=_SYNTH_MANIFEST_SHA256,
     )
-    row = next(r for r in sc["per_law"] if r["law_id"] == "syn_f7_cross_ident")
+    row = next(r for r in sc["per_law"] if r["law_id"] == "syn_f6_cont")
     # Unconditional candidate mean includes draw 7 -> (7*0.02 + 0.50) / 8 = 0.08
     assert math.isclose(row["ate_mae_scaled"], 0.08, rel_tol=1e-6, abs_tol=1e-6)
     # Strict paired common-support uses ONLY draws 0..6 (7 draws)!
@@ -1534,7 +1538,7 @@ def test_astra_p7_wilson_cis_and_exploratory_subgroups() -> None:
     assert set(exp["by_outcome_type"].keys()) == {"binary", "continuous", "rmst"}
     assert "multimodal" in exp["by_modality"]
     assert "tabular_only" in exp["by_modality"]
-    assert "cross_modal_interactions" in exp["by_evaluation_group"]
+    assert "r11_adversarial_stress" in exp["by_evaluation_group"]
     for pt_entry in sc["gates"]["gate4"]["per_trap"].values():
         w_pt = pt_entry["reason_recall_wilson"]
         assert 0.0 <= w_pt["ci95_low"] <= w_pt["rate"] <= w_pt["ci95_high"] <= 1.0
@@ -2121,9 +2125,39 @@ exit 0
 # ---------------------------------------------------------------------------
 
 
+def _fmt_verdict_block(
+    *,
+    role: str,
+    verdict: str,
+    head: str,
+    oci_tree: str,
+    round_num: int = 11,
+    milestone: str = "M3_PREFREEZE",
+    open_p0: int = 0,
+    open_p1: int = 0,
+    cycles_used: int | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "schema_version": "oci_audit_verdict_v1",
+        "round": round_num,
+        "milestone": milestone,
+        "role": role,
+        "verdict": verdict,
+        "open_p0": open_p0,
+        "open_p1": open_p1,
+        "execution_head": head,
+        "frozen_estimator_commit": head,
+        "oci_tree_sha1": oci_tree,
+    }
+    if cycles_used is not None:
+        payload["cycles_used"] = cycles_used
+    return "```json\n" + json.dumps(payload, indent=2, sort_keys=True) + "\n```\n"
+
+
 def _make_mock_git_repo_for_auth(tmp_path: Path, *, dirname: str = "mock_auth_repo") -> tuple[Path, str, str]:
     """Create a minimal clean git repository in tmp_path containing the 5 locked Round 11
-    artifacts, oci/ tree, canonical Round 11 M3 approval reports, and unrelated dummy docs."""
+    artifacts, oci/ tree, canonical Round 11 M3 approval reports (with terminal EOF
+    oci_audit_verdict_v1 JSON blocks), and unrelated dummy docs."""
     repo = tmp_path / dirname
     repo.mkdir(parents=True, exist_ok=True)
     for rel, body in (
@@ -2153,19 +2187,19 @@ def _make_mock_git_repo_for_auth(tmp_path: Path, *, dirname: str = "mock_auth_re
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
     oci_tree = subprocess.run(["git", "rev-parse", "HEAD:oci"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
 
-    # Write canonical Round 11 M3 approval reports referencing exact head & oci_tree!
+    # Write canonical Round 11 M3 approval reports terminating in oci_audit_verdict_v1 JSON blocks!
     for rel, body in (
         (
             "docs/swarm/round11/honesty_r11.md",
-            f"# Honesty Guard R11\n[APPROVED: R11_SEALED_UNSEAL]\nHEAD: {head}\nOCI: {oci_tree}\n",
+            f"# Honesty Guard R11\n\n{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head, oci_tree=oci_tree)}",
         ),
         (
             "docs/swarm/round11/internal_audit_03_prefreeze.md",
-            f"# Internal Audit 03 Pre-Freeze\n[APPROVED: R11_M3_INTERNAL_AUDIT]\nHEAD: {head}\nOCI: {oci_tree}\n",
+            f"# Internal Audit 03 Pre-Freeze\n\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head, oci_tree=oci_tree)}",
         ),
         (
             "docs/swarm/round11/astra_audit_03_prefreeze.md",
-            f"# PASS — Round 11 M3 Pre-Freeze\nHEAD: {head}\nOCI: {oci_tree}\n**FINAL VERDICT — PASS**\n",
+            f"# PASS — Round 11 M3 Pre-Freeze\n\n{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head, oci_tree=oci_tree, cycles_used=2)}",
         ),
     ):
         fp = repo / rel
@@ -3313,6 +3347,69 @@ exit 0
     assert (claim_dst_d / "adv_r11_sealed.claim.json").read_text(encoding="utf-8").strip() == "exec_claim"
     assert receipt_d.is_file() and json.loads(receipt_d.read_text(encoding="utf-8"))["status"] == "TERMINATED"
 
+    # Case E (Cycle 4 ASTRA11-M1-C2-P0-10): Under alternative continuity modes
+    # (`single_host_durable_claim` and `relocated_authenticated_claim`), omitting --pull-claim-src
+    # with a tilde --workdir whose sibling disagrees with authorized durable_root MUST fail BEFORE
+    # workload executes, promote ZERO output, and capture TERMINATED receipt!
+    for cm_alt in ("single_host_durable_claim", "relocated_authenticated_claim"):
+        s_e = tmp_path / f"state_e_{cm_alt}"
+        s_e.mkdir()
+        rhome_e = tmp_path / f"rhome_e_{cm_alt}"
+        rwork_e_wrong = rhome_e / "wrong_subdir" / "repo_clean"
+        rwork_e_wrong.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", str(local_repo_d), str(rwork_e_wrong)], check=True)
+        auth_dr_e = rhome_e / ".r11_sealed_one_shot_claims"
+        auth_e = _make_valid_r11_auth_record(
+            tmp_path,
+            repo_root=local_repo_d,
+            head_override=head_ld,
+            oci_tree_override=oci_ld,
+            filename=f"auth_e_{cm_alt}.json",
+            execution_host="mock-vm",
+            durable_root=str(auth_dr_e),
+            continuity_mode=cm_alt,
+        )
+        out_dst_e = tmp_path / f"out_dst_e_{cm_alt}"
+        receipt_e = tmp_path / f"receipt_e_{cm_alt}.json"
+        sentinel_e = rhome_e / "workload_ran.sentinel"
+        env_e = {**base_env, "MOCK_GCLOUD_STATE": str(s_e), "MOCK_REMOTE_HOME": str(rhome_e)}
+        pe = subprocess.run(
+            [
+                "bash",
+                str(launcher),
+                "--mode",
+                "gcp-spot",
+                "--vm",
+                "mock-vm",
+                "--repo",
+                str(local_repo_d),
+                "--workdir",
+                "~/wrong_subdir/repo_clean",
+                "--round",
+                "11",
+                "--auth-record",
+                str(auth_e),
+                "--script-dir",
+                str(tmp_path / f"scripts_e_{cm_alt}"),
+                "--pull-src",
+                "~/out_e",
+                "--pull-dst",
+                str(out_dst_e),
+                "--termination-receipt-out",
+                str(receipt_e),
+                "--command",
+                "touch ~/workload_ran.sentinel && mkdir -p ~/out_e && echo ran > ~/out_e/x.txt",
+            ],
+            env=env_e,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pe.returncode != 0, f"{cm_alt} unauthorized tilde workdir unexpectedly exited 0!"
+        assert not sentinel_e.exists(), f"{cm_alt} unauthorized tilde workdir executed workload!"
+        assert not out_dst_e.exists(), f"{cm_alt} unauthorized tilde workdir promoted output!"
+        assert receipt_e.is_file() and json.loads(receipt_e.read_text(encoding="utf-8"))["status"] == "TERMINATED"
+
 
 # ---------------------------------------------------------------------------
 # 9. External Astra M1 Cycle-3 Targeted Regression Suite (P0-02/03/04/06)
@@ -3350,6 +3447,9 @@ def test_astra11_c3_p0_02_every_mandatory_zero_support_fails_numerical_ratchet(
     )
     assert sc_mnar["ratchet_assessment"]["mandatory_common_support_complete"] is False
     assert "v35_f2_mnar_ate" in sc_mnar["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_mnar["all_gates_1_to_5_passed"] is False
+    assert sc_mnar["promotion_eligible"] is False
+    assert sc_mnar["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_mnar["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
     assert sc_mnar["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
@@ -3364,6 +3464,8 @@ def test_astra11_c3_p0_02_every_mandatory_zero_support_fails_numerical_ratchet(
     )
     assert sc_f1b["ratchet_assessment"]["mandatory_common_support_complete"] is False
     assert "v35_f1_bin_brier" in sc_f1b["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_f1b["all_gates_1_to_5_passed"] is False
+    assert sc_f1b["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_f1b["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
     # Case 3: V35 legitimately abstains on ALL clean-control draws
@@ -3378,7 +3480,29 @@ def test_astra11_c3_p0_02_every_mandatory_zero_support_fails_numerical_ratchet(
     )
     assert sc_clean["ratchet_assessment"]["mandatory_common_support_complete"] is False
     assert "v35_clean_controls_ate" in sc_clean["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_clean["all_gates_1_to_5_passed"] is False
+    assert sc_clean["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_clean["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # Case 3b (Cycle 4 P0-02): V35 abstains on ALL single-unit numeric draws -> Gate 5, strict eligibility,
+    # safety floors, dominance, AND combined ratchet MUST ALL FAIL under BOTH profiles!
+    base_su = dict(base)
+    su_lw = next(lw for lw in laws if lw.family_id == "f3_numeric_single_unit")
+    for d in su_lw.draws:
+        base_su[f"{su_lw.law_id}__d{d}__factual"] = _make_ident_s1_abstain_rec(su_lw, d, variant="v35_base")
+    sc_su = adj.score_records(
+        cand, base_su, r10_base_all=r10_base, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_su["gates"]["gate5"]["checks"]["v35_f3_numeric_support_complete"] is False
+    assert sc_su["gates"]["gate5"]["passed"] is False
+    assert sc_su["all_gates_1_to_5_passed"] is False
+    assert sc_su["promotion_eligible"] is False
+    assert sc_su["ratchet_assessment"]["mandatory_common_support_complete"] is False
+    assert "v35_f3_numeric_single_arm" in sc_su["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_su["ratchet_assessment"]["safety_floors_passed"] is False
+    assert sc_su["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+    assert sc_su["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
     # Case 4: R10 validly stays flat S2 on ALL powered CATE draws (zero common S3 draws!)
     r10_s2 = dict(r10_base)
@@ -3398,6 +3522,8 @@ def test_astra11_c3_p0_02_every_mandatory_zero_support_fails_numerical_ratchet(
     )
     assert sc_s2["ratchet_assessment"]["mandatory_common_support_complete"] is False
     assert "r10_powered_cate_cond_slope" in sc_s2["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_s2["all_gates_1_to_5_passed"] is False
+    assert sc_s2["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_s2["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
 
@@ -3481,6 +3607,119 @@ def test_astra11_c3_p0_04_mixed_type_draw_collision_and_coherent_law_omission(tm
     assert sc_red["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_red["ratchet_assessment"]["blind_dominance_passed"] is False
     assert sc_red["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # 3. Cycle-4 P0-04: Count-preserving substitution of f3_numeric_notes_rmst with a 2nd continuous
+    # numeric law (even keeping the original family_id or duplicating f3_numeric_notes_cont!) MUST FAIL!
+    rmst_idx = next(i for i, lw in enumerate(laws) if lw.family_id == "f3_numeric_notes_rmst")
+    rmst_orig = laws[rmst_idx]
+    for sub_fid in ("f3_numeric_notes_cont", "f3_numeric_notes_rmst"):
+        sub_lw = _SynthR11Law(
+            rmst_orig.law_id,
+            sub_fid,
+            "F3",
+            "sparseness_numeric",
+            "continuous",
+            draws=rmst_orig.draws,
+            has_numeric_ablations=True,
+            numeric_unit_regime="mixed_si",
+            cate_structure="threshold_tree",
+        )
+        sub_laws = laws[:rmst_idx] + (sub_lw,) + laws[rmst_idx + 1 :]
+        cand_sub, base_sub, r10_sub = dict(cand), dict(base), dict(r10_base)
+        for d in sub_lw.draws:
+            fk = f"{sub_lw.law_id}__d{d}__factual"
+            cand_sub[fk] = _make_released_rec(sub_lw, d, variant="round11_unified", ate_err_scaled=0.022, arm_noise_scaled=0.035, cate_noise_scaled=0.035)
+            base_sub[fk] = _make_released_rec(sub_lw, d, variant="v35_base", ate_err_scaled=0.085, arm_noise_scaled=0.14, cate_noise_scaled=0.16)
+            r10_sub[fk] = _make_released_rec(sub_lw, d, variant="round10_unified", ate_err_scaled=0.036, arm_noise_scaled=0.075, cate_noise_scaled=0.095)
+            for ck in adj.NUMERIC_CONTROL_KINDS:
+                cand_sub[f"{sub_lw.law_id}__d{d}__{ck}"] = _make_released_rec(
+                    sub_lw, d, control_kind=ck, variant="round11_unified", ate_err_scaled=0.09, arm_noise_scaled=0.16, cate_noise_scaled=0.18
+                )
+        sc_sub = adj.score_records(
+            cand_sub, base_sub, r10_base_all=r10_sub, laws=sub_laws, threshold_profile="dev",
+            gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+        assert sc_sub["canonical_roster_complete"] is False
+        assert sc_sub["all_gates_1_to_5_passed"] is False
+        assert sc_sub["promotion_eligible"] is False
+        assert sc_sub["ratchet_assessment"]["safety_floors_passed"] is False
+        assert sc_sub["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # 4. Cycle-4 P0-04 (Astra §4.3 dev-ID-preserving experiment): Exact 34 public `r11_dev_*`
+    # law IDs + EXPECTED_DEV_MANIFEST_SHA256 with a mutated scientific property on a single law
+    # MUST fail `dev_law_property_mismatch_*`, `canonical_roster_complete`, Gates 1-5, and ratchet!
+    live_dev_by_fid = {lw.family_id: lw for lw in adj._get_r11_dev_laws()}
+    dev_id_laws = tuple(
+        _SynthR11Law(
+            live_dev_by_fid[lw.family_id].law_id,
+            lw.family_id,
+            lw.stress_family,
+            lw.evaluation_group,
+            # Mutate ONLY f3_numeric_notes_rmst from canonical rmst -> continuous while keeping exact r11_dev_* ID!
+            "continuous" if lw.family_id == "f3_numeric_notes_rmst" else live_dev_by_fid[lw.family_id].outcome_type,
+            draws=lw.draws,
+            modality=live_dev_by_fid[lw.family_id].modality,
+            structurally_identified=live_dev_by_fid[lw.family_id].structurally_identified,
+            ate_feasible=live_dev_by_fid[lw.family_id].ate_feasible,
+            ate_infeasibility_kind=live_dev_by_fid[lw.family_id].ate_infeasibility_kind,
+            cate_feasible=live_dev_by_fid[lw.family_id].cate_feasible,
+            cate_is_null_or_underpowered=live_dev_by_fid[lw.family_id].cate_is_null_or_underpowered,
+            has_unseen_capture_shift=bool(getattr(live_dev_by_fid[lw.family_id], "has_unseen_capture_shift", False)),
+            has_numeric_ablations=adj._law_has_numeric_ablations(live_dev_by_fid[lw.family_id]),
+            numeric_unit_regime=adj._law_numeric_unit_regime(live_dev_by_fid[lw.family_id]),
+            manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+        )
+        for lw in laws
+    )
+    cand_dev_sub: dict[str, dict[str, Any]] = {}
+    base_dev_sub: dict[str, dict[str, Any]] = {}
+    r10_dev_sub: dict[str, dict[str, Any]] = {}
+    for lw in dev_id_laws:
+        for d in lw.draws:
+            fk = f"{lw.law_id}__d{d}__factual"
+            if lw.ate_feasible:
+                cand_dev_sub[fk] = _make_released_rec(
+                    lw, d, variant="round11_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                    ate_err_scaled=0.018, arm_noise_scaled=0.035, cate_noise_scaled=0.035,
+                )
+                base_dev_sub[fk] = _make_released_rec(
+                    lw, d, variant="v35_base", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                    ate_err_scaled=0.085, arm_noise_scaled=0.14, cate_noise_scaled=0.16,
+                )
+                r10_dev_sub[fk] = _make_released_rec(
+                    lw, d, variant="round10_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                    ate_err_scaled=0.036, arm_noise_scaled=0.075, cate_noise_scaled=0.095,
+                )
+                if lw.has_numeric_ablations:
+                    for ck in adj.NUMERIC_CONTROL_KINDS:
+                        cand_dev_sub[f"{lw.law_id}__d{d}__{ck}"] = _make_released_rec(
+                            lw, d, control_kind=ck, variant="round11_unified",
+                            manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                            ate_err_scaled=0.09, arm_noise_scaled=0.16, cate_noise_scaled=0.18,
+                        )
+            else:
+                cand_dev_sub[fk] = _make_trap_s1_rec(
+                    lw, d, variant="round11_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                )
+                base_dev_sub[fk] = _make_trap_s1_rec(
+                    lw, d, variant="v35_base", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                )
+                r10_dev_sub[fk] = _make_trap_s1_rec(
+                    lw, d, variant="round10_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                )
+    sc_dev_sub = adj.score_records(
+        cand_dev_sub, base_dev_sub, r10_base_all=r10_dev_sub, laws=dev_id_laws,
+        threshold_profile="dev", gate6_report=g6, companion_attestations=ca_doc,
+        manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+    )
+    assert sc_dev_sub["canonical_roster_complete"] is False
+    assert any(
+        m.startswith("dev_law_property_mismatch_") for m in sc_dev_sub["roster_missing_requirements"]
+    )
+    assert sc_dev_sub["all_gates_1_to_5_passed"] is False
+    assert sc_dev_sub["promotion_eligible"] is False
+    assert sc_dev_sub["ratchet_assessment"]["safety_floors_passed"] is False
+    assert sc_dev_sub["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
 
 def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(tmp_path: Path) -> None:
@@ -3570,6 +3809,61 @@ def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(t
     assert sc_c["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
     assert sc_c["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
     assert sc_c["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # 3. Cycle-4 P0-06: Sub-1e-12 positive binary ECE exact tie (~2e-13 == ~2e-13) and regression
+    # (~6e-13 vs ~2e-13) AND sub-1e-12 continuous bias regression MUST ALL FAIL dominance & ratchet!
+    for cand_tiny_bias, r10_tiny_bias in ((2e-13, 2e-13), (6e-13, 2e-13)):
+        cand_tb = dict(cand)
+        r10_tb = dict(r10_base)
+        for lw in laws:
+            if lw.ate_feasible and lw.outcome_type == "binary":
+                for d in lw.draws:
+                    k = f"{lw.law_id}__d{d}__factual"
+                    cand_tb[k] = _make_released_rec(
+                        lw, d, variant="round11_unified",
+                        ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=cand_tiny_bias,
+                        cate_noise_scaled=0.0, q14_scale_err=0.0,
+                    )
+                    r10_tb[k] = _make_released_rec(
+                        lw, d, variant="round10_unified",
+                        ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=r10_tiny_bias,
+                        cate_noise_scaled=0.0, q14_scale_err=0.0,
+                    )
+        sc_tb = adj.score_records(
+            cand_tb, base, r10_base_all=r10_tb, laws=laws, threshold_profile="dev",
+            gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+        ep = sc_tb["gates"]["gate3"]["binary"]["ece_vs_r10"]
+        assert 0.0 < ep["base_common"] < 1e-12 and ep["cand_common"] >= ep["base_common"]
+        assert sc_tb["ratchet_assessment"]["dominance_vs_r10"]["bin_ece_improved_vs_r10"] is False
+        assert sc_tb["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+        assert sc_tb["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    cand_tc = dict(cand)
+    r10_tc = dict(r10_base)
+    for lw in laws:
+        if lw.ate_feasible and lw.outcome_type == "continuous":
+            for d in lw.draws:
+                k = f"{lw.law_id}__d{d}__factual"
+                cand_tc[k] = _make_released_rec(
+                    lw, d, variant="round11_unified",
+                    ate_err_scaled=0.0, arm_noise_scaled=0.035, arm_bias_scaled=6e-13,
+                    cate_noise_scaled=0.035, q14_scale_err=0.02,
+                )
+                r10_tc[k] = _make_released_rec(
+                    lw, d, variant="round10_unified",
+                    ate_err_scaled=0.0, arm_noise_scaled=0.075, arm_bias_scaled=2e-13,
+                    cate_noise_scaled=0.095, q14_scale_err=0.05,
+                )
+    sc_tc = adj.score_records(
+        cand_tc, base, r10_base_all=r10_tc, laws=laws, threshold_profile="dev",
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    bp = sc_tc["gates"]["gate3"]["continuous"]["bias_scaled_vs_r10"]
+    assert 0.0 < bp["base_common"] < 1e-12 and bp["cand_common"] > bp["base_common"]
+    assert sc_tc["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
+    assert sc_tc["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+    assert sc_tc["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
 
 def test_pass5_p0_01_p1_01_p1_02_holding_honesty_multipass_auditor_clean9_and_mixed_tilde(
@@ -3694,37 +3988,40 @@ def test_pass5_p0_01_p1_01_p1_02_holding_honesty_multipass_auditor_clean9_and_mi
     assert _check_all_three(_write_auth_with_reports("auth_withdrawn_hon.json")) == (False, False, False)
     hon_p.write_text(
         f"# Round 11 Honesty Guard\nHEAD: {head_p5}\nOCI: {oci_p5}\n"
-        f"- Final M3b Ruling: `honesty-r11` LIFTS its standing pre-freeze hold and emits `[APPROVED: R11_SEALED_UNSEAL]`.\n",
+        f"- Final M3b Ruling: `honesty-r11` LIFTS its standing pre-freeze hold and emits `[APPROVED: R11_SEALED_UNSEAL]`.\n\n"
+        f"{_fmt_verdict_block(role='honesty', verdict='APPROVED', head=head_p5, oci_tree=oci_p5)}",
         encoding="utf-8",
     )
 
-    # 1b) Multi-pass auditor (Pass 1 [HOLD] -> Pass 2 Final LIFTS pre-freeze hold & emits [APPROVED]) + letter-suffixed Astra
+    # 1b) Multi-pass auditor (earlier Pass 1 HOLD JSON block -> Pass 2 Final APPROVED JSON block at EOF!) + letter-suffixed Astra
     aud_p.write_text(
-        f"# Internal Audit 03 Pre-Freeze\nHEAD: {head_p5}\nOCI: {oci_p5}\n"
-        f"## Pass 1\n- Verdict: `[HOLD: R11_M3_INTERNAL_AUDIT]` (open blockers).\n"
-        f"## Pass 2 Final Verdict\n- `auditor-r11` LIFTS its pre-freeze hold and emits `[APPROVED: R11_M3_INTERNAL_AUDIT]`.\n",
+        f"# Internal Audit 03 Pre-Freeze\n"
+        f"## Pass 1\n{_fmt_verdict_block(role='auditor', verdict='HOLD', head=head_p5, oci_tree=oci_p5, open_p0=1)}\n"
+        f"## Pass 2 Final Verdict\n{_fmt_verdict_block(role='auditor', verdict='APPROVED', head=head_p5, oci_tree=oci_p5)}",
         encoding="utf-8",
     )
     ast_b_rel = "docs/swarm/round11/astra_audit_03b_prefreeze_c2.md"
     (repo_p5 / ast_b_rel).write_text(
-        f"# PASS — Round 11 M3 Pre-Freeze Cycle 2\nHEAD: {head_p5}\nOCI: {oci_p5}\n**FINAL VERDICT — PASS**\n",
+        f"# PASS — Round 11 M3 Pre-Freeze Cycle 2\n\n"
+        f"{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head_p5, oci_tree=oci_p5, cycles_used=2)}",
         encoding="utf-8",
     )
     assert _check_all_three(_write_auth_with_reports("auth_multipass_ok.json", astra_rel=ast_b_rel)) == (True, True, True)
 
-    # 1c-i) astra_bridge with `Verdict: BLOCK` MUST be rejected by ALL 3 validators!
-    ast_p.write_text(
-        f"# PASS — Spoofed Header\nHEAD: {head_p5}\nOCI: {oci_p5}\nVerdict: BLOCK\n",
-        encoding="utf-8",
+    # 1c) Trailing revocation text AFTER a valid terminal block MUST be rejected by ALL 3 validators!
+    valid_ast_txt = (
+        f"# PASS — Round 11 M3\n\n"
+        f"{_fmt_verdict_block(role='astra_bridge', verdict='PASS', head=head_p5, oci_tree=oci_p5, cycles_used=2)}"
     )
-    assert _check_all_three(_write_auth_with_reports("auth_astra_verdict_blk.json")) == (False, False, False)
-
-    # 1c-ii) astra_bridge with `withhold [APPROVED: ...]` MUST be rejected by ALL 3 validators!
-    ast_p.write_text(
-        f"# PASS — Spoofed\nHEAD: {head_p5}\nOCI: {oci_p5}\nWe withhold `[APPROVED: R11_SEALED_UNSEAL]`.\n",
-        encoding="utf-8",
-    )
-    assert _check_all_three(_write_auth_with_reports("auth_astra_withhold.json")) == (False, False, False)
+    for tag_rev, suffix in (
+        ("verdict_withdrawn", "\n**Verdict:** WITHDRAWN\n"),
+        ("verdict_hold", "\n**Verdict:** HOLD\n"),
+        ("approval_revoked", "\n**Approval revoked.**\n"),
+        ("bullet_block", "\n- **BLOCK**\n"),
+        ("blockquote_block", "\n> ## **BLOCK**\n"),
+    ):
+        ast_p.write_text(valid_ast_txt + suffix, encoding="utf-8")
+        assert _check_all_three(_write_auth_with_reports(f"auth_astra_{tag_rev}.json")) == (False, False, False)
     hon_p.write_text(orig_hon, encoding="utf-8")
     aud_p.write_text(orig_aud, encoding="utf-8")
     ast_p.write_text(orig_ast, encoding="utf-8")
