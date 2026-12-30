@@ -3989,12 +3989,21 @@ def _paired_law_mean(
 ) -> dict[str, Any]:
     """Strict common-support paired law-weighted comparison with uncertainty, breadth, & LOLO ranges."""
     cand_all_recs = [cand_map[k] for k in keys if k in cand_map and _is_valid_released(cand_map[k])]
+    base_all_recs = (
+        [base_map[k] for k in keys if k in base_map and _is_valid_released(base_map[k])]
+        if base_map is not None
+        else []
+    )
     cand_full, cand_by_law = _law_mean_metric(cand_all_recs, metric_fn)
     out: dict[str, Any] = {
         "cand_full": cand_full,
         "cand_n_draws": len(cand_all_recs),
+        "base_n_draws": len(base_all_recs),
+        "n_cand_released": len(cand_all_recs),
+        "n_ref_released": len(base_all_recs),
         "cand_n_laws": len(cand_by_law),
         "common_n_draws": 0,
+        "n_common": 0,
         "common_n_laws": 0,
         "cand_common": None,
         "base_common": None,
@@ -4023,6 +4032,7 @@ def _paired_law_mean(
         and _is_valid_released(base_map[k])
     ]
     out["common_n_draws"] = len(common_keys)
+    out["n_common"] = len(common_keys)
     if not common_keys:
         # Diagnostic only (ASTRA11-M1-P0-02): NEVER grants a vacuous pass in any gate or ratchet check!
         out["baseline_failed_all"] = _baseline_legit_abstained_all(cand_map, base_map, keys)
@@ -4493,7 +4503,8 @@ def score_records(
         )
     thr = THRESHOLD_PROFILES[threshold_profile]
     factual_laws = tuple(laws) if laws is not None else _get_r11_dev_laws()
-    # ASTRA11-M1-P0-04: Strictly reject empty rosters, duplicate law_ids, or duplicate per-law draws!
+    # ASTRA11-M1-P0-04: Strictly reject empty rosters, duplicate law_ids, non-strict-int / negative
+    # draw indices (e.g. `0` vs `"0"`, bools, floats), or duplicate per-law draws!
     if not factual_laws:
         raise ValueError("Law roster must be non-empty")
     seen_law_ids: set[str] = set()
@@ -4507,8 +4518,15 @@ def score_records(
         draws_l = list(getattr(lw, "draws", ()))
         if not draws_l:
             raise ValueError(f"Law {lid!r} has empty draws list")
-        if len(draws_l) != len(set(draws_l)):
-            raise ValueError(f"Law {lid!r} has duplicate draw indices: {draws_l!r}")
+        seen_draws_l: set[int] = set()
+        for d_raw in draws_l:
+            if type(d_raw) is not int or d_raw < 0:
+                raise ValueError(
+                    f"Law {lid!r} has non-strict-int or negative draw index {d_raw!r} (type={type(d_raw).__name__})"
+                )
+            if d_raw in seen_draws_l:
+                raise ValueError(f"Law {lid!r} has duplicate draw index {d_raw!r} in {draws_l!r}")
+            seen_draws_l.add(d_raw)
     # P1-08 + AUD10-M1E-P2-04: Derive independent manifest authority FIRST and strictly reconcile
     # any explicit caller-supplied manifest_sha256 against it whenever an independent authority exists!
     independent_manifest_sha: str | None = None
@@ -4551,11 +4569,14 @@ def score_records(
         manifest_sha256 = independent_manifest_sha
         manifest_authenticated = True
 
-    # P0-03: Enforce registered profile draw count (D=4 for dev, D=8 for r11_strict)
+    # P0-03 + ASTRA11-M1-P0-04: Enforce registered profile draw count (exact 0..D-1) AND
+    # independent canonical 34-law Round 11 roster completeness so coherent omission of any
+    # mandatory law + its records NEVER passes strict gates or numerical promotion ratchets!
     expected_draws_per_law = int(thr["draws_per_law"])
+    expected_draws_tuple = tuple(range(expected_draws_per_law))
     profile_draw_count_ok = bool(
         factual_laws
-        and all(len(lw.draws) == expected_draws_per_law for lw in factual_laws)
+        and all(tuple(lw.draws) == expected_draws_tuple for lw in factual_laws)
     )
 
     factual_keys = [
@@ -4563,6 +4584,8 @@ def score_records(
         for lw in factual_laws
         for d in lw.draws
     ]
+    if len(factual_keys) != len(set(factual_keys)):
+        raise ValueError("Duplicate canonical factual job_key collision detected in law roster")
     ident_keys = [
         f"{lw.law_id}__d{d}__factual"
         for lw in factual_laws
@@ -4601,15 +4624,114 @@ def score_records(
     num_db_keys = [f"{lw.law_id}__d{d}__numeric_digit_blind" for lw in num_laws for d in lw.draws]
     num_vr_keys = [f"{lw.law_id}__d{d}__numeric_value_rand" for lw in num_laws for d in lw.draws]
     all_ablation_keys = num_db_keys + num_vr_keys
+    if len(all_ablation_keys) != len(set(all_ablation_keys)):
+        raise ValueError("Duplicate canonical ablation job_key collision detected in law roster")
+    if not set(factual_keys).isdisjoint(set(all_ablation_keys)):
+        raise ValueError("Canonical factual and ablation job_key collision detected in law roster")
+
+    # Independent canonical Round 11 34-law roster completeness verification (protocol_r11.md §2).
+    roster_missing_requirements: list[str] = []
+    if len(factual_laws) != 34:
+        roster_missing_requirements.append(f"expected_34_laws_got_{len(factual_laws)}")
+    if not profile_draw_count_ok:
+        roster_missing_requirements.append(f"expected_exact_draws_0_to_{expected_draws_per_law - 1}_per_law")
+    n_ident_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible)
+    n_trap_laws_r = sum(1 for lw in factual_laws if not lw.ate_feasible)
+    n_pow_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible and lw.cate_feasible)
+    n_null_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible and lw.cate_is_null_or_underpowered)
+    n_wall_laws_r = sum(1 for lw in factual_laws if not lw.structurally_identified)
+    n_f4_laws_r = len(f4_laws)
+    n_f4_outs_r = {lw.outcome_type for lw in f4_laws}
+    n_num_mixed_r = sum(1 for lw in num_laws if _law_numeric_unit_regime(lw) == "mixed_si")
+    n_num_single_r = sum(1 for lw in num_laws if _law_numeric_unit_regime(lw) == "single_unit")
+    n_num_bin_r = sum(1 for lw in num_laws if lw.outcome_type == "binary")
+    n_f7_ident_r = sum(1 for lw in factual_laws if lw.stress_family == "F7" and lw.ate_feasible)
+    n_f2_mnar_r = sum(1 for lw in factual_laws if lw.family_id == "f2_whole_mod_mnar")
+    n_f2_cap_r = sum(1 for lw in factual_laws if getattr(lw, "has_unseen_capture_shift", False))
+    n_f1_bin_r = sum(1 for lw in factual_laws if lw.family_id == "f1_skewed_bin" and lw.ate_feasible)
+    n_f1_het_r = sum(1 for lw in factual_laws if lw.family_id == "f1_hetero_heavy_cont" and lw.ate_feasible)
+    n_clean_laws_r = sum(
+        1 for lw in factual_laws if lw.ate_feasible and lw.evaluation_group in ("wide_tabular", "negative_control")
+    )
+    trap_kinds_present = {
+        str(getattr(lw, "ate_infeasibility_kind", None)) for lw in factual_laws if not lw.ate_feasible
+    }
+    req_trap_kinds = {
+        "tiny_sample_size",
+        "hostile_dense_p_gt_n",
+        "collapsed_kish_ess",
+        "multiwindow_positivity_wall",
+        "cross_modal_positivity_wall",
+        "rmst_followup_wall",
+    }
+    wall_kinds_present = {
+        str(getattr(lw, "ate_infeasibility_kind", None)) for lw in factual_laws if not lw.structurally_identified
+    }
+    req_wall_kinds = {
+        "multiwindow_positivity_wall",
+        "cross_modal_positivity_wall",
+        "rmst_followup_wall",
+    }
+    if n_ident_laws_r != 28:
+        roster_missing_requirements.append(f"expected_28_ident_laws_got_{n_ident_laws_r}")
+    if n_trap_laws_r != 6:
+        roster_missing_requirements.append(f"expected_6_trap_laws_got_{n_trap_laws_r}")
+    if trap_kinds_present != req_trap_kinds:
+        roster_missing_requirements.append(
+            f"missing_trap_kinds_{sorted(req_trap_kinds - trap_kinds_present)}"
+        )
+    if n_wall_laws_r != 3 or wall_kinds_present != req_wall_kinds:
+        roster_missing_requirements.append(
+            f"expected_3_structural_walls_got_{sorted(wall_kinds_present)}"
+        )
+    if n_pow_laws_r != 17:
+        roster_missing_requirements.append(f"expected_17_powered_cate_laws_got_{n_pow_laws_r}")
+    if n_null_laws_r != 11:
+        roster_missing_requirements.append(f"expected_11_null_under_cate_laws_got_{n_null_laws_r}")
+    if n_f4_laws_r != 3 or n_f4_outs_r != {"binary", "continuous", "rmst"}:
+        roster_missing_requirements.append(f"expected_3_f4_laws_bin_cont_rmst_got_{n_f4_laws_r}")
+    if len(num_laws) != 4 or n_num_mixed_r != 3 or n_num_single_r != 1 or n_num_bin_r < 1:
+        roster_missing_requirements.append(
+            f"expected_4_numeric_laws_3mixed_1single_got_{len(num_laws)}_{n_num_mixed_r}_{n_num_single_r}"
+        )
+    if n_f7_ident_r != 2:
+        roster_missing_requirements.append(f"expected_2_f7_ident_laws_got_{n_f7_ident_r}")
+    if n_f2_mnar_r != 1:
+        roster_missing_requirements.append(f"expected_1_f2_mnar_law_got_{n_f2_mnar_r}")
+    if n_f2_cap_r != 1:
+        roster_missing_requirements.append(f"expected_1_f2_capture_shift_law_got_{n_f2_cap_r}")
+    if n_f1_bin_r != 1:
+        roster_missing_requirements.append(f"expected_1_f1_skewed_bin_law_got_{n_f1_bin_r}")
+    if n_f1_het_r != 1:
+        roster_missing_requirements.append(f"expected_1_f1_hetero_cont_law_got_{n_f1_het_r}")
+    if n_clean_laws_r < 1:
+        roster_missing_requirements.append("expected_clean_control_laws")
+    if laws is None or (
+        suite_label == "adv_r11_dev" and manifest_sha256 == EXPECTED_DEV_MANIFEST_SHA256
+    ):
+        expected_dev_ids = {lw.law_id for lw in _get_r11_dev_laws()}
+        if seen_law_ids != expected_dev_ids:
+            roster_missing_requirements.append(
+                f"dev_law_id_set_mismatch_missing_{len(expected_dev_ids - seen_law_ids)}_extra_{len(seen_law_ids - expected_dev_ids)}"
+            )
+    canonical_roster_complete = len(roster_missing_requirements) == 0
 
     expected_meta_by_key: dict[str, tuple[Any, int, str]] = {}
     for lw in factual_laws:
         for d in lw.draws:
-            expected_meta_by_key[f"{lw.law_id}__d{d}__factual"] = (lw, int(d), "factual")
+            fk_canon = f"{lw.law_id}__d{d}__factual"
+            if fk_canon in expected_meta_by_key:
+                raise ValueError(f"Duplicate canonical factual key {fk_canon!r}")
+            expected_meta_by_key[fk_canon] = (lw, int(d), "factual")
     for lw in num_laws:
         for d in lw.draws:
             for ctrl_k in NUMERIC_CONTROL_KINDS:
-                expected_meta_by_key[f"{lw.law_id}__d{d}__{ctrl_k}"] = (lw, int(d), ctrl_k)
+                ck_canon = f"{lw.law_id}__d{d}__{ctrl_k}"
+                if ck_canon in expected_meta_by_key:
+                    raise ValueError(f"Duplicate canonical ablation key {ck_canon!r}")
+                expected_meta_by_key[ck_canon] = (lw, int(d), ctrl_k)
+    if len(expected_meta_by_key) != len(factual_keys) + len(all_ablation_keys):
+        raise ValueError("Canonical expected_meta_by_key cardinality mismatch")
     allowed_keys_set = set(expected_meta_by_key.keys())
 
     def _float_vec_sha256(arr: Any) -> str | None:
@@ -5807,6 +5929,7 @@ def score_records(
     # ASTRA11-M1-P0-02: Fail closed on EVERY mandatory paired comparison when common_n_draws == 0!
     g1_checks = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "ident_complete_release_100pct": bool(cand_complete_ident),
         "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
@@ -6101,6 +6224,7 @@ def score_records(
 
     g2_checks = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "ident_complete_release_100pct": bool(cand_complete_ident),
         "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
@@ -6427,6 +6551,7 @@ def score_records(
 
     g3_checks = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "ident_complete_release_100pct": bool(cand_complete_ident),
         "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
@@ -6867,6 +6992,7 @@ def score_records(
     )
     g4_checks = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "factual_complete_and_valid": bool(
             len(missing_factual) == 0
@@ -7233,6 +7359,7 @@ def score_records(
 
     g5_checks = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "ident_complete_release_100pct": bool(cand_complete_ident),
         "zero_nonfinite_required_metrics": bool(zero_nonfinite_required_metrics),
@@ -7612,6 +7739,10 @@ def score_records(
                 "n_errors": len(c_err),
                 "n_draws": len(lw.draws),
                 "n_released": len(c_rel),
+                "n_cand_released": len(c_rel),
+                "n_v35_released": len(b_rel) if base_all is not None else None,
+                "n_r10_released": len(r10_rel) if r10_base_all is not None else None,
+                "n_r9_released": len(r9_rel) if r9_base_all is not None else None,
                 "n_abstained": n_ab_c,
                 "n_opened_s3": n_open_c,
                 # ATE MAE (cand full + strict paired common-support vs V35, R10, optional R9)
@@ -7937,6 +8068,7 @@ def score_records(
     )
     ratchet_safety_floors = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "v35_baseline_authenticated": bool(v35_baseline_valid),
         "r10_baseline_authenticated": bool(r10_baseline_valid),
@@ -8046,8 +8178,160 @@ def score_records(
                     rmst_wall_vs_r10_ok = False
                     break
 
+    # ASTRA11-M1-P0-02: Single independently validated mandatory-comparison common-support inventory
+    # across BOTH v35_base and round10_unified (distinguishing unavailable support from performance misses!).
+    def _paired_avail(pm: Mapping[str, Any], *, require_rel: bool = True) -> dict[str, Any]:
+        avail = bool(
+            int(pm.get("common_n_draws") or 0) > 0
+            and pm.get("cand_common") is not None
+            and pm.get("base_common") is not None
+            and pm.get("abs_delta") is not None
+            and (not require_rel or pm.get("rel_improvement") is not None)
+        )
+        return {
+            "available": avail,
+            "n_cand_released": int(pm.get("n_cand_released", pm.get("cand_n_draws", 0)) or 0),
+            "n_ref_released": int(pm.get("n_ref_released", pm.get("base_n_draws", 0)) or 0),
+            "n_common": int(pm.get("common_n_draws") or 0),
+        }
+
+    mandatory_common_support_inventory: dict[str, dict[str, Any]] = {
+        # Mandatory V35 comparisons (Gates 1-5)
+        "v35_ident_ate": _paired_avail(g1_ate),
+        "v35_clean_controls_ate": _paired_avail(g1_clean, require_rel=False),
+        "v35_f4_ric_and_cov": {
+            "available": bool(
+                f4_cand_common is not None
+                and f4_base_common is not None
+                and int(f4_cand_common.get("n_draws") or 0) > 0
+                and int(f4_base_common.get("n_draws") or 0) > 0
+                and f4_cand_common.get("pooled_rms_eif_se") is not None
+                and f4_base_common.get("pooled_rms_eif_se") is not None
+                and f4_cand_common.get("coverage") is not None
+                and f4_base_common.get("coverage") is not None
+            ),
+            "n_common": int(f4_cand_common.get("n_draws") or 0) if f4_cand_common is not None else 0,
+        },
+        "v35_powered_pehe": _paired_avail(g2_pehe),
+        "v35_null_under_ate": _paired_avail(g2_null_ate, require_rel=False),
+        "v35_bin_brier": _paired_avail(g3_bin_brier, require_rel=False),
+        "v35_f1_bin_brier": _paired_avail(g3_f1_bin_brier),
+        "v35_bin_ece": _paired_avail(g3_bin_ece, require_rel=False),
+        "v35_cont_rmse": _paired_avail(g3_cont_rmse, require_rel=False),
+        "v35_cont_clean_rmse": _paired_avail(g3_cont_clean_rmse),
+        "v35_cont_f123_rmse": _paired_avail(g3_cont_f123_rmse, require_rel=False),
+        "v35_f1_hetero_quartile": {
+            "available": bool(
+                f1_q14_cand_common is not None
+                and f1_q14_base_common is not None
+                and int(f1_q14_cand_common.get("n_draws") or 0) > 0
+                and int(f1_q14_base_common.get("n_draws") or 0) > 0
+                and f1_q14_cand_common.get("value") is not None
+                and f1_q14_base_common.get("value") is not None
+                and not bool(f1_q14_cand_common.get("degenerate"))
+                and not bool(f1_q14_base_common.get("degenerate"))
+            ),
+            "n_common": len(f1_q14_common_keys),
+        },
+        "v35_rmst_rmse": _paired_avail(g3_rmst_rmse, require_rel=False),
+        "v35_primary_arm": _paired_avail(g3_primary_arm_vs_v35),
+        "v35_f2_mnar_ate": _paired_avail(g5_f2_ate),
+        "v35_f2_mnar_arm_rmse": _paired_avail(g5_f2_arm),
+        "v35_f3_ate": _paired_avail(g5_f3_ate),
+        "v35_f3_arm_rmse": _paired_avail(g5_f3_arm),
+        "v35_f3_numeric_all_arm": _paired_avail(g5_f3_num_arm_vs_v35),
+        "v35_f3_numeric_all_pehe": _paired_avail(g5_f3_num_pehe_vs_v35),
+        "v35_f3_numeric_mixed_arm": _paired_avail(g5_f3_num_mixed_arm_vs_v35),
+        "v35_f3_numeric_mixed_pehe": _paired_avail(g5_f3_num_mixed_pehe_vs_v35),
+        "v35_f3_numeric_single_arm": _paired_avail(g5_f3_num_single_arm_vs_v35),
+        "v35_f3_numeric_single_pehe": _paired_avail(g5_f3_num_single_pehe_vs_v35),
+        "v35_f7_ate": _paired_avail(g5_f7_ate),
+        "v35_f7_arm_rmse": _paired_avail(g5_f7_arm),
+        # Mandatory R10 comparisons (Gates 1-5 & Ratchet §5)
+        "r10_ident_ate": _paired_avail(g1_ate_vs_r10),
+        "r10_clean_controls_ate": _paired_avail(g1_clean_vs_r10, require_rel=False),
+        "r10_non_f4_ate": _paired_avail(g1_non_f4_ate_vs_r10),
+        "r10_f4_ric_and_cov": {
+            "available": bool(
+                f4_cand_common_r10 is not None
+                and f4_r10_common is not None
+                and int(f4_cand_common_r10.get("n_draws") or 0) > 0
+                and int(f4_r10_common.get("n_draws") or 0) > 0
+                and f4_cand_common_r10.get("pooled_rms_eif_se") is not None
+                and f4_r10_common.get("pooled_rms_eif_se") is not None
+                and f4_cand_common_r10.get("coverage") is not None
+                and f4_r10_common.get("coverage") is not None
+            ),
+            "n_common": int(f4_cand_common_r10.get("n_draws") or 0) if f4_cand_common_r10 is not None else 0,
+        },
+        "r10_powered_pehe": _paired_avail(g2_pehe_vs_r10),
+        "r10_powered_cate_cond_slope": {
+            "available": bool(
+                len(common_powered_r10_keys) > 0
+                and cand_cate_cond_slope_common_r10 is not None
+                and r10_cate_cond_slope_common_r10 is not None
+            ),
+            "n_common": len(common_powered_r10_keys),
+        },
+        "r10_null_under_false_open": _paired_avail(g2_null_false_open_vs_r10, require_rel=False),
+        "r10_bin_brier": _paired_avail(g3_bin_brier_vs_r10, require_rel=False),
+        "r10_bin_ece": _paired_avail(g3_bin_ece_vs_r10, require_rel=False),
+        "r10_bin_marginal_bias": _paired_avail(g3_bin_bias_vs_r10, require_rel=False),
+        "r10_cont_rmse": _paired_avail(g3_cont_rmse_vs_r10),
+        "r10_cont_bias": _paired_avail(g3_cont_bias_vs_r10, require_rel=False),
+        "r10_rmst_rmse": _paired_avail(g3_rmst_rmse_vs_r10),
+        "r10_rmst_slope": _paired_avail(g3_rmst_slope_vs_r10, require_rel=False),
+        "r10_primary_arm": _paired_avail(g3_primary_arm_vs_r10),
+        "r10_f3_numeric_all_arm": _paired_avail(g5_f3_num_arm_vs_r10),
+        "r10_f3_numeric_all_pehe": _paired_avail(g5_f3_num_pehe_vs_r10),
+        "r10_f3_numeric_mixed_arm": _paired_avail(g5_f3_num_mixed_arm_vs_r10),
+        "r10_f3_numeric_mixed_pehe": _paired_avail(g5_f3_num_mixed_pehe_vs_r10),
+        "r10_f3_numeric_single_arm": _paired_avail(g5_f3_num_single_arm_vs_r10),
+        "r10_f3_numeric_single_pehe": _paired_avail(g5_f3_num_single_pehe_vs_r10),
+        "r10_f7_ate": _paired_avail(g5_f7_ate_vs_r10),
+        "r10_f7_arm_rmse": _paired_avail(g5_f7_arm_vs_r10),
+    }
+    unavailable_mandatory_comparisons = sorted(
+        k for k, v in mandatory_common_support_inventory.items() if not v["available"]
+    )
+    mandatory_common_support_complete = len(unavailable_mandatory_comparisons) == 0
+
+    # ASTRA11-M1-P0-06: Separate explicit protocol_r11.md §5 strict calibration improvement
+    # predicates for blind_dominance_passed (do NOT reuse Gate 3's +0.005 tolerance or accept
+    # non-zero exact ties!).
+    ratchet_bin_ece_strict_improved_vs_r10 = bool(
+        r10_baseline_valid
+        and g3_checks["bin_ece"]
+        and g3_bin_ece_vs_r10["common_n_draws"] > 0
+        and g3_bin_ece_vs_r10["cand_common"] is not None
+        and g3_bin_ece_vs_r10["base_common"] is not None
+        and (
+            float(g3_bin_ece_vs_r10["cand_common"]) < float(g3_bin_ece_vs_r10["base_common"]) - 1e-12
+            or (
+                float(g3_bin_ece_vs_r10["base_common"]) <= 1e-12
+                and float(g3_bin_ece_vs_r10["cand_common"]) <= 1e-12
+            )
+        )
+    )
+    ratchet_cont_bias_strict_improved_vs_r10 = bool(
+        r10_baseline_valid
+        and g3_checks["cont_bias"]
+        and g3_cont_bias_vs_r10["common_n_draws"] > 0
+        and g3_cont_bias_vs_r10["cand_common"] is not None
+        and g3_cont_bias_vs_r10["base_common"] is not None
+        and (
+            float(g3_cont_bias_vs_r10["cand_common"]) < float(g3_cont_bias_vs_r10["base_common"]) - 1e-12
+            or (
+                float(g3_cont_bias_vs_r10["base_common"]) <= 1e-12
+                and float(g3_cont_bias_vs_r10["cand_common"]) <= 1e-12
+            )
+        )
+    )
+
     ratchet_dominance_vs_r10 = {
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
+        "mandatory_common_support_complete": bool(mandatory_common_support_complete),
         "candidate_variant_authenticated": bool(candidate_variant_authenticated),
         "v35_baseline_authenticated": bool(v35_baseline_valid),
         "r10_baseline_authenticated": bool(r10_baseline_valid),
@@ -8086,19 +8370,11 @@ def score_records(
             )
         ),
         "pehe_non_degrad_vs_r10": bool(g2_checks["r10_pehe_non_degrad"]),
+        "bin_ece_improved_vs_r10": bool(ratchet_bin_ece_strict_improved_vs_r10),
         "binary_calib_non_degrad_vs_r10": bool(
-            g3_checks["r10_bin_ece_improved"] and g3_checks["r10_bin_marginal_bias_improved"]
+            ratchet_bin_ece_strict_improved_vs_r10 and g3_checks["r10_bin_marginal_bias_improved"]
         ),
-        "cont_bias_improved_vs_r10": bool(
-            not cont_ident_keys
-            or (
-                r10_baseline_valid
-                and g3_checks["cont_bias"]
-                and g3_cont_bias_vs_r10["common_n_draws"] > 0
-                and g3_cont_bias_vs_r10["abs_delta"] is not None
-                and float(g3_cont_bias_vs_r10["abs_delta"]) <= 1e-12
-            )
-        ),
+        "cont_bias_improved_vs_r10": bool(ratchet_cont_bias_strict_improved_vs_r10),
         "cont_and_rmst_non_degrad_vs_r10": bool(
             g3_checks["r10_cont_rmse_non_degrad"] and g3_checks["r10_rmst_rmse_non_degrad"]
         ),
@@ -8162,6 +8438,11 @@ def score_records(
         "dominance_vs_r10_passed": numerical_blind_dominance_passed,
         "numerical_ratchet_passed": numerical_ratchet_passed,
         "ratchet_passed": numerical_ratchet_passed,
+        "canonical_roster_complete": bool(canonical_roster_complete),
+        "roster_missing_requirements": list(roster_missing_requirements),
+        "mandatory_common_support_complete": bool(mandatory_common_support_complete),
+        "unavailable_mandatory_comparisons": list(unavailable_mandatory_comparisons),
+        "mandatory_common_support_inventory": mandatory_common_support_inventory,
         "external_governance_closure": external_governance_closure,
         "promotion_ratchet_fully_cleared": False,
         "unsolved_stretch_seeds": unsolved_stretch_seeds,
@@ -8173,6 +8454,8 @@ def score_records(
         "threshold_profile": threshold_profile,
         "expected_draws_per_law": expected_draws_per_law,
         "profile_draw_count_ok": bool(profile_draw_count_ok),
+        "canonical_roster_complete": bool(canonical_roster_complete),
+        "roster_missing_requirements": list(roster_missing_requirements),
         "all_gates_1_to_5_passed": all_gates_1_to_5_passed,
         "gate6_promotion_ready": gate6_promotion_ready,
         "promotion_eligible": promotion_eligible,
@@ -8422,6 +8705,7 @@ def score_records(
                     "f123_rmse_scaled": g3_cont_f123_rmse,
                     "slope_mean": cont_slope_mean,
                     "bias_scaled": cont_bias_mean,
+                    "bias_scaled_vs_r10": g3_cont_bias_vs_r10,
                     "degenerate_arms": cont_degen_count,
                     "f1_hetero_q14_cand": f1_q14_cand,
                     "f1_hetero_q14_common_cand": f1_q14_cand_common,
@@ -8744,50 +9028,62 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
         )
     lines.append("")
 
+    def _fmt_paired_brief(pm: Mapping[str, Any] | None, ref_lbl: str, digits: int = 4) -> str:
+        if not isinstance(pm, Mapping):
+            return f"vs {ref_lbl}: N/A"
+        nc = int(pm.get("n_cand_released", pm.get("cand_n_draws", 0)) or 0)
+        nr = int(pm.get("n_ref_released", pm.get("base_n_draws", 0)) or 0)
+        ncom = int(pm.get("n_common", pm.get("common_n_draws", 0)) or 0)
+        if ncom <= 0 or pm.get("cand_common") is None or pm.get("base_common") is None:
+            return f"vs {ref_lbl}: N/A (n={nc}/{nr}/{ncom})"
+        return (
+            f"vs {ref_lbl}: {_fmt(pm.get('cand_common'), digits)} vs {_fmt(pm.get('base_common'), digits)} "
+            f"({_fmt_err_chg(pm.get('rel_error_change'))}, n={nc}/{nr}/{ncom})"
+        )
+
     lines.append(f"## Gate Overview (`protocol_r11.md` `{prof}` Thresholds)")
     lines.append("")
-    lines.append("| Gate | Status | Key Numbers (Strict Paired Common-Support) |")
+    lines.append("| Gate | Status | Key Numbers (Full-Release Diagnostics Separated from Strict Paired Common-Support) |")
     lines.append("|---|---|---|")
     ate_v35 = g1["ate_mae_ident"]
     ate_r10 = g1["ate_mae_ident_vs_r10"]
     r10_ate_str = (
-        f", vs R10 {_fmt_err_chg(ate_r10.get('rel_error_change'))} "
-        f"(wins {ate_r10.get('laws_improved')}/{ate_r10.get('laws_eligible')}, "
-        f"SE={_fmt(ate_r10.get('fixed_law_se'), 4)})"
+        f"; {_fmt_paired_brief(ate_r10, 'R10')} "
+        f"[wins {ate_r10.get('laws_improved')}/{ate_r10.get('laws_eligible')}, SE={_fmt(ate_r10.get('fixed_law_se'), 4)}]"
         if r10_base is not None
         else ""
     )
     lines.append(
         f"| **Gate 1 (ATE / RIC / CI)** | `{'PASS' if g1['passed'] else 'FAIL'}` | "
-        f"ATE MAE={_fmt(ate_v35['cand_full'])} "
-        f"(vs V35 {_fmt_err_chg(ate_v35.get('rel_error_change'))}{r10_ate_str}), "
-        f"Clean delta={_fmt(g1['ate_mae_clean_controls']['abs_delta'])}, "
-        f"F4 RMS={_fmt(g1['f4_ric_full']['pooled_rms_eif_se'], 3)} (max {_fmt(g1['f4_ric_full']['max_law_bias_eif_se'], 3)}), "
-        f"Cov={_fmt_wilson(g1.get('overall_ci_coverage_wilson'))} |"
+        f"ATE MAE full={_fmt(ate_v35['cand_full'])}; {_fmt_paired_brief(ate_v35, 'V35')}{r10_ate_str}; "
+        f"Clean {_fmt_paired_brief(g1['ate_mae_clean_controls'], 'V35')}; "
+        f"F4 full RMS={_fmt(g1['f4_ric_full']['pooled_rms_eif_se'], 3)} (max {_fmt(g1['f4_ric_full']['max_law_bias_eif_se'], 3)}); "
+        f"Cov full={_fmt_wilson(g1.get('overall_ci_coverage_wilson'))} |"
     )
     pehe_v35 = g2["pehe_powered"]
     pehe_r10 = g2["pehe_powered_vs_r10"]
     r10_pehe_str = (
-        f", vs R10 {_fmt_err_chg(pehe_r10.get('rel_error_change'))} "
-        f"(wins {pehe_r10.get('laws_improved')}/{pehe_r10.get('laws_eligible')})"
+        f"; {_fmt_paired_brief(pehe_r10, 'R10')} [wins {pehe_r10.get('laws_improved')}/{pehe_r10.get('laws_eligible')}]"
         if r10_base is not None
         else ""
     )
     lines.append(
         f"| **Gate 2 (CATE / Gating)** | `{'PASS' if g2['passed'] else 'FAIL'}` | "
-        f"PEHE={_fmt(pehe_v35['cand_full'])} "
-        f"(vs V35 {_fmt_err_chg(pehe_v35.get('rel_error_change'))}{r10_pehe_str}), "
+        f"PEHE full={_fmt(pehe_v35['cand_full'])}; {_fmt_paired_brief(pehe_v35, 'V35')}{r10_pehe_str}; "
         f"BeatsFlat={_fmt(g2['beats_flat_rate'], 3)}, Open={_fmt(g2['open_rate'], 3)}, "
-        f"Slope={_fmt(g2['cond_slope_law_mean'], 3)}, NullFPR={_fmt(g2['null_underpowered_false_open_rate'], 3)} |"
+        f"Slope full={_fmt(g2['cond_slope_law_mean'], 3)}, NullFPR={_fmt(g2['null_underpowered_false_open_rate'], 3)} |"
     )
     b3, c3, r3 = g3["binary"], g3["continuous"], g3["rmst"]
     lines.append(
         f"| **Gate 3 (Arms / Calib)** | `{'PASS' if g3['passed'] else 'FAIL'}` | "
         f"RelCoh={g3['released_hard_coherence_ok_count']}/{g3.get('released_all_count', g3['released_ident_count'])} "
         f"(RelComplete={g3['ident_complete_release_100pct']}), Q-ATE={_fmt(g3['query_ate_coherence_rate'], 3)}; "
-        f"Bin Brier={_fmt(b3['excess_brier']['cand_full'])}, ECE={_fmt(b3['ece']['cand_full'])}, MB={_fmt(b3['marginal_bias'])}, slp={_fmt(b3['slope_mean'], 3)}; "
-        f"Cont RMSE={_fmt(c3['rmse_scaled']['cand_full'])} (vs R10 {_fmt_err_chg(c3['rmse_scaled_vs_r10'].get('rel_error_change'))}), slp={_fmt(c3['slope_mean'], 3)}; "
-        f"RMST RMSE/H={_fmt(r3['rmse_horizon']['cand_full'])} (vs R10 {_fmt_err_chg(r3['rmse_horizon_vs_r10'].get('rel_error_change'))}), ECE={_fmt(r3['ece_horizon'], 4)}, slp={_fmt(r3['slope_mean'], 3)}, degen={r3['degenerate_arms']} |"
+        f"Bin full Brier={_fmt(b3['excess_brier']['cand_full'])}, ECE={_fmt(b3['ece']['cand_full'])} "
+        f"({_fmt_paired_brief(b3['ece_vs_r10'], 'R10')}), MB={_fmt(b3['marginal_bias'])}, slp={_fmt(b3['slope_mean'], 3)}; "
+        f"Cont RMSE full={_fmt(c3['rmse_scaled']['cand_full'])}; {_fmt_paired_brief(c3['rmse_scaled'], 'V35')}; "
+        f"{_fmt_paired_brief(c3['rmse_scaled_vs_r10'], 'R10')}; slp={_fmt(c3['slope_mean'], 3)}; "
+        f"RMST RMSE/H full={_fmt(r3['rmse_horizon']['cand_full'])}; {_fmt_paired_brief(r3['rmse_horizon'], 'V35')}; "
+        f"{_fmt_paired_brief(r3['rmse_horizon_vs_r10'], 'R10')}; ECE={_fmt(r3['ece_horizon'], 4)}, slp={_fmt(r3['slope_mean'], 3)}, degen={r3['degenerate_arms']} |"
     )
     lines.append(
         f"| **Gate 4 (Abstention / Bounds)** | `{'PASS' if g4['passed'] else 'FAIL'}` | "
@@ -8799,12 +9095,13 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
     )
     lines.append(
         f"| **Gate 5 (6-Stream / Numeric / F7)** | `{'PASS' if g5['passed'] else 'FAIL'}` | "
-        f"F2 ATE={_fmt_err_chg(g5['f2_mnar_ate'].get('rel_error_change'))} / Arm={_fmt_err_chg(g5['f2_mnar_arm_rmse'].get('rel_error_change'))}, "
-        f"CapRec={_fmt(g5['f2_capture_shift']['recall'], 3)} / FPR={_fmt(g5['f2_capture_shift']['fpr'], 4)}, "
-        f"F3 ATE={_fmt_err_chg(g5['f3_ate'].get('rel_error_change'))} / Arm={_fmt_err_chg(g5['f3_arm_rmse'].get('rel_error_change'))}, "
-        f"F7 ATE(V35/R10)={_fmt_err_chg(g5['f7_ate'].get('rel_error_change'))}/{_fmt_err_chg(g5['f7_ate_vs_r10'].get('rel_error_change'))}, "
-        f"NumAct={g5['f3_numeric_active_draws']}/{g5['f3_numeric_expected_draws']}, "
-        f"SingleUnit(vs R10 arm/pehe)={_fmt_err_chg(g5['f3_numeric_single_arm_rmse_vs_r10'].get('rel_error_change'))}/{_fmt_err_chg(g5['f3_numeric_single_pehe_vs_r10'].get('rel_error_change'))} |"
+        f"F2 ATE {_fmt_paired_brief(g5['f2_mnar_ate'], 'V35')} / Arm {_fmt_paired_brief(g5['f2_mnar_arm_rmse'], 'V35')}; "
+        f"CapRec={_fmt(g5['f2_capture_shift']['recall'], 3)} / FPR={_fmt(g5['f2_capture_shift']['fpr'], 4)}; "
+        f"F3 ATE {_fmt_paired_brief(g5['f3_ate'], 'V35')} / Arm {_fmt_paired_brief(g5['f3_arm_rmse'], 'V35')}; "
+        f"F7 ATE {_fmt_paired_brief(g5['f7_ate'], 'V35')}, {_fmt_paired_brief(g5['f7_ate_vs_r10'], 'R10')}; "
+        f"NumAct={g5['f3_numeric_active_draws']}/{g5['f3_numeric_expected_draws']}; "
+        f"SingleUnit Arm {_fmt_paired_brief(g5['f3_numeric_single_arm_rmse_vs_r10'], 'R10')} / "
+        f"PEHE {_fmt_paired_brief(g5['f3_numeric_single_pehe_vs_r10'], 'R10')} |"
     )
     if g6 is not None:
         lines.append(
@@ -8822,13 +9119,16 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
         lines.append(f"## {title}")
         lines.append("")
         lines.append(
-            f"| Endpoint | Cand (Common) | {ref_col_label} (Common) | Rel Error Change | "
+            f"| Endpoint | Draws (C/{ref_col_label}/Com) | Cand (Common) | {ref_col_label} (Common) | Rel Error Change | "
             f"Draw SE | Fixed-Law SE | LOLO Range | Laws Improved |"
         )
-        lines.append("|---|---:|---:|---|---:|---:|---|---:|")
+        lines.append("|---|---:|---:|---:|---|---:|---:|---|---:|")
         for lbl, pm in rows_spec:
             if not isinstance(pm, Mapping):
                 continue
+            nc_u = int(pm.get("n_cand_released", pm.get("cand_n_draws", 0)) or 0)
+            nr_u = int(pm.get("n_ref_released", pm.get("base_n_draws", 0)) or 0)
+            ncom_u = int(pm.get("n_common", pm.get("common_n_draws", 0)) or 0)
             lolo_s = (
                 f"[{_fmt_err_chg(pm.get('lolo_rel_error_change_min'))}, {_fmt_err_chg(pm.get('lolo_rel_error_change_max'))}]"
                 if pm.get("lolo_rel_error_change_min") is not None
@@ -8840,7 +9140,7 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
                 else "N/A"
             )
             lines.append(
-                f"| {lbl} | {_fmt(pm.get('cand_common'))} | {_fmt(pm.get('base_common'))} | "
+                f"| {lbl} | {nc_u}/{nr_u}/{ncom_u} | {_fmt(pm.get('cand_common'))} | {_fmt(pm.get('base_common'))} | "
                 f"{_fmt_err_chg(pm.get('rel_error_change'))} | {_fmt(pm.get('draw_level_se'))} | "
                 f"{_fmt(pm.get('fixed_law_se'))} | {lolo_s} | {wins_s} |"
             )
@@ -8934,12 +9234,12 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
                 continue
             lines.append(
                 f"| `{sl_k}` | "
-                f"{_fmt_err_chg((sl_v.get('ate_mae_vs_v35') or {}).get('rel_error_change'))} | "
-                f"{_fmt_err_chg((sl_v.get('ate_mae_vs_r10') or {}).get('rel_error_change'))} | "
-                f"{_fmt_err_chg((sl_v.get('pehe_vs_v35') or {}).get('rel_error_change'))} | "
-                f"{_fmt_err_chg((sl_v.get('pehe_vs_r10') or {}).get('rel_error_change'))} | "
-                f"{_fmt_err_chg((sl_v.get('arm_rmse_vs_v35') or {}).get('rel_error_change'))} | "
-                f"{_fmt_err_chg((sl_v.get('arm_rmse_vs_r10') or {}).get('rel_error_change'))} |"
+                f"{_fmt_paired_brief(sl_v.get('ate_mae_vs_v35'), 'V35')} | "
+                f"{_fmt_paired_brief(sl_v.get('ate_mae_vs_r10'), 'R10')} | "
+                f"{_fmt_paired_brief(sl_v.get('pehe_vs_v35'), 'V35')} | "
+                f"{_fmt_paired_brief(sl_v.get('pehe_vs_r10'), 'R10')} | "
+                f"{_fmt_paired_brief(sl_v.get('arm_rmse_vs_v35'), 'V35')} | "
+                f"{_fmt_paired_brief(sl_v.get('arm_rmse_vs_r10'), 'R10')} |"
             )
         lines.append("")
 
@@ -9008,49 +9308,83 @@ def render_scorecard_markdown(sc: dict[str, Any]) -> str:
                 )
         lines.append("")
 
-    lines.append(f"## Per-Law `{sc['suite']}` Summary (Strict Paired Common-Support)")
+    # ASTRA11-M1-P0-03: Separate Full-Release Candidate Diagnostics from Baseline-Specific
+    # Strict Paired Common-Support tables (NEVER mixing full-release means beside smaller paired deltas!).
+    lines.append(f"## Per-Law `{sc['suite']}` Full-Release Candidate Diagnostics")
     lines.append("")
     lines.append(
-        "| Law ID | Fam | Out | Feas (A/C) | Abst | S3 | Err | ATE MAE (vs V35 / vs R10) | CI Cov (ΔV35 / ΔR10) | PEHE (vs V35 / vs R10) | Arm Primary (vs V35 / vs R10) | ECE | Arm Slp | Time(s) |"
+        "| Law ID | Fam | Out | Feas (A/C) | Rel (C/V35/R10) | Abst | S3 | Err | Cand ATE (Full) | Cand CI Cov (Full) | Cand PEHE (Full) | Cand Arm (Full) | ECE | Arm Slp | Time(s) |"
     )
-    lines.append("|---|---|---|---|---:|---:|---:|---|---|---|---|---:|---:|---:|")
+    lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for row in sc["per_law"]:
         feas_s = f"{'Y' if row['ate_feasible'] else 'N'}/{'Y' if row['cate_feasible'] else 'N'}"
         n_dr = int(row.get("n_draws", 4))
-        ate_s = _fmt(row["ate_mae_scaled"], 3)
-        if row.get("ate_mae_rel_error_change_v35") is not None or row.get("ate_mae_rel_error_change_vs_r10") is not None:
-            ate_s += (
-                f" ({_fmt_err_chg(row.get('ate_mae_rel_error_change_v35'))} / "
-                f"{_fmt_err_chg(row.get('ate_mae_rel_error_change_vs_r10'))})"
-            )
-        cov_s = _fmt(row["ci_cov"], 2)
-        if row.get("ci_cov_delta_v35") is not None or row.get("ci_cov_delta_r10") is not None:
-            d_v35 = f"{float(row['ci_cov_delta_v35']):+.2f}" if row.get("ci_cov_delta_v35") is not None else "N/A"
-            d_r10 = f"{float(row['ci_cov_delta_r10']):+.2f}" if row.get("ci_cov_delta_r10") is not None else "N/A"
-            cov_s += f" ({d_v35} / {d_r10})"
-        pehe_s = _fmt(row["pehe_scaled"], 3)
-        if row.get("pehe_rel_error_change_v35") is not None or row.get("pehe_rel_error_change_vs_r10") is not None:
-            pehe_s += (
-                f" ({_fmt_err_chg(row.get('pehe_rel_error_change_v35'))} / "
-                f"{_fmt_err_chg(row.get('pehe_rel_error_change_vs_r10'))})"
-            )
-        arm_s = _fmt(row["arm_primary"], 4)
-        if row.get("arm_primary_rel_error_change_v35") is not None or row.get("arm_primary_rel_error_change_vs_r10") is not None:
-            arm_s += (
-                f" ({_fmt_err_chg(row.get('arm_primary_rel_error_change_v35'))} / "
-                f"{_fmt_err_chg(row.get('arm_primary_rel_error_change_vs_r10'))})"
-            )
+        nc_r = int(row.get("n_cand_released", row.get("n_released", 0)) or 0)
+        nv_r = row.get("n_v35_released")
+        nr_r = row.get("n_r10_released")
+        rel_str = f"{nc_r}/{'N/A' if nv_r is None else int(nv_r)}/{'N/A' if nr_r is None else int(nr_r)}"
         lines.append(
             f"| `{row['law_id']}` | {row['stress_family']} | {row['outcome_type'][:4]} | {feas_s} | "
-            f"{row['n_abstained']}/{n_dr} | {row['n_opened_s3']}/{n_dr} | {row.get('n_errors', 0)} | "
-            f"{ate_s} | {cov_s} | {pehe_s} | {arm_s} | "
+            f"{rel_str} | {row['n_abstained']}/{n_dr} | {row['n_opened_s3']}/{n_dr} | {row.get('n_errors', 0)} | "
+            f"{_fmt(row['ate_mae_scaled'], 4)} | {_fmt(row['ci_cov'], 2)} | "
+            f"{_fmt(row['pehe_scaled'], 4)} | {_fmt(row['arm_primary'], 4)} | "
             f"{_fmt(row['arm_ece'], 4)} | {_fmt(row['arm_slope'], 2)} | {_fmt(row['mean_runtime_sec'], 1)} |"
         )
     lines.append("")
+
+    def _fmt_pair_metric_cell(
+        cand_v: Any, ref_v: Any, rel_chg: Any, *, digits: int = 4, is_pp_delta: bool = False
+    ) -> str:
+        if cand_v is None or ref_v is None:
+            return "N/A"
+        if is_pp_delta:
+            d_str = f"{float(rel_chg) * 100.0:+.2f} pp" if rel_chg is not None else "N/A"
+            return f"{_fmt(cand_v, digits)} vs {_fmt(ref_v, digits)} ({d_str})"
+        return f"{_fmt(cand_v, digits)} vs {_fmt(ref_v, digits)} ({_fmt_err_chg(rel_chg)})"
+
+    if base is not None:
+        lines.append(f"## Per-Law `{sc['suite']}` Strict Paired Common-Support vs `v35_base`")
+        lines.append("")
+        lines.append(
+            "| Law ID | Pairs (C/V35/Com) | ATE MAE (Cand vs V35, Δ%) | CI Cov (Cand vs V35, Δpp) | PEHE (Cand vs V35, Δ%) | Arm Primary (Cand vs V35, Δ%) |"
+        )
+        lines.append("|---|---:|---|---|---|---|")
+        for row in sc["per_law"]:
+            nc_r = int(row.get("n_cand_released", row.get("n_released", 0)) or 0)
+            nv_r = int(row.get("n_v35_released") or 0)
+            ncom_v = int(row.get("ate_mae_n_paired_v35") or 0)
+            lines.append(
+                f"| `{row['law_id']}` | {nc_r}/{nv_r}/{ncom_v} | "
+                f"{_fmt_pair_metric_cell(row.get('ate_mae_cand_common_v35'), row.get('ate_mae_base'), row.get('ate_mae_rel_error_change_v35'), digits=4)} | "
+                f"{_fmt_pair_metric_cell(row.get('ci_cov_cand_common_v35'), row.get('ci_cov_base'), row.get('ci_cov_delta_v35'), digits=2, is_pp_delta=True)} | "
+                f"{_fmt_pair_metric_cell(row.get('pehe_cand_common_v35'), row.get('pehe_base'), row.get('pehe_rel_error_change_v35'), digits=4)} | "
+                f"{_fmt_pair_metric_cell(row.get('arm_primary_cand_common_v35'), row.get('arm_primary_base'), row.get('arm_primary_rel_error_change_v35'), digits=4)} |"
+            )
+        lines.append("")
+
+    if r10_base is not None:
+        lines.append(f"## Per-Law `{sc['suite']}` Strict Paired Common-Support vs `round10_unified`")
+        lines.append("")
+        lines.append(
+            "| Law ID | Pairs (C/R10/Com) | ATE MAE (Cand vs R10, Δ%) | CI Cov (Cand vs R10, Δpp) | PEHE (Cand vs R10, Δ%) | Arm Primary (Cand vs R10, Δ%) |"
+        )
+        lines.append("|---|---:|---|---|---|---|")
+        for row in sc["per_law"]:
+            nc_r = int(row.get("n_cand_released", row.get("n_released", 0)) or 0)
+            nr_r = int(row.get("n_r10_released") or 0)
+            ncom_r = int(row.get("ate_mae_n_paired_r10") or 0)
+            lines.append(
+                f"| `{row['law_id']}` | {nc_r}/{nr_r}/{ncom_r} | "
+                f"{_fmt_pair_metric_cell(row.get('ate_mae_cand_common_r10'), row.get('ate_mae_r10'), row.get('ate_mae_rel_error_change_vs_r10'), digits=4)} | "
+                f"{_fmt_pair_metric_cell(row.get('ci_cov_cand_common_r10'), row.get('ci_cov_r10'), row.get('ci_cov_delta_r10'), digits=2, is_pp_delta=True)} | "
+                f"{_fmt_pair_metric_cell(row.get('pehe_cand_common_r10'), row.get('pehe_r10'), row.get('pehe_rel_error_change_vs_r10'), digits=4)} | "
+                f"{_fmt_pair_metric_cell(row.get('arm_primary_cand_common_r10'), row.get('arm_primary_r10'), row.get('arm_primary_rel_error_change_vs_r10'), digits=4)} |"
+            )
+        lines.append("")
     lines.append(
-        "_Note: Every parenthetical comparison in the Per-Law table is computed on strict paired "
-        "common-support draws only (zero mixed denominators); exact common-support candidate/reference "
-        "means and `n_paired` counts are recorded in `scorecard.json` and `per_law.csv`._"
+        "_Note: Full-release candidate diagnostics are separated from baseline-specific strict paired "
+        "common-support tables above; every comparative row renders exact `(cand_common vs ref_common, delta)` "
+        "and `(n_cand_released / n_ref_released / n_common)` from the same paired object (zero mixed denominators)._"
     )
     lines.append("")
     return "\n".join(lines)

@@ -322,14 +322,96 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
             cate_structure="smooth_nonlinear",
         ),
         _SynthR11Law(
-            "syn_f5_tree_pow",
-            "f5_pair_tree_hte_powered",
+            "syn_f5_smooth_under",
+            "f5_pair_smooth_hte_underpowered",
             "F5",
             "hte_pair",
             "continuous",
             draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+            cate_structure="smooth_nonlinear",
+        ),
+        _SynthR11Law(
+            "syn_f5_tree_pow",
+            "f5_pair_tree_hte_powered",
+            "F5",
+            "hte_pair",
+            "binary",
+            draws=ds,
             cate_feasible=True,
             cate_structure="threshold_tree",
+        ),
+        _SynthR11Law(
+            "syn_f5_tree_under",
+            "f5_pair_tree_hte_underpowered",
+            "F5",
+            "hte_pair",
+            "binary",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+            cate_structure="threshold_tree",
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_sparse_rmst",
+            "f5_negctrl_sparse_rmst",
+            "F5",
+            "negative_control",
+            "rmst",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_sparse_pos",
+            "f5_negctrl_sparse_positivity",
+            "F5",
+            "negative_control",
+            "binary",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_highdim_rct",
+            "f5_negctrl_highdim_rct",
+            "F5",
+            "negative_control",
+            "continuous",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_supported_ov",
+            "f5_negctrl_supported_overlap",
+            "F5",
+            "negative_control",
+            "binary",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_highdim_iv",
+            "f5_negctrl_highdim_strong_iv",
+            "F5",
+            "negative_control",
+            "continuous",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
+        ),
+        _SynthR11Law(
+            "syn_f5_negctrl_small_n_rmst",
+            "f5_negctrl_small_n_valid_rmst",
+            "F5",
+            "negative_control",
+            "rmst",
+            draws=ds,
+            cate_feasible=False,
+            cate_is_null_or_underpowered=True,
         ),
         _SynthR11Law(
             "syn_f6_cont",
@@ -341,11 +423,40 @@ def _mini_r11_laws(n_draws: int = 4) -> tuple[_SynthR11Law, ...]:
             draws=ds,
         ),
         _SynthR11Law(
+            "syn_f6_bin",
+            "f6_wide_corr_bin",
+            "F6",
+            "wide_tabular",
+            "binary",
+            modality="tabular_only",
+            draws=ds,
+        ),
+        _SynthR11Law(
+            "syn_f6_rmst",
+            "f6_wide_corr_rmst",
+            "F6",
+            "wide_tabular",
+            "rmst",
+            modality="multimodal",
+            draws=ds,
+        ),
+        _SynthR11Law(
             "syn_f7_cross_ident",
-            "f7_cross_modal_ident_cont",
+            "f7_copyforward_confound",
             "F7",
             "cross_modal_interactions",
             "continuous",
+            modality="multimodal",
+            draws=ds,
+            cate_feasible=True,
+            cate_structure="smooth_nonlinear",
+        ),
+        _SynthR11Law(
+            "syn_f7_infocens_rmst",
+            "f7_infocens_longit_num_rmst",
+            "F7",
+            "cross_modal_interactions",
+            "rmst",
             modality="multimodal",
             draws=ds,
             cate_feasible=True,
@@ -2010,9 +2121,65 @@ exit 0
 # ---------------------------------------------------------------------------
 
 
+def _make_mock_git_repo_for_auth(tmp_path: Path, *, dirname: str = "mock_auth_repo") -> tuple[Path, str, str]:
+    """Create a minimal clean git repository in tmp_path containing the 5 locked Round 11
+    artifacts, oci/ tree, canonical Round 11 M3 approval reports, and unrelated dummy docs."""
+    repo = tmp_path / dirname
+    repo.mkdir(parents=True, exist_ok=True)
+    for rel, body in (
+        ("oci/placeholder.py", "# mock oci tree\n"),
+        ("docs/swarm/round11/protocol_r11.md", "# mock protocol r11\n"),
+        ("benchmarks/swarm_bench_v1/adversarial_healthcare_r11_dgps.py", "# mock r11 generator\n"),
+        ("benchmarks/swarm_bench_v1/anti_cheating.py", "# mock anti_cheating\n"),
+        ("scripts/swarm/run_r11_dev_sweep.py", "# mock dev runner\n"),
+        ("scripts/swarm/run_r11_sealed_eval.py", "# mock sealed runner\n"),
+        ("README.md", "# unrelated readme\n"),
+        ("NOTES.md", "# unrelated notes\n"),
+        ("OTHER.md", "# unrelated other doc\n"),
+    ):
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "mock freeze"], cwd=str(repo), env=git_env, check=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+    oci_tree = subprocess.run(["git", "rev-parse", "HEAD:oci"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+
+    # Write canonical Round 11 M3 approval reports referencing exact head & oci_tree!
+    for rel, body in (
+        (
+            "docs/swarm/round11/honesty_r11.md",
+            f"# Honesty Guard R11\n[APPROVED: R11_SEALED_UNSEAL]\nHEAD: {head}\nOCI: {oci_tree}\n",
+        ),
+        (
+            "docs/swarm/round11/internal_audit_03_prefreeze.md",
+            f"# Internal Audit 03 Pre-Freeze\n[APPROVED: R11_M3_INTERNAL_AUDIT]\nHEAD: {head}\nOCI: {oci_tree}\n",
+        ),
+        (
+            "docs/swarm/round11/astra_audit_03_prefreeze.md",
+            f"# PASS — Round 11 M3 Pre-Freeze\nHEAD: {head}\nOCI: {oci_tree}\n**FINAL VERDICT — PASS**\n",
+        ),
+    ):
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+    return repo, head, oci_tree
+
+
 def _make_valid_r11_auth_record(
     tmp_path: Path,
     *,
+    repo_root: Path | None = None,
+    head_override: str | None = None,
+    oci_tree_override: str | None = None,
     filename: str = "auth_r11.json",
     execution_host: str = "mock-vm",
     durable_root: str = "/tmp/external_custody/.r11_sealed_one_shot_claims",
@@ -2023,16 +2190,25 @@ def _make_valid_r11_auth_record(
     expires_utc: str = "2099-01-01T00:00:00Z",
     overrides: dict[str, Any] | None = None,
 ) -> Path:
-    head = adj._git_head_sha()
-    oci_tree = adj._git_oci_tree_sha1(head)
+    rr = repo_root if repo_root is not None else REPO_ROOT
+    head = head_override if head_override is not None else adj._git_head_sha()
+    oci_tree = oci_tree_override if oci_tree_override is not None else adj._git_oci_tree_sha1(head)
     art_paths = {
-        "protocol": REPO_ROOT / f"docs/swarm/round{round_num}/protocol_r{round_num}.md",
-        "dgp_generator": REPO_ROOT / f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{round_num}_dgps.py",
-        "anti_cheating": REPO_ROOT / "benchmarks/swarm_bench_v1/anti_cheating.py",
-        "dev_runner": REPO_ROOT / f"scripts/swarm/run_r{round_num}_dev_sweep.py",
-        "sealed_runner": REPO_ROOT / f"scripts/swarm/run_r{round_num}_sealed_eval.py",
+        "protocol": rr / f"docs/swarm/round{round_num}/protocol_r{round_num}.md",
+        "dgp_generator": rr / f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{round_num}_dgps.py",
+        "anti_cheating": rr / "benchmarks/swarm_bench_v1/anti_cheating.py",
+        "dev_runner": rr / f"scripts/swarm/run_r{round_num}_dev_sweep.py",
+        "sealed_runner": rr / f"scripts/swarm/run_r{round_num}_sealed_eval.py",
     }
     locked = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in art_paths.items()}
+    rp_hon = f"docs/swarm/round{round_num}/honesty_r{round_num}.md"
+    rp_aud = f"docs/swarm/round{round_num}/internal_audit_03_prefreeze.md"
+    rp_ast = f"docs/swarm/round{round_num}/astra_audit_03_prefreeze.md"
+
+    def _rsha(rel_p: str, fallback: bytes) -> str:
+        fp = rr / rel_p
+        return hashlib.sha256(fp.read_bytes()).hexdigest() if fp.is_file() else hashlib.sha256(fallback).hexdigest()
+
     doc: dict[str, Any] = {
         "schema_version": "oci_round_auth_v1",
         "round": round_num,
@@ -2046,20 +2222,23 @@ def _make_valid_r11_auth_record(
                 "status": "APPROVED",
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"honesty_r11_report").hexdigest(),
+                "report_path": rp_hon,
+                "report_sha256": _rsha(rp_hon, b"honesty_r11_report"),
             },
             "auditor": {
                 "status": "APPROVED",
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"auditor_r11_report").hexdigest(),
+                "report_path": rp_aud,
+                "report_sha256": _rsha(rp_aud, b"auditor_r11_report"),
             },
             "astra_bridge": {
                 "status": "PASS",
                 "cycles_used": 2,
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"astra_r11_report").hexdigest(),
+                "report_path": rp_ast,
+                "report_sha256": _rsha(rp_ast, b"astra_r11_report"),
             },
         },
         "prior_dev_disposition": {
@@ -2260,7 +2439,8 @@ def test_astra11_m1_p0_03_common_support_cate_slope_per_law_cov_and_markdown() -
     assert row0["ci_cov_delta_r10"] == pytest.approx(-1.0)
 
     md = adj.render_scorecard_markdown(sc)
-    assert "Arm Primary (vs V35 / vs R10)" in md
+    assert "Arm Primary (Cand vs V35, Δ%)" in md
+    assert "Arm Primary (Cand vs R10, Δ%)" in md
     assert "zero mixed denominators" in md
 
 
@@ -2274,7 +2454,7 @@ def test_astra11_m1_p0_04_duplicate_law_id_and_duplicate_draw_rejected() -> None
     dup_draw_law = _SynthR11Law(
         "syn_dup_draw", "f1_skewed_bin", "F1", "calibration_hte", "binary", draws=(0, 1, 1, 2)
     )
-    with pytest.raises(ValueError, match="duplicate draw indices"):
+    with pytest.raises(ValueError, match="duplicate draw index"):
         adj.score_records(
             cand, base, r10_base_all=r10_base, laws=(dup_draw_law,), threshold_profile="dev"
         )
@@ -2533,35 +2713,34 @@ def test_astra11_m1_p1_03_dual_baseline_markdown_uncertainty_wilson_and_explorat
 
 def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_path: Path) -> None:
     """ASTRA11-M1-P0-07 + P1-04: Both check_round_hygiene.py and launch_sweep.sh accept valid
-    oci_round_auth_v1 records and reject every forged/stale/overflow/duplicate-key mutation."""
+    oci_round_auth_v1 records with canonical approval reports and reject every forged/stale/
+    unrelated-doc/overflow/duplicate-key mutation."""
     hyg_script = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "check_round_hygiene.py"
     launcher = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "launch_sweep.sh"
-    head = adj._git_head_sha()
-    oci_tree = adj._git_oci_tree_sha1(head)
+    mock_repo, head, oci_tree = _make_mock_git_repo_for_auth(tmp_path)
 
-    good_auth = _make_valid_r11_auth_record(tmp_path, execution_host="mock-vm")
-
-    # Positive: both hygiene & launcher --dry-run accept valid auth record!
-    p_hyg_ok = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(hyg_script),
-            "--repo",
-            str(REPO_ROOT),
-            "--round",
-            "11",
-            "--auth-record",
-            str(good_auth),
-            "--expected-execution-host",
-            "mock-vm",
-            "--skip-ast",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    good_auth = _make_valid_r11_auth_record(
+        tmp_path,
+        repo_root=mock_repo,
+        head_override=head,
+        oci_tree_override=oci_tree,
+        execution_host="mock-vm",
     )
-    assert p_hyg_ok.returncode == 0, f"Valid auth rejected by hygiene:\n{p_hyg_ok.stdout}\n{p_hyg_ok.stderr}"
+
+    # Load check_round_hygiene module once to validate directly against mock_repo cleanly
+    hyg_spec = importlib.util.spec_from_file_location("_test_check_round_hygiene", hyg_script)
+    assert hyg_spec is not None and hyg_spec.loader is not None
+    hyg_mod = importlib.util.module_from_spec(hyg_spec)
+    hyg_spec.loader.exec_module(hyg_mod)
+
+    # Positive: both hygiene validator & launcher --dry-run accept valid auth record with canonical reports!
+    hyg_ok = hyg_mod.check_authorization_record(
+        mock_repo,
+        good_auth,
+        round_num=11,
+        expected_execution_host="mock-vm",
+    )
+    assert hyg_ok["status"] == "PASS", f"Valid auth rejected by hygiene: {hyg_ok}"
 
     p_lch_ok = subprocess.run(
         [
@@ -2572,7 +2751,7 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
             "--vm",
             "mock-vm",
             "--repo",
-            str(REPO_ROOT),
+            str(mock_repo),
             "--round",
             "11",
             "--expected-git-head",
@@ -2601,6 +2780,19 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
         p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
         return p
 
+    def _use_unrelated_docs(d: dict[str, Any]) -> None:
+        for role, rel in (("honesty", "README.md"), ("auditor", "NOTES.md"), ("astra_bridge", "OTHER.md")):
+            d["verdicts"][role]["report_path"] = rel
+            d["verdicts"][role]["report_sha256"] = hashlib.sha256((mock_repo / rel).read_bytes()).hexdigest()
+
+    # Create a canonical-path BLOCK report for astra_bridge to ensure semantic verdict parsing works!
+    blk_rel = "docs/swarm/round11/astra_audit_03_prefreeze_c2.md"
+    (mock_repo / blk_rel).write_text(
+        f"# BLOCK — Round 11 M3\nHEAD: {head}\nOCI: {oci_tree}\n**FINAL VERDICT — BLOCK**\n",
+        encoding="utf-8",
+    )
+    blk_sha = hashlib.sha256((mock_repo / blk_rel).read_bytes()).hexdigest()
+
     bad_cases: list[tuple[str, Path]] = [
         ("wrong_round", _mut("wrong_round", lambda d: d.__setitem__("round", 10))),
         ("wrong_milestone", _mut("wrong_milestone", lambda d: d.__setitem__("milestone", "M3_FREEZE"))),
@@ -2610,13 +2802,16 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
         ("bool_open_p0", _mut("bool_open_p0", lambda d: d["verdicts"]["honesty"].__setitem__("open_p0", False))),
         ("bad_continuity", _mut("bad_continuity", lambda d: d["claim_custody_authority"].__setitem__("continuity_mode", "fictional_mode"))),
         ("bad_durable_root", _mut("bad_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", "/tmp/wrong_name"))),
-        ("in_repo_durable_root", _mut("in_repo_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", str(REPO_ROOT / ".r11_sealed_one_shot_claims")))),
+        ("in_repo_durable_root", _mut("in_repo_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", str(mock_repo / ".r11_sealed_one_shot_claims")))),
         ("fictional_frozen_commit", _mut("fictional_frozen_commit", lambda d: d.__setitem__("frozen_estimator_commit", "deadbeef" * 5))),
         ("astra_cycles_3", _mut("astra_cycles_3", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", 3))),
         ("astra_cycles_missing", _mut("astra_cycles_missing", lambda d: d["verdicts"]["astra_bridge"].pop("cycles_used", None))),
         ("astra_cycles_bool", _mut("astra_cycles_bool", lambda d: d["verdicts"]["astra_bridge"].__setitem__("cycles_used", True))),
         ("abs_report_path", _mut("abs_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "/etc/hostname"))),
         ("traversal_report_path", _mut("traversal_report_path", lambda d: d["verdicts"]["honesty"].__setitem__("report_path", "../outside.md"))),
+        ("missing_report_path", _mut("missing_report_path", lambda d: d["verdicts"]["honesty"].pop("report_path", None))),
+        ("unrelated_repo_docs", _mut("unrelated_repo_docs", _use_unrelated_docs)),
+        ("astra_block_report", _mut("astra_block_report", lambda d: (d["verdicts"]["astra_bridge"].__setitem__("report_path", blk_rel), d["verdicts"]["astra_bridge"].__setitem__("report_sha256", blk_sha)))),
         ("future_auth_utc", _mut("future_auth_utc", lambda d: d.__setitem__("authorized_utc", "2098-01-01T00:00:00Z"))),
         ("expired", _mut("expired", lambda d: d.__setitem__("expires_utc", "2020-01-02T00:00:00Z"))),
     ]
@@ -2629,16 +2824,9 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
     dup_p.write_text(good_auth.read_text(encoding="utf-8").strip()[:-1] + ', "round": 11}\n', encoding="utf-8")
     bad_cases.append(("duplicate_key", dup_p))
 
-    # Load check_round_hygiene module once so all 12 negative cases check the exact validator directly
-    # without paying 12x full torch/oci import subprocess startup, while still testing full CLI exit code!
-    hyg_spec = importlib.util.spec_from_file_location("_test_check_round_hygiene", hyg_script)
-    assert hyg_spec is not None and hyg_spec.loader is not None
-    hyg_mod = importlib.util.module_from_spec(hyg_spec)
-    hyg_spec.loader.exec_module(hyg_mod)
-
     for idx_case, (cname, bad_p) in enumerate(bad_cases):
         hyg_res = hyg_mod.check_authorization_record(
-            REPO_ROOT,
+            mock_repo,
             bad_p,
             round_num=11,
             expected_execution_host="mock-vm",
@@ -2674,7 +2862,7 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
                 "--vm",
                 "mock-vm",
                 "--repo",
-                str(REPO_ROOT),
+                str(mock_repo),
                 "--round",
                 "11",
                 "--expected-git-head",
@@ -2706,7 +2894,7 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
             "--vm",
             "mock-vm",
             "--repo",
-            str(REPO_ROOT),
+            str(mock_repo),
             "--round",
             "11",
             "--auth-record",
@@ -2730,7 +2918,7 @@ def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_p
             "--vm",
             "mock-vm",
             "--repo",
-            str(REPO_ROOT),
+            str(mock_repo),
             "--round",
             "11",
             "--auth-record",
@@ -2992,3 +3180,393 @@ exit 0
     assert (out_dst_b / "job1.json").read_text(encoding="utf-8").strip() == "partial_job"
     assert (claim_dst_b / "adv_r11_sealed.claim.json").read_text(encoding="utf-8").strip() == "interrupted_claim"
     assert receipt_b.is_file() and json.loads(receipt_b.read_text(encoding="utf-8"))["status"] == "TERMINATED"
+
+    # Case C (ASTRA11-M1-C2-P0-10): Authorized launch where --pull-claim-src designates an unrelated
+    # directory with matching basename `.r11_sealed_one_shot_claims` -> REJECTED, ZERO promotion!
+    s_c = tmp_path / "state_c"
+    s_c.mkdir()
+    rhome_c = tmp_path / "rhome_c"
+    rwork_c, head_c, oci_c = _make_mock_git_repo_for_auth(rhome_c, dirname="work")
+    auth_claim_dir_c = rhome_c / ".r11_sealed_one_shot_claims"
+    wrong_claim_dir_c = rhome_c / "rogue_parent" / ".r11_sealed_one_shot_claims"
+    wrong_claim_dir_c.mkdir(parents=True)
+    (wrong_claim_dir_c / "adv_r11_sealed.claim.json").write_text('{"rogue": true}\n', encoding="utf-8")
+    auth_c = _make_valid_r11_auth_record(
+        tmp_path,
+        repo_root=rwork_c,
+        head_override=head_c,
+        oci_tree_override=oci_c,
+        filename="auth_c.json",
+        execution_host="mock-vm",
+        durable_root=str(auth_claim_dir_c),
+    )
+    out_dst_c = tmp_path / "out_c_dst"
+    claim_dst_c = tmp_path / "claim_c_dst"
+    receipt_c = tmp_path / "receipt_c.json"
+    env_c = {**base_env, "MOCK_GCLOUD_STATE": str(s_c), "MOCK_REMOTE_HOME": str(rhome_c)}
+    pc = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--repo",
+            str(rwork_c),
+            "--workdir",
+            str(rwork_c),
+            "--round",
+            "11",
+            "--auth-record",
+            str(auth_c),
+            "--script-dir",
+            str(tmp_path / "scripts_c"),
+            "--pull-src",
+            "~/out_c",
+            "--pull-dst",
+            str(out_dst_c),
+            "--pull-claim-src",
+            str(wrong_claim_dir_c),
+            "--pull-claim-dst",
+            str(claim_dst_c),
+            "--termination-receipt-out",
+            str(receipt_c),
+            "--command",
+            "mkdir -p ~/out_c && echo ok > ~/out_c/f.txt",
+        ],
+        env=env_c,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pc.returncode != 0, f"Launcher unexpectedly promoted unrelated claim root:\n{pc.stdout}\n{pc.stderr}"
+    assert not claim_dst_c.exists(), "Unrelated claim root must NEVER be promoted!"
+
+    # Case D (ASTRA11-M1-P1-06 Cycle 2 exec bypass): Authorized launch with default MAX_RUNTIME_SEC=0
+    # whose remote workload invokes `exec bash -c "exit 23"` -> supervisory shell preserves EXIT trap,
+    # generates manifest, recovers BOTH partial output + authorized claim, stops VM, exits 23!
+    s_d = tmp_path / "state_d"
+    s_d.mkdir()
+    rhome_d = tmp_path / "rhome_d"
+    rwork_d, head_d, oci_d = _make_mock_git_repo_for_auth(rhome_d, dirname="work")
+    # Remove untracked approval reports from remote workdir after capturing auth_d (use separate local repo for auth!)
+    local_repo_d, head_ld, oci_ld = _make_mock_git_repo_for_auth(tmp_path, dirname="local_repo_d")
+    # Clone clean committed snapshot of local_repo_d to rhome_d/work_clean so remote git status is clean!
+    rwork_d_clean = rhome_d / "work_clean"
+    subprocess.run(["git", "clone", "-q", str(local_repo_d), str(rwork_d_clean)], check=True)
+    auth_claim_dir_d = rhome_d / ".r11_sealed_one_shot_claims"
+    auth_d = _make_valid_r11_auth_record(
+        tmp_path,
+        repo_root=local_repo_d,
+        head_override=head_ld,
+        oci_tree_override=oci_ld,
+        filename="auth_d.json",
+        execution_host="mock-vm",
+        durable_root=str(auth_claim_dir_d),
+    )
+    out_dst_d = tmp_path / "out_exec_dst"
+    claim_dst_d = tmp_path / "claim_exec_dst"
+    receipt_d = tmp_path / "receipt_d.json"
+    env_d = {**base_env, "MOCK_GCLOUD_STATE": str(s_d), "MOCK_REMOTE_HOME": str(rhome_d)}
+    pd = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--repo",
+            str(local_repo_d),
+            "--workdir",
+            str(rwork_d_clean),
+            "--round",
+            "11",
+            "--auth-record",
+            str(auth_d),
+            "--script-dir",
+            str(tmp_path / "scripts_d"),
+            "--pull-src",
+            "~/exec_out",
+            "--pull-dst",
+            str(out_dst_d),
+            "--pull-claim-src",
+            "~/.r11_sealed_one_shot_claims",
+            "--pull-claim-dst",
+            str(claim_dst_d),
+            "--termination-receipt-out",
+            str(receipt_d),
+            "--command",
+            "mkdir -p ~/exec_out ~/.r11_sealed_one_shot_claims && "
+            "echo exec_partial > ~/exec_out/p.json && "
+            "echo exec_claim > ~/.r11_sealed_one_shot_claims/adv_r11_sealed.claim.json && "
+            'exec bash -c "exit 23"',
+        ],
+        env=env_d,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pd.returncode == 23, f"Expected preserved exec exit 23 with custody recovery, got {pd.returncode}:\n{pd.stdout}\n{pd.stderr}"
+    assert (out_dst_d / "p.json").read_text(encoding="utf-8").strip() == "exec_partial"
+    assert (claim_dst_d / "adv_r11_sealed.claim.json").read_text(encoding="utf-8").strip() == "exec_claim"
+    assert receipt_d.is_file() and json.loads(receipt_d.read_text(encoding="utf-8"))["status"] == "TERMINATED"
+
+
+# ---------------------------------------------------------------------------
+# 9. External Astra M1 Cycle-3 Targeted Regression Suite (P0-02/03/04/06)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("profile,n_draws", [("dev", 4), ("r11_strict", 8)])
+def test_astra11_c3_p0_02_every_mandatory_zero_support_fails_numerical_ratchet(
+    tmp_path: Path, profile: str, n_draws: int
+) -> None:
+    """ASTRA11-M1-P0-02 (Cycle 3): Zero common support on ANY mandatory V35 or R10 comparison
+    (MNAR, F1 binary, clean controls, or R10 S2-only powered CATE) MUST fail numerical dominance
+    and the combined numerical ratchet under BOTH dev and r11_strict profiles!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=n_draws, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+
+    # Sanity: unmodified full 34-law suite passes numerical ratchet!
+    sc_ok = adj.score_records(
+        cand, base, r10_base_all=r10_base, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_ok["ratchet_assessment"]["mandatory_common_support_complete"] is True
+    assert sc_ok["ratchet_assessment"]["numerical_ratchet_passed"] is True
+
+    # Case 1: V35 legitimately abstains on ALL MNAR draws
+    base_mnar = dict(base)
+    mnar_lw = next(lw for lw in laws if lw.family_id == "f2_whole_mod_mnar")
+    for d in mnar_lw.draws:
+        base_mnar[f"{mnar_lw.law_id}__d{d}__factual"] = _make_ident_s1_abstain_rec(mnar_lw, d, variant="v35_base")
+    sc_mnar = adj.score_records(
+        cand, base_mnar, r10_base_all=r10_base, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_mnar["ratchet_assessment"]["mandatory_common_support_complete"] is False
+    assert "v35_f2_mnar_ate" in sc_mnar["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_mnar["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+    assert sc_mnar["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # Case 2: V35 legitimately abstains on ALL F1 skewed binary draws
+    base_f1b = dict(base)
+    f1b_lw = next(lw for lw in laws if lw.family_id == "f1_skewed_bin")
+    for d in f1b_lw.draws:
+        base_f1b[f"{f1b_lw.law_id}__d{d}__factual"] = _make_ident_s1_abstain_rec(f1b_lw, d, variant="v35_base")
+    sc_f1b = adj.score_records(
+        cand, base_f1b, r10_base_all=r10_base, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_f1b["ratchet_assessment"]["mandatory_common_support_complete"] is False
+    assert "v35_f1_bin_brier" in sc_f1b["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_f1b["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # Case 3: V35 legitimately abstains on ALL clean-control draws
+    base_clean = dict(base)
+    for lw in laws:
+        if lw.ate_feasible and lw.evaluation_group in ("wide_tabular", "negative_control"):
+            for d in lw.draws:
+                base_clean[f"{lw.law_id}__d{d}__factual"] = _make_ident_s1_abstain_rec(lw, d, variant="v35_base")
+    sc_clean = adj.score_records(
+        cand, base_clean, r10_base_all=r10_base, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_clean["ratchet_assessment"]["mandatory_common_support_complete"] is False
+    assert "v35_clean_controls_ate" in sc_clean["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_clean["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # Case 4: R10 validly stays flat S2 on ALL powered CATE draws (zero common S3 draws!)
+    r10_s2 = dict(r10_base)
+    for lw in laws:
+        if lw.ate_feasible and lw.cate_feasible:
+            for d in lw.draws:
+                k = f"{lw.law_id}__d{d}__factual"
+                rec = json.loads(json.dumps(r10_s2[k]))
+                rec["validation"]["state"] = "S2"
+                rec["decision"]["cate_abstained"] = True
+                rec["metrics"]["cate_slope"] = None
+                rec["arrays"]["cate_pred"] = [float(rec["metrics"]["ate_pred"])] * len(rec["arrays"]["cate_pred"])
+                r10_s2[k] = rec
+    sc_s2 = adj.score_records(
+        cand, base, r10_base_all=r10_s2, laws=laws, threshold_profile=profile,
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_s2["ratchet_assessment"]["mandatory_common_support_complete"] is False
+    assert "r10_powered_cate_cond_slope" in sc_s2["ratchet_assessment"]["unavailable_mandatory_comparisons"]
+    assert sc_s2["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+
+def test_astra11_c3_p0_03_markdown_separates_full_release_from_paired_denominators() -> None:
+    """ASTRA11-M1-P0-03 (Cycle 3): Markdown Gate Overview, Paired Uncertainty tables, AND Per-Law
+    tables MUST separate full-release diagnostics from baseline-specific common-support paired means
+    and expose complete `(n_cand_released, n_ref_released, n_common)` release counts!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    target_lw = next(lw for lw in laws if lw.family_id == "f1_hetero_heavy_cont")
+    cand_mod = dict(cand)
+    r10_mod = dict(r10_base)
+
+    # Partial R10 abstention on draws 2,3 while candidate degrades heavily on draws 2,3!
+    for d in (2, 3):
+        k = f"{target_lw.law_id}__d{d}__factual"
+        r10_mod[k] = _make_ident_s1_abstain_rec(target_lw, d, variant="round10_unified")
+        cand_mod[k] = _make_released_rec(
+            target_lw, d, variant="round11_unified", ate_err_scaled=0.386, arm_noise_scaled=0.55, ci_covers=(d == 2)
+        )
+
+    sc = adj.score_records(
+        cand_mod, base, r10_base_all=r10_mod, laws=laws, threshold_profile="dev",
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    c3_r10 = sc["gates"]["gate3"]["continuous"]["rmse_scaled_vs_r10"]
+    assert c3_r10["n_cand_released"] > c3_r10["n_ref_released"] == c3_r10["n_common"]
+
+    row = next(r for r in sc["per_law"] if r["law_id"] == target_lw.law_id)
+    assert row["n_cand_released"] == 4
+    assert row["n_r10_released"] == 2
+    assert row["ate_mae_n_paired_r10"] == 2
+    assert row["ate_mae_scaled"] > row["ate_mae_cand_common_r10"] + 0.10
+
+    md = adj.render_scorecard_markdown(sc)
+    assert "Full-Release Candidate Diagnostics" in md
+    assert "Strict Paired Common-Support vs `v35_base`" in md
+    assert "Strict Paired Common-Support vs `round10_unified`" in md
+    assert "Draws (C/V35/Com)" in md and "Draws (C/R10/Com)" in md
+    assert f"4/2/2" in md
+    # Gate 3 overview must show paired common-support candidate & R10 means right beside rel_error_change!
+    assert f"{c3_r10['cand_common']:.4f} vs {c3_r10['base_common']:.4f}" in md
+    # Per-law R10 paired row must show paired candidate & R10 ATE means (NOT full-release mean beside R10 delta!)
+    assert f"{row['ate_mae_cand_common_r10']:.4f} vs {row['ate_mae_r10']:.4f}" in md
+
+
+def test_astra11_c3_p0_04_mixed_type_draw_collision_and_coherent_law_omission(tmp_path: Path) -> None:
+    """ASTRA11-M1-P0-04 (Cycle 3):
+    1. Mixed-type draw indices (0 vs '0', booleans) MUST raise ValueError before canonical key mapping!
+    2. Coherent removal of an entire mandatory law (f3_numeric_single_unit) + all its candidate,
+       baseline, and control records MUST fail canonical_roster_complete, all 5 strict gates,
+       safety_floors_passed, blind_dominance_passed, and numerical_ratchet_passed!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+
+    # 1. Mixed-type draw index collision (0 vs "0")
+    bad_lw = _SynthR11Law(
+        laws[0].law_id, laws[0].family_id, laws[0].stress_family, laws[0].evaluation_group,
+        laws[0].outcome_type, draws=(0, "0", 1, 2),  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="non-strict-int"):
+        adj.score_records(
+            cand, base, r10_base_all=r10_base, laws=(bad_lw,) + laws[1:], threshold_profile="dev",
+            manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+
+    # 2. Coherent omission of f3_numeric_single_unit + all its records & controls
+    omitted_id = next(lw.law_id for lw in laws if lw.numeric_unit_regime == "single_unit")
+    reduced_laws = tuple(lw for lw in laws if lw.law_id != omitted_id)
+    cand_red = {k: v for k, v in cand.items() if not k.startswith(f"{omitted_id}__")}
+    base_red = {k: v for k, v in base.items() if not k.startswith(f"{omitted_id}__")}
+    r10_red = {k: v for k, v in r10_base.items() if not k.startswith(f"{omitted_id}__")}
+    sc_red = adj.score_records(
+        cand_red, base_red, r10_base_all=r10_red, laws=reduced_laws, threshold_profile="dev",
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_red["canonical_roster_complete"] is False
+    assert sc_red["all_gates_1_to_5_passed"] is False
+    assert sc_red["promotion_eligible"] is False
+    assert sc_red["ratchet_assessment"]["safety_floors_passed"] is False
+    assert sc_red["ratchet_assessment"]["blind_dominance_passed"] is False
+    assert sc_red["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+
+def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(tmp_path: Path) -> None:
+    """ASTRA11-M1-P0-06 (Cycle 3): protocol_r11.md §5 requires strict improvement on binary ECE and
+    continuous bias vs R10 in blind_dominance_passed — regressions within Gate 3's +0.005 tolerance
+    AND non-zero exact ties MUST fail numerical dominance!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+
+    # 1. Binary ECE regression within Gate 3's +0.005 tolerance AND exact non-zero tie ->
+    # Gate 3 keeps its pre-registered §4 tolerance while §5 strict dominance MUST fail closed!
+    for r10_bin_bias in (0.012, 0.015):
+        cand_b = dict(cand)
+        r10_b = dict(r10_base)
+        for lw in laws:
+            if lw.ate_feasible and lw.outcome_type == "binary":
+                for d in lw.draws:
+                    k = f"{lw.law_id}__d{d}__factual"
+                    cand_b[k] = _make_released_rec(
+                        lw,
+                        d,
+                        variant="round11_unified",
+                        ate_err_scaled=0.012 if lw.stress_family == "F4" else 0.018,
+                        arm_noise_scaled=0.010,
+                        arm_bias_scaled=0.015,
+                        cate_noise_scaled=0.035,
+                        q14_scale_err=0.01,
+                    )
+                    r10_b[k] = _make_released_rec(
+                        lw,
+                        d,
+                        variant="round10_unified",
+                        ate_err_scaled=0.012 if lw.stress_family == "F4" else 0.018,
+                        arm_noise_scaled=0.010,
+                        arm_bias_scaled=r10_bin_bias,
+                        cate_noise_scaled=0.035,
+                        q14_scale_err=0.01,
+                    )
+        sc_b = adj.score_records(
+            cand_b, base, r10_base_all=r10_b, laws=laws, threshold_profile="dev",
+            gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+        ece_pair = sc_b["gates"]["gate3"]["binary"]["ece_vs_r10"]
+        assert ece_pair["cand_common"] >= ece_pair["base_common"] - 1e-12
+        assert ece_pair["cand_common"] <= ece_pair["base_common"] + 0.005
+        # Gate 3 keeps its pre-registered +0.005 rule, while §5 dominance MUST fail closed!
+        assert sc_b["gates"]["gate3"]["checks"]["r10_bin_ece_improved"] is True
+        assert sc_b["ratchet_assessment"]["dominance_vs_r10"]["bin_ece_improved_vs_r10"] is False
+        assert sc_b["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+        assert sc_b["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+    # 2. Continuous scaled bias exact non-zero tie (0.018 vs 0.018) -> §5 dominance MUST fail closed!
+    cand_c = dict(cand)
+    r10_c = dict(r10_base)
+    for lw in laws:
+        if lw.ate_feasible and lw.outcome_type == "continuous":
+            for d in lw.draws:
+                k = f"{lw.law_id}__d{d}__factual"
+                cand_c[k] = _make_released_rec(
+                    lw,
+                    d,
+                    variant="round11_unified",
+                    ate_err_scaled=0.012 if lw.stress_family == "F4" else 0.022,
+                    arm_noise_scaled=0.035,
+                    arm_bias_scaled=0.018,
+                    cate_noise_scaled=0.035,
+                    q14_scale_err=0.02,
+                )
+                r10_c[k] = _make_released_rec(
+                    lw,
+                    d,
+                    variant="round10_unified",
+                    ate_err_scaled=0.012 if lw.stress_family == "F4" else 0.022,
+                    arm_noise_scaled=0.075,
+                    arm_bias_scaled=0.018,
+                    cate_noise_scaled=0.095,
+                    q14_scale_err=0.05,
+                )
+    sc_c = adj.score_records(
+        cand_c, base, r10_base_all=r10_c, laws=laws, threshold_profile="dev",
+        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    bias_pair = sc_c["gates"]["gate3"]["continuous"]["bias_scaled_vs_r10"]
+    assert bias_pair["cand_common"] > 0.01 and bias_pair["cand_common"] == pytest.approx(bias_pair["base_common"], abs=1e-9)
+    assert sc_c["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
+    assert sc_c["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+    assert sc_c["ratchet_assessment"]["numerical_ratchet_passed"] is False

@@ -1091,6 +1091,11 @@ def _validate_unanimous_verdicts(
     repo: Path | None = None,
     verify_report_paths: bool = False,
     require_astra_cycles_cap: bool = False,
+    round_num: int | None = None,
+    expected_head: str | None = None,
+    expected_frozen_commit: str | None = None,
+    expected_oci_tree: str | None = None,
+    require_canonical_report_evidence: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     if not isinstance(verdicts, dict):
@@ -1100,6 +1105,20 @@ def _validate_unanimous_verdicts(
     if extra_roles:
         errs.append(f"Unexpected {field_label} role(s): {extra_roles}")
     seen_shas: dict[str, str] = {}
+    canonical_report_patterns: dict[str, re.Pattern[str]] = {}
+    if require_canonical_report_evidence and round_num is not None:
+        rn = int(round_num)
+        canonical_report_patterns = {
+            "honesty": re.compile(rf"\Adocs/swarm/round{rn}/honesty_r{rn}\.md\Z", re.ASCII),
+            "auditor": re.compile(
+                rf"\Adocs/swarm/round{rn}/internal_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+            "astra_bridge": re.compile(
+                rf"\Adocs/swarm/round{rn}/astra_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+        }
     for role, ok_statuses in (
         ("honesty", ("APPROVED",)),
         ("auditor", ("APPROVED",)),
@@ -1135,8 +1154,12 @@ def _validate_unanimous_verdicts(
                 )
             else:
                 seen_shas[rsha] = role
-            if v.get("report_path") is not None:
-                rp_raw = v.get("report_path")
+            rp_raw = v.get("report_path")
+            if require_canonical_report_evidence and rp_raw is None:
+                errs.append(
+                    f"{field_label}.{role}.report_path is mandatory for canonical M4 approval evidence"
+                )
+            elif rp_raw is not None:
                 if not isinstance(rp_raw, str) or not rp_raw.strip():
                     errs.append(f"{field_label}.{role}.report_path is invalid: {rp_raw!r}")
                 else:
@@ -1144,6 +1167,14 @@ def _validate_unanimous_verdicts(
                     if rp_rel.is_absolute() or ".." in rp_rel.parts:
                         errs.append(
                             f"{field_label}.{role}.report_path={rp_raw!r} must be a relative in-repo path"
+                        )
+                    elif (
+                        role in canonical_report_patterns
+                        and not canonical_report_patterns[role].match(rp_rel.as_posix())
+                    ):
+                        errs.append(
+                            f"{field_label}.{role}.report_path={rp_raw!r} does not match canonical "
+                            f"round {round_num} {role} approval report path"
                         )
                     elif verify_report_paths and repo is not None:
                         repo_res = repo.resolve()
@@ -1162,6 +1193,66 @@ def _validate_unanimous_verdicts(
                                 errs.append(
                                     f"{field_label}.{role}.report_path={rp_raw!r} missing or SHA-256 mismatch vs report_sha256"
                                 )
+                            elif require_canonical_report_evidence and round_num is not None:
+                                rtext = rp_full.read_text(encoding="utf-8", errors="replace")
+                                rn = int(round_num)
+                                head_short = str(expected_head or "")[:8]
+                                frozen_short = str(expected_frozen_commit or "")[:8]
+                                oci_short = str(expected_oci_tree or "")[:8]
+                                if head_short or frozen_short:
+                                    if not (
+                                        (head_short and head_short in rtext)
+                                        or (frozen_short and frozen_short in rtext)
+                                    ):
+                                        errs.append(
+                                            f"{field_label}.{role}.report_path={rp_raw!r} does not reference "
+                                            f"authorized execution_head/frozen_estimator_commit"
+                                        )
+                                if oci_short and oci_short not in rtext:
+                                    errs.append(
+                                        f"{field_label}.{role}.report_path={rp_raw!r} does not reference "
+                                        f"authorized oci_tree_sha1 ({oci_short})"
+                                    )
+                                if role == "honesty":
+                                    if f"[APPROVED: R{rn}_SEALED_UNSEAL]" not in rtext:
+                                        errs.append(
+                                            f"{field_label}.honesty report {rp_raw!r} missing required "
+                                            f"'[APPROVED: R{rn}_SEALED_UNSEAL]' marker"
+                                        )
+                                elif role == "auditor":
+                                    has_aud_ok = (
+                                        f"[APPROVED: R{rn}_M3_INTERNAL_AUDIT]" in rtext
+                                        or "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]" in rtext
+                                    )
+                                    has_aud_block = bool(
+                                        re.search(
+                                            r"(?im)^(?:#+\s*BLOCK\b|.*FINAL VERDICT\s*[-—:]\s*BLOCK\b|.*\[(?:HOLD|REJECT))",
+                                            rtext,
+                                        )
+                                    )
+                                    if not has_aud_ok or has_aud_block:
+                                        errs.append(
+                                            f"{field_label}.auditor report {rp_raw!r} lacks unambiguous "
+                                            f"M3 pre-freeze APPROVED marker or contains BLOCK/HOLD"
+                                        )
+                                elif role == "astra_bridge":
+                                    has_pass = bool(
+                                        re.search(
+                                            r"(?im)^(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)",
+                                            rtext,
+                                        )
+                                    )
+                                    has_block = bool(
+                                        re.search(
+                                            r"(?im)^(?:#+\s*BLOCK\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*BLOCK\b)",
+                                            rtext,
+                                        )
+                                    )
+                                    if not has_pass or has_block:
+                                        errs.append(
+                                            f"{field_label}.astra_bridge report {rp_raw!r} lacks explicit "
+                                            f"PASS/APPROVED verdict or contains BLOCK"
+                                        )
     return errs
 
 
@@ -1823,6 +1914,11 @@ def check_authorization_record(
             repo=repo,
             verify_report_paths=True,
             require_astra_cycles_cap=True,
+            round_num=int(round_num),
+            expected_head=str(rec.get("execution_head") or ""),
+            expected_frozen_commit=str(rec.get("frozen_estimator_commit") or ""),
+            expected_oci_tree=str(rec.get("oci_tree_sha1") or ""),
+            require_canonical_report_evidence=True,
         )
     )
 
