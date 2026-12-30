@@ -333,6 +333,17 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "evaluation_group",
         "cate_is_null_or_underpowered",
         "cate_structure",
+        "cate_regime",
+        "ate_feasible",
+        "cate_feasible",
+        "identifiable",
+        "identification_status",
+        "operational_release_recommended",
+        "overlap_severity",
+        "structurally_identified",
+        "run_r9_strict_invariance_probes",
+        "run_r10_strict_invariance_probes",
+        "run_r11_strict_invariance_probes",
         "numeric_control_family",
         "numeric_unit_regime",
         "manski_ate_bounds",
@@ -359,6 +370,18 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "compute_r11_dev_manifest",
         "compute_r11_sealed_manifest",
         "compute_r11_sealed_eval_manifest",
+        "ate_feasible",
+        "cate_feasible",
+        "cate_regime",
+        "identifiable",
+        "identification_status",
+        "operational_release_recommended",
+        "overlap_severity",
+        "split",
+        "structurally_identified",
+        "run_r9_strict_invariance_probes",
+        "run_r10_strict_invariance_probes",
+        "run_r11_strict_invariance_probes",
         "prop_q",
         "_reference",
         "_round_np",
@@ -684,6 +707,15 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "numeric_control_family",
     "numeric_unit_regime",
     "cate_structure",
+    "cate_regime",
+    "identifiable",
+    "identification_status",
+    "operational_release_recommended",
+    "overlap_severity",
+    "structurally_identified",
+    "run_r9_strict_invariance_probes",
+    "run_r10_strict_invariance_probes",
+    "run_r11_strict_invariance_probes",
     "sharp_stratified_ate_bound",
     "unstratified_manski_ate_bound",
     "schedule_sharp_stratified_ate_bound",
@@ -3055,6 +3087,48 @@ def _allowed_safe_dynamic_getattr_nodes(
     return allowed_ids
 
 
+def _allowed_production_schema_feasibility_nodes(
+    tree: ast.AST,
+    fpath: Path,
+    oracle_aliases: frozenset[str],
+    meta_aliases: frozenset[str],
+) -> tuple[set[int], set[int], set[int]]:
+    """Return tightly scoped allowed AST node IDs `(name_ids, attr_ids, str_ids)` ONLY for verified
+    production schema/feasibility/split helpers inside `oci/swarm_pipeline/` so that all 37 emitted
+    `OracleTruth.metadata` keys & probe aliases fail closed on direct string & identifier probes
+    everywhere else (ASTRA11-M1-P1-02)."""
+    parts = fpath.resolve().parts
+    if len(parts) < 3 or parts[-3:-1] != ("oci", "swarm_pipeline"):
+        return set(), set(), set()
+    fname = parts[-1]
+    allowed_names: set[int] = set()
+    allowed_attrs: set[int] = set()
+    allowed_strs: set[int] = set()
+    if fname in ("feasibility.py", "schema.py", "unified_v3.py"):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "cate_feasible":
+                allowed_names.add(id(node))
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr == "cate_feasible"
+                and not _is_oracle_hint_expr(node.value, oracle_aliases)
+                and not _is_metadata_or_reflection_expr(node.value, meta_aliases, oracle_aliases)
+            ):
+                allowed_attrs.add(id(node))
+            elif (
+                fname in ("feasibility.py", "schema.py")
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in ("ate_feasible", "cate_feasible")
+            ):
+                allowed_strs.add(id(node))
+    if fname in ("featurizer_v2.py", "joint_support.py"):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "split":
+                allowed_names.add(id(node))
+    return allowed_names, allowed_attrs, allowed_strs
+
+
 def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
     """AST static scanner checking estimator code for oracle leakage, aliases, reflection, or sealed paths (P0-C08/P0-D02)."""
     py_files: list[Path] = []
@@ -3091,6 +3165,9 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
         allowed_fields_attr_ids = _allowed_safe_fields_nodes(tree, fpath)
         allowed_dynamic_getattr_ids = _allowed_safe_dynamic_getattr_nodes(
             tree, fpath, oracle_aliases, mod_aliases, allowed_lazy_getattr_ids, all_bound_names
+        )
+        allowed_prod_name_ids, allowed_prod_attr_ids, allowed_prod_str_ids = (
+            _allowed_production_schema_feasibility_nodes(tree, fpath, oracle_aliases, meta_aliases)
         )
         direct_call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
 
@@ -3250,7 +3327,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                             "symbol": node.id,
                         }
                     )
-                elif _forbidden_name(node.id):
+                elif (_forbidden_name(node.id) or node.id == "split") and id(node) not in allowed_prod_name_ids:
                     violations.append(
                         {
                             "file": str(fpath),
@@ -3295,9 +3372,10 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                     )
                 is_local_fold_mu = id(node) in allowed_fold_attr_ids
                 if (
-                    _forbidden_name(node.attr)
+                    (_forbidden_name(node.attr) and id(node) not in allowed_prod_attr_ids)
                     or (node.attr in _ORACLE_ATTRS_ANY_RECEIVER and not is_local_fold_mu)
                     or (node.attr in _ORACLE_ONLY_ATTRS_ON_HINT and _is_oracle_hint_expr(node.value, oracle_aliases))
+                    or (node.attr == "split" and _is_oracle_hint_expr(node.value, oracle_aliases))
                     or (isinstance(node.value, ast.Name) and node.value.id in mod_aliases)
                 ):
                     violations.append(
@@ -3504,7 +3582,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                         )
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 hit = _is_forbidden_dynamic_str(node.value)
-                if hit is not None:
+                if hit is not None and id(node) not in allowed_prod_str_ids:
                     violations.append(
                         {
                             "file": str(fpath),

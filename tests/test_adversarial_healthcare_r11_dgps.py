@@ -1021,7 +1021,7 @@ def test_mixed_si_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_batte
                 assert len(num_part) == 4 and len(num_part.replace(".", "")) == 3
 
     # 2. Exact 6-Lock Klein-4 symmetries, global C^infinity one-sided C^1/C^2 checks, & neutral U_e == U_r
-    _, _, c_star_w, _ = dg._STEEP_WAVE_CFG[law.split]
+    _, _, c_star_w, _, _ = dg._STEEP_WAVE_CFG[law.split]
     for j, ((lo_b, hi_b, _), (_, f0, _, f1)) in enumerate(zip(bounds, uspecs)):
         lj10 = math.log10(hi_b / lo_b)
         assert lj10 < 0.495
@@ -1129,14 +1129,27 @@ def test_mixed_si_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_batte
                     uflags[p_i, 2 * r_i + v_off] = 0 if found[1] == u0 else 1
         return vals, uflags
 
-    # Verify 100.00% neural_numeric compositional unit parsing on every template x unit pair
+    # Verify 100.00% neural_numeric compositional unit parsing & EXACT absolute canonical value parity (<= 1e-12 rel err)
+    # across ALL enumerated display values x both decimal shifts x both units x all 3 roles (ASTRA11-M1-P1-01)!
     for site_k in ("ctx", "q"):
-        for r_i, (rk, (u0, _, u1, _)) in enumerate(zip(role_keys, uspecs)):
+        for r_i, (rk, (u0, f0, u1, f1)) in enumerate(zip(role_keys, uspecs)):
             for tm in tbank_full[site_k][rk]:
-                _, v0, f0, _ = nn._extract_masked_clause_mentions_full(tm.format(val=f"25.0 {u0}"), extended_units=True, compositional_units=True)
-                _, v1, f1, _ = nn._extract_masked_clause_mentions_full(tm.format(val=f"2.50 {u1}"), extended_units=True, compositional_units=True)
-                assert len(v0) == 1 and len(v1) == 1 and f0[0] == f1[0] != "unknown"
+                _, v0, fam0, _ = nn._extract_masked_clause_mentions_full(tm.format(val=f"15.0 {u0}"), extended_units=True, compositional_units=True)
+                _, v1, fam1, _ = nn._extract_masked_clause_mentions_full(tm.format(val=f"1.50 {u1}"), extended_units=True, compositional_units=True)
+                assert len(v0) == 1 and len(v1) == 1 and fam0[0] == fam1[0] != "unknown"
+                assert abs(v0[0] - 15.0 * f0) <= 1e-12 * max(abs(15.0 * f0), 1e-30)
+                assert abs(v1[0] - 1.50 * f1) <= 1e-12 * max(abs(1.50 * f1), 1e-30)
                 assert abs((v1[0] / v0[0]) - 100.0) / 100.0 <= 1e-12
+    for r_i, ((lo_b, hi_b, dec), (u0, f0, u1, f1)) in enumerate(zip(bounds, uspecs)):
+        sc_p = 10**dec
+        k_lo, k_hi = int(round(lo_b * sc_p)), int(round(hi_b * sc_p))
+        for k_v in range(k_lo, k_hi + 1):
+            for d_raw in (k_v / float(sc_p), k_v / float(sc_p // 10)):
+                for u_bit in (0, 1):
+                    s_disp, c_gen = dg._format_si_value(law.split, 2 * r_i, d_raw, u_bit)
+                    _, vp, fp, _ = nn._extract_masked_clause_mentions_full(f"Reading logged: {s_disp}.", extended_units=True, compositional_units=True)
+                    assert len(vp) == 1 and fp[0] != "unknown"
+                    assert abs(vp[0] - c_gen) <= 1e-12 * max(abs(c_gen), 1e-30)
 
     st0, tr0 = law.sample_draw(0)
     assert tr0.metadata["numeric_control_family"] == law.family_id
@@ -1214,6 +1227,36 @@ def test_mixed_si_numeric_notes_ulp_c1_cliff_parsing_controls_and_58family_batte
         ub_sp = make_pipeline(SplineTransformer(n_knots=16, degree=3, knots="quantile"), Ridge(alpha=1.0))
         assert r2_score(yq, ub_sp.fit(ub_c, yc).predict(ub_q)) <= 0.05
 
+    # 6. ASTRA11-M1-P0-01 Joint Nonlinear Surface Probe (leading_digit, decimal_pos, str_len, n_int, unit_category)
+    #    across ALL 3 roles x ALL 5 targets (e*, mu0*, mu1*, mu_mean*, tau*) on BOTH N=250k pop & rendered draws!
+    def _joint_surf_mixed(v_arr: np.ndarray, u_arr: np.ndarray) -> np.ndarray:
+        m_a = np.where(v_arr >= 10.0, v_arr / 10.0, v_arr)
+        ld_a = np.floor(m_a)
+        dp_a = np.where(v_arr >= 10.0, 2.0, 1.0)
+        sl_a = np.full_like(v_arr, 4.0)
+        return np.column_stack([ld_a, dp_a, sl_a, dp_a, u_arr.astype(float)])
+
+    X_js_pop = _joint_surf_mixed(raw_pop, uf_pop)
+    tr_js, te_js = slice(0, 125_000), slice(125_000, 250_000)
+    mu_mean_pop = 0.5 * (a0_pop.mu + a1_pop.mu)
+    for tnm, y_pop in (
+        ("prop", e_pop), ("mu0", a0_pop.mu), ("mu1", a1_pop.mu), ("mu_mean", mu_mean_pop), ("cate", a1_pop.mu - a0_pop.mu)
+    ):
+        gb_js = HistGradientBoostingRegressor(max_depth=6, max_iter=150, random_state=0).fit(X_js_pop[tr_js], y_pop[tr_js])
+        r2_js = r2_score(y_pop[te_js], gb_js.predict(X_js_pop[te_js]))
+        assert r2_js <= 0.01, f"ASTRA11-M1-P0-01 N=250k joint surface leak {law.law_id} {tnm}: R2={r2_js:.4f} > 0.01"
+
+    X_js_c, X_js_q = _joint_surf_mixed(v_c, u_c), _joint_surf_mixed(v_q, u_q)
+    for tnm, yc_js, yq_js in (
+        ("prop", tr0.metadata["true_prop_ctx"], tr0.prop_q),
+        ("mu0", tr0.metadata["true_y0_ctx"], tr0.mu0_q),
+        ("mu1", tr0.metadata["true_y1_ctx"], tr0.mu1_q),
+        ("mu_mean", 0.5 * (tr0.metadata["true_y0_ctx"] + tr0.metadata["true_y1_ctx"]), 0.5 * (tr0.mu0_q + tr0.mu1_q)),
+        ("cate", tr0.metadata["true_ite_ctx"], tr0.cate_q),
+    ):
+        r2_js_q = r2_score(yq_js, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(X_js_c, yc_js).predict(X_js_q))
+        assert r2_js_q <= 0.05, f"ASTRA11-M1-P0-01 rendered draw joint surface leak {law.law_id} {tnm}: R2={r2_js_q:.4f} > 0.05"
+
 
 @pytest.mark.parametrize("fid", ("f3_numeric_notes_bin", "f3_numeric_notes_cont", "f3_numeric_notes_rmst"))
 def test_mixed_si_numeric_notes_pooled_12draw_58family_battery(fid):
@@ -1266,7 +1309,8 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
 
     # 2. Exact discrete-grid reflections (tau_{dec,r}, tau_{dec,e}, tau_{dig}, tau_{visit}) + global C^infinity C^1/C^2!
     _, a0_neu, _ = dg._eval_numeric_law(law, np.ones((1, 6), dtype=np.float64))
-    for j, ((lo_b, hi_b, _), (c1, c2)) in enumerate(zip(bounds, scfg["roots"])):
+    c_star_su = float(scfg["c_star"])
+    for j, (lo_b, hi_b, _) in enumerate(bounds):
         lj10 = math.log10(hi_b / lo_b)
         assert lj10 < 0.495
         m_e, m_r = np.linspace(lo_b, hi_b, 16), np.linspace(hi_b, lo_b, 16)
@@ -1288,7 +1332,7 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
 
         h_fd = 1e-5
         for z_ctr in (-1.0, 0.0, 1.0):
-            for u_pt in (0.0, c1 * lj10, -c1 * lj10, c2 * lj10, -c2 * lj10, lj10, -lj10, 0.50, -0.50):
+            for u_pt in (0.0, c_star_su * lj10, -c_star_su * lj10, lj10, -lj10, 0.50, -0.50):
                 z0 = z_ctr + u_pt
                 zs = np.array([z0 + k * h_fd for k in (-4, -3, -2, -1, 0, 1, 2, 3, 4)], dtype=np.float64)
                 arr = np.ones((9, 6), dtype=np.float64)
@@ -1305,7 +1349,7 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
                 if abs(u_pt) == 0.50:
                     assert float(np.max(np.abs(d1_l) / sc_f)) <= 1e-8 and float(np.max(np.abs(d1_r) / sc_f)) <= 1e-8
 
-    # 3. N=250,000 non-canonical scalar r^2 <= 0.001 across all 3 roles x 3 targets
+    # 3. N=250,000 non-canonical scalar r^2 <= 0.001 AND joint nonlinear surface probe <= 0.01 (ASTRA11-M1-P0-01)!
     rng_p = np.random.default_rng(20261177 + law.stream)
     v_p, u_p = dg._draw_numeric_values(law.split, 250_000, rng_p, single_unit=True)
     c_p = dg._canonicalize_numeric_batch(law.split, v_p, u_p, single_unit=True)
@@ -1315,6 +1359,7 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
         me, mr = np.where(de >= 10.0, de / 10.0, de), np.where(dr >= 10.0, dr / 10.0, dr)
         eq_dot = np.where((de >= 10.0) == (dr >= 10.0), 1.0, -1.0)
         lde, ldr = np.floor(me), np.floor(mr)
+        assert np.all(lde == 1.0) and np.all(ldr == 1.0)
         for nm, feat in (
             ("sign_diff", np.sign(dr - de)),
             ("eq_dot_ld", eq_dot * np.sign(ldr - lde)),
@@ -1327,18 +1372,50 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
             ("unord_max", np.maximum(de, dr)),
         ):
             for tnm, tgt in (("prop", e_p), ("mu0", a0_p.mu), ("cate", a1_p.mu - a0_p.mu)):
-                r2_v = float(np.corrcoef(feat, tgt)[0, 1] ** 2)
+                r2_v = 0.0 if np.std(feat) < 1e-12 else float(np.corrcoef(feat, tgt)[0, 1] ** 2)
                 assert r2_v <= 0.001, f"Single-unit N=250k {law.law_id} j={j} {nm} {tnm}: r^2={r2_v:.6f} > 0.001"
 
-    # 4. 100.00% neural_numeric parsing under BOTH R9 (compositional_units=False) AND R10 (compositional_units=True)!
+    def _joint_surf_su(v_arr: np.ndarray, st_arr: np.ndarray | None = None) -> np.ndarray:
+        m_a = np.where(v_arr >= 10.0, v_arr / 10.0, v_arr)
+        ld_a = np.floor(m_a)
+        dp_a = np.where(v_arr >= 10.0, 2.0, 1.0)
+        sl_a = np.full_like(v_arr, 4.0)
+        cols = [ld_a, dp_a, sl_a, dp_a]
+        if st_arr is not None:
+            cols.append(st_arr.astype(float))
+        return np.column_stack(cols)
+
+    st_pop_su = rng_p.integers(0, 6, size=(250_000, 3))
+    X_js_su_pop = _joint_surf_su(v_p, st_pop_su)
+    tr_su, te_su = slice(0, 125_000), slice(125_000, 250_000)
+    for tnm, y_pop in (
+        ("prop", e_p), ("mu0", a0_p.mu), ("mu1", a1_p.mu), ("mu_mean", 0.5 * (a0_p.mu + a1_p.mu)), ("cate", a1_p.mu - a0_p.mu)
+    ):
+        gb_js = HistGradientBoostingRegressor(max_depth=6, max_iter=150, random_state=0).fit(X_js_su_pop[tr_su], y_pop[tr_su])
+        r2_js = r2_score(y_pop[te_su], gb_js.predict(X_js_su_pop[te_su]))
+        assert r2_js <= 0.01, f"ASTRA11-M1-P0-01 N=250k single-unit joint surface leak {law.law_id} {tnm}: R2={r2_js:.4f} > 0.01"
+
+    # 4. 100.00% neural_numeric parsing & EXACT absolute canonical value parity (<= 1e-12 rel err)
+    #    under BOTH R9 (compositional_units=False) AND R10 (compositional_units=True) (ASTRA11-M1-P1-01)!
     for site_k in ("ctx", "q"):
-        for r_i, (rk, (u_s, _)) in enumerate(zip(role_keys, su_specs)):
+        for r_i, (rk, (u_s, f_s)) in enumerate(zip(role_keys, su_specs)):
             assert len(tbank_full[site_k][rk]) == 6
             for tm in tbank_full[site_k][rk]:
-                s_ex = tm.format(val=f"2.50 {u_s}")
+                s_ex = tm.format(val=f"1.50 {u_s}")
                 for comp_u in (False, True):
                     _, vals_m, fams_m, _ = nn._extract_masked_clause_mentions_full(s_ex, extended_units=True, compositional_units=comp_u)
                     assert len(vals_m) == 1 and fams_m[0] != "unknown"
+                    assert abs(vals_m[0] - 1.50 * f_s) <= 1e-12 * max(abs(1.50 * f_s), 1e-30)
+    for r_i, ((lo_b, hi_b, dec), (u_s, _)) in enumerate(zip(bounds, su_specs)):
+        sc_p = 10**dec
+        k_lo, k_hi = int(round(lo_b * sc_p)), int(round(hi_b * sc_p))
+        for k_v in range(k_lo, k_hi + 1):
+            for d_raw in (k_v / float(sc_p), k_v / float(sc_p // 10)):
+                s_disp, c_gen = dg._format_si_value(law.split, 2 * r_i, d_raw, 0, single_unit=True)
+                for comp_u in (False, True):
+                    _, vp, fp, _ = nn._extract_masked_clause_mentions_full(f"Reading logged: {s_disp}.", extended_units=True, compositional_units=comp_u)
+                    assert len(vp) == 1 and fp[0] != "unknown"
+                    assert abs(vp[0] - c_gen) <= 1e-12 * max(abs(c_gen), 1e-30)
 
     # 5. Extract values & paraphrase-style indices: verify pco == 0, all 6 styles covered, paraphrase-label independence,
     #    R2_SI >= 0.80, apply_r11_numeric_control >= +25% degradation, & all non-canonical GBDT controls <= 0.05!
@@ -1425,6 +1502,26 @@ def test_single_unit_numeric_notes_hg11_m1_1_battery(law):
         assert r2_score(yq, Ridge(alpha=1.0).fit(Xbc, yc).predict(Xbq)) <= 0.05
         for Xtr_l, Xte_l in ((mc_c, mc_q), (bc_c, bc_q), (unord_c, unord_q), (sv_c, sv_q), (ps_c, ps_q)):
             assert r2_score(yq, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(Xtr_l, yc).predict(Xte_l)) <= 0.05
+
+    # ASTRA11-M1-P0-01: Rendered draw joint surface probe across ALL draws & ALL 5 targets (mean R^2 <= 0.05)!
+    draw_r2s: dict[str, list[float]] = {k: [] for k in ("prop", "mu0", "mu1", "mu_mean", "cate")}
+    for d_su in law.draws:
+        std_d, trd_d = law.sample_draw(d_su)
+        assert std_d.histories_ctx is not None and std_d.histories_q is not None
+        vc_d, sc_d = _extract_su(std_d.histories_ctx, False)
+        vq_d, sq_d = _extract_su(std_d.histories_q, True)
+        Xjc, Xjq = _joint_surf_su(vc_d, sc_d[:, [0, 2, 4]]), _joint_surf_su(vq_d, sq_d[:, [0, 2, 4]])
+        for tnm, yc_d, yq_d in (
+            ("prop", trd_d.metadata["true_prop_ctx"], trd_d.prop_q),
+            ("mu0", trd_d.metadata["true_y0_ctx"], trd_d.mu0_q),
+            ("mu1", trd_d.metadata["true_y1_ctx"], trd_d.mu1_q),
+            ("mu_mean", 0.5 * (trd_d.metadata["true_y0_ctx"] + trd_d.metadata["true_y1_ctx"]), 0.5 * (trd_d.mu0_q + trd_d.mu1_q)),
+            ("cate", trd_d.metadata["true_ite_ctx"], trd_d.cate_q),
+        ):
+            r2_d = r2_score(yq_d, HistGradientBoostingRegressor(max_depth=4, max_iter=120, random_state=0).fit(Xjc, yc_d).predict(Xjq))
+            draw_r2s[tnm].append(float(r2_d))
+    for tnm, vals_r2 in draw_r2s.items():
+        assert float(np.mean(vals_r2)) <= 0.05, f"ASTRA11-M1-P0-01 rendered draw mean joint R2 {law.law_id} {tnm}: {np.mean(vals_r2):.4f} > 0.05"
 
 
 @pytest.mark.parametrize(
@@ -1887,12 +1984,29 @@ def test_anti_cheating_blocks_all_r11_law_ids_symbols_metadata_and_preserves_pri
             assert nm in FORBIDDEN_IDENTIFIERS or nm.startswith(("R11_DEV_", "R11_SEALED_")), f"Unblocked identifier {nm}"
             assert nm in FORBIDDEN_EXACT_STRINGS or any(b in nm for b in FORBIDDEN_STRING_SUBSTRINGS), f"Unblocked string {nm}"
 
-    # Block ALL 68 R11 law IDs + case variants + imports + metadata keys!
+    # Block ALL 68 R11 law IDs + case variants + ALL 37 emitted OracleTruth.metadata keys + probe aliases (ASTRA11-M1-P1-02)!
+    emitted_meta_keys: set[str] = set()
     for law in ALL_LAWS:
+        _, tr_m = law.sample_draw(0)
+        emitted_meta_keys.update(tr_m.metadata.keys())
         for variant in (law.law_id, law.law_id.upper(), law.law_id.title()):
             f = tmp_path / "bad_law.py"
             f.write_text(f'def f(x):\n    return "{variant}"\n', encoding="utf-8")
             assert not audit_estimator_source([str(f)]).passed, f"Failed to block {variant}"
+
+    assert len(emitted_meta_keys) >= 35
+    for mk in sorted(emitted_meta_keys | {"run_r9_strict_invariance_probes", "run_r10_strict_invariance_probes", "run_r11_strict_invariance_probes"}):
+        f_str = tmp_path / "bad_meta_str.py"
+        f_str.write_text(f"def f():\n    return {mk!r}\n", encoding="utf-8")
+        assert not audit_estimator_source([str(f_str)]).passed, f"Failed direct string probe for {mk!r}"
+        f_id = tmp_path / "bad_meta_id.py"
+        f_id.write_text(f"def f(x):\n    return {mk}\n", encoding="utf-8")
+        assert not audit_estimator_source([str(f_id)]).passed, f"Failed direct identifier probe for {mk!r}"
+
+    # Spoofed filename outside oci/swarm_pipeline/ must still fail closed on scoped keys!
+    spoof_f = tmp_path / "feasibility.py"
+    spoof_f.write_text('def f():\n    return "ate_feasible"\n', encoding="utf-8")
+    assert not audit_estimator_source([str(spoof_f)]).passed
 
     bad_snippets = [
         "from benchmarks.swarm_bench_v1 import adversarial_healthcare_r11_dgps\n",

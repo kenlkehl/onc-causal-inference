@@ -184,30 +184,36 @@ _SMALL_MANUAL_CFG = {
     "sealed_eval": {"d": 17},
 }
 
-# Globally C^infinity Odd-Cubic 6-Lock Canonical-SI Fold-Change Wave parameters (gamma, scale, c_star, bump_alpha)
-_STEEP_WAVE_CFG: dict[str, tuple[float, float, float, float]] = {
-    "dev": (98.0, 1.50, 0.42, 0.10),
-    "sealed_eval": (98.0, 1.48, 0.42, 0.10),
+# Globally C^infinity Rational Odd-Quintic 6-Lock Canonical-SI Fold-Change Wave parameters:
+#   q(w) = w^3 * (w^2 - c_star^2) / (c_star^4 + beta * w^4)  (analytic everywhere; q'(0) = q''(0) = 0)
+#   psi_j(u) = tanh(gamma * q(u / L_j)) * exp(-alpha * (1 / (1 - 4*u^2) - 1)) on |u| < 0.50
+#   (analytic C^infinity zero extension on |u| >= 0.50; IEEE-754 underflow guard at 1 - 4*u^2 > 1e-4, strictly
+#   outside the mantissa ratio support |u| <= L_j <= 0.27 < 0.499975 where the analytic bump is < 1e-300).
+# Tuple: (gamma, scale, c_star, bump_alpha, beta)
+_STEEP_WAVE_CFG: dict[str, tuple[float, float, float, float, float]] = {
+    "dev": (280.0, 1.50, 0.3245, 0.10, 12.0),
+    "sealed_eval": (268.0, 1.48, 0.3250, 0.10, 12.0),
 }
 
-# Globally C^infinity 3-Branch Decade-Crossing Odd-Quintic Single-Unit Fold-Change Wave parameters:
-#   psi_j(u) = tanh(gamma * w * (w^2 - c1_j^2) * (w^2 - c2_j^2)) * exp(-alpha * (1 / (1 - 4*u^2) - 1)) on |u| < 0.50
-#   r_j(C_e, C_r) = scale * (+psi_j(z_j + 1) - psi_j(z_j) + psi_j(z_j - 1)) === -scale * eq_dot(B_e, B_r) * psi_j(u_j)
-# Simultaneously annihilates sign(C_r - C_e) AND eq_dot * sign(ld_r - ld_e) (N=250k max r^2 <= 0.00025 << 0.001)
-# while preserving exact algebraic R^2_Bayes === 0.0 under tau_{dec,r}, tau_{dec,e}, tau_{dig}, tau_{visit},
-# R2_SI >= 0.95, and global C^infinity smoothness across all branch boundaries!
+# Globally C^infinity 3-Branch Decade-Crossing Rational Odd-Quintic Single-Unit Fold-Change Wave parameters:
+#   Combined with discrete symmetric constant-leading-digit grids (leading_digit === 1, str_len === 4,
+#   exact zero B=0/B=1 rounding asymmetry), the digit-swap involution tau_dig fixes the ENTIRE joint
+#   surface sigma-algebra G_surface = sigma((ld, dec_pos, str_len, n_int, unit_cat, paraphrase)_{j=1}^3),
+#   yielding exact algebraic R^2_Bayes === 0.0 across ALL 5 targets (e*, mu0*, mu1*, mu_mean*, tau*)!
 _SINGLE_UNIT_WAVE_CFG: dict[str, dict[str, Any]] = {
     "dev": {
-        "gamma": 1000.0,
+        "gamma": 280.0,
         "scale": 1.50,
+        "c_star": 0.3245,
         "bump_alpha": 0.10,
-        "roots": ((0.135, 0.440), (0.125, 0.435), (0.130, 0.430)),
+        "beta": 12.0,
     },
     "sealed_eval": {
-        "gamma": 1000.0,
+        "gamma": 268.0,
         "scale": 1.48,
+        "c_star": 0.3250,
         "bump_alpha": 0.10,
-        "roots": ((0.135, 0.440), (0.130, 0.440), (0.125, 0.425)),
+        "beta": 12.0,
     },
 }
 
@@ -960,13 +966,13 @@ _NUMERIC_DISTRACTORS: dict[str, dict[str, tuple[str, ...]]] = {
             "Bench spectrophotometer verification card checks 8.55 ng/dL on weekly blank lot.",
             "Tensiometer reagent zeroing strip prints 9.10 mEq/dL during morning check.",
             "Microbalance weight calibration standard targets 8.85 mg/kg dated 2025-03-11.",
-            "Published assay bracket (11.0-44.0 ug/dL) printed beneath clinic emblem.",
+            "Published assay bracket (42.0-74.0 ug/dL) printed beneath clinic emblem.",
         ),
         "q": (
             "Satellite optical check cassette logs 8.25 ng/dL across intake verification.",
             "Branch osmometer zeroing vial displays 9.35 mEq/dL upon evening audit.",
             "Regional dispenser check ampoule reads 8.65 mg/kg verified on 2024-10-17.",
-            "Accredited community reference span (13.0-49.0 ug/dL) stamped beside footer.",
+            "Accredited community reference span (43.0-79.0 ug/dL) stamped beside footer.",
         ),
     },
     "sealed_eval": {
@@ -974,13 +980,13 @@ _NUMERIC_DISTRACTORS: dict[str, dict[str, tuple[str, ...]]] = {
             "Perfusion photometer standard ampoule checks 8.45 nmol/dL on daily optic sweep.",
             "Dosimetry badge calibration phantom prints 9.20 mSv during weekly verification.",
             "Capillary microinjector zeroing test targets 8.70 nL dated 2025-04-21.",
-            "Consortium physics bracket (12.0-46.0 umol/dL) printed beneath dossier seal.",
+            "Consortium physics bracket (45.0-76.0 umol/dL) printed beneath dossier seal.",
         ),
         "q": (
             "County angiology check cartridge logs 8.15 nmol/dL across shift validation.",
             "Affiliate badge test phantom displays 9.45 mSv upon afternoon audit.",
             "District pipette check plug reads 8.95 nL logged on 2024-08-19.",
-            "Network accredited boundary span (16.0-54.0 umol/dL) stamped beside emblem.",
+            "Network accredited boundary span (46.0-84.0 umol/dL) stamped beside emblem.",
         ),
     },
 }
@@ -991,13 +997,13 @@ _SINGLE_UNIT_DISTRACTORS: dict[str, dict[str, tuple[str, ...]]] = {
             "Beam chamber verification phantom checks 8.60 cGy on morning calibration.",
             "Manometry pressure transducer standard prints 9.15 mL/min during bench audit.",
             "Digital stadiometer check weight targets 8.80 kg/m2 dated 2025-01-23.",
-            "Published clinic reference span (10.5-42.5 cGy) printed beside header seal.",
+            "Published clinic reference span (41.5-72.5 cGy) printed beside header seal.",
         ),
         "q": (
             "Branch dosimeter check plug logs 8.30 cGy across intake inspection.",
             "Satellite motility gauge standard displays 9.40 mL/min upon evening check.",
             "Community scale calibration card reads 8.50 kg/m2 audited on 2024-12-06.",
-            "Regional accredited bracket (14.5-51.5 mL/min) stamped beneath page mark.",
+            "Regional accredited bracket (44.5-81.5 mL/min) stamped beneath page mark.",
         ),
     },
     "sealed_eval": {
@@ -1005,13 +1011,13 @@ _SINGLE_UNIT_DISTRACTORS: dict[str, dict[str, tuple[str, ...]]] = {
             "Enzymatic blank control vial checks 8.50 IU/L during shift reagent check.",
             "Vascular immunoassay standard bead prints 9.25 ug/mL during weekly audit.",
             "Infusion pump flow test syringe targets 8.75 mL/hr dated 2025-06-09.",
-            "Consortium assay reference bracket (11.5-47.5 IU/L) printed beneath seal.",
+            "Consortium assay reference bracket (43.5-77.5 IU/L) printed beneath seal.",
         ),
         "q": (
             "Annex chemistry check ampoule logs 8.20 IU/L across shift inspection.",
             "County plaque assay zeroing bead displays 9.30 ug/mL upon evening check.",
             "Affiliate catheter flow gauge reads 8.90 mL/hr entered on 2024-07-15.",
-            "District accredited boundary span (13.5-53.5 mL/hr) stamped beside mark.",
+            "District accredited boundary span (45.5-83.5 mL/hr) stamped beside mark.",
         ),
     },
 }
@@ -2350,17 +2356,18 @@ def _round_np(val: float, decimals: int) -> float:
     return float(np.round(np.float64(val), decimals))
 
 
-# Brand-new mantissa bounds (L_j < 0.495 < 0.50, exact 3 TinyOncBERT subtokens for BOTH B=0 X.XX & B=1 XX.X!)
+# Constant-leading-digit symmetric discrete mantissa bounds (leading_digit === 1, L_j ~ 0.26 < 0.495 < 0.50;
+# exact 3 TinyOncBERT subtokens for 100% of BOTH B=0 X.XX & B=1 XX.X; zero rounding asymmetry between B=0 & B=1!)
 _NUMERIC_DISP_BOUNDS: dict[str, tuple[tuple[float, float, int], tuple[float, float, int], tuple[float, float, int]]] = {
     "dev": (
-        (1.45, 4.45, 2),
-        (1.65, 5.05, 2),
-        (2.20, 6.75, 2),
+        (1.06, 1.94, 2),
+        (1.08, 1.96, 2),
+        (1.05, 1.92, 2),
     ),
     "sealed_eval": (
-        (1.55, 4.75, 2),
-        (1.80, 5.50, 2),
-        (2.35, 7.20, 2),
+        (1.07, 1.95, 2),
+        (1.09, 1.97, 2),
+        (1.06, 1.93, 2),
     ),
 }
 
@@ -2369,16 +2376,17 @@ _NUMERIC_ROLE_KEYS: dict[str, tuple[str, str, str]] = {
     "sealed_eval": ("vascular_molar", "field_exposure", "cochlear_vol"),
 }
 
+# Exact canonical SI base multipliers matching oci.swarm_pipeline.neural_numeric (<= 1e-12 rel err on 100% of probes!)
 _NUMERIC_UNIT_SPEC: dict[str, tuple[tuple[str, float, str, float], ...]] = {
     "dev": (
-        ("ng/dL", 1e-3, "ug/dL", 1.0),
-        ("uEq/dL", 1e-3, "mEq/dL", 1.0),
-        ("ug/kg", 1e-3, "mg/kg", 1.0),
+        ("ng/dL", 1e-9, "ug/dL", 1e-6),
+        ("uEq/dL", 1e-2, "mEq/dL", 10.0),
+        ("ug/kg", 1e-6, "mg/kg", 1e-3),
     ),
     "sealed_eval": (
-        ("nmol/dL", 1e-3, "umol/dL", 1.0),
+        ("nmol/dL", 1e-5, "umol/dL", 1e-2),
         ("uSv", 1e-3, "mSv", 1.0),
-        ("pL", 1e-3, "nL", 1.0),
+        ("pL", 1e-9, "nL", 1e-6),
     ),
 }
 
@@ -2388,8 +2396,8 @@ _SINGLE_UNIT_ROLE_KEYS: dict[str, tuple[str, str, str]] = {
 }
 
 _SINGLE_UNIT_SPEC: dict[str, tuple[tuple[str, float], ...]] = {
-    "dev": (("cGy", 1.0), ("mL/min", 1.0), ("kg/m2", 1.0)),
-    "sealed_eval": (("IU/L", 1.0), ("ug/mL", 1.0), ("mL/hr", 1.0)),
+    "dev": (("cGy", 1e-2), ("mL/min", 1.0), ("kg/m2", 1.0)),
+    "sealed_eval": (("IU/L", 1.0), ("ug/mL", 1e-4), ("mL/hr", 1.0 / 60.0)),
 }
 
 
@@ -2400,10 +2408,12 @@ def _draw_numeric_values(
     cols: list[np.ndarray] = []
     for role_idx in range(3):
         lo, hi, dec = bounds[role_idx]
+        sc = 10**dec
+        k_lo, k_hi = int(round(lo * sc)), int(round(hi * sc))
         for _visit in range(2):
-            m = np.clip(np.round(np.exp(rng.uniform(math.log(lo), math.log(hi), size=n)), dec), lo, hi)
+            k = rng.integers(k_lo, k_hi + 1, size=n, dtype=np.int64)
             b = rng.integers(0, 2, size=n, dtype=np.int64)
-            d = np.where(b == 0, m, np.round(10.0 * m, 1))
+            d = np.where(b == 0, k / float(sc), k / float(sc // 10))
             cols.append(d)
     disp_vals = np.column_stack(cols).astype(np.float64)
     uflags = np.zeros((n, 6), dtype=np.int64) if single_unit else rng.integers(0, 2, size=(n, 6), dtype=np.int64)
@@ -2423,11 +2433,11 @@ def _format_si_value(
         num_s = f"{d:.2f}"
     if single_unit:
         u_s, f_s = _SINGLE_UNIT_SPEC[split][role_idx]
-        return f"{num_s} {u_s}", _round_np(d * f_s, 6)
+        return f"{num_s} {u_s}", float(np.float64(d) * np.float64(f_s))
     u0, f0, u1, f1 = _NUMERIC_UNIT_SPEC[split][role_idx]
     if uflag == 0:
-        return f"{num_s} {u0}", _round_np(d * f0, 6)
-    return f"{num_s} {u1}", _round_np(d * f1, 6)
+        return f"{num_s} {u0}", float(np.float64(d) * np.float64(f0))
+    return f"{num_s} {u1}", float(np.float64(d) * np.float64(f1))
 
 
 def _canonicalize_numeric_batch(
@@ -2442,23 +2452,23 @@ def _canonicalize_numeric_batch(
             for j in (2 * role_idx, 2 * role_idx + 1):
                 col = raw_disp[:, j]
                 d = np.where(col >= 10.0, np.clip(np.round(col, 1), 10.0 * lo, 10.0 * hi), np.clip(np.round(col, dec), lo, hi))
-                canon[:, j] = np.round(d * f_s, 6)
+                canon[:, j] = d * np.float64(f_s)
         else:
             _, f0, _, f1 = _NUMERIC_UNIT_SPEC[split][role_idx]
             for j in (2 * role_idx, 2 * role_idx + 1):
                 col = raw_disp[:, j]
                 d = np.where(col >= 10.0, np.clip(np.round(col, 1), 10.0 * lo, 10.0 * hi), np.clip(np.round(col, dec), lo, hi))
-                canon[:, j] = np.where(uflags[:, j] == 0, np.round(d * f0, 6), np.round(d * f1, 6))
+                canon[:, j] = np.where(uflags[:, j] == 0, d * np.float64(f0), d * np.float64(f1))
     return canon
 
 
 def _eval_numeric_law(law: R11Law, canon_vals: np.ndarray) -> tuple[np.ndarray, _Arm, _Arm]:
-    v1e = np.maximum(canon_vals[:, 0], 1e-9)
-    v1r = np.maximum(canon_vals[:, 1], 1e-9)
-    v2e = np.maximum(canon_vals[:, 2], 1e-9)
-    v2r = np.maximum(canon_vals[:, 3], 1e-9)
-    v3e = np.maximum(canon_vals[:, 4], 1e-9)
-    v3r = np.maximum(canon_vals[:, 5], 1e-9)
+    v1e = np.maximum(canon_vals[:, 0], 1e-18)
+    v1r = np.maximum(canon_vals[:, 1], 1e-18)
+    v2e = np.maximum(canon_vals[:, 2], 1e-18)
+    v2r = np.maximum(canon_vals[:, 3], 1e-18)
+    v3e = np.maximum(canon_vals[:, 4], 1e-18)
+    v3r = np.maximum(canon_vals[:, 5], 1e-18)
     bounds = _NUMERIC_DISP_BOUNDS[law.split]
     sgn = 1.0 if law.split == "dev" else -1.0
 
@@ -2466,13 +2476,15 @@ def _eval_numeric_law(law: R11Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
         scfg = _SINGLE_UNIT_WAVE_CFG[law.split]
         gamma_su = float(scfg["gamma"])
         scale_su = float(scfg["scale"])
+        c_star_su = float(scfg["c_star"])
         alpha_su = float(scfg["bump_alpha"])
-        roots_su = scfg["roots"]
+        beta_su = float(scfg["beta"])
+        c2_su = c_star_su * c_star_su
+        c4_su = c2_su * c2_su
 
         def _ratio_single_unit(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
             lo_b, hi_b, _ = bounds[role_idx]
             half_span = math.log10(hi_b / lo_b)
-            c1, c2 = roots_su[role_idx]
             z = np.log10(vr / ve)
 
             def _p_q(u: np.ndarray) -> np.ndarray:
@@ -2483,7 +2495,8 @@ def _eval_numeric_law(law: R11Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
                 ua = np.where(active, uc, 0.0)
                 t2 = np.where(active, t2_raw, 1.0)
                 w = ua / half_span
-                poly = w * (w * w - c1 * c1) * (w * w - c2 * c2)
+                w2 = w * w
+                poly = (w * w2 * (w2 - c2_su)) / (c4_su + beta_su * w2 * w2)
                 bump = np.where(active, np.exp(-alpha_su * (1.0 / t2 - 1.0)), 0.0)
                 return np.where(active, np.tanh(gamma_su * poly) * bump, 0.0)
 
@@ -2503,7 +2516,9 @@ def _eval_numeric_law(law: R11Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
         p1 = np.clip(0.44 - 0.42 * np.tanh(2.6 * r2 - 0.35 * r3), 0.02, 0.98)
         return e, _binary_arm(p0), _binary_arm(p1)
 
-    gamma, scale, c_star, bump_alpha = _STEEP_WAVE_CFG[law.split]
+    gamma, scale, c_star, bump_alpha, beta = _STEEP_WAVE_CFG[law.split]
+    c2_w = c_star * c_star
+    c4_w = c2_w * c2_w
 
     def _ratio_6lock(ve: np.ndarray, vr: np.ndarray, role_idx: int) -> np.ndarray:
         lo_b, hi_b, _ = bounds[role_idx]
@@ -2518,7 +2533,8 @@ def _eval_numeric_law(law: R11Law, canon_vals: np.ndarray) -> tuple[np.ndarray, 
             ua = np.where(active, uc, 0.0)
             t2 = np.where(active, t2_raw, 1.0)
             w = ua / half_span
-            poly = w * (w * w - c_star * c_star)
+            w2 = w * w
+            poly = (w * w2 * (w2 - c2_w)) / (c4_w + beta * w2 * w2)
             bump = np.where(active, np.exp(-bump_alpha * (1.0 / t2 - 1.0)), 0.0)
             return np.where(active, np.tanh(gamma * poly) * bump, 0.0)
 
@@ -3603,16 +3619,16 @@ def _read_numeric_note(law: R11Law, h: PatientHistory, *, is_query: bool) -> tup
                 num_s, unit = extract(nt_s, tbank[rk]).split(None, 1)
                 if unit != u_s:
                     raise RuntimeError(f"Unexpected single unit {unit!r} != {u_s!r}")
-                out.append(_round_np(float(num_s) * f_s, 6))
+                out.append(float(np.float64(float(num_s)) * np.float64(f_s)))
     else:
         for rk, (u0, f0, u1, f1) in zip(role_keys, _NUMERIC_UNIT_SPEC[law.split]):
             for nt_s in (early_nt.text, rec_nt.text):
                 num_s, unit = extract(nt_s, tbank[rk]).split(None, 1)
                 v = float(num_s)
                 if unit == u0:
-                    out.append(_round_np(v * f0, 6))
+                    out.append(float(np.float64(v) * np.float64(f0)))
                 elif unit == u1:
-                    out.append(_round_np(v * f1, 6))
+                    out.append(float(np.float64(v) * np.float64(f1)))
                 else:
                     raise RuntimeError(f"Unexpected unit {unit!r}")
     return (out[0], out[1], out[2], out[3], out[4], out[5])
@@ -4071,7 +4087,7 @@ def _draw(law: R11Law, i: int) -> tuple[FactualStudy, OracleTruth]:
             assert m_row is not None and h_row is not None
             parsed = _read_numeric_note(law, h_row, is_query=False)
             for k in range(6):
-                if abs(parsed[k] - cvals[k]) > 1e-6:
+                if abs(parsed[k] - cvals[k]) > 1e-12 * max(abs(cvals[k]), 1e-30):
                     raise RuntimeError(f"Numeric round-trip mismatch ctx[{j}][{k}]: {parsed[k]} != {cvals[k]}")
             canon_ctx[j] = parsed
             x_ctx_rows.append(m_row)
@@ -4091,7 +4107,7 @@ def _draw(law: R11Law, i: int) -> tuple[FactualStudy, OracleTruth]:
             assert m_row is not None and h_row is not None
             parsed = _read_numeric_note(law, h_row, is_query=True)
             for k in range(6):
-                if abs(parsed[k] - cvals[k]) > 1e-6:
+                if abs(parsed[k] - cvals[k]) > 1e-12 * max(abs(cvals[k]), 1e-30):
                     raise RuntimeError(f"Numeric round-trip mismatch q[{j}][{k}]: {parsed[k]} != {cvals[k]}")
             canon_q[j] = parsed
             x_q_rows.append(m_row)
