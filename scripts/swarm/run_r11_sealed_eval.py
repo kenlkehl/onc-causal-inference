@@ -9237,7 +9237,9 @@ def _verify_sealed_run_impl(
             led_e = verified_ledger[ck]
             if _sha256_file(job_path) != str(led_e["job_file_sha256"]):
                 raise ValueError(f"Job JSON SHA-256 disagrees with authenticated external ledger for {ck}")
-        rec = json.loads(job_path.read_text(encoding="utf-8"))
+        rec = _strict_rfc8259_loads(
+            job_path.read_text(encoding="utf-8"), label=f"job {job_path}"
+        )
         if not isinstance(rec, Mapping):
             _acct["failure_stage"] = "job_validation"
             raise ValueError(
@@ -9299,7 +9301,9 @@ def _verify_sealed_run_impl(
             raise ValueError(
                 f"Missing required individual commitment JSON {indiv_comm_p} for {ck}"
             )
-        indiv_comm = json.loads(indiv_comm_p.read_text(encoding="utf-8"))
+        indiv_comm = _strict_rfc8259_loads(
+            indiv_comm_p.read_text(encoding="utf-8"), label=f"commitment {indiv_comm_p}"
+        )
         if not _strict_json_equal(indiv_comm, comm):
             raise ValueError(f"Individual commitment JSON disagrees with emission_commitments.jsonl for {ck}")
         if verified_ledger is not None:
@@ -9712,12 +9716,24 @@ def _verify_sealed_run_impl(
                     f"disagrees with authenticated {COMPANION_ATTESTATIONS_FILENAME} "
                     f"{ca_authenticated_doc['promotion_evidence']!r}"
                 )
-        elif g6_authenticated_disk.get("companion_attestations_sha256") is not None:
-            raise ValueError(
-                f"gate6_probes.json references companion_attestations_sha256="
-                f"{g6_authenticated_disk.get('companion_attestations_sha256')!r} "
-                f"but {COMPANION_ATTESTATIONS_FILENAME} is missing"
-            )
+        else:
+            if g6_authenticated_disk.get("companion_attestations_sha256") is not None:
+                raise ValueError(
+                    f"gate6_probes.json references companion_attestations_sha256="
+                    f"{g6_authenticated_disk.get('companion_attestations_sha256')!r} "
+                    f"but {COMPANION_ATTESTATIONS_FILENAME} is missing"
+                )
+            promo_ev_unauth = g6_authenticated_disk.get("promotion_evidence")
+            promo_ev_vals = promo_ev_unauth.values() if isinstance(promo_ev_unauth, Mapping) else ()
+            if (
+                g6_authenticated_disk.get("promotion_evidence_complete") is True
+                or any(v is not None for v in promo_ev_vals)
+            ):
+                raise ValueError(
+                    f"gate6_probes.json claims unauthenticated promotion_evidence={promo_ev_unauth!r} "
+                    f"(promotion_evidence_complete={g6_authenticated_disk.get('promotion_evidence_complete')!r}) "
+                    f"without archived {COMPANION_ATTESTATIONS_FILENAME}"
+                )
 
     scorecard_recomputed = False
     full_scorecard_verified = False
@@ -10098,6 +10114,7 @@ def _verify_sealed_run_impl(
                 r10_base_dir_str=str(jobs_root / "round10_unified") if fresh_r10_base_records else None,
                 r9_base_dir_str=str(jobs_root / "round9_unified") if fresh_r9_base_records else None,
                 execution_n_errors=int(run_meta["n_errors"]),
+                expected_candidate_commit_sha=exp_head,
                 expected_v35_commit_sha=exp_head,
                 expected_r10_commit_sha=exp_head,
                 expected_r9_commit_sha=exp_head,
@@ -10750,13 +10767,18 @@ def run_r11_sealed_evaluation(
         comm_file_sha = _sha256_file(comm_jsonl_path)
 
         ca_file_sha: str | None = None
+        ca_out_p = output_dir / COMPANION_ATTESTATIONS_FILENAME
         if companion_att is not None:
-            ca_out_p = output_dir / COMPANION_ATTESTATIONS_FILENAME
             ca_file_sha = _durable_write_raw_bytes(ca_out_p, bytes(companion_att["raw_bytes"]))
             if ca_file_sha != companion_att["companion_attestations_sha256"]:
                 raise RuntimeError(
                     "Durable archive write SHA-256 mismatch for companion_attestations.json"
                 )
+        elif ca_out_p.exists():
+            raise RuntimeError(
+                f"Stale {COMPANION_ATTESTATIONS_FILENAME} exists at {ca_out_p} without "
+                "--companion-attestations-json (fail closed to preserve archive custody!)"
+            )
 
         gate6_report = None
         g6_file_sha: str | None = None
@@ -10841,6 +10863,7 @@ def run_r11_sealed_evaluation(
             base_dir_str=str(jobs_root / "v35_base"),
             r10_base_dir_str=str(jobs_root / "round10_unified"),
             execution_n_errors=n_errors,
+            expected_candidate_commit_sha=str(prov["git_head"]),
             expected_v35_commit_sha=str(prov["git_head"]),
             expected_r10_commit_sha=str(prov["git_head"]),
             expected_frozen_candidate_commit_sha=str(prov["frozen_estimator_commit"]),

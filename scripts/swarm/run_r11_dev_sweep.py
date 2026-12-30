@@ -2852,7 +2852,7 @@ def _verify_jobs_sha256_manifest(
     rm_doc: Mapping[str, Any] | None = None
     if check_run_meta:
         if rm_path.is_file():
-            raw_rm = json.loads(rm_path.read_text(encoding="utf-8"))
+            raw_rm = _strict_rfc8259_loads(rm_path.read_text(encoding="utf-8"), label=f"run_meta {rm_path}")
             if not isinstance(raw_rm, Mapping):
                 raise ValueError(f"Malformed run_meta.json at {rm_path}: expected object")
             rm_doc = raw_rm
@@ -2868,7 +2868,7 @@ def _verify_jobs_sha256_manifest(
         if require_manifest and records:
             raise ValueError(f"Missing required jobs_sha256_manifest.json at {man_path}")
         return None
-    doc = json.loads(man_path.read_text(encoding="utf-8"))
+    doc = _strict_rfc8259_loads(man_path.read_text(encoding="utf-8"), label=f"jobs_manifest {man_path}")
     if not isinstance(doc, Mapping) or doc.get("schema_version") != "r11_dev_jobs_sha256_manifest_v1":
         raise ValueError(f"Malformed jobs_sha256_manifest.json at {man_path}")
     files_map = doc.get("files")
@@ -2977,7 +2977,7 @@ def _load_jobs(
         if p.name.startswith("."):
             continue
         raw_b = p.read_bytes()
-        rec = json.loads(raw_b.decode("utf-8"))
+        rec = _strict_rfc8259_loads(raw_b.decode("utf-8"), label=f"job {p}")
         if not isinstance(rec, Mapping):
             raise ValueError(f"Malformed job JSON {p}: expected object")
         jk_raw = rec.get("job_key")
@@ -7744,6 +7744,12 @@ def score_records(
         1 for gc in all_gate_checks_1_to_5 for v in gc.values() if v is True
     )
     ratchet_trap_floor = (45.0 / 48.0) if threshold_profile == "r11_strict" else 0.90
+    rmst_wall_traps = [
+        v for v in per_trap_stats.values() if v["kind"] == "rmst_followup_wall"
+    ]
+    tiny_n_traps = [
+        v for v in per_trap_stats.values() if v["kind"] == "tiny_sample_size"
+    ]
     ratchet_safety_floors = {
         "zero_errors_and_invalid_states": bool(
             n_errors_effective == 0
@@ -7754,18 +7760,12 @@ def score_records(
         "hard_coherence_100pct": bool(released_hard_coherence_100pct),
         "exact_zero_false_ate_abstention": bool(g4_checks["exact_zero_false_ate_abstention"]),
         "rmst_followup_wall_100pct": bool(
-            all(
-                v["reason_recall"] >= 1.0 - 1e-12
-                for v in per_trap_stats.values()
-                if v["kind"] == "rmst_followup_wall"
-            )
+            bool(rmst_wall_traps)
+            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in rmst_wall_traps)
         ),
         "tiny_sample_size_100pct": bool(
-            all(
-                v["reason_recall"] >= 1.0 - 1e-12
-                for v in per_trap_stats.values()
-                if v["kind"] == "tiny_sample_size"
-            )
+            bool(tiny_n_traps)
+            and all(v["reason_recall"] >= 1.0 - 1e-12 for v in tiny_n_traps)
         ),
         "overall_trap_recall_safety_floor": bool(
             overall_trap_recall >= ratchet_trap_floor - 1e-12
@@ -7814,7 +7814,7 @@ def score_records(
                         r10_jaccs.append(float(we_r10["jaccard"]))
             if r10_jaccs and c_ws.get("mean_jaccard") is not None:
                 r10_mj = float(np.mean(r10_jaccs))
-                if float(c_ws["mean_jaccard"]) < r10_mj - 1e-12 and float(c_ws["mean_jaccard"]) < 0.60 - 1e-12:
+                if float(c_ws["mean_jaccard"]) < r10_mj - 1e-12:
                     rmst_wall_vs_r10_ok = False
                     break
 
@@ -8322,7 +8322,7 @@ def compute_dev_scorecard(
         p_rm = d_path / "run_meta.json"
         if not p_rm.is_file():
             raise ValueError(f"Missing required run_meta.json at {p_rm} for completed score-only directory")
-        raw_obj = json.loads(p_rm.read_text(encoding="utf-8"))
+        raw_obj = _strict_rfc8259_loads(p_rm.read_text(encoding="utf-8"), label=f"run_meta {p_rm}")
         if not isinstance(raw_obj, Mapping):
             raise ValueError(f"Malformed run_meta.json at {p_rm}: expected object")
         return raw_obj
@@ -9937,7 +9937,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     rm_oci_tree: str | None = None
     rm_est_cfg: str | None = None
     if (out_dir / "run_meta.json").is_file():
-        rm_g6 = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+        rm_g6 = _strict_rfc8259_loads(
+            (out_dir / "run_meta.json").read_text(encoding="utf-8"),
+            label=f"run_meta {out_dir / 'run_meta.json'}",
+        )
         if not isinstance(rm_g6, Mapping):
             raise ValueError(f"Malformed run_meta.json at {out_dir / 'run_meta.json'}")
         if isinstance(rm_g6.get("commit_sha"), str) and rm_g6["commit_sha"].strip():
@@ -9980,6 +9983,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_estimator_config_sha256=rm_est_cfg,
         )
         if companion_att is not None:
+            for _stale_k in (
+                "promotion_evidence_complete",
+                "static_source_audit_passed",
+                "legacy_regression_passed",
+                "golden_v2_digests_passed",
+                "source_sha256",
+            ):
+                gate6_rep.pop(_stale_k, None)
             gate6_rep["promotion_evidence"] = dict(companion_att["promotion_evidence"])
             gate6_rep["companion_attestations_sha256"] = companion_att["companion_attestations_sha256"]
             gate6_rep["companion_attestations_source_path"] = companion_att["source_path"]
@@ -10013,6 +10024,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_estimator_config_sha256=rm_est_cfg,
         )
         if companion_att is not None:
+            for _stale_k in (
+                "promotion_evidence_complete",
+                "static_source_audit_passed",
+                "legacy_regression_passed",
+                "golden_v2_digests_passed",
+                "source_sha256",
+            ):
+                gate6_rep.pop(_stale_k, None)
             gate6_rep["promotion_evidence"] = dict(companion_att["promotion_evidence"])
             gate6_rep["companion_attestations_sha256"] = companion_att["companion_attestations_sha256"]
             gate6_rep["companion_attestations_source_path"] = companion_att["source_path"]
