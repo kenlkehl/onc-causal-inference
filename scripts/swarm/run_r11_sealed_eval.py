@@ -60,6 +60,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import inspect
+import io
 import json
 import math
 import multiprocessing as mp
@@ -330,6 +331,7 @@ def validate_and_load_authorization_record(
     expected_oci_tree_sha1: str | None = None,
     expected_frozen_estimator_commit: str | None = None,
     expected_generator_sha256: str | None = None,
+    expected_locked_artifact_sha256s: Mapping[str, str] | None = None,
     repo_root: Path = REPO_ROOT,
     expected_execution_host: str | None = None,
     expected_claim_root: Path | None = None,
@@ -432,6 +434,16 @@ def validate_and_load_authorization_record(
                 f"Authorization record locked_artifact_sha256s.dgp_generator={locked.get('dgp_generator')!r} "
                 f"!= expected {exp_gen_s!r}"
             )
+    if expected_locked_artifact_sha256s is not None:
+        for ak, exp_v in expected_locked_artifact_sha256s.items():
+            if ak not in exp_locked_keys:
+                raise ValueError(f"Unexpected expected_locked_artifact_sha256s key {ak!r}")
+            exp_vs = str(exp_v).strip()
+            if not _is_nonzero_hex64(exp_vs) or locked.get(ak) != exp_vs:
+                raise ValueError(
+                    f"Authorization record locked_artifact_sha256s.{ak}={locked.get(ak)!r} "
+                    f"!= expected {exp_vs!r}"
+                )
 
     verdicts = doc.get("verdicts")
     if not isinstance(verdicts, Mapping):
@@ -480,29 +492,103 @@ def validate_and_load_authorization_record(
                 f"verdicts.{seen_report_shas[rsha]}.report_sha256 ({rsha!r})"
             )
         seen_report_shas[rsha] = role
-        if "report_path" in rv and rv["report_path"] is not None:
-            rpath_s = rv["report_path"]
-            if not isinstance(rpath_s, str) or not rpath_s.strip():
-                raise ValueError(f"Authorization record verdicts.{role}.report_path invalid: {rpath_s!r}")
-            rp_rel = Path(rpath_s)
-            if rp_rel.is_absolute() or ".." in rp_rel.parts:
+        canon_rp_re = {
+            "honesty": re.compile(
+                rf"\Adocs/swarm/round{EXPECTED_ROUND_NUMBER}/honesty_r{EXPECTED_ROUND_NUMBER}\.md\Z",
+                re.ASCII,
+            ),
+            "auditor": re.compile(
+                rf"\Adocs/swarm/round{EXPECTED_ROUND_NUMBER}/internal_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+            "astra_bridge": re.compile(
+                rf"\Adocs/swarm/round{EXPECTED_ROUND_NUMBER}/astra_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z",
+                re.ASCII,
+            ),
+        }
+        rpath_s = rv.get("report_path")
+        if not isinstance(rpath_s, str) or not rpath_s.strip():
+            raise ValueError(
+                f"Authorization record verdicts.{role}.report_path is mandatory canonical in-repo path"
+            )
+        rp_rel = Path(rpath_s)
+        if rp_rel.is_absolute() or ".." in rp_rel.parts:
+            raise ValueError(
+                f"Authorization record verdicts.{role}.report_path={rpath_s!r} must be a relative in-repo path"
+            )
+        if not canon_rp_re[role].match(rp_rel.as_posix()):
+            raise ValueError(
+                f"Authorization record verdicts.{role}.report_path={rpath_s!r} does not match "
+                f"canonical round {EXPECTED_ROUND_NUMBER} {role} approval report path"
+            )
+        if verify_live_artifact_hashes:
+            rp_raw = repo_res / rp_rel
+            if rp_raw.is_symlink():
                 raise ValueError(
-                    f"Authorization record verdicts.{role}.report_path={rpath_s!r} must be a relative in-repo path"
+                    f"Authorization record verdicts.{role}.report_path={rpath_s!r} must not be a symlink"
                 )
-            if verify_live_artifact_hashes:
-                rp_raw = repo_res / rp_rel
-                if rp_raw.is_symlink():
+            rp_full = rp_raw.resolve()
+            if not _is_path_inside(rp_full, repo_res):
+                raise ValueError(
+                    f"Authorization record verdicts.{role}.report_path={rpath_s!r} escapes repo root {repo_res}"
+                )
+            if not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                raise ValueError(
+                    f"Authorization record verdicts.{role}.report_path={rpath_s!r} missing or SHA-256 mismatch"
+                )
+            rtext = rp_full.read_text(encoding="utf-8", errors="replace")
+            h8 = exec_head[:8]
+            f8 = frozen_est[:8]
+            o8 = oci_tree[:8]
+            if h8 not in rtext and f8 not in rtext:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} does not reference "
+                    f"authorized execution_head/frozen_estimator_commit"
+                )
+            if o8 not in rtext:
+                raise ValueError(
+                    f"Authorization record verdicts.{role} report {rpath_s!r} does not reference "
+                    f"authorized oci_tree_sha1 ({o8})"
+                )
+            if role == "honesty":
+                if f"[APPROVED: R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL]" not in rtext:
                     raise ValueError(
-                        f"Authorization record verdicts.{role}.report_path={rpath_s!r} must not be a symlink"
+                        f"Authorization record honesty report {rpath_s!r} missing "
+                        f"'[APPROVED: R{EXPECTED_ROUND_NUMBER}_SEALED_UNSEAL]' marker"
                     )
-                rp_full = rp_raw.resolve()
-                if not _is_path_inside(rp_full, repo_res):
-                    raise ValueError(
-                        f"Authorization record verdicts.{role}.report_path={rpath_s!r} escapes repo root {repo_res}"
+            elif role == "auditor":
+                has_ok = (
+                    f"[APPROVED: R{EXPECTED_ROUND_NUMBER}_M3_INTERNAL_AUDIT]" in rtext
+                    or "[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]" in rtext
+                )
+                has_blk = bool(
+                    re.search(
+                        r"(?im)^(?:#+\s*BLOCK\b|.*FINAL VERDICT\s*[-—:]\s*BLOCK\b|.*\[(?:HOLD|REJECT))",
+                        rtext,
                     )
-                if not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                )
+                if not has_ok or has_blk:
                     raise ValueError(
-                        f"Authorization record verdicts.{role}.report_path={rpath_s!r} missing or SHA-256 mismatch"
+                        f"Authorization record auditor report {rpath_s!r} lacks M3 APPROVED marker "
+                        "or contains BLOCK/HOLD"
+                    )
+            elif role == "astra_bridge":
+                has_pass = bool(
+                    re.search(
+                        r"(?im)^(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)",
+                        rtext,
+                    )
+                )
+                has_blk = bool(
+                    re.search(
+                        r"(?im)^(?:#+\s*BLOCK\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*BLOCK\b)",
+                        rtext,
+                    )
+                )
+                if not has_pass or has_blk:
+                    raise ValueError(
+                        f"Authorization record astra_bridge report {rpath_s!r} lacks explicit "
+                        "PASS/APPROVED verdict or contains BLOCK"
                     )
 
     pdd = doc.get("prior_dev_disposition")
@@ -1424,6 +1510,12 @@ def capture_r11_sealed_provenance(
     )
     r11_cfg_sha: str | None = _dev_cfg._live_candidate_config_sha256({})
 
+    locked_disk_shas: dict[str, str] = {}
+    for lk, lrel in _LOCKED_ARTIFACT_RELPATHS.items():
+        lp = repo_root / lrel
+        if lp.is_file():
+            locked_disk_shas[lk] = _sha256_file(lp)
+
     return {
         "suite": SUITE_NAME,
         "git_head": git_head,
@@ -1441,6 +1533,7 @@ def capture_r11_sealed_provenance(
         "archival_r9_oci_tree_sha1": FROZEN_R9_OCI_TREE_SHA1,
         "frozen_estimator_commit": frozen_estimator_commit,
         "estimator_tree_matches_frozen": estimator_tree_matches_frozen,
+        "locked_artifact_sha256s": locked_disk_shas,
         "baseline_config_provenance": {
             "v35_base_default_config_sha256": v35_cfg_sha,
             "round9_unified_default_config_sha256": r9_cfg_sha,
@@ -1479,6 +1572,28 @@ def _git_is_commit_object_in_repo(ref: str, repo_root: Path = REPO_ROOT) -> bool
         return res.returncode == 0 and res.stdout.strip() == "commit"
     except Exception:
         return False
+
+
+def _git_locked_artifact_sha256s_for_commit(
+    commit_sha: str, *, repo_root: Path = REPO_ROOT
+) -> dict[str, str]:
+    """Independently hash all available locked artifacts from immutable git commit `<commit_sha>`."""
+    if not _git_is_commit_object_in_repo(commit_sha, repo_root=repo_root):
+        return {}
+    out: dict[str, str] = {}
+    for ak, rel_p in _LOCKED_ARTIFACT_RELPATHS.items():
+        try:
+            res = subprocess.run(
+                ["git", "show", f"{commit_sha.strip()}:{rel_p}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                out[ak] = _sha256_bytes(res.stdout)
+        except Exception:
+            continue
+    return out
 
 
 def _git_oci_tree_sha1_in_repo(ref: str, repo_root: Path = REPO_ROOT) -> str:
@@ -7900,6 +8015,8 @@ def _acquire_one_shot_execution_claim(
     *,
     provenance: Mapping[str, Any],
     resume_interrupted_run: bool,
+    authorization_record_sha256: str | None = None,
+    companion_attestations_sha256: str | None = None,
     _claim_root_override: Path | None = None,
 ) -> _OneShotClaimHandle:
     """Acquire exclusive suite-global durable one-shot execution claim with anchored ledger (P1-02F, P2-02F)."""
@@ -8006,7 +8123,8 @@ def _acquire_one_shot_execution_claim(
                 "run_meta_sha256": None,
                 "text_controls_sha256": None,
                 "gate6_probes_sha256": None,
-                "companion_attestations_sha256": None,
+                "companion_attestations_sha256": companion_attestations_sha256,
+                "authorization_record_sha256": authorization_record_sha256,
                 "scorecard_sha256": None,
             }
             raw_bytes = (
@@ -8120,6 +8238,19 @@ def _acquire_one_shot_execution_claim(
                 raise RuntimeError(
                     f"Refusing --resume-interrupted-run: claim provenance mismatch on {k_chk}: "
                     f"claim={existing.get(k_chk)!r} vs current={exp_v!r}"
+                )
+        # ASTRA11-M1-P0-07: Preserve original authorization & companion bindings across interruption/recovery!
+        if existing.get("authorization_record_sha256") is not None or authorization_record_sha256 is not None:
+            if str(existing.get("authorization_record_sha256") or "") != str(authorization_record_sha256 or ""):
+                raise RuntimeError(
+                    "Refusing --resume-interrupted-run: claim authorization_record_sha256 mismatch: "
+                    f"claim={existing.get('authorization_record_sha256')!r} vs current={authorization_record_sha256!r}"
+                )
+        if existing.get("companion_attestations_sha256") is not None or companion_attestations_sha256 is not None:
+            if str(existing.get("companion_attestations_sha256") or "") != str(companion_attestations_sha256 or ""):
+                raise RuntimeError(
+                    "Refusing --resume-interrupted-run: claim companion_attestations_sha256 mismatch: "
+                    f"claim={existing.get('companion_attestations_sha256')!r} vs current={companion_attestations_sha256!r}"
                 )
 
         prior_pid = existing.get("pid")
@@ -9036,6 +9167,7 @@ def verify_sealed_run(
     expected_gate6_sha256: str | None = None,
     expected_companion_attestations_sha256: str | None = None,
     expected_auth_record_sha256: str | None = None,
+    expected_locked_artifact_sha256s: Mapping[str, str] | None = None,
     expected_job_keys: set[tuple[str, str, int, str]] | None = None,
     expected_total_jobs: Any = _UNSET_PIN,
     require_text_controls: bool = True,
@@ -9107,6 +9239,7 @@ def verify_sealed_run(
             expected_gate6_sha256=expected_gate6_sha256,
             expected_companion_attestations_sha256=expected_companion_attestations_sha256,
             expected_auth_record_sha256=expected_auth_record_sha256,
+            expected_locked_artifact_sha256s=expected_locked_artifact_sha256s,
             expected_job_keys=expected_job_keys,
             expected_total_jobs=expected_total_jobs,
             require_text_controls=require_text_controls,
@@ -9188,6 +9321,7 @@ def _verify_sealed_run_impl(
     expected_gate6_sha256: str | None = None,
     expected_companion_attestations_sha256: str | None = None,
     expected_auth_record_sha256: str | None = None,
+    expected_locked_artifact_sha256s: Mapping[str, str] | None = None,
     expected_job_keys: set[tuple[str, str, int, str]] | None = None,
     expected_total_jobs: Any = _UNSET_PIN,
     require_text_controls: bool = True,
@@ -9610,6 +9744,7 @@ def _verify_sealed_run_impl(
     _acct["relocation_binding"] = relocation_binding
 
     auth_record_doc: dict[str, Any] | None = None
+    locked_artifacts_independently_authenticated = False
     if auth_file_sha is not None:
         _acct["failure_stage"] = "authorization_record"
         auth_exp_claim_root = (
@@ -9622,12 +9757,70 @@ def _verify_sealed_run_impl(
             if isinstance(claim_doc, Mapping) and claim_doc.get("output_dir")
             else output_dir
         )
+        # ASTRA11-M1-P0-07: Independently authenticate ALL 5 locked artifact digests against
+        # immutable git commit `<exp_head>` blobs (and/or explicit expected_locked_artifact_sha256s
+        # + code_provenance.locked_artifact_sha256s) — never trusting 4 unverified non-generator hashes!
+        git_locked_map = _git_locked_artifact_sha256s_for_commit(exp_head, repo_root=REPO_ROOT)
+        eff_locked_expected: dict[str, str] = dict(git_locked_map)
+        if expected_locked_artifact_sha256s is not None:
+            if set(expected_locked_artifact_sha256s.keys()) != set(_LOCKED_ARTIFACT_RELPATHS.keys()):
+                raise ValueError(
+                    f"expected_locked_artifact_sha256s keys={sorted(expected_locked_artifact_sha256s.keys())} "
+                    f"!= required {sorted(_LOCKED_ARTIFACT_RELPATHS.keys())}"
+                )
+            for lk_c, lv_c in expected_locked_artifact_sha256s.items():
+                lvs = str(lv_c).strip()
+                if not _is_nonzero_hex64(lvs):
+                    raise ValueError(f"Invalid expected_locked_artifact_sha256s[{lk_c!r}]={lv_c!r}")
+                if lk_c in git_locked_map and git_locked_map[lk_c] != lvs:
+                    raise ValueError(
+                        f"expected_locked_artifact_sha256s[{lk_c!r}]={lvs!r} disagrees with "
+                        f"git {exp_head[:12]}:{_LOCKED_ARTIFACT_RELPATHS[lk_c]} SHA-256={git_locked_map[lk_c]!r}"
+                    )
+                eff_locked_expected[lk_c] = lvs
+        if exp_gen is not None:
+            exp_gen_s = str(exp_gen).strip()
+            if "dgp_generator" in eff_locked_expected and eff_locked_expected["dgp_generator"] != exp_gen_s:
+                raise ValueError(
+                    f"expected_generator_sha256={exp_gen_s!r} disagrees with git/locked dgp_generator "
+                    f"SHA-256={eff_locked_expected['dgp_generator']!r}"
+                )
+            eff_locked_expected["dgp_generator"] = exp_gen_s
+        prov_locked = prov.get("locked_artifact_sha256s")
+        if prov_locked is not None:
+            if not isinstance(prov_locked, Mapping) or set(prov_locked.keys()) != set(_LOCKED_ARTIFACT_RELPATHS.keys()):
+                raise ValueError("code_provenance.locked_artifact_sha256s must be a 5-key mapping")
+            for lk_p, lv_p in prov_locked.items():
+                if not _is_nonzero_hex64(lv_p):
+                    raise ValueError(f"Invalid code_provenance.locked_artifact_sha256s[{lk_p!r}]={lv_p!r}")
+                if lk_p in eff_locked_expected and eff_locked_expected[lk_p] != lv_p:
+                    raise ValueError(
+                        f"code_provenance.locked_artifact_sha256s[{lk_p!r}]={lv_p!r} disagrees with "
+                        f"authenticated git/expected SHA-256={eff_locked_expected[lk_p]!r}"
+                    )
+                eff_locked_expected[lk_p] = str(lv_p)
+        locked_artifacts_independently_authenticated = bool(
+            set(git_locked_map.keys()) == set(_LOCKED_ARTIFACT_RELPATHS.keys())
+            or (
+                expected_locked_artifact_sha256s is not None
+                and set(expected_locked_artifact_sha256s.keys()) == set(_LOCKED_ARTIFACT_RELPATHS.keys())
+            )
+        )
+
+        # ASTRA11-M1-P0-07: Validate authorization chronology against ORIGINAL claim acquisition
+        # timestamp, run_start_utc, every recovery event, and EVERY completed job timestamp!
+        t_claimed_auth = (
+            parse_canonical_utc_timestamp(claim_doc.get("claimed_utc"), label="claim.claimed_utc")
+            if isinstance(claim_doc, Mapping)
+            else None
+        )
         auth_record_doc = validate_and_load_authorization_record(
             auth_path,
             expected_git_head=exp_head,
             expected_oci_tree_sha1=exp_oci_tree,
             expected_frozen_estimator_commit=exp_frozen_commit,
             expected_generator_sha256=(str(exp_gen) if exp_gen is not None else None),
+            expected_locked_artifact_sha256s=eff_locked_expected if eff_locked_expected else None,
             expected_execution_host=(
                 str(claim_doc["hostname"]) if isinstance(claim_doc, Mapping) and claim_doc.get("hostname") else None
             ),
@@ -9635,8 +9828,70 @@ def _verify_sealed_run_impl(
             expected_output_dir=auth_exp_out_dir,
             expected_sha256=auth_file_sha,
             verify_live_artifact_hashes=False,
-            check_window_against_utc=t_st,
+            check_window_against_utc=t_claimed_auth if t_claimed_auth is not None else t_st,
         )
+        auth_dt = parse_canonical_utc_timestamp(
+            auth_record_doc.get("authorized_utc"), label="authorization_record.authorized_utc"
+        )
+        auth_exp_dt = parse_canonical_utc_timestamp(
+            auth_record_doc.get("expires_utc"), label="authorization_record.expires_utc"
+        )
+        if t_claimed_auth is not None:
+            if t_claimed_auth < auth_dt or t_claimed_auth >= auth_exp_dt:
+                raise ValueError(
+                    f"Original claim claimed_utc={claim_doc.get('claimed_utc')!r} lies outside "
+                    f"authorization window [{auth_record_doc.get('authorized_utc')!r}, {auth_record_doc.get('expires_utc')!r})"
+                )
+            if t_st < t_claimed_auth:
+                raise ValueError(
+                    f"run_meta.run_start_utc={run_meta.get('run_start_utc')!r} precedes original "
+                    f"claim.claimed_utc={claim_doc.get('claimed_utc')!r}"
+                )
+        if t_st < auth_dt or t_st >= auth_exp_dt:
+            raise ValueError(
+                f"run_meta.run_start_utc={run_meta.get('run_start_utc')!r} lies outside "
+                f"authorization window [{auth_record_doc.get('authorized_utc')!r}, {auth_record_doc.get('expires_utc')!r})"
+            )
+        if isinstance(claim_doc, Mapping):
+            for idx_rh, r_ent in enumerate(claim_doc.get("recovery_history") or []):
+                if isinstance(r_ent, Mapping) and r_ent.get("recovered_utc") is not None:
+                    t_rec_a = parse_canonical_utc_timestamp(
+                        r_ent.get("recovered_utc"), label=f"claim.recovery_history[{idx_rh}].recovered_utc"
+                    )
+                    if t_rec_a < auth_dt or t_rec_a >= auth_exp_dt:
+                        raise ValueError(
+                            f"Recovery event [{idx_rh}] recovered_utc={r_ent.get('recovered_utc')!r} "
+                            "lies outside authorization window"
+                        )
+        for ck_t, comm_t in sorted(commitments.items()):
+            t_emit = parse_canonical_utc_timestamp(
+                comm_t.get("emitted_utc"), label=f"commitment[{ck_t}].emitted_utc"
+            )
+            if t_emit < auth_dt:
+                raise ValueError(
+                    f"Commitment {ck_t} emitted_utc={comm_t.get('emitted_utc')!r} precedes "
+                    f"authorization_record.authorized_utc={auth_record_doc.get('authorized_utc')!r}"
+                )
+            if t_claimed_auth is not None and t_emit < t_claimed_auth:
+                raise ValueError(
+                    f"Commitment {ck_t} emitted_utc={comm_t.get('emitted_utc')!r} precedes "
+                    f"claim.claimed_utc={claim_doc.get('claimed_utc')!r}"
+                )
+        if verified_ledger is not None:
+            for ck_l, led_t in sorted(verified_ledger.items()):
+                t_led = parse_canonical_utc_timestamp(
+                    led_t.get("recorded_utc"), label=f"ledger[{ck_l}].recorded_utc"
+                )
+                if t_led < auth_dt:
+                    raise ValueError(
+                        f"Ledger entry {ck_l} recorded_utc={led_t.get('recorded_utc')!r} precedes "
+                        f"authorization_record.authorized_utc={auth_record_doc.get('authorized_utc')!r}"
+                    )
+                if t_claimed_auth is not None and t_led < t_claimed_auth:
+                    raise ValueError(
+                        f"Ledger entry {ck_l} recorded_utc={led_t.get('recorded_utc')!r} precedes "
+                        f"claim.claimed_utc={claim_doc.get('claimed_utc')!r}"
+                    )
 
     authorized_claim_id: str | None = None
     authorized_run_nonces: set[str] | None = None
@@ -10652,18 +10907,79 @@ def _verify_sealed_run_impl(
                 "gate6_probes.json exists on disk but scorecard_r11_strict.json omitted gates.gate6"
             )
 
+        # ASTRA11-M1-C2-P1-07: Zero-tolerance byte-exact offline scorecard reconstruction
+        # matching protocol_r11.md:189 verbatim (NO 1e-9 float forgiveness!).
         sc_disk_cmp = _strip_nondeterministic_scorecard_fields(sc_disk)
         sc_fresh_cmp = _strip_nondeterministic_scorecard_fields(sc)
-        sc_ok, sc_msg = _json_values_match(
-            sc_disk_cmp,
-            sc_fresh_cmp,
-            path="scorecard_r11_strict",
-            tol=1e-9,
-        )
-        if not sc_ok:
-            raise ValueError(
-                f"Recomputed scorecard_r11_strict mismatch vs disk: {sc_msg}"
+        if not _strict_json_equal(sc_disk_cmp, sc_fresh_cmp) or (
+            _canonical_json_bytes(sc_disk_cmp) != _canonical_json_bytes(sc_fresh_cmp)
+        ):
+            _, sc_msg_exact = _json_values_match(
+                sc_disk_cmp,
+                sc_fresh_cmp,
+                path="scorecard_r11_strict",
+                tol=0.0,
             )
+            raise ValueError(
+                f"Recomputed scorecard_r11_strict exact mismatch vs disk: {sc_msg_exact}"
+            )
+        # Reconstruct exact raw bytes of scorecard_r11_strict.json (preserving ONLY verified
+        # nondeterministic timestamp & filesystem path metadata from sc_disk).
+        sc_fresh_render = _strict_rfc8259_loads(json.dumps(_json_safe(sc), allow_nan=False), label="sc_fresh_render")
+        if "generated_utc" in sc_disk:
+            sc_fresh_render["generated_utc"] = sc_disk["generated_utc"]
+        for bk in ("candidate", "baseline", "r10_baseline", "r9_baseline"):
+            if isinstance(sc_disk.get(bk), Mapping) and isinstance(sc_fresh_render.get(bk), dict):
+                if "dir" in sc_disk[bk]:
+                    sc_fresh_render[bk]["dir"] = sc_disk[bk]["dir"]
+        if (
+            isinstance(sc_disk.get("gates"), Mapping)
+            and isinstance(sc_disk["gates"].get("gate6"), Mapping)
+            and isinstance(sc_fresh_render.get("gates"), dict)
+            and isinstance(sc_fresh_render["gates"].get("gate6"), dict)
+        ):
+            for pk in ("source_path", "companion_attestations_source_path"):
+                if pk in sc_disk["gates"]["gate6"]:
+                    sc_fresh_render["gates"]["gate6"][pk] = sc_disk["gates"]["gate6"][pk]
+        reconstructed_json_bytes = (
+            json.dumps(_json_safe(sc_fresh_render), indent=2, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        actual_json_bytes = sc_disk_path_top.read_bytes()
+        if reconstructed_json_bytes != actual_json_bytes:
+            raise ValueError(
+                "Byte-exact scorecard_r11_strict.json reconstruction mismatch: "
+                f"disk_sha256={_sha256_bytes(actual_json_bytes)} != "
+                f"reconstructed_sha256={_sha256_bytes(reconstructed_json_bytes)}"
+            )
+        md_disk_path = output_dir / "scorecard_r11_strict.md"
+        if md_disk_path.is_file():
+            md_fresh = dev_adj.render_scorecard_markdown(sc_fresh_render)
+            if sc_fresh_render.get("suite") == SUITE_NAME:
+                md_fresh = md_fresh.replace("**Manifest SHA-256:**", "**Sealed Manifest SHA-256:**")
+            md_fresh_bytes = md_fresh.encode("utf-8")
+            md_disk_bytes = md_disk_path.read_bytes()
+            if md_fresh_bytes != md_disk_bytes:
+                raise ValueError(
+                    "Byte-exact scorecard_r11_strict.md reconstruction mismatch: "
+                    f"disk_sha256={_sha256_bytes(md_disk_bytes)} != "
+                    f"reconstructed_sha256={_sha256_bytes(md_fresh_bytes)}"
+                )
+        csv_disk_path = output_dir / "per_law_r11_strict.csv"
+        if csv_disk_path.is_file() and sc_fresh_render.get("per_law"):
+            rows_r = sc_fresh_render["per_law"]
+            buf_csv = io.StringIO(newline="")
+            w_csv = csv.DictWriter(buf_csv, fieldnames=list(rows_r[0].keys()))
+            w_csv.writeheader()
+            for r_csv in rows_r:
+                w_csv.writerow(r_csv)
+            csv_fresh_bytes = buf_csv.getvalue().encode("utf-8")
+            csv_disk_bytes = csv_disk_path.read_bytes()
+            if csv_fresh_bytes != csv_disk_bytes:
+                raise ValueError(
+                    "Byte-exact per_law_r11_strict.csv reconstruction mismatch: "
+                    f"disk_sha256={_sha256_bytes(csv_disk_bytes)} != "
+                    f"reconstructed_sha256={_sha256_bytes(csv_fresh_bytes)}"
+                )
         scorecard_recomputed = True
         full_scorecard_verified = True
         oracle_rescore_verified = True
@@ -10730,8 +11046,11 @@ def _verify_sealed_run_impl(
         authoritative_missing.append("companion_attestations_not_independently_anchored")
     if auth_record_doc is None:
         authoritative_missing.append("authorization_record_missing_or_unverified")
-    elif expected_auth_record_sha256 is None and not claim_independently_anchored:
-        authoritative_missing.append("authorization_record_not_independently_anchored")
+    else:
+        if not locked_artifacts_independently_authenticated:
+            authoritative_missing.append("locked_artifacts_not_independently_authenticated")
+        if expected_auth_record_sha256 is None and not claim_independently_anchored:
+            authoritative_missing.append("authorization_record_not_independently_anchored")
     authoritative_sealed_verified = len(authoritative_missing) == 0
     if authoritative_sealed_verified:
         verification_mode = (
@@ -10830,7 +11149,17 @@ def _load_variant_jobs(variant_dir: Path) -> dict[str, dict[str, Any]]:
         rec = _strict_rfc8259_loads(p.read_text(encoding="utf-8"), label=f"variant_job {p}")
         if not isinstance(rec, Mapping):
             raise ValueError(f"Malformed job JSON {p}: expected JSON object, got {type(rec).__name__}")
-        records[str(rec["job_key"])] = dict(rec)
+        jk = rec.get("job_key")
+        if not isinstance(jk, str) or not jk.strip():
+            raise ValueError(f"Malformed job JSON {p}: missing non-empty string job_key")
+        if jk in records:
+            raise ValueError(f"Duplicate job_key {jk!r} colliding inside {variant_dir} (file {p.name})")
+        if p.stem != jk:
+            raise ValueError(f"Job filename {p.name!r} does not match embedded job_key {jk!r}")
+        di = rec.get("draw_idx")
+        if not _is_strict_int(di) or int(di) < 0:
+            raise ValueError(f"Malformed job JSON {p}: non-strict-int or negative draw_idx={di!r}")
+        records[jk] = dict(rec)
     return records
 
 
@@ -11058,9 +11387,32 @@ def run_r11_sealed_evaluation(
         output_dir,
         provenance=prov,
         resume_interrupted_run=bool(resume_interrupted_run),
+        authorization_record_sha256=str(auth_rec["authorization_record_sha256"]),
+        companion_attestations_sha256=(
+            str(companion_att["companion_attestations_sha256"]) if companion_att is not None else None
+        ),
     )
 
     try:
+        # ASTRA11-M1-P0-07: Durably archive authorization_record.json (and companion_attestations.json
+        # if provided) IMMEDIATELY upon claim acquisition BEFORE spawning any job workers!
+        auth_out_p = output_dir / AUTHORIZATION_RECORD_FILENAME
+        if auth_out_p.exists() and auth_out_p.read_bytes() != bytes(auth_rec["raw_bytes"]):
+            raise RuntimeError(
+                f"Conflicting {AUTHORIZATION_RECORD_FILENAME} present in {output_dir} after claim acquisition"
+            )
+        auth_file_sha_init = _durable_write_raw_bytes(auth_out_p, bytes(auth_rec["raw_bytes"]))
+        if auth_file_sha_init != auth_rec["authorization_record_sha256"]:
+            raise RuntimeError("Durable initial archive write SHA-256 mismatch for authorization_record.json")
+        if companion_att is not None:
+            ca_init_p = output_dir / COMPANION_ATTESTATIONS_FILENAME
+            if ca_init_p.exists() and ca_init_p.read_bytes() != bytes(companion_att["raw_bytes"]):
+                raise RuntimeError(
+                    f"Conflicting {COMPANION_ATTESTATIONS_FILENAME} present in {output_dir} after claim acquisition"
+                )
+            ca_init_sha = _durable_write_raw_bytes(ca_init_p, bytes(companion_att["raw_bytes"]))
+            if ca_init_sha != companion_att["companion_attestations_sha256"]:
+                raise RuntimeError("Durable initial archive write SHA-256 mismatch for companion_attestations.json")
         from benchmarks.swarm_bench_v1.adversarial_healthcare_r11_dgps import (
             get_adversarial_healthcare_r11_sealed_laws,
         )

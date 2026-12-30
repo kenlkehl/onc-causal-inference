@@ -715,10 +715,36 @@ def _write_companion_and_gate6(
     return g6_sha, ca_sha, g6_loaded
 
 
+def _make_mock_sealed_auth_repo(tmp_path: Path, *, prov: Mapping[str, Any], name: str = "mock_sealed_repo") -> Path:
+    """Create a self-contained tmp_path repo mirror with all 5 live locked artifacts,
+    3 canonical Round 11 M3 approval reports, and 3 unrelated dummy docs (zero REPO_ROOT writes!)."""
+    mr = tmp_path / name
+    mr.mkdir(parents=True, exist_ok=True)
+    for rel in mod._LOCKED_ARTIFACT_RELPATHS.values():
+        dst = mr / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel, dst)
+    head = str(prov["git_head"])
+    oci = str(prov["oci_tree_sha1"])
+    for rel, body in (
+        ("docs/swarm/round11/honesty_r11.md", f"# Honesty R11\n[APPROVED: R11_SEALED_UNSEAL]\nHEAD: {head}\nOCI: {oci}\n"),
+        ("docs/swarm/round11/internal_audit_03_prefreeze.md", f"# Internal Audit 03\n[APPROVED: R11_M3_INTERNAL_AUDIT]\nHEAD: {head}\nOCI: {oci}\n"),
+        ("docs/swarm/round11/astra_audit_03_prefreeze.md", f"# PASS — Round 11 M3\nHEAD: {head}\nOCI: {oci}\n**FINAL VERDICT — PASS**\n"),
+        ("README.md", "# unrelated readme\n"),
+        ("NOTES.md", "# unrelated notes\n"),
+        ("OTHER.md", "# unrelated other\n"),
+    ):
+        fp = mr / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+    return mr
+
+
 def _write_mock_auth_record(
     dest_path: Path,
     *,
     prov: dict[str, Any],
+    repo_root: Path = REPO_ROOT,
     execution_host: str | None = None,
     durable_root: Path | None = None,
     use_live_repo_hashes: bool = False,
@@ -732,15 +758,25 @@ def _write_mock_auth_record(
     dr = str((durable_root or (REPO_ROOT.resolve().parent / ".r11_sealed_one_shot_claims")).resolve())
     if use_live_repo_hashes:
         locked = {
-            k: hashlib.sha256((REPO_ROOT / rel).read_bytes()).hexdigest()
+            k: hashlib.sha256((repo_root / rel).read_bytes()).hexdigest()
             for k, rel in mod._LOCKED_ARTIFACT_RELPATHS.items()
         }
     else:
+        git_locked = mod._git_locked_artifact_sha256s_for_commit(str(prov["git_head"]), repo_root=REPO_ROOT)
         locked = {
-            k: hashlib.sha256(f"mock_locked_{k}".encode("utf-8")).hexdigest()
+            k: git_locked.get(k, hashlib.sha256(f"mock_locked_{k}".encode("utf-8")).hexdigest())
             for k in mod._LOCKED_ARTIFACT_RELPATHS
         }
         locked["dgp_generator"] = str(prov["adv_r11_sealed_generator_sha256"])
+
+    rp_hon = "docs/swarm/round11/honesty_r11.md"
+    rp_aud = "docs/swarm/round11/internal_audit_03_prefreeze.md"
+    rp_ast = "docs/swarm/round11/astra_audit_03_prefreeze.md"
+
+    def _rsha(rel_p: str, fallback: bytes) -> str:
+        fp = repo_root / rel_p
+        return hashlib.sha256(fp.read_bytes()).hexdigest() if fp.is_file() else hashlib.sha256(fallback).hexdigest()
+
     doc: dict[str, Any] = {
         "schema_version": mod.AUTHORIZATION_RECORD_SCHEMA_VERSION,
         "round": mod.EXPECTED_ROUND_NUMBER,
@@ -754,20 +790,23 @@ def _write_mock_auth_record(
                 "status": "APPROVED",
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"mock_honesty_r11").hexdigest(),
+                "report_path": rp_hon,
+                "report_sha256": _rsha(rp_hon, b"mock_honesty_r11"),
             },
             "auditor": {
                 "status": "APPROVED",
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"mock_auditor_r11").hexdigest(),
+                "report_path": rp_aud,
+                "report_sha256": _rsha(rp_aud, b"mock_auditor_r11"),
             },
             "astra_bridge": {
                 "status": "PASS",
                 "cycles_used": 2,
                 "open_p0": 0,
                 "open_p1": 0,
-                "report_sha256": hashlib.sha256(b"mock_astra_r11").hexdigest(),
+                "report_path": rp_ast,
+                "report_sha256": _rsha(rp_ast, b"mock_astra_r11"),
             },
         },
         "prior_dev_disposition": {
@@ -1308,7 +1347,15 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
 
     orig_out = tmp_path / "vm_run" / "sealed_out"
     orig_claims = tmp_path / "vm_run" / ".r11_sealed_one_shot_claims"
+    live_r11_head = dev_adj._git_head_sha()
+    live_r11_locked = mod._git_locked_artifact_sha256s_for_commit(live_r11_head, repo_root=REPO_ROOT)
+    assert set(live_r11_locked.keys()) == set(mod._LOCKED_ARTIFACT_RELPATHS.keys())
     prov = _mock_clean_provenance()
+    prov["git_head"] = live_r11_head
+    prov["frozen_estimator_commit"] = live_r11_head
+    prov["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_r11_head, "clean", "none")
+    prov["adv_r11_sealed_generator_sha256"] = live_r11_locked["dgp_generator"]
+    prov["locked_artifact_sha256s"] = dict(live_r11_locked)
     handle = mod._acquire_one_shot_execution_claim(
         orig_out, provenance=prov, resume_interrupted_run=False, _claim_root_override=orig_claims
     )
@@ -1470,10 +1517,10 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         r10_base_dir_str=str(jobs_root / "round10_unified"),
         execution_n_errors=0,
         n_committed_override=1,
-        expected_candidate_commit_sha=_MOCK_HEAD,
-        expected_v35_commit_sha=_MOCK_HEAD,
-        expected_r10_commit_sha=_MOCK_HEAD,
-        expected_frozen_candidate_commit_sha=_MOCK_FROZEN_COMMIT,
+        expected_candidate_commit_sha=live_r11_head,
+        expected_v35_commit_sha=live_r11_head,
+        expected_r10_commit_sha=live_r11_head,
+        expected_frozen_candidate_commit_sha=live_r11_head,
         expected_baseline_oci_tree_sha1=_MOCK_OCI_TREE,
         companion_attestations=ca_loaded_nat,
     )
@@ -1505,10 +1552,10 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     monkeypatch.setattr(mod, "_ONE_SHOT_CLAIM_REGISTRY_DIR", orig_claims)
     rep_nat = mod.verify_sealed_run(
         orig_out,
-        expected_git_head=_MOCK_HEAD,
+        expected_git_head=live_r11_head,
         expected_manifest_sha256=_MOCK_MANIFEST,
-        expected_generator_sha256=_MOCK_GENERATOR,
-        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+        expected_generator_sha256=live_r11_locked["dgp_generator"],
+        expected_frozen_estimator_commit=live_r11_head,
         expected_commitments_sha256=comm_sha,
         expected_claim_sha256=claim_sha,
         expected_gate6_sha256=g6_sha,
@@ -1536,10 +1583,10 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
 
     rep_rel = mod.verify_sealed_run(
         pulled_out,
-        expected_git_head=_MOCK_HEAD,
+        expected_git_head=live_r11_head,
         expected_manifest_sha256=_MOCK_MANIFEST,
-        expected_generator_sha256=_MOCK_GENERATOR,
-        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+        expected_generator_sha256=live_r11_locked["dgp_generator"],
+        expected_frozen_estimator_commit=live_r11_head,
         expected_commitments_sha256=comm_sha,
         expected_claim_sha256=claim_sha,
         expected_gate6_sha256=g6_sha,
@@ -1561,10 +1608,10 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     # 3) Relocated WITHOUT expected_claim_sha256 degrades cleanly to structural_only!
     rep_rel_unpinned = mod.verify_sealed_run(
         pulled_out,
-        expected_git_head=_MOCK_HEAD,
+        expected_git_head=live_r11_head,
         expected_manifest_sha256=_MOCK_MANIFEST,
-        expected_generator_sha256=_MOCK_GENERATOR,
-        expected_frozen_estimator_commit=_MOCK_FROZEN_COMMIT,
+        expected_generator_sha256=live_r11_locked["dgp_generator"],
+        expected_frozen_estimator_commit=live_r11_head,
         expected_commitments_sha256=comm_sha,
         expected_claim_sha256=None,
         expected_gate6_sha256=g6_sha,
@@ -1628,8 +1675,10 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
         ),
         encoding="utf-8",
     )
+    mock_repo_ca = _make_mock_sealed_auth_repo(tmp_path, prov=prov, name="mock_repo_ca")
+    monkeypatch.setattr(mod, "REPO_ROOT", mock_repo_ca)
     valid_auth_p = tmp_path / "valid_auth_preclaim.json"
-    _write_mock_auth_record(valid_auth_p, prov=prov, use_live_repo_hashes=True)
+    _write_mock_auth_record(valid_auth_p, prov=prov, repo_root=mock_repo_ca, use_live_repo_hashes=True)
     with pytest.raises(ValueError, match="git_head"):
         mod.run_r11_sealed_evaluation(
             tmp_path / "out_bad_ca",
@@ -2032,14 +2081,16 @@ def test_astra11_m1_p0_07_sealed_runner_auth_record_enforcement_and_rejections(
     assert claim_called["called"] is False
 
     # 2. Valid live auth record passes validate_and_load_authorization_record cleanly!
+    mock_repo_auth = _make_mock_sealed_auth_repo(tmp_path, prov=prov, name="mock_repo_auth")
+    monkeypatch.setattr(mod, "REPO_ROOT", mock_repo_auth)
     good_auth = tmp_path / "good_live_auth.json"
-    _write_mock_auth_record(good_auth, prov=prov, use_live_repo_hashes=True)
+    _write_mock_auth_record(good_auth, prov=prov, repo_root=mock_repo_auth, use_live_repo_hashes=True)
     loaded = mod.validate_and_load_authorization_record(
         good_auth,
         expected_git_head=prov["git_head"],
         expected_oci_tree_sha1=prov["oci_tree_sha1"],
         expected_frozen_estimator_commit=prov["frozen_estimator_commit"],
-        repo_root=REPO_ROOT,
+        repo_root=mock_repo_auth,
         expected_claim_root=mod._ONE_SHOT_CLAIM_REGISTRY_DIR,
         verify_live_artifact_hashes=True,
     )
@@ -2204,8 +2255,10 @@ def test_astra11_m1_p1_05_pre_claim_companion_reconciliation_on_resume(
     monkeypatch.setattr(mod, "verify_clean_frozen_provenance", lambda *a, **kw: (True, "ok"))
     monkeypatch.setattr(mod, "_acquire_one_shot_execution_claim", _fail_if_claim)
 
+    mock_repo_res = _make_mock_sealed_auth_repo(tmp_path, prov=prov, name="mock_repo_res")
+    monkeypatch.setattr(mod, "REPO_ROOT", mock_repo_res)
     auth_p = tmp_path / "auth_resume.json"
-    _write_mock_auth_record(auth_p, prov=prov, use_live_repo_hashes=True)
+    _write_mock_auth_record(auth_p, prov=prov, repo_root=mock_repo_res, use_live_repo_hashes=True)
 
     out_dir = tmp_path / "resumed_out"
     out_dir.mkdir()
@@ -2322,3 +2375,476 @@ def test_hg11_p3_p0_01_noncanonical_claim_root_and_offline_auth_bindings(tmp_pat
     )
     with pytest.raises(mod.SealedVerificationError, match="dgp_generator"):
         mod.verify_sealed_run(out_gen, **_verify_kw(inf_gen))
+
+
+# ---------------------------------------------------------------------------
+# 7. External Astra M1 Cycle-3 Targeted Regression Suite (P0-04, P0-07, C2-P1-07)
+# ---------------------------------------------------------------------------
+
+
+def test_astra11_c3_p0_04_variant_loader_rejects_duplicate_and_bad_keys(tmp_path: Path) -> None:
+    """ASTRA11-M1-P0-04 (Cycle 3): _load_variant_jobs MUST reject colliding job_keys across files,
+    filename/job_key mismatches, and non-strict-int draw_idx!"""
+    vdir = tmp_path / "jobs" / "round11_unified"
+    vdir.mkdir(parents=True)
+    (vdir / "law1__d0__factual.json").write_text(
+        json.dumps({"job_key": "law1__d0__factual", "draw_idx": 0}), encoding="utf-8"
+    )
+    (vdir / "law1__d0__factual_dup.json").write_text(
+        json.dumps({"job_key": "law1__d0__factual", "draw_idx": 0}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate job_key"):
+        mod._load_variant_jobs(vdir)
+
+    vdir2 = tmp_path / "jobs2" / "round11_unified"
+    vdir2.mkdir(parents=True)
+    (vdir2 / "law1__d0__factual.json").write_text(
+        json.dumps({"job_key": "law1__d0__factual", "draw_idx": "0"}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-strict-int"):
+        mod._load_variant_jobs(vdir2)
+
+
+def test_astra11_c3_p0_07_approval_reports_chronology_and_5artifact_offline_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-P0-07 (Cycle 3):
+    1. Unrelated repo docs with matching SHA-256s MUST be rejected by validate_and_load_authorization_record!
+    2. Initial claim acquisition binds authorization_record_sha256 AND --resume-interrupted-run rejects swapping it!
+    3. Offline verify_sealed_run() MUST reject archives with jobs completed/emitted BEFORE authorized_utc!
+    4. Offline verify_sealed_run() MUST reject archives where ANY of the 4 non-generator locked_artifact_sha256s
+       disagrees with immutable git <exp_head> blobs (even when run_meta & claim hashes are rebuilt)!"""
+    # 1) Unrelated repo docs with matching SHA-256s rejected!
+    prov = _mock_clean_provenance()
+    mr = _make_mock_sealed_auth_repo(tmp_path, prov=prov, name="mock_repo_c3_p0_07")
+    unrel_auth = tmp_path / "unrel_auth.json"
+    _write_mock_auth_record(unrel_auth, prov=prov, repo_root=mr, use_live_repo_hashes=True)
+    udoc = json.loads(unrel_auth.read_text(encoding="utf-8"))
+    for role, rel in (("honesty", "README.md"), ("auditor", "NOTES.md"), ("astra_bridge", "OTHER.md")):
+        udoc["verdicts"][role]["report_path"] = rel
+        udoc["verdicts"][role]["report_sha256"] = hashlib.sha256((mr / rel).read_bytes()).hexdigest()
+    unrel_auth.write_text(json.dumps(udoc, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="canonical round 11"):
+        mod.validate_and_load_authorization_record(
+            unrel_auth,
+            expected_git_head=prov["git_head"],
+            expected_oci_tree_sha1=prov["oci_tree_sha1"],
+            expected_frozen_estimator_commit=prov["frozen_estimator_commit"],
+            repo_root=mr,
+            verify_live_artifact_hashes=True,
+        )
+
+    # 2) Initial claim binds authorization_record_sha256 & blocks swapping on resume!
+    res_out = tmp_path / "claim_bind_out"
+    res_reg = tmp_path / "claim_bind_holder" / ".r11_sealed_one_shot_claims"
+    auth_sha_a = "a" * 64
+    auth_sha_b = "b" * 64
+    h1 = mod._acquire_one_shot_execution_claim(
+        res_out,
+        provenance=prov,
+        resume_interrupted_run=False,
+        authorization_record_sha256=auth_sha_a,
+        _claim_root_override=res_reg,
+    )
+    claim_disk = json.loads((res_reg / f"{mod.SUITE_NAME}.claim.json").read_text(encoding="utf-8"))
+    assert claim_disk["authorization_record_sha256"] == auth_sha_a
+    mod._mark_one_shot_claim_interrupted(h1, reason="preemption")
+    h1.release()
+    with pytest.raises(RuntimeError, match="authorization_record_sha256 mismatch"):
+        mod._acquire_one_shot_execution_claim(
+            res_out,
+            provenance=prov,
+            resume_interrupted_run=True,
+            authorization_record_sha256=auth_sha_b,
+            _claim_root_override=res_reg,
+        )
+
+    # Helper to build a live-HEAD archive with all 5 real git-authenticated locked artifact SHAs
+    live_head = dev_adj._git_head_sha()
+    live_locked = mod._git_locked_artifact_sha256s_for_commit(live_head, repo_root=REPO_ROOT)
+
+    def _build_live_head_archive(subname: str) -> tuple[Path, Path, dict[str, Any]]:
+        out_c = tmp_path / subname / "r11_out"
+        clm_c = tmp_path / subname / ".r11_sealed_one_shot_claims"
+        prov_l = _mock_clean_provenance()
+        prov_l["git_head"] = live_head
+        prov_l["frozen_estimator_commit"] = live_head
+        prov_l["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_head, "clean", "none")
+        prov_l["adv_r11_sealed_generator_sha256"] = live_locked["dgp_generator"]
+        prov_l["locked_artifact_sha256s"] = dict(live_locked)
+        monkeypatch.setattr(
+            sys.modules[__name__], "_mock_clean_provenance", lambda: json.loads(json.dumps(prov_l))
+        )
+        inf_c = _populate_mock_r11_sealed_run(out_c, claim_reg=clm_c)
+        monkeypatch.undo()
+        return out_c, clm_c, inf_c
+
+    # 3) Jobs/claim completed BEFORE authorized_utc (even when run_start_utc >= authorized_utc!) MUST fail!
+    out_chr, clm_chr, inf_chr = _build_live_head_archive("chronology_attack")
+    auth_p = out_chr / mod.AUTHORIZATION_RECORD_FILENAME
+    adoc = json.loads(auth_p.read_text(encoding="utf-8"))
+    adoc["authorized_utc"] = "2035-01-01T00:00:00Z"
+    new_auth_sha = mod._durable_write_raw_bytes(
+        auth_p, (json.dumps(adoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+    meta_p = out_chr / "run_meta.json"
+    mdoc = json.loads(meta_p.read_text(encoding="utf-8"))
+    mdoc["authorization_record_sha256"] = new_auth_sha
+    mdoc["run_start_utc"] = "2035-01-01T00:05:00Z"
+    mdoc["run_end_utc"] = "2035-01-01T00:05:03Z"
+    mod._atomic_write_json(meta_p, mdoc)
+    new_meta_sha = mod._sha256_file(meta_p)
+    for cp in (out_chr / mod.ONE_SHOT_CLAIM_FILENAME, clm_chr / f"{mod.SUITE_NAME}.claim.json"):
+        cdoc = json.loads(cp.read_text(encoding="utf-8"))
+        cdoc["authorization_record_sha256"] = new_auth_sha
+        cdoc["run_meta_sha256"] = new_meta_sha
+        mod._atomic_write_json(cp, cdoc)
+    inf_chr["auth_sha"] = new_auth_sha
+    inf_chr["claim_sha"] = mod._sha256_file(out_chr / mod.ONE_SHOT_CLAIM_FILENAME)
+    with pytest.raises(mod.SealedVerificationError, match="not yet valid|outside authorization window|precedes"):
+        mod.verify_sealed_run(
+            out_chr,
+            **_verify_kw(
+                inf_chr,
+                expected_git_head=live_head,
+                expected_generator_sha256=live_locked["dgp_generator"],
+                expected_frozen_estimator_commit=live_head,
+            ),
+        )
+    # 3b) Even if claimed_utc is ALSO forged inside [authorized_utc, expires_utc], pre-auth commitment/ledger timestamps MUST fail!
+    for cp in (out_chr / mod.ONE_SHOT_CLAIM_FILENAME, clm_chr / f"{mod.SUITE_NAME}.claim.json"):
+        cdoc = json.loads(cp.read_text(encoding="utf-8"))
+        cdoc["claimed_utc"] = "2035-01-01T00:05:00Z"
+        cdoc["scoring_locked_utc"] = "2035-01-01T00:05:02Z"
+        cdoc["completed_utc"] = "2035-01-01T00:05:03Z"
+        mod._atomic_write_json(cp, cdoc)
+    inf_chr["claim_sha"] = mod._sha256_file(out_chr / mod.ONE_SHOT_CLAIM_FILENAME)
+    with pytest.raises(mod.SealedVerificationError, match="not yet valid|outside authorization window|precedes"):
+        mod.verify_sealed_run(
+            out_chr,
+            **_verify_kw(
+                inf_chr,
+                expected_git_head=live_head,
+                expected_generator_sha256=live_locked["dgp_generator"],
+                expected_frozen_estimator_commit=live_head,
+            ),
+        )
+
+    # 4) Inconsistent non-generator locked_artifact_sha256s (protocol/anti_cheating/dev_runner/sealed_runner) MUST fail!
+    out_art, clm_art, inf_art = _build_live_head_archive("non_gen_artifact_attack")
+    auth_p2 = out_art / mod.AUTHORIZATION_RECORD_FILENAME
+    adoc2 = json.loads(auth_p2.read_text(encoding="utf-8"))
+    for k_ng in ("protocol", "anti_cheating", "dev_runner", "sealed_runner"):
+        adoc2["locked_artifact_sha256s"][k_ng] = "7" * 64
+    new_auth_sha2 = mod._durable_write_raw_bytes(
+        auth_p2, (json.dumps(adoc2, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+    meta_p2 = out_art / "run_meta.json"
+    mdoc2 = json.loads(meta_p2.read_text(encoding="utf-8"))
+    mdoc2["authorization_record_sha256"] = new_auth_sha2
+    mod._atomic_write_json(meta_p2, mdoc2)
+    new_meta_sha2 = mod._sha256_file(meta_p2)
+    for cp in (out_art / mod.ONE_SHOT_CLAIM_FILENAME, clm_art / f"{mod.SUITE_NAME}.claim.json"):
+        cdoc2 = json.loads(cp.read_text(encoding="utf-8"))
+        cdoc2["authorization_record_sha256"] = new_auth_sha2
+        cdoc2["run_meta_sha256"] = new_meta_sha2
+        mod._atomic_write_json(cp, cdoc2)
+    inf_art["auth_sha"] = new_auth_sha2
+    inf_art["claim_sha"] = mod._sha256_file(out_art / mod.ONE_SHOT_CLAIM_FILENAME)
+    with pytest.raises(mod.SealedVerificationError, match="locked_artifact_sha256s"):
+        mod.verify_sealed_run(
+            out_art,
+            **_verify_kw(
+                inf_art,
+                expected_git_head=live_head,
+                expected_generator_sha256=live_locked["dgp_generator"],
+                expected_frozen_estimator_commit=live_head,
+            ),
+        )
+
+
+def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_perturbation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-C2-P1-07 (Cycle 3): A 5e-10 perturbation in scorecard_r11_strict.json (or 1-byte
+    edit in scorecard_r11_strict.md / per_law_r11_strict.csv) MUST fail offline verify_sealed_run()!"""
+    mini_study = FactualStudy(
+        study_id="r11_c3_exact_sc_0",
+        outcome_type="binary",
+        modality="tabular_only",
+        X_manual_ctx=np.linspace(-1.0, 1.0, 8, dtype=np.float64).reshape(8, 1),
+        X_manual_q=np.linspace(-0.8, 0.8, 4, dtype=np.float64).reshape(4, 1),
+        manual_feature_names=("x0",),
+        A_ctx=np.array([0, 1, 0, 1, 0, 1, 0, 1], dtype=np.int64),
+        Y_ctx=np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64),
+        n_q=4,
+    )
+
+    @dataclass(frozen=True)
+    class _MiniTruthExact:
+        ate_pop: float = 0.10
+        ate_query: float = 0.10
+        mu0_q: np.ndarray = None  # type: ignore[assignment]
+        mu1_q: np.ndarray = None  # type: ignore[assignment]
+        cate_q: np.ndarray = None  # type: ignore[assignment]
+        propensity_q: np.ndarray = None  # type: ignore[assignment]
+        outcome_scale: float = 0.50
+        eif_se_n: float = 0.05
+        eif_se_available: bool = True
+        structurally_identified: bool = True
+        identification_status: str = "point_identified"
+        ate_feasible: bool = True
+        ate_infeasibility_kind: str | None = None
+        cate_feasible: bool = True
+        cate_is_null_or_underpowered: bool = False
+        has_unseen_capture_shift: bool = False
+        unseen_capture_mask_q: np.ndarray | None = None
+        unsupported_query_mask_q: np.ndarray | None = None
+        horizon: float | None = None
+        sharp_stratified_ate_bound: tuple[float, float] | None = None
+        unstratified_manski_ate_bound: tuple[float, float] | None = (-0.4, 0.6)
+        sigma0_sq_q: np.ndarray | None = None
+        sigma1_sq_q: np.ndarray | None = None
+        metadata: dict[str, Any] = None  # type: ignore[assignment]
+
+    mini_truth = _MiniTruthExact(
+        mu0_q=np.array([0.30, 0.35, 0.40, 0.45], dtype=np.float64),
+        mu1_q=np.array([0.40, 0.45, 0.50, 0.55], dtype=np.float64),
+        cate_q=np.array([0.10, 0.10, 0.10, 0.10], dtype=np.float64),
+        propensity_q=np.full(4, 0.5, dtype=np.float64),
+        metadata={"cate_structure": "none"},
+    )
+
+    @dataclass(frozen=True)
+    class _MiniLawExact:
+        law_id: str = "mock_c3_exact_law"
+        family_id: str = "f1_skewed_bin"
+        stress_family: str = "F1"
+        evaluation_group: str = "calibration_hte"
+        outcome_type: str = "binary"
+        modality: str = "tabular_only"
+        draws: tuple[int, ...] = (0,)
+        structurally_identified: bool = True
+        identification_status: str = "point_identified"
+        ate_feasible: bool = True
+        ate_infeasibility_kind: str | None = None
+        cate_feasible: bool = True
+        cate_is_null_or_underpowered: bool = False
+        has_unseen_capture_shift: bool = False
+        has_numeric_ablations: bool = False
+        numeric_unit_regime: str | None = None
+        cate_structure: str = "none"
+        manifest_sha256: str = _MOCK_MANIFEST
+
+        def sample_draw(self, draw_idx: int) -> tuple[FactualStudy, _MiniTruthExact]:
+            return mini_study, mini_truth
+
+    mini_law = _MiniLawExact()
+    fake_mod = types.ModuleType("benchmarks.swarm_bench_v1.adversarial_healthcare_r11_dgps")
+    fake_mod.get_adversarial_healthcare_r11_sealed_laws = lambda: (mini_law,)  # type: ignore[attr-defined]
+    fake_mod.apply_r11_numeric_control = lambda study, **kw: study  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "benchmarks.swarm_bench_v1.adversarial_healthcare_r11_dgps", fake_mod)
+    monkeypatch.setattr(mod, "EXPECTED_N_LAWS", 1)
+    monkeypatch.setattr(mod, "EXPECTED_N_DRAWS", 1)
+    monkeypatch.setattr(mod, "EXPECTED_TOTAL_JOBS", 3)
+
+    live_head = dev_adj._git_head_sha()
+    live_locked = mod._git_locked_artifact_sha256s_for_commit(live_head, repo_root=REPO_ROOT)
+    prov = _mock_clean_provenance()
+    prov["git_head"] = live_head
+    prov["frozen_estimator_commit"] = live_head
+    prov["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_head, "clean", "none")
+    prov["adv_r11_sealed_generator_sha256"] = live_locked["dgp_generator"]
+    prov["locked_artifact_sha256s"] = dict(live_locked)
+
+    orig_out = tmp_path / "exact_vm" / "sealed_out"
+    orig_claims = tmp_path / "exact_vm" / ".r11_sealed_one_shot_claims"
+    handle = mod._acquire_one_shot_execution_claim(
+        orig_out, provenance=prov, resume_interrupted_run=False, _claim_root_override=orig_claims
+    )
+    pred_dir, jobs_root, commits_dir = orig_out / "predictions", orig_out / "jobs", orig_out / "commitments"
+    sdig = mini_study.input_digest()
+    commitments: list[dict[str, Any]] = []
+    recs_by_var: dict[str, dict[str, dict[str, Any]]] = {v: {} for v in mod.EXPECTED_VARIANTS}
+    for variant in mod.EXPECTED_VARIANTS:
+        is_strict = variant in mod.STRICT_V3_VARIANTS
+        pred = (
+            _mock_pred("S3", n_ctx=8, n_q=4, ate_shift=0.0 if variant == "round11_unified" else 0.03)
+            if is_strict
+            else CausalPrediction(
+                mu0=np.full(4, 0.30, dtype=np.float64),
+                mu1=np.full(4, 0.40, dtype=np.float64),
+                cate=np.full(4, 0.10, dtype=np.float64),
+                propensity_q=np.full(4, 0.5, dtype=np.float64),
+                ate=0.10, ate_se=0.06, ate_ci_low=-0.02, ate_ci_high=0.22,
+                extra={"abstained": False},
+            )
+        )
+        art = mod.save_r11_prediction_npz(
+            pred, pred_dir, suite=mod.SUITE_NAME, variant=variant, law_id=mini_law.law_id,
+            draw_idx=0, control_kind="factual", study_id=mini_study.study_id, seed=0,
+            study_input_digest=sdig, require_v3_strict=is_strict,
+        )
+        comm = mod.make_emission_commitment(
+            art, suite=mod.SUITE_NAME, provenance=prov, claim_id=handle.claim_id,
+            claim_nonce=handle.run_nonce, runtime_sec=1.0,
+        )
+        commitments.append(comm)
+        rec = dev_adj._json_safe(
+            dev_adj._evaluate_single_prediction(
+                law=mini_law, draw_idx=0, control_kind="factual", study=mini_study,
+                truth=mini_truth, pred=pred, variant=variant, runtime_sec=1.0,
+                commit_sha=live_head, study_digest=sdig,
+            )
+        )
+        rec.update({
+            "suite": mod.SUITE_NAME, "seed": mod.EXPECTED_SEED, "study_id": mini_study.study_id,
+            "error": None, "traceback": None, "has_ctx_notes": False, "runtime_sec": 1.0,
+            "prediction_artifact": art, "worktree_content_sha256": prov["worktree_content_sha256"],
+            "claim_id": handle.claim_id, "claim_nonce": handle.run_nonce,
+        })
+        _stamp_mock_job_prov(
+            rec, prov=prov, variant=variant, law_id=mini_law.law_id, draw_idx=0,
+            control_kind="factual", study_digest=sdig,
+        )
+        jk = f"{mini_law.law_id}__d0__factual"
+        recs_by_var[variant][jk] = rec
+        jp, cp = jobs_root / variant / f"{jk}.json", commits_dir / f"{variant}__{jk}.json"
+        mod._durable_atomic_write_json(jp, rec)
+        mod._durable_atomic_write_json(cp, comm, sanitize=False)
+        mod._record_completed_job_in_ledger(handle, job_path=jp, commit_path=cp, predictions_dir=pred_dir, comm=comm)
+
+    comm_path = orig_out / "emission_commitments.jsonl"
+    comm_path.write_text(
+        "\n".join(
+            json.dumps(c, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            for c in sorted(commitments, key=lambda x: (x["variant"], x["law_id"], x["draw_idx"], x["control_kind"]))
+        ) + "\n",
+        encoding="utf-8",
+    )
+    comm_sha = mod._sha256_file(comm_path)
+    tc_path = orig_out / "frozen_text_controls.json"
+    mod._atomic_write_json(
+        tc_path,
+        {
+            "schema_version": mod.FROZEN_TEXT_CONTROLS_SCHEMA_VERSION, "suite": mod.SUITE_NAME,
+            "n_note_bearing_studies": 0, "summary": mod.summarize_frozen_text_controls([]), "entries": [],
+        },
+    )
+    tc_sha = mod._sha256_file(tc_path)
+    g6_sha, ca_sha, g6_norm = _write_companion_and_gate6(orig_out, prov=prov, include_companion=True)
+    ca_loaded = dev_adj.validate_and_load_companion_attestations(orig_out / mod.COMPANION_ATTESTATIONS_FILENAME)
+    auth_sha = _write_mock_auth_record(orig_out / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov, durable_root=orig_claims)
+    now_iso = mod._utc_now_iso()
+    meta_path = orig_out / "run_meta.json"
+    mod._atomic_write_json(
+        meta_path,
+        {
+            "schema_version": mod.SEALED_RUN_SCHEMA_VERSION, "suite": mod.SUITE_NAME,
+            "blind_sealed_status": "ACTIVE", "seed": mod.EXPECTED_SEED,
+            "n_laws": 1, "n_draws": 1, "n_jobs_expected": 3, "n_jobs_committed": 3,
+            "n_errors": 0, "n_resumed": 0, "workers": 1, "run_start_utc": now_iso,
+            "run_end_utc": now_iso, "calendar_wall_time_sec": 3.0, "sum_job_wall_time_sec": 3.0,
+            "emission_commitments_sha256": comm_sha, "gate6_probes_sha256": g6_sha,
+            "companion_attestations_sha256": ca_sha, "authorization_record_sha256": auth_sha,
+            "code_provenance": prov,
+        },
+    )
+    meta_sha = mod._sha256_file(meta_path)
+    sc = dev_adj.score_records(
+        recs_by_var["round11_unified"], recs_by_var["v35_base"],
+        r10_base_all=recs_by_var["round10_unified"], laws=(mini_law,), threshold_profile="r11_strict",
+        gate6_report=g6_norm, suite_label=mod.SUITE_NAME, manifest_sha256=_MOCK_MANIFEST,
+        cand_dir_str=str(jobs_root / "round11_unified"), base_dir_str=str(jobs_root / "v35_base"),
+        r10_base_dir_str=str(jobs_root / "round10_unified"), execution_n_errors=0,
+        n_committed_override=1, expected_candidate_commit_sha=live_head, expected_v35_commit_sha=live_head,
+        expected_r10_commit_sha=live_head, expected_frozen_candidate_commit_sha=live_head,
+        expected_baseline_oci_tree_sha1=_MOCK_OCI_TREE, companion_attestations=ca_loaded,
+    )
+    mod._write_r11_scorecard_files(orig_out, sc)
+    sc_p = orig_out / "scorecard_r11_strict.json"
+    md_p = orig_out / "scorecard_r11_strict.md"
+    csv_p = orig_out / "per_law_r11_strict.csv"
+    orig_sc_bytes = sc_p.read_bytes()
+    orig_md_bytes = md_p.read_bytes()
+    orig_csv_bytes = csv_p.read_bytes()
+    orig_sc_sha = mod._sha256_file(sc_p)
+
+    mod._lock_one_shot_claim_for_scoring(
+        handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+        text_controls_sha256=tc_sha, gate6_probes_sha256=g6_sha,
+        companion_attestations_sha256=ca_sha, authorization_record_sha256=auth_sha,
+    )
+    claim_sha = mod._complete_one_shot_execution_claim(
+        handle, emission_commitments_sha256=comm_sha, run_meta_sha256=meta_sha,
+        text_controls_sha256=tc_sha, gate6_probes_sha256=g6_sha,
+        companion_attestations_sha256=ca_sha, authorization_record_sha256=auth_sha,
+        scorecard_sha256=orig_sc_sha,
+    )
+    handle.release()
+
+    def _run_verify(out_dir: Path, clm_dir: Path, exp_claim_sha: str) -> dict[str, Any]:
+        return mod.verify_sealed_run(
+            out_dir,
+            expected_git_head=live_head,
+            expected_manifest_sha256=_MOCK_MANIFEST,
+            expected_generator_sha256=live_locked["dgp_generator"],
+            expected_frozen_estimator_commit=live_head,
+            expected_commitments_sha256=comm_sha,
+            expected_claim_sha256=exp_claim_sha,
+            expected_gate6_sha256=g6_sha,
+            expected_companion_attestations_sha256=ca_sha,
+            expected_auth_record_sha256=auth_sha,
+            require_text_controls=True,
+            recompute_scorecard=True,
+            claim_root=clm_dir,
+        )
+
+    # 1) Unmodified exact scorecard passes byte-exact offline reconstruction with authoritative_sealed_verified == True!
+    rep_ok = _run_verify(orig_out, orig_claims, claim_sha)
+    assert rep_ok["scorecard_recomputed"] is True
+    assert rep_ok["full_scorecard_verified"] is True
+    assert rep_ok["authoritative_sealed_verified"] is True
+
+    # 2) 1-byte tamper in scorecard_r11_strict.md MUST fail closed!
+    md_p.write_bytes(orig_md_bytes + b" ")
+    try:
+        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*md|scorecard_r11_strict.md"):
+            _run_verify(orig_out, orig_claims, claim_sha)
+    finally:
+        md_p.write_bytes(orig_md_bytes)
+
+    # 3) 1-byte tamper in per_law_r11_strict.csv MUST fail closed!
+    csv_p.write_bytes(orig_csv_bytes + b" ")
+    try:
+        with pytest.raises(mod.SealedVerificationError, match="Byte-exact.*csv|per_law_r11_strict.csv"):
+            _run_verify(orig_out, orig_claims, claim_sha)
+    finally:
+        csv_p.write_bytes(orig_csv_bytes)
+
+    # 4) 5e-10 perturbation in scorecard_r11_strict.json (with re-hashed scorecard_sha256 in claim!)
+    # MUST fail closed BOTH natively AND when relocated!
+    sc_tampered = json.loads(orig_sc_bytes.decode("utf-8"))
+    sc_tampered["gates"]["gate1"]["ate_mae_ident"]["cand_common"] = float(
+        sc_tampered["gates"]["gate1"]["ate_mae_ident"]["cand_common"]
+    ) + 5e-10
+    mod._atomic_write_json(sc_p, sc_tampered)
+    sc_sha_tampered = mod._sha256_file(sc_p)
+    for cp in (orig_out / mod.ONE_SHOT_CLAIM_FILENAME, orig_claims / f"{mod.SUITE_NAME}.claim.json"):
+        cd = json.loads(cp.read_text(encoding="utf-8"))
+        cd["scorecard_sha256"] = sc_sha_tampered
+        mod._atomic_write_json(cp, cd)
+    tampered_claim_sha = mod._sha256_file(orig_out / mod.ONE_SHOT_CLAIM_FILENAME)
+
+    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact"):
+        _run_verify(orig_out, orig_claims, tampered_claim_sha)
+
+    # Relocated copy with the same 5e-10 perturbation MUST ALSO fail closed!
+    reloc_out = tmp_path / "reloc_exact" / "sealed_out"
+    reloc_claims = tmp_path / "reloc_exact" / ".r11_sealed_one_shot_claims"
+    shutil.copytree(orig_out, reloc_out)
+    shutil.copytree(orig_claims, reloc_claims)
+    shutil.rmtree(orig_out)
+    shutil.rmtree(orig_claims)
+    with pytest.raises(mod.SealedVerificationError, match="exact mismatch|Byte-exact"):
+        _run_verify(reloc_out, reloc_claims, tampered_claim_sha)

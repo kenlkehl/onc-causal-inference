@@ -168,8 +168,11 @@ validate_auth_record() {
   local vm_name="$6"
   local round_arg="$7"
   local claim_src="$8"
-  local cmd_str="$9"
-  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$auth_file" "$exp_head" "$exp_oci" "$repo_dir" "$mode_val" "$vm_name" "$round_arg" "$claim_src" "$cmd_str" <<'PY'
+  local claim_dst="$9"
+  local workdir_arg="${10}"
+  local cmd_str="${11}"
+  local dry_run_flag="${12}"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$auth_file" "$exp_head" "$exp_oci" "$repo_dir" "$mode_val" "$vm_name" "$round_arg" "$claim_src" "$claim_dst" "$workdir_arg" "$cmd_str" "$dry_run_flag" <<'PY'
 import datetime as dt, hashlib, json, math, pathlib, re, socket, subprocess, sys
 
 auth_path = pathlib.Path(sys.argv[1])
@@ -180,7 +183,10 @@ mode_val = sys.argv[5]
 vm_name = sys.argv[6]
 round_arg = sys.argv[7]
 claim_src = sys.argv[8]
-cmd_str = sys.argv[9]
+claim_dst = sys.argv[9]
+workdir_arg = sys.argv[10]
+cmd_str = sys.argv[11]
+dry_run_flag = int(sys.argv[12])
 
 hex40 = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 hex64 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
@@ -314,6 +320,11 @@ verdicts = rec.get("verdicts")
 if not isinstance(verdicts, dict) or set(verdicts.keys()) != {"honesty", "auditor", "astra_bridge"}:
     sys.exit("ERROR: --auth-record verdicts must have exact keys honesty, auditor, astra_bridge")
 seen_rshas = {}
+canon_rp_re = {
+    "honesty": re.compile(rf"\Adocs/swarm/round{rnd}/honesty_r{rnd}\.md\Z", re.ASCII),
+    "auditor": re.compile(rf"\Adocs/swarm/round{rnd}/internal_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z", re.ASCII),
+    "astra_bridge": re.compile(rf"\Adocs/swarm/round{rnd}/astra_audit_03_prefreeze(?:_c[1-9][0-9]*)?\.md\Z", re.ASCII),
+}
 for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("astra_bridge", ("PASS", "APPROVED"))):
     v = verdicts.get(role)
     if not isinstance(v, dict) or v.get("status") not in allowed:
@@ -330,21 +341,43 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
     if rsha in seen_rshas:
         sys.exit(f"ERROR: --auth-record {role} report_sha256 duplicates {seen_rshas[rsha]}")
     seen_rshas[rsha] = role
-    if v.get("report_path") is not None:
-        rp = v.get("report_path")
-        if not isinstance(rp, str) or not rp.strip():
-            sys.exit(f"ERROR: --auth-record {role} invalid report_path={rp!r}")
-        rp_rel = pathlib.Path(rp)
-        if rp_rel.is_absolute() or ".." in rp_rel.parts:
-            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must be a relative in-repo path")
-        rp_cand = repo_dir / rp_rel
-        if rp_cand.is_symlink():
-            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must not be a symlink")
-        rp_full = rp_cand.resolve()
-        if not rp_full.is_relative_to(repo_dir):
-            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} escapes repo_dir {repo_dir}")
-        if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
-            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
+    rp = v.get("report_path")
+    if not isinstance(rp, str) or not rp.strip():
+        sys.exit(f"ERROR: --auth-record {role} missing mandatory canonical report_path")
+    rp_rel = pathlib.Path(rp)
+    if rp_rel.is_absolute() or ".." in rp_rel.parts:
+        sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must be a relative in-repo path")
+    if not canon_rp_re[role].match(rp_rel.as_posix()):
+        sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} does not match canonical round {rnd} {role} approval report path")
+    rp_cand = repo_dir / rp_rel
+    if rp_cand.is_symlink():
+        sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} must not be a symlink")
+    rp_full = rp_cand.resolve()
+    if not rp_full.is_relative_to(repo_dir):
+        sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} escapes repo_dir {repo_dir}")
+    if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
+        sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
+    rtext = rp_full.read_text(encoding="utf-8", errors="replace")
+    h8 = rec["execution_head"][:8]
+    f8 = rec["frozen_estimator_commit"][:8]
+    o8 = rec["oci_tree_sha1"][:8]
+    if h8 not in rtext and f8 not in rtext:
+        sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized execution_head/frozen_estimator_commit")
+    if o8 not in rtext:
+        sys.exit(f"ERROR: --auth-record {role} report {rp!r} does not reference authorized oci_tree_sha1 ({o8})")
+    if role == "honesty":
+        if f"[APPROVED: R{rnd}_SEALED_UNSEAL]" not in rtext:
+            sys.exit(f"ERROR: --auth-record honesty report {rp!r} missing '[APPROVED: R{rnd}_SEALED_UNSEAL]' marker")
+    elif role == "auditor":
+        has_ok = (f"[APPROVED: R{rnd}_M3_INTERNAL_AUDIT]" in rtext) or ("[APPROVED: M3_PREFREEZE_INTERNAL_AUDIT]" in rtext)
+        has_blk = bool(re.search(r"(?im)^(?:#+\s*BLOCK\b|.*FINAL VERDICT\s*[-—:]\s*BLOCK\b|.*\[(?:HOLD|REJECT))", rtext))
+        if not has_ok or has_blk:
+            sys.exit(f"ERROR: --auth-record auditor report {rp!r} lacks M3 APPROVED marker or contains BLOCK/HOLD")
+    elif role == "astra_bridge":
+        has_pass = bool(re.search(r"(?im)^(?:#+\s*(?:PASS|APPROVED)\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*(?:PASS|APPROVED)\*{0,2}|Verdict\s*[-—:]\s*(?:PASS|APPROVED)\b)", rtext))
+        has_blk = bool(re.search(r"(?im)^(?:#+\s*BLOCK\b|\*{0,2}FINAL VERDICT\s*[-—:]\s*BLOCK\b)", rtext))
+        if not has_pass or has_blk:
+            sys.exit(f"ERROR: --auth-record astra_bridge report {rp!r} lacks explicit PASS/APPROVED verdict or contains BLOCK")
 
 pdd = rec.get("prior_dev_disposition")
 if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
@@ -379,6 +412,39 @@ cm_raw = custody.get("continuity_mode")
 if not isinstance(cm_raw, str) or cm_raw not in continuity_allow:
     sys.exit(f"ERROR: --auth-record claim_custody_authority.continuity_mode={cm_raw!r} not in {sorted(continuity_allow)}")
 
+# ASTRA11-M1-C2-P0-10: Bind --pull-claim-src / --workdir strictly to authorized durable_root!
+if mode_val == "gcp-spot":
+    if dry_run_flag == 0 and cm_raw == "pull_and_verify_sha256_before_stop" and (not claim_src or not claim_dst):
+        sys.exit("ERROR: --auth-record continuity_mode='pull_and_verify_sha256_before_stop' requires --pull-claim-src and --pull-claim-dst on live gcp-spot launches")
+    if claim_src:
+        cs_pure = pathlib.PurePosixPath(claim_src)
+        if ".." in cs_pure.parts or cs_pure.name != exp_claim_dir:
+            sys.exit(f"ERROR: --pull-claim-src={claim_src!r} must be canonical path ending with {exp_claim_dir!r}")
+        if not claim_src.startswith("~"):
+            cs_res = pathlib.Path(claim_src).resolve()
+            if cs_res != dr_res:
+                sys.exit(
+                    f"ERROR: --pull-claim-src={str(cs_res)!r} != authorized claim_custody_authority.durable_root={str(dr_res)!r}"
+                )
+        elif workdir_arg.startswith("~/"):
+            wd_pure = pathlib.PurePosixPath(workdir_arg)
+            if ".." in wd_pure.parts or cs_pure.parent != wd_pure.parent:
+                sys.exit(
+                    f"ERROR: --pull-claim-src={claim_src!r} must be the exact sibling {exp_claim_dir!r} of --workdir={workdir_arg!r}"
+                )
+        if workdir_arg and not workdir_arg.startswith("~"):
+            wd_sib = (pathlib.Path(workdir_arg).resolve().parent / exp_claim_dir).resolve()
+            if wd_sib != dr_res:
+                sys.exit(
+                    f"ERROR: --workdir sibling claim root ({wd_sib}) != authorized claim_custody_authority.durable_root ({dr_res})"
+                )
+elif mode_val == "local":
+    local_sib = (repo_dir.parent / exp_claim_dir).resolve()
+    if dr_res != local_sib:
+        sys.exit(
+            f"ERROR: local repo sibling claim root ({local_sib}) != authorized claim_custody_authority.durable_root ({dr_res})"
+        )
+
 if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
     sys.exit("ERROR: --auth-record missing coordinator_authorization='[UNSEAL_AUTHORIZED]'")
 
@@ -406,20 +472,20 @@ print(f"[launch_sweep] Authorization record verified: r{rnd} {rec['milestone']} 
 PY
 }
 
+AUTH_DURABLE_ROOT=""
 if [[ -n "$AUTH_RECORD" ]]; then
-  validate_auth_record "$AUTH_RECORD" "$EXPECTED_GIT_HEAD" "$EXPECTED_OCI_TREE" "$REPO" "$MODE" "$VM" "$ROUND_NUM" "$PULL_CLAIM_SRC" "$CMD"
-  # HG11-P3-P1-01: Backfill EXPECTED_GIT_HEAD and EXPECTED_OCI_TREE from authenticated --auth-record
-  # whenever CLI pins were omitted, so remote/local execution ALWAYS enforces commit & oci-tree pins!
-  if [[ -z "$EXPECTED_GIT_HEAD" || -z "$EXPECTED_OCI_TREE" ]]; then
-    AUTH_BACKFILL="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(d["execution_head"]); print(d["oci_tree_sha1"])' "$AUTH_RECORD")"
-    AUTH_HEAD_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '1p')"
-    AUTH_OCI_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '2p')"
-    if [[ -z "$EXPECTED_GIT_HEAD" ]]; then
-      EXPECTED_GIT_HEAD="$AUTH_HEAD_VAL"
-    fi
-    if [[ -z "$EXPECTED_OCI_TREE" ]]; then
-      EXPECTED_OCI_TREE="$AUTH_OCI_VAL"
-    fi
+  validate_auth_record "$AUTH_RECORD" "$EXPECTED_GIT_HEAD" "$EXPECTED_OCI_TREE" "$REPO" "$MODE" "$VM" "$ROUND_NUM" "$PULL_CLAIM_SRC" "$PULL_CLAIM_DST" "$WORKDIR" "$CMD" "$DRY_RUN"
+  # HG11-P3-P1-01 + ASTRA11-M1-C2-P0-10: Backfill EXPECTED_GIT_HEAD, EXPECTED_OCI_TREE, and
+  # AUTH_DURABLE_ROOT from authenticated --auth-record so remote/local execution ALWAYS enforces them!
+  AUTH_BACKFILL="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(d["execution_head"]); print(d["oci_tree_sha1"]); print(str(pathlib.Path(d["claim_custody_authority"]["durable_root"]).resolve()))' "$AUTH_RECORD")"
+  AUTH_HEAD_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '1p')"
+  AUTH_OCI_VAL="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '2p')"
+  AUTH_DURABLE_ROOT="$(printf '%s\n' "$AUTH_BACKFILL" | sed -n '3p')"
+  if [[ -z "$EXPECTED_GIT_HEAD" ]]; then
+    EXPECTED_GIT_HEAD="$AUTH_HEAD_VAL"
+  fi
+  if [[ -z "$EXPECTED_OCI_TREE" ]]; then
+    EXPECTED_OCI_TREE="$AUTH_OCI_VAL"
   fi
 fi
 
@@ -592,20 +658,37 @@ fi
 EOF
   fi
 
-  # ASTRA11-M1-P1-06: Register remote SHA-256 custody manifest generator on EXIT trap BEFORE
-  # running workload so partial outputs + claim/ledger custody are manifested even on nonzero exit!
+  # ASTRA11-M1-P1-06 + C2-P0-10: Register remote SHA-256 custody manifest generator on EXIT trap
+  # AND verify remote claim source matches exact workdir sibling & authorized durable_root BEFORE
+  # running workload!
   if [[ -n "$PULL_SRC" || -n "$PULL_CLAIM_SRC" ]]; then
     cat <<EOF
 
 MANIFEST_OUT="\$HOME/${REMOTE_MANIFEST}"
 PULL_OUT_DIR=""
 PULL_CLAIM_DIR=""
+AUTH_DURABLE_ROOT_EXPECTED=$(printf '%q' "$AUTH_DURABLE_ROOT")
 EOF
     if [[ -n "$PULL_SRC" ]]; then
       echo "PULL_OUT_DIR=${PULL_SRC_EXPR}"
     fi
     if [[ -n "$PULL_CLAIM_SRC" ]]; then
       echo "PULL_CLAIM_DIR=${PULL_CLAIM_SRC_EXPR}"
+      cat <<'CLAIMCHECK'
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$WORKDIR_RESOLVED" "$PULL_CLAIM_DIR" "$AUTH_DURABLE_ROOT_EXPECTED" <<'PY'
+import pathlib, sys
+wd = pathlib.Path(sys.argv[1]).expanduser().resolve()
+claim_dir = pathlib.Path(sys.argv[2]).expanduser().resolve()
+auth_dr = sys.argv[3]
+exp_sib = (wd.parent / claim_dir.name).resolve()
+if claim_dir != exp_sib:
+    sys.exit(f"ERROR: Remote --pull-claim-src ({claim_dir}) is not the exact sibling of WORKDIR ({wd})")
+if auth_dr:
+    auth_p = pathlib.Path(auth_dr).resolve()
+    if claim_dir != auth_p:
+        sys.exit(f"ERROR: Remote --pull-claim-src ({claim_dir}) != authorized durable_root ({auth_p})")
+PY
+CLAIMCHECK
     fi
     cat <<'PYBLOCK'
 MANIFEST_WRITTEN=0
@@ -651,7 +734,12 @@ for label, raw in targets:
             sys.exit(f"ERROR: Remote custody directory is empty ({label}): {root}")
         payload["missing_or_empty_roots"].append(label)
         continue
-    payload["roots"][label] = {"root_basename": root.name, "file_count": len(files), "files": files}
+    payload["roots"][label] = {
+        "root_basename": root.name,
+        "resolved_path": str(root),
+        "file_count": len(files),
+        "files": files,
+    }
 tmp = manifest_out.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 tmp.replace(manifest_out)
@@ -666,14 +754,21 @@ trap write_remote_custody_manifest EXIT
 PYBLOCK
   fi
 
+  # ASTRA11-M1-P1-06: Always execute workload in a child `bash -c` process so shell `exec`
+  # inside CMD can ONLY replace the child process and NEVER destroys our supervisory EXIT trap!
   if [[ "$MAX_RUNTIME_SEC" -gt 0 ]]; then
     cat <<EOF
-# Independent VM-side deadline guard (bounds compute lifetime even if local trap cannot fire).
-timeout --signal=TERM --kill-after=30 ${MAX_RUNTIME_SEC} bash -lc $(printf '%q' "$CMD")
+# Independent VM-side deadline guard (child process preserves supervisory EXIT trap even under exec!).
+WORKLOAD_RC=0
+timeout --signal=TERM --kill-after=30 ${MAX_RUNTIME_SEC} bash -c $(printf '%q' "$CMD") || WORKLOAD_RC=\$?
+exit "\$WORKLOAD_RC"
 EOF
   else
     cat <<EOF
-$CMD
+# Child supervisory boundary: shell \`exec\` in workload cannot destroy remote EXIT custody trap!
+WORKLOAD_RC=0
+bash -c $(printf '%q' "$CMD") || WORKLOAD_RC=\$?
+exit "\$WORKLOAD_RC"
 EOF
   fi
 }
@@ -902,8 +997,9 @@ verify_and_promote_local_custody() {
   local claim_dst="$5"
   local retained_manifest="$6"
   local remote_rc="$7"
-  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$manifest_file" "$out_stage" "$out_dst" "$claim_stage" "$claim_dst" "$retained_manifest" "$remote_rc" <<'PY'
-import hashlib, json, math, os, pathlib, shutil, sys
+  local auth_durable_root="$8"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$manifest_file" "$out_stage" "$out_dst" "$claim_stage" "$claim_dst" "$retained_manifest" "$remote_rc" "$auth_durable_root" <<'PY'
+import hashlib, json, math, os, pathlib, posixpath, shutil, sys
 
 manifest_path = pathlib.Path(sys.argv[1])
 targets = [
@@ -912,6 +1008,7 @@ targets = [
 ]
 retained_path = pathlib.Path(sys.argv[6]) if sys.argv[6] else None
 remote_rc = int(sys.argv[7])
+auth_durable_root = sys.argv[8]
 
 def _strict_loads(text):
     def _no_const(tok):
@@ -962,6 +1059,14 @@ for label, stage_raw, dst_raw in targets:
         sys.exit(f"ERROR: Zero files recorded for custody root {label!r}")
     if spec.get("file_count") != len(files):
         sys.exit(f"ERROR: Manifest file_count mismatch for {label!r}")
+    if label == "claim" and auth_durable_root:
+        rem_res = spec.get("resolved_path")
+        if not isinstance(rem_res, str) or not rem_res.strip() or not os.path.isabs(rem_res):
+            sys.exit("ERROR: Custody manifest claim root missing required absolute resolved_path for authorized durable_root verification")
+        if posixpath.normpath(rem_res) != posixpath.normpath(auth_durable_root):
+            sys.exit(
+                f"ERROR: Custody manifest claim resolved_path ({rem_res}) != authorized durable_root ({auth_durable_root})"
+            )
 
     stage = pathlib.Path(stage_raw).resolve()
     if not stage.is_dir():
@@ -1070,7 +1175,7 @@ if [[ -n "$PULL_SRC" || -n "$PULL_CLAIM_SRC" ]]; then
     RETAINED_MANIFEST="${PULL_CLAIM_DST}.custody_manifest_${RUN_ID}.json"
   fi
   echo "[launch_sweep] Pulling and verifying SHA-256 custody manifest..."
-  if ! "${CMD_SCP_MANIFEST[@]}" || ! verify_and_promote_local_custody "$LOCAL_MANIFEST" "$PULL_STAGE" "$PULL_DST" "$PULL_CLAIM_STAGE" "$PULL_CLAIM_DST" "$RETAINED_MANIFEST" "$REMOTE_RC"; then
+  if ! "${CMD_SCP_MANIFEST[@]}" || ! verify_and_promote_local_custody "$LOCAL_MANIFEST" "$PULL_STAGE" "$PULL_DST" "$PULL_CLAIM_STAGE" "$PULL_CLAIM_DST" "$RETAINED_MANIFEST" "$REMOTE_RC" "$AUTH_DURABLE_ROOT"; then
     echo "ERROR: Artifact/claim custody verification FAILED! Stopping VM (boot disk preserved for recovery)." >&2
     exit 87
   fi
