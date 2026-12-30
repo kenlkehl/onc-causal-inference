@@ -2286,6 +2286,7 @@ def _enc_num_km(nk: FittedNumKMSpec | None, aw: _ArrayStoreWriter) -> dict[str, 
         "val_scaler": _enc_fold_scaler(nk.val_scaler, aw),
         "cad_scaler": _enc_fold_scaler(nk.cad_scaler, aw),
         "r10_scale_aware": bool(nk.r10_scale_aware),
+        **({"r11_hier_dual_stats": True} if bool(nk.r11_hier_dual_stats) else {}),
         "is_pos_scale": [bool(x) for x in nk.is_pos_scale],
         "is_const_sink": [bool(x) for x in nk.is_const_sink],
         "proto_embs": aw.put(nk.proto_embs),
@@ -2342,6 +2343,7 @@ def _dec_num_km(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> 
         val_scaler=_dec_fold_scaler(d["val_scaler"], arrs),  # type: ignore[arg-type]
         cad_scaler=_dec_fold_scaler(d["cad_scaler"], arrs),  # type: ignore[arg-type]
         r10_scale_aware=bool(d["r10_scale_aware"]),
+        r11_hier_dual_stats=bool(d.get("r11_hier_dual_stats", False)),
         is_pos_scale=[bool(x) for x in d.get("is_pos_scale", [])],
         is_const_sink=[bool(x) for x in d.get("is_const_sink", [])],
         proto_embs=_get_arr(arrs, d.get("proto_embs")),
@@ -3501,6 +3503,9 @@ _ESTIMATOR_CFG_BOOL_KEYS = frozenset(
         "use_r10_cate_family_eb",
         "use_r10_bin_logodds_cal",
         "use_r10_prop_null_cand",
+        "use_r11_xmodal_k5_riesz",
+        "use_r11_ate_breadth_guard",
+        "use_r11_hier_numkm",
     }
 )
 _ESTIMATOR_CFG_INT_KEYS = frozenset(
@@ -3611,6 +3616,13 @@ _V35_CFG_KEYS: frozenset[str] = _V33_CFG_KEYS | frozenset(
         "use_r10_prop_null_cand",
     }
 )
+_OPTIONAL_V35_CFG_KEYS: frozenset[str] = frozenset(
+    {
+        "use_r11_xmodal_k5_riesz",
+        "use_r11_ate_breadth_guard",
+        "use_r11_hier_numkm",
+    }
+)
 _REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
     "NestedSmallBaseline": _BASE_CFG_KEYS,
     "UnifiedCausalPipelineV3": _V3_CFG_KEYS,
@@ -3620,16 +3632,21 @@ _REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
     "UnifiedCausalPipelineV34": _V33_CFG_KEYS,
     "UnifiedCausalPipelineV35": _V35_CFG_KEYS,
 }
+_OPTIONAL_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
+    "UnifiedCausalPipelineV35": _OPTIONAL_V35_CFG_KEYS,
+}
 
 
 def _validate_estimator_config(est_cls: str, est_cfg: Mapping[str, Any]) -> None:
     """Enforce exact class-versioned estimator_config schema, types, value domains, & flag rules."""
     ctx = "manifest.state.estimator_config"
     req_keys = _REQUIRED_CFG_KEYS_BY_CLASS[est_cls]
+    opt_keys = _OPTIONAL_CFG_KEYS_BY_CLASS.get(est_cls, frozenset())
+    allowed_keys = req_keys | opt_keys
     if not all(isinstance(k, str) for k in est_cfg.keys()):
         raise ValueError(f"{ctx} keys must be strings")
     cfg_keys = set(est_cfg.keys())
-    disallowed = sorted(cfg_keys - req_keys)
+    disallowed = sorted(cfg_keys - allowed_keys)
     if disallowed:
         raise ValueError(f"Disallowed estimator_config keys for {est_cls}: {disallowed}")
     missing = sorted(req_keys - cfg_keys)
@@ -3808,6 +3825,7 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             est_cfg["use_copy_forward_dedup"]
             or est_cfg["use_paraphrase_numkm"]
             or est_cfg["use_r10_scale_aware_numkm"]
+            or est_cfg["use_r11_hier_numkm"]
         )
         if exp_v35
         else False

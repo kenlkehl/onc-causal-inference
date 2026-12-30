@@ -1269,14 +1269,16 @@ def _dropped_propensity_resid_coupling_z(
     a_tr: np.ndarray,
     r0_s: np.ndarray,
     r1_s: np.ndarray,
+    *,
+    include_quadratic: bool = False,
 ) -> tuple[float, float]:
     """Swap- & affine-Y-invariant HC1 z-stats between dropped propensity logit and Y - mu_A.
 
     Tests whether propensity variation dropped by e_oal (Delta_eta = logit(e_in) - proj(logit(e_in)|logit(e_oal)))
     retains residual within-arm confounding with r_A = (Y - mu_A) / sd_Y.
-    Under ANY true pure IV, E[Delta_eta * r_A | A=a] = 0; under residual nonlinear/orthogonal
-    confounding captured by e_in and missed by mu_in, Delta_eta is strongly coupled to r_A
-    without IPW weight variance explosion.
+    Under ANY true pure IV, E[Delta_eta * r_A | A=a] = 0 and E[(Delta_eta^2 - E[Delta_eta^2]) * r_A | A=a] = 0;
+    under residual nonlinear/orthogonal confounding captured by e_in and missed by mu_in, Delta_eta
+    (or Delta_eta^2) is strongly coupled to r_A without IPW weight variance explosion.
     """
     n_tr = int(a_tr.size)
     if n_tr < 16:
@@ -1295,26 +1297,36 @@ def _dropped_propensity_resid_coupling_z(
     if float(np.dot(d_eta, d_eta)) <= 0.05 * var_e0:
         return 0.0, 0.0
 
-    u_pool = np.zeros(n_tr, dtype=np.float64)
-    z_arms: list[float] = []
-    for arm_v, r_arm in ((0, r0_s), (1, r1_s)):
-        ma = a_tr == arm_v
-        na = int(np.sum(ma))
-        if na < 6:
-            z_arms.append(0.0)
-            continue
-        de_a = d_eta[ma] - float(np.mean(d_eta[ma]))
-        ra_c = r_arm[ma] - float(np.mean(r_arm[ma]))
-        u_a = de_a * ra_c
-        u_pool[ma] = u_a
-        v_a = float(np.var(u_a, ddof=1)) / float(na)
-        m_a = abs(float(np.mean(u_a)))
-        z_arms.append((m_a / math.sqrt(v_a)) if v_a > 1e-18 else 0.0)
+    def _hc1_z_for_basis(basis_vec: np.ndarray) -> tuple[float, float]:
+        u_pool = np.zeros(n_tr, dtype=np.float64)
+        z_arms: list[float] = []
+        for arm_v, r_arm in ((0, r0_s), (1, r1_s)):
+            ma = a_tr == arm_v
+            na = int(np.sum(ma))
+            if na < 6:
+                z_arms.append(0.0)
+                continue
+            ba = basis_vec[ma] - float(np.mean(basis_vec[ma]))
+            ra_c = r_arm[ma] - float(np.mean(r_arm[ma]))
+            u_a = ba * ra_c
+            u_pool[ma] = u_a
+            v_a = float(np.var(u_a, ddof=1)) / float(na)
+            m_a = abs(float(np.mean(u_a)))
+            z_arms.append((m_a / math.sqrt(v_a)) if v_a > 1e-18 else 0.0)
+        v_p = float(np.var(u_pool, ddof=1)) / float(n_tr)
+        m_p = abs(float(np.mean(u_pool)))
+        z_pool = (m_p / math.sqrt(v_p)) if v_p > 1e-18 else 0.0
+        return float(z_pool), float(max(z_arms) if z_arms else 0.0)
 
-    v_p = float(np.var(u_pool, ddof=1)) / float(n_tr)
-    m_p = abs(float(np.mean(u_pool)))
-    z_pool = (m_p / math.sqrt(v_p)) if v_p > 1e-18 else 0.0
-    return float(z_pool), float(max(z_arms) if z_arms else 0.0)
+    zp_lin, za_lin = _hc1_z_for_basis(d_eta)
+    if not include_quadratic:
+        return zp_lin, za_lin
+    sd_de = float(np.std(d_eta))
+    if not math.isfinite(sd_de) or sd_de <= 1e-12:
+        return zp_lin, za_lin
+    d_q = np.clip((d_eta / sd_de) ** 2 - 1.0, -6.0, 6.0)
+    zp_q, za_q = _hc1_z_for_basis(d_q)
+    return float(max(zp_lin, zp_q)), float(max(za_lin, za_q))
 
 
 def fit_fold_local_oal_propensity_blend(
@@ -1336,6 +1348,7 @@ def fit_fold_local_oal_propensity_blend(
     eta_clip_by_fold: Mapping[int, float] | None = None,
     Z_extra_tr: np.ndarray | None = None,
     Z_extra_va: np.ndarray | None = None,
+    use_r11_ate_breadth_guard: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]:
     """Strictly D_{-k}-local Shortreed-Ertefaie outcome-adaptive L2 propensity & Riesz blend (R10 B1+).
 
@@ -1423,7 +1436,9 @@ def fit_fold_local_oal_propensity_blend(
     # Short-circuit with exact 0.0 ULP no-op whenever existing weights already have healthy ESS.
     _, ess_r0_in, _ = _within_arm_ess_and_leverage(al0_in_c[m0_tr])
     _, ess_r1_in, _ = _within_arm_ess_and_leverage(al1_in_c[m1_tr])
-    if min(ess_r0_in, ess_r1_in) >= 0.65:
+    ess_short_thr = 0.45 if use_r11_ate_breadth_guard else 0.65
+    ess_base_min = min(ess_r0_in, ess_r1_in)
+    if ess_base_min >= ess_short_thr:
         return e_va_arr, a0_va_out, a1_va_out, diag
 
     sd_y_tr = float(np.std(y_arr - float(np.mean(y_arr)), ddof=0))
@@ -1640,23 +1655,34 @@ def fit_fold_local_oal_propensity_blend(
     max_z_drop_pool = 0.0
     max_z_drop_arm = 0.0
     tau_grid = (0.25, 0.50, 0.75, 1.0)
+    z_dp_thr = 1.50 if use_r11_ate_breadth_guard else 1.80
+    z_da_thr = 1.75 if use_r11_ate_breadth_guard else 2.00
+    z_ate_thr = 1.00 if use_r11_ate_breadth_guard else 1.50
+    z_arm_thr = 1.35 if use_r11_ate_breadth_guard else 1.80
     for lam in lam_grid:
         e_o_in = e_oal_in_by_lam[lam]
         # Belt-and-suspenders arm-symmetric HC1 dropped-logit residual-confounding guard:
         # vetoes lam if dropped propensity logit retains residual confounding with Y - mu_A.
-        z_dp, z_da = _dropped_propensity_resid_coupling_z(e_in_c, e_o_in, a_tr, r0_s, r1_s)
+        z_dp, z_da = _dropped_propensity_resid_coupling_z(
+            e_in_c, e_o_in, a_tr, r0_s, r1_s, include_quadratic=use_r11_ate_breadth_guard
+        )
         max_z_drop_pool = max(max_z_drop_pool, z_dp)
         max_z_drop_arm = max(max_z_drop_arm, z_da)
-        if z_dp > 1.80 or z_da > 2.00:
+        if z_dp > z_dp_thr or z_da > z_da_thr:
             continue
         al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max_row)
         al1_o = np.clip(1.0 / e_o_in, 1.0, a_max_row)
         for tau in tau_grid:
             al0_t = (1.0 - tau) * al0_in_c + tau * al0_o
             al1_t = (1.0 - tau) * al1_in_c + tau * al1_o
+            if use_r11_ate_breadth_guard:
+                _, er0_t, _ = _within_arm_ess_and_leverage(al0_t[m0_tr])
+                _, er1_t, _ = _within_arm_ess_and_leverage(al1_t[m1_tr])
+                if min(er0_t, er1_t) < 1.15 * ess_base_min:
+                    continue
             j_t, v_t, z_ate_t, z_arm_t, b2_ate_t = _eval_j(al0_t, al1_t)
             # Nonparametric Hausman bias-shift guard: reject any candidate inducing significant shift
-            if z_ate_t > 1.50 or z_arm_t > 1.80:
+            if z_ate_t > z_ate_thr or z_arm_t > z_arm_thr:
                 continue
             if j_t < best_j - 1e-12:
                 best_j = j_t

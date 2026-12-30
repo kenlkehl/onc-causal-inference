@@ -2696,6 +2696,7 @@ def _route_and_collect_mentions(
     use_copy_forward_dedup: bool = False,
     use_wide_unit_scale: bool = False,
     use_r10_tight_scale: bool = False,
+    safe_pos_fallback: bool = False,
 ) -> _ClusterRawAggregation:
     """Independently route each mention to its best COMPATIBLE fixed tr centroid (unit + scale veto).
 
@@ -2805,8 +2806,12 @@ def _route_and_collect_mentions(
                     use_pos_ci = bool(c_pos is not None and c_pos[ci])
                     if use_pos_ci:
                         if sv_pos is None:
-                            continue
-                        sv = sv_pos
+                            if safe_pos_fallback:
+                                sv = sv_slog
+                            else:
+                                continue
+                        else:
+                            sv = sv_pos
                     else:
                         sv = sv_slog
                     # For exact-unit constant calibration sinks under R10, allow wide scale margin
@@ -2859,7 +2864,8 @@ def _route_and_collect_mentions(
             val = float(mset.values[idx])
             if not math.isfinite(val):
                 continue
-            sv = _slog1p(val)
+            sv_slog = _slog1p(val)
+            sv_pos = math.log(val) if val > 0.0 else None
             row_s = sims_u_masked[aid]
             uf_in = anchor_fams[aid]
             # Apply per-mention signed-log scale veto across all clusters; exact known-unit
@@ -2874,7 +2880,17 @@ def _route_and_collect_mentions(
                 )
             else:
                 eff_tols = tight_scale_tols
-            scale_ok = np.abs(sv - tcent.slog_meds) <= eff_tols
+            if bool(safe_pos_fallback) and has_r10_pos:
+                sv_vec = np.asarray(
+                    [
+                        sv_pos if (bool(tcent.is_pos_scale[ci]) and sv_pos is not None) else sv_slog
+                        for ci in range(k)
+                    ],
+                    dtype=np.float64,
+                )
+                scale_ok = np.abs(sv_vec - tcent.slog_meds) <= eff_tols
+            else:
+                scale_ok = np.abs(sv_slog - tcent.slog_meds) <= eff_tols
             cand_s = np.where(scale_ok, row_s, -2.0)
             best_c = int(np.argmax(np.round(cand_s, 12)))
             best_sim = float(cand_s[best_c])
@@ -3055,6 +3071,7 @@ def _extract_split_matrices(
     *,
     pos_log_bounds: list[tuple[float, float] | None] | None = None,
     use_r10_log_stats: bool = False,
+    r11_hier_dual_stats: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build raw value matrix (with NaNs) and raw cadence matrix (missingness + log1p counts)."""
     n = agg.last_raw.shape[0]
@@ -3124,18 +3141,34 @@ def _extract_split_matrices(
         if is_multi and col_mean is not None and col_delta is not None and col_min is not None and col_max is not None:
             if emit_pos and col_first is not None and col_log_last is not None and col_log_ratio is not None:
                 if use_r10_log_stats and col_abs_log_ratio is not None and col_log_first is not None and col_log_mean is not None and col_log_min is not None and col_log_max is not None:
-                    # Strictly log-space longitudinal summary (avoids redundant linear-scale duplicates)
-                    val_cols.extend(
-                        (
-                            col_log_ratio,
-                            col_abs_log_ratio,
-                            col_log_last,
-                            col_log_first,
-                            col_log_mean,
-                            col_log_min,
-                            col_log_max,
+                    if r11_hier_dual_stats:
+                        # R11 hierarchical dual-scale longitudinal summary: restores linear (mean, delta)
+                        # alongside dimensionless log-fold-change stats at the same 8-column budget.
+                        val_cols.extend(
+                            (
+                                col_log_ratio,
+                                col_abs_log_ratio,
+                                col_log_last,
+                                col_log_mean,
+                                col_log_min,
+                                col_log_max,
+                                col_mean,
+                                col_delta,
+                            )
                         )
-                    )
+                    else:
+                        # Strictly log-space longitudinal summary (avoids redundant linear-scale duplicates)
+                        val_cols.extend(
+                            (
+                                col_log_ratio,
+                                col_abs_log_ratio,
+                                col_log_last,
+                                col_log_first,
+                                col_log_mean,
+                                col_log_min,
+                                col_log_max,
+                            )
+                        )
                 else:
                     val_cols.extend((col_log_ratio, col_log_last, col_first, col_mean, col_delta, col_min, col_max))
             else:
@@ -3203,6 +3236,36 @@ def _r10_distributions_compatible(s_a: np.ndarray, s_b: np.ndarray) -> tuple[boo
     return True, ks_stat
 
 
+def _r11_parent_distributions_compatible(s_a: np.ndarray, s_b: np.ndarray) -> tuple[bool, float]:
+    """Round 11 R11-07: sample-size-adaptive distributional overlap + KS guard for parent pooling.
+
+    Separates distinct SI scales (e.g. 10x cm/mm, g/dL vs g/L, 18x mg/dL vs mmol/L) and distinct
+    high-separation biomarkers while avoiding finite-sample fragmentation of single-unit paraphrases.
+    """
+    if s_a.size == 0 or s_b.size == 0:
+        return True, 0.0
+    q10_a, q25_a, med_a, q75_a, q90_a = np.percentile(s_a, [10.0, 25.0, 50.0, 75.0, 90.0])
+    q10_b, q25_b, med_b, q75_b, q90_b = np.percentile(s_b, [10.0, 25.0, 50.0, 75.0, 90.0])
+    iqr_a = max(float(q75_a - q25_a), 0.25)
+    iqr_b = max(float(q75_b - q25_b), 0.25)
+    if abs(float(med_a) - float(med_b)) > max(1.05, 1.50 * max(iqr_a, iqr_b)):
+        return False, 1.0
+    ov = min(float(q90_a), float(q90_b)) - max(float(q10_a), float(q10_b))
+    if ov < 0.10 * max(min(iqr_a, iqr_b), 0.10):
+        return False, 1.0
+    ks_stat = 0.0
+    na, nb = int(s_a.size), int(s_b.size)
+    if min(na, nb) >= 6:
+        comb = np.concatenate([s_a, s_b])
+        cdf_a = np.searchsorted(s_a, comb, side="right").astype(np.float64) / float(na)
+        cdf_b = np.searchsorted(s_b, comb, side="right").astype(np.float64) / float(nb)
+        ks_stat = float(np.max(np.abs(cdf_a - cdf_b)))
+        ks_thr = min(0.65, 0.35 + 1.48 * math.sqrt(float(na + nb) / float(max(na * nb, 1))))
+        if ks_stat > ks_thr:
+            return False, ks_stat
+    return True, ks_stat
+
+
 def _r10_build_1d_rbf_columns(
     V_tr: np.ndarray,
     V_va: np.ndarray,
@@ -3210,6 +3273,8 @@ def _r10_build_1d_rbf_columns(
     col_names: Sequence[str],
     *,
     max_clusters_rbf: int = 8,
+    min_coverage_frac: float = 0.0,
+    compact_r11: bool = False,
     specs_out: list[tuple[int, np.ndarray, np.ndarray, list[float], list[float]]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Round 10 T1b: strictly tr-fitted 1D multi-scale ECDF-quantile RBF basis (exact 0.0 query-batch independence).
@@ -3236,24 +3301,37 @@ def _r10_build_1d_rbf_columns(
     for j, nm in enumerate(col_names):
         pfx = nm.rsplit("__", 1)[0] if "__" in nm else nm
         if nm.endswith("__abs_log_ratio"):
-            band_specs: list[tuple[list[float], float]] = [
-                ([float(x) for x in np.linspace(0.06, 0.94, 7)], 0.10),
-                ([float(x) for x in np.linspace(0.12, 0.88, 4)], 0.25),
-            ]
+            if compact_r11:
+                band_specs: list[tuple[list[float], float]] = [
+                    ([float(x) for x in np.linspace(0.10, 0.90, 5)], 0.14),
+                ]
+            else:
+                band_specs = [
+                    ([float(x) for x in np.linspace(0.06, 0.94, 7)], 0.10),
+                    ([float(x) for x in np.linspace(0.12, 0.88, 4)], 0.25),
+                ]
         elif nm.endswith("__log_ratio"):
-            band_specs = [([float(x) for x in np.linspace(0.08, 0.92, 5)], 0.14)]
+            band_specs = [
+                ([float(x) for x in np.linspace(0.12, 0.88, 4)], 0.18)
+                if compact_r11
+                else ([float(x) for x in np.linspace(0.08, 0.92, 5)], 0.14)
+            ]
         elif nm.endswith("__last") and (pfx not in has_multi_prefix):
-            band_specs = [([float(x) for x in np.linspace(0.10, 0.90, 5)], 0.16)]
+            band_specs = [
+                ([float(x) for x in np.linspace(0.10, 0.90, 5)], 0.16)
+            ]
         else:
+            continue
+        col_t = V_tr[:, j]
+        fin_t = col_t[np.isfinite(col_t)]
+        if fin_t.size < 12:
+            continue
+        if min_coverage_frac > 0.0 and float(fin_t.size) / float(max(n_tr, 1)) < float(min_coverage_frac):
             continue
         if pfx not in seen_clusters:
             if len(seen_clusters) >= int(max_clusters_rbf):
                 continue
             seen_clusters.add(pfx)
-        col_t = V_tr[:, j]
-        fin_t = col_t[np.isfinite(col_t)]
-        if fin_t.size < 12:
-            continue
         u_vals, u_cnts = np.unique(np.sort(fin_t), return_counts=True)
         if u_vals.size < 6:
             continue
@@ -3304,6 +3382,7 @@ def _r10_build_ecdf_hinge_columns(
     col_names: Sequence[str],
     *,
     eligible_suffixes: tuple[str, ...] = ("__last", "__delta", "__log_ratio"),
+    min_coverage_frac: float = 0.0,
     specs_out: list[tuple[int, np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Round 10 T1b: strictly tr-fitted empirical-CDF rank u_c = 2*F_hat - 1 and 3 quantile hinges."""
@@ -3321,6 +3400,8 @@ def _r10_build_ecdf_hinge_columns(
         col_t = V_tr[:, j]
         fin_t = col_t[np.isfinite(col_t)]
         if fin_t.size < 8:
+            continue
+        if min_coverage_frac > 0.0 and float(fin_t.size) / float(max(n_tr, 1)) < float(min_coverage_frac):
             continue
         u_vals, u_cnts = np.unique(np.sort(fin_t), return_counts=True)
         if u_vals.size < 4:
@@ -3387,6 +3468,7 @@ def fit_transform_fold_num_km(
     use_paraphrase_numkm: bool = False,
     use_copy_forward_dedup: bool = False,
     use_r10_scale_aware_numkm: bool = False,
+    use_r11_hier_numkm: bool = False,
     return_model: bool = False,
 ) -> FoldNumKMResult:
     """Fit typed NumKM STRICTLY on ``tr_idx`` and project ``tr``, ``va``, and ``q`` independently.
@@ -3439,9 +3521,10 @@ def fit_transform_fold_num_km(
     pool_orig_ids = nz.tolist()
 
     # Per-anchor scale median & IQR strictly on tr (label-free scale guard).
-    # Under R10 scale-aware mode, strictly positive anchors use natural log ln(v) so tiny SI
-    # values (e.g. pg/mL = 1e-10 g/dL, ng = 1e-9 g) retain full logarithmic resolution!
-    r10_scale_aware = bool(use_r10_scale_aware_numkm)
+    # Under R10 scale-aware mode (or R11 hierarchical pooling), strictly positive anchors use natural
+    # log ln(v) so tiny SI values (e.g. pg/mL = 1e-10 g/dL, ng = 1e-9 g) retain full logarithmic resolution!
+    r11_hier = bool(use_r11_hier_numkm)
+    r10_scale_aware = bool(use_r10_scale_aware_numkm or r11_hier)
     anchor_vals: dict[int, list[float]] = {}
     anchor_raw_vals: dict[int, list[float]] = {}
     for aid_v, val_v in zip(tr_set.anchor_ids.tolist(), tr_set.values.tolist()):
@@ -3638,7 +3721,10 @@ def fit_transform_fold_num_km(
 
     use_para_routing = False
     r10_fine_tcent: _TypedCentroidSet | None = None
-    if (bool(use_paraphrase_numkm) or r10_scale_aware) and centering_applied and pool_embs_raw is not None:
+    if (
+        ((bool(use_paraphrase_numkm) or r10_scale_aware) and centering_applied and pool_embs_raw is not None)
+        or (r11_hier and pool_embs_raw is not None)
+    ):
         # Domain-general co-occurrence + paraphrase clustering on centered dense embeddings (strictly tr-only):
         # For compact template pools (<= 64), start each anchor as its own singleton; for larger pools,
         # initialize via typed spherical k-means (<= max_clusters) before paraphrase consolidation.
@@ -3840,6 +3926,109 @@ def fit_transform_fold_num_km(
                 del slog_groups[gj], const_groups[gj], pos_groups[gj]
             del mem_groups[gj], fam_groups[gj], med_groups[gj], iqr_groups[gj]
 
+        # Round 11 R11-07: Label-free 2-level hierarchical parent paraphrase consolidation +
+        # unsupervised Empirical-Bayes heterogeneity gate for selective fine-child retention.
+        parent_fine_children: list[list[int]] = []
+        fine_mem_snap: list[list[int]] = []
+        fine_fam_snap: list[str] = []
+        fine_slog_snap: list[np.ndarray] = []
+        fine_const_snap: list[bool] = []
+        if r11_hier and len(mem_groups) > 1:
+            fine_mem_snap = [list(m) for m in mem_groups]
+            fine_fam_snap = list(fam_groups)
+            fine_slog_snap = [s.copy() for s in slog_groups]
+            fine_const_snap = list(const_groups)
+            parent_fine_children = [[ci_f] for ci_f in range(len(mem_groups))]
+
+            def _group_pat_set(m_idx: Sequence[int]) -> set[int]:
+                ps: set[int] = set()
+                for a_m in m_idx:
+                    pv_d = pat_visits_by_pi.get(a_m)
+                    if pv_d:
+                        ps.update(pv_d.keys())
+                return ps
+
+            pat_sets_g: list[set[int]] = [_group_pat_set(m) for m in mem_groups]
+            while len(mem_groups) > 1:
+                best_p: tuple[float, tuple[str, int, str], tuple[str, int, str], int, int] | None = None
+                n_gp = len(mem_groups)
+                for gi in range(n_gp):
+                    if const_groups[gi]:
+                        continue
+                    mi = mem_groups[gi]
+                    fi = fam_groups[gi]
+                    vi_c = pool_w[mi] @ pool_dense_c[mi]
+                    vi_c /= max(float(np.linalg.norm(vi_c)), 1e-12)
+                    vi_r = pool_w[mi] @ pool_embs_raw[mi]
+                    vi_r /= max(float(np.linalg.norm(vi_r)), 1e-12)
+                    psi = pat_sets_g[gi]
+                    for gj in range(gi + 1, n_gp):
+                        if const_groups[gj]:
+                            continue
+                        mj = mem_groups[gj]
+                        fj = fam_groups[gj]
+                        if not _units_compatible(fi, fj):
+                            continue
+                        if pos_groups[gi] != pos_groups[gj]:
+                            continue
+                        if any((min(a, b), max(a, b)) in cannot_merge_pairs for a in mi for b in mj):
+                            continue
+                        ok_pdist, ks_p = _r11_parent_distributions_compatible(slog_groups[gi], slog_groups[gj])
+                        if not ok_pdist:
+                            continue
+                        vj_c = pool_w[mj] @ pool_dense_c[mj]
+                        vj_c /= max(float(np.linalg.norm(vj_c)), 1e-12)
+                        vj_r = pool_w[mj] @ pool_embs_raw[mj]
+                        vj_r /= max(float(np.linalg.norm(vj_r)), 1e-12)
+                        sim_c = float(vi_c @ vj_c)
+                        sim_r = float(vi_r @ vj_r)
+                        psj = pat_sets_g[gj]
+                        min_pat = min(len(psi), len(psj))
+                        rho_pat = float(len(psi & psj)) / float(max(min_pat, 1)) if min_pat > 0 else 1.0
+                        known_both = (fi != "unknown") and (fj != "unknown")
+                        ok_pmerge = False
+                        if known_both:
+                            pco = sum(pat_co_pairs.get((min(a, b), max(a, b)), 0) for a in mi for b in mj)
+                            if sim_c >= 0.36:
+                                ok_pmerge = True
+                            elif rho_pat <= 0.15 and ((sim_c >= 0.15) or (sim_c >= 0.05 and sim_r >= 0.50)):
+                                ok_pmerge = True
+                            elif pco >= 3 and (sim_c >= 0.15 or sim_r >= 0.55):
+                                s_u = (
+                                    np.sort(np.concatenate([slog_groups[gi], slog_groups[gj]]))
+                                    if (slog_groups[gi].size > 0 or slog_groups[gj].size > 0)
+                                    else np.zeros(0, dtype=np.float64)
+                                )
+                                ok_pmerge = _r10_cross_visit_continuous(mi, mj, s_u)
+                            sc_p = sim_c + 0.50 * sim_r - 0.50 * ks_p
+                        else:
+                            ok_pmerge = bool(rho_pat <= 0.15 and sim_c >= min(float(eff_merge_sim), 0.35))
+                            sc_p = sim_c - 0.50 * ks_p
+                        if ok_pmerge:
+                            key_i = min(pool_anchors[a] for a in mi)
+                            key_j = min(pool_anchors[b] for b in mj)
+                            cand_p = (-round(sc_p, 12), key_i, key_j, gi, gj)
+                            if best_p is None or cand_p < best_p:
+                                best_p = cand_p
+                if best_p is None:
+                    break
+                _, _, _, gi, gj = best_p
+                merged_m = mem_groups[gi] + mem_groups[gj]
+                wm = pool_w[merged_m]
+                wsum = max(float(np.sum(wm)), 1e-12)
+                mem_groups[gi] = merged_m
+                if fam_groups[gi] == "unknown" and fam_groups[gj] != "unknown":
+                    fam_groups[gi] = fam_groups[gj]
+                med_groups[gi] = float(np.sum(wm * anchor_slog_meds[merged_m]) / wsum)
+                iqr_groups[gi] = float(np.max(anchor_slog_iqrs[merged_m]))
+                slog_groups[gi] = _group_sorted_slogs(merged_m)
+                const_groups[gi] = bool(const_groups[gi] and const_groups[gj])
+                pos_groups[gi] = bool(pos_groups[gi] and pos_groups[gj])
+                pat_sets_g[gi] = pat_sets_g[gi] | pat_sets_g[gj]
+                parent_fine_children[gi] = parent_fine_children[gi] + parent_fine_children[gj]
+                del slog_groups[gj], const_groups[gj], pos_groups[gj], pat_sets_g[gj], parent_fine_children[gj]
+                del mem_groups[gj], fam_groups[gj], med_groups[gj], iqr_groups[gj]
+
         # Cap at max_clusters keeping highest-support clusters deterministically
         if len(mem_groups) > int(max_clusters):
             ord_g = sorted(
@@ -3853,6 +4042,8 @@ def fit_transform_fold_num_km(
             if r10_scale_aware:
                 const_groups = [const_groups[g] for g in ord_g]
                 pos_groups = [pos_groups[g] for g in ord_g]
+            if parent_fine_children:
+                parent_fine_children = [parent_fine_children[g] for g in ord_g]
 
         if mem_groups:
             tot_cnt = max(float(np.sum(pool_raw_counts)), 1.0)
@@ -3909,6 +4100,71 @@ def fit_transform_fold_num_km(
                 ),
             )
             use_para_routing = True
+            # Round 11 R11-07: Build selective fine centroid set ONLY for multi-child parents with
+            # genuine unsupervised between-child value heterogeneity (adjusted ANOVA R^2 >= 0.12).
+            if r11_hier and parent_fine_children and fine_mem_snap:
+                sel_fine_ids: list[int] = []
+                for ci_g, ch_ids in enumerate(parent_fine_children):
+                    if len(ch_ids) < 2 or (ci_g < len(c_sink_list) and c_sink_list[ci_g]):
+                        continue
+                    ch_arrs = [fine_slog_snap[ch] for ch in ch_ids if (not fine_const_snap[ch]) and fine_slog_snap[ch].size >= 4]
+                    if len(ch_arrs) < 2:
+                        continue
+                    all_s = np.concatenate(ch_arrs)
+                    n_tot_p = int(all_s.size)
+                    k_ch = len(ch_arrs)
+                    if n_tot_p < k_ch + 4:
+                        continue
+                    mu_tot_p = float(np.mean(all_s))
+                    ss_tot_p = float(np.sum((all_s - mu_tot_p) ** 2))
+                    if ss_tot_p <= 1e-12:
+                        continue
+                    ss_bet_p = sum(float(a.size) * ((float(np.mean(a)) - mu_tot_p) ** 2) for a in ch_arrs)
+                    r2_raw_p = ss_bet_p / ss_tot_p
+                    r_null_p = float(k_ch - 1) / float(max(n_tot_p - 1, 1))
+                    r2_adj_p = max(0.0, (r2_raw_p - r_null_p) / max(1.0 - r_null_p, 1e-6))
+                    if r2_adj_p >= 0.12:
+                        for ch in ch_ids:
+                            if not fine_const_snap[ch]:
+                                sel_fine_ids.append(ch)
+                if sel_fine_ids:
+                    # Deduplicate preserving canonical order, using _slog1p stats to match FittedNumKMSpec.transform
+                    f_embs_l: list[np.ndarray] = []
+                    f_fams_l: list[str] = []
+                    f_meds_l: list[float] = []
+                    f_iqrs_l: list[float] = []
+                    f_tight_l: list[bool] = []
+                    f_pri_l: list[float] = []
+                    for ch in sel_fine_ids:
+                        mf = fine_mem_snap[ch]
+                        vf = pool_w[mf] @ pool_dense_c[mf]
+                        vf /= max(float(np.linalg.norm(vf)), 1e-12)
+                        f_embs_l.append(vf)
+                        f_fams_l.append(fine_fam_snap[ch])
+                        raw_s_f = [
+                            _slog1p(float(v))
+                            for a_m in mf
+                            for v in all_tr_vals_by_pi.get(a_m, [])
+                            if math.isfinite(float(v))
+                        ]
+                        if raw_s_f:
+                            arr_sf = np.asarray(raw_s_f, dtype=np.float64)
+                            f_meds_l.append(float(np.median(arr_sf)))
+                            q75_f, q25_f = np.percentile(arr_sf, [75.0, 25.0])
+                            f_iqrs_l.append(max(float(q75_f - q25_f), 0.35))
+                        else:
+                            f_meds_l.append(0.0)
+                            f_iqrs_l.append(1.0)
+                        f_tight_l.append(False)
+                        f_pri_l.append(float(np.sum(pool_raw_counts[mf])) / tot_cnt)
+                    r10_fine_tcent = _TypedCentroidSet(
+                        embs=np.ascontiguousarray(np.stack(f_embs_l, axis=0), dtype=np.float64),
+                        unit_families=f_fams_l,
+                        slog_meds=np.asarray(f_meds_l, dtype=np.float64),
+                        slog_iqrs=np.asarray(f_iqrs_l, dtype=np.float64),
+                        is_tight=f_tight_l,
+                        priors=np.asarray(f_pri_l, dtype=np.float64),
+                    )
         else:
             tcent = _TypedCentroidSet(
                 embs=np.zeros((0, pool_dense_c.shape[1]), dtype=np.float64),
@@ -3944,6 +4200,7 @@ def fit_transform_fold_num_km(
         use_copy_forward_dedup=use_cf_route,
         use_wide_unit_scale=use_wide_unit,
         use_r10_tight_scale=r10_scale_aware,
+        safe_pos_fallback=r11_hier,
     )
     min_patients = min(8, max(3, int(0.03 * n_tr)))
     min_multi_patients = max(8, int(0.05 * n_tr))
@@ -4038,6 +4295,7 @@ def fit_transform_fold_num_km(
         use_copy_forward_dedup=use_cf_route,
         use_wide_unit_scale=use_wide_unit,
         use_r10_tight_scale=r10_scale_aware,
+        safe_pos_fallback=r11_hier,
     )
     agg_q = _route_and_collect_mentions(
         q_mentions_routed,
@@ -4047,19 +4305,23 @@ def fit_transform_fold_num_km(
         use_copy_forward_dedup=use_cf_route,
         use_wide_unit_scale=use_wide_unit,
         use_r10_tight_scale=r10_scale_aware,
+        safe_pos_fallback=r11_hier,
     )
 
     V_tr, C_tr = _extract_split_matrices(
         agg_tr, cand_clusters, kept_multi, kept_bounds,
         pos_log_bounds=kept_pos_log_bounds, use_r10_log_stats=r10_scale_aware,
+        r11_hier_dual_stats=r11_hier,
     )
     V_va, C_va = _extract_split_matrices(
         agg_va, cand_clusters, kept_multi, kept_bounds,
         pos_log_bounds=kept_pos_log_bounds, use_r10_log_stats=r10_scale_aware,
+        r11_hier_dual_stats=r11_hier,
     )
     V_q, C_q = _extract_split_matrices(
         agg_q, cand_clusters, kept_multi, kept_bounds,
         pos_log_bounds=kept_pos_log_bounds, use_r10_log_stats=r10_scale_aware,
+        r11_hier_dual_stats=r11_hier,
     )
 
     raw_val_names: list[str] = []
@@ -4071,17 +4333,31 @@ def fit_transform_fold_num_km(
         if is_m:
             if pos_b is not None:
                 if r10_scale_aware:
-                    raw_val_names.extend(
-                        (
-                            f"num_km__c{j:02d}__log_ratio",
-                            f"num_km__c{j:02d}__abs_log_ratio",
-                            f"num_km__c{j:02d}__log_last",
-                            f"num_km__c{j:02d}__log_first",
-                            f"num_km__c{j:02d}__log_mean",
-                            f"num_km__c{j:02d}__log_min",
-                            f"num_km__c{j:02d}__log_max",
+                    if r11_hier:
+                        raw_val_names.extend(
+                            (
+                                f"num_km__c{j:02d}__log_ratio",
+                                f"num_km__c{j:02d}__abs_log_ratio",
+                                f"num_km__c{j:02d}__log_last",
+                                f"num_km__c{j:02d}__log_mean",
+                                f"num_km__c{j:02d}__log_min",
+                                f"num_km__c{j:02d}__log_max",
+                                f"num_km__c{j:02d}__mean",
+                                f"num_km__c{j:02d}__delta",
+                            )
                         )
-                    )
+                    else:
+                        raw_val_names.extend(
+                            (
+                                f"num_km__c{j:02d}__log_ratio",
+                                f"num_km__c{j:02d}__abs_log_ratio",
+                                f"num_km__c{j:02d}__log_last",
+                                f"num_km__c{j:02d}__log_first",
+                                f"num_km__c{j:02d}__log_mean",
+                                f"num_km__c{j:02d}__log_min",
+                                f"num_km__c{j:02d}__log_max",
+                            )
+                        )
                 else:
                     raw_val_names.extend(
                         (
@@ -4130,6 +4406,7 @@ def fit_transform_fold_num_km(
         E_tr, E_va, E_q, e_names = _r10_build_ecdf_hinge_columns(
             V_tr, V_va, V_q, raw_val_names,
             eligible_suffixes=("__last", "__log_ratio", "__abs_log_ratio"),
+            min_coverage_frac=(0.20 if r11_hier else 0.0),
             specs_out=(coarse_ecdf_specs_m if return_model else None),
         )
         if E_tr.shape[1] > 0:
@@ -4147,7 +4424,9 @@ def fit_transform_fold_num_km(
         # 2. Compact 1D multi-scale ECDF-quantile RBF basis (non-monotone fold-change waves & sharp thresholds)
         R_tr, R_va, R_q, r_names = _r10_build_1d_rbf_columns(
             V_tr, V_va, V_q, raw_val_names,
-            max_clusters_rbf=8,
+            max_clusters_rbf=(6 if r11_hier else 8),
+            min_coverage_frac=(0.20 if r11_hier else 0.0),
+            compact_r11=r11_hier,
             specs_out=(coarse_rbf_specs_m if return_model else None),
         )
         if R_tr.shape[1] > 0:
@@ -4161,6 +4440,81 @@ def fit_transform_fold_num_km(
                 extra_va_parts.append(Zr_va)
                 extra_q_parts.append(Zr_q)
                 extra_names.extend(nm for nm, k_f in zip(r_names, rbf_scaler.keep_mask) if k_f)
+
+        # 3. Round 11 R11-07: Selective fine-cluster last-value emission ONLY for heterogeneous multi-child parents
+        if r11_hier and r10_fine_tcent is not None and r10_fine_tcent.embs.shape[0] > 0:
+            agg_ftr = _route_and_collect_mentions(
+                tr_set,
+                r10_fine_tcent,
+                sim_threshold=eff_sim_threshold,
+                use_vmf_bipartite=use_para_routing,
+                use_copy_forward_dedup=use_cf_route,
+                use_wide_unit_scale=use_wide_unit,
+                use_r10_tight_scale=True,
+            )
+            obs_f_tr = np.sum(np.isfinite(agg_ftr.last_raw), axis=0)
+            f_cands: list[int] = []
+            f_bounds: list[tuple[float, float, bool]] = []
+            for fci in range(r10_fine_tcent.embs.shape[0]):
+                if int(obs_f_tr[fci]) < min_patients:
+                    continue
+                vf_fin = np.sort(agg_ftr.last_raw[np.isfinite(agg_ftr.last_raw[:, fci]), fci])
+                if vf_fin.size < 2:
+                    continue
+                vref_f = max(float(np.max(np.abs(vf_fin))), 1e-300)
+                if float(np.std(vf_fin)) <= 1e-10 * vref_f:
+                    continue
+                fq01, fq50, fq99 = np.percentile(vf_fin, [1.0, 50.0, 99.0])
+                fspan = float(fq99 - fq01)
+                if fspan > 1e-8 * vref_f:
+                    fpad = 0.5 * fspan
+                    flo, fhi = float(fq01) - fpad, float(fq99) + fpad
+                else:
+                    flo, fhi = float(vf_fin[0]), float(vf_fin[-1])
+                flog1p = bool(
+                    float(fq01) >= 0.0
+                    and float(fq99) > 50.0
+                    and (float(fq99) - float(fq50)) > 10.0 * max(float(fq50) - float(fq01), 1e-3)
+                )
+                f_cands.append(fci)
+                f_bounds.append((flo, fhi, flog1p))
+            if f_cands:
+                agg_fva = _route_and_collect_mentions(
+                    va_set,
+                    r10_fine_tcent,
+                    sim_threshold=eff_sim_threshold,
+                    use_vmf_bipartite=use_para_routing,
+                    use_copy_forward_dedup=use_cf_route,
+                    use_wide_unit_scale=use_wide_unit,
+                    use_r10_tight_scale=True,
+                )
+                agg_fq = _route_and_collect_mentions(
+                    q_mentions_routed,
+                    r10_fine_tcent,
+                    sim_threshold=eff_sim_threshold,
+                    use_vmf_bipartite=use_para_routing,
+                    use_copy_forward_dedup=use_cf_route,
+                    use_wide_unit_scale=use_wide_unit,
+                    use_r10_tight_scale=True,
+                )
+                Vf_tr, _ = _extract_split_matrices(agg_ftr, f_cands, [False] * len(f_cands), f_bounds)
+                Vf_va, _ = _extract_split_matrices(agg_fva, f_cands, [False] * len(f_cands), f_bounds)
+                Vf_q, _ = _extract_split_matrices(agg_fq, f_cands, [False] * len(f_cands), f_bounds)
+                f_sc = _FoldNumericScaler(clip_value=10.0, scale_relative=True)
+                Zf_tr = f_sc.fit_transform(Vf_tr)
+                Zf_va = f_sc.transform(Vf_va)
+                Zf_q = f_sc.transform(Vf_q)
+                if Zf_tr.shape[1] > 0:
+                    fine_cand_m = list(f_cands)
+                    fine_bounds_m = list(f_bounds)
+                    fine_val_scaler_m = f_sc
+                    extra_tr_parts.append(Zf_tr)
+                    extra_va_parts.append(Zf_va)
+                    extra_q_parts.append(Zf_q)
+                    f_raw_nms = [f"num_km_fine__c{fj:02d}__last" for fj in range(len(f_cands))]
+                    extra_names.extend(nm for nm, k_f in zip(f_raw_nms, f_sc.keep_mask) if k_f)
+            else:
+                r10_fine_tcent = None
 
         if extra_tr_parts:
             Z_tr = np.ascontiguousarray(np.hstack([Z_tr, *extra_tr_parts]), dtype=np.float64)
@@ -4263,6 +4617,7 @@ def fit_transform_fold_num_km(
             val_scaler=_pack_sc(val_scaler),
             cad_scaler=_pack_sc(cad_scaler),
             r10_scale_aware=bool(r10_scale_aware),
+            r11_hier_dual_stats=bool(r11_hier),
             coarse_ecdf_specs=list(coarse_ecdf_specs_m),
             coarse_ec_scaler=None if coarse_ec_scaler_m is None else _pack_sc(coarse_ec_scaler_m),
             coarse_rbf_specs=list(coarse_rbf_specs_m),

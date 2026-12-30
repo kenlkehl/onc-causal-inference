@@ -1869,6 +1869,7 @@ class FittedNumKMSpec:
     cad_scaler: FoldScalerSpec
     # Optional R10 scale-aware multi-prototype, constant-sink, positive-log, ECDF & 1D-RBF specs
     r10_scale_aware: bool = False
+    r11_hier_dual_stats: bool = False
     is_pos_scale: list[bool] = field(default_factory=list)
     is_const_sink: list[bool] = field(default_factory=list)
     proto_embs: np.ndarray | None = None
@@ -1929,6 +1930,7 @@ class FittedNumKMSpec:
             use_copy_forward_dedup=self.use_copy_forward_dedup,
             use_wide_unit_scale=self.use_wide_unit_scale,
             use_r10_tight_scale=self.use_r10_tight_scale,
+            safe_pos_fallback=self.r11_hier_dual_stats,
         )
         V_q, C_q = _extract_split_matrices(
             agg_q,
@@ -1937,6 +1939,7 @@ class FittedNumKMSpec:
             self.kept_bounds,
             pos_log_bounds=self.kept_pos_log_bounds,
             use_r10_log_stats=self.r10_scale_aware,
+            r11_hier_dual_stats=self.r11_hier_dual_stats,
         )
         Z_q = self.val_scaler.transform(V_q)
 
@@ -4028,7 +4031,10 @@ def _preprocess_query_cohort(
         from .neural_numeric import canonicalize_note_units_text
         from .schema import PatientHistory, PatientNote
 
-        r10_comp_units = bool(state.estimator_config.get("use_r10_scale_aware_numkm", False))
+        r10_comp_units = bool(
+            state.estimator_config.get("use_r10_scale_aware_numkm", False)
+            or state.estimator_config.get("use_r11_hier_numkm", False)
+        )
         canon_h: list[Any] = []
         for h in hists:
             notes = getattr(h, "notes", None)
