@@ -1053,8 +1053,8 @@ def test_r11_sealed_source_guards_and_canonical_880_roster_constants(tmp_path: P
                 assert "adversarial_healthcare_r11_dgps" not in alias.name
 
     assert mod.SUITE_NAME == "adv_r11_sealed"
-    assert mod.EXPECTED_MANIFEST_SHA256 == "39a05809741ee002bac5c0d71e399f336305359969050a0303cabb6e11fefb4c"
-    assert mod.EXPECTED_GENERATOR_SHA256 == "5ff191c2523c421027b14b4ec164076855e34c7747e21cb9608562f03dab5362"
+    assert mod.EXPECTED_MANIFEST_SHA256 == "a843e640ffc208bd4bac1a63a09cc4a3ccfb045ee5cabe4cd8ee0ad61c59f489"
+    assert mod.EXPECTED_GENERATOR_SHA256 == "3915e8d0379390d061399aa8b70205bdb7fdc5480329e60ac6fe78fca751b22a"
     gen_bytes_sha = hashlib.sha256(
         (REPO_ROOT / "benchmarks" / "swarm_bench_v1" / "adversarial_healthcare_r11_dgps.py").read_bytes()
     ).hexdigest()

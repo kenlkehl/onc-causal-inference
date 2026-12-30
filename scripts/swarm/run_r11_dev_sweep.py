@@ -91,12 +91,12 @@ FROZEN_R10_PROMOTED_COMMIT = "f8da70f6c3907712207b2f2b7350d2c71d71fc5d"
 FROZEN_R10_PROMOTED_OCI_TREE_SHA1 = "d363d72a17e0d79743a1b4edcac9057bb5d59816"
 FROZEN_R10_BASELINE_COMMIT = FROZEN_R10_PROMOTED_COMMIT
 FROZEN_R10_OCI_TREE_SHA1 = FROZEN_R10_PROMOTED_OCI_TREE_SHA1
-# P0-03 / AUD-WF-P0-02: Pinned at Round 11 M1 benchmark lock (`f788004c`) & M3a candidate freeze.
+# P0-03 / AUD-WF-P0-02: Pinned at Round 11 M1 Cycle-2 benchmark lock (`4cde1499`) & M3a candidate freeze.
 EXPECTED_DEV_MANIFEST_SHA256 = (
-    "66c2f337c2e9a41b1d1bbed8e483e054f23d9328db899429a27e0270bef2365f"
+    "5bc1b1fbe487f2d55d75a4b0d8a1c628fbad99fae65c9990dff0bfc4f26f3dbb"
 )
 EXPECTED_GENERATOR_SHA256 = (
-    "5ff191c2523c421027b14b4ec164076855e34c7747e21cb9608562f03dab5362"
+    "3915e8d0379390d061399aa8b70205bdb7fdc5480329e60ac6fe78fca751b22a"
 )
 FROZEN_CANDIDATE_FREEZE_COMMIT = "PENDING_M3_FREEZE_COMMIT"
 # Immutable sets of cryptographically anchored archival `oci/` trees per baseline role.
@@ -8016,29 +8016,23 @@ def score_records(
                     ):
                         cand_jaccs_common.append(float(we_c["jaccard"]))
                         r10_jaccs_common.append(float(we_r10["jaccard"]))
-            # ASTRA11-M1-P0-06 exact ceiling-tie rule (protocol_r11.md §5):
-            # Require 100% recall + 100% hard pass + mean sharpness pass AND either strict recall
-            # gain (with non-worse Jaccard) OR strict mean Jaccard gain (ceiling tie allowed ONLY
-            # when R10 mean Jaccard >= 0.99).
-            c_mj_full = float(c_ws["mean_jaccard"])
-            recalled_strictly_higher = bool(c_pt["reason_recall"] > r10_rec_rw + 1e-12)
+            # ASTRA11-M1-P0-06 exact ceiling-tie rule (protocol_r11.md §5 verbatim):
+            # Require 100% recall (non-worse vs R10) + 100% hard pass + mean sharpness pass AND
+            # common-support mean Jaccard strictly better than R10 OR already at ceiling (>= 0.99)
+            # and non-worse vs R10 (sub-ceiling ties such as 0.70 vs 0.70 fail!).
             if cand_jaccs_common:
                 c_mj_cmp = float(np.mean(cand_jaccs_common))
                 r10_mj_cmp = float(np.mean(r10_jaccs_common))
-                if recalled_strictly_higher:
-                    if c_mj_cmp < r10_mj_cmp - 1e-12 and c_mj_full < r10_mj_cmp - 1e-12:
-                        rmst_wall_vs_r10_ok = False
-                        break
-                else:
-                    jacc_improved_or_ceiling_tie = bool(
-                        c_mj_cmp > r10_mj_cmp + 1e-12
-                        or (r10_mj_cmp >= 0.99 - 1e-12 and c_mj_cmp >= r10_mj_cmp - 1e-12)
-                    )
-                    if not jacc_improved_or_ceiling_tie:
-                        rmst_wall_vs_r10_ok = False
-                        break
+                jacc_improved_or_ceiling_tie = bool(
+                    c_mj_cmp > r10_mj_cmp + 1e-12
+                    or (c_mj_cmp >= 0.99 - 1e-12 and c_mj_cmp >= r10_mj_cmp - 1e-12)
+                )
+                if not jacc_improved_or_ceiling_tie:
+                    rmst_wall_vs_r10_ok = False
+                    break
             else:
-                if not recalled_strictly_higher:
+                # Only if R10 completely missed every draw of the wall trap (0/D recall) on valid records.
+                if not (r10_pt.get("n_total") == len(lw_rw.draws) and r10_rec_rw <= 1e-12):
                     rmst_wall_vs_r10_ok = False
                     break
 
