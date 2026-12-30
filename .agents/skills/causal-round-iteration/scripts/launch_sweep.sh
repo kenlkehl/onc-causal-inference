@@ -30,6 +30,7 @@ CUDA_DEVS=""
 EXPECTED_GIT_HEAD=""
 EXPECTED_OCI_TREE=""
 AUTH_RECORD=""
+ROUND_NUM=""
 TERMINATION_RECEIPT_OUT=""
 MAX_RUNTIME_SEC=0
 DRY_RUN=0
@@ -61,6 +62,7 @@ Options:
   --expected-git-head <40-hex>   Required git HEAD SHA-1 verified before workload execution
   --expected-oci-tree <40-hex>   Required git HEAD:oci tree SHA-1 verified before workload execution
   --auth-record <json_path>      Machine-verifiable authorization_rN.json validated before launch
+  --round <int>                  Optional round number (e.g. 11) enforced against --auth-record
   --termination-receipt-out <p>  Save final `gcloud ... describe --format=json` TERMINATED receipt atomically on exit trap
   --max-runtime-sec <sec>        Optional independent VM-side timeout ceiling (seconds)
   --cuda-visible-devices <val>   CUDA_VISIBLE_DEVICES value (default: "" for CPU-locked determinism)
@@ -86,6 +88,7 @@ while [[ $# -gt 0 ]]; do
     --expected-git-head) EXPECTED_GIT_HEAD="${2:-}"; shift 2 ;;
     --expected-oci-tree) EXPECTED_OCI_TREE="${2:-}"; shift 2 ;;
     --auth-record) AUTH_RECORD="${2:-}"; shift 2 ;;
+    --round) ROUND_NUM="${2:-}"; shift 2 ;;
     --termination-receipt-out) TERMINATION_RECEIPT_OUT="${2:-}"; shift 2 ;;
     --max-runtime-sec) MAX_RUNTIME_SEC="${2:-0}"; shift 2 ;;
     --cuda-visible-devices) CUDA_DEVS="${2:-}"; shift 2 ;;
@@ -151,74 +154,186 @@ if ! [[ "$SSH_READY_INTERVAL" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+if [[ -n "$ROUND_NUM" && ! "$ROUND_NUM" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: --round must be a positive integer, got '$ROUND_NUM'." >&2
+  exit 2
+fi
+
 validate_auth_record() {
   local auth_file="$1"
   local exp_head="$2"
   local exp_oci="$3"
-  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$auth_file" "$exp_head" "$exp_oci" <<'PY'
-import datetime as dt, json, pathlib, re, sys
+  local repo_dir="$4"
+  local mode_val="$5"
+  local vm_name="$6"
+  local round_arg="$7"
+  local claim_src="$8"
+  local cmd_str="$9"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$auth_file" "$exp_head" "$exp_oci" "$repo_dir" "$mode_val" "$vm_name" "$round_arg" "$claim_src" "$cmd_str" <<'PY'
+import datetime as dt, hashlib, json, math, pathlib, re, socket, sys
+
 auth_path = pathlib.Path(sys.argv[1])
 exp_head = sys.argv[2]
 exp_oci = sys.argv[3]
+repo_dir = pathlib.Path(sys.argv[4]).resolve()
+mode_val = sys.argv[5]
+vm_name = sys.argv[6]
+round_arg = sys.argv[7]
+claim_src = sys.argv[8]
+cmd_str = sys.argv[9]
+
 hex40 = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 hex64 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
-if not auth_path.is_file():
-    sys.exit(f"ERROR: --auth-record file not found: {auth_path}")
+host_re = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?\Z", re.ASCII)
+utc_re = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)\Z",
+    re.ASCII,
+)
+continuity_allow = {
+    "pull_and_verify_sha256_before_stop",
+    "single_host_durable_claim",
+    "relocated_authenticated_claim",
+}
+
+def _nonzero_hex40(v):
+    return isinstance(v, str) and bool(hex40.match(v)) and v != ("0" * 40)
+
+def _nonzero_hex64(v):
+    return isinstance(v, str) and bool(hex64.match(v)) and v != ("0" * 64)
+
+def _strict_loads(text):
+    def _no_const(tok):
+        raise ValueError(f"Non-standard JSON constant {tok!r} rejected")
+    def _no_inf(tok):
+        v = float(tok)
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite JSON float {tok!r} rejected")
+        return v
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r} rejected")
+            out[k] = v
+        return out
+    return json.loads(text, parse_constant=_no_const, parse_float=_no_inf, object_pairs_hook=_no_dups)
+
+if auth_path.is_symlink() or not auth_path.is_file():
+    sys.exit(f"ERROR: --auth-record file not found or invalid: {auth_path}")
 try:
-    rec = json.loads(auth_path.read_text(encoding="utf-8"))
+    rec = _strict_loads(auth_path.read_text(encoding="utf-8"))
 except Exception as exc:
-    sys.exit(f"ERROR: Failed parsing --auth-record JSON: {exc}")
+    sys.exit(f"ERROR: Failed parsing strict RFC-8259 --auth-record JSON: {exc}")
 if not isinstance(rec, dict) or rec.get("schema_version") != "oci_round_auth_v1":
     sys.exit("ERROR: --auth-record must be a JSON object with schema_version='oci_round_auth_v1'")
+
 rnd = rec.get("round")
 if type(rnd) is not int or rnd < 1:
-    sys.exit(f"ERROR: --auth-record invalid/missing integer round={rnd!r}")
-if not isinstance(rec.get("milestone"), str) or not rec["milestone"].strip():
-    sys.exit("ERROR: --auth-record missing non-empty milestone")
+    sys.exit(f"ERROR: --auth-record invalid/missing strict integer round={rnd!r}")
+exp_round = None
+if round_arg:
+    exp_round = int(round_arg)
+else:
+    for s_hint in (claim_src, cmd_str):
+        m_r = re.search(r"(?:\.r|run_r)([1-9][0-9]*)_sealed", s_hint or "")
+        if m_r:
+            exp_round = int(m_r.group(1))
+            break
+if exp_round is not None and rnd != exp_round:
+    sys.exit(f"ERROR: --auth-record round={rnd} != expected round={exp_round}")
+
+if rec.get("milestone") != "M4_SEALED_EVAL":
+    sys.exit(f"ERROR: --auth-record milestone={rec.get('milestone')!r} != required 'M4_SEALED_EVAL'")
+
 for k in ("execution_head", "frozen_estimator_commit", "oci_tree_sha1"):
-    if not isinstance(rec.get(k), str) or not hex40.match(rec[k]):
-        sys.exit(f"ERROR: --auth-record invalid/missing 40-hex field {k!r}")
+    if not _nonzero_hex40(rec.get(k)):
+        sys.exit(f"ERROR: --auth-record invalid/zero/missing 40-hex field {k!r}")
 if exp_head and rec["execution_head"] != exp_head:
     sys.exit(f"ERROR: --auth-record execution_head ({rec['execution_head']}) != --expected-git-head ({exp_head})")
 if exp_oci and rec["oci_tree_sha1"] != exp_oci:
     sys.exit(f"ERROR: --auth-record oci_tree_sha1 ({rec['oci_tree_sha1']}) != --expected-oci-tree ({exp_oci})")
+
 locked = rec.get("locked_artifact_sha256s")
-if not isinstance(locked, dict):
-    sys.exit("ERROR: --auth-record missing locked_artifact_sha256s")
-for lk in ("protocol", "dgp_generator", "anti_cheating", "dev_runner", "sealed_runner"):
-    if not isinstance(locked.get(lk), str) or not hex64.match(locked[lk]):
-        sys.exit(f"ERROR: --auth-record locked_artifact_sha256s missing 64-hex digest for {lk!r}")
+expected_locked_paths = {
+    "protocol": f"docs/swarm/round{rnd}/protocol_r{rnd}.md",
+    "dgp_generator": f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{rnd}_dgps.py",
+    "anti_cheating": "benchmarks/swarm_bench_v1/anti_cheating.py",
+    "dev_runner": f"scripts/swarm/run_r{rnd}_dev_sweep.py",
+    "sealed_runner": f"scripts/swarm/run_r{rnd}_sealed_eval.py",
+}
+if not isinstance(locked, dict) or set(locked.keys()) != set(expected_locked_paths.keys()):
+    sys.exit(f"ERROR: --auth-record locked_artifact_sha256s must have exact keys {sorted(expected_locked_paths)}")
+for lk, rel_p in expected_locked_paths.items():
+    lv = locked.get(lk)
+    if not _nonzero_hex64(lv):
+        sys.exit(f"ERROR: --auth-record locked_artifact_sha256s.{lk} must be valid non-zero 64-hex")
+    art_p = repo_dir / rel_p
+    if not art_p.is_file():
+        sys.exit(f"ERROR: --auth-record locked artifact missing on disk at {art_p}")
+    actual_sha = hashlib.sha256(art_p.read_bytes()).hexdigest()
+    if actual_sha != lv:
+        sys.exit(f"ERROR: --auth-record locked_artifact_sha256s.{lk} ({lv}) != live {rel_p} SHA-256 ({actual_sha})")
+
 verdicts = rec.get("verdicts")
-if not isinstance(verdicts, dict):
-    sys.exit("ERROR: --auth-record missing verdicts")
+if not isinstance(verdicts, dict) or set(verdicts.keys()) != {"honesty", "auditor", "astra_bridge"}:
+    sys.exit("ERROR: --auth-record verdicts must have exact keys honesty, auditor, astra_bridge")
+seen_rshas = {}
 for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("astra_bridge", ("PASS", "APPROVED"))):
     v = verdicts.get(role)
     if not isinstance(v, dict) or v.get("status") not in allowed:
         sys.exit(f"ERROR: --auth-record verdict for {role} not in {allowed}")
-    if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
-        sys.exit(f"ERROR: --auth-record {role} reports open P0/P1 findings")
-    if not isinstance(v.get("report_sha256"), str) or not hex64.match(v["report_sha256"]):
-        sys.exit(f"ERROR: --auth-record {role} missing 64-hex report_sha256")
+    if type(v.get("open_p0")) is not int or v["open_p0"] != 0 or type(v.get("open_p1")) is not int or v["open_p1"] != 0:
+        sys.exit(f"ERROR: --auth-record {role} open_p0/open_p1 must be strict integer 0")
+    rsha = v.get("report_sha256")
+    if not _nonzero_hex64(rsha):
+        sys.exit(f"ERROR: --auth-record {role} missing valid non-zero 64-hex report_sha256")
+    if rsha in seen_rshas:
+        sys.exit(f"ERROR: --auth-record {role} report_sha256 duplicates {seen_rshas[rsha]}")
+    seen_rshas[rsha] = role
+    if v.get("report_path") is not None:
+        rp = v.get("report_path")
+        if not isinstance(rp, str) or not rp.strip():
+            sys.exit(f"ERROR: --auth-record {role} invalid report_path={rp!r}")
+        rp_full = (repo_dir / rp).resolve()
+        if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
+            sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
+
 pdd = rec.get("prior_dev_disposition")
 if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
     sys.exit("ERROR: --auth-record missing valid prior_dev_disposition")
-if not isinstance(pdd.get("summary_sha256"), str) or not hex64.match(pdd["summary_sha256"]):
-    sys.exit("ERROR: --auth-record prior_dev_disposition missing 64-hex summary_sha256")
+if not _nonzero_hex64(pdd.get("summary_sha256")):
+    sys.exit("ERROR: --auth-record prior_dev_disposition missing valid non-zero 64-hex summary_sha256")
 if pdd["status"] == "REVIEW_REQUIRED" and pdd.get("human_disposition") != "APPROVED":
     sys.exit("ERROR: --auth-record prior_dev_disposition REVIEW_REQUIRED lacks human_disposition='APPROVED'")
 if pdd["status"] == "COMPLETE_NO_FLAGS" and pdd.get("human_disposition") not in ("APPROVED", "N/A"):
     sys.exit("ERROR: --auth-record prior_dev_disposition human_disposition must be 'APPROVED' or 'N/A'")
+
 custody = rec.get("claim_custody_authority")
 if not isinstance(custody, dict):
     sys.exit("ERROR: --auth-record missing claim_custody_authority")
-for ck in ("durable_root", "execution_host", "continuity_mode"):
-    if not isinstance(custody.get(ck), str) or not custody[ck].strip():
-        sys.exit(f"ERROR: --auth-record claim_custody_authority missing non-empty {ck!r}")
+dr_raw = custody.get("durable_root")
+exp_claim_dir = f".r{rnd}_sealed_one_shot_claims"
+if not isinstance(dr_raw, str) or not dr_raw.strip():
+    sys.exit("ERROR: --auth-record claim_custody_authority missing non-empty durable_root")
+dr_p = pathlib.Path(dr_raw)
+if not dr_p.is_absolute() or ".." in dr_p.parts or dr_p.name != exp_claim_dir:
+    sys.exit(f"ERROR: --auth-record claim_custody_authority.durable_root={dr_raw!r} must be canonical absolute path ending with {exp_claim_dir!r}")
+eh_raw = custody.get("execution_host")
+if not isinstance(eh_raw, str) or not host_re.match(eh_raw):
+    sys.exit(f"ERROR: --auth-record invalid claim_custody_authority.execution_host={eh_raw!r}")
+exp_host = vm_name if mode_val == "gcp-spot" else socket.gethostname()
+if exp_host and eh_raw != exp_host:
+    sys.exit(f"ERROR: --auth-record claim_custody_authority.execution_host={eh_raw!r} != target host {exp_host!r}")
+cm_raw = custody.get("continuity_mode")
+if not isinstance(cm_raw, str) or cm_raw not in continuity_allow:
+    sys.exit(f"ERROR: --auth-record claim_custody_authority.continuity_mode={cm_raw!r} not in {sorted(continuity_allow)}")
+
 if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
     sys.exit("ERROR: --auth-record missing coordinator_authorization='[UNSEAL_AUTHORIZED]'")
+
 def _parse_utc(raw, name):
-    if not isinstance(raw, str) or not raw.strip():
-        sys.exit(f"ERROR: --auth-record missing {name}")
+    if not isinstance(raw, str) or not utc_re.match(raw):
+        sys.exit(f"ERROR: --auth-record invalid canonical RFC-3339 UTC {name}={raw!r}")
     try:
         d = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -226,18 +341,22 @@ def _parse_utc(raw, name):
     if d.tzinfo is None:
         sys.exit(f"ERROR: --auth-record naive timestamp {name}={raw!r}")
     return d.astimezone(dt.timezone.utc)
+
 auth_dt = _parse_utc(rec.get("authorized_utc"), "authorized_utc")
 exp_dt = _parse_utc(rec.get("expires_utc"), "expires_utc")
+now_dt = dt.datetime.now(dt.timezone.utc)
 if auth_dt >= exp_dt:
     sys.exit("ERROR: --auth-record authorized_utc must be strictly earlier than expires_utc")
-if exp_dt <= dt.datetime.now(dt.timezone.utc):
+if auth_dt > now_dt:
+    sys.exit(f"ERROR: --auth-record not yet valid: authorized_utc={rec.get('authorized_utc')!r} is in the future")
+if exp_dt <= now_dt:
     sys.exit(f"ERROR: --auth-record expired at {rec.get('expires_utc')!r}")
-print(f"[launch_sweep] Authorization record verified: r{rnd} {rec['milestone']} head={rec['execution_head'][:12]} oci={rec['oci_tree_sha1'][:12]}")
+print(f"[launch_sweep] Authorization record verified: r{rnd} {rec['milestone']} head={rec['execution_head'][:12]} oci={rec['oci_tree_sha1'][:12]} host={eh_raw}")
 PY
 }
 
 if [[ -n "$AUTH_RECORD" ]]; then
-  validate_auth_record "$AUTH_RECORD" "$EXPECTED_GIT_HEAD" "$EXPECTED_OCI_TREE"
+  validate_auth_record "$AUTH_RECORD" "$EXPECTED_GIT_HEAD" "$EXPECTED_OCI_TREE" "$REPO" "$MODE" "$VM" "$ROUND_NUM" "$PULL_CLAIM_SRC" "$CMD"
 fi
 
 # Format an argv array unambiguously for dry-run logging.
@@ -409,22 +528,11 @@ fi
 EOF
   fi
 
-  if [[ "$MAX_RUNTIME_SEC" -gt 0 ]]; then
-    cat <<EOF
-# Independent VM-side deadline guard (bounds compute lifetime even if local trap cannot fire).
-timeout --signal=TERM --kill-after=30 ${MAX_RUNTIME_SEC} bash -lc $(printf '%q' "$CMD")
-EOF
-  else
-    cat <<EOF
-$CMD
-EOF
-  fi
-
-  # Remote SHA-256 custody manifest generation for all requested transfer sources.
+  # ASTRA11-M1-P1-06: Register remote SHA-256 custody manifest generator on EXIT trap BEFORE
+  # running workload so partial outputs + claim/ledger custody are manifested even on nonzero exit!
   if [[ -n "$PULL_SRC" || -n "$PULL_CLAIM_SRC" ]]; then
     cat <<EOF
 
-# Generate SHA-256 custody manifest covering every delivered file before transfer.
 MANIFEST_OUT="\$HOME/${REMOTE_MANIFEST}"
 PULL_OUT_DIR=""
 PULL_CLAIM_DIR=""
@@ -436,19 +544,38 @@ EOF
       echo "PULL_CLAIM_DIR=${PULL_CLAIM_SRC_EXPR}"
     fi
     cat <<'PYBLOCK'
-PYTHONDONTWRITEBYTECODE=1 python3 -B - "$MANIFEST_OUT" "$PULL_OUT_DIR" "$PULL_CLAIM_DIR" <<'PY'
+MANIFEST_WRITTEN=0
+write_remote_custody_manifest() {
+  local workload_rc=$?
+  if [[ "$MANIFEST_WRITTEN" -eq 1 ]]; then
+    exit "$workload_rc"
+  fi
+  MANIFEST_WRITTEN=1
+  set +e
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$MANIFEST_OUT" "$PULL_OUT_DIR" "$PULL_CLAIM_DIR" "$workload_rc" <<'PY'
 import hashlib, json, pathlib, sys
 manifest_out = pathlib.Path(sys.argv[1])
 targets = [("output", sys.argv[2]), ("claim", sys.argv[3])]
-payload = {"schema_version": "sweep_custody_manifest_v1", "roots": {}}
+workload_rc = int(sys.argv[4])
+payload = {
+    "schema_version": "sweep_custody_manifest_v1",
+    "workload_exit_code": workload_rc,
+    "roots": {},
+    "missing_or_empty_roots": [],
+}
 for label, raw in targets:
     if not raw:
         continue
     root = pathlib.Path(raw).expanduser().resolve()
     if not root.is_dir():
-        sys.exit(f"ERROR: Expected custody directory missing on remote host ({label}): {root}")
+        if workload_rc == 0:
+            sys.exit(f"ERROR: Expected custody directory missing on remote host ({label}): {root}")
+        payload["missing_or_empty_roots"].append(label)
+        continue
     files = {}
     for p in sorted(root.rglob("*")):
+        if p.is_symlink():
+            sys.exit(f"ERROR: Unexpected symlink inside remote custody directory ({label}): {p}")
         if p.is_file():
             rel = p.relative_to(root).as_posix()
             files[rel] = {
@@ -456,13 +583,34 @@ for label, raw in targets:
                 "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
             }
     if not files:
-        sys.exit(f"ERROR: Remote custody directory is empty ({label}): {root}")
+        if workload_rc == 0:
+            sys.exit(f"ERROR: Remote custody directory is empty ({label}): {root}")
+        payload["missing_or_empty_roots"].append(label)
+        continue
     payload["roots"][label] = {"root_basename": root.name, "file_count": len(files), "files": files}
 tmp = manifest_out.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 tmp.replace(manifest_out)
 PY
+  local man_rc=$?
+  if [[ "$workload_rc" -eq 0 && "$man_rc" -ne 0 ]]; then
+    exit "$man_rc"
+  fi
+  exit "$workload_rc"
+}
+trap write_remote_custody_manifest EXIT
 PYBLOCK
+  fi
+
+  if [[ "$MAX_RUNTIME_SEC" -gt 0 ]]; then
+    cat <<EOF
+# Independent VM-side deadline guard (bounds compute lifetime even if local trap cannot fire).
+timeout --signal=TERM --kill-after=30 ${MAX_RUNTIME_SEC} bash -lc $(printf '%q' "$CMD")
+EOF
+  else
+    cat <<EOF
+$CMD
+EOF
   fi
 }
 
@@ -595,11 +743,25 @@ reconcile_and_stop_vm() {
       if "${CMD_DESCRIBE_JSON[@]}" > "$tmp_receipt" 2>/dev/null; then
         local receipt_status
         if receipt_status="$(PYTHONDONTWRITEBYTECODE=1 python3 -B - "$tmp_receipt" "$cur_status" <<'PY'
-import json, pathlib, sys
+import json, math, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 expected_status = sys.argv[2]
 raw = p.read_text(encoding="utf-8")
-doc = json.loads(raw)
+def _no_const(tok):
+    raise ValueError(f"Non-standard JSON constant {tok!r}")
+def _no_inf(tok):
+    v = float(tok)
+    if not math.isfinite(v):
+        raise ValueError(f"Non-finite JSON float {tok!r}")
+    return v
+def _no_dups(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+doc = json.loads(raw, parse_constant=_no_const, parse_float=_no_inf, object_pairs_hook=_no_dups)
 if not isinstance(doc, dict):
     sys.exit("termination receipt is not a JSON object")
 st = str(doc.get("status") or "")
@@ -662,7 +824,11 @@ if [[ "$scp_ok" -ne 1 ]]; then
 fi
 
 echo "[launch_sweep] Executing remote static launcher (~/${REMOTE_LAUNCHER})..."
-"${CMD_SSH_RUN[@]}"
+REMOTE_RC=0
+"${CMD_SSH_RUN[@]}" || REMOTE_RC=$?
+if [[ "$REMOTE_RC" -ne 0 ]]; then
+  echo "[launch_sweep] Remote workload exited nonzero (rc=$REMOTE_RC); recovering custody artifacts BEFORE stopping VM..." >&2
+fi
 
 verify_and_promote_local_custody() {
   local manifest_file="$1"
@@ -671,8 +837,9 @@ verify_and_promote_local_custody() {
   local claim_stage="$4"
   local claim_dst="$5"
   local retained_manifest="$6"
-  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$manifest_file" "$out_stage" "$out_dst" "$claim_stage" "$claim_dst" "$retained_manifest" <<'PY'
-import hashlib, json, os, pathlib, shutil, sys
+  local remote_rc="$7"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$manifest_file" "$out_stage" "$out_dst" "$claim_stage" "$claim_dst" "$retained_manifest" "$remote_rc" <<'PY'
+import hashlib, json, math, os, pathlib, shutil, sys
 
 manifest_path = pathlib.Path(sys.argv[1])
 targets = [
@@ -680,15 +847,38 @@ targets = [
     ("claim", sys.argv[4], sys.argv[5]),
 ]
 retained_path = pathlib.Path(sys.argv[6]) if sys.argv[6] else None
+remote_rc = int(sys.argv[7])
+
+def _strict_loads(text):
+    def _no_const(tok):
+        raise ValueError(f"Non-standard JSON constant {tok!r}")
+    def _no_inf(tok):
+        v = float(tok)
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite JSON float {tok!r}")
+        return v
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+    return json.loads(text, parse_constant=_no_const, parse_float=_no_inf, object_pairs_hook=_no_dups)
 
 if not manifest_path.is_file():
     sys.exit(f"ERROR: Custody manifest not recovered locally: {manifest_path}")
 try:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = _strict_loads(manifest_path.read_text(encoding="utf-8"))
 except Exception as exc:
-    sys.exit(f"ERROR: Malformed custody manifest: {exc}")
+    sys.exit(f"ERROR: Malformed strict RFC-8259 custody manifest: {exc}")
+if not isinstance(manifest, dict) or manifest.get("schema_version") != "sweep_custody_manifest_v1":
+    sys.exit("ERROR: Invalid custody manifest schema_version")
 roots = manifest.get("roots")
-if not isinstance(roots, dict) or not roots:
+missing_or_empty = set(manifest.get("missing_or_empty_roots") or [])
+if not isinstance(roots, dict):
+    sys.exit("ERROR: Custody manifest missing roots mapping")
+if remote_rc == 0 and not roots:
     sys.exit("ERROR: Custody manifest contains 0 verified roots")
 
 verified_promotions = []
@@ -696,55 +886,85 @@ for label, stage_raw, dst_raw in targets:
     if not dst_raw:
         continue
     if label not in roots:
+        if remote_rc != 0 and label in missing_or_empty:
+            print(f"[launch_sweep] Remote custody root {label!r} was absent/empty on nonzero exit (rc={remote_rc}); nothing to promote.")
+            continue
         sys.exit(f"ERROR: Requested custody root {label!r} absent from remote manifest")
     spec = roots[label]
+    if not isinstance(spec, dict):
+        sys.exit(f"ERROR: Malformed manifest spec for custody root {label!r}")
     files = spec.get("files") or {}
-    if not files:
+    if not isinstance(files, dict) or not files:
         sys.exit(f"ERROR: Zero files recorded for custody root {label!r}")
+    if spec.get("file_count") != len(files):
+        sys.exit(f"ERROR: Manifest file_count mismatch for {label!r}")
 
     stage = pathlib.Path(stage_raw).resolve()
     if not stage.is_dir():
         sys.exit(f"ERROR: Staging directory missing for {label!r}: {stage}")
-    base_name = spec.get("root_basename", "")
-    # gcloud compute scp --recurse into existing staging dir creates stage/<basename>/..., or stage/... directly.
-    candidates = []
-    if base_name and (stage / base_name).is_dir():
-        candidates.append(stage / base_name)
-    candidates.append(stage)
+    base_name = str(spec.get("root_basename") or "")
+    # gcloud compute scp --recurse into existing staging dir creates stage/<basename>/... (exact single child),
+    # or stage/... directly. Reject any sibling files smuggled alongside stage/<basename>!
+    stage_entries = sorted(p.name for p in stage.iterdir())
+    if (
+        base_name
+        and stage_entries == [base_name]
+        and (stage / base_name).is_dir()
+        and not (stage / base_name).is_symlink()
+    ):
+        cand_root = stage / base_name
+    else:
+        cand_root = stage
 
-    verified_root = None
-    last_err = None
-    for cand_root in candidates:
-        missing = []
-        bad_hash = []
-        for rel, meta in files.items():
-            fp = cand_root / rel
-            if not fp.is_file():
-                missing.append(rel)
-                continue
-            actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-            if actual != meta["sha256"]:
-                bad_hash.append((rel, actual, meta["sha256"]))
-        if not missing and not bad_hash:
-            verified_root = cand_root
-            break
-        last_err = f"root={cand_root} missing={len(missing)} ({missing[:5]}) bad_hash={len(bad_hash)}"
-    if verified_root is None:
-        sys.exit(f"ERROR: Custody verification FAILED for {label!r}: {last_err}")
+    # ASTRA11-M1-P0-09: Enforce EXACT transferred inventory set equality (reject ANY extra unmanifested file or symlink!)
+    actual_relpaths = []
+    symlinks = []
+    for p in sorted(cand_root.rglob("*")):
+        if p.is_symlink():
+            symlinks.append(p.relative_to(cand_root).as_posix())
+        elif p.is_file():
+            actual_relpaths.append(p.relative_to(cand_root).as_posix())
+    if symlinks:
+        sys.exit(f"ERROR: Custody verification FAILED for {label!r}: unexpected symlink(s) {symlinks[:5]}")
+
+    expected_relpaths = set(files.keys())
+    actual_set = set(actual_relpaths)
+    extra = sorted(actual_set - expected_relpaths)
+    missing = sorted(expected_relpaths - actual_set)
+    if extra or missing:
+        sys.exit(
+            f"ERROR: Custody inventory mismatch for {label!r}: "
+            f"missing={len(missing)} ({missing[:5]}), extra_unmanifested={len(extra)} ({extra[:5]})"
+        )
+
+    bad_hash = []
+    for rel, meta in files.items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str) or type(meta.get("size")) is not int:
+            sys.exit(f"ERROR: Malformed manifest entry for {label!r}:{rel!r}")
+        fp = cand_root / rel
+        raw_b = fp.read_bytes()
+        if len(raw_b) != meta["size"]:
+            bad_hash.append((rel, f"size={len(raw_b)}", f"expected={meta['size']}"))
+            continue
+        actual = hashlib.sha256(raw_b).hexdigest()
+        if actual != meta["sha256"]:
+            bad_hash.append((rel, actual, meta["sha256"]))
+    if bad_hash:
+        sys.exit(f"ERROR: Custody SHA-256/size verification FAILED for {label!r}: {bad_hash[:5]}")
 
     dst = pathlib.Path(dst_raw).resolve()
     if dst.exists():
         if not dst.is_dir() or len(os.listdir(dst)) > 0:
             sys.exit(f"ERROR: Final destination for {label!r} is not empty: {dst}")
-    verified_promotions.append((label, verified_root, dst, len(files)))
+    verified_promotions.append((label, cand_root, dst, len(files)))
 
-# Promote strictly AFTER all requested custody roots pass 100% SHA-256 verification!
+# Promote strictly AFTER all requested custody roots pass 100% SHA-256 + exact inventory verification!
 for label, verified_root, dst, n_files in verified_promotions:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         dst.rmdir()
     shutil.move(str(verified_root), str(dst))
-    print(f"[launch_sweep] Custody VERIFIED & PROMOTED ({label}): {n_files} file(s) SHA-256 matched at {dst}")
+    print(f"[launch_sweep] Custody VERIFIED & PROMOTED ({label}): {n_files} file(s) SHA-256 + exact inventory matched at {dst}")
 
 if retained_path is not None:
     retained_path.parent.mkdir(parents=True, exist_ok=True)
@@ -753,12 +973,16 @@ if retained_path is not None:
 PY
 }
 
+CUSTODY_PULL_FAIL=0
 if [[ -n "$PULL_SRC" ]]; then
   echo "[launch_sweep] Pulling output artifacts from ${VM}:${PULL_SRC} into fresh staging ${PULL_STAGE}..."
   mkdir -p "$PULL_STAGE"
   if ! gcloud compute scp --recurse "${VM}:${PULL_SRC}" "$PULL_STAGE" "--zone=$ZONE" "--project=$PROJECT"; then
     echo "ERROR: Failed pulling output artifacts from ${VM}:${PULL_SRC}!" >&2
-    exit 87
+    if [[ "$REMOTE_RC" -eq 0 ]]; then
+      exit 87
+    fi
+    CUSTODY_PULL_FAIL=1
   fi
 fi
 
@@ -767,7 +991,10 @@ if [[ -n "$PULL_CLAIM_SRC" ]]; then
   mkdir -p "$PULL_CLAIM_STAGE"
   if ! gcloud compute scp --recurse "${VM}:${PULL_CLAIM_SRC}" "$PULL_CLAIM_STAGE" "--zone=$ZONE" "--project=$PROJECT"; then
     echo "ERROR: Failed pulling external claim/ledger archive from ${VM}:${PULL_CLAIM_SRC}!" >&2
-    exit 87
+    if [[ "$REMOTE_RC" -eq 0 ]]; then
+      exit 87
+    fi
+    CUSTODY_PULL_FAIL=1
   fi
 fi
 
@@ -779,10 +1006,18 @@ if [[ -n "$PULL_SRC" || -n "$PULL_CLAIM_SRC" ]]; then
     RETAINED_MANIFEST="${PULL_CLAIM_DST}.custody_manifest_${RUN_ID}.json"
   fi
   echo "[launch_sweep] Pulling and verifying SHA-256 custody manifest..."
-  if ! "${CMD_SCP_MANIFEST[@]}" || ! verify_and_promote_local_custody "$LOCAL_MANIFEST" "$PULL_STAGE" "$PULL_DST" "$PULL_CLAIM_STAGE" "$PULL_CLAIM_DST" "$RETAINED_MANIFEST"; then
+  if ! "${CMD_SCP_MANIFEST[@]}" || ! verify_and_promote_local_custody "$LOCAL_MANIFEST" "$PULL_STAGE" "$PULL_DST" "$PULL_CLAIM_STAGE" "$PULL_CLAIM_DST" "$RETAINED_MANIFEST" "$REMOTE_RC"; then
     echo "ERROR: Artifact/claim custody verification FAILED! Stopping VM (boot disk preserved for recovery)." >&2
     exit 87
   fi
+fi
+
+if [[ "$REMOTE_RC" -ne 0 ]]; then
+  echo "[launch_sweep] Partial custody recovered & verified cleanly; exiting with remote workload rc=$REMOTE_RC." >&2
+  exit "$REMOTE_RC"
+fi
+if [[ "$CUSTODY_PULL_FAIL" -ne 0 ]]; then
+  exit 87
 fi
 
 echo "[launch_sweep] Sweep and custody verification finished cleanly."

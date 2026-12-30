@@ -43,10 +43,63 @@ import ast
 import datetime as dt
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Mapping
+
+_AUTHORIZATION_CONTINUITY_MODES: frozenset[str] = frozenset(
+    {
+        "pull_and_verify_sha256_before_stop",
+        "single_host_durable_claim",
+        "relocated_authenticated_claim",
+    }
+)
+_AUTHORIZATION_HOST_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?\Z", re.ASCII)
+_CANONICAL_RFC3339_UTC_RE = re.compile(
+    r"\A(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"T"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,6}))?"
+    r"(?P<tz>Z|\+00:00)\Z",
+    re.ASCII,
+)
+
+
+def _strict_rfc8259_loads(raw_text: str, *, label: str = "JSON") -> Any:
+    """Strict RFC-8259 JSON parser rejecting NaN/Infinity/-Infinity, float overflow (1e999), AND duplicate keys."""
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
+
+    def _reject_nonfinite_float(tok: str) -> float:
+        val = float(tok)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float literal {tok!r} rejected in {label}")
+        return val
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON object key {k!r} rejected in {label}")
+            out[k] = v
+        return out
+
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_const,
+        parse_float=_reject_nonfinite_float,
+        object_pairs_hook=_reject_dup_keys,
+    )
+
+
+def _is_nonzero_hex40(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX40_RE.match(val)) and val != ("0" * 40)
+
+
+def _is_nonzero_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val)) and val != ("0" * 64)
 
 # Versioned append-only baseline of consumed sealed suites (R1..R10 + Power).
 EXPECTED_RETIRED_CONSUMED_SEALED_SUITES: frozenset[str] = frozenset(
@@ -471,8 +524,8 @@ def _git_verify_commit_and_oci(
 
 
 def _parse_utc_iso(raw: Any, field_name: str) -> tuple[dt.datetime | None, str | None]:
-    if not isinstance(raw, str) or not raw.strip():
-        return None, f"Missing or non-string {field_name}"
+    if not isinstance(raw, str) or not _CANONICAL_RFC3339_UTC_RE.match(raw):
+        return None, f"Invalid canonical RFC-3339 UTC timestamp in {field_name}: {raw!r}"
     try:
         parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -1031,10 +1084,21 @@ def _compute_ast_v35_presets(
     }, errors
 
 
-def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str]:
+def _validate_unanimous_verdicts(
+    verdicts: Any,
+    *,
+    field_label: str,
+    repo: Path | None = None,
+    verify_report_paths: bool = False,
+) -> list[str]:
     errs: list[str] = []
     if not isinstance(verdicts, dict):
         return [f"Missing {field_label} object"]
+    expected_roles = ("honesty", "auditor", "astra_bridge")
+    extra_roles = sorted(set(verdicts.keys()) - set(expected_roles))
+    if extra_roles:
+        errs.append(f"Unexpected {field_label} role(s): {extra_roles}")
+    seen_shas: dict[str, str] = {}
     for role, ok_statuses in (
         ("honesty", ("APPROVED",)),
         ("auditor", ("APPROVED",)),
@@ -1046,10 +1110,34 @@ def _validate_unanimous_verdicts(verdicts: Any, *, field_label: str) -> list[str
             continue
         if v.get("status") not in ok_statuses:
             errs.append(f"{field_label}.{role}.status is {v.get('status')!r}, expected {ok_statuses}")
-        if v.get("open_p0", 1) != 0 or v.get("open_p1", 1) != 0:
-            errs.append(f"{field_label}.{role} has nonzero open_p0/open_p1")
-        if not isinstance(v.get("report_sha256"), str) or not _HEX64_RE.match(str(v.get("report_sha256"))):
-            errs.append(f"{field_label}.{role} missing 64-hex report_sha256")
+        p0_v = v.get("open_p0")
+        p1_v = v.get("open_p1")
+        if type(p0_v) is not int or p0_v != 0 or type(p1_v) is not int or p1_v != 0:
+            errs.append(
+                f"{field_label}.{role} open_p0/open_p1 must be strict integer 0 "
+                f"(got open_p0={p0_v!r}, open_p1={p1_v!r})"
+            )
+        rsha = v.get("report_sha256")
+        if not _is_nonzero_hex64(rsha):
+            errs.append(f"{field_label}.{role} missing valid non-zero 64-hex report_sha256")
+        else:
+            assert isinstance(rsha, str)
+            if rsha in seen_shas:
+                errs.append(
+                    f"{field_label}.{role}.report_sha256 duplicates {field_label}.{seen_shas[rsha]}.report_sha256"
+                )
+            else:
+                seen_shas[rsha] = role
+            if verify_report_paths and repo is not None and v.get("report_path") is not None:
+                rp_raw = v.get("report_path")
+                if not isinstance(rp_raw, str) or not rp_raw.strip():
+                    errs.append(f"{field_label}.{role}.report_path is invalid: {rp_raw!r}")
+                else:
+                    rp_full = (repo / rp_raw).resolve()
+                    if not rp_full.is_file() or _sha256_file(rp_full) != rsha:
+                        errs.append(
+                            f"{field_label}.{role}.report_path={rp_raw!r} missing or SHA-256 mismatch vs report_sha256"
+                        )
     return errs
 
 
@@ -1068,7 +1156,10 @@ def _validate_promotion_auth_record(
     if not promotion_auth_record.is_file():
         return False, [f"Promotion authorization record not found: {promotion_auth_record}"]
     try:
-        pdata = json.loads(promotion_auth_record.read_text(encoding="utf-8"))
+        pdata = _strict_rfc8259_loads(
+            promotion_auth_record.read_text(encoding="utf-8"),
+            label=f"promotion_auth {promotion_auth_record}",
+        )
     except Exception as exc:
         return False, [f"Failed reading promotion auth record: {type(exc).__name__}: {exc}"]
     if not isinstance(pdata, dict):
@@ -1603,8 +1694,14 @@ def check_runner_freeze_pins(
     }
 
 
-def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dict[str, Any]:
-    """AUD-WF-P0-01: Validate full machine-verifiable authorization_rN.json against live repo identity."""
+def check_authorization_record(
+    repo: Path,
+    auth_record_path: Path | None,
+    *,
+    round_num: int = 10,
+    expected_execution_host: str | None = None,
+) -> dict[str, Any]:
+    """AUD-WF-P0-01 + ASTRA11-M1-P0-07: Validate machine-verifiable oci_round_auth_v1 against live repo identity & artifacts."""
     if auth_record_path is None:
         return {
             "name": "authorization_record",
@@ -1613,21 +1710,24 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
         }
 
     errors: list[str] = []
-    if not auth_record_path.is_file():
+    if auth_record_path.is_symlink() or not auth_record_path.is_file():
         return {
             "name": "authorization_record",
             "status": "FAIL",
             "path": str(auth_record_path),
-            "errors": [f"Authorization record not found: {auth_record_path}"],
+            "errors": [f"Authorization record not found or invalid file: {auth_record_path}"],
         }
     try:
-        rec = json.loads(auth_record_path.read_text(encoding="utf-8"))
+        rec = _strict_rfc8259_loads(
+            auth_record_path.read_text(encoding="utf-8"),
+            label=f"authorization_record {auth_record_path}",
+        )
     except Exception as exc:
         return {
             "name": "authorization_record",
             "status": "FAIL",
             "path": str(auth_record_path),
-            "errors": [f"Failed parsing JSON: {type(exc).__name__}: {exc}"],
+            "errors": [f"Failed parsing strict RFC-8259 JSON: {type(exc).__name__}: {exc}"],
         }
     if not isinstance(rec, dict):
         return {
@@ -1640,46 +1740,70 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     if rec.get("schema_version") != "oci_round_auth_v1":
         errors.append(f"Unexpected schema_version={rec.get('schema_version')!r} (expected 'oci_round_auth_v1')")
     rnd = rec.get("round")
-    if type(rnd) is not int or rnd < 1:
-        errors.append(f"Invalid or missing integer round={rnd!r}")
+    if type(rnd) is not int or rnd != int(round_num):
+        errors.append(f"Invalid or mismatched integer round={rnd!r} (expected {int(round_num)})")
     milestone = rec.get("milestone")
-    if not isinstance(milestone, str) or not milestone.strip():
-        errors.append("Missing non-empty milestone")
+    if milestone != "M4_SEALED_EVAL":
+        errors.append(f"Invalid milestone={milestone!r} (expected exact 'M4_SEALED_EVAL')")
 
     ginfo = _git_info(repo)
     for k in ("execution_head", "frozen_estimator_commit", "oci_tree_sha1"):
         val = rec.get(k)
-        if not isinstance(val, str) or not _HEX40_RE.match(val):
-            errors.append(f"Invalid or missing 40-hex field {k!r}")
+        if not _is_nonzero_hex40(val):
+            errors.append(f"Invalid, zero, or missing 40-hex field {k!r}")
     if ginfo.get("ok"):
         if rec.get("execution_head") and rec.get("execution_head") != ginfo["head_sha"]:
             errors.append(f"execution_head {rec.get('execution_head')} != repo HEAD {ginfo['head_sha']}")
         if rec.get("oci_tree_sha1") and rec.get("oci_tree_sha1") != ginfo["oci_tree_sha1"]:
             errors.append(f"oci_tree_sha1 {rec.get('oci_tree_sha1')} != HEAD:oci {ginfo['oci_tree_sha1']}")
         est_c = rec.get("frozen_estimator_commit")
-        if isinstance(est_c, str) and _HEX40_RE.match(est_c):
+        if _is_nonzero_hex40(est_c):
             _, _, est_errs = _git_verify_commit_and_oci(repo, est_c, ginfo.get("oci_tree_sha1"))
             errors.extend(est_errs)
     else:
         errors.append(f"Cannot verify authorization git identity: {ginfo.get('error')}")
 
     locked = rec.get("locked_artifact_sha256s")
+    expected_locked_paths = {
+        "protocol": f"docs/swarm/round{int(round_num)}/protocol_r{int(round_num)}.md",
+        "dgp_generator": f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{int(round_num)}_dgps.py",
+        "anti_cheating": "benchmarks/swarm_bench_v1/anti_cheating.py",
+        "dev_runner": f"scripts/swarm/run_r{int(round_num)}_dev_sweep.py",
+        "sealed_runner": f"scripts/swarm/run_r{int(round_num)}_sealed_eval.py",
+    }
     if not isinstance(locked, dict):
         errors.append("Missing locked_artifact_sha256s object")
     else:
-        for lk in ("protocol", "dgp_generator", "anti_cheating", "dev_runner", "sealed_runner"):
+        extra_lk = sorted(set(locked.keys()) - set(expected_locked_paths.keys()))
+        if extra_lk:
+            errors.append(f"Unexpected locked_artifact_sha256s key(s): {extra_lk}")
+        for lk, rel_p in expected_locked_paths.items():
             lv = locked.get(lk)
-            if not isinstance(lv, str) or not _HEX64_RE.match(lv):
-                errors.append(f"locked_artifact_sha256s missing valid 64-hex digest for {lk!r}")
+            if not _is_nonzero_hex64(lv):
+                errors.append(f"locked_artifact_sha256s missing valid non-zero 64-hex digest for {lk!r}")
+                continue
+            art_file = repo / rel_p
+            if not art_file.is_file():
+                errors.append(f"locked_artifact_sha256s.{lk} target missing on disk: {rel_p}")
+            else:
+                disk_sha = _sha256_file(art_file)
+                if disk_sha != lv:
+                    errors.append(
+                        f"locked_artifact_sha256s.{lk} ({lv}) != live {rel_p} SHA-256 ({disk_sha})"
+                    )
 
-    errors.extend(_validate_unanimous_verdicts(rec.get("verdicts"), field_label="verdicts"))
+    errors.extend(
+        _validate_unanimous_verdicts(
+            rec.get("verdicts"), field_label="verdicts", repo=repo, verify_report_paths=True
+        )
+    )
 
     pdd = rec.get("prior_dev_disposition")
     if not isinstance(pdd, dict) or pdd.get("status") not in ("COMPLETE_NO_FLAGS", "REVIEW_REQUIRED"):
         errors.append("Missing or invalid prior_dev_disposition (must be COMPLETE_NO_FLAGS or REVIEW_REQUIRED)")
     else:
-        if not isinstance(pdd.get("summary_sha256"), str) or not _HEX64_RE.match(str(pdd.get("summary_sha256"))):
-            errors.append("prior_dev_disposition missing 64-hex summary_sha256")
+        if not _is_nonzero_hex64(pdd.get("summary_sha256")):
+            errors.append("prior_dev_disposition missing valid non-zero 64-hex summary_sha256")
         hdisp = pdd.get("human_disposition")
         if pdd.get("status") == "REVIEW_REQUIRED" and hdisp != "APPROVED":
             errors.append("prior_dev_disposition is REVIEW_REQUIRED without human_disposition == 'APPROVED'")
@@ -1690,10 +1814,32 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     if not isinstance(custody, dict):
         errors.append("Missing claim_custody_authority object")
     else:
-        for ck in ("durable_root", "execution_host", "continuity_mode"):
-            cv = custody.get(ck)
-            if not isinstance(cv, str) or not cv.strip():
-                errors.append(f"claim_custody_authority missing non-empty {ck!r}")
+        dr_raw = custody.get("durable_root")
+        exp_claim_dir = f".r{int(round_num)}_sealed_one_shot_claims"
+        if not isinstance(dr_raw, str) or not dr_raw.strip():
+            errors.append("claim_custody_authority missing non-empty 'durable_root'")
+        else:
+            dr_p = Path(dr_raw)
+            if not dr_p.is_absolute() or ".." in dr_p.parts:
+                errors.append(f"claim_custody_authority.durable_root must be canonical absolute path: {dr_raw!r}")
+            elif dr_p.name != exp_claim_dir:
+                errors.append(
+                    f"claim_custody_authority.durable_root basename={dr_p.name!r} != {exp_claim_dir!r}"
+                )
+            elif _path_is_inside(dr_p, repo):
+                errors.append(f"claim_custody_authority.durable_root must lie outside repo: {dr_raw!r}")
+        eh_raw = custody.get("execution_host")
+        if not isinstance(eh_raw, str) or not _AUTHORIZATION_HOST_RE.match(eh_raw):
+            errors.append(f"claim_custody_authority invalid 'execution_host': {eh_raw!r}")
+        elif expected_execution_host is not None and eh_raw != expected_execution_host.strip():
+            errors.append(
+                f"claim_custody_authority.execution_host={eh_raw!r} != expected {expected_execution_host.strip()!r}"
+            )
+        cm_raw = custody.get("continuity_mode")
+        if not isinstance(cm_raw, str) or cm_raw not in _AUTHORIZATION_CONTINUITY_MODES:
+            errors.append(
+                f"claim_custody_authority.continuity_mode={cm_raw!r} not in {sorted(_AUTHORIZATION_CONTINUITY_MODES)}"
+            )
 
     if rec.get("coordinator_authorization") != "[UNSEAL_AUTHORIZED]":
         errors.append("Missing coordinator_authorization == '[UNSEAL_AUTHORIZED]'")
@@ -1704,10 +1850,13 @@ def check_authorization_record(repo: Path, auth_record_path: Path | None) -> dic
     exp_dt, exp_err = _parse_utc_iso(rec.get("expires_utc"), "expires_utc")
     if exp_err:
         errors.append(exp_err)
+    now_utc = dt.datetime.now(dt.timezone.utc)
     if auth_dt is not None and exp_dt is not None:
         if auth_dt >= exp_dt:
             errors.append("authorized_utc must be strictly earlier than expires_utc")
-    if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
+    if auth_dt is not None and auth_dt > now_utc:
+        errors.append(f"Authorization record not yet valid (authorized_utc={rec.get('authorized_utc')!r} is in the future)")
+    if exp_dt is not None and exp_dt <= now_utc:
         errors.append(f"Authorization record expired at {rec.get('expires_utc')}")
 
     return {
@@ -1857,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round", type=int, default=10, help="Round number for --check-runner-pins (default: 10)")
     parser.add_argument("--expected-frozen-estimator-commit", type=str, default=None, help="Expected 40-hex frozen estimator commit pinned in both runners")
     parser.add_argument("--auth-record", type=Path, default=None, help="Optional authorization_rN.json to validate against repo identity")
+    parser.add_argument("--expected-execution-host", type=str, default=None, help="Optional expected execution_host bound in --auth-record")
     parser.add_argument(
         "--expected-default-preset",
         type=str,
@@ -1915,7 +2065,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     checks.append(c_pins)
     c_auth = check_authorization_record(
-        repo, args.auth_record.resolve() if args.auth_record is not None else None
+        repo,
+        args.auth_record.resolve() if args.auth_record is not None else None,
+        round_num=args.round,
+        expected_execution_host=args.expected_execution_host,
     )
     checks.append(c_auth)
     checks.append(

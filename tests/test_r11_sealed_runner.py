@@ -546,6 +546,7 @@ def _write_companion_and_gate6(
         "golden_v2_digests_passed": None,
     }
     ca_path = root / mod.COMPANION_ATTESTATIONS_FILENAME
+    ca_doc_loaded: dict[str, Any] | None = None
     if include_companion:
         ca_doc = {
             "schema_version": dev_adj.COMPANION_ATTESTATIONS_SCHEMA_VERSION,
@@ -561,6 +562,14 @@ def _write_companion_and_gate6(
         }
         ca_bytes = (json.dumps(ca_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
         ca_sha = mod._durable_write_raw_bytes(ca_path, ca_bytes)
+        ca_doc_loaded = dev_adj.validate_and_load_companion_attestations(
+            ca_path,
+            expected_commit_sha=prov["git_head"],
+            expected_oci_tree_sha1=prov["oci_tree_sha1"],
+            expected_estimator_config_sha256=_MOCK_R11_CFG,
+            expected_variant="round11_unified",
+            expected_sha256=ca_sha,
+        )
         promo_ev = {
             "static_source_audit_passed": static_ok,
             "legacy_regression_passed": legacy_ok,
@@ -689,6 +698,7 @@ def _write_companion_and_gate6(
         expected_oci_tree_sha1=prov["oci_tree_sha1"],
         expected_estimator_config_sha256=_MOCK_R11_CFG,
         expected_companion_attestations_sha256=ca_sha,
+        verified_companion_attestations=ca_doc_loaded,
     )
     g6_path = root / "gate6_probes.json"
     mod._atomic_write_json(g6_path, g6_norm)
@@ -700,8 +710,82 @@ def _write_companion_and_gate6(
         expected_oci_tree_sha1=prov["oci_tree_sha1"],
         expected_estimator_config_sha256=_MOCK_R11_CFG,
         expected_companion_attestations_sha256=ca_sha,
+        verified_companion_attestations=ca_doc_loaded,
     )
     return g6_sha, ca_sha, g6_loaded
+
+
+def _write_mock_auth_record(
+    dest_path: Path,
+    *,
+    prov: dict[str, Any],
+    execution_host: str | None = None,
+    durable_root: Path | None = None,
+    use_live_repo_hashes: bool = False,
+    authorized_utc: str = "2020-01-01T00:00:00Z",
+    expires_utc: str = "2099-01-01T00:00:00Z",
+    overrides: dict[str, Any] | None = None,
+) -> str:
+    import socket as _sock
+
+    eh = execution_host if execution_host is not None else _sock.gethostname()
+    dr = str((durable_root or (REPO_ROOT.resolve().parent / ".r11_sealed_one_shot_claims")).resolve())
+    if use_live_repo_hashes:
+        locked = {
+            k: hashlib.sha256((REPO_ROOT / rel).read_bytes()).hexdigest()
+            for k, rel in mod._LOCKED_ARTIFACT_RELPATHS.items()
+        }
+    else:
+        locked = {
+            k: hashlib.sha256(f"mock_locked_{k}".encode("utf-8")).hexdigest()
+            for k in mod._LOCKED_ARTIFACT_RELPATHS
+        }
+    doc: dict[str, Any] = {
+        "schema_version": mod.AUTHORIZATION_RECORD_SCHEMA_VERSION,
+        "round": mod.EXPECTED_ROUND_NUMBER,
+        "milestone": mod.EXPECTED_AUTHORIZATION_MILESTONE,
+        "execution_head": str(prov["git_head"]),
+        "frozen_estimator_commit": str(prov["frozen_estimator_commit"]),
+        "oci_tree_sha1": str(prov["oci_tree_sha1"]),
+        "locked_artifact_sha256s": locked,
+        "verdicts": {
+            "honesty": {
+                "status": "APPROVED",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"mock_honesty_r11").hexdigest(),
+            },
+            "auditor": {
+                "status": "APPROVED",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"mock_auditor_r11").hexdigest(),
+            },
+            "astra_bridge": {
+                "status": "PASS",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"mock_astra_r11").hexdigest(),
+            },
+        },
+        "prior_dev_disposition": {
+            "status": "COMPLETE_NO_FLAGS",
+            "summary_sha256": hashlib.sha256(b"mock_prior_dev_r11").hexdigest(),
+            "human_disposition": "N/A",
+        },
+        "claim_custody_authority": {
+            "durable_root": dr,
+            "execution_host": eh,
+            "continuity_mode": "pull_and_verify_sha256_before_stop",
+        },
+        "coordinator_authorization": "[UNSEAL_AUTHORIZED]",
+        "authorized_utc": authorized_utc,
+        "expires_utc": expires_utc,
+    }
+    if overrides:
+        doc.update(overrides)
+    raw_b = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return mod._durable_write_raw_bytes(dest_path, raw_b)
 
 
 def _populate_mock_r11_sealed_run(
@@ -873,6 +957,7 @@ def _populate_mock_r11_sealed_run(
         g6_sha, ca_sha, _ = _write_companion_and_gate6(
             root, prov=prov, include_companion=include_companion
         )
+    auth_sha = _write_mock_auth_record(root / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov)
 
     now_iso = mod._utc_now_iso()
     meta_path = root / "run_meta.json"
@@ -897,6 +982,7 @@ def _populate_mock_r11_sealed_run(
             "emission_commitments_sha256": comm_sha,
             "gate6_probes_sha256": g6_sha,
             "companion_attestations_sha256": ca_sha,
+            "authorization_record_sha256": auth_sha,
             "code_provenance": prov,
         },
     )
@@ -908,6 +994,7 @@ def _populate_mock_r11_sealed_run(
         text_controls_sha256=tc_sha,
         gate6_probes_sha256=g6_sha,
         companion_attestations_sha256=ca_sha,
+        authorization_record_sha256=auth_sha,
     )
     claim_sha = mod._complete_one_shot_execution_claim(
         handle,
@@ -916,6 +1003,7 @@ def _populate_mock_r11_sealed_run(
         text_controls_sha256=tc_sha,
         gate6_probes_sha256=g6_sha,
         companion_attestations_sha256=ca_sha,
+        authorization_record_sha256=auth_sha,
     )
     return {
         "expected_keys": expected_keys,
@@ -924,6 +1012,7 @@ def _populate_mock_r11_sealed_run(
         "claim_sha": claim_sha,
         "g6_sha": g6_sha,
         "ca_sha": ca_sha,
+        "auth_sha": auth_sha,
         "prov": prov,
     }
 
@@ -938,6 +1027,7 @@ def _verify_kw(info: dict[str, Any], **overrides: Any) -> dict[str, Any]:
         expected_claim_sha256=info["claim_sha"],
         expected_gate6_sha256=info["g6_sha"],
         expected_companion_attestations_sha256=info["ca_sha"],
+        expected_auth_record_sha256=info.get("auth_sha"),
         expected_job_keys=info["expected_keys"],
         require_text_controls=True,
         recompute_scorecard=False,
@@ -1318,6 +1408,10 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     tc_sha = mod._sha256_file(tc_path)
 
     g6_sha, ca_sha, g6_norm = _write_companion_and_gate6(orig_out, prov=prov, include_companion=True)
+    ca_loaded_nat = dev_adj.validate_and_load_companion_attestations(
+        orig_out / mod.COMPANION_ATTESTATIONS_FILENAME
+    )
+    auth_sha_nat = _write_mock_auth_record(orig_out / mod.AUTHORIZATION_RECORD_FILENAME, prov=prov)
 
     now_iso = mod._utc_now_iso()
     meta_path = orig_out / "run_meta.json"
@@ -1342,6 +1436,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
             "emission_commitments_sha256": comm_sha,
             "gate6_probes_sha256": g6_sha,
             "companion_attestations_sha256": ca_sha,
+            "authorization_record_sha256": auth_sha_nat,
             "code_provenance": prov,
         },
     )
@@ -1366,6 +1461,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         expected_r10_commit_sha=_MOCK_HEAD,
         expected_frozen_candidate_commit_sha=_MOCK_FROZEN_COMMIT,
         expected_baseline_oci_tree_sha1=_MOCK_OCI_TREE,
+        companion_attestations=ca_loaded_nat,
     )
     mod._write_r11_scorecard_files(orig_out, sc)
     sc_sha = mod._sha256_file(orig_out / "scorecard_r11_strict.json")
@@ -1377,6 +1473,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         text_controls_sha256=tc_sha,
         gate6_probes_sha256=g6_sha,
         companion_attestations_sha256=ca_sha,
+        authorization_record_sha256=auth_sha_nat,
     )
     claim_sha = mod._complete_one_shot_execution_claim(
         handle,
@@ -1385,6 +1482,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         text_controls_sha256=tc_sha,
         gate6_probes_sha256=g6_sha,
         companion_attestations_sha256=ca_sha,
+        authorization_record_sha256=auth_sha_nat,
         scorecard_sha256=sc_sha,
     )
 
@@ -1399,6 +1497,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         expected_claim_sha256=claim_sha,
         expected_gate6_sha256=g6_sha,
         expected_companion_attestations_sha256=ca_sha,
+        expected_auth_record_sha256=auth_sha_nat,
         require_text_controls=True,
         recompute_scorecard=True,
         claim_root=orig_claims,
@@ -1408,6 +1507,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     assert rep_nat["claim_location_mode"] == "native"
     assert rep_nat["used_test_hooks"] is False
     assert rep_nat["companion_attestations_verified"] is True
+    assert rep_nat["authorization_record_verified"] is True
 
     # 2) Relocate archive + claim directory to brand-new paths and delete originals!
     pulled_out = tmp_path / "local_host" / "pulled_sealed_out"
@@ -1427,6 +1527,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         expected_claim_sha256=claim_sha,
         expected_gate6_sha256=g6_sha,
         expected_companion_attestations_sha256=ca_sha,
+        expected_auth_record_sha256=auth_sha_nat,
         require_text_controls=True,
         recompute_scorecard=True,
         claim_root=pulled_claims,
@@ -1437,6 +1538,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     assert rep_rel["relocation_binding"]["relocated"] is True
     assert rep_rel["used_test_hooks"] is False
     assert rep_rel["companion_attestations_verified"] is True
+    assert rep_rel["authorization_record_verified"] is True
     assert rep_rel["full_scorecard_verified"] is True
 
     # 3) Relocated WITHOUT expected_claim_sha256 degrades cleanly to structural_only!
@@ -1450,6 +1552,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         expected_claim_sha256=None,
         expected_gate6_sha256=g6_sha,
         expected_companion_attestations_sha256=ca_sha,
+        expected_auth_record_sha256=auth_sha_nat,
         require_text_controls=True,
         recompute_scorecard=True,
         claim_root=pulled_claims,
@@ -1508,11 +1611,14 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
         ),
         encoding="utf-8",
     )
+    valid_auth_p = tmp_path / "valid_auth_preclaim.json"
+    _write_mock_auth_record(valid_auth_p, prov=prov, use_live_repo_hashes=True)
     with pytest.raises(ValueError, match="git_head"):
         mod.run_r11_sealed_evaluation(
             tmp_path / "out_bad_ca",
             confirm_sealed_unseal=True,
             expected_git_head=_MOCK_HEAD,
+            auth_record_json=valid_auth_p,
             run_gate6_probes=True,
             companion_attestations_json=bad_ca,
         )
@@ -1607,7 +1713,7 @@ def test_r11_02_companion_attestations_preclaim_guards_and_offline_tamper(
     cl_fp.write_bytes(cl_raw)
     (forged_claims / f"{mod.SUITE_NAME}.claim.json").write_bytes(cl_raw)
     new_cl_sha = mod._sha256_file(cl_fp)
-    with pytest.raises(mod.SealedVerificationError, match="unauthenticated promotion_evidence"):
+    with pytest.raises(mod.SealedVerificationError, match="authenticated companion attestations|unauthenticated promotion_evidence"):
         mod.verify_sealed_run(
             forged_dir,
             **_verify_kw(
@@ -1870,3 +1976,241 @@ def test_r11_claim_interrupt_resume_continuity_and_rfc3339_dual_tokenizer(tmp_pa
     tc_p.write_text(json.dumps(tc_doc), encoding="utf-8")
     with pytest.raises(mod.SealedVerificationError):
         mod.verify_sealed_run(tok_dir, **_verify_kw(info_tok))
+
+
+# ---------------------------------------------------------------------------
+# 6. External Astra M1 Cycle-2 Adversarial Regression Suite (P0-07, P0-08, P1-04, P1-05)
+# ---------------------------------------------------------------------------
+
+
+def test_astra11_m1_p0_07_sealed_runner_auth_record_enforcement_and_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-P0-07: Live --confirm-sealed-unseal MUST require an authenticated oci_round_auth_v1
+    --auth-record validated against live repo artifacts, host, claim root, and temporal window BEFORE
+    acquiring the one-shot claim."""
+    prov = _mock_clean_provenance()
+    claim_called = {"called": False}
+
+    def _fail_if_claim(*a: Any, **kw: Any) -> Any:
+        claim_called["called"] = True
+        raise AssertionError("One-shot claim must NOT be acquired when --auth-record is missing or invalid!")
+
+    monkeypatch.setattr(mod, "capture_r11_sealed_provenance", lambda *a, **kw: prov)
+    monkeypatch.setattr(mod, "verify_clean_frozen_provenance", lambda *a, **kw: (True, "ok"))
+    monkeypatch.setattr(mod, "_acquire_one_shot_execution_claim", _fail_if_claim)
+
+    # 1. Missing --auth-record fails closed BEFORE claim acquisition
+    with pytest.raises(RuntimeError, match="--auth-record"):
+        mod.run_r11_sealed_evaluation(
+            tmp_path / "out_no_auth",
+            confirm_sealed_unseal=True,
+            expected_git_head=_MOCK_HEAD,
+            auth_record_json=None,
+        )
+    assert claim_called["called"] is False
+
+    # 2. Valid live auth record passes validate_and_load_authorization_record cleanly!
+    good_auth = tmp_path / "good_live_auth.json"
+    _write_mock_auth_record(good_auth, prov=prov, use_live_repo_hashes=True)
+    loaded = mod.validate_and_load_authorization_record(
+        good_auth,
+        expected_git_head=prov["git_head"],
+        expected_oci_tree_sha1=prov["oci_tree_sha1"],
+        expected_frozen_estimator_commit=prov["frozen_estimator_commit"],
+        repo_root=REPO_ROOT,
+        expected_claim_root=mod._ONE_SHOT_CLAIM_REGISTRY_DIR,
+        verify_live_artifact_hashes=True,
+    )
+    assert loaded["round"] == 11 and loaded["milestone"] == "M4_SEALED_EVAL"
+
+    # 3. Every invalid mutation fails closed BEFORE claim acquisition!
+    base_doc = json.loads(good_auth.read_text(encoding="utf-8"))
+
+    def _bad(name: str, fn: Any) -> Path:
+        d = json.loads(json.dumps(base_doc))
+        fn(d)
+        p = tmp_path / f"bad_sealed_auth_{name}.json"
+        p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+        return p
+
+    mutations: list[Path] = [
+        _bad("wrong_round", lambda d: d.__setitem__("round", 10)),
+        _bad("wrong_milestone", lambda d: d.__setitem__("milestone", "M2_DEV")),
+        _bad("zero_artifact_sha", lambda d: d["locked_artifact_sha256s"].__setitem__("sealed_runner", "0" * 64)),
+        _bad("stale_artifact_sha", lambda d: d["locked_artifact_sha256s"].__setitem__("sealed_runner", "e" * 64)),
+        _bad("dup_verdict_sha", lambda d: d["verdicts"]["astra_bridge"].__setitem__("report_sha256", d["verdicts"]["honesty"]["report_sha256"])),
+        _bad("bool_open_p1", lambda d: d["verdicts"]["auditor"].__setitem__("open_p1", False)),
+        _bad("wrong_host", lambda d: d["claim_custody_authority"].__setitem__("execution_host", "different-host.example")),
+        _bad("bad_continuity", lambda d: d["claim_custody_authority"].__setitem__("continuity_mode", "unlisted_mode")),
+        _bad("future_auth_utc", lambda d: d.__setitem__("authorized_utc", "2098-01-01T00:00:00Z")),
+        _bad("expired_utc", lambda d: d.__setitem__("expires_utc", "2020-01-02T00:00:00Z")),
+    ]
+    for bad_p in mutations:
+        with pytest.raises(ValueError):
+            mod.run_r11_sealed_evaluation(
+                tmp_path / f"out_{bad_p.stem}",
+                confirm_sealed_unseal=True,
+                expected_git_head=_MOCK_HEAD,
+                auth_record_json=bad_p,
+            )
+    assert claim_called["called"] is False
+
+
+def test_astra11_m1_p0_08_hostname_relocation_and_3file_split_brain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-P0-08:
+    1. Same filesystem paths on a DIFFERENT hostname MUST classify as `relocated` (NOT `native`)
+       and require `--expected-claim-sha256` for authoritative clearance;
+    2. Split-brain conflicts on ANY of the 3 original external files (`claim.json`, `ledger_head.json`,
+       `completed_jobs.jsonl`) MUST fail closed during relocated verification!"""
+    orig_out = tmp_path / "vm_disk" / "r11_sealed_out"
+    orig_claims = tmp_path / "vm_disk" / ".r11_sealed_one_shot_claims"
+    info = _populate_mock_r11_sealed_run(orig_out, claim_reg=orig_claims)
+
+    # 1. Identical paths on a DIFFERENT hostname -> MUST be 'relocated', NEVER 'native'!
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "completely-different-workstation")
+    rep_diff_host = mod.verify_sealed_run(
+        orig_out, **_verify_kw(info, expected_claim_sha256=None)
+    )
+    assert rep_diff_host["claim_location_mode"] == "relocated"
+    assert rep_diff_host["relocation_binding"]["relocated"] is True
+    assert rep_diff_host["relocation_binding"]["verified_hostname"] == "completely-different-workstation"
+    assert rep_diff_host["authoritative_sealed_verified"] is False
+    assert "relocated_verification_requires_expected_claim_sha256" in rep_diff_host["authoritative_missing_requirements"]
+    monkeypatch.undo()
+
+    # 2. Relocate archive + claims, then plant split-brain conflicts in original ledger_head.json & completed_jobs.jsonl!
+    pulled_out = tmp_path / "local_ws" / "r11_pulled"
+    pulled_claims = tmp_path / "local_ws" / ".r11_sealed_one_shot_claims"
+    shutil.copytree(orig_out, pulled_out)
+    shutil.copytree(orig_claims, pulled_claims)
+    shutil.rmtree(orig_out)
+    shutil.rmtree(orig_claims)
+
+    # Split-brain A: conflicting original ledger_head.json
+    orig_claims.mkdir(parents=True, exist_ok=True)
+    orig_head = orig_claims / f"{mod.SUITE_NAME}.ledger_head.json"
+    bad_head = json.loads((pulled_claims / f"{mod.SUITE_NAME}.ledger_head.json").read_text(encoding="utf-8"))
+    bad_head["completed_jobs_count"] = int(bad_head["completed_jobs_count"]) + 1
+    orig_head.write_text(json.dumps(bad_head), encoding="utf-8")
+    try:
+        with pytest.raises(mod.SealedVerificationError, match="Split-brain"):
+            mod.verify_sealed_run(pulled_out, **_verify_kw(info, claim_root=pulled_claims))
+    finally:
+        shutil.rmtree(orig_claims)
+
+    # Split-brain B: conflicting original completed_jobs.jsonl
+    orig_claims.mkdir(parents=True, exist_ok=True)
+    orig_led = orig_claims / f"{mod.SUITE_NAME}.completed_jobs.jsonl"
+    orig_led.write_bytes((pulled_claims / f"{mod.SUITE_NAME}.completed_jobs.jsonl").read_bytes() + b"\n")
+    try:
+        with pytest.raises(mod.SealedVerificationError, match="Split-brain"):
+            mod.verify_sealed_run(pulled_out, **_verify_kw(info, claim_root=pulled_claims))
+    finally:
+        shutil.rmtree(orig_claims)
+
+
+def test_astra11_m1_p1_04_strict_rfc8259_1e999_and_dup_keys_across_artifacts(tmp_path: Path) -> None:
+    """ASTRA11-M1-P1-04: Reject 1e999 float overflow, NaN/Infinity, and duplicate keys across
+    _strict_rfc8259_loads, NPZ extra/meta JSON, publication_bundle.json, and authorization_record.json."""
+    for bad_txt in ('{"x": 1e999}', '{"x": -1e999}', '{"x": NaN}', '{"x": 1, "x": 2}'):
+        with pytest.raises(ValueError):
+            mod._strict_rfc8259_loads(bad_txt, label="test_payload")
+        with pytest.raises(ValueError):
+            dev_adj._strict_rfc8259_loads(bad_txt, label="test_payload")
+
+    # NPZ extra_json containing 1e999 float overflow MUST be rejected by load_r11_prediction_npz!
+    bad_npz = tmp_path / "overflow_pred.npz"
+    np.savez(
+        bad_npz,
+        mu0=np.zeros(2, dtype=np.float64),
+        mu1=np.zeros(2, dtype=np.float64),
+        cate=np.zeros(2, dtype=np.float64),
+        propensity_q=np.zeros(0, dtype=np.float64),
+        has_propensity_q=np.array([0], dtype=np.int8),
+        scalars=np.array([0.0, 0.1, -0.2, 0.2], dtype=np.float64),
+        extra_json=np.array('{"overflow": 1e999}'),
+        meta_json=np.array('{"variant": "v35_base"}'),
+    )
+    with pytest.raises(ValueError, match="Non-finite JSON float"):
+        mod.load_r11_prediction_npz(bad_npz)
+
+    # publication_bundle.json with duplicate key MUST be rejected by _validate_publication_bundle_doc!
+    bad_bundle = tmp_path / "publication_bundle.json"
+    bad_bundle.write_text('{"suite": "adv_r11_sealed", "suite": "adv_r11_sealed"}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Duplicate JSON object key"):
+        mod._validate_publication_bundle_doc(
+            bad_bundle,
+            expected_bundle={"suite": "adv_r11_sealed"},
+            stage_label="test_stage",
+        )
+
+
+def test_astra11_m1_p1_05_pre_claim_companion_reconciliation_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-P1-05: On --resume-interrupted-run, pre-existing companion_attestations.json in
+    output_dir MUST be reconciled BEFORE acquiring/resuming claim and BEFORE running ANY jobs!"""
+    prov = _mock_clean_provenance()
+    claim_called = {"called": False}
+
+    def _fail_if_claim(*a: Any, **kw: Any) -> Any:
+        claim_called["called"] = True
+        raise AssertionError("Must fail closed reconciling companion_attestations.json BEFORE acquiring claim!")
+
+    monkeypatch.setattr(mod, "capture_r11_sealed_provenance", lambda *a, **kw: prov)
+    monkeypatch.setattr(mod, "verify_clean_frozen_provenance", lambda *a, **kw: (True, "ok"))
+    monkeypatch.setattr(mod, "_acquire_one_shot_execution_claim", _fail_if_claim)
+
+    auth_p = tmp_path / "auth_resume.json"
+    _write_mock_auth_record(auth_p, prov=prov, use_live_repo_hashes=True)
+
+    out_dir = tmp_path / "resumed_out"
+    out_dir.mkdir()
+    orig_ca_doc = {
+        "schema_version": dev_adj.COMPANION_ATTESTATIONS_SCHEMA_VERSION,
+        "git_head": prov["git_head"],
+        "commit_sha": prov["git_head"],
+        "oci_tree_sha1": prov["oci_tree_sha1"],
+        "estimator_config_sha256": _MOCK_R11_CFG,
+        "variant": "round11_unified",
+        "static_source_audit_passed": True,
+        "legacy_regression_passed": True,
+        "golden_v2_digests_passed": True,
+        "attested_utc": "2026-12-30T12:00:00Z",
+    }
+    orig_bytes = (json.dumps(orig_ca_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    existing_ca = out_dir / mod.COMPANION_ATTESTATIONS_FILENAME
+    existing_ca.write_bytes(orig_bytes)
+
+    # Case 1: Resuming WITHOUT --companion-attestations-json when archive already has one -> fails BEFORE claim!
+    with pytest.raises(RuntimeError, match="requires matching --companion-attestations-json"):
+        mod.run_r11_sealed_evaluation(
+            out_dir,
+            confirm_sealed_unseal=True,
+            expected_git_head=_MOCK_HEAD,
+            auth_record_json=auth_p,
+            resume_interrupted_run=True,
+            run_gate6_probes=True,
+            companion_attestations_json=None,
+        )
+    assert claim_called["called"] is False
+
+    # Case 2: Resuming WITH conflicting --companion-attestations-json -> fails BEFORE claim & NEVER overwrites!
+    diff_ca_doc = dict(orig_ca_doc, legacy_regression_passed=False)
+    diff_ca_p = tmp_path / "conflicting_ca.json"
+    diff_ca_p.write_text(json.dumps(diff_ca_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="conflicting companion_attestations.json"):
+        mod.run_r11_sealed_evaluation(
+            out_dir,
+            confirm_sealed_unseal=True,
+            expected_git_head=_MOCK_HEAD,
+            auth_record_json=auth_p,
+            resume_interrupted_run=True,
+            run_gate6_probes=True,
+            companion_attestations_json=diff_ca_p,
+        )
+    assert claim_called["called"] is False
+    assert existing_ca.read_bytes() == orig_bytes

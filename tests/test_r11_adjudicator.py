@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -1170,6 +1171,7 @@ def _make_passing_gate6_report(
         expected_companion_attestations_sha256=(
             companion_doc["companion_attestations_sha256"] if companion_doc is not None else None
         ),
+        verified_companion_attestations=companion_doc,
     )
 
 
@@ -1245,6 +1247,7 @@ def test_r11_all_passing_dual_baseline_gates_and_ratchet(
         gate6_report=g6,
         suite_label="adv_r11_dev" if profile == "dev" else "adv_r11_sealed",
         manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        companion_attestations=ca_doc,
     )
     assert sc["all_gates_1_to_5_passed"] is True, {
         g: [k for k, v in sc["gates"][g]["checks"].items() if not v]
@@ -1260,10 +1263,16 @@ def test_r11_all_passing_dual_baseline_gates_and_ratchet(
     assert ratchet["strict_gates_1_to_5_passed"] is True
     assert ratchet["strict_promotion_eligible"] is True
     assert ratchet["strict_r11_all_pass"] is True
+    assert ratchet["numerical_safety_floors_passed"] is True
     assert ratchet["safety_floors_passed"] is True
+    assert ratchet["numerical_blind_dominance_passed"] is True
     assert ratchet["blind_dominance_passed"] is True
     assert ratchet["dominance_vs_r10_passed"] is True
+    assert ratchet["numerical_ratchet_passed"] is True
     assert ratchet["ratchet_passed"] is True
+    assert ratchet["external_governance_closure"]["verified"] is False
+    assert ratchet["external_governance_closure"]["status"] == "pending_external_closure"
+    assert ratchet["promotion_ratchet_fully_cleared"] is False
     assert ratchet["unsolved_stretch_seeds"] == []
 
     # Also succeeds cleanly WITHOUT optional archival round9_unified
@@ -1277,6 +1286,7 @@ def test_r11_all_passing_dual_baseline_gates_and_ratchet(
         gate6_report=g6,
         suite_label="adv_r11_dev" if profile == "dev" else "adv_r11_sealed",
         manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        companion_attestations=ca_doc,
     )
     assert sc_no_r9["all_gates_1_to_5_passed"] is True
     assert sc_no_r9["promotion_eligible"] is True
@@ -1689,6 +1699,7 @@ def test_r11_02_companion_attestations_positive_and_all_negative_rejections(tmp_
         threshold_profile="dev",
         gate6_report=g6_inc,
         manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        companion_attestations=fail_doc,
     )
     assert sc_inc["all_gates_1_to_5_passed"] is True
     assert sc_inc["gate6_promotion_ready"] is False
@@ -1992,3 +2003,881 @@ exit 0
         check=False,
     )
     assert p3.returncode == 86, f"Expected exit 86 on non-TERMINATED receipt, got {p3.returncode}:\n{p3.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 8. External Astra M1 Cycle-2 Adversarial Regression Suite (P0-02..P0-09, P1-03..P1-06)
+# ---------------------------------------------------------------------------
+
+
+def _make_valid_r11_auth_record(
+    tmp_path: Path,
+    *,
+    filename: str = "auth_r11.json",
+    execution_host: str = "mock-vm",
+    durable_root: str = "/tmp/external_custody/.r11_sealed_one_shot_claims",
+    round_num: int = 11,
+    milestone: str = "M4_SEALED_EVAL",
+    continuity_mode: str = "pull_and_verify_sha256_before_stop",
+    authorized_utc: str = "2020-01-01T00:00:00Z",
+    expires_utc: str = "2099-01-01T00:00:00Z",
+    overrides: dict[str, Any] | None = None,
+) -> Path:
+    head = adj._git_head_sha()
+    oci_tree = adj._git_oci_tree_sha1(head)
+    art_paths = {
+        "protocol": REPO_ROOT / f"docs/swarm/round{round_num}/protocol_r{round_num}.md",
+        "dgp_generator": REPO_ROOT / f"benchmarks/swarm_bench_v1/adversarial_healthcare_r{round_num}_dgps.py",
+        "anti_cheating": REPO_ROOT / "benchmarks/swarm_bench_v1/anti_cheating.py",
+        "dev_runner": REPO_ROOT / f"scripts/swarm/run_r{round_num}_dev_sweep.py",
+        "sealed_runner": REPO_ROOT / f"scripts/swarm/run_r{round_num}_sealed_eval.py",
+    }
+    locked = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in art_paths.items()}
+    doc: dict[str, Any] = {
+        "schema_version": "oci_round_auth_v1",
+        "round": round_num,
+        "milestone": milestone,
+        "execution_head": head,
+        "frozen_estimator_commit": head,
+        "oci_tree_sha1": oci_tree,
+        "locked_artifact_sha256s": locked,
+        "verdicts": {
+            "honesty": {
+                "status": "APPROVED",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"honesty_r11_report").hexdigest(),
+            },
+            "auditor": {
+                "status": "APPROVED",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"auditor_r11_report").hexdigest(),
+            },
+            "astra_bridge": {
+                "status": "PASS",
+                "open_p0": 0,
+                "open_p1": 0,
+                "report_sha256": hashlib.sha256(b"astra_r11_report").hexdigest(),
+            },
+        },
+        "prior_dev_disposition": {
+            "status": "COMPLETE_NO_FLAGS",
+            "summary_sha256": hashlib.sha256(b"prior_dev_r11_summary").hexdigest(),
+            "human_disposition": "N/A",
+        },
+        "claim_custody_authority": {
+            "durable_root": durable_root,
+            "execution_host": execution_host,
+            "continuity_mode": continuity_mode,
+        },
+        "coordinator_authorization": "[UNSEAL_AUTHORIZED]",
+        "authorized_utc": authorized_utc,
+        "expires_utc": expires_utc,
+    }
+    if overrides:
+        doc.update(overrides)
+    out_p = tmp_path / filename
+    out_p.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_p
+
+
+def _make_ident_s1_abstain_rec(
+    lw: _SynthR11Law,
+    d: int,
+    *,
+    variant: str = "round10_unified",
+    primary_reason: str = "treatment_positivity_violation",
+) -> dict[str, Any]:
+    """Build a valid S1 abstention record on an identifiable law preserving exact canonical oracle."""
+    ora = lw.expected_oracle(d)
+    n_q = int(ora["n_q"])
+    rec: dict[str, Any] = {
+        "job_key": f"{lw.law_id}__d{d}__factual",
+        "suite": "adv_r11_dev",
+        "seed": 0,
+        "status": "ok",
+        "error": None,
+        "traceback": None,
+        "law_id": lw.law_id,
+        "family_id": lw.family_id,
+        "stress_family": lw.stress_family,
+        "evaluation_group": lw.evaluation_group,
+        "outcome_type": lw.outcome_type,
+        "modality": lw.modality,
+        "draw_idx": int(d),
+        "control_kind": "factual",
+        "variant": variant,
+        "overrides": {},
+        "commit_sha": _default_commit_for_variant(variant),
+        "oci_tree_sha1": _default_oci_tree_for_variant(variant),
+        "estimator_config_sha256": _default_cfg_for_variant(variant),
+        "manifest_sha256": _SYNTH_MANIFEST_SHA256,
+        "study_input_digest": lw.expected_study_digest(d, "factual"),
+        "runtime_sec": 0.4,
+        "n_ctx": int(ora["n_ctx"]),
+        "n_q": n_q,
+        "oracle": {
+            "ate_pop": ora["ate_pop"],
+            "outcome_scale": ora["outcome_scale"],
+            "eif_se_n": ora["eif_se_n"],
+            "eif_se_available": ora["eif_se_available"],
+            "structurally_identified": ora["structurally_identified"],
+            "horizon": ora["horizon"],
+            "sharp_stratified_ate_bound": ora["sharp_stratified_ate_bound"],
+            "unstratified_manski_ate_bound": ora["unstratified_manski_ate_bound"],
+            "cate_structure": lw.cate_structure,
+        },
+        "validation": {
+            "validate_ok": True,
+            "validate_error": None,
+            "state": "S1",
+            "state_issues": [],
+            "has_strict_schema": variant in ("round11_unified", "round10_unified", "round9_unified"),
+            "full_arg_validated": variant in ("round11_unified", "round10_unified", "round9_unified"),
+            "strict_digest_ok": variant in ("round11_unified", "round10_unified", "round9_unified"),
+            "digest_sha256": hashlib.sha256(f"s1:{lw.law_id}:{d}:{variant}".encode("utf-8")).hexdigest(),
+        },
+        "decision": {
+            "abstained": True,
+            "point_estimate_withheld": True,
+            "abstention_reason": primary_reason,
+            "ate_abstention_reasons": [primary_reason],
+            "cate_abstained": True,
+            "selected_alpha": 0.0,
+        },
+        "metrics": {},
+        "arrays": {
+            "query_structural_supported": [True] * n_q,
+            "unsupported_query_mask": list(ora["unsupported_query_mask"]),
+        },
+        "diagnostics": {"abstained": True, "identification_bounds": {"regime": "A"}},
+    }
+    return _stamp_synth_checkpoint_sha(rec)
+
+
+def test_astra11_m1_p0_02_zero_common_support_fails_closed() -> None:
+    """ASTRA11-M1-P0-02: When baseline legitimately abstains on ALL draws of a mandatory subset
+    (common_n_draws == 0), every mandatory paired gate & blind-dominance check MUST fail closed!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    single_law = next(lw for lw in laws if lw.family_id == "f3_numeric_single_unit")
+    # Make R10 legitimately abstain on ALL draws of f3_numeric_single_unit while degrading candidate!
+    r10_abstained = dict(r10_base)
+    cand_degraded = dict(cand)
+    for d in single_law.draws:
+        k = f"{single_law.law_id}__d{d}__factual"
+        r10_abstained[k] = _make_ident_s1_abstain_rec(
+            single_law,
+            d,
+            variant="round10_unified",
+            primary_reason="treatment_positivity_violation",
+        )
+        cand_degraded[k] = _make_released_rec(
+            single_law,
+            d,
+            variant="round11_unified",
+            ate_err_scaled=0.50,
+            arm_noise_scaled=0.90,
+            cate_noise_scaled=0.90,
+        )
+    sc = adj.score_records(
+        cand_degraded,
+        base,
+        r10_base_all=r10_abstained,
+        laws=laws,
+        threshold_profile="dev",
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    g5 = sc["gates"]["gate5"]
+    assert g5["f3_numeric_single_arm_rmse_vs_r10"]["common_n_draws"] == 0
+    assert g5["f3_numeric_single_arm_rmse_vs_r10"]["baseline_failed_all"] is True
+    assert g5["checks"]["r10_f3_numeric_single_arm_gain"] is False
+    assert g5["checks"]["r10_f3_numeric_single_pehe_gain"] is False
+    assert g5["passed"] is False
+    assert sc["ratchet_assessment"]["dominance_vs_r10"]["f3_numeric_single_unit_gain_vs_r10"] is False
+    assert sc["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+
+
+def test_astra11_m1_p0_03_common_support_cate_slope_per_law_cov_and_markdown() -> None:
+    """ASTRA11-M1-P0-03: Strict paired common-support on r10_cate_slope_non_worse, per-law CI
+    coverage, and Markdown per-law arm/ATE/CI tables (zero mixed denominators!)."""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    pow_laws = [lw for lw in laws if lw.ate_feasible and lw.cate_feasible]
+    cand_mod = dict(cand)
+    r10_mod = dict(r10_base)
+
+    # Set ALL powered laws out-of-band so r10_cate_slope_non_worse depends on |cand - 1| <= |r10 - 1|.
+    # On draws 0,1: R10 abstains legitimately while cand has low slope (1.196 -> pulls uncond mean down to ~1.416).
+    # On draws 2,3 (common support): cand has worse slope (1.6364) than R10 (1.4703)!
+    for lw in pow_laws:
+        for d in lw.draws:
+            k = f"{lw.law_id}__d{d}__factual"
+            if d in (0, 1):
+                r10_mod[k] = _make_ident_s1_abstain_rec(
+                    lw, d, variant="round10_unified", primary_reason="treatment_positivity_violation"
+                )
+                rec_c = json.loads(json.dumps(cand_mod[k]))
+                rec_c["metrics"]["cate_slope"] = 1.1962
+                cand_mod[k] = rec_c
+            else:
+                rec_c = json.loads(json.dumps(cand_mod[k]))
+                rec_c["metrics"]["cate_slope"] = 1.6364
+                cand_mod[k] = rec_c
+                rec_r = json.loads(json.dumps(r10_mod[k]))
+                rec_r["metrics"]["cate_slope"] = 1.4703
+                r10_mod[k] = rec_r
+
+    # Also test per-law CI coverage common-support denominator separation on first powered law:
+    # cand covers draws 0,1 (where R10 abstained) and misses draws 2,3; R10 covers draws 2,3.
+    first_lw = pow_laws[0]
+    for d in first_lw.draws:
+        k = f"{first_lw.law_id}__d{d}__factual"
+        if d in (2, 3):
+            cand_mod[k] = _make_released_rec(first_lw, d, variant="round11_unified", ci_covers=False)
+            rec_c2 = json.loads(json.dumps(cand_mod[k]))
+            rec_c2["metrics"]["cate_slope"] = 1.6364
+            cand_mod[k] = rec_c2
+
+    sc = adj.score_records(
+        cand_mod,
+        base,
+        r10_base_all=r10_mod,
+        laws=laws,
+        threshold_profile="dev",
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    g2 = sc["gates"]["gate2"]
+    assert g2["cond_slope_law_mean"] < g2["r10_cond_slope_law_mean"]
+    assert g2["cond_slope_common_r10_cand"] > g2["cond_slope_common_r10_base"]
+    assert g2["checks"]["r10_cate_slope_non_worse"] is False
+
+    row0 = next(r for r in sc["per_law"] if r["law_id"] == first_lw.law_id)
+    assert row0["ci_cov"] == pytest.approx(0.50)
+    assert row0["ci_cov_cand_common_r10"] == pytest.approx(0.0)
+    assert row0["ci_cov_r10"] == pytest.approx(1.0)
+    assert row0["ci_cov_n_paired_r10"] == 2
+    assert row0["ci_cov_delta_r10"] == pytest.approx(-1.0)
+
+    md = adj.render_scorecard_markdown(sc)
+    assert "Arm Primary (vs V35 / vs R10)" in md
+    assert "zero mixed denominators" in md
+
+
+def test_astra11_m1_p0_04_duplicate_law_id_and_duplicate_draw_rejected() -> None:
+    """ASTRA11-M1-P0-04: Reject duplicate law_id and duplicate per-law draws in score_records."""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    with pytest.raises(ValueError, match="Duplicate law_id"):
+        adj.score_records(
+            cand, base, r10_base_all=r10_base, laws=(laws[0], laws[0]), threshold_profile="dev"
+        )
+    dup_draw_law = _SynthR11Law(
+        "syn_dup_draw", "f1_skewed_bin", "F1", "calibration_hte", "binary", draws=(0, 1, 1, 2)
+    )
+    with pytest.raises(ValueError, match="duplicate draw indices"):
+        adj.score_records(
+            cand, base, r10_base_all=r10_base, laws=(dup_draw_law,), threshold_profile="dev"
+        )
+
+
+def test_astra11_m1_p0_05_unauthenticated_gate6_promotion_evidence_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M1-P0-05: Synthetic Gate 6 JSON asserting affirmative promotion_evidence booleans
+    WITHOUT an authenticated companion attestations file MUST fail closed on EVERY ingestion path!"""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    g6_raw = _make_passing_gate6_report(companion_doc=None)
+    forged_no_sha = dict(g6_raw)
+    forged_no_sha["promotion_evidence"] = {
+        "static_source_audit_passed": True,
+        "legacy_regression_passed": True,
+        "golden_v2_digests_passed": True,
+    }
+    forged_no_sha["promotion_evidence_complete"] = True
+    forged_no_sha.pop("companion_attestations_authenticated", None)
+
+    # Path 1: Direct score_records() without companion_attestations MUST reject!
+    with pytest.raises(ValueError, match="authenticated companion attestations"):
+        adj.score_records(
+            cand,
+            base,
+            r10_base_all=r10_base,
+            laws=laws,
+            threshold_profile="dev",
+            gate6_report=forged_no_sha,
+            manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+
+    # Path 2: Even with a forged 64-hex companion_attestations_sha256 and NO companion file -> MUST reject!
+    forged_with_sha = dict(forged_no_sha, companion_attestations_sha256="a" * 64)
+    with pytest.raises(ValueError, match="authenticated companion attestations"):
+        adj.score_records(
+            cand,
+            base,
+            r10_base_all=r10_base,
+            laws=laws,
+            threshold_profile="dev",
+            gate6_report=forged_with_sha,
+            manifest_sha256=_SYNTH_MANIFEST_SHA256,
+        )
+
+    # Path 3: CLI --score-only --gate6-json with forged promotion_evidence & no companion file -> MUST reject!
+    cand_dir = tmp_path / "cand_forged_g6"
+    base_dir = tmp_path / "base_forged_g6"
+    r10_dir = tmp_path / "r10_forged_g6"
+    for d_dir, rmap in ((cand_dir, cand), (base_dir, base), (r10_dir, r10_base)):
+        jdir = d_dir / "jobs"
+        jdir.mkdir(parents=True, exist_ok=True)
+        for jk, rec in rmap.items():
+            adj._atomic_write_json(jdir / f"{jk}.json", rec)
+        first = next(iter(rmap.values()))
+        jman = adj._write_jobs_sha256_manifest(
+            d_dir, commit_sha=str(first["commit_sha"]), variant=str(first["variant"])
+        )
+        assert jman is not None
+        adj._atomic_write_json(
+            d_dir / "run_meta.json",
+            {
+                "variant": str(first["variant"]),
+                "commit_sha": str(first["commit_sha"]),
+                "oci_tree_sha1": str(first["oci_tree_sha1"]),
+                "estimator_config_sha256": str(first["estimator_config_sha256"]),
+                "jobs_manifest_sha256": jman["aggregate_sha256"],
+                "git_dirty": False,
+                "git_dirty_start": False,
+                "git_dirty_end": False,
+                "git_head_start": str(first["commit_sha"]),
+                "git_head_end": str(first["commit_sha"]),
+                "git_head_matches_commit_sha": True,
+                "git_modified_count": 0,
+                "n_errors": 0,
+            },
+        )
+    forged_p = tmp_path / "forged_gate6.json"
+    adj._atomic_write_json(forged_p, forged_no_sha)
+    monkeypatch.setattr(adj, "_get_r11_dev_laws", lambda: laws)
+    monkeypatch.setattr(adj, "_get_r11_dev_manifest", lambda: {"manifest_sha256": _SYNTH_MANIFEST_SHA256})
+    with pytest.raises(ValueError, match="authenticated companion attestations"):
+        adj.main(
+            [
+                "--score-only",
+                "--output-dir",
+                str(cand_dir),
+                "--baseline-dir",
+                str(base_dir),
+                "--r10-baseline-dir",
+                str(r10_dir),
+                "--gate6-json",
+                str(forged_p),
+                "--threshold-profile",
+                "dev",
+            ]
+        )
+
+
+def test_astra11_m1_p0_06_ratchet_auth_ablations_ceiling_ties_and_governance_separation(
+    tmp_path: Path,
+) -> None:
+    """ASTRA11-M1-P0-06: Both numerical ratchet prongs enforce candidate auth + ablation completeness,
+    strictly reject sub-ceiling ties on F4 coverage & RMST wall Jaccard, and separate numerical
+    ratchet pass from external governance closure."""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+
+    # 1. Config aliasing R10 -> candidate_variant_authenticated == False -> BOTH ratchet prongs FAIL!
+    cand_alias = {}
+    for k, rec in cand.items():
+        r2 = json.loads(json.dumps(rec))
+        r2["estimator_config_sha256"] = adj.FROZEN_R10_DEFAULT_CONFIG_SHA256
+        _stamp_synth_checkpoint_sha(r2)
+        cand_alias[k] = r2
+    sc_alias = adj.score_records(
+        cand_alias, base, r10_base_all=r10_base, laws=laws, threshold_profile="dev", manifest_sha256=_SYNTH_MANIFEST_SHA256
+    )
+    assert sc_alias["ratchet_assessment"]["safety_floors"]["candidate_variant_authenticated"] is False
+    assert sc_alias["ratchet_assessment"]["dominance_vs_r10"]["candidate_variant_authenticated"] is False
+    assert sc_alias["ratchet_assessment"]["numerical_safety_floors_passed"] is False
+    assert sc_alias["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+
+    # 2. Missing 1 mandatory numeric ablation control -> BOTH ratchet prongs FAIL!
+    cand_miss_abl = {k: v for k, v in cand.items() if not k.endswith("__numeric_digit_blind")}
+    sc_miss = adj.score_records(
+        cand_miss_abl,
+        base,
+        r10_base_all=r10_base,
+        laws=laws,
+        threshold_profile="dev",
+        gate6_report=g6,
+        companion_attestations=ca_doc,
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_miss["ratchet_assessment"]["safety_floors"]["ablation_controls_complete_and_valid"] is False
+    assert sc_miss["ratchet_assessment"]["dominance_vs_r10"]["ablation_controls_complete_and_valid"] is False
+    assert sc_miss["ratchet_assessment"]["numerical_safety_floors_passed"] is False
+    assert sc_miss["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+
+    # 3. Sub-ceiling F4 CI coverage tie (both 10/12 = 0.833 < 0.92 dev cap) -> f4_ci_cov_improved_vs_r10 == False!
+    f4_laws = [lw for lw in laws if lw.stress_family == "F4"]
+    cand_f4_tie = dict(cand)
+    r10_f4_tie = dict(r10_base)
+    for lw in f4_laws[:2]:
+        k0 = f"{lw.law_id}__d0__factual"
+        cand_f4_tie[k0] = _make_released_rec(lw, 0, variant="round11_unified", ate_err_scaled=0.005, ci_covers=False)
+        r10_f4_tie[k0] = _make_released_rec(lw, 0, variant="round10_unified", ate_err_scaled=0.04, ci_covers=False)
+    sc_f4_tie = adj.score_records(
+        cand_f4_tie,
+        base,
+        r10_base_all=r10_f4_tie,
+        laws=laws,
+        threshold_profile="dev",
+        gate6_report=g6,
+        companion_attestations=ca_doc,
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_f4_tie["ratchet_assessment"]["dominance_vs_r10"]["f4_ci_cov_improved_vs_r10"] is False
+
+    # 4. Sub-ceiling RMST wall Jaccard tie (both recall=1.00 and same wall bounds with Jaccard ~0.805 < 0.99) -> False!
+    rmst_wall_lw = next(lw for lw in laws if lw.ate_infeasibility_kind == "rmst_followup_wall")
+    cand_wall_tie = dict(cand)
+    r10_wall_tie = dict(r10_base)
+    for d in rmst_wall_lw.draws:
+        kw = f"{rmst_wall_lw.law_id}__d{d}__factual"
+        ora_w = rmst_wall_lw.expected_oracle(d)
+        sub_sb = [-48.0, 34.0]  # W_hat=82 vs W*=66 -> Jaccard = 66/82 = 0.8049 < 0.99 (sub-ceiling!)
+        sub_sci = [-62.0, 48.0]
+        sub_we = adj.evaluate_structural_wall_draw(
+            abstained=True,
+            strat_bound=sub_sb,
+            strat_ci=sub_sci,
+            sharp_oracle=ora_w["sharp_stratified_ate_bound"],
+            manski_oracle=ora_w["unstratified_manski_ate_bound"],
+            ate_pop=float(ora_w["ate_pop"]),
+            h_bound=float(ora_w["horizon"]),
+        )
+        assert sub_we["hard_pass"] is True and 0.60 <= sub_we["jaccard"] < 0.99
+        for rmap_w in (cand_wall_tie, r10_wall_tie):
+            rw = json.loads(json.dumps(rmap_w[kw]))
+            rw["diagnostics"]["identification_bounds"]["stratified_ate_bound"] = list(sub_sb)
+            rw["diagnostics"]["identification_bounds"]["stratified_ate_ci_bound"] = list(sub_sci)
+            rw["wall_eval"] = dict(sub_we)
+            rmap_w[kw] = rw
+    sc_wall_tie = adj.score_records(
+        cand_wall_tie,
+        base,
+        r10_base_all=r10_wall_tie,
+        laws=laws,
+        threshold_profile="dev",
+        gate6_report=g6,
+        companion_attestations=ca_doc,
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    assert sc_wall_tie["ratchet_assessment"]["dominance_vs_r10"]["rmst_wall_recall_and_sharpness_vs_r10"] is False
+
+
+def test_astra11_m1_p1_03_dual_baseline_markdown_uncertainty_wilson_and_exploratory_tables(
+    tmp_path: Path,
+) -> None:
+    """ASTRA11-M1-P1-03: Full dual-baseline Markdown uncertainty/breadth/LOLO tables (vs V35 AND R10),
+    Wilson 95% CIs + precision note, non-adjudicatory exploratory subgroup table, and Gate 5 V35 numeric JSON."""
+    laws, cand, base, r10_base, _ = _build_all_passing_r11_suite(n_draws=4, include_r9=False)
+    ca_path = _make_passing_companion_attestations(tmp_path)
+    ca_doc = adj.validate_and_load_companion_attestations(ca_path)
+    g6 = _make_passing_gate6_report(companion_doc=ca_doc)
+    sc = adj.score_records(
+        cand,
+        base,
+        r10_base_all=r10_base,
+        laws=laws,
+        threshold_profile="dev",
+        gate6_report=g6,
+        companion_attestations=ca_doc,
+        manifest_sha256=_SYNTH_MANIFEST_SHA256,
+    )
+    g5 = sc["gates"]["gate5"]
+    for k_v35 in (
+        "f3_numeric_arm_rmse_vs_v35",
+        "f3_numeric_pehe_vs_v35",
+        "f3_numeric_mixed_arm_rmse_vs_v35",
+        "f3_numeric_mixed_pehe_vs_v35",
+        "f3_numeric_single_arm_rmse_vs_v35",
+        "f3_numeric_single_pehe_vs_v35",
+    ):
+        assert k_v35 in g5 and g5[k_v35]["common_n_draws"] > 0
+
+    md = adj.render_scorecard_markdown(sc)
+    assert "Paired Uncertainty, Breadth & LOLO vs Archival Baseline (`v35_base`)" in md
+    assert "Paired Uncertainty, Breadth & LOLO vs Promoted Default (`round10_unified`)" in md
+    for endpoint in (
+        "Identifiable ATE MAE",
+        "Clean-Control ATE MAE",
+        "Powered CATE PEHE",
+        "Primary Arm Error (All Identifiable)",
+        "Binary Excess Brier",
+        "Binary ECE",
+        "Continuous Arm RMSE",
+        "RMST Arm RMSE/H",
+        "F3 Mixed-SI Arm RMSE",
+        "F3 Single-Unit Arm RMSE",
+        "F7 Identifiable ATE MAE",
+        "F7 Identifiable Arm RMSE",
+    ):
+        assert md.count(f"| {endpoint} |") >= 2, f"Missing dual-baseline row for {endpoint}"
+    assert "Binomial Wilson 95% CIs & Prospective Precision Note" in md
+    assert "12.50 pp" in md and "4.17 pp" in md
+    assert "Exploratory Subgroup Breakdowns (Non-Adjudicatory Diagnostic Only)" in md
+    for sl_name in ("all_eligible", "excluding_f4", "excluding_f4_and_f3_numeric", "clean_controls", "f7_fresh_stress"):
+        assert f"| `{sl_name}` |" in md
+
+
+def test_astra11_m1_p0_07_p1_04_auth_record_hardening_hygiene_and_launcher(tmp_path: Path) -> None:
+    """ASTRA11-M1-P0-07 + P1-04: Both check_round_hygiene.py and launch_sweep.sh accept valid
+    oci_round_auth_v1 records and reject every forged/stale/overflow/duplicate-key mutation."""
+    hyg_script = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "check_round_hygiene.py"
+    launcher = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "launch_sweep.sh"
+    head = adj._git_head_sha()
+    oci_tree = adj._git_oci_tree_sha1(head)
+
+    good_auth = _make_valid_r11_auth_record(tmp_path, execution_host="mock-vm")
+
+    # Positive: both hygiene & launcher --dry-run accept valid auth record!
+    p_hyg_ok = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(hyg_script),
+            "--repo",
+            str(REPO_ROOT),
+            "--round",
+            "11",
+            "--auth-record",
+            str(good_auth),
+            "--expected-execution-host",
+            "mock-vm",
+            "--skip-ast",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_hyg_ok.returncode == 0, f"Valid auth rejected by hygiene:\n{p_hyg_ok.stdout}\n{p_hyg_ok.stderr}"
+
+    p_lch_ok = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--repo",
+            str(REPO_ROOT),
+            "--round",
+            "11",
+            "--expected-git-head",
+            head,
+            "--expected-oci-tree",
+            oci_tree,
+            "--auth-record",
+            str(good_auth),
+            "--command",
+            "echo ok",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_lch_ok.returncode == 0, f"Valid auth rejected by launcher:\n{p_lch_ok.stdout}\n{p_lch_ok.stderr}"
+
+    # Negative mutations — EVERY ONE MUST FAIL in BOTH check_round_hygiene.py AND launch_sweep.sh!
+    base_doc = json.loads(good_auth.read_text(encoding="utf-8"))
+
+    def _mut(name: str, mut_fn: Any) -> Path:
+        d = json.loads(json.dumps(base_doc))
+        mut_fn(d)
+        p = tmp_path / f"bad_auth_{name}.json"
+        p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+        return p
+
+    bad_cases: list[tuple[str, Path]] = [
+        ("wrong_round", _mut("wrong_round", lambda d: d.__setitem__("round", 10))),
+        ("wrong_milestone", _mut("wrong_milestone", lambda d: d.__setitem__("milestone", "M3_FREEZE"))),
+        ("zero_digest", _mut("zero_digest", lambda d: d["locked_artifact_sha256s"].__setitem__("protocol", "0" * 64))),
+        ("stale_artifact", _mut("stale_artifact", lambda d: d["locked_artifact_sha256s"].__setitem__("protocol", "f" * 64))),
+        ("dup_verdict_sha", _mut("dup_verdict_sha", lambda d: d["verdicts"]["auditor"].__setitem__("report_sha256", d["verdicts"]["honesty"]["report_sha256"]))),
+        ("bool_open_p0", _mut("bool_open_p0", lambda d: d["verdicts"]["honesty"].__setitem__("open_p0", False))),
+        ("bad_continuity", _mut("bad_continuity", lambda d: d["claim_custody_authority"].__setitem__("continuity_mode", "fictional_mode"))),
+        ("bad_durable_root", _mut("bad_durable_root", lambda d: d["claim_custody_authority"].__setitem__("durable_root", "/tmp/wrong_name"))),
+        ("future_auth_utc", _mut("future_auth_utc", lambda d: d.__setitem__("authorized_utc", "2098-01-01T00:00:00Z"))),
+        ("expired", _mut("expired", lambda d: d.__setitem__("expires_utc", "2020-01-02T00:00:00Z"))),
+    ]
+    # Add 1e999 overflow and duplicate-key raw JSON payloads
+    ovf_p = tmp_path / "bad_auth_1e999.json"
+    ovf_p.write_text(good_auth.read_text(encoding="utf-8").strip()[:-1] + ', "overflow_test": 1e999}\n', encoding="utf-8")
+    bad_cases.append(("float_overflow_1e999", ovf_p))
+
+    dup_p = tmp_path / "bad_auth_dup_key.json"
+    dup_p.write_text(good_auth.read_text(encoding="utf-8").strip()[:-1] + ', "round": 11}\n', encoding="utf-8")
+    bad_cases.append(("duplicate_key", dup_p))
+
+    # Load check_round_hygiene module once so all 12 negative cases check the exact validator directly
+    # without paying 12x full torch/oci import subprocess startup, while still testing full CLI exit code!
+    hyg_spec = importlib.util.spec_from_file_location("_test_check_round_hygiene", hyg_script)
+    assert hyg_spec is not None and hyg_spec.loader is not None
+    hyg_mod = importlib.util.module_from_spec(hyg_spec)
+    hyg_spec.loader.exec_module(hyg_mod)
+
+    for idx_case, (cname, bad_p) in enumerate(bad_cases):
+        hyg_res = hyg_mod.check_authorization_record(
+            REPO_ROOT,
+            bad_p,
+            round_num=11,
+            expected_execution_host="mock-vm",
+        )
+        assert hyg_res["status"] == "FAIL", f"Hygiene unexpectedly accepted invalid auth ({cname})!"
+        if idx_case == 0:
+            ph = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(hyg_script),
+                    "--repo",
+                    str(REPO_ROOT),
+                    "--round",
+                    "11",
+                    "--auth-record",
+                    str(bad_p),
+                    "--expected-execution-host",
+                    "mock-vm",
+                    "--skip-ast",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert ph.returncode != 0, f"Hygiene CLI unexpectedly accepted invalid auth ({cname})!"
+        pl = subprocess.run(
+            [
+                "bash",
+                str(launcher),
+                "--mode",
+                "gcp-spot",
+                "--vm",
+                "mock-vm",
+                "--repo",
+                str(REPO_ROOT),
+                "--round",
+                "11",
+                "--expected-git-head",
+                head,
+                "--expected-oci-tree",
+                oci_tree,
+                "--auth-record",
+                str(bad_p),
+                "--command",
+                "echo ok",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pl.returncode != 0, f"Launcher unexpectedly accepted invalid auth ({cname})!"
+
+
+def test_astra11_m1_p0_09_p1_06_launcher_extra_file_rejection_and_nonzero_custody_pull(
+    tmp_path: Path,
+) -> None:
+    """ASTRA11-M1-P0-09 & P1-06:
+    1. Extra unmanifested file injected into pulled staging directory MUST fail custody with exit 87
+       and promote NOTHING into local destination!
+    2. Remote workload exiting nonzero (exit 14) MUST STILL generate the remote SHA-256 custody
+       manifest via EXIT trap, pull & verify partial output + claim archives BEFORE stopping VM,
+       write TERMINATED receipt, and preserve nonzero exit code 14!"""
+    launcher = REPO_ROOT / ".agents" / "skills" / "causal-round-iteration" / "scripts" / "launch_sweep.sh"
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    fake_gcloud = bin_dir / "gcloud"
+    fake_gcloud.write_text(
+        r"""#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${MOCK_GCLOUD_STATE:?}"
+REMOTE_HOME="${MOCK_REMOTE_HOME:?}"
+mkdir -p "$REMOTE_HOME"
+sub1="${1:-}"
+sub2="${2:-}"
+sub3="${3:-}"
+if [[ "$sub1" == "compute" && "$sub2" == "instances" && "$sub3" == "start" ]]; then
+    touch "$STATE_DIR/started"
+    exit 0
+fi
+if [[ "$sub1" == "compute" && "$sub2" == "instances" && "$sub3" == "stop" ]]; then
+    touch "$STATE_DIR/stopped"
+    exit 0
+fi
+if [[ "$sub1" == "compute" && "$sub2" == "instances" && "$sub3" == "describe" ]]; then
+    if [[ "$*" == *"--format=json"* ]]; then
+        printf '{"name":"mock-vm","status":"TERMINATED","zone":"us-central1-a"}\n'
+        exit 0
+    fi
+    if [[ -f "$STATE_DIR/stopped" ]]; then
+        echo "TERMINATED"
+    elif [[ -f "$STATE_DIR/started" ]]; then
+        echo "RUNNING"
+    else
+        echo "TERMINATED"
+    fi
+    exit 0
+fi
+if [[ "$sub1" == "compute" && "$sub2" == "scp" ]]; then
+    shift 2
+    recurse=0
+    args=()
+    for a in "$@"; do
+        if [[ "$a" == "--recurse" ]]; then recurse=1
+        elif [[ "$a" == --* ]]; then :
+        else args+=("$a")
+        fi
+    done
+    src="${args[0]}"
+    dst="${args[1]}"
+    if [[ "$dst" == mock-vm:* ]]; then
+        rel="${dst#mock-vm:}"
+        rel="${rel#\~/}"
+        cp "$src" "$REMOTE_HOME/$rel"
+    elif [[ "$src" == mock-vm:* ]]; then
+        rel="${src#mock-vm:}"
+        if [[ "$rel" == "~/"* ]]; then
+            real_src="$REMOTE_HOME/${rel#\~/}"
+        else
+            real_src="$rel"
+        fi
+        if [[ "$recurse" -eq 1 ]]; then
+            cp -r "$real_src" "$dst"
+            if [[ "${MOCK_INJECT_EXTRA_FILE:-0}" == "1" && "$dst" == *"out_extra"* ]]; then
+                base="$(basename "$real_src")"
+                echo "unmanifested rogue payload" > "$dst/$base/rogue_unmanifested.txt"
+            fi
+        else
+            cp "$real_src" "$dst"
+        fi
+    fi
+    exit 0
+fi
+if [[ "$sub1" == "compute" && "$sub2" == "ssh" ]]; then
+    cmd_arg=""
+    for a in "$@"; do
+        if [[ "$a" == --command=* ]]; then
+            cmd_arg="${a#--command=}"
+        fi
+    done
+    HOME="$REMOTE_HOME" bash -c "$cmd_arg"
+    exit $?
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_gcloud.chmod(fake_gcloud.stat().st_mode | stat.S_IXUSR)
+
+    base_env = dict(os.environ)
+    base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+    base_env["SWEEP_SSH_READY_INTERVAL_SEC"] = "0"
+
+    # Case A (ASTRA11-M1-P0-09): Extra unmanifested file injected into pulled output -> exit 87, ZERO promotion!
+    s_a = tmp_path / "state_a"
+    s_a.mkdir()
+    rhome_a = tmp_path / "rhome_a"
+    rwork_a = rhome_a / "work"
+    rwork_a.mkdir(parents=True)
+    out_dst_a = tmp_path / "out_extra_dst"
+    receipt_a = tmp_path / "receipt_a.json"
+    env_a = {
+        **base_env,
+        "MOCK_GCLOUD_STATE": str(s_a),
+        "MOCK_REMOTE_HOME": str(rhome_a),
+        "MOCK_INJECT_EXTRA_FILE": "1",
+    }
+    pa = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--workdir",
+            str(rwork_a),
+            "--script-dir",
+            str(tmp_path / "scripts_a"),
+            "--pull-src",
+            "~/out_src",
+            "--pull-dst",
+            str(out_dst_a),
+            "--termination-receipt-out",
+            str(receipt_a),
+            "--command",
+            "mkdir -p ~/out_src && echo legitimate > ~/out_src/good.txt",
+        ],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pa.returncode == 87, f"Expected exit 87 on extra unmanifested file, got {pa.returncode}:\n{pa.stdout}\n{pa.stderr}"
+    assert "extra_unmanifested" in pa.stderr
+    assert not out_dst_a.exists(), "Unverified staging with extra file must NEVER be promoted!"
+    assert receipt_a.is_file() and json.loads(receipt_a.read_text(encoding="utf-8"))["status"] == "TERMINATED"
+
+    # Case B (ASTRA11-M1-P1-06): Remote exits 14 after writing partial output + claim -> BOTH recovered, VM stopped, exit 14!
+    s_b = tmp_path / "state_b"
+    s_b.mkdir()
+    rhome_b = tmp_path / "rhome_b"
+    rwork_b = rhome_b / "work"
+    rwork_b.mkdir(parents=True)
+    out_dst_b = tmp_path / "out_partial_dst"
+    claim_dst_b = tmp_path / "claim_partial_dst"
+    receipt_b = tmp_path / "receipt_b.json"
+    env_b = {
+        **base_env,
+        "MOCK_GCLOUD_STATE": str(s_b),
+        "MOCK_REMOTE_HOME": str(rhome_b),
+    }
+    pb = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--mode",
+            "gcp-spot",
+            "--vm",
+            "mock-vm",
+            "--workdir",
+            str(rwork_b),
+            "--script-dir",
+            str(tmp_path / "scripts_b"),
+            "--pull-src",
+            "~/partial_out",
+            "--pull-dst",
+            str(out_dst_b),
+            "--pull-claim-src",
+            "~/.r11_sealed_one_shot_claims",
+            "--pull-claim-dst",
+            str(claim_dst_b),
+            "--termination-receipt-out",
+            str(receipt_b),
+            "--command",
+            "mkdir -p ~/partial_out ~/.r11_sealed_one_shot_claims && "
+            "echo partial_job > ~/partial_out/job1.json && "
+            "echo interrupted_claim > ~/.r11_sealed_one_shot_claims/adv_r11_sealed.claim.json && "
+            "exit 14",
+        ],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pb.returncode == 14, f"Expected preserved remote exit 14, got {pb.returncode}:\n{pb.stdout}\n{pb.stderr}"
+    assert (out_dst_b / "job1.json").read_text(encoding="utf-8").strip() == "partial_job"
+    assert (claim_dst_b / "adv_r11_sealed.claim.json").read_text(encoding="utf-8").strip() == "interrupted_claim"
+    assert receipt_b.is_file() and json.loads(receipt_b.read_text(encoding="utf-8"))["status"] == "TERMINATED"
