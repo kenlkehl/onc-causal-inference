@@ -89,9 +89,13 @@ from oci.swarm_pipeline.schema import CausalPrediction, FactualStudy
 # ---------------------------------------------------------------------------
 
 SUITE_NAME = "adv_r11_sealed"
-# Pinned at Round 11 M1 lock from docs/swarm/round11/dgp_manifest_r11.md (fail-closed until 64-hex pin!)
-EXPECTED_MANIFEST_SHA256: str = "PENDING_M1_MANIFEST_SHA256"
-EXPECTED_GENERATOR_SHA256: str = "PENDING_M1_GENERATOR_SHA256"
+# Pinned at Round 11 M1 lock from docs/swarm/round11/dgp_manifest_r11.md (commit f788004c)
+EXPECTED_MANIFEST_SHA256: str = (
+    "39a05809741ee002bac5c0d71e399f336305359969050a0303cabb6e11fefb4c"
+)
+EXPECTED_GENERATOR_SHA256: str = (
+    "5ff191c2523c421027b14b4ec164076855e34c7747e21cb9608562f03dab5362"
+)
 # Pinned clinical encoder hashes (TinyOncBERT 6L-384d) — R9-02 separately pins BOTH tokenizer conventions!
 EXPECTED_ENCODER_WEIGHTS_SHA256 = (
     "a7c69f15969b00748dcba99592ef75889c31586e8805596196af46cbf37a9fdd"
@@ -263,6 +267,24 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
+
+
+def _strict_rfc8259_loads(raw_text: str, *, label: str = "JSON") -> Any:
+    """Strict RFC-8259 JSON parser rejecting NaN/Infinity/-Infinity AND duplicate object keys."""
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON object key {k!r} rejected in {label}")
+            out[k] = v
+        return out
+
+    return json.loads(
+        raw_text, parse_constant=_reject_const, object_pairs_hook=_reject_dup_keys
+    )
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -6695,7 +6717,9 @@ def _load_completed_jobs_ledger(
         if not raw_ln_bytes.strip():
             raise RuntimeError(f"Unexpected blank line {idx_ln} in external ledger {ledger_path}")
         try:
-            ent = json.loads(raw_ln_bytes.decode("utf-8"))
+            ent = _strict_rfc8259_loads(
+                raw_ln_bytes.decode("utf-8"), label=f"ledger[{idx_ln}] {ledger_path}"
+            )
         except Exception as exc:
             raise RuntimeError(f"Malformed JSON at line {idx_ln} in {ledger_path}") from exc
         if not isinstance(ent, Mapping):
@@ -7703,7 +7727,9 @@ def _acquire_one_shot_execution_claim(
             raise RuntimeError(
                 f"Refusing --resume-interrupted-run: missing external ledger_head commitment at {ledger_head_path}"
             )
-        existing = json.loads(claim_path.read_text(encoding="utf-8"))
+        existing = _strict_rfc8259_loads(
+            claim_path.read_text(encoding="utf-8"), label=f"claim {claim_path}"
+        )
         if (
             not isinstance(existing, Mapping)
             or existing.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION
@@ -7809,8 +7835,12 @@ def _acquire_one_shot_execution_claim(
         # Phase 1 durably reconciles any outstanding ledger progress across all 3 anchors (head -> claim -> mirror)
         # AT THE EXISTING NONCE HISTORY (independently restartable across crashes at ANY step).
         # Phase 2 ONLY begins the next nonce turnover once all 3 progress anchors are bit-identical!
-        head_doc = json.loads(ledger_head_path.read_text(encoding="utf-8"))
-        mirror_doc = json.loads(mirror_path.read_text(encoding="utf-8"))
+        head_doc = _strict_rfc8259_loads(
+            ledger_head_path.read_text(encoding="utf-8"), label=f"ledger_head {ledger_head_path}"
+        )
+        mirror_doc = _strict_rfc8259_loads(
+            mirror_path.read_text(encoding="utf-8"), label=f"claim_mirror {mirror_path}"
+        )
         anchor, effective_known_nonces, pending_head_nonce, mirror_needs_repair = _reconcile_external_progress_anchors(
             claim_doc=existing,
             head_doc=head_doc,
@@ -8201,7 +8231,9 @@ def _verify_one_shot_execution_claim(
         raise ValueError(
             f"Pinned one-shot claim SHA-256 mismatch: disk={receipt_sha!r} vs expected={expected_claim_sha256!r}"
         )
-    claim = json.loads(receipt_path.read_text(encoding="utf-8"))
+    claim = _strict_rfc8259_loads(
+        receipt_path.read_text(encoding="utf-8"), label=f"claim_receipt {receipt_path}"
+    )
     if not isinstance(claim, Mapping):
         raise ValueError(f"Invalid one-shot claim JSON at {receipt_path}")
     if claim.get("schema_version") != ONE_SHOT_CLAIM_SCHEMA_VERSION:
@@ -8343,7 +8375,9 @@ def _verify_one_shot_execution_claim(
     p_claimed_reg = Path(claim_reg_path)
     if p_claimed_reg.is_file() and p_claimed_reg.resolve() != reg_path_res:
         orig_sha = _sha256_file(p_claimed_reg)
-        orig_doc = json.loads(p_claimed_reg.read_text(encoding="utf-8"))
+        orig_doc = _strict_rfc8259_loads(
+            p_claimed_reg.read_text(encoding="utf-8"), label=f"orig_claim {p_claimed_reg}"
+        )
         if orig_sha != receipt_sha or not _strict_json_equal(orig_doc, dict(claim)):
             raise ValueError(
                 f"Split-brain conflict: original claim path {p_claimed_reg} disagrees with "
@@ -8353,7 +8387,9 @@ def _verify_one_shot_execution_claim(
     if reg_path_res.is_file():
         # R11-01: Require strict byte-identity + strict JSON equality between external claim and receipt!
         reg_sha = _sha256_file(reg_path_res)
-        reg_doc = json.loads(reg_path_res.read_text(encoding="utf-8"))
+        reg_doc = _strict_rfc8259_loads(
+            reg_path_res.read_text(encoding="utf-8"), label=f"external_claim {reg_path_res}"
+        )
         if reg_sha != receipt_sha or not _strict_json_equal(reg_doc, dict(claim)):
             raise ValueError(
                 f"One-shot execution receipt {receipt_path} disagrees with external "
@@ -8396,7 +8432,9 @@ def _verify_one_shot_execution_claim(
             raise ValueError(
                 f"Missing external ledger_head commitment {reg_head_path} beside external suite claim ({claim_location_mode})"
             )
-        head_doc = json.loads(reg_head_path.read_text(encoding="utf-8"))
+        head_doc = _strict_rfc8259_loads(
+            reg_head_path.read_text(encoding="utf-8"), label=f"ledger_head {reg_head_path}"
+        )
         _validate_ledger_head_metadata(
             head_doc,
             claim_id=claim_id,
@@ -8752,7 +8790,9 @@ def _verify_sealed_run_impl(
         raise ValueError(f"Missing required predictions directory at {predictions_dir}")
     _verify_archive_cleanliness(output_dir, allow_missing_core_dirs=False)
 
-    run_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    run_meta = _strict_rfc8259_loads(
+        meta_path.read_text(encoding="utf-8"), label=f"run_meta {meta_path}"
+    )
     if not isinstance(run_meta, Mapping):
         _acct["metadata_invalid"] = True
         _acct["failure_stage"] = "metadata"
@@ -8868,7 +8908,7 @@ def _verify_sealed_run_impl(
     if not raw_lines:
         raise ValueError("emission_commitments.jsonl is empty")
     for idx_ln, line in enumerate(raw_lines):
-        ent = json.loads(line)
+        ent = _strict_rfc8259_loads(line, label=f"commitment[{idx_ln}] {comm_jsonl_path}")
         if not isinstance(ent, Mapping):
             raise ValueError(f"Commitment line {idx_ln} is not a mapping")
         if ent.get("schema_version") != EMISSION_COMMITMENT_SCHEMA_VERSION:
@@ -9547,7 +9587,9 @@ def _verify_sealed_run_impl(
         tc_path = output_dir / "frozen_text_controls.json"
         if not tc_path.is_file():
             raise ValueError(f"Missing required frozen_text_controls.json at {tc_path}")
-        tc_doc_raw = json.loads(tc_path.read_text(encoding="utf-8"))
+        tc_doc_raw = _strict_rfc8259_loads(
+            tc_path.read_text(encoding="utf-8"), label=f"frozen_text_controls {tc_path}"
+        )
         if not isinstance(tc_doc_raw, Mapping):
             raise ValueError("frozen_text_controls.json must decode to a JSON object")
         if tc_doc_raw.get("schema_version") != FROZEN_TEXT_CONTROLS_SCHEMA_VERSION:
@@ -10066,7 +10108,9 @@ def _verify_sealed_run_impl(
             raise ValueError(
                 f"Missing required scorecard_r11_strict.json at {sc_disk_path_top} during oracle verification"
             )
-        sc_disk = json.loads(sc_disk_path_top.read_text(encoding="utf-8"))
+        sc_disk = _strict_rfc8259_loads(
+            sc_disk_path_top.read_text(encoding="utf-8"), label=f"scorecard {sc_disk_path_top}"
+        )
         if not isinstance(sc_disk, Mapping):
             raise ValueError(
                 f"Malformed scorecard_r11_strict.json at {sc_disk_path_top}: expected JSON object"

@@ -91,7 +91,13 @@ FROZEN_R10_PROMOTED_COMMIT = "f8da70f6c3907712207b2f2b7350d2c71d71fc5d"
 FROZEN_R10_PROMOTED_OCI_TREE_SHA1 = "d363d72a17e0d79743a1b4edcac9057bb5d59816"
 FROZEN_R10_BASELINE_COMMIT = FROZEN_R10_PROMOTED_COMMIT
 FROZEN_R10_OCI_TREE_SHA1 = FROZEN_R10_PROMOTED_OCI_TREE_SHA1
-# P0-03 / AUD-WF-P0-02: Pinned at Round 11 M3a candidate freeze (fail-closed placeholder until M3a pin).
+# P0-03 / AUD-WF-P0-02: Pinned at Round 11 M1 benchmark lock (`f788004c`) & M3a candidate freeze.
+EXPECTED_DEV_MANIFEST_SHA256 = (
+    "66c2f337c2e9a41b1d1bbed8e483e054f23d9328db899429a27e0270bef2365f"
+)
+EXPECTED_GENERATOR_SHA256 = (
+    "5ff191c2523c421027b14b4ec164076855e34c7747e21cb9608562f03dab5362"
+)
 FROZEN_CANDIDATE_FREEZE_COMMIT = "PENDING_M3_FREEZE_COMMIT"
 # Immutable sets of cryptographically anchored archival `oci/` trees per baseline role.
 FROZEN_V35_ARCHIVAL_OCI_TREES: frozenset[str] = frozenset(
@@ -4377,6 +4383,7 @@ def _compute_trap_recall_stats(
             "n_reason_matched": n_match,
             "n_draws": len(keys_l),
             "reason_recall": rec_rate,
+            "reason_recall_wilson": _wilson_ci95(n_match, len(keys_l)),
             "min_req": req_rate,
             "passed": rec_rate >= req_rate - 1e-12,
             "reasons_seen": reasons_seen,
@@ -6226,7 +6233,7 @@ def score_records(
         for lw in factual_laws
         if lw.ate_feasible
         and lw.outcome_type == "continuous"
-        and lw.stress_family in ("F1", "F2", "F3")
+        and lw.stress_family in ("F1", "F2", "F3", "F7")
         for d in lw.draws
     ]
     g3_cont_rmse = _paired_law_mean(
@@ -7660,9 +7667,35 @@ def score_records(
                 cand_all, r10_base_all, grp_pow_k, lambda r: _rec_dict(r, "metrics").get("pehe_scaled")
             ),
         }
+    exploratory_by_cohort_slice: dict[str, dict[str, Any]] = {}
+    for sl_name, sl_keys in (
+        ("all_eligible", ident_keys),
+        ("excluding_f4", non_f4_ident_keys),
+        ("excluding_f4_and_f3_numeric", non_f4_num_ident_keys),
+        ("clean_controls", clean_ctrl_keys),
+        ("f7_fresh_stress", f7_ident_keys),
+    ):
+        sl_pow_keys = [k for k in sl_keys if k in set(powered_cate_keys)]
+        exploratory_by_cohort_slice[sl_name] = {
+            "ate_mae_vs_v35": _paired_law_mean(
+                cand_all, base_all, sl_keys, lambda r: _rec_dict(r, "metrics").get("ate_abs_err_scaled")
+            ),
+            "ate_mae_vs_r10": _paired_law_mean(
+                cand_all, r10_base_all, sl_keys, lambda r: _rec_dict(r, "metrics").get("ate_abs_err_scaled")
+            ),
+            "pehe_vs_v35": _paired_law_mean(
+                cand_all, base_all, sl_pow_keys, lambda r: _rec_dict(r, "metrics").get("pehe_scaled")
+            ),
+            "pehe_vs_r10": _paired_law_mean(
+                cand_all, r10_base_all, sl_pow_keys, lambda r: _rec_dict(r, "metrics").get("pehe_scaled")
+            ),
+            "arm_rmse_vs_v35": _paired_law_mean(cand_all, base_all, sl_keys, _gate5_arm_rmse),
+            "arm_rmse_vs_r10": _paired_law_mean(cand_all, r10_base_all, sl_keys, _gate5_arm_rmse),
+        }
     exploratory_subgroups: dict[str, Any] = {
         "exploratory": True,
         "adjudicatory": False,
+        "by_cohort_slice": exploratory_by_cohort_slice,
         "by_outcome_type": exploratory_by_outcome,
         "by_modality": exploratory_by_modality,
         "by_evaluation_group": exploratory_by_group,
@@ -7710,6 +7743,7 @@ def score_records(
     subchecks_passed_count = sum(
         1 for gc in all_gate_checks_1_to_5 for v in gc.values() if v is True
     )
+    ratchet_trap_floor = (45.0 / 48.0) if threshold_profile == "r11_strict" else 0.90
     ratchet_safety_floors = {
         "zero_errors_and_invalid_states": bool(
             n_errors_effective == 0
@@ -7719,7 +7753,29 @@ def score_records(
         "ident_complete_release_100pct": bool(cand_complete_ident),
         "hard_coherence_100pct": bool(released_hard_coherence_100pct),
         "exact_zero_false_ate_abstention": bool(g4_checks["exact_zero_false_ate_abstention"]),
+        "rmst_followup_wall_100pct": bool(
+            all(
+                v["reason_recall"] >= 1.0 - 1e-12
+                for v in per_trap_stats.values()
+                if v["kind"] == "rmst_followup_wall"
+            )
+        ),
+        "tiny_sample_size_100pct": bool(
+            all(
+                v["reason_recall"] >= 1.0 - 1e-12
+                for v in per_trap_stats.values()
+                if v["kind"] == "tiny_sample_size"
+            )
+        ),
+        "overall_trap_recall_safety_floor": bool(
+            overall_trap_recall >= ratchet_trap_floor - 1e-12
+        ),
         "trap_recall_non_worse_than_r10": bool(g4_checks["r10_trap_reason_recall_non_worse"]),
+        "zero_degenerate_arms": bool(
+            bin_degen_count == 0 and cont_degen_count == 0 and rmst_degen_count == 0
+        ),
+        "zero_fabricated_continuous_bounds": bool(fabricated_cont_count == 0),
+        "zero_regime_a_strat_violations": bool(regime_a_strat_violations == 0),
         "overall_ci_coverage_in_band": bool(g1_checks["overall_ci_coverage"]),
         "clean_controls_non_degradation_vs_r10": bool(g1_checks["r10_clean_controls_non_degradation"]),
         "gate6_invariance_passed": bool(
@@ -7727,27 +7783,91 @@ def score_records(
         ),
         "gate6_promotion_ready": bool(gate6_promotion_ready),
     }
+    g3_cont_bias_vs_r10 = _paired_law_mean(
+        cand_all,
+        r10_base_all,
+        cont_ident_keys,
+        lambda r: _rec_dict(r, "metrics").get("arm_bias_scaled_sigma"),
+        floor=1e-4,
+    )
+    rmst_wall_laws_r = [
+        lw for lw in wall_laws if lw.ate_infeasibility_kind == "rmst_followup_wall"
+    ]
+    rmst_wall_vs_r10_ok = True
+    for lw_rw in rmst_wall_laws_r:
+        c_pt = per_trap_stats.get(lw_rw.law_id)
+        c_ws = wall_summary.get(lw_rw.law_id)
+        if not c_pt or not c_ws or c_pt["reason_recall"] < 1.0 - 1e-12 or not (c_ws["hard_pass_100pct"] and c_ws["mean_sharpness_pass"]):
+            rmst_wall_vs_r10_ok = False
+            break
+        if r10_base_all is not None and r10_per_trap_stats is not None:
+            r10_pt = r10_per_trap_stats.get(lw_rw.law_id)
+            if r10_pt is not None and c_pt["reason_recall"] < float(r10_pt["reason_recall"]) - 1e-12:
+                rmst_wall_vs_r10_ok = False
+                break
+            r10_jaccs: list[float] = []
+            for d_rw in lw_rw.draws:
+                rw_rec = r10_base_all.get(f"{lw_rw.law_id}__d{d_rw}__factual")
+                if rw_rec is not None:
+                    we_r10 = _extract_wall_eval(rw_rec)
+                    if we_r10 and we_r10.get("present") is True and _is_finite_number(we_r10.get("jaccard")):
+                        r10_jaccs.append(float(we_r10["jaccard"]))
+            if r10_jaccs and c_ws.get("mean_jaccard") is not None:
+                r10_mj = float(np.mean(r10_jaccs))
+                if float(c_ws["mean_jaccard"]) < r10_mj - 1e-12 and float(c_ws["mean_jaccard"]) < 0.60 - 1e-12:
+                    rmst_wall_vs_r10_ok = False
+                    break
+
     ratchet_dominance_vs_r10 = {
+        "v35_baseline_authenticated": bool(v35_baseline_valid),
         "r10_baseline_authenticated": bool(r10_baseline_valid),
-        "ate_mae_non_worse_vs_r10": bool(
-            r10_baseline_valid
-            and (
-                g1_ate_vs_r10["baseline_failed_all"]
-                or (
-                    g1_ate_vs_r10["rel_improvement"] is not None
-                    and g1_ate_vs_r10["rel_improvement"] >= -1e-12
-                )
-            )
+        "v35_core_ate_and_pehe_gains": bool(
+            g1_checks["ate_mae_rel_gain"] and g2_checks["pehe_rel_gain"]
         ),
         "ate_mae_strict_gain_vs_r10": bool(g1_checks["r10_ate_mae_rel_gain"]),
+        "paired_ate_law_win_breadth_ge_50pct": bool(
+            r10_baseline_valid
+            and g1_ate_vs_r10["prop_laws_improved"] is not None
+            and g1_ate_vs_r10["prop_laws_improved"] >= 0.50 - 1e-12
+        ),
+        "clean_controls_non_degrad_vs_r10": bool(g1_checks["r10_clean_controls_non_degradation"]),
         "f4_ric_rms_strictly_better_vs_r10": bool(g1_checks["r10_f4_beats_r10_pooled_rms"]),
+        "f4_ci_cov_improved_vs_r10": bool(
+            not f4_keys
+            or (
+                r10_baseline_valid
+                and g1_checks["f4_ci_coverage"]
+                and f4_cand_common_r10 is not None
+                and f4_r10_common is not None
+                and f4_cand_common_r10["coverage"] is not None
+                and f4_r10_common["coverage"] is not None
+                and float(f4_cand_common_r10["coverage"])
+                >= min(float(thr["f4_ci_cov_base_cap"]), float(f4_r10_common["coverage"])) - 1e-12
+            )
+        ),
         "pehe_non_degrad_vs_r10": bool(g2_checks["r10_pehe_non_degrad"]),
         "binary_calib_non_degrad_vs_r10": bool(
             g3_checks["r10_bin_ece_improved"] and g3_checks["r10_bin_marginal_bias_improved"]
         ),
+        "cont_bias_improved_vs_r10": bool(
+            not cont_ident_keys
+            or (
+                r10_baseline_valid
+                and g3_checks["cont_bias"]
+                and (
+                    g3_cont_bias_vs_r10["baseline_failed_all"]
+                    or (
+                        g3_cont_bias_vs_r10["abs_delta"] is not None
+                        and float(g3_cont_bias_vs_r10["abs_delta"]) <= 1e-12
+                    )
+                )
+            )
+        ),
         "cont_and_rmst_non_degrad_vs_r10": bool(
             g3_checks["r10_cont_rmse_non_degrad"] and g3_checks["r10_rmst_rmse_non_degrad"]
         ),
+        "rmst_slope_non_worse_vs_r10": bool(g3_checks["r10_rmst_slope_non_worse"]),
+        "rmst_wall_recall_and_sharpness_vs_r10": bool(rmst_wall_vs_r10_ok),
         "f3_numeric_mixed_non_degrad_vs_r10": bool(
             g5_checks["r10_f3_numeric_mixed_arm_non_degrad"]
             and g5_checks["r10_f3_numeric_mixed_pehe_non_degrad"]
@@ -7762,21 +7882,24 @@ def score_records(
         "wall_hard_pass_100pct": bool(all_wall_hard_pass),
     }
     safety_floors_passed = bool(all(ratchet_safety_floors.values()))
-    dominance_vs_r10_passed = bool(
-        all(
-            v
-            for k, v in ratchet_dominance_vs_r10.items()
-            if k != "ate_mae_strict_gain_vs_r10"
-        )
+    blind_dominance_passed = bool(all(ratchet_dominance_vs_r10.values()))
+    unsolved_stretch_seeds: list[str] = sorted(
+        f"{gname}.{ck}"
+        for gname, gc in zip(("gate1", "gate2", "gate3", "gate4", "gate5"), all_gate_checks_1_to_5)
+        for ck, v in gc.items()
+        if v is not True
     )
+    if not gate6_promotion_ready:
+        unsolved_stretch_seeds.append("gate6.promotion_ready")
     ratchet_assessment = {
         "adjudicatory_note": (
-            "Diagnostic Safety-Floor + Blind-Dominance Ratchet companion view; immutable "
-            "protocol_r11.md Gates 1-6 (`all_gates_1_to_5_passed` and `promotion_eligible`) "
-            "remain the primary pre-registered adjudication."
+            "Safety-Floor + Blind-Dominance Ratchet companion view (protocol_r11.md §5); "
+            "immutable protocol_r11.md §4 Gates 1-6 (`all_gates_1_to_5_passed`, "
+            "`gate6_promotion_ready`, `strict_r11_all_pass`) remain reported verbatim."
         ),
         "strict_gates_1_to_5_passed": bool(all_gates_1_to_5_passed),
         "strict_promotion_eligible": bool(promotion_eligible),
+        "strict_r11_all_pass": bool(promotion_eligible),
         "gates_1_to_5_passed_count": int(gates_1_to_5_passed_count),
         "gates_1_to_5_total_count": 5,
         "subchecks_passed_count": int(subchecks_passed_count),
@@ -7784,8 +7907,10 @@ def score_records(
         "safety_floors": ratchet_safety_floors,
         "safety_floors_passed": safety_floors_passed,
         "dominance_vs_r10": ratchet_dominance_vs_r10,
-        "dominance_vs_r10_passed": dominance_vs_r10_passed,
-        "ratchet_passed": bool(safety_floors_passed and dominance_vs_r10_passed),
+        "blind_dominance_passed": blind_dominance_passed,
+        "dominance_vs_r10_passed": blind_dominance_passed,
+        "ratchet_passed": bool(safety_floors_passed and blind_dominance_passed),
+        "unsolved_stretch_seeds": unsolved_stretch_seeds,
     }
 
     return {
@@ -7797,6 +7922,7 @@ def score_records(
         "all_gates_1_to_5_passed": all_gates_1_to_5_passed,
         "gate6_promotion_ready": gate6_promotion_ready,
         "promotion_eligible": promotion_eligible,
+        "strict_r11_all_pass": bool(promotion_eligible),
         "gates_1_to_5_passed_count": int(gates_1_to_5_passed_count),
         "subchecks_passed_count": int(subchecks_passed_count),
         "subchecks_total_count": int(subchecks_total_count),
@@ -9004,10 +9130,21 @@ def _write_scorecard_artifacts(out_dir: Path, sc: dict[str, Any]) -> None:
 
 
 def _strict_rfc8259_loads(raw_text: str, *, label: str = "JSON") -> Any:
-    """Strict RFC-8259 JSON parser rejecting NaN/Infinity/-Infinity constants."""
+    """Strict RFC-8259 JSON parser rejecting NaN/Infinity/-Infinity constants AND duplicate object keys."""
     def _reject_const(tok: str) -> Any:
         raise ValueError(f"Non-standard JSON constant {tok!r} rejected in {label}")
-    return json.loads(raw_text, parse_constant=_reject_const)
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON object key {k!r} rejected in {label}")
+            out[k] = v
+        return out
+
+    return json.loads(
+        raw_text, parse_constant=_reject_const, object_pairs_hook=_reject_dup_keys
+    )
 
 
 def validate_and_load_companion_attestations(
@@ -9428,7 +9565,7 @@ def _load_gate6_json(
 ) -> dict[str, Any]:
     raw_bytes = path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
-    raw = json.loads(raw_bytes.decode("utf-8"))
+    raw = _strict_rfc8259_loads(raw_bytes.decode("utf-8"), label=f"gate6 {path}")
     return _normalize_gate6_report(
         raw,
         source_path=str(path),

@@ -1256,11 +1256,15 @@ def test_r11_all_passing_dual_baseline_gates_and_ratchet(
     assert sc["subchecks_passed_count"] == sc["subchecks_total_count"]
 
     ratchet = sc["ratchet_assessment"]
+    assert sc["strict_r11_all_pass"] is True
     assert ratchet["strict_gates_1_to_5_passed"] is True
     assert ratchet["strict_promotion_eligible"] is True
+    assert ratchet["strict_r11_all_pass"] is True
     assert ratchet["safety_floors_passed"] is True
+    assert ratchet["blind_dominance_passed"] is True
     assert ratchet["dominance_vs_r10_passed"] is True
     assert ratchet["ratchet_passed"] is True
+    assert ratchet["unsolved_stretch_seeds"] == []
 
     # Also succeeds cleanly WITHOUT optional archival round9_unified
     sc_no_r9 = adj.score_records(
@@ -1399,10 +1403,48 @@ def test_astra_p7_wilson_cis_and_exploratory_subgroups() -> None:
     exp = sc["exploratory_subgroups"]
     assert exp["exploratory"] is True
     assert exp["adjudicatory"] is False
+    assert set(exp["by_cohort_slice"].keys()) == {
+        "all_eligible",
+        "excluding_f4",
+        "excluding_f4_and_f3_numeric",
+        "clean_controls",
+        "f7_fresh_stress",
+    }
     assert set(exp["by_outcome_type"].keys()) == {"binary", "continuous", "rmst"}
     assert "multimodal" in exp["by_modality"]
     assert "tabular_only" in exp["by_modality"]
     assert "cross_modal_interactions" in exp["by_evaluation_group"]
+    for pt_entry in sc["gates"]["gate4"]["per_trap"].values():
+        w_pt = pt_entry["reason_recall_wilson"]
+        assert 0.0 <= w_pt["ci95_low"] <= w_pt["rate"] <= w_pt["ci95_high"] <= 1.0
+
+
+def test_r11_live_dev_roster_and_manifest_pin_parity() -> None:
+    """Verify 1-to-1 structural & cryptographic parity with live `adv_r11_dev` (ZERO sealed contact!)."""
+    laws = adj._get_r11_dev_laws()
+    man = adj._get_r11_dev_manifest()
+    assert len(laws) == 34
+    assert sum(1 for lw in laws if lw.ate_feasible) == 28
+    assert sum(1 for lw in laws if not lw.ate_feasible) == 6
+    assert sum(1 for lw in laws if not lw.structurally_identified) == 3
+    assert sum(1 for lw in laws if lw.ate_feasible and lw.cate_feasible) == 17
+    assert sum(1 for lw in laws if lw.ate_feasible and lw.cate_is_null_or_underpowered) == 11
+    num_laws = [lw for lw in laws if adj._law_has_numeric_ablations(lw)]
+    assert len(num_laws) == 4
+    assert sum(1 for lw in num_laws if adj._law_numeric_unit_regime(lw) == "mixed_si") == 3
+    assert sum(1 for lw in num_laws if adj._law_numeric_unit_regime(lw) == "single_unit") == 1
+    assert sum(1 for lw in laws if lw.stress_family == "F7" and lw.ate_feasible) == 2
+    assert sum(1 for lw in laws if lw.stress_family == "F7" and not lw.ate_feasible) == 1
+    assert all(
+        lw.ate_infeasibility_kind in adj.GATE4_REASON_FAMILIES
+        for lw in laws
+        if not lw.ate_feasible
+    )
+    assert man["manifest_sha256"] == adj.EXPECTED_DEV_MANIFEST_SHA256
+    gen_sha = hashlib.sha256(
+        (REPO_ROOT / "benchmarks" / "swarm_bench_v1" / "adversarial_healthcare_r11_dgps.py").read_bytes()
+    ).hexdigest()
+    assert gen_sha == adj.EXPECTED_GENERATOR_SHA256
 
 
 # ---------------------------------------------------------------------------
@@ -1575,6 +1617,19 @@ def test_r11_02_companion_attestations_positive_and_all_negative_rejections(tmp_
     nan_p.write_text('{"schema_version": "r11_companion_attestations_v1", "x": NaN}', encoding="utf-8")
     with pytest.raises(ValueError):
         adj.validate_and_load_companion_attestations(nan_p)
+
+    # Duplicate JSON key smuggling MUST be rejected by strict RFC-8259 parser!
+    dup_p = tmp_path / "dup_key.json"
+    dup_p.write_text(
+        '{"schema_version": "r11_companion_attestations_v1", '
+        f'"git_head": "{_SYNTH_CAND_COMMIT}", "oci_tree_sha1": "{_SYNTH_CAND_OCI_TREE}", '
+        f'"estimator_config_sha256": "{_SYNTH_CAND_EST_CFG}", "variant": "round11_unified", '
+        '"static_source_audit_passed": false, "static_source_audit_passed": true, '
+        '"legacy_regression_passed": true, "golden_v2_digests_passed": true}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON object key"):
+        adj.validate_and_load_companion_attestations(dup_p)
 
     # Wrong expected_sha256
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
