@@ -2003,10 +2003,20 @@ def test_anti_cheating_blocks_all_r11_law_ids_symbols_metadata_and_preserves_pri
         f_id.write_text(f"def f(x):\n    return {mk}\n", encoding="utf-8")
         assert not audit_estimator_source([str(f_id)]).passed, f"Failed direct identifier probe for {mk!r}"
 
-    # Spoofed filename outside oci/swarm_pipeline/ must still fail closed on scoped keys!
+    # Spoofed filename OR spoofed oci/swarm_pipeline/ subtree outside repo root must still fail closed on scoped keys!
     spoof_f = tmp_path / "feasibility.py"
     spoof_f.write_text('def f():\n    return "ate_feasible"\n', encoding="utf-8")
     assert not audit_estimator_source([str(spoof_f)]).passed
+    spoof_dir = tmp_path / "oci" / "swarm_pipeline"
+    spoof_dir.mkdir(parents=True)
+    for fn, snippet in (
+        ("feasibility.py", 'def f():\n    return "ate_feasible"\n'),
+        ("schema.py", 'def f(x):\n    return cate_feasible\n'),
+        ("featurizer_v2.py", "def f(x):\n    return split\n"),
+    ):
+        sf = spoof_dir / fn
+        sf.write_text(snippet, encoding="utf-8")
+        assert not audit_estimator_source([str(sf)]).passed, f"Spoofed {fn} bypassed audit!"
 
     bad_snippets = [
         "from benchmarks.swarm_bench_v1 import adversarial_healthcare_r11_dgps\n",

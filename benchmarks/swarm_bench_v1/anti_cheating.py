@@ -3097,10 +3097,11 @@ def _allowed_production_schema_feasibility_nodes(
     production schema/feasibility/split helpers inside `oci/swarm_pipeline/` so that all 37 emitted
     `OracleTruth.metadata` keys & probe aliases fail closed on direct string & identifier probes
     everywhere else (ASTRA11-M1-P1-02)."""
-    parts = fpath.resolve().parts
-    if len(parts) < 3 or parts[-3:-1] != ("oci", "swarm_pipeline"):
+    resolved = fpath.resolve()
+    expected_dir = (Path(__file__).resolve().parents[2] / "oci" / "swarm_pipeline").resolve()
+    if resolved.parent != expected_dir:
         return set(), set(), set()
-    fname = parts[-1]
+    fname = resolved.name
     allowed_names: set[int] = set()
     allowed_attrs: set[int] = set()
     allowed_strs: set[int] = set()
