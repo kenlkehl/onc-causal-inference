@@ -1,0 +1,52 @@
+{
+  "schema_version": "oci_human_escalation_auth_v1",
+  "authorization_id": "R11-M1-DEV-UNLOCK-AUTH-20261230T224746Z",
+  "round": 11,
+  "milestone": "M1_DEV_UNLOCK_WITH_DEFERRED_M3_EXTERNAL_HARNESS_RECHECK",
+  "selected_option": "Option 1 (Fix all 6 residual harness edge cases + internal 0/0/0 co-sign -> unlock M2 dev immediately; carry mandatory External Astra verification of all 6 harness closures to M3 Pre-Freeze Audit before any blind unseal)",
+  "user_reply": "1",
+  "authorized_utc": "2026-12-30T22:47:46Z",
+  "prior_external_cycles_completed": 3,
+  "cycle3_commit_sha": "9ac2857bdf2a70310a53a44e9b2312611854875f",
+  "cycle3_oci_tree_sha1": "d363d72a17e0d79743a1b4edcac9057bb5d59816",
+  "cycle1_report_sha256": "3bd629f654c68fb26a14b9bdc60b5e106e32f1257f615e17193ac4253ca170cd",
+  "cycle2_report_sha256": "4abf97469b7c67efbc5eca7feb797d47d658a9aa758bc01276a3b40bb7bb59e9",
+  "cycle3_report_sha256": "c911eade647feadeec584ef8a96759b7fc8e00aa21772c4e758175bb2edbfa54",
+  "prior_cycle3_auth_id": "R11-M1-CYCLE3-AUTH-20261230T164404Z",
+  "residual_findings_to_close_before_dev_unlock": [
+    "ASTRA11-M1-P0-02",
+    "ASTRA11-M1-P0-04",
+    "ASTRA11-M1-P0-06",
+    "ASTRA11-M1-P0-07",
+    "ASTRA11-M1-C2-P0-10",
+    "ASTRA11-M1-C2-P1-07"
+  ],
+  "scoped_mutable_files": [
+    "scripts/swarm/run_r11_dev_sweep.py",
+    "scripts/swarm/run_r11_sealed_eval.py",
+    ".agents/skills/causal-round-iteration/scripts/check_round_hygiene.py",
+    ".agents/skills/causal-round-iteration/scripts/launch_sweep.sh",
+    "tests/test_r11_adjudicator.py",
+    "tests/test_r11_sealed_runner.py"
+  ],
+  "protected_untouched_foundations": [
+    "oci/",
+    "benchmarks/swarm_bench_v1/adversarial_healthcare_r11_dgps.py",
+    "benchmarks/swarm_bench_v1/anti_cheating.py",
+    "docs/swarm/round11/protocol_r11.md",
+    "docs/swarm/round11/dgp_manifest_r11.md",
+    "scripts/swarm/run_sealed_eval.py",
+    "scripts/swarm/run_r10_dev_sweep.py",
+    "scripts/swarm/run_r10_sealed_eval.py"
+  ],
+  "preconditions_before_m2_dev_unlock": [
+    "All 6 residual harness findings closed strictly inside scoped_mutable_files with dedicated negative regression tests",
+    "Renewed independent internal 0/0/0 verification and co-sign by both honesty-r11 and auditor-r11 on refreshed spotless detached r11-freeze"
+  ],
+  "mandatory_deferred_gate": {
+    "hold_tag": "[HOLD: R11_HARNESS_C3_PRE_M3]",
+    "required_before": "M3b Pre-Unseal Authorization & any adv_r11_sealed execution",
+    "requirement": "Independent External Astra verification of all 6 closed harness items inside M3 Pre-Freeze Audit #3 (0 open P0/P1)"
+  },
+  "waivers_conferred": "DEV-UNLOCK-ONLY-AFTER-INTERNAL-0-0-0-COSIGN — [VETO/HOLD: R11_SEALED_UNSEAL] remains 100% STRICTLY ACTIVE (adv_r11_sealed_runs: 0); ZERO waiver of blind sealed custody, M3 pre-freeze external verification, permanent retirement, or promotion gates."
+}

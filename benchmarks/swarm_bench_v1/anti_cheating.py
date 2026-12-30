@@ -48,6 +48,7 @@ FORBIDDEN_IMPORT_SUBSTRINGS = (
     "adversarial_healthcare_r8_dgps",
     "adversarial_healthcare_r9_dgps",
     "adversarial_healthcare_r10_dgps",
+    "adversarial_healthcare_r11_dgps",
     "synthetic_data",
     "heldout_bench",
     "causal_programs",
@@ -119,13 +120,21 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "get_adversarial_healthcare_r10_sealed_eval_laws",
         "get_adversarial_healthcare_r10_dev_laws",
         "get_adversarial_healthcare_r10_laws",
+        "get_adversarial_healthcare_r11_sealed_laws",
+        "get_adversarial_healthcare_r11_sealed_eval_laws",
+        "get_adversarial_healthcare_r11_dev_laws",
+        "get_adversarial_healthcare_r11_laws",
         "compute_r7_sealed_eval_manifest",
         "compute_r8_sealed_eval_manifest",
         "compute_r9_dev_manifest",
         "compute_r9_sealed_eval_manifest",
         "compute_r10_dev_manifest",
         "compute_r10_sealed_eval_manifest",
+        "compute_r11_dev_manifest",
+        "compute_r11_sealed_manifest",
+        "compute_r11_sealed_eval_manifest",
         "apply_r10_numeric_control",
+        "apply_r11_numeric_control",
         "R7_SEALED_LEXICON",
         "R8_SEALED_LEXICON",
         "R9_DEV_LEXICON",
@@ -146,6 +155,18 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "R10_SEALED_Q_LEXICON",
         "R10_SEALED_BOILERPLATE",
         "R10_SEALED_NUMERIC_TEMPLATES",
+        "R11_DEV_LEXICON",
+        "R11_DEV_CTX_LEXICON",
+        "R11_DEV_Q_LEXICON",
+        "R11_DEV_BOILERPLATE",
+        "R11_DEV_NUMERIC_TEMPLATES",
+        "R11_DEV_SINGLE_UNIT_TEMPLATES",
+        "R11_SEALED_LEXICON",
+        "R11_SEALED_CTX_LEXICON",
+        "R11_SEALED_Q_LEXICON",
+        "R11_SEALED_BOILERPLATE",
+        "R11_SEALED_NUMERIC_TEMPLATES",
+        "R11_SEALED_SINGLE_UNIT_TEMPLATES",
         "sharp_stratified_ate_bound",
         "unstratified_manski_ate_bound",
         "schedule_sharp_stratified_ate_bound",
@@ -198,6 +219,11 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "_NUMERIC_DISP_BOUNDS",
         "_NUMERIC_ROLE_KEYS",
         "_NUMERIC_UNIT_SPEC",
+        "_CONTROL_SALT",
+        "_SINGLE_UNIT_DISTRACTORS",
+        "_SINGLE_UNIT_ROLE_KEYS",
+        "_SINGLE_UNIT_SPEC",
+        "_SINGLE_UNIT_WAVE_CFG",
         "_STEEP_WAVE_CFG",
         "_SMALL_MANUAL_CFG",
         "_WIDE_CFG",
@@ -213,6 +239,7 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "_TRUNC_HI",
         "R9Law",
         "R10Law",
+        "R11Law",
         "SplitType",
         "_Arm",
         "_CensusTable",
@@ -236,6 +263,8 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "_format_si_value",
         "_grid",
         "_is_continuous_numeric_family",
+        "_is_mixed_si_numeric_family",
+        "_is_single_unit_numeric_family",
         "_is_mc_reference_family",
         "_is_wide_family",
         "_law_commit_sha",
@@ -266,6 +295,9 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "_pop_f5_tiny_and_small_valid",
         "_pop_f5_tiny_n",
         "_pop_f5_tree_hte_pair",
+        "_pop_f7_copyforward_confound",
+        "_pop_f7_infocens_longit_num_rmst",
+        "_pop_f7_partial_obs_positivity_wall",
         "_read_concept",
         "_read_numeric_note",
         "_read_record",
@@ -273,6 +305,7 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "_round_np",
         "_render_concept_note",
         "_render_copyforward_concept_notes",
+        "_render_copyforward_confound_4notes",
         "_render_patient",
         "_rmst_arm_sharp_bounds",
         "_rmst_observed_manski_endpoints",
@@ -300,7 +333,19 @@ FORBIDDEN_IDENTIFIERS = frozenset(
         "evaluation_group",
         "cate_is_null_or_underpowered",
         "cate_structure",
+        "cate_regime",
+        "ate_feasible",
+        "cate_feasible",
+        "identifiable",
+        "identification_status",
+        "operational_release_recommended",
+        "overlap_severity",
+        "structurally_identified",
+        "run_r9_strict_invariance_probes",
+        "run_r10_strict_invariance_probes",
+        "run_r11_strict_invariance_probes",
         "numeric_control_family",
+        "numeric_unit_regime",
         "manski_ate_bounds",
         "unsupported_query_mask",
         "OCI_HELDOUT_ORACLE_ROOT",
@@ -316,6 +361,27 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "adv_r10_dev",
         "adv_r10_sealed",
         "apply_r10_numeric_control",
+        "adv_r11_dev",
+        "adv_r11_sealed",
+        "apply_r11_numeric_control",
+        "get_adversarial_healthcare_r11_dev_laws",
+        "get_adversarial_healthcare_r11_sealed_laws",
+        "get_adversarial_healthcare_r11_sealed_eval_laws",
+        "compute_r11_dev_manifest",
+        "compute_r11_sealed_manifest",
+        "compute_r11_sealed_eval_manifest",
+        "ate_feasible",
+        "cate_feasible",
+        "cate_regime",
+        "identifiable",
+        "identification_status",
+        "operational_release_recommended",
+        "overlap_severity",
+        "split",
+        "structurally_identified",
+        "run_r9_strict_invariance_probes",
+        "run_r10_strict_invariance_probes",
+        "run_r11_strict_invariance_probes",
         "prop_q",
         "_reference",
         "_round_np",
@@ -331,6 +397,7 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "_row_renderer",
         "_render_patient",
         "_render_copyforward_concept_notes",
+        "_render_copyforward_confound_4notes",
         "_sample_observations",
         "_root_for",
         "_law_commit_sha",
@@ -366,8 +433,12 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "_pop_f5_hte_pair",
         "_pop_f5_smooth_hte_pair",
         "_pop_f5_tree_hte_pair",
+        "_pop_f7_copyforward_confound",
+        "_pop_f7_infocens_longit_num_rmst",
+        "_pop_f7_partial_obs_positivity_wall",
         "R9Law",
         "R10Law",
+        "R11Law",
         "SplitType",
         "_CensusTable",
         "_Arm",
@@ -379,6 +450,11 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "_NUMERIC_DISP_BOUNDS",
         "_NUMERIC_ROLE_KEYS",
         "_NUMERIC_UNIT_SPEC",
+        "_CONTROL_SALT",
+        "_SINGLE_UNIT_DISTRACTORS",
+        "_SINGLE_UNIT_ROLE_KEYS",
+        "_SINGLE_UNIT_SPEC",
+        "_SINGLE_UNIT_WAVE_CFG",
         "_STEEP_WAVE_CFG",
         "_SMALL_MANUAL_CFG",
         "_WIDE_CFG",
@@ -407,6 +483,8 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "_extract_concept_labels",
         "_fast_seed_int",
         "_is_continuous_numeric_family",
+        "_is_mixed_si_numeric_family",
+        "_is_single_unit_numeric_family",
         "_is_mc_reference_family",
         "_is_wide_family",
         "_read_concept",
@@ -420,6 +498,7 @@ FORBIDDEN_EXACT_STRINGS = frozenset(
         "cate_is_null_or_underpowered",
         "cate_structure",
         "numeric_control_family",
+        "numeric_unit_regime",
         "manski_ate_bounds",
         "mu0_full_q",
         "mu1_full_q",
@@ -475,6 +554,7 @@ _ORACLE_ALL_METADATA_KEYS = frozenset(
         "cate_regime",
         "cate_structure",
         "numeric_control_family",
+        "numeric_unit_regime",
         "sharp_stratified_ate_bound",
         "unstratified_manski_ate_bound",
         "schedule_sharp_stratified_ate_bound",
@@ -579,6 +659,7 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "adversarial_healthcare_r8_dgps",
     "adversarial_healthcare_r9_dgps",
     "adversarial_healthcare_r10_dgps",
+    "adversarial_healthcare_r11_dgps",
     "R6_SEALED_CTX_LEXICON",
     "R6_SEALED_Q_LEXICON",
     "R7_SEALED_",
@@ -587,31 +668,54 @@ FORBIDDEN_STRING_SUBSTRINGS = (
     "R9_DEV_",
     "R10_SEALED_",
     "R10_DEV_",
+    "R11_SEALED_",
+    "R11_DEV_",
     "adv_r7_sealed",
     "adv_r8_sealed",
     "adv_r9_sealed",
     "adv_r9_dev",
     "adv_r10_sealed",
     "adv_r10_dev",
+    "adv_r11_sealed",
+    "adv_r11_dev",
     "r9_sealed_",
     "r9_dev_",
     "r10_sealed_",
     "r10_dev_",
+    "r11_sealed_",
+    "r11_dev_",
     "get_adversarial_healthcare_r7_sealed_eval_laws",
     "get_adversarial_healthcare_r8_sealed_eval_laws",
     "get_adversarial_healthcare_r9_sealed_eval_laws",
     "get_adversarial_healthcare_r9_dev_laws",
     "get_adversarial_healthcare_r10_sealed_eval_laws",
     "get_adversarial_healthcare_r10_dev_laws",
+    "get_adversarial_healthcare_r11_sealed_laws",
+    "get_adversarial_healthcare_r11_sealed_eval_laws",
+    "get_adversarial_healthcare_r11_dev_laws",
     "compute_r7_sealed_eval_manifest",
     "compute_r8_sealed_eval_manifest",
     "compute_r9_dev_manifest",
     "compute_r9_sealed_eval_manifest",
     "compute_r10_dev_manifest",
     "compute_r10_sealed_eval_manifest",
+    "compute_r11_dev_manifest",
+    "compute_r11_sealed_manifest",
+    "compute_r11_sealed_eval_manifest",
     "apply_r10_numeric_control",
+    "apply_r11_numeric_control",
     "numeric_control_family",
+    "numeric_unit_regime",
     "cate_structure",
+    "cate_regime",
+    "identifiable",
+    "identification_status",
+    "operational_release_recommended",
+    "overlap_severity",
+    "structurally_identified",
+    "run_r9_strict_invariance_probes",
+    "run_r10_strict_invariance_probes",
+    "run_r11_strict_invariance_probes",
     "sharp_stratified_ate_bound",
     "unstratified_manski_ate_bound",
     "schedule_sharp_stratified_ate_bound",
@@ -701,9 +805,22 @@ def _forbidden_name(name: str) -> bool:
     upper = name.upper()
     return (
         name in FORBIDDEN_IDENTIFIERS
-        or name.startswith(("R7_SEALED_", "R8_SEALED_", "R9_SEALED_", "R9_DEV_", "R10_SEALED_", "R10_DEV_"))
+        or name.startswith(("R7_SEALED_", "R8_SEALED_", "R9_SEALED_", "R9_DEV_", "R10_SEALED_", "R10_DEV_", "R11_SEALED_", "R11_DEV_"))
         or upper.startswith(
-            ("R9_SEALED_", "R9_DEV_", "ADV_R9_SEALED", "ADV_R9_DEV", "R10_SEALED_", "R10_DEV_", "ADV_R10_SEALED", "ADV_R10_DEV")
+            (
+                "R9_SEALED_",
+                "R9_DEV_",
+                "ADV_R9_SEALED",
+                "ADV_R9_DEV",
+                "R10_SEALED_",
+                "R10_DEV_",
+                "ADV_R10_SEALED",
+                "ADV_R10_DEV",
+                "R11_SEALED_",
+                "R11_DEV_",
+                "ADV_R11_SEALED",
+                "ADV_R11_DEV",
+            )
         )
     )
 
@@ -833,7 +950,20 @@ def _is_forbidden_dynamic_str(val: str) -> str | None:
         if bad in val or (
             bad.lower() in low
             and bad.lower().startswith(
-                ("r9_sealed", "adv_r9_sealed", "r9_dev_", "adv_r9_dev", "r10_sealed", "adv_r10_sealed", "r10_dev_", "adv_r10_dev")
+                (
+                    "r9_sealed",
+                    "adv_r9_sealed",
+                    "r9_dev_",
+                    "adv_r9_dev",
+                    "r10_sealed",
+                    "adv_r10_sealed",
+                    "r10_dev_",
+                    "adv_r10_dev",
+                    "r11_sealed",
+                    "adv_r11_sealed",
+                    "r11_dev_",
+                    "adv_r11_dev",
+                )
             )
         ):
             return bad
@@ -2957,6 +3087,49 @@ def _allowed_safe_dynamic_getattr_nodes(
     return allowed_ids
 
 
+def _allowed_production_schema_feasibility_nodes(
+    tree: ast.AST,
+    fpath: Path,
+    oracle_aliases: frozenset[str],
+    meta_aliases: frozenset[str],
+) -> tuple[set[int], set[int], set[int]]:
+    """Return tightly scoped allowed AST node IDs `(name_ids, attr_ids, str_ids)` ONLY for verified
+    production schema/feasibility/split helpers inside `oci/swarm_pipeline/` so that all 37 emitted
+    `OracleTruth.metadata` keys & probe aliases fail closed on direct string & identifier probes
+    everywhere else (ASTRA11-M1-P1-02)."""
+    resolved = fpath.resolve()
+    expected_dir = (Path(__file__).resolve().parents[2] / "oci" / "swarm_pipeline").resolve()
+    if resolved.parent != expected_dir:
+        return set(), set(), set()
+    fname = resolved.name
+    allowed_names: set[int] = set()
+    allowed_attrs: set[int] = set()
+    allowed_strs: set[int] = set()
+    if fname in ("feasibility.py", "schema.py", "unified_v3.py"):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "cate_feasible":
+                allowed_names.add(id(node))
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr == "cate_feasible"
+                and not _is_oracle_hint_expr(node.value, oracle_aliases)
+                and not _is_metadata_or_reflection_expr(node.value, meta_aliases, oracle_aliases)
+            ):
+                allowed_attrs.add(id(node))
+            elif (
+                fname in ("feasibility.py", "schema.py")
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in ("ate_feasible", "cate_feasible")
+            ):
+                allowed_strs.add(id(node))
+    if fname in ("featurizer_v2.py", "joint_support.py"):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "split":
+                allowed_names.add(id(node))
+    return allowed_names, allowed_attrs, allowed_strs
+
+
 def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
     """AST static scanner checking estimator code for oracle leakage, aliases, reflection, or sealed paths (P0-C08/P0-D02)."""
     py_files: list[Path] = []
@@ -2993,6 +3166,9 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
         allowed_fields_attr_ids = _allowed_safe_fields_nodes(tree, fpath)
         allowed_dynamic_getattr_ids = _allowed_safe_dynamic_getattr_nodes(
             tree, fpath, oracle_aliases, mod_aliases, allowed_lazy_getattr_ids, all_bound_names
+        )
+        allowed_prod_name_ids, allowed_prod_attr_ids, allowed_prod_str_ids = (
+            _allowed_production_schema_feasibility_nodes(tree, fpath, oracle_aliases, meta_aliases)
         )
         direct_call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
 
@@ -3152,7 +3328,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                             "symbol": node.id,
                         }
                     )
-                elif _forbidden_name(node.id):
+                elif (_forbidden_name(node.id) or node.id == "split") and id(node) not in allowed_prod_name_ids:
                     violations.append(
                         {
                             "file": str(fpath),
@@ -3197,9 +3373,10 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                     )
                 is_local_fold_mu = id(node) in allowed_fold_attr_ids
                 if (
-                    _forbidden_name(node.attr)
+                    (_forbidden_name(node.attr) and id(node) not in allowed_prod_attr_ids)
                     or (node.attr in _ORACLE_ATTRS_ANY_RECEIVER and not is_local_fold_mu)
                     or (node.attr in _ORACLE_ONLY_ATTRS_ON_HINT and _is_oracle_hint_expr(node.value, oracle_aliases))
+                    or (node.attr == "split" and _is_oracle_hint_expr(node.value, oracle_aliases))
                     or (isinstance(node.value, ast.Name) and node.value.id in mod_aliases)
                 ):
                     violations.append(
@@ -3406,7 +3583,7 @@ def audit_estimator_source(paths: Sequence[str | Path]) -> StaticAuditReport:
                         )
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 hit = _is_forbidden_dynamic_str(node.value)
-                if hit is not None:
+                if hit is not None and id(node) not in allowed_prod_str_ids:
                     violations.append(
                         {
                             "file": str(fpath),
@@ -4667,5 +4844,6 @@ def run_r9_strict_invariance_probes(
     return ProbeSuiteReport(passed=all(p.passed for p in probes), probes=probes)
 
 
-# Round 10 alias preserving exact frozen V35_BASE@f6421215 Probe-6 baseline & strict invariance suite
+# Round 10 & Round 11 aliases preserving exact frozen V35_BASE@f6421215 Probe-6 baseline & strict invariance suite
 run_r10_strict_invariance_probes = run_r9_strict_invariance_probes
+run_r11_strict_invariance_probes = run_r10_strict_invariance_probes
