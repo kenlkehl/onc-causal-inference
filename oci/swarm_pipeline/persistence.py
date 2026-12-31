@@ -2374,11 +2374,79 @@ def _enc_num_km(nk: FittedNumKMSpec | None, aw: _ArrayStoreWriter) -> dict[str, 
     }
 
 
-def _dec_num_km(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> FittedNumKMSpec | None:
+_ALLOWED_NUM_KM_BASE_KEYS = frozenset(
+    {
+        "active",
+        "center_mu",
+        "embs",
+        "unit_families",
+        "slog_meds",
+        "slog_iqrs",
+        "is_tight",
+        "priors",
+        "eff_sim_threshold",
+        "use_vmf_bipartite",
+        "use_copy_forward_dedup",
+        "use_wide_unit_scale",
+        "use_r10_tight_scale",
+        "cand_clusters",
+        "kept_multi",
+        "kept_bounds",
+        "kept_pos_log_bounds",
+        "val_scaler",
+        "cad_scaler",
+        "r10_scale_aware",
+        "is_pos_scale",
+        "is_const_sink",
+        "proto_embs",
+        "proto_cluster_ids",
+        "coarse_ecdf_specs",
+        "coarse_ec_scaler",
+        "coarse_rbf_specs",
+        "coarse_rbf_scaler",
+        "fine_embs",
+        "fine_unit_families",
+        "fine_slog_meds",
+        "fine_slog_iqrs",
+        "fine_is_tight",
+        "fine_priors",
+        "fine_cand",
+        "fine_bounds",
+        "fine_val_scaler",
+        "fine_ecdf_specs",
+        "fine_ec_scaler",
+        "keep_cols",
+        "val_names",
+        "cad_names",
+        "include_cadence",
+    }
+)
+
+
+def _dec_num_km(
+    d: Mapping[str, Any] | None,
+    arrs: Mapping[str, np.ndarray],
+    *,
+    ctx: str = "num_km_spec",
+    allow_r11_hier_dual_stats: bool = False,
+) -> FittedNumKMSpec | None:
     if d is None:
         return None
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object, got {type(d).__name__}")
+    allowed_k = (
+        (_ALLOWED_NUM_KM_BASE_KEYS | frozenset({"r11_hier_dual_stats"}))
+        if allow_r11_hier_dual_stats
+        else _ALLOWED_NUM_KM_BASE_KEYS
+    )
+    _check_exact_keys(d, allowed_k, ctx, required=_ALLOWED_NUM_KM_BASE_KEYS)
+    r11_dual = False
+    if "r11_hier_dual_stats" in d:
+        r11_dual = _req_bool(d, "r11_hier_dual_stats", ctx)
+        if not r11_dual:
+            raise ValueError(f"{ctx}.r11_hier_dual_stats must be True when present (omitted when False)")
     return FittedNumKMSpec(
-        active=bool(d["active"]),
+        active=_req_bool(d, "active", ctx),
         center_mu=_get_arr(arrs, d.get("center_mu")),
         embs=_get_arr(arrs, d["embs"]),  # type: ignore[arg-type]
         unit_families=[str(s) for s in d["unit_families"]],
@@ -2387,10 +2455,10 @@ def _dec_num_km(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> 
         is_tight=[bool(x) for x in d["is_tight"]],
         priors=_get_arr(arrs, d.get("priors")),
         eff_sim_threshold=float(d["eff_sim_threshold"]),
-        use_vmf_bipartite=bool(d["use_vmf_bipartite"]),
-        use_copy_forward_dedup=bool(d["use_copy_forward_dedup"]),
-        use_wide_unit_scale=bool(d["use_wide_unit_scale"]),
-        use_r10_tight_scale=bool(d["use_r10_tight_scale"]),
+        use_vmf_bipartite=_req_bool(d, "use_vmf_bipartite", ctx),
+        use_copy_forward_dedup=_req_bool(d, "use_copy_forward_dedup", ctx),
+        use_wide_unit_scale=_req_bool(d, "use_wide_unit_scale", ctx),
+        use_r10_tight_scale=_req_bool(d, "use_r10_tight_scale", ctx),
         cand_clusters=[int(c) for c in d["cand_clusters"]],
         kept_multi=[bool(m) for m in d["kept_multi"]],
         kept_bounds=[(float(lo), float(hi), bool(ul)) for lo, hi, ul in d["kept_bounds"]],
@@ -2400,40 +2468,40 @@ def _dec_num_km(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> 
         ],
         val_scaler=_dec_fold_scaler(d["val_scaler"], arrs),  # type: ignore[arg-type]
         cad_scaler=_dec_fold_scaler(d["cad_scaler"], arrs),  # type: ignore[arg-type]
-        r10_scale_aware=bool(d["r10_scale_aware"]),
-        r11_hier_dual_stats=bool(d.get("r11_hier_dual_stats", False)),
-        is_pos_scale=[bool(x) for x in d.get("is_pos_scale", [])],
-        is_const_sink=[bool(x) for x in d.get("is_const_sink", [])],
+        r10_scale_aware=_req_bool(d, "r10_scale_aware", ctx),
+        r11_hier_dual_stats=r11_dual,
+        is_pos_scale=[bool(x) for x in d["is_pos_scale"]],
+        is_const_sink=[bool(x) for x in d["is_const_sink"]],
         proto_embs=_get_arr(arrs, d.get("proto_embs")),
         proto_cluster_ids=_get_arr(arrs, d.get("proto_cluster_ids")),
         coarse_ecdf_specs=[
             (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck))  # type: ignore[misc]
-            for j, uk, ck in d.get("coarse_ecdf_specs", [])
+            for j, uk, ck in d["coarse_ecdf_specs"]
         ],
-        coarse_ec_scaler=_dec_fold_scaler(d.get("coarse_ec_scaler"), arrs),
+        coarse_ec_scaler=_dec_fold_scaler(d["coarse_ec_scaler"], arrs),
         coarse_rbf_specs=[
             (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck), [float(x) for x in ks], [float(x) for x in bws])  # type: ignore[misc]
-            for j, uk, ck, ks, bws in d.get("coarse_rbf_specs", [])
+            for j, uk, ck, ks, bws in d["coarse_rbf_specs"]
         ],
-        coarse_rbf_scaler=_dec_fold_scaler(d.get("coarse_rbf_scaler"), arrs),
+        coarse_rbf_scaler=_dec_fold_scaler(d["coarse_rbf_scaler"], arrs),
         fine_embs=_get_arr(arrs, d.get("fine_embs")),
-        fine_unit_families=[str(s) for s in d.get("fine_unit_families", [])],
+        fine_unit_families=[str(s) for s in d["fine_unit_families"]],
         fine_slog_meds=_get_arr(arrs, d.get("fine_slog_meds")),
         fine_slog_iqrs=_get_arr(arrs, d.get("fine_slog_iqrs")),
-        fine_is_tight=[bool(x) for x in d.get("fine_is_tight", [])],
+        fine_is_tight=[bool(x) for x in d["fine_is_tight"]],
         fine_priors=_get_arr(arrs, d.get("fine_priors")),
-        fine_cand=[int(c) for c in d.get("fine_cand", [])],
-        fine_bounds=[(float(lo), float(hi), bool(ul)) for lo, hi, ul in d.get("fine_bounds", [])],
-        fine_val_scaler=_dec_fold_scaler(d.get("fine_val_scaler"), arrs),
+        fine_cand=[int(c) for c in d["fine_cand"]],
+        fine_bounds=[(float(lo), float(hi), bool(ul)) for lo, hi, ul in d["fine_bounds"]],
+        fine_val_scaler=_dec_fold_scaler(d["fine_val_scaler"], arrs),
         fine_ecdf_specs=[
             (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck))  # type: ignore[misc]
-            for j, uk, ck in d.get("fine_ecdf_specs", [])
+            for j, uk, ck in d["fine_ecdf_specs"]
         ],
-        fine_ec_scaler=_dec_fold_scaler(d.get("fine_ec_scaler"), arrs),
-        keep_cols=[int(j) for j in d.get("keep_cols", [])],
-        val_names=[str(s) for s in d.get("val_names", [])],
-        cad_names=[str(s) for s in d.get("cad_names", [])],
-        include_cadence=bool(d.get("include_cadence", True)),
+        fine_ec_scaler=_dec_fold_scaler(d["fine_ec_scaler"], arrs),
+        keep_cols=[int(j) for j in d["keep_cols"]],
+        val_names=[str(s) for s in d["val_names"]],
+        cad_names=[str(s) for s in d["cad_names"]],
+        include_cadence=_req_bool(d, "include_cadence", ctx),
     )
 
 
@@ -2606,6 +2674,7 @@ def _dec_fold(
     lgbs: Mapping[str, str],
     *,
     ctx: str = "fold",
+    allow_r11_hier_dual_stats: bool = False,
 ) -> FittedFoldState:
     eta_clip_k = float(d["eta_clip_k"])
     is_binary = bool(d["is_binary"])
@@ -2623,7 +2692,12 @@ def _dec_fold(
         fold_k=int(d["fold_k"]),
         featurizer_state=_dec_feat_state(d["featurizer_state"], arrs),
         exclude_cadence=bool(d["exclude_cadence"]),
-        num_km_spec=_dec_num_km(d["num_km_spec"], arrs),
+        num_km_spec=_dec_num_km(
+            d["num_km_spec"],
+            arrs,
+            ctx=f"{ctx}.num_km_spec",
+            allow_r11_hier_dual_stats=allow_r11_hier_dual_stats,
+        ),
         encounter_map=_dec_enc_map(d["encounter_map"]),
         modality_presence_map=_dec_mod_map(d["modality_presence_map"]),
         wide_keep_mask=_get_arr(arrs, _opt_str(d, "wide_keep_mask", ctx, non_empty=True)),
@@ -3495,10 +3569,14 @@ def _validate_projection_dict(
         raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
     if "pre_bin_recal_arm1" in d:
         pbr1 = d["pre_bin_recal_arm1"]
-        if pbr1 is not None and not isinstance(pbr1, dict):
-            raise ValueError(f"{ctx}.pre_bin_recal_arm1 must be an object or null")
-        if pbr1 is not None and pbr is None:
+        if not isinstance(pbr1, dict):
+            raise ValueError(f"{ctx}.pre_bin_recal_arm1 must be a JSON object when present (omitted when None)")
+        if pbr is None:
             raise ValueError(f"{ctx}.pre_bin_recal_arm1 requires non-null pre_bin_recal")
+        if pbr.get("kind") != "logit_platt" or pbr1.get("kind") != "logit_platt":
+            raise ValueError(
+                f"{ctx}.pre_bin_recal_arm1 requires kind='logit_platt' on both pre_bin_recal and pre_bin_recal_arm1"
+            )
 
     # Enforce coupled ProjectionParams dual/moment & unused-field invariants across all 4 modes
     if mode in ("constant_contrast_box", "midpoint_preserving"):
@@ -4869,7 +4947,16 @@ def _load_fitted_state_with_digest(
         stage4_projection=_dec_projection(
             body["stage4_projection"], arrs, ctx="manifest.state.stage4_projection"
         ),
-        folds=[_dec_fold(fd, arrs, lgbs, ctx=f"manifest.state.folds[{i}]") for i, fd in enumerate(body["folds"])],
+        folds=[
+            _dec_fold(
+                fd,
+                arrs,
+                lgbs,
+                ctx=f"manifest.state.folds[{i}]",
+                allow_r11_hier_dual_stats=bool(body["estimator_config"].get("use_r11_hier_numkm", False)),
+            )
+            for i, fd in enumerate(body["folds"])
+        ],
         positivity_spec=_dec_positivity(body["positivity_spec"], arrs, lgbs),
         capture_shift_spec=CaptureShiftSpec(
             active=cs_d["active"],
@@ -4894,7 +4981,13 @@ def _load_fitted_state_with_digest(
             failed_manual_rules=list(rf_d["failed_manual_rules"]),
             followup_screen_spec=rf_d["followup_screen_spec"],
             followup_tnum_specs=[
-                _dec_num_km(nk_d, arrs) for nk_d in rf_d["followup_tnum_specs"]
+                _dec_num_km(
+                    nk_d,
+                    arrs,
+                    ctx=f"manifest.state.rmst_followup_spec.followup_tnum_specs[{i}]",
+                    allow_r11_hier_dual_stats=False,
+                )
+                for i, nk_d in enumerate(rf_d["followup_tnum_specs"])
             ],
         ),
         note_encoder_prov=_dec_prov(body["note_encoder_prov"]),

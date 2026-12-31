@@ -613,6 +613,27 @@ def test_r11_pre_bin_recal_arm1_roundtrip_and_strict_tamper_guards(tmp_path: Pat
         "requires non-null pre_bin_recal",
     )
 
+    # 3b. AUD11-M2-P2-01: explicit null pre_bin_recal_arm1 & non-logit_platt kind -> REJECTED!
+    m_null_arm1 = json.loads(json.dumps(m_r11))
+    m_null_arm1["state"]["stage4_projection"]["pre_bin_recal_arm1"] = None
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_null_arm1, npz_r11, lgb_r11, name="r11_null_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "must be a JSON object when present",
+    )
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_null_arm1, npz_r11, lgb_r11, name="r11_null_arm1_dir", as_dir=True),
+        UnifiedCausalPipelineV35,
+        "must be a JSON object when present",
+    )
+    m_bad_kind = json.loads(json.dumps(m_r11))
+    m_bad_kind["state"]["stage4_projection"]["pre_bin_recal_arm1"]["kind"] = "affine"
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_bad_kind, npz_r11, lgb_r11, name="r11_bad_kind_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "requires kind='logit_platt'",
+    )
+
     # 4. Coordinated slope tamper on pre_bin_recal_arm1 -> CAUGHT by external digest & release manifest!
     m_tamper = json.loads(json.dumps(m_r11))
     m_tamper["state"]["stage4_projection"]["pre_bin_recal_arm1"]["b"] = (
@@ -650,6 +671,105 @@ def test_r11_pre_bin_recal_arm1_roundtrip_and_strict_tamper_guards(tmp_path: Pat
     m_c["state"]["stage4_projection"]["pre_bin_recal_arm1"] = dict(cal_dummy)
     _assert_rejected_everywhere(
         _repack(tmp_path, m_c, npz_c, lgb_c, name="r11_cont_inj_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "Unexpected key",
+    )
+
+
+def test_aud11_m2_p1_01_num_km_spec_strict_schema_and_cross_config_guards(tmp_path: Path) -> None:
+    """AUD11-M2-P1-01: _dec_num_km enforces exact allowlist, strict bool, and cross-config use_r11_hier_numkm."""
+    from oci.swarm_pipeline.schema import PatientHistory, PatientNote
+
+    rng = np.random.default_rng(613)
+    n, nq, d = 96, 8, 4
+    X = rng.normal(0.0, 1.0, size=(n + nq, d))
+    A = rng.binomial(1, 0.5, size=n + nq).astype(np.int8)
+    crp = np.exp(rng.normal(2.0, 0.5, size=n + nq))
+    Y = rng.binomial(1, expit(0.6 * X[:, 0] + 0.3 * np.log(crp) + 0.4 * A)).astype(np.float64)
+    hists_all = [
+        PatientHistory(notes=(PatientNote(-5.0, "progress", f"Lab summary: CRP {float(crp[i]):.1f} mg/L today."),))
+        for i in range(n + nq)
+    ]
+    st_mm = FactualStudy(
+        study_id="r11_p1_01_num_km",
+        outcome_type="binary",
+        modality="multimodal",
+        A_ctx=A[:n],
+        Y_ctx=Y[:n],
+        n_q=nq,
+        X_manual_ctx=X[:n],
+        X_manual_q=X[n:],
+        histories_ctx=hists_all[:n],
+        histories_q=hists_all[n:],
+    )
+
+    est_r10 = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=2, cf_trees=15, use_neural_text=False, use_neural_numeric=True, n_fold_jobs=1
+    ).fit(st_mm, seed=3)
+    zp_r10 = tmp_path / "numkm_r10.zip"
+    est_r10.save(zp_r10)
+    m_r10, npz_r10, lgb_r10 = _read_zip_parts(zp_r10)
+    assert isinstance(m_r10["state"]["folds"][0]["num_km_spec"], dict)
+    assert "r11_hier_dual_stats" not in m_r10["state"]["folds"][0]["num_km_spec"]
+
+    # P5C2: injecting r11_hier_dual_stats=True into round10_unified archive -> REJECTED in zip & dir!
+    m_p5c2 = json.loads(json.dumps(m_r10))
+    m_p5c2["state"]["folds"][0]["num_km_spec"]["r11_hier_dual_stats"] = True
+    for as_dir, nm in ((False, "p5c2.zip"), (True, "p5c2_dir")):
+        _assert_rejected_everywhere(
+            _repack(tmp_path, m_p5c2, npz_r10, lgb_r10, name=nm, as_dir=as_dir),
+            UnifiedCausalPipelineV35,
+            "Unexpected key",
+        )
+
+    # P5C3: injecting arbitrary extra key into num_km_spec -> REJECTED in zip & dir!
+    m_p5c3 = json.loads(json.dumps(m_r10))
+    m_p5c3["state"]["folds"][0]["num_km_spec"]["evil_injected_key"] = 123
+    for as_dir, nm in ((False, "p5c3.zip"), (True, "p5c3_dir")):
+        _assert_rejected_everywhere(
+            _repack(tmp_path, m_p5c3, npz_r10, lgb_r10, name=nm, as_dir=as_dir),
+            UnifiedCausalPipelineV35,
+            "Unexpected key",
+        )
+
+    # Round 11 archive with use_r11_hier_numkm=True: valid round-trip passes; string/False/extra rejected!
+    est_r11 = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=2, cf_trees=15, use_neural_text=False, use_neural_numeric=True, n_fold_jobs=1
+    ).fit(st_mm, seed=3)
+    zp_r11 = tmp_path / "numkm_r11.zip"
+    est_r11.save(zp_r11)
+    dig_r11 = compute_saved_state_digest(zp_r11)
+    pr_r11 = est_r11.predict(st_mm.X_manual_q, histories=st_mm.histories_q)
+    pr_ld = UnifiedCausalPipelineV35.load_trusted(zp_r11, expected_digest=dig_r11).predict(
+        st_mm.X_manual_q, histories=st_mm.histories_q
+    )
+    assert np.array_equal(pr_r11.mu0, pr_ld.mu0) and np.array_equal(pr_r11.mu1, pr_ld.mu1)
+
+    m_r11, npz_r11, lgb_r11 = _read_zip_parts(zp_r11)
+    # P5C1: non-bool string "yes" for r11_hier_dual_stats -> REJECTED in zip & dir!
+    m_p5c1 = json.loads(json.dumps(m_r11))
+    m_p5c1["state"]["folds"][0]["num_km_spec"]["r11_hier_dual_stats"] = "yes"
+    for as_dir, nm in ((False, "p5c1.zip"), (True, "p5c1_dir")):
+        _assert_rejected_everywhere(
+            _repack(tmp_path, m_p5c1, npz_r11, lgb_r11, name=nm, as_dir=as_dir),
+            UnifiedCausalPipelineV35,
+            "must be a boolean",
+        )
+
+    # Explicit r11_hier_dual_stats=False (must be omitted when False) -> REJECTED!
+    m_false = json.loads(json.dumps(m_r11))
+    m_false["state"]["folds"][0]["num_km_spec"]["r11_hier_dual_stats"] = False
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_false, npz_r11, lgb_r11, name="p5c1_false.zip"),
+        UnifiedCausalPipelineV35,
+        "must be True when present",
+    )
+
+    # P5C3 on round11 archive too!
+    m_r11_extra = json.loads(json.dumps(m_r11))
+    m_r11_extra["state"]["folds"][0]["num_km_spec"]["evil_injected_key"] = 123
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_r11_extra, npz_r11, lgb_r11, name="p5c3_r11.zip"),
         UnifiedCausalPipelineV35,
         "Unexpected key",
     )
