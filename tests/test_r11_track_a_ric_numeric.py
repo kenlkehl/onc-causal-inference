@@ -972,3 +972,229 @@ def test_r11_astra_m2_p0_02_dr_rmst_gam_strict_nested_isolation() -> None:
     for c_nm in cap_orig["oof_gam_dr"]:
         diff_g = float(np.max(np.abs(cap_pert["oof_gam_dr"][c_nm][f0_mask] - cap_orig["oof_gam_dr"][c_nm][f0_mask])))
         assert diff_g == 0.0, f"Leakage in held-out GAM candidate {c_nm}: {diff_g}"
+
+
+def test_r11_astra_m2_c2_p0_01_production_arm_caller_and_residuals() -> None:
+    """ASTRA11-M2-C2-P0-01: Production _fit_arm_outcome_models_set (plus propensity & pooled) exact 0.0 isolation."""
+    import sys
+    from oci.swarm_pipeline.unified_v3 import (
+        _BlockBundle,
+        _fit_arm_outcome_models_set,
+        _fit_pooled_s_outcome_candidates,
+        _fit_propensity_models_set,
+    )
+
+    rng = np.random.default_rng(719)
+    n_tr, n_ev = 480, 9
+    A, B = rng.normal(size=(2, n_tr + n_ev, 4))
+    t = 3.0 * A[:n_tr, 0] * B[:n_tr, 0] + 1.4 * A[:n_tr, 1] * B[:n_tr, 1] + 0.1 * rng.normal(size=n_tr)
+    y = t + 3.0 * A[:n_tr, 2]
+
+    perm = np.random.default_rng(np.random.SeedSequence([20261001, n_tr])).permutation(n_tr)
+    held = np.sort(perm[0::5])
+    assert int(held[0]) == 11 and int(held[1]) == 12
+    y_changed = y.copy()
+    y_changed[held[:2]] = y[held[:2][::-1]]
+
+    bf_tr = _BlockBundle(
+        blocks={"manual": A[:n_tr], "text_embed_sem": B[:n_tr]},
+        feature_names={"manual": [f"a{j}" for j in range(4)], "text_embed_sem": [f"b{j}" for j in range(4)]},
+        block_order=("manual", "text_embed_sem"),
+    )
+    bf_ev = _BlockBundle(
+        blocks={"manual": A[n_tr:], "text_embed_sem": B[n_tr:]},
+        feature_names={"manual": [f"a{j}" for j in range(4)], "text_embed_sem": [f"b{j}" for j in range(4)]},
+        block_order=("manual", "text_embed_sem"),
+    )
+    inner_folds = np.arange(n_tr, dtype=np.int64) % 4
+
+    def _run_arm_captured(y_vec: np.ndarray) -> dict[str, object]:
+        cap: dict[str, object] = {}
+        depth = [0]
+
+        def _tracer(frame, event, arg):
+            co = frame.f_code.co_name
+            if co == "fit_crossfit_xmodal_bilinear_features":
+                if event == "call":
+                    depth[0] += 1
+                elif event == "return":
+                    depth[0] -= 1
+            elif co == "_fit_fold_additive_residual" and depth[0] == 1 and event == "return":
+                loc = frame.f_locals
+                if loc.get("h_idx") == 0 and "r_fit_0" not in cap and isinstance(arg, tuple) and len(arg) == 3:
+                    cap["r_fit_0"] = np.asarray(arg[0], dtype=np.float64).copy()
+                    cap["used_add_0"] = bool(arg[2])
+            elif co == "_fit_arm_outcome_models_set" and event == "return":
+                loc = frame.f_locals
+                if "Z_xa_tr" in loc:
+                    cap["Z_xa_tr"] = np.asarray(loc["Z_xa_tr"], dtype=np.float64).copy()
+                if "P_xa_tr" in loc:
+                    cap["P_xa_tr"] = np.asarray(loc["P_xa_tr"], dtype=np.float64).copy()
+                if "Z_xa_evs" in loc and loc["Z_xa_evs"]:
+                    cap["Z_xa_va"] = np.asarray(loc["Z_xa_evs"][0], dtype=np.float64).copy()
+            return _tracer
+
+        rec: dict[str, object] = {}
+        fb: list[dict[str, object]] = []
+        prev = sys.gettrace()
+        sys.settrace(_tracer)
+        try:
+            _fit_arm_outcome_models_set(
+                bf_tr,
+                bf_ev,
+                None,
+                y_vec,
+                inner_folds,
+                is_binary=False,
+                mode="full",
+                is_refit=False,
+                seed=7,
+                fallbacks=fb,
+                stage_label="arm_test",
+                v33_deep=True,
+                use_r9_nonlinear_screen=True,
+                use_r10_xmodal_bilin=True,
+                use_r11_xmodal_k5_riesz=True,
+                recorder=rec,
+            )
+        finally:
+            sys.settrace(prev)
+        cap["xmodal_spec"] = rec.get("xmodal_spec")
+        return cap
+
+    c_orig = _run_arm_captured(y)
+    c_swap = _run_arm_captured(y_changed)
+    assert c_orig.get("used_add_0") is True and c_swap.get("used_add_0") is True
+    assert float(np.max(np.abs(c_swap["r_fit_0"] - c_orig["r_fit_0"]))) == 0.0
+    z_orig = c_orig["Z_xa_tr"]
+    z_swap = c_swap["Z_xa_tr"]
+    assert isinstance(z_orig, np.ndarray) and isinstance(z_swap, np.ndarray)
+    assert z_orig.shape[1] >= 2 and z_swap.shape == z_orig.shape
+    for col_j in range(z_orig.shape[1]):
+        assert float(np.max(np.abs(z_swap[held, col_j] - z_orig[held, col_j]))) == 0.0
+    p_orig = c_orig.get("P_xa_tr")
+    p_swap = c_swap.get("P_xa_tr")
+    if isinstance(p_orig, np.ndarray) and p_orig.shape[1] > 0:
+        assert isinstance(p_swap, np.ndarray) and p_swap.shape == p_orig.shape
+        assert float(np.max(np.abs(p_swap[held, :] - p_orig[held, :]))) == 0.0
+    # Deployment refit preserved and finite on evaluation batch
+    assert c_orig["xmodal_spec"] is not None
+    assert isinstance(c_orig.get("Z_xa_va"), np.ndarray)
+    assert c_orig["Z_xa_va"].shape == (n_ev, z_orig.shape[1]) and np.all(np.isfinite(c_orig["Z_xa_va"]))
+
+    # Also verify propensity & pooled outcome production callers have exact 0.0 held-out isolation!
+    a_prob = expit(2.2 * A[:n_tr, 2] + 2.4 * A[:n_tr, 0] * B[:n_tr, 0])
+    a_bin = (np.random.default_rng(721).uniform(size=n_tr) < a_prob).astype(np.float64)
+    a_swap = a_bin.copy()
+    # Find two opposite-arm indices inside held to guarantee a real swap
+    i_h0 = next(int(idx) for idx in held if a_bin[idx] < 0.5)
+    i_h1 = next(int(idx) for idx in held if a_bin[idx] > 0.5)
+    a_swap[i_h0], a_swap[i_h1] = a_swap[i_h1], a_swap[i_h0]
+
+    def _run_prop_z(a_vec: np.ndarray) -> np.ndarray:
+        z_cap: list[np.ndarray] = []
+
+        def _tr_p(frame, event, arg):
+            if event == "return" and frame.f_code.co_name == "_fit_propensity_models_set":
+                if "Z_xb_tr" in frame.f_locals:
+                    z_cap.append(np.asarray(frame.f_locals["Z_xb_tr"], dtype=np.float64).copy())
+            return _tr_p
+
+        prev = sys.gettrace()
+        sys.settrace(_tr_p)
+        try:
+            _fit_propensity_models_set(
+                bf_tr, bf_ev, None, a_vec, y, inner_folds,
+                mode="full", is_refit=False, seed=7, v33_deep=True,
+                use_r9_nonlinear_screen=True, use_r10_xmodal_bilin=True,
+                use_r11_xmodal_k5_riesz=True,
+            )
+        finally:
+            sys.settrace(prev)
+        return z_cap[0]
+
+    zp_orig = _run_prop_z(a_bin)
+    zp_swap = _run_prop_z(a_swap)
+    assert zp_orig.shape[1] >= 1 and zp_swap.shape == zp_orig.shape
+    for col_j in range(zp_orig.shape[1]):
+        assert float(np.max(np.abs(zp_swap[held, col_j] - zp_orig[held, col_j]))) == 0.0
+
+    # Pooled outcome caller ([y, s*y] two-target + additive residualization)
+    def _run_pool_z(y_vec: np.ndarray) -> np.ndarray:
+        z_cap: list[np.ndarray] = []
+
+        def _tr_pl(frame, event, arg):
+            if event == "return" and frame.f_code.co_name == "_fit_pooled_s_outcome_candidates":
+                if "Z_xp_tr" in frame.f_locals:
+                    z_cap.append(np.asarray(frame.f_locals["Z_xp_tr"], dtype=np.float64).copy())
+            return _tr_pl
+
+        prev = sys.gettrace()
+        sys.settrace(_tr_pl)
+        try:
+            _fit_pooled_s_outcome_candidates(
+                bf_tr, bf_ev, None, a_bin, y_vec, inner_folds,
+                is_binary=False, is_refit=False, seed=7,
+                use_r9_nonlinear_screen=True, use_r10_xmodal_bilin=True,
+                use_r11_xmodal_k5_riesz=True,
+            )
+        finally:
+            sys.settrace(prev)
+        return z_cap[0]
+
+    zpl_orig = _run_pool_z(y)
+    zpl_swap = _run_pool_z(y_changed)
+    assert zpl_orig.shape[1] >= 2 and zpl_swap.shape == zpl_orig.shape
+    for col_j in range(zpl_orig.shape[1]):
+        assert float(np.max(np.abs(zpl_swap[held, col_j] - zpl_orig[held, col_j]))) == 0.0
+
+
+def test_r11_astra_m2_c2_p0_01_two_target_direction_isolation() -> None:
+    """ASTRA11-M2-C2-P0-01: Two near-tied target directions must NEVER flip or leak held-out features."""
+    rng = np.random.default_rng(719)
+    n_tr, n_ev = 480, 9
+    A, B = rng.normal(size=(2, n_tr + n_ev, 4))
+    t1 = 2.4 * A[:n_tr, 0] * B[:n_tr, 0] + 3.0 * A[:n_tr, 2] + 0.1 * rng.normal(size=n_tr)
+    t2 = 2.4 * A[:n_tr, 1] * B[:n_tr, 1] + 3.0 * B[:n_tr, 2] + 0.1 * rng.normal(size=n_tr)
+    pools_tr = [("a", A[:n_tr]), ("b", B[:n_tr])]
+    pools_ev = [[("a", A[n_tr:]), ("b", B[n_tr:])]]
+    perm = np.random.default_rng(np.random.SeedSequence([20261001, n_tr])).permutation(n_tr)
+    fold0 = np.sort(perm[0::5])
+
+    t1_sw, t2_sw = t1.copy(), t2.copy()
+    t1_sw[fold0[:4]] = t1_sw[fold0[:4][::-1]]
+    t2_sw[fold0[:4]] = t2_sw[fold0[:4][::-1]]
+    t1_sh, t2_sh = t1.copy(), t2.copy()
+    t1_sh[fold0[:6]] += 5.0
+    t2_sh[fold0[:6]] -= 5.0
+
+    add_specs = [{"is_binary": False, "min_r2": 0.12}, {"is_binary": False, "min_r2": 0.12}]
+    for max_f in (4, 1):
+        z0, zev0, p0, _, d0 = fit_crossfit_xmodal_bilinear_features(
+            pools_tr, pools_ev, [t1, t2], use_r11_k5=True, max_out_features=max_f,
+            include_rbf=False, include_sparse=False, return_parents=True,
+            additive_resid_specs=add_specs,
+        )
+        z1, _, p1, _, d1 = fit_crossfit_xmodal_bilinear_features(
+            pools_tr, pools_ev, [t1_sw, t2_sw], use_r11_k5=True, max_out_features=max_f,
+            include_rbf=False, include_sparse=False, return_parents=True,
+            additive_resid_specs=add_specs,
+        )
+        z2, _, p2, _, d2 = fit_crossfit_xmodal_bilinear_features(
+            pools_tr, pools_ev, [t1_sh, t2_sh], use_r11_k5=True, max_out_features=max_f,
+            include_rbf=False, include_sparse=False, return_parents=True,
+            additive_resid_specs=add_specs,
+        )
+        exp_cols = 1 if max_f == 1 else 2
+        assert z0.shape[1] >= exp_cols and z1.shape == z0.shape and z2.shape == z0.shape
+        assert d0["n_passed"] == d1["n_passed"] == d2["n_passed"]
+        assert zev0[0].shape == (n_ev, z0.shape[1]) and np.all(np.isfinite(zev0[0]))
+        for col_j in range(z0.shape[1]):
+            assert float(np.max(np.abs(z1[fold0, col_j] - z0[fold0, col_j]))) == 0.0
+            d_same = float(np.max(np.abs(z2[fold0, col_j] - z0[fold0, col_j])))
+            d_flip = float(np.max(np.abs(z2[fold0, col_j] + z0[fold0, col_j])))
+            assert min(d_same, d_flip) == 0.0
+        if p0.shape[1] > 0:
+            assert p1.shape == p0.shape and p2.shape == p0.shape
+            assert float(np.max(np.abs(p1[fold0, :] - p0[fold0, :]))) == 0.0
+            assert float(np.max(np.abs(p2[fold0, :] - p0[fold0, :]))) == 0.0

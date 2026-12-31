@@ -8622,11 +8622,16 @@ class _ExactTimeRMSTArmModel:
                 tvecs_r = [M_1, M_2] if ((not is_censor) and float(np.std(M_2)) > 1e-12) else [M_1]
                 use_r11_rmst_k5 = bool(self.use_r11_xmodal_k5_riesz and (not is_censor) and bf.n_rows >= 60)
                 if use_r11_rmst_k5:
-                    r_m1, used_r11_m1 = _maybe_additive_loo_residual(pools_rmst, M_1, is_binary=False)
-                    if used_r11_m1:
-                        tvecs_r = [*tvecs_r, r_m1]
+                    # ASTRA11-M2-C2-P0-01: additive LOO residualization & r2_add >= 0.12 gating run
+                    # strictly inside each internal bilinear training partition (zero cross-fold LOO feedback).
+                    add_specs_r: list[dict[str, Any] | None] | None = (
+                        [{"is_binary": False, "min_r2": 0.12}, None]
+                        if len(tvecs_r) == 2
+                        else [{"is_binary": False, "min_r2": 0.12}]
+                    )
                     k_cf_r: int | None = None
                 else:
+                    add_specs_r = None
                     k_cf_r = 2 if is_censor else (4 if bf.n_rows >= 240 else 2)
                 z_xb_r, _, _, _, d_xb_r = fit_crossfit_xmodal_bilinear_features(
                     pools_rmst, [], tvecs_r,
@@ -8637,6 +8642,7 @@ class _ExactTimeRMSTArmModel:
                     return_parents=False,
                     k_cf_override=k_cf_r,
                     use_r11_k5=use_r11_rmst_k5,
+                    additive_resid_specs=add_specs_r,
                 )
                 if z_xb_r.shape[1] > 0:
                     ad._r10_xmodal_model = d_xb_r.get("model")
@@ -14045,15 +14051,18 @@ def _fit_propensity_models_set(
         d_xb_e: dict[str, Any] = {}
         if p_tr_xb:
             # Strictly (X, A)-only propensity bilinear discovery (ZERO Y_tr leakage into propensity / Riesz).
-            if use_r11_xmodal_k5_riesz and bf_tr.n_rows >= 60:
-                t_p_use, _ = _maybe_additive_loo_residual(p_tr_xb, A_tr, is_binary=True)
-                t_prop_xb: list[np.ndarray] = [t_p_use]
+            use_r11_prop_k5 = bool(use_r11_xmodal_k5_riesz and bf_tr.n_rows >= 60)
+            if use_r11_prop_k5:
+                t_prop_xb: list[np.ndarray] = [np.asarray(A_tr, dtype=np.float64)]
+                add_specs_prop: list[dict[str, Any] | None] | None = [{"is_binary": True, "min_r2": 0.12}]
             else:
                 t_prop_xb = [A_tr - float(np.mean(A_tr))]
+                add_specs_prop = None
             Z_xb_tr, Z_xb_evs, P_xb_tr, P_xb_evs, d_xb_e = fit_crossfit_xmodal_bilinear_features(
                 p_tr_xb, p_evs_xb, t_prop_xb,
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
-                use_r11_k5=bool(use_r11_xmodal_k5_riesz and bf_tr.n_rows >= 60),
+                use_r11_k5=use_r11_prop_k5,
+                additive_resid_specs=add_specs_prop,
             )
         else:
             Z_xb_tr = np.zeros((bf_tr.n_rows, 0), dtype=np.float64)
@@ -14550,14 +14559,18 @@ def _fit_arm_outcome_models_set(
         if p_tr_xa:
             use_r11_xa_k5 = bool(use_r11_xmodal_k5_riesz and bf_a.n_rows >= 60)
             if use_r11_xa_k5:
-                t_ya_use, _ = _maybe_additive_loo_residual(p_tr_xa, y_a, is_binary=is_binary)
-                t_ya_xb: list[np.ndarray] = [t_ya_use]
+                # ASTRA11-M2-C2-P0-01: pass raw y_a and run additive LOO residualization + r2_add >= 0.12
+                # decision strictly inside each internal bilinear training partition.
+                t_ya_xb: list[np.ndarray] = [np.asarray(y_a, dtype=np.float64)]
+                add_specs_xa: list[dict[str, Any] | None] | None = [{"is_binary": bool(is_binary), "min_r2": 0.12}]
             else:
                 t_ya_xb = [y_a - float(np.mean(y_a))]
+                add_specs_xa = None
             Z_xa_tr, Z_xa_evs, P_xa_tr, P_xa_evs, d_xa = fit_crossfit_xmodal_bilinear_features(
                 p_tr_xa, p_evs_xa, t_ya_xb,
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
                 use_r11_k5=use_r11_xa_k5,
+                additive_resid_specs=add_specs_xa,
             )
             if Z_xa_tr.shape[1] > 0:
                 has_xb = True
@@ -15071,15 +15084,24 @@ def _fit_pooled_s_outcome_candidates(
         if p_tr_xp:
             use_r11_xp_k5 = bool(use_r11_xmodal_k5_riesz and bf_sub.n_rows >= 60)
             joint_pair_xp: tuple[np.ndarray, np.ndarray] | None = None
+            add_specs_xp: list[dict[str, Any] | None] | None = None
+            jgp_specs_xp: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None
             if use_r11_xp_k5:
-                # Exact A <-> 1-A & c < 0 affine-invariant conditional LOO additive residualization
-                # (preserves full confounder variance without arm-mean subtraction when additive R^2 < 0.12)
+                # ASTRA11-M2-C2-P0-01: exact A <-> 1-A & c < 0 affine-invariant conditional LOO additive
+                # residualization computed strictly inside each internal bilinear training partition
                 # + lazy joint (A, Y_perp) confounder conjunction fallback.
-                y_xp_base, _ = _maybe_additive_loo_residual(p_tr_xp, y_sub, is_binary=is_binary)
-                t_xp_vecs: list[np.ndarray] = [y_xp_base, s_sub * y_xp_base]
+                y_sub_f = np.asarray(y_sub, dtype=np.float64)
                 a_sub_f = m1_s.astype(np.float64)
-                r_a_xp, _ = _maybe_additive_loo_residual(p_tr_xp, a_sub_f, is_binary=True)
-                joint_pair_xp = (r_a_xp, y_xp_base)
+                t_xp_vecs: list[np.ndarray] = [y_sub_f, y_sub_f]
+                add_specs_xp = [
+                    {"is_binary": bool(is_binary), "min_r2": 0.12},
+                    {"is_binary": bool(is_binary), "min_r2": 0.12, "mult": s_sub},
+                ]
+                joint_pair_xp = (a_sub_f, y_sub_f)
+                jgp_specs_xp = (
+                    {"is_binary": True, "min_r2": 0.12},
+                    {"is_binary": bool(is_binary), "min_r2": 0.12},
+                )
             else:
                 yc_p = y_sub - float(np.mean(y_sub))
                 t_xp_vecs = [yc_p, s_sub * yc_p]
@@ -15088,6 +15110,8 @@ def _fit_pooled_s_outcome_candidates(
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
                 use_r11_k5=use_r11_xp_k5,
                 joint_gate_pair=joint_pair_xp,
+                additive_resid_specs=add_specs_xp,
+                joint_gate_resid_specs=jgp_specs_xp,
             )
             if Z_xp_tr.shape[1] > 0:
                 if recorder is not None:

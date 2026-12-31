@@ -2746,6 +2746,8 @@ def fit_crossfit_xmodal_bilinear_features(
     k_cf_override: int | None = None,
     use_r11_k5: bool = False,
     joint_gate_pair: tuple[np.ndarray, np.ndarray] | None = None,
+    additive_resid_specs: Sequence[Mapping[str, Any] | None] | None = None,
+    joint_gate_resid_specs: tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None = None,
     _allow_pass2: bool = True,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray], dict[str, Any]]:
     """Round 10 T1a-1: Strictly 2-fold internal cross-fitted O(d_a) x O(d_b)-invariant bilinear discovery.
@@ -2783,24 +2785,44 @@ def fit_crossfit_xmodal_bilinear_features(
 
     clean_targets: list[np.ndarray] = []
     raw_targets: list[np.ndarray] = []
-    for tv in target_vecs:
+    raw_target_specs: list[dict[str, Any] | None] = []
+    for t_pos, tv in enumerate(target_vecs):
         if tv is None:
             continue
         arr = np.asarray(tv, dtype=np.float64).reshape(-1)
         if arr.size != n_tr or not np.all(np.isfinite(arr)):
             continue
+        spec_raw = (
+            additive_resid_specs[t_pos]
+            if (use_r11_k5 and additive_resid_specs is not None and t_pos < len(additive_resid_specs))
+            else None
+        )
+        spec_norm: dict[str, Any] | None = None
+        if spec_raw is not None:
+            spec_norm = {
+                "is_binary": bool(spec_raw.get("is_binary", False)),
+                "min_r2": float(spec_raw.get("min_r2", 0.12)),
+                "eta_clip": float(spec_raw.get("eta_clip", 0.05)),
+            }
+            if spec_raw.get("mult") is not None:
+                m_arr = np.asarray(spec_raw["mult"], dtype=np.float64).reshape(-1)
+                if m_arr.size != n_tr or not np.all(np.isfinite(m_arr)):
+                    continue
+                spec_norm["mult"] = m_arr
         ac = arr - float(np.mean(arr))
         an = float(np.linalg.norm(ac))
         if not math.isfinite(an) or an <= 1e-12:
             continue
         au = ac / an
-        if any(abs(float(np.dot(au, prev))) >= 1.0 - 1e-6 for prev in clean_targets):
+        if (not use_r11_k5) and any(abs(float(np.dot(au, prev))) >= 1.0 - 1e-6 for prev in clean_targets):
             continue
         clean_targets.append(au)
         raw_targets.append(arr)
+        raw_target_specs.append(spec_norm)
     conj_raw_specs: list[tuple[np.ndarray, np.ndarray, float]] = []
     ga_raw_keep: np.ndarray | None = None
     gy_raw_keep: np.ndarray | None = None
+    jgp_resid_norm: tuple[dict[str, Any] | None, dict[str, Any] | None] = (None, None)
     if use_r11_k5 and joint_gate_pair is not None:
         ga_raw = np.asarray(joint_gate_pair[0], dtype=np.float64).reshape(-1)
         gy_raw = np.asarray(joint_gate_pair[1], dtype=np.float64).reshape(-1)
@@ -2817,6 +2839,20 @@ def fit_crossfit_xmodal_bilinear_features(
                     ga_raw_keep = ga_raw
                     gy_raw_keep = gy_raw
                     conj_raw_specs = [(ga_raw, gy_raw, 1.0), (ga_raw, gy_raw, -1.0)]
+                    if joint_gate_resid_specs is not None:
+                        jg_list: list[dict[str, Any] | None] = []
+                        for jg_s in joint_gate_resid_specs:
+                            if jg_s is None:
+                                jg_list.append(None)
+                            else:
+                                jg_list.append(
+                                    {
+                                        "is_binary": bool(jg_s.get("is_binary", False)),
+                                        "min_r2": float(jg_s.get("min_r2", 0.12)),
+                                        "eta_clip": float(jg_s.get("eta_clip", 0.05)),
+                                    }
+                                )
+                        jgp_resid_norm = (jg_list[0], jg_list[1])
     if (not clean_targets) and (not conj_raw_specs):
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
 
@@ -2968,14 +3004,155 @@ def fit_crossfit_xmodal_bilinear_features(
             return None
         return q_v_perp, sd_v, np.ascontiguousarray(w_h, dtype=np.float64)
 
-    def _conj_vecs_on_idx(
-        ga_raw: np.ndarray,
-        gy_raw: np.ndarray,
+    # Strictly fold-local additive-Gram LOO residualizer (ASTRA11-M2-C2-P0-01):
+    # Gram matrices G_fit and cross-Gram K_vf depend strictly on X[fit_idxs[h]] (and X[fold_idxs[h]])
+    # with ZERO held-out target contact. Both the LOO ridge fit and the r2_add >= min_r2 decision
+    # execute exclusively inside fit_idxs[h].
+    _fold_add_gram_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
+    _fold_add_res_cache: dict[tuple[int, int, bool, float, float], tuple[np.ndarray, np.ndarray, bool]] = {}
+    _add_pool_mats: list[np.ndarray] = [
+        np.where(
+            np.isfinite(np.hstack(tr_by_nm[nm]) if len(tr_by_nm[nm]) > 1 else tr_by_nm[nm][0]),
+            np.hstack(tr_by_nm[nm]) if len(tr_by_nm[nm]) > 1 else tr_by_nm[nm][0],
+            0.0,
+        )
+        for nm in pool_names
+    ]
+
+    def _get_fold_add_gram(h_idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        if h_idx in _fold_add_gram_cache:
+            return _fold_add_gram_cache[h_idx]
+        idx_fit = fit_idxs[h_idx]
+        idx_val = fold_idxs[h_idx]
+        nf = int(idx_fit.size)
+        if nf < 16 or not _add_pool_mats:
+            _fold_add_gram_cache[h_idx] = None
+            return None
+        g_fit_acc = np.zeros((nf, nf), dtype=np.float64)
+        k_vf_acc = np.zeros((int(idx_val.size), nf), dtype=np.float64)
+        n_ok_p = 0
+        for mat_p in _add_pool_mats:
+            Bf = mat_p[idx_fit]
+            Bv = mat_p[idx_val]
+            mu_f = np.mean(Bf, axis=0, keepdims=True)
+            Bfc = Bf - mu_f
+            Bvc = Bv - mu_f
+            tr_g = float(np.sum(Bfc * Bfc)) / float(nf)
+            if not math.isfinite(tr_g) or tr_g <= 1e-12:
+                continue
+            g_fit_acc += (Bfc @ Bfc.T) / tr_g
+            k_vf_acc += (Bvc @ Bfc.T) / tr_g
+            n_ok_p += 1
+        if n_ok_p == 0:
+            _fold_add_gram_cache[h_idx] = None
+            return None
+        G_fit = 0.5 * (g_fit_acc + g_fit_acc.T) / float(n_ok_p)
+        K_vf = k_vf_acc / float(n_ok_p)
+        try:
+            evals_f, evecs_f = np.linalg.eigh(G_fit)
+        except np.linalg.LinAlgError:
+            _fold_add_gram_cache[h_idx] = None
+            return None
+        evals_f = np.maximum(evals_f, 0.0)
+        if float(np.max(evals_f)) <= 1e-12:
+            _fold_add_gram_cache[h_idx] = None
+            return None
+        res_g = (evals_f, evecs_f, K_vf)
+        _fold_add_gram_cache[h_idx] = res_g
+        return res_g
+
+    def _fit_fold_additive_residual(
+        y_raw: np.ndarray,
+        h_idx: int,
+        spec: Mapping[str, Any] | None,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        idx_fit = fit_idxs[h_idx]
+        idx_val = fold_idxs[h_idx]
+        yf = y_raw[idx_fit]
+        yv = y_raw[idx_val]
+        if spec is None:
+            return yf - float(np.mean(yf)), yv - float(np.mean(yv)), False
+        is_bin_s = bool(spec.get("is_binary", False))
+        min_r2_s = float(spec.get("min_r2", 0.12))
+        eta_c_s = float(spec.get("eta_clip", 0.05))
+        ckey = (id(y_raw), h_idx, is_bin_s, min_r2_s, eta_c_s)
+        if ckey in _fold_add_res_cache:
+            return _fold_add_res_cache[ckey]
+        y_mean_f = float(np.mean(yf))
+        yc_f = yf - y_mean_f
+        yv_c = yv - float(np.mean(yv))
+        v_raw_f = float(np.var(yc_f))
+        gram_h = _get_fold_add_gram(h_idx)
+        if (not math.isfinite(v_raw_f)) or v_raw_f <= 1e-12 or gram_h is None:
+            out_fb = (yc_f, yv_c, False)
+            _fold_add_res_cache[ckey] = out_fb
+            return out_fb
+        evals_f, evecs_f, K_vf = gram_h
+        nf = int(idx_fit.size)
+        vtc_f = evecs_f.T @ yc_f
+        v2_f = evecs_f * evecs_f
+        inv_nf = 1.0 / float(nf)
+        best_mse_f = float("inf")
+        best_lam_f = 100.0
+        best_loo_pred_f = np.full(nf, y_mean_f, dtype=np.float64)
+        for lam_g in (0.1, 1.0, 10.0, 100.0):
+            shrink = evals_f / (evals_f + lam_g * float(nf))
+            h_diag = np.clip(inv_nf + (v2_f @ shrink), 0.0, 0.90)
+            y_hat_in = evecs_f @ (shrink * vtc_f)
+            loo_res = (yc_f - y_hat_in) / np.maximum(1.0 - h_diag, 0.10)
+            mse_f = float(np.mean(loo_res * loo_res))
+            if math.isfinite(mse_f) and mse_f < best_mse_f:
+                best_mse_f = mse_f
+                best_lam_f = lam_g
+                best_loo_pred_f = yf - loo_res
+        if is_bin_s:
+            best_loo_pred_f = np.clip(best_loo_pred_f, eta_c_s, 1.0 - eta_c_s)
+        r_fit = np.ascontiguousarray(yf - best_loo_pred_f, dtype=np.float64)
+        if (not np.all(np.isfinite(r_fit))) or float(np.std(r_fit)) <= 1e-10:
+            out_fb = (yc_f, yv_c, False)
+            _fold_add_res_cache[ckey] = out_fb
+            return out_fb
+        v_res_f = float(np.var(r_fit - float(np.mean(r_fit))))
+        r2_add_f = 1.0 - v_res_f / v_raw_f
+        if (not math.isfinite(r2_add_f)) or r2_add_f < min_r2_s:
+            out_fb = (yc_f, yv_c, False)
+            _fold_add_res_cache[ckey] = out_fb
+            return out_fb
+        inv_den = np.where(evals_f > 1e-12, 1.0 / (evals_f + best_lam_f * float(nf)), 0.0)
+        alpha_f = evecs_f @ (inv_den * vtc_f)
+        y_hat_v = y_mean_f + K_vf @ alpha_f
+        if is_bin_s:
+            y_hat_v = np.clip(y_hat_v, eta_c_s, 1.0 - eta_c_s)
+        r_val = np.ascontiguousarray(yv - y_hat_v, dtype=np.float64)
+        if not np.all(np.isfinite(r_val)):
+            out_fb = (yc_f, yv_c, False)
+            _fold_add_res_cache[ckey] = out_fb
+            return out_fb
+        out_res = (r_fit, r_val, True)
+        _fold_add_res_cache[ckey] = out_res
+        return out_res
+
+    def _resolve_target_on_split(
+        t_u: np.ndarray,
+        t_spec: Mapping[str, Any] | None,
+        h_idx: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        idx_fit = fit_idxs[h_idx]
+        idx_val = fold_idxs[h_idx]
+        if (not use_r11_k5) or t_spec is None:
+            return t_u[idx_fit], t_u[idx_val]
+        rf, rv, _ = _fit_fold_additive_residual(t_u, h_idx, t_spec)
+        mult_arr = t_spec.get("mult")
+        if mult_arr is not None:
+            rf = rf * mult_arr[idx_fit]
+            rv = rv * mult_arr[idx_val]
+        return rf, rv
+
+    def _conj_vecs_from_arrays(
+        ga_s: np.ndarray,
+        gy_s: np.ndarray,
         s_pm: float,
-        idx: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        ga_s = ga_raw[idx]
-        gy_s = gy_raw[idx]
         ga_c = ga_s - float(np.mean(ga_s))
         gy_c = gy_s - float(np.mean(gy_s))
         ga_n = float(np.linalg.norm(ga_c))
@@ -3031,6 +3208,7 @@ def fit_crossfit_xmodal_bilinear_features(
         Zb_t: np.ndarray,
         t_u: np.ndarray | None,
         *,
+        t_spec: Mapping[str, Any] | None = None,
         deflate_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
         conj_spec: tuple[np.ndarray, np.ndarray, float] | None = None,
     ) -> tuple[float, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None] | None:
@@ -3048,8 +3226,10 @@ def fit_crossfit_xmodal_bilinear_features(
             idx_val = fold_idxs[h_idx]
             idx_fit = fit_idxs[h_idx]
             if conj_spec is not None:
-                c_fit = _conj_vecs_on_idx(conj_spec[0], conj_spec[1], conj_spec[2], idx_fit)
-                c_val = _conj_vecs_on_idx(conj_spec[0], conj_spec[1], conj_spec[2], idx_val)
+                ga_f, ga_v, _ = _fit_fold_additive_residual(conj_spec[0], h_idx, jgp_resid_norm[0])
+                gy_f, gy_v, _ = _fit_fold_additive_residual(conj_spec[1], h_idx, jgp_resid_norm[1])
+                c_fit = _conj_vecs_from_arrays(ga_f, gy_f, conj_spec[2])
+                c_val = _conj_vecs_from_arrays(ga_v, gy_v, conj_spec[2])
                 if c_fit is None or c_val is None:
                     return None
                 tf, tv = _deflate_pair_on_split(c_fit[0], c_val[0], h_idx, deflate_by_fold)
@@ -3057,7 +3237,8 @@ def fit_crossfit_xmodal_bilinear_features(
                 assert t_u is not None
                 c_fit = None
                 c_val = None
-                tf, tv = _deflate_pair_on_split(t_u[idx_fit], t_u[idx_val], h_idx, deflate_by_fold)
+                rf_h, rv_h = _resolve_target_on_split(t_u, t_spec, h_idx)
+                tf, tv = _deflate_pair_on_split(rf_h, rv_h, h_idx, deflate_by_fold)
             sd_tf = float(np.std(tf))
             if not math.isfinite(sd_tf) or sd_tf <= 1e-10:
                 return None
@@ -3234,32 +3415,70 @@ def fit_crossfit_xmodal_bilinear_features(
         if return_parents and all(u is not None for u in u1_folds) and all(v is not None for v in v1_folds):
             u1_ok = [u for u in u1_folds if u is not None]
             v1_ok = [v for v in v1_folds if v is not None]
-            pa_0_all = Za_t @ u1_ok[0]
-            pb_0_all = Zb_t @ v1_ok[0]
-            fl_a_l = [1.0] + [(-1.0 if float(np.dot(pa_0_all, Za_t @ u1_ok[f])) < 0.0 else 1.0) for f in range(1, k_cf)]
-            fl_b_l = [1.0] + [(-1.0 if float(np.dot(pb_0_all, Zb_t @ v1_ok[f])) < 0.0 else 1.0) for f in range(1, k_cf)]
-            ua_tr = np.zeros(n_tr, dtype=np.float64)
-            ub_tr = np.zeros(n_tr, dtype=np.float64)
-            for f in range(k_cf):
-                ua_tr[fold_idxs[f]] = fl_a_l[f] * (Za_t[fold_idxs[f]] @ u1_ok[f])
-                ub_tr[fold_idxs[f]] = fl_b_l[f] * (Zb_t[fold_idxs[f]] @ v1_ok[f])
-            mu_a, sd_a = float(np.mean(ua_tr)), float(np.std(ua_tr))
-            mu_b, sd_b = float(np.mean(ub_tr)), float(np.std(ub_tr))
-            if sd_a > 1e-8 and sd_b > 1e-8:
-                sa = _r10_canonical_sign(ua_tr - mu_a)
-                sb = _r10_canonical_sign(ub_tr - mu_b)
-                ua_tr = np.clip(sa * (ua_tr - mu_a) / sd_a, -6.0, 6.0)
-                ub_tr = np.clip(sb * (ub_tr - mu_b) / sd_b, -6.0, 6.0)
-                u_avg = np.ascontiguousarray(
-                    sum(fl_a_l[f] * u1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
-                )
-                v_avg = np.ascontiguousarray(
-                    sum(fl_b_l[f] * v1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
-                )
-                parent_out = (
-                    ua_tr, (nm_a, u_avg, mu_a, sd_a, sa),
-                    ub_tr, (nm_b, v_avg, mu_b, sd_b, sb),
-                )
+            if use_r11_k5:
+                # Strictly fold-local parent sign alignment (via unsupervised O(d)-invariant max-norm
+                # row of Za_t/Zb_t) and fit-fold normalization so P_tr_out[fold_f] has exact 0.0
+                # dependence on held-out fold targets, while deployment parent_specs use full-tr mean/std.
+                i_max_a = int(np.argmax(np.sum(Za_t * Za_t, axis=1)))
+                i_max_b = int(np.argmax(np.sum(Zb_t * Zb_t, axis=1)))
+                fl_a_l = [(-1.0 if float(Za_t[i_max_a] @ u1_ok[f]) < 0.0 else 1.0) for f in range(k_cf)]
+                fl_b_l = [(-1.0 if float(Zb_t[i_max_b] @ v1_ok[f]) < 0.0 else 1.0) for f in range(k_cf)]
+                ua_tr = np.zeros(n_tr, dtype=np.float64)
+                ub_tr = np.zeros(n_tr, dtype=np.float64)
+                par_ok = True
+                for f in range(k_cf):
+                    pa_fit = fl_a_l[f] * (Za_t[fit_idxs[f]] @ u1_ok[f])
+                    pb_fit = fl_b_l[f] * (Zb_t[fit_idxs[f]] @ v1_ok[f])
+                    ma_f, sda_f = float(np.mean(pa_fit)), float(np.std(pa_fit))
+                    mb_f, sdb_f = float(np.mean(pb_fit)), float(np.std(pb_fit))
+                    if sda_f <= 1e-8 or sdb_f <= 1e-8:
+                        par_ok = False
+                        break
+                    ua_tr[fold_idxs[f]] = np.clip((fl_a_l[f] * (Za_t[fold_idxs[f]] @ u1_ok[f]) - ma_f) / sda_f, -6.0, 6.0)
+                    ub_tr[fold_idxs[f]] = np.clip((fl_b_l[f] * (Zb_t[fold_idxs[f]] @ v1_ok[f]) - mb_f) / sdb_f, -6.0, 6.0)
+                if par_ok:
+                    u_avg = np.ascontiguousarray(
+                        sum(fl_a_l[f] * u1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+                    )
+                    v_avg = np.ascontiguousarray(
+                        sum(fl_b_l[f] * v1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+                    )
+                    pa_dep = Za_t @ u_avg
+                    pb_dep = Zb_t @ v_avg
+                    mu_a_d, sd_a_d = float(np.mean(pa_dep)), float(np.std(pa_dep))
+                    mu_b_d, sd_b_d = float(np.mean(pb_dep)), float(np.std(pb_dep))
+                    if sd_a_d > 1e-8 and sd_b_d > 1e-8:
+                        parent_out = (
+                            ua_tr, (nm_a, u_avg, mu_a_d, sd_a_d, 1.0),
+                            ub_tr, (nm_b, v_avg, mu_b_d, sd_b_d, 1.0),
+                        )
+            else:
+                pa_0_all = Za_t @ u1_ok[0]
+                pb_0_all = Zb_t @ v1_ok[0]
+                fl_a_l = [1.0] + [(-1.0 if float(np.dot(pa_0_all, Za_t @ u1_ok[f])) < 0.0 else 1.0) for f in range(1, k_cf)]
+                fl_b_l = [1.0] + [(-1.0 if float(np.dot(pb_0_all, Zb_t @ v1_ok[f])) < 0.0 else 1.0) for f in range(1, k_cf)]
+                ua_tr = np.zeros(n_tr, dtype=np.float64)
+                ub_tr = np.zeros(n_tr, dtype=np.float64)
+                for f in range(k_cf):
+                    ua_tr[fold_idxs[f]] = fl_a_l[f] * (Za_t[fold_idxs[f]] @ u1_ok[f])
+                    ub_tr[fold_idxs[f]] = fl_b_l[f] * (Zb_t[fold_idxs[f]] @ v1_ok[f])
+                mu_a, sd_a = float(np.mean(ua_tr)), float(np.std(ua_tr))
+                mu_b, sd_b = float(np.mean(ub_tr)), float(np.std(ub_tr))
+                if sd_a > 1e-8 and sd_b > 1e-8:
+                    sa = _r10_canonical_sign(ua_tr - mu_a)
+                    sb = _r10_canonical_sign(ub_tr - mu_b)
+                    ua_tr = np.clip(sa * (ua_tr - mu_a) / sd_a, -6.0, 6.0)
+                    ub_tr = np.clip(sb * (ub_tr - mu_b) / sd_b, -6.0, 6.0)
+                    u_avg = np.ascontiguousarray(
+                        sum(fl_a_l[f] * u1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+                    )
+                    v_avg = np.ascontiguousarray(
+                        sum(fl_b_l[f] * v1_ok[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+                    )
+                    parent_out = (
+                        ua_tr, (nm_a, u_avg, mu_a, sd_a, sa),
+                        ub_tr, (nm_b, v_avg, mu_b, sd_b, sb),
+                    )
         return z_cf, q_cf_tr, h_spec, parent_out
 
     def _merge_two_sp_folds(
@@ -3331,6 +3550,7 @@ def fit_crossfit_xmodal_bilinear_features(
         Zb_t: np.ndarray,
         t_u: np.ndarray | None,
         *,
+        t_spec: Mapping[str, Any] | None = None,
         vtag: str = "sp",
         deflate_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
         conj_spec: tuple[np.ndarray, np.ndarray, float] | None = None,
@@ -3351,8 +3571,10 @@ def fit_crossfit_xmodal_bilinear_features(
             idx_val = fold_idxs[h_idx]
             idx_fit = fit_idxs[h_idx]
             if conj_spec is not None:
-                c_fit = _conj_vecs_on_idx(conj_spec[0], conj_spec[1], conj_spec[2], idx_fit)
-                c_val = _conj_vecs_on_idx(conj_spec[0], conj_spec[1], conj_spec[2], idx_val)
+                ga_f, ga_v, _ = _fit_fold_additive_residual(conj_spec[0], h_idx, jgp_resid_norm[0])
+                gy_f, gy_v, _ = _fit_fold_additive_residual(conj_spec[1], h_idx, jgp_resid_norm[1])
+                c_fit = _conj_vecs_from_arrays(ga_f, gy_f, conj_spec[2])
+                c_val = _conj_vecs_from_arrays(ga_v, gy_v, conj_spec[2])
                 if c_fit is None or c_val is None:
                     return None
                 tf, tv = _deflate_pair_on_split(c_fit[0], c_val[0], h_idx, deflate_by_fold)
@@ -3360,7 +3582,8 @@ def fit_crossfit_xmodal_bilinear_features(
                 assert t_u is not None
                 c_fit = None
                 c_val = None
-                tf, tv = _deflate_pair_on_split(t_u[idx_fit], t_u[idx_val], h_idx, deflate_by_fold)
+                rf_h, rv_h = _resolve_target_on_split(t_u, t_spec, h_idx)
+                tf, tv = _deflate_pair_on_split(rf_h, rv_h, h_idx, deflate_by_fold)
             sd_tf = float(np.std(tf))
             if not math.isfinite(sd_tf) or sd_tf <= 1e-10:
                 return None
@@ -3511,22 +3734,37 @@ def fit_crossfit_xmodal_bilinear_features(
     ) if include_sparse else 0
     n_pair_views = max(n_lin_pairs + n_nl_pairs + n_sp_pairs, 1)
 
+    _VTAG_RANK = {"lin": 0, "lin_nl": 1, "nl_lin": 2, "nl_nl": 3, "sp": 4, "sp_tanh": 5}
+
+    def _sort_hits_key(
+        item: tuple[float, int, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]
+    ) -> tuple[Any, ...]:
+        if use_r11_k5:
+            # Deterministic z_cf-independent canonical ordering prevents pooled target-direction
+            # or tie-break inversions driven by held-out fold targets (ASTRA11-M2-C2-P0-01).
+            return (_VTAG_RANK.get(item[2], 9), int(item[1]), item[2], item[3], item[4])
+        return (-round(float(item[0]), 7), item[2], item[3], item[4])
+
     def _scan_all_views(
         alpha_budget: float,
         deflate_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
         *,
         use_conj: bool = False,
-    ) -> tuple[list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]], float]:
-        scan_pairs: list[tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray, float] | None]] = (
-            [(None, cs) for cs in conj_raw_specs]
+    ) -> tuple[list[tuple[float, int, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]], float]:
+        scan_pairs: list[tuple[np.ndarray | None, dict[str, Any] | None, tuple[np.ndarray, np.ndarray, float] | None]] = (
+            [(None, None, cs) for cs in conj_raw_specs]
             if use_conj
-            else [(tu, None) for tu in (raw_targets if use_r11_k5 else clean_targets)]
+            else (
+                [(tu, sp, None) for tu, sp in zip(raw_targets, raw_target_specs, strict=True)]
+                if use_r11_k5
+                else [(tu, None, None) for tu in clean_targets]
+            )
         )
         n_tdirs_s = len(scan_pairs)
         if n_tdirs_s == 0:
             return [], 0.0
         p_cut_pass = min(0.01, float(alpha_budget) / float(n_pair_views))
-        pass_hits: list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]] = []
+        pass_hits: list[tuple[float, int, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]] = []
         pass_max_z = 0.0
         for i_a in range(n_lin_p):
             nm_a, Za_t = lin_pools[i_a]
@@ -3536,19 +3774,34 @@ def fit_crossfit_xmodal_bilinear_features(
                 qb_t = quad_pools.get(nm_b)
 
                 # 1) lin_a x lin_b
-                best_pair = None
-                for t_u, c_spec in scan_pairs:
-                    res_p = _score_dense_pair(
-                        "lin", nm_a, nm_b, Za_t, Zb_t, t_u, deflate_by_fold=deflate_by_fold, conj_spec=c_spec
-                    )
-                    if res_p is not None and (best_pair is None or res_p[0] > best_pair[0]):
-                        best_pair = res_p
-                if best_pair is not None:
-                    z_cf, qt, hsp, par = best_pair
-                    pass_max_z = max(pass_max_z, z_cf)
-                    p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                    if p_adj <= p_cut_pass:
-                        pass_hits.append((z_cf, "lin", nm_a, nm_b, qt, hsp, par))
+                if use_r11_k5:
+                    # Score every target direction independently (zero pooled argmax z_cf collapse!).
+                    for t_idx, (t_u, t_sp, c_spec) in enumerate(scan_pairs):
+                        res_p = _score_dense_pair(
+                            "lin", nm_a, nm_b, Za_t, Zb_t, t_u,
+                            t_spec=t_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                        )
+                        if res_p is not None:
+                            z_cf, qt, hsp, par = res_p
+                            pass_max_z = max(pass_max_z, z_cf)
+                            p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                            if p_adj <= p_cut_pass:
+                                pass_hits.append((z_cf, t_idx, "lin", nm_a, nm_b, qt, hsp, par))
+                else:
+                    best_pair = None
+                    for t_u, t_sp, c_spec in scan_pairs:
+                        res_p = _score_dense_pair(
+                            "lin", nm_a, nm_b, Za_t, Zb_t, t_u,
+                            t_spec=t_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                        )
+                        if res_p is not None and (best_pair is None or res_p[0] > best_pair[0]):
+                            best_pair = res_p
+                    if best_pair is not None:
+                        z_cf, qt, hsp, par = best_pair
+                        pass_max_z = max(pass_max_z, z_cf)
+                        p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                        if p_adj <= p_cut_pass:
+                            pass_hits.append((z_cf, 0, "lin", nm_a, nm_b, qt, hsp, par))
 
                 # 2) O(d)-equivariant nonlinear Sym^2 cross-modal views: lin x nl, nl x lin, nl x nl
                 if include_rbf:
@@ -3560,19 +3813,33 @@ def fit_crossfit_xmodal_bilinear_features(
                     if qa_t is not None and qb_t is not None:
                         nl_views.append(("nl_nl", qa_t, qb_t))
                     for vtag_nl, U_t, V_t in nl_views:
-                        best_nl = None
-                        for t_u, c_spec in scan_pairs:
-                            res_nl = _score_dense_pair(
-                                vtag_nl, nm_a, nm_b, U_t, V_t, t_u, deflate_by_fold=deflate_by_fold, conj_spec=c_spec
-                            )
-                            if res_nl is not None and (best_nl is None or res_nl[0] > best_nl[0]):
-                                best_nl = res_nl
-                        if best_nl is not None:
-                            z_cf, qt, hsp, _ = best_nl
-                            pass_max_z = max(pass_max_z, z_cf)
-                            p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                            if p_adj <= p_cut_pass:
-                                pass_hits.append((z_cf, vtag_nl, nm_a, nm_b, qt, hsp, None))
+                        if use_r11_k5:
+                            for t_idx, (t_u, t_sp, c_spec) in enumerate(scan_pairs):
+                                res_nl = _score_dense_pair(
+                                    vtag_nl, nm_a, nm_b, U_t, V_t, t_u,
+                                    t_spec=t_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                                )
+                                if res_nl is not None:
+                                    z_cf, qt, hsp, _ = res_nl
+                                    pass_max_z = max(pass_max_z, z_cf)
+                                    p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                                    if p_adj <= p_cut_pass:
+                                        pass_hits.append((z_cf, t_idx, vtag_nl, nm_a, nm_b, qt, hsp, None))
+                        else:
+                            best_nl = None
+                            for t_u, t_sp, c_spec in scan_pairs:
+                                res_nl = _score_dense_pair(
+                                    vtag_nl, nm_a, nm_b, U_t, V_t, t_u,
+                                    t_spec=t_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                                )
+                                if res_nl is not None and (best_nl is None or res_nl[0] > best_nl[0]):
+                                    best_nl = res_nl
+                            if best_nl is not None:
+                                z_cf, qt, hsp, _ = best_nl
+                                pass_max_z = max(pass_max_z, z_cf)
+                                p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                                if p_adj <= p_cut_pass:
+                                    pass_hits.append((z_cf, 0, vtag_nl, nm_a, nm_b, qt, hsp, None))
 
         if include_sparse and n_sp_p >= 2:
             for i_a in range(n_sp_p):
@@ -3582,19 +3849,33 @@ def fit_crossfit_xmodal_bilinear_features(
                     if not ((is_sa or is_sb) or (is_ca and is_cb)):
                         continue
                     for vtag_sp in ("sp", "sp_tanh"):
-                        best_sp = None
-                        for t_u, c_spec in scan_pairs:
-                            res_sp = _score_sparse_pair(
-                                nm_a, nm_b, Za_t, Zb_t, t_u, vtag=vtag_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec
-                            )
-                            if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
-                                best_sp = res_sp
-                        if best_sp is not None:
-                            z_cf, qt, hsp = best_sp
-                            pass_max_z = max(pass_max_z, z_cf)
-                            p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                            if p_adj <= p_cut_pass:
-                                pass_hits.append((z_cf, vtag_sp, nm_a, nm_b, qt, hsp, None))
+                        if use_r11_k5:
+                            for t_idx, (t_u, t_sp, c_spec) in enumerate(scan_pairs):
+                                res_sp = _score_sparse_pair(
+                                    nm_a, nm_b, Za_t, Zb_t, t_u,
+                                    t_spec=t_sp, vtag=vtag_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                                )
+                                if res_sp is not None:
+                                    z_cf, qt, hsp = res_sp
+                                    pass_max_z = max(pass_max_z, z_cf)
+                                    p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                                    if p_adj <= p_cut_pass:
+                                        pass_hits.append((z_cf, t_idx, vtag_sp, nm_a, nm_b, qt, hsp, None))
+                        else:
+                            best_sp = None
+                            for t_u, t_sp, c_spec in scan_pairs:
+                                res_sp = _score_sparse_pair(
+                                    nm_a, nm_b, Za_t, Zb_t, t_u,
+                                    t_spec=t_sp, vtag=vtag_sp, deflate_by_fold=deflate_by_fold, conj_spec=c_spec,
+                                )
+                                if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
+                                    best_sp = res_sp
+                            if best_sp is not None:
+                                z_cf, qt, hsp = best_sp
+                                pass_max_z = max(pass_max_z, z_cf)
+                                p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                                if p_adj <= p_cut_pass:
+                                    pass_hits.append((z_cf, 0, vtag_sp, nm_a, nm_b, qt, hsp, None))
         return pass_hits, pass_max_z
 
     if use_r11_k5 and conj_raw_specs:
@@ -3628,7 +3909,7 @@ def fit_crossfit_xmodal_bilinear_features(
     if not hits:
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], diag_out
 
-    hits.sort(key=lambda item: (-round(float(item[0]), 7), item[1], item[2], item[3]))
+    hits.sort(key=_sort_hits_key)
     kept_tr: list[np.ndarray] = []
     kept_u: list[np.ndarray] = []
     kept_specs: list[tuple[Any, ...]] = []
@@ -3656,9 +3937,9 @@ def fit_crossfit_xmodal_bilinear_features(
         return True
 
     def _ingest_hits(
-        hit_list: Sequence[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]]
+        hit_list: Sequence[tuple[float, int, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]]
     ) -> None:
-        for _, vtag, _, _, qt, hsp, par in hit_list:
+        for _, _, vtag, _, _, qt, hsp, par in hit_list:
             if _dedup_append_tr(qt, kept_tr, kept_u, int(max_out_features)):
                 kept_specs.append(hsp)
                 diag_out["n_passed"] += 1
@@ -3676,11 +3957,11 @@ def fit_crossfit_xmodal_bilinear_features(
 
     _ingest_hits(hits)
 
-    # Round 11 Track A (ASTRA11-M2-P0-01): Strictly nested per-fold Pass-2 orthogonal deflation
-    # (alpha_2 = 0.10 * alpha_fwer, total FWER <= alpha_fwer). For each Pass-2 split h_idx, the
-    # Pass-1 deflation basis AND its selection decisions are constructed EXCLUSIVELY inside idx_fit
-    # via _allow_pass2=False and projected row-independently onto idx_val, guaranteeing exact 0.0
-    # held-out target feedback into every Pass-2 training step and held-out feature.
+    # Round 11 Track A (ASTRA11-M2-P0-01 + ASTRA11-M2-C2-P0-01): Strictly nested per-fold Pass-2
+    # orthogonal deflation (alpha_2 = 0.10 * alpha_fwer, total FWER <= alpha_fwer). For each
+    # Pass-2 split h_idx, additive residualization, Pass-1 deflation basis, and its selection
+    # decisions are constructed EXCLUSIVELY inside idx_fit_h via _allow_pass2=False and projected
+    # row-independently onto idx_val_h, guaranteeing exact 0.0 held-out target feedback.
     if use_r11_k5 and _allow_pass2 and kept_tr and len(kept_tr) <= 3 and len(kept_tr) < int(max_out_features):
         valid_raw_pools = [
             (str(p_nm), np.asarray(mat, dtype=np.float64))
@@ -3700,11 +3981,27 @@ def fit_crossfit_xmodal_bilinear_features(
                 for nm_p, mat_p in valid_raw_pools
             ]
             tvecs_fit_h = [arr[idx_fit_h] for arr in raw_targets]
+            specs_fit_h: list[dict[str, Any] | None] | None = None
+            if any(sp is not None for sp in raw_target_specs):
+                specs_fit_h = []
+                for sp in raw_target_specs:
+                    if sp is None:
+                        specs_fit_h.append(None)
+                    else:
+                        sp_h = {
+                            "is_binary": sp["is_binary"],
+                            "min_r2": sp["min_r2"],
+                            "eta_clip": sp["eta_clip"],
+                        }
+                        if "mult" in sp:
+                            sp_h["mult"] = sp["mult"][idx_fit_h]
+                        specs_fit_h.append(sp_h)
             jgp_fit_h = (
                 (ga_raw_keep[idx_fit_h], gy_raw_keep[idx_fit_h])
                 if (ga_raw_keep is not None and gy_raw_keep is not None)
                 else None
             )
+            jgp_specs_h = jgp_resid_norm if (jgp_resid_norm[0] is not None or jgp_resid_norm[1] is not None) else None
             z_df_fit, z_df_evs, _, _, _ = fit_crossfit_xmodal_bilinear_features(
                 pools_fit_h,
                 [pools_val_h],
@@ -3721,6 +4018,8 @@ def fit_crossfit_xmodal_bilinear_features(
                 k_cf_override=None,
                 use_r11_k5=True,
                 joint_gate_pair=jgp_fit_h,
+                additive_resid_specs=specs_fit_h,
+                joint_gate_resid_specs=jgp_specs_h,
                 _allow_pass2=False,
             )
             deflate_by_fold[h_idx] = (z_df_fit, z_df_evs[0])
@@ -3730,7 +4029,7 @@ def fit_crossfit_xmodal_bilinear_features(
             )
             diag_out["max_z_cf"] = float(max(diag_out["max_z_cf"], max_z2))
             if hits2:
-                hits2.sort(key=lambda item: (-round(float(item[0]), 7), item[1], item[2], item[3]))
+                hits2.sort(key=_sort_hits_key)
                 _ingest_hits(hits2)
 
     Z_tr_out = np.ascontiguousarray(np.column_stack(kept_tr), dtype=np.float64) if kept_tr else empty_z_tr
