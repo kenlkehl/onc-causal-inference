@@ -3161,15 +3161,23 @@ def fit_crossfit_xmodal_bilinear_features(
         sgn = _r10_canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn * q_cf_tr, -6.0, 6.0)
         if use_r11_k5:
-            # Algebraically exact K-fold average matching R10 4-fold scale:
-            # 0.5*(q_avg + q_avg) == (1/K)*sum_f(q_f / s_f), so std(Q_va) == std(Q_tr) == 1.0
-            # with zero CrossModalBilinearSpec schema change.
+            # Exact O(d_a) x O(d_b)-invariant K-fold average with cross-fold averaging variance
+            # restoration so std(Q_va) == std(Q_tr) == 1.0 despite rho < 1 across internal folds
+            # (zero CrossModalBilinearSpec schema change, strictly tr-only).
             M_avg = np.ascontiguousarray(
                 sum(M_h_list[f] / s_h_list[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
             )
             w_avg = np.ascontiguousarray(
                 sum(w_h_list[f] / s_h_list[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
             )
+            m_avg_n2 = float(np.sum(M_avg * M_avg))
+            m_mean_n2 = float(
+                sum(float(np.sum(M_h_list[f] * M_h_list[f])) / (s_h_list[f] * s_h_list[f]) for f in range(k_cf))
+            ) / float(k_cf)
+            v_avg = (m_avg_n2 / m_mean_n2) if m_mean_n2 > 1e-18 else 1.0
+            inv_att = 1.0 / math.sqrt(max(0.45, min(1.0, v_avg)))
+            M_avg = np.ascontiguousarray(M_avg * inv_att, dtype=np.float64)
+            w_avg = np.ascontiguousarray(w_avg * inv_att, dtype=np.float64)
             h_spec: tuple[Any, ...] = (vtag, nm_a, nm_b, M_avg, w_avg, 1.0, M_avg, w_avg, 1.0, sgn)
         elif k_cf == 2:
             h_spec = (
@@ -3270,7 +3278,15 @@ def fit_crossfit_xmodal_bilinear_features(
                 wh_u[aa_pos[idx]] += sc * float(wh_l[1 + pos])
             for pos, idx in enumerate(ab_l):
                 wh_u[ab_pos[idx]] += sc * float(wh_l[1 + len(aa_l) + pos])
-        return sp_u, wsp_u, aa_u, ab_u, np.ascontiguousarray(wh_u, dtype=np.float64), 1.0
+        sp_avg_n2 = float(np.sum(wsp_u * wsp_u))
+        sp_mean_n2 = float(
+            sum(float(np.sum(it[1] * it[1])) / (float(it[5]) * float(it[5])) for it in items)
+        ) / k_n
+        v_sp = (sp_avg_n2 / sp_mean_n2) if sp_mean_n2 > 1e-18 else 1.0
+        inv_sp = 1.0 / math.sqrt(max(0.45, min(1.0, v_sp)))
+        wsp_u = np.ascontiguousarray(wsp_u * inv_sp, dtype=np.float64)
+        wh_u = np.ascontiguousarray(wh_u * inv_sp, dtype=np.float64)
+        return sp_u, wsp_u, aa_u, ab_u, wh_u, 1.0
 
     def _score_sparse_pair(
         nm_a: str,
@@ -5764,12 +5780,6 @@ def fit_calibrated_riesz_sl_arm(
         z_foc_ev_b: np.ndarray,
         diag_b: Mapping[str, int],
     ) -> tuple[np.ndarray, np.ndarray]:
-        n_bil_b = int(diag_b.get("n_bil", 0))
-        if use_r11_bg_eff and n_bil_b == 0:
-            return (
-                np.zeros((int(x_tr_b.shape[0]), 0), dtype=np.float64),
-                np.zeros((int(x_ev_b.shape[0]), 0), dtype=np.float64),
-            )
         parts_tr_mb: list[np.ndarray] = []
         parts_ev_mb: list[np.ndarray] = []
         if p_slices:
@@ -5803,6 +5813,7 @@ def fit_calibrated_riesz_sl_arm(
                     )[:12]
                     parts_tr_mb.append(np.ascontiguousarray(Zmt[:, ord_m], dtype=np.float64))
                     parts_ev_mb.append(np.ascontiguousarray(Zme[:, ord_m], dtype=np.float64))
+        n_bil_b = int(diag_b.get("n_bil", 0))
         n_focg_b = int(diag_b.get("n_focg", 0))
         if n_bil_b > 0 and z_foc_tr_b.shape[1] >= (n_bil_b + n_focg_b):
             c_end = int(z_foc_tr_b.shape[1]) - n_focg_b
@@ -5888,6 +5899,7 @@ def fit_calibrated_riesz_sl_arm(
         direct_min_ns = 60 if use_r10_xmodal_bilin else 120
         in_cross_s = [np.full(ns, np.nan, dtype=np.float64) for _ in cross_cfgs] if run_cross else []
         cross_active_any = [False for _ in cross_cfgs] if run_cross else []
+        cross_bilin_any = False
         in_mb_s = [np.full(ns, np.nan, dtype=np.float64) for _ in mb_lams] if (run_cross and mb_lams) else []
         mb_active_any = [False for _ in mb_lams] if (run_cross and mb_lams) else []
 
@@ -6036,6 +6048,8 @@ def fit_calibrated_riesz_sl_arm(
                 else:
                     Z_foc_t, Z_foc_v, n_foc, Zbc_t, Zbc_v, n_brd = empty_t, empty_v, 0, empty_t, empty_v, 0
 
+                if int(cross_diag_sub.get("n_bil", 0)) > 0:
+                    cross_bilin_any = True
                 Z_mb_t, Z_mb_v = (
                     _extract_mod_bilin_bal(
                         x_fit, x_eval, Zl_t, Zl_v, t_s[s_itr], sub_pools, Z_foc_t, Z_foc_v, cross_diag_sub
@@ -6189,23 +6203,15 @@ def fit_calibrated_riesz_sl_arm(
             anc_loss_s = _tan_cal_loss_value(anc_s, t_s, eta_loss)
             cross_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_cross_s]
             best_ci_s = min(range(len(cross_cfgs)), key=lambda ci: (round(float(cross_losses_s[ci]), 7), ci))
-            if use_r11_bg_eff:
-                g_c, z_c = _paired_tan_gain_z(in_cross_s[best_ci_s], anc_s, t_s, eta_loss)
-                use_cross = bool(cross_active_any[best_ci_s] and round(float(g_c), 7) > 1e-5 and z_c >= 1.0)
-            else:
-                use_cross = bool(
-                    cross_active_any[best_ci_s] and round(float(cross_losses_s[best_ci_s] - anc_loss_s), 7) < -1e-5
-                )
+            use_cross = bool(
+                cross_active_any[best_ci_s] and round(float(cross_losses_s[best_ci_s] - anc_loss_s), 7) < -1e-5
+            )
             if mb_lams:
                 mb_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_mb_s]
                 best_mi_s = min(range(len(mb_lams)), key=lambda mi: (round(float(mb_losses_s[mi]), 7), mi))
-                if use_r11_bg_eff:
-                    g_m, z_m = _paired_tan_gain_z(in_mb_s[best_mi_s], anc_s, t_s, eta_loss)
-                    use_mb = bool(mb_active_any[best_mi_s] and round(float(g_m), 7) > 1e-5 and z_m >= 1.0)
-                else:
-                    use_mb = bool(
-                        mb_active_any[best_mi_s] and round(float(mb_losses_s[best_mi_s] - anc_loss_s), 7) < -1e-5
-                    )
+                use_mb = bool(
+                    mb_active_any[best_mi_s] and round(float(mb_losses_s[best_mi_s] - anc_loss_s), 7) < -1e-5
+                )
 
         cols_in: list[np.ndarray] = [anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]]
         idx_cross_col = -1
@@ -6235,7 +6241,7 @@ def fit_calibrated_riesz_sl_arm(
         w_xm_tot = (float(w_s[idx_cross_col]) if idx_cross_col >= 0 else 0.0) + (
             float(w_s[idx_mb_col]) if idx_mb_col >= 0 else 0.0
         )
-        if use_r11_k5_eff and w_xm_tot >= 0.15:
+        if use_r11_k5_eff and cross_bilin_any and w_xm_tot >= 0.15:
             ess_r_hi, ess_r_lo, ess_abs_floor = 0.42, 0.28, 15.0
         else:
             ess_r_hi, ess_r_lo, ess_abs_floor = 0.50, 0.35, 0.0

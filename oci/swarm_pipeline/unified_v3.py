@@ -5932,7 +5932,7 @@ def _fit_simplex_weights(
         and float(np.std(y)) >= 1e-12
     ):
         # Round 11 breadth guard: keep e_null ONLY on true RCT / weak-propensity folds where
-        # no non-null candidate beats e_null in paired inner-CV deviance (z >= 1.50).
+        # no non-null candidate beats e_null in Bonferroni-aware paired inner-CV deviance (z >= 2.25).
         # Exact A <-> 1-A symmetric, zero Y/va/q leakage!
         j_n = int(null_col_idx)
         P_c = np.clip(np.asarray(P, dtype=np.float64), 1e-6, 1.0 - 1e-6)
@@ -5952,7 +5952,7 @@ def _fit_simplex_weights(
                     z_j = (mu_d * n_rt) / sd_d
                     if math.isfinite(z_j) and z_j > max_z_dev:
                         max_z_dev = z_j
-        if max_z_dev >= 1.50:
+        if max_z_dev >= 2.25:
             keep_nn = [jj for jj in range(k) if jj != j_n]
             w_nn = _fit_simplex_weights(
                 P[:, keep_nn],
@@ -10707,6 +10707,11 @@ class _ExactTimeRMSTArmModel:
                 if w_opt < 0.05:
                     continue
                 blend_ev = ms_ev + w_opt * diff
+                sq_gain = (y_ev - ms_ev) ** 2 - (y_ev - blend_ev) ** 2
+                sd_g = float(np.std(sq_gain, ddof=1)) if sq_gain.size > 1 else 0.0
+                z_dr_mse = (math.sqrt(float(sq_gain.size)) * float(np.mean(sq_gain)) / sd_g) if sd_g > 1e-12 else 0.0
+                if (not math.isfinite(z_dr_mse)) or z_dr_mse < 1.50:
+                    continue
                 mse_bl = float(np.mean((y_ev - blend_ev) ** 2))
                 if math.isfinite(mse_bl) and round(mse_bl, 9) < round(best_mse_bl, 9):
                     best_mse_bl = mse_bl
@@ -17780,7 +17785,7 @@ def _fit_outer_fold_universe(
             _assert_complete_fold_dict(ref, names, len(hold), stage=f"{label}_e_hold")
             w = _fit_simplex_weights(
                 np.column_stack([cols[nm] for nm in names]), a_src, is_binary=True,
-                dedup_collinear=use_r11_ate_breadth_guard,
+                dedup_collinear=False,
             )
             held_cols = np.column_stack([ref[nm] for nm in names])
             e_held = np.clip(held_cols @ w, eta_src, 1.0 - eta_src)
@@ -18013,7 +18018,7 @@ def _fit_outer_fold_universe(
                     E_mj,
                     A_mj,
                     is_binary=True,
-                    dedup_collinear=use_r11_ate_breadth_guard,
+                    dedup_collinear=False,
                     null_col_idx=(e_names_j.index("e_null") if (use_r11_ate_breadth_guard and "e_null" in e_names_j) else None),
                 )
                 pi_min_mj = min(float(np.mean(A_mj)), 1.0 - float(np.mean(A_mj)))
@@ -18169,7 +18174,7 @@ def _fit_outer_fold_universe(
                         E_mj_mat,
                         A_mj,
                         is_binary=True,
-                        dedup_collinear=use_r11_ate_breadth_guard,
+                        dedup_collinear=False,
                         null_col_idx=(e_names_j.index("e_null") if (use_r11_ate_breadth_guard and "e_null" in e_names_j) else None),
                     )
                     if v34_hardened and not crossfit_aux:
@@ -18221,7 +18226,7 @@ def _fit_outer_fold_universe(
             E_in_mat,
             A_prop_tr,
             is_binary=True,
-            dedup_collinear=use_r11_ate_breadth_guard,
+            dedup_collinear=False,
             null_col_idx=(e_names.index("e_null") if (use_r11_ate_breadth_guard and "e_null" in e_names) else None),
         )
         use_platt, platt_a, platt_b, _ = _fit_inner_platt_gate(
@@ -18473,14 +18478,17 @@ def _fit_outer_fold_universe(
             **phys_kw,
         )
         if use_r10_prop_null_cand or use_r10_bin_logodds_cal:
+            has_prop_xb_k = bool(
+                prop_xb_ref.get("Z_tr") is not None and int(prop_xb_ref["Z_tr"].shape[1]) > 0
+            )
             ess_r1_min = (
                 0.50
-                if (use_r11_xmodal_k5_riesz and float(riesz_w1_k.get("riesz_cal_cross", 0.0)) >= 0.15)
+                if (use_r11_xmodal_k5_riesz and has_prop_xb_k and float(riesz_w1_k.get("riesz_cal_cross", 0.0)) >= 0.15)
                 else 0.60
             )
             ess_r0_min = (
                 0.50
-                if (use_r11_xmodal_k5_riesz and float(riesz_w0_k.get("riesz_cal_cross", 0.0)) >= 0.15)
+                if (use_r11_xmodal_k5_riesz and has_prop_xb_k and float(riesz_w0_k.get("riesz_cal_cross", 0.0)) >= 0.15)
                 else 0.60
             )
             alpha1_va_k, _ = stabilize_riesz_fold_refit_ess(
@@ -19023,21 +19031,21 @@ def _fit_outer_fold_universe(
                     return np.full(k_m, 1.0 / max(k_m, 1), dtype=np.float64), False
                 if force_pool is True:
                     return _solve_simplex_logit_logloss(
-                        M_sub, y_sub, sample_weight=sw_sub, dedup_collinear=use_r11_ate_breadth_guard
+                        M_sub, y_sub, sample_weight=sw_sub, dedup_collinear=False
                     ), True
                 if force_pool is False:
                     return _fit_simplex_weights(
-                        M_sub, y_sub, is_binary=True, sample_weight=sw_sub, dedup_collinear=use_r11_ate_breadth_guard
+                        M_sub, y_sub, is_binary=True, sample_weight=sw_sub, dedup_collinear=False
                     ), False
                 # Compete linear probability pooling vs Ranjan-Gneiting log-odds pooling strictly
                 # on out-of-fold weighted Bernoulli NLL + L2 (exact same K-simplex DOF, exact
                 # A <-> 1-A & Y <-> 1-Y equivariance, picks prob-pool on over-confident bases and
                 # logit-pool on under-confident bases).
                 w_p = _fit_simplex_weights(
-                    M_sub, y_sub, is_binary=True, sample_weight=sw_sub, dedup_collinear=use_r11_ate_breadth_guard
+                    M_sub, y_sub, is_binary=True, sample_weight=sw_sub, dedup_collinear=False
                 )
                 w_l = _solve_simplex_logit_logloss(
-                    M_sub, y_sub, sample_weight=sw_sub, dedup_collinear=use_r11_ate_breadth_guard
+                    M_sub, y_sub, sample_weight=sw_sub, dedup_collinear=False
                 )
                 y_f = np.asarray(y_sub, dtype=np.float64)
                 if sw_sub is None:
@@ -19053,7 +19061,7 @@ def _fit_outer_fold_universe(
                     return w_l, True
                 return w_p, False
             return _fit_simplex_weights(
-                M_sub, y_sub, is_binary=is_bin, sample_weight=sw_sub, dedup_collinear=use_r11_ate_breadth_guard
+                M_sub, y_sub, is_binary=is_bin, sample_weight=sw_sub, dedup_collinear=False
             ), False
 
         def _arm_weights_from_mats(

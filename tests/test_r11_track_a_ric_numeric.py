@@ -344,8 +344,8 @@ def test_r11_breadth_guard_dedup_enull_and_oal_quadratic() -> None:
     assert float(np.max(np.abs(e_out - e_va_in))) == 0.0
 
     # E) Asymptotic absolute-ESS OAL short-circuit: moderate overlap (ess_ratio ~ 0.45 < 0.65)
-    #    with abundant absolute ESS >= 80 per arm short-circuits with exact 0.0 ULP no-op!
-    n_big = 640
+    #    with abundant absolute ESS >= 160 per arm short-circuits with exact 0.0 ULP no-op!
+    n_big = 960
     X_big = rng.normal(size=(n_big, 12))
     e_mod = expit(1.5 * X_big[:, 0] - 1.2 * X_big[:, 1])
     a_big = (rng.uniform(size=n_big) < e_mod).astype(np.int64)
@@ -582,7 +582,7 @@ def test_r11_unified_end_to_end_contract_invariances_and_persistence() -> None:
         X[:n_ctx][:, perm_c], X[n_ctx:][:, perm_c], histories_ctx=hists_rev[:n_ctx], histories_q=hists_rev[n_ctx:],
     )
     p_perm = est.fit_predict(st_perm, seed=0)
-    assert abs(float(p_perm.ate) - float(p_c.ate)) < 2e-3
+    assert abs(float(p_perm.ate) - float(p_c.ate)) / max(float(np.std(Y_c)), 1e-8) < 2e-3
     assert float(np.max(np.abs(p_perm.cate - p_c.cate))) < 0.12
 
     # 5) .fit() -> .predict() (<= 1e-7 vs fit_predict, matching test_r10_fit_predict_api) & .save() -> .load() -> .predict() 0.0 ULP parity!

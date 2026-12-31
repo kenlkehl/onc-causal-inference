@@ -1319,14 +1319,15 @@ def _dropped_propensity_resid_coupling_z(
         return float(z_pool), float(max(z_arms) if z_arms else 0.0)
 
     zp_lin, za_lin = _hc1_z_for_basis(d_eta)
-    if not include_quadratic:
+    if (not include_quadratic) or n_tr < 160:
         return zp_lin, za_lin
     sd_de = float(np.std(d_eta))
     if not math.isfinite(sd_de) or sd_de <= 1e-12:
         return zp_lin, za_lin
     d_q = np.clip((d_eta / sd_de) ** 2 - 1.0, -6.0, 6.0)
     zp_q, za_q = _hc1_z_for_basis(d_q)
-    return float(max(zp_lin, zp_q)), float(max(za_lin, za_q))
+    # Require stronger chi-squared HC1 evidence (~2.50 pool / ~2.78 arm) before quadratic veto
+    return float(max(zp_lin, 0.72 * zp_q)), float(max(za_lin, 0.72 * za_q))
 
 
 def fit_fold_local_oal_propensity_blend(
@@ -1440,8 +1441,8 @@ def fit_fold_local_oal_propensity_blend(
         return e_va_arr, a0_va_out, a1_va_out, diag
     if (
         use_r11_ate_breadth_guard
-        and min(ess_0_abs, ess_1_abs) >= 80.0
-        and min(ess_r0_in, ess_r1_in) >= 0.25
+        and min(ess_0_abs, ess_1_abs) >= 160.0
+        and min(ess_r0_in, ess_r1_in) >= 0.30
     ):
         return e_va_arr, a0_va_out, a1_va_out, diag
 
