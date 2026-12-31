@@ -79,7 +79,9 @@ from oci.swarm_pipeline.arm_calibration import (
     calibrate_deployed_arm_pair,
     calibrate_rmst_midpoint_once,
     fit_binary_outer_oof_shared_calibrator,
+    fit_rmst_outer_oof_shared_calibrator,
     project_logit_moment_arms,
+    r11_binary_logit_eps,
     stabilize_riesz_fold_refit_ess,
 )
 from oci.swarm_pipeline.modality_presence import (
@@ -13088,6 +13090,7 @@ def _reconstruct_deployed_arms_fold(
     arm_cal_weights0: np.ndarray | None = None,
     arm_cal_weights1: np.ndarray | None = None,
     proj_out: dict[str, Any] | None = None,
+    logit_eps: float = 1e-4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Complete fold-local deployed arm rule (strictly fitted on tr, evaluated on va & q)."""
     is_bnd = outcome_type in ("binary", "rmst")
@@ -13167,16 +13170,16 @@ def _reconstruct_deployed_arms_fold(
         return mu0_va, mu1_va, mu0_q, mu1_q
 
     if use_logit_moment_proj and is_bnd:
-        mu0_va, mu1_va, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_va, u1_va, psi0_tr, psi1_tr)
+        mu0_va, mu1_va, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_va, u1_va, psi0_tr, psi1_tr, eps=logit_eps)
         if len(u0_q) > 0:
-            mu0_q, mu1_q, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_q, u1_q, psi0_tr, psi1_tr)
+            mu0_q, mu1_q, _ = project_logit_moment_arms(u0_tr, u1_tr, u0_q, u1_q, psi0_tr, psi1_tr, eps=logit_eps)
         else:
             mu0_q, mu1_q = np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
         if proj_out is not None:
             from .fitted_predict import fit_projection_params
 
             pr = fit_projection_params(
-                u0_tr, u1_tr, psi0_tr, psi1_tr, mode="logit_moment", is_bounded=True, lo=0.0, hi=1.0
+                u0_tr, u1_tr, psi0_tr, psi1_tr, mode="logit_moment", is_bounded=True, lo=0.0, hi=1.0, logit_eps=logit_eps
             )
             pr.pre_bin_recal = pre_cal_spec
             proj_out["params"] = pr
@@ -13523,6 +13526,12 @@ class _OuterFoldResult:
     cate_bag_var_va: np.ndarray | None = None
     bin_inner_arm_logit_var: float = 0.0
     bin_inner_mid_logit_var: float = 0.0
+    bin_overlap_arm_logit_var: float = 0.0
+    bin_overlap_mid_logit_var: float = 0.0
+    rmst_inner_arm_logit_var: float = 0.0
+    rmst_inner_mid_logit_var: float = 0.0
+    rmst_inner_arm_noise_frac: float = 0.0
+    rmst_inner_mid_noise_frac: float = 0.0
     fitted_fold_state: Any = None
     prop_xb_va: np.ndarray | None = None
 
@@ -17294,6 +17303,7 @@ def _fit_outer_fold_universe(
     use_r10_oal_propensity: bool = False,
     use_r11_xmodal_k5_riesz: bool = False,
     use_r11_ate_breadth_guard: bool = False,
+    use_r11_arm_calibration: bool = False,
     raw_manual_va: np.ndarray | None = None,
     n_outer_folds: int = 5,
     capture_fitted_state: bool = False,
@@ -17355,6 +17365,7 @@ def _fit_outer_fold_universe(
         or use_r10_oal_propensity
         or use_r11_xmodal_k5_riesz
         or use_r11_ate_breadth_guard
+        or use_r11_arm_calibration
     )
 
     def _is_small_n_r9(a_vec: np.ndarray) -> bool:
@@ -18498,6 +18509,12 @@ def _fit_outer_fold_universe(
     mu_mj_by_fold: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     bin_inner_arm_logit_var_k = 0.0
     bin_inner_mid_logit_var_k = 0.0
+    bin_overlap_arm_logit_var_k = 0.0
+    bin_overlap_mid_logit_var_k = 0.0
+    rmst_inner_arm_logit_var_k = 0.0
+    rmst_inner_mid_logit_var_k = 0.0
+    rmst_inner_arm_noise_frac_k = 0.0
+    rmst_inner_mid_noise_frac_k = 0.0
     if is_rmst:
         assert t_tr_norm is not None and ev_tr is not None
         mu0_in = np.full(n_tr, np.nan, dtype=np.float64)
@@ -18619,6 +18636,64 @@ def _fit_outer_fold_universe(
                             np.concatenate(mu1_parts),
                             np.concatenate(ye_parts),
                         )
+                        if use_r11_arm_calibration:
+                            idx_j_r = np.where(in_folds == j_f)[0]
+                            if len(idx_j_r) > 0:
+                                sm0_a, sm1_a, oth_a, bf_oth_a = rmst_single[a_f]
+                                sm0_b, sm1_b, oth_b, bf_oth_b = rmst_single[b_f]
+                                pj_a = np.searchsorted(oth_a, idx_j_r)
+                                pj_b = np.searchsorted(oth_b, idx_j_r)
+                                s_j_r = sent_tr_act.slice_rows(idx_j_r) if sent_tr_act is not None else None
+                                p0_ja = np.clip(
+                                    sm0_a.predict_mu_and_pseudo(bf_oth_a.slice_rows(pj_a), sent_ev=s_j_r)[0],
+                                    1e-4,
+                                    1.0 - 1e-4,
+                                )
+                                p0_jb = np.clip(
+                                    sm0_b.predict_mu_and_pseudo(bf_oth_b.slice_rows(pj_b), sent_ev=s_j_r)[0],
+                                    1e-4,
+                                    1.0 - 1e-4,
+                                )
+                                p1_ja = np.clip(
+                                    sm1_a.predict_mu_and_pseudo(bf_oth_a.slice_rows(pj_a), sent_ev=s_j_r)[0],
+                                    1e-4,
+                                    1.0 - 1e-4,
+                                )
+                                p1_jb = np.clip(
+                                    sm1_b.predict_mu_and_pseudo(bf_oth_b.slice_rows(pj_b), sent_ev=s_j_r)[0],
+                                    1e-4,
+                                    1.0 - 1e-4,
+                                )
+                                z0_ja, z0_jb = logit(p0_ja), logit(p0_jb)
+                                z1_ja, z1_jb = logit(p1_ja), logit(p1_jb)
+                                v_arm_jr = 0.5 * (
+                                    float(np.mean((z0_ja - z0_jb) ** 2))
+                                    + float(np.mean((z1_ja - z1_jb) ** 2))
+                                )
+                                bm_ja_r = np.clip(0.5 * (p0_ja + p1_ja), 1e-4, 1.0 - 1e-4)
+                                bm_jb_r = np.clip(0.5 * (p0_jb + p1_jb), 1e-4, 1.0 - 1e-4)
+                                zm_ja, zm_jb = logit(bm_ja_r), logit(bm_jb_r)
+                                v_mid_jr = float(np.mean((zm_ja - zm_jb) ** 2))
+                                dv0_r = float(np.var(z0_ja - z0_jb))
+                                tv0_r = float(np.var(z0_ja) + np.var(z0_jb))
+                                dv1_r = float(np.var(z1_ja - z1_jb))
+                                tv1_r = float(np.var(z1_ja) + np.var(z1_jb))
+                                dvm_r = float(np.var(zm_ja - zm_jb))
+                                tvm_r = float(np.var(zm_ja) + np.var(zm_jb))
+                                nf_arm_jr = 0.5 * (
+                                    (dv0_r / tv0_r if tv0_r > 1e-10 else 0.0)
+                                    + (dv1_r / tv1_r if tv1_r > 1e-10 else 0.0)
+                                )
+                                nf_mid_jr = dvm_r / tvm_r if tvm_r > 1e-10 else 0.0
+                                w_frac_jr = float(len(idx_j_r)) / float(max(n_tr, 1))
+                                if math.isfinite(v_arm_jr):
+                                    rmst_inner_arm_logit_var_k += w_frac_jr * v_arm_jr
+                                if math.isfinite(v_mid_jr):
+                                    rmst_inner_mid_logit_var_k += w_frac_jr * v_mid_jr
+                                if math.isfinite(nf_arm_jr):
+                                    rmst_inner_arm_noise_frac_k += w_frac_jr * float(np.clip(nf_arm_jr, 0.0, 1.0))
+                                if math.isfinite(nf_mid_jr):
+                                    rmst_inner_mid_noise_frac_k += w_frac_jr * float(np.clip(nf_mid_jr, 0.0, 1.0))
                 else:
                     for j_f in uniq_in:
                         idx_mj = np.where(in_folds != j_f)[0]
@@ -19387,6 +19462,8 @@ def _fit_outer_fold_universe(
             outcome_type=outcome_type,
             use_r10_logodds_stack=use_r10_bin_logodds_cal,
             use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
+            use_r11_arm_calibration=use_r11_arm_calibration,
+            ev_tr=ev_tr,
         )
         cal_ref_1 = calibrate_arm_predictions(
             mu1_in_pre,
@@ -19398,6 +19475,8 @@ def _fit_outer_fold_universe(
             outcome_type=outcome_type,
             use_r10_logodds_stack=use_r10_bin_logodds_cal,
             use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
+            use_r11_arm_calibration=use_r11_arm_calibration,
+            ev_tr=ev_tr,
         )
         mu0_va_s, mu0_q_s = cal_ref_0.transformed
         mu1_va_s, mu1_q_s = cal_ref_1.transformed
@@ -19437,6 +19516,7 @@ def _fit_outer_fold_universe(
                 has_va_ext_1 = (not is_rmst) and (mi_f in mu1_va_ext_by_fold)
                 evals_0 = (mu0_in_pre[iva_f], m0_mj, mu0_va_ext_by_fold[mi_f]) if has_va_ext_0 else (mu0_in_pre[iva_f], m0_mj)
                 evals_1 = (mu1_in_pre[iva_f], m1_mj, mu1_va_ext_by_fold[mi_f]) if has_va_ext_1 else (mu1_in_pre[iva_f], m1_mj)
+                ev_mj_c = ev_tr[idx_mj] if ev_tr is not None else None
                 c0_m = calibrate_arm_predictions(
                     m0_mj,
                     y_mj,
@@ -19447,6 +19527,8 @@ def _fit_outer_fold_universe(
                     outcome_type=outcome_type,
                     use_r10_logodds_stack=use_r10_bin_logodds_cal,
                     use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
+                    use_r11_arm_calibration=use_r11_arm_calibration,
+                    ev_tr=ev_mj_c,
                 )
                 c1_m = calibrate_arm_predictions(
                     m1_mj,
@@ -19458,6 +19540,8 @@ def _fit_outer_fold_universe(
                     outcome_type=outcome_type,
                     use_r10_logodds_stack=use_r10_bin_logodds_cal,
                     use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
+                    use_r11_arm_calibration=use_r11_arm_calibration,
+                    ev_tr=ev_mj_c,
                 )
                 mu0_in_cal[iva_f] = c0_m.transformed[0]
                 mu1_in_cal[iva_f] = c1_m.transformed[0]
@@ -19473,6 +19557,32 @@ def _fit_outer_fold_universe(
                     mu1_va_ext_by_fold[mi_f] = c1_m.transformed[2]
             mu0_in = mu0_in_cal
             mu1_in = mu1_in_cal
+        if (
+            is_bin
+            and use_r11_arm_calibration
+            and len(uniq_in) == 3
+            and all(int(u) in mu0_va_ext_by_fold and int(u) in mu1_va_ext_by_fold for u in uniq_in)
+        ):
+            e0_ov = np.vstack([logit(np.clip(mu0_va_ext_by_fold[int(u)], 1e-4, 1.0 - 1e-4)) for u in uniq_in])
+            e1_ov = np.vstack([logit(np.clip(mu1_va_ext_by_fold[int(u)], 1e-4, 1.0 - 1e-4)) for u in uniq_in])
+            bm_ov = np.vstack(
+                [
+                    logit(
+                        np.clip(
+                            0.5 * (mu0_va_ext_by_fold[int(u)] + mu1_va_ext_by_fold[int(u)]),
+                            1e-4,
+                            1.0 - 1e-4,
+                        )
+                    )
+                    for u in uniq_in
+                ]
+            )
+            v_ov_arm = 0.5 * (float(np.mean(np.var(e0_ov, axis=0))) + float(np.mean(np.var(e1_ov, axis=0))))
+            v_ov_mid = float(np.mean(np.var(bm_ov, axis=0)))
+            if math.isfinite(v_ov_arm):
+                bin_overlap_arm_logit_var_k = v_ov_arm
+            if math.isfinite(v_ov_mid):
+                bin_overlap_mid_logit_var_k = v_ov_mid
 
         arm_cal_diag_k = {
             "stage_a_arm0": cal_ref_0.chosen,
@@ -20657,7 +20767,19 @@ def _fit_outer_fold_universe(
         elif outcome_type == "rmst" and use_arm_calibration:
             rm_m_out: dict[str, Any] | None = {} if capture_fitted_state else None
             bc0_in, bc0_va, bc0_q, rmst_mid_diag = calibrate_rmst_midpoint_once(
-                b0_in, b0_va, b0_q, tau_const_tr, A_tr, Y_in_eff, e_in, in_folds, spec_out=rm_m_out,
+                b0_in,
+                b0_va,
+                b0_q,
+                tau_const_tr,
+                A_tr,
+                Y_in_eff,
+                e_in,
+                in_folds,
+                use_r11_arm_calibration=use_r11_arm_calibration,
+                w0_in=w0_cal_ref_k,
+                w1_in=w1_cal_ref_k,
+                ev_tr=ev_tr,
+                spec_out=rm_m_out,
             )
             if rm_m_out is not None:
                 mid_post_cal_spec_k = _export_calibrator_from_spec(rm_m_out)
@@ -20674,6 +20796,9 @@ def _fit_outer_fold_universe(
                 e_in,
                 in_folds,
                 use_r10_low_ess_cont_ridge=use_r10_bin_logodds_cal,
+                use_r11_arm_calibration=use_r11_arm_calibration,
+                w0_in=w0_cal_ref_k,
+                w1_in=w1_cal_ref_k,
                 spec_out=cm_m_out,
             )
             if cm_m_out is not None:
@@ -20717,6 +20842,11 @@ def _fit_outer_fold_universe(
                     arm_cal_weights0=w0_cal_ref_k,
                     arm_cal_weights1=w1_cal_ref_k,
                     proj_out=pr_a_out,
+                    logit_eps=(
+                        r11_binary_logit_eps(psi0_in, psi1_in)
+                        if (use_r11_arm_calibration and outcome_type == "binary")
+                        else 1e-4
+                    ),
                 )
                 if pr_a_out is not None and "params" in pr_a_out and res_mid_c is not None:
                     pr_a_out["params"].residual_mid_center = res_mid_c
@@ -21019,6 +21149,12 @@ def _fit_outer_fold_universe(
         cate_bag_var_va=cate_bag_var_va_k,
         bin_inner_arm_logit_var=float(bin_inner_arm_logit_var_k),
         bin_inner_mid_logit_var=float(bin_inner_mid_logit_var_k),
+        bin_overlap_arm_logit_var=float(bin_overlap_arm_logit_var_k),
+        bin_overlap_mid_logit_var=float(bin_overlap_mid_logit_var_k),
+        rmst_inner_arm_logit_var=float(rmst_inner_arm_logit_var_k),
+        rmst_inner_mid_logit_var=float(rmst_inner_mid_logit_var_k),
+        rmst_inner_arm_noise_frac=float(rmst_inner_arm_noise_frac_k),
+        rmst_inner_mid_noise_frac=float(rmst_inner_mid_noise_frac_k),
         fitted_fold_state=fitted_fold_state_k,
         prop_xb_va=prop_xb_ref.get("Z_va"),
     )
@@ -21993,6 +22129,7 @@ class _OutsideInCausalPipelineBase:
                 "use_r11_hier_numkm",
                 "use_r11_followup_wall_sharp",
                 "use_r11_positivity_wall_sharp",
+                "use_r11_arm_calibration",
             ):
                 if bool(getattr(self, r11_k, False)):
                     cfg[r11_k] = True
@@ -22462,7 +22599,12 @@ class _OutsideInCausalPipelineBase:
         allow_external_embedders: bool = False,
         as_directory: bool | None = None,
     ) -> Path:
-        """Persist fitted pipeline atomically with zero pickle and SHA-256 verification."""
+        """Persist fitted pipeline with zero pickle and SHA-256 verification.
+
+        Single-file ``.zip`` (default, ``as_directory=False``) uses single-syscall ``os.replace``
+        and is recommended for concurrent production interchange; directory mode uses staged
+        sibling publication with transactional overwrite rollback.
+        """
         if self._fitted_state is None:
             raise RuntimeError("Pipeline must be fitted with .fit() before calling .save()")
         from .persistence import save_fitted_state
@@ -22486,8 +22628,15 @@ class _OutsideInCausalPipelineBase:
         allow_external_embedders: bool = False,
         neural_device: str | None = None,
         expected_digest: str | None = None,
+        require_expected_digest: bool = False,
+        expected_release_manifest: Mapping[str, Any] | str | Path | None = None,
     ) -> _OutsideInCausalPipelineBase:
-        """Load and SHA-256-verify a persisted pipeline via strict class/config allowlists."""
+        """Load and SHA-256-verify a persisted pipeline via strict class/config allowlists.
+
+        For trusted model interchange, prefer ``cls.load_trusted(...)`` or pass
+        ``expected_digest=...`` / ``expected_release_manifest=...`` with
+        ``require_expected_digest=True``.
+        """
         from .persistence import load_fitted_state, verify_and_resolve_encoder_dir
 
         allowlisted_classes: dict[str, type[_OutsideInCausalPipelineBase]] = {
@@ -22499,10 +22648,11 @@ class _OutsideInCausalPipelineBase:
             "UnifiedCausalPipelineV34": UnifiedCausalPipelineV34,
             "UnifiedCausalPipelineV35": UnifiedCausalPipelineV35,
         }
-        state = (
-            load_fitted_state(path, expected_digest=expected_digest)
-            if expected_digest is not None
-            else load_fitted_state(path)
+        state = load_fitted_state(
+            path,
+            expected_digest=expected_digest,
+            require_expected_digest=bool(require_expected_digest),
+            expected_release_manifest=expected_release_manifest,
         )
         target_cls = allowlisted_classes.get(state.estimator_class)
         if target_cls is None:
@@ -22584,6 +22734,7 @@ class _OutsideInCausalPipelineBase:
                 "use_r11_hier_numkm",
                 "use_r11_followup_wall_sharp",
                 "use_r11_positivity_wall_sharp",
+                "use_r11_arm_calibration",
             }
         )
         allowlisted_cfg_keys: dict[str, frozenset[str]] = {
@@ -22715,6 +22866,34 @@ class _OutsideInCausalPipelineBase:
         inst._fitted_note_embedder = resolved_note_emb
         inst._fitted_numeric_embedder = resolved_num_emb
         return inst
+
+    @classmethod
+    def load_trusted(
+        cls,
+        path: str | Path,
+        *,
+        expected_digest: str | None = None,
+        expected_release_manifest: Mapping[str, Any] | str | Path | None = None,
+        note_embedder: Any | None = None,
+        numeric_embedder: Any | None = None,
+        model_path_overrides: Mapping[str, str | Path] | None = None,
+        verify_checksums: bool = True,
+        allow_external_embedders: bool = False,
+        neural_device: str | None = None,
+    ) -> _OutsideInCausalPipelineBase:
+        """Fail-closed trusted-interchange loader requiring an external digest or release manifest."""
+        return cls.load(
+            path,
+            note_embedder=note_embedder,
+            numeric_embedder=numeric_embedder,
+            model_path_overrides=model_path_overrides,
+            verify_checksums=verify_checksums,
+            allow_external_embedders=allow_external_embedders,
+            neural_device=neural_device,
+            expected_digest=expected_digest,
+            require_expected_digest=True,
+            expected_release_manifest=expected_release_manifest,
+        )
 
     def _fit_valid_study(
         self,
@@ -23778,6 +23957,7 @@ class _OutsideInCausalPipelineBase:
                     "use_r10_oal_propensity": bool(getattr(self, "use_r10_iv_gate_i3", False)),
                     "use_r11_xmodal_k5_riesz": bool(getattr(self, "use_r11_xmodal_k5_riesz", False)),
                     "use_r11_ate_breadth_guard": bool(getattr(self, "use_r11_ate_breadth_guard", False)),
+                    "use_r11_arm_calibration": bool(getattr(self, "use_r11_arm_calibration", False)),
                     "raw_manual_va": (
                         np.asarray(study.X_manual_ctx[va], dtype=np.float64)
                         if (wide_inner is not None and study.X_manual_ctx is not None)
@@ -25860,6 +26040,9 @@ class _OutsideInCausalPipelineBase:
             rmst_H if is_rmst else (1.0 if ot == "binary" else max(float(np.std(y_raw)), 1e-12))
         )
 
+        use_r11_arm_cal = bool(getattr(self, "use_r11_arm_calibration", False))
+        s4_bin_logit_eps = r11_binary_logit_eps(psi0, psi1) if (use_r11_arm_cal and ot == "binary") else 1e-4
+
         def _project_pair(u0_c: np.ndarray, u1_c: np.ndarray, u0_e: np.ndarray, u1_e: np.ndarray, a_sel: float):
             if self._v35_enhanced and a_sel <= 0.0:
                 return project_constant_contrast_box_and_moments(
@@ -25869,7 +26052,8 @@ class _OutsideInCausalPipelineBase:
                 is_rmst or (ot == "binary" and bool(getattr(self, "use_r10_bin_logodds_cal", False)))
             ):
                 return project_logit_moment_arms(
-                    u0_c, u1_c, u0_e, u1_e, psi0, psi1
+                    u0_c, u1_c, u0_e, u1_e, psi0, psi1,
+                    eps=(s4_bin_logit_eps if ot == "binary" else 1e-4),
                 )
             if self._v34_hardened:
                 if ot == "binary" and bool(getattr(self, "use_arm_calibration", False)):
@@ -25890,9 +26074,13 @@ class _OutsideInCausalPipelineBase:
             )
 
         use_s4_bin_cal = bool(ot == "binary" and getattr(self, "use_r10_bin_logodds_cal", False))
+        use_s4_rmst_cal = bool(is_rmst and use_r11_arm_cal)
+        # Keep RMST fold pooling linear (zero Jensen mean bias between 1-fold OOF u_ref and
+        # K-fold pooled u_eval on skewed RMST horizons!); keep binary fold pooling in logit space.
+        use_s4_lo_pool = bool(use_s4_bin_cal)
 
         def _pool_q_folds(arr_kf: np.ndarray) -> np.ndarray:
-            if use_s4_bin_cal:
+            if use_s4_lo_pool:
                 return expit(np.mean(logit(np.clip(arr_kf, 1e-4, 1.0 - 1e-4)), axis=0))
             return np.mean(arr_kf, axis=0)
 
@@ -25908,10 +26096,13 @@ class _OutsideInCausalPipelineBase:
         # scaling, and damped non-double-counting Stage-4 coordination.
         gamma_bag_deploy = 1.0
         s4_bin_preview: tuple[dict[str, Any] | None, dict[str, Any]] | None = None
+        s4_rmst_preview: tuple[dict[str, Any] | None, dict[str, Any]] | None = None
         w0_s4_ctx: np.ndarray | None = None
         w1_s4_ctx: np.ndarray | None = None
         in_var_s4_mean = 0.0
-        if use_s4_bin_cal:
+        ov_var_s4_mean: float | None = None
+        rmst_nf_s4_mean: float | None = None
+        if use_s4_bin_cal or use_s4_rmst_cal:
             w0_s4_ctx = (
                 np.asarray(alpha0_oof, dtype=np.float64)
                 if has_riesz_oof
@@ -25922,11 +26113,31 @@ class _OutsideInCausalPipelineBase:
                 if has_riesz_oof
                 else (1.0 / np.clip(e_oof, eta_clip_eff, 1.0))
             )
-            in_var_list = [
-                (fk.bin_inner_mid_logit_var if alpha_star <= 0.0 else fk.bin_inner_arm_logit_var)
-                for fk in fold_results
-            ]
-            in_var_s4_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
+            if use_s4_bin_cal:
+                in_var_list = [
+                    (fk.bin_inner_mid_logit_var if alpha_star <= 0.0 else fk.bin_inner_arm_logit_var)
+                    for fk in fold_results
+                ]
+                in_var_s4_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
+                if use_r11_arm_cal:
+                    ov_var_list = [
+                        (fk.bin_overlap_mid_logit_var if alpha_star <= 0.0 else fk.bin_overlap_arm_logit_var)
+                        for fk in fold_results
+                    ]
+                    ov_v = float(np.mean(ov_var_list)) if ov_var_list else 0.0
+                    ov_var_s4_mean = ov_v if ov_v > 0.0 else None
+            else:
+                in_var_list = [
+                    (fk.rmst_inner_mid_logit_var if alpha_star <= 0.0 else fk.rmst_inner_arm_logit_var)
+                    for fk in fold_results
+                ]
+                in_var_s4_mean = float(np.mean(in_var_list)) if in_var_list else 0.0
+                nf_list = [
+                    (fk.rmst_inner_mid_noise_frac if alpha_star <= 0.0 else fk.rmst_inner_arm_noise_frac)
+                    for fk in fold_results
+                ]
+                nf_v = float(np.mean(nf_list)) if nf_list else 0.0
+                rmst_nf_s4_mean = nf_v if nf_v > 0.0 else None
 
         can_post_gate_eb = bool(
             bool(getattr(self, "use_r10_cate_family_eb", False))
@@ -25979,10 +26190,32 @@ class _OutsideInCausalPipelineBase:
                     alpha_star=float(alpha_star),
                     n_outer_folds=K,
                     inner_logit_diff_var=in_var_s4_mean,
+                    use_r11_arm_calibration=use_r11_arm_cal,
+                    overlap_logit_var=ov_var_s4_mean,
+                    logit_eps=s4_bin_logit_eps,
                 )
                 beta_pre = float(s4_bin_preview[1].get("beta_deploy", 1.0)) if s4_bin_preview[1] else 1.0
                 if math.isfinite(beta_pre) and beta_pre > 1.0:
                     gamma_bag_deploy = max(1.0, gamma_bag_deploy / (1.0 + 0.65 * (beta_pre - 1.0)))
+            elif is_rmst and use_s4_rmst_cal and gamma_bag_deploy > 1.0 + 1e-9:
+                # Same non-double-counting coordination for Round 11 RMST Stage-4 dispersion calibration!
+                s4_rmst_preview = fit_rmst_outer_oof_shared_calibrator(
+                    u0_ctx_sel,
+                    u1_ctx_sel,
+                    A,
+                    Y_eval_oof,
+                    w0_s4_ctx,
+                    w1_s4_ctx,
+                    folds,
+                    ev_ctx=ev_ctx,
+                    alpha_star=float(alpha_star),
+                    n_outer_folds=K,
+                    inner_logit_diff_var=in_var_s4_mean,
+                    inner_logit_noise_frac=rmst_nf_s4_mean,
+                )
+                beta_pre_r = float(s4_rmst_preview[1].get("beta_deploy", 1.0)) if s4_rmst_preview[1] else 1.0
+                if math.isfinite(beta_pre_r) and beta_pre_r > 1.0:
+                    gamma_bag_deploy = max(1.0, gamma_bag_deploy / (1.0 + 0.65 * (beta_pre_r - 1.0)))
             if gamma_bag_deploy > 1.0 + 1e-9:
                 u0_0_q = _pool_q_folds(deployed_qf[0.0][0])
                 u1_0_q = _pool_q_folds(deployed_qf[0.0][1])
@@ -25991,6 +26224,7 @@ class _OutsideInCausalPipelineBase:
                 u0_q_sel = u0_0_q + gamma_bag_deploy * (u0_q_sel - u0_0_q)
                 u1_q_sel = u1_0_q + gamma_bag_deploy * (u1_q_sel - u1_0_q)
                 s4_bin_preview = None  # Refit Stage-4 calibrator on exact post-gamma_bag arrays
+                s4_rmst_preview = None
 
         mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
             u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
@@ -26003,6 +26237,7 @@ class _OutsideInCausalPipelineBase:
             alpha_star = 0.0
             gamma_bag_deploy = 1.0
             s4_bin_preview = None
+            s4_rmst_preview = None
             collapsed_flat_cate = True
             if isinstance(select_diag, dict):
                 select_diag["selected_alpha_pre_collapse"] = alpha_pre_col
@@ -26016,12 +26251,14 @@ class _OutsideInCausalPipelineBase:
                 u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, 0.0
             )
 
-        # Round 10 C2a: Stage-4 post-gate binary shared-slope OOF + Krogh-Vedelsby bagging
-        # calibrator (inverts 0.5*(mu0+mu1) / b0+/-0.5*tau reconstruction & K-fold averaging
-        # under-dispersion cleanly while preserving exact swap, label-swap, query-batch, and
-        # .fit()/.predict()/.save()/.load() parity via stage4_projection.pre_bin_recal!).
+        # Round 10 C2a / Round 11 Track C: Stage-4 post-gate binary & RMST shared-slope OOF +
+        # Krogh-Vedelsby bagging calibrator (inverts 0.5*(mu0+mu1) / b0+/-0.5*tau reconstruction &
+        # K-fold averaging under-dispersion cleanly while preserving exact swap, label-swap,
+        # horizon-scale, query-batch, and .fit()/.predict()/.save()/.load() parity via pre_bin_recal!).
         stage4_bin_cal_spec_obj: Any = None
+        stage4_bin_cal_spec_arm1_obj: Any = None
         stage4_bin_cal_diag: dict[str, Any] | None = None
+        stage4_rmst_cal_diag: dict[str, Any] | None = None
         if use_s4_bin_cal:
             if s4_bin_preview is not None:
                 s4_spec_d, stage4_bin_cal_diag = s4_bin_preview
@@ -26029,6 +26266,10 @@ class _OutsideInCausalPipelineBase:
                 if collapsed_flat_cate:
                     in_var_list_c = [fk.bin_inner_mid_logit_var for fk in fold_results]
                     in_var_s4_mean = float(np.mean(in_var_list_c)) if in_var_list_c else 0.0
+                    if use_r11_arm_cal:
+                        ov_var_list_c = [fk.bin_overlap_mid_logit_var for fk in fold_results]
+                        ov_vc = float(np.mean(ov_var_list_c)) if ov_var_list_c else 0.0
+                        ov_var_s4_mean = ov_vc if ov_vc > 0.0 else None
                 s4_spec_d, stage4_bin_cal_diag = fit_binary_outer_oof_shared_calibrator(
                     u0_ctx_sel,
                     u1_ctx_sel,
@@ -26040,9 +26281,64 @@ class _OutsideInCausalPipelineBase:
                     alpha_star=float(alpha_star),
                     n_outer_folds=K,
                     inner_logit_diff_var=in_var_s4_mean,
+                    use_r11_arm_calibration=use_r11_arm_cal,
+                    overlap_logit_var=ov_var_s4_mean,
+                    logit_eps=s4_bin_logit_eps,
                 )
             if s4_spec_d is not None:
-                stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_spec_d)
+                if s4_spec_d.get("kind") == "arm_pair_logit_platt" and alpha_star > 0.0:
+                    stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_spec_d["arm0_spec"])
+                    stage4_bin_cal_spec_arm1_obj = _export_calibrator_from_spec(s4_spec_d["arm1_spec"])
+                    u0_ctx_sel = stage4_bin_cal_spec_obj.apply(u0_ctx_sel)
+                    u1_ctx_sel = stage4_bin_cal_spec_arm1_obj.apply(u1_ctx_sel)
+                    if n_q > 0:
+                        u0_q_sel = stage4_bin_cal_spec_obj.apply(u0_q_sel)
+                        u1_q_sel = stage4_bin_cal_spec_arm1_obj.apply(u1_q_sel)
+                else:
+                    stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_spec_d)
+                    if alpha_star <= 0.0:
+                        b_ctx_cal = stage4_bin_cal_spec_obj.apply(0.5 * (u0_ctx_sel + u1_ctx_sel))
+                        u0_ctx_sel = b_ctx_cal
+                        u1_ctx_sel = b_ctx_cal
+                        if n_q > 0:
+                            b_q_cal = stage4_bin_cal_spec_obj.apply(0.5 * (u0_q_sel + u1_q_sel))
+                            u0_q_sel = b_q_cal
+                            u1_q_sel = b_q_cal
+                    else:
+                        u0_ctx_sel = stage4_bin_cal_spec_obj.apply(u0_ctx_sel)
+                        u1_ctx_sel = stage4_bin_cal_spec_obj.apply(u1_ctx_sel)
+                        if n_q > 0:
+                            u0_q_sel = stage4_bin_cal_spec_obj.apply(u0_q_sel)
+                            u1_q_sel = stage4_bin_cal_spec_obj.apply(u1_q_sel)
+                mu0_ctx_proj, mu1_ctx_proj, tau_ctx_proj = _project_pair(
+                    u0_ctx_sel, u1_ctx_sel, u0_ctx_sel, u1_ctx_sel, alpha_star
+                )
+        elif use_s4_rmst_cal:
+            if s4_rmst_preview is not None:
+                s4_r_spec_d, stage4_rmst_cal_diag = s4_rmst_preview
+            else:
+                if collapsed_flat_cate:
+                    in_var_list_rc = [fk.rmst_inner_mid_logit_var for fk in fold_results]
+                    in_var_s4_mean = float(np.mean(in_var_list_rc)) if in_var_list_rc else 0.0
+                    nf_list_rc = [fk.rmst_inner_mid_noise_frac for fk in fold_results]
+                    nf_vc = float(np.mean(nf_list_rc)) if nf_list_rc else 0.0
+                    rmst_nf_s4_mean = nf_vc if nf_vc > 0.0 else None
+                s4_r_spec_d, stage4_rmst_cal_diag = fit_rmst_outer_oof_shared_calibrator(
+                    u0_ctx_sel,
+                    u1_ctx_sel,
+                    A,
+                    Y_eval_oof,
+                    w0_s4_ctx,
+                    w1_s4_ctx,
+                    folds,
+                    ev_ctx=ev_ctx,
+                    alpha_star=float(alpha_star),
+                    n_outer_folds=K,
+                    inner_logit_diff_var=in_var_s4_mean,
+                    inner_logit_noise_frac=rmst_nf_s4_mean,
+                )
+            if s4_r_spec_d is not None:
+                stage4_bin_cal_spec_obj = _export_calibrator_from_spec(s4_r_spec_d)
                 if alpha_star <= 0.0:
                     b_ctx_cal = stage4_bin_cal_spec_obj.apply(0.5 * (u0_ctx_sel + u1_ctx_sel))
                     u0_ctx_sel = b_ctx_cal
@@ -26333,6 +26629,11 @@ class _OutsideInCausalPipelineBase:
                     if stage4_bin_cal_diag is not None
                     else {}
                 ),
+                **(
+                    {"stage4_rmst_oof_cal": stage4_rmst_cal_diag}
+                    if stage4_rmst_cal_diag is not None
+                    else {}
+                ),
             }
         if capture_shift_diag is not None:
             v31_extra["capture_state_shift"] = capture_shift_diag
@@ -26505,9 +26806,12 @@ class _OutsideInCausalPipelineBase:
                 lo=p4_lo,
                 hi=p4_hi,
                 relative_continuous=self._v35_enhanced,
+                logit_eps=(s4_bin_logit_eps if ot == "binary" else 1e-4),
             )
             if stage4_bin_cal_spec_obj is not None:
                 stage4_proj.pre_bin_recal = stage4_bin_cal_spec_obj
+                if stage4_bin_cal_spec_arm1_obj is not None:
+                    stage4_proj.pre_bin_recal_arm1 = stage4_bin_cal_spec_arm1_obj
             pruned_folds_rel = self._finalize_fitted_folds(
                 fold_results,
                 fold_feat_states,
@@ -27127,6 +27431,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_r11_hier_numkm: bool = False,
         use_r11_followup_wall_sharp: bool = False,
         use_r11_positivity_wall_sharp: bool = False,
+        use_r11_arm_calibration: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -27162,6 +27467,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_r11_hier_numkm = bool(use_r11_hier_numkm)
         self.use_r11_followup_wall_sharp = bool(use_r11_followup_wall_sharp)
         self.use_r11_positivity_wall_sharp = bool(use_r11_positivity_wall_sharp)
+        self.use_r11_arm_calibration = bool(use_r11_arm_calibration)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -27310,6 +27616,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_hier_numkm": False,
             "use_r11_followup_wall_sharp": False,
             "use_r11_positivity_wall_sharp": False,
+            "use_r11_arm_calibration": False,
         }
         defaults.update(overrides)
         return cls(**defaults)
@@ -27348,6 +27655,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_hier_numkm": False,
             "use_r11_followup_wall_sharp": False,
             "use_r11_positivity_wall_sharp": False,
+            "use_r11_arm_calibration": False,
         }
         defaults.update(overrides)
         if defaults.get("exclude_cadence") and "encounter_mode" not in overrides:
@@ -27373,6 +27681,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_hier_numkm": False,
             "use_r11_followup_wall_sharp": False,
             "use_r11_positivity_wall_sharp": False,
+            "use_r11_arm_calibration": False,
         }
         defaults.update(overrides)
         return cls.round9_unified(**defaults)
@@ -27386,6 +27695,7 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_hier_numkm": True,
             "use_r11_followup_wall_sharp": True,
             "use_r11_positivity_wall_sharp": True,
+            "use_r11_arm_calibration": True,
         }
         defaults.update(overrides)
         return cls.round10_unified(**defaults)

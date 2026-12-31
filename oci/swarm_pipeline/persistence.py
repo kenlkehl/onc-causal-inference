@@ -1,9 +1,13 @@
 """Zero-pickle atomic persistence (.save / .load) for fitted OCI causal pipelines.
 
 Archive format (``format_version == "oci_causal_v1"``):
-- Default: single atomic ``.zip`` archive (written to temp sibling + ``os.replace``).
+- Default (recommended for concurrent production interchange): single atomic ``.zip`` archive
+  written to a temporary sibling file with ``fsync`` + single-syscall ``os.replace``.
 - Directory mode: supported when target path is an existing directory, ends with ``/``,
-  or ``as_directory=True``.
+  or ``as_directory=True``. Directory saves stage all three members inside a fresh sibling
+  directory (with ``fsync``) and publish via atomic ``os.rename`` (fresh target) or
+  transactional backup-swap with rollback on failure (overwrite). For concurrent readers,
+  single-file ``.zip`` remains the strongly recommended interchange container.
 - Strictly whitelisted members: ``{"manifest.json", "arrays.npz", "lgb_models.json"}``.
 - Strict RFC-8259 JSON (``allow_nan=False``) with SHA-256 verification of BOTH
   ``arrays.npz`` and ``lgb_models.json`` BEFORE calling ``np.load(..., allow_pickle=False)``
@@ -24,13 +28,20 @@ Three-layer verification model (explicitly separated):
 2. **Inferential consistency**: fail-closed checks on coupled cohort summaries derivable
    from persisted training summaries (sample sizes ``n0_ctx``/``n1_ctx``, ``nu_eff``/``nu_ipw``/
    ``ess_ate`` sample-size bounds, exact SE-component & Newcombe–Wilson boundary-floor laws,
-   ``t_crit``/CI coupling, projection dual invariants, and withheld/abstention consistency).
-   Because training rows ``(Y_ctx, A_ctx)`` are intentionally stripped for privacy, structural
-   + inferential validation cannot re-derive training outcomes from scratch.
-3. **Externally anchored model authenticity**: ``compute_saved_state_digest()`` produces a
-   format-independent 64-hex SHA-256 digest over canonical state + arrays + LGB payloads;
-   for trusted interchange, callers MUST retain this digest externally and pass
-   ``expected_digest=...`` to ``load_fitted_state()`` / ``.load()``.
+   ``t_crit``/CI coupling, exact projection dual/boundary invariants across all 4 modes, and
+   withheld/abstention consistency). Because training rows ``(Y_ctx, A_ctx)`` are
+   intentionally stripped for privacy, structural + inferential validation cannot re-derive
+   training outcomes from scratch or detect a fully coordinated substitution of all coupled
+   summaries.
+3. **Externally anchored model authenticity (trusted interchange)**:
+   ``compute_saved_state_digest()`` produces a format-independent 64-hex SHA-256 digest over
+   canonical state + arrays + LGB payloads, and ``build_release_manifest()`` /
+   ``verify_release_manifest()`` bind that digest alongside class, method, config SHA-256,
+   outcome/modality, and encoder provenance in a portable RFC-8259 JSON manifest (zero raw
+   training rows). For trusted model interchange, callers SHOULD use
+   ``load_trusted_fitted_state()`` / ``UnifiedCausalPipelineV35.load_trusted()`` (or pass
+   ``expected_digest=...`` / ``expected_release_manifest=...`` with
+   ``require_expected_digest=True``) so every coordinated substitution is caught fail-closed.
 """
 from __future__ import annotations
 
@@ -41,6 +52,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
 from typing import Any, Mapping
@@ -105,6 +117,25 @@ from .fitted_predict import (
 from .modality_presence import ModalityPresenceMap
 
 FORMAT_VERSION = "oci_causal_v1"
+RELEASE_MANIFEST_VERSION = "oci_release_manifest_v1"
+_ALLOWED_RELEASE_MANIFEST_KEYS = frozenset(
+    {
+        "release_manifest_version",
+        "format_version",
+        "archive_digest",
+        "estimator_class",
+        "method_name",
+        "estimator_config_sha256",
+        "outcome_type",
+        "rmst_horizon",
+        "modality",
+        "abstained",
+        "cate_abstained",
+        "note_encoder_prov",
+        "numeric_encoder_prov",
+        "metadata",
+    }
+)
 _ALLOWED_ARCHIVE_MEMBERS = frozenset({"manifest.json", "arrays.npz", "lgb_models.json"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _NPZ_MEMBER_RE = re.compile(r"^a\d{6}\.npy$")
@@ -160,10 +191,11 @@ _ALLOWED_CALIBRATOR_KINDS = frozenset(
         "smooth_logit_affine",
         "logit_platt",
         "beta_cal",
+        "monotone_spline",
         "logodds_stack",
     }
 )
-_ALLOWED_LOGODDS_SUBKINDS = frozenset({"identity", "temperature", "platt", "beta_cal"})
+_ALLOWED_LOGODDS_SUBKINDS = frozenset({"identity", "temperature", "platt", "beta_cal", "monotone_spline"})
 _ALLOWED_STACK_KEYS = frozenset(
     {
         "names",
@@ -675,6 +707,25 @@ def _dec_calibrator(
             or (not np.all(np.isfinite(y_thr)))
         ):
             raise ValueError(f"{ctx} isotonic threshold arrays must be finite 1D arrays of equal length >= 1")
+    if kind == "monotone_spline":
+        if scale <= 0.0:
+            raise ValueError(f"{ctx} kind='monotone_spline' requires scale > 0, got {scale}")
+        if b_v < 0.0:
+            raise ValueError(f"{ctx} kind='monotone_spline' requires b >= 0, got {b_v}")
+        if x_thr is None or y_thr is None:
+            raise ValueError(f"{ctx} kind='monotone_spline' requires non-null x_thresholds and y_thresholds")
+        if (
+            x_thr.ndim != 1
+            or y_thr.ndim != 1
+            or x_thr.size != 4
+            or y_thr.size != 4
+            or (not np.all(np.isfinite(x_thr)))
+            or (not np.all(np.isfinite(y_thr)))
+            or bool(np.any(y_thr < -1e-12))
+        ):
+            raise ValueError(
+                f"{ctx} kind='monotone_spline' requires finite 1D length-4 x_thresholds and non-negative length-4 y_thresholds"
+            )
     lo_terms_raw = _req_list(d, "logodds_terms", ctx)
     lo_terms: list[tuple[float, str, list[float]]] = []
     for idx_t, item in enumerate(lo_terms_raw):
@@ -692,7 +743,10 @@ def _dec_calibrator(
             if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
                 raise ValueError(f"{ctx}.logodds_terms[{idx_t}] non-finite param {pv!r}")
             ps_f.append(float(pv))
-        if sk_t != "identity" and len(ps_f) < 3:
+        if sk_t == "monotone_spline":
+            if len(ps_f) != 12 or ps_f[1] < 0.0 or ps_f[3] <= 0.0 or any(c_v < -1e-12 for c_v in ps_f[8:12]):
+                raise ValueError(f"{ctx}.logodds_terms[{idx_t}] invalid monotone_spline params")
+        elif sk_t != "identity" and len(ps_f) < 3:
             raise ValueError(f"{ctx}.logodds_terms[{idx_t}] sub_kind={sk_t!r} requires 3 params, got {len(ps_f)}")
         lo_terms.append((float(w_t), sk_t, ps_f))
     if kind == "logodds_stack":
@@ -719,7 +773,7 @@ def _dec_calibrator(
 def _enc_projection(pr: ProjectionParams | None, aw: _ArrayStoreWriter) -> dict[str, Any] | None:
     if pr is None:
         return None
-    return {
+    out = {
         "mode": str(pr.mode),
         "is_bounded": bool(pr.is_bounded),
         "lo": float(pr.lo),
@@ -740,6 +794,9 @@ def _enc_projection(pr: ProjectionParams | None, aw: _ArrayStoreWriter) -> dict[
         "pre_bin_recal": _enc_calibrator(pr.pre_bin_recal, aw),
         "residual_mid_center": _opt_float_enc(pr.residual_mid_center),
     }
+    if pr.pre_bin_recal_arm1 is not None:
+        out["pre_bin_recal_arm1"] = _enc_calibrator(pr.pre_bin_recal_arm1, aw)
+    return out
 
 
 def _dec_projection(
@@ -769,6 +826,7 @@ def _dec_projection(
         lam_d=_req_float(d, "lam_d", ctx),
         logit_eps=_req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
         pre_bin_recal=_dec_calibrator(d.get("pre_bin_recal"), arrs, ctx=f"{ctx}.pre_bin_recal"),
+        pre_bin_recal_arm1=_dec_calibrator(d.get("pre_bin_recal_arm1"), arrs, ctx=f"{ctx}.pre_bin_recal_arm1"),
         residual_mid_center=_opt_float(d, "residual_mid_center", ctx),
     )
 
@@ -2871,7 +2929,14 @@ def save_fitted_state(
     allow_external_embedders: bool = False,
     as_directory: bool | None = None,
 ) -> Path:
-    """Persist FittedCohortState atomically with zero pickle and SHA-256 integrity."""
+    """Persist FittedCohortState with zero pickle and SHA-256 integrity.
+
+    Single-file ``.zip`` (default, ``as_directory=False``) uses a single-syscall ``os.replace``
+    and is recommended for concurrent production interchange. Directory mode
+    (``as_directory=True``) stages all members inside a sibling directory with ``fsync`` and
+    publishes via atomic ``os.rename`` (new target) or transactional backup-swap with rollback
+    (existing directory target).
+    """
     if not allow_external_embedders:
         if state.note_encoder_prov.active and state.note_encoder_prov.external_custom:
             raise ValueError(
@@ -2986,25 +3051,61 @@ def save_fitted_state(
     )
 
     if use_dir:
-        target.mkdir(parents=True, exist_ok=True)
-        for fname, payload in (
-            ("arrays.npz", npz_bytes),
-            ("lgb_models.json", lgb_bytes),
-            ("manifest.json", manifest_bytes),
-        ):
-            fd, tmp_nm = tempfile.mkstemp(prefix=f".{fname}.", suffix=".tmp", dir=str(target))
-            try:
-                with os.fdopen(fd, "wb") as fh:
+        target_abs = target.resolve()
+        if target.exists() and (target.is_symlink() or not target.is_dir()):
+            raise ValueError(f"Directory save target exists and is not a directory: {target}")
+        target_abs.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=f".{target_abs.name}.stage.", dir=str(target_abs.parent))
+        )
+        backup_parent: Path | None = None
+        swapped_out = False
+        try:
+            for fname, payload in (
+                ("arrays.npz", npz_bytes),
+                ("lgb_models.json", lgb_bytes),
+                ("manifest.json", manifest_bytes),
+            ):
+                fp = stage_dir / fname
+                with open(fp, "wb") as fh:
                     fh.write(payload)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_nm, target / fname)
-            except Exception:
+            try:
+                dir_fd = os.open(str(stage_dir), os.O_RDONLY)
                 try:
-                    os.unlink(tmp_nm)
-                except OSError:
-                    pass
-                raise
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+
+            if not target_abs.exists():
+                os.rename(stage_dir, target_abs)
+            else:
+                backup_parent = Path(
+                    tempfile.mkdtemp(prefix=f".{target_abs.name}.bak.", dir=str(target_abs.parent))
+                )
+                backup_dir = backup_parent / "prev"
+                os.rename(target_abs, backup_dir)
+                swapped_out = True
+                os.rename(stage_dir, target_abs)
+                swapped_out = False
+                shutil.rmtree(backup_parent, ignore_errors=True)
+                backup_parent = None
+        except Exception:
+            if swapped_out and backup_parent is not None:
+                backup_dir = backup_parent / "prev"
+                if backup_dir.exists() and not target_abs.exists():
+                    try:
+                        os.rename(backup_dir, target_abs)
+                    except OSError:
+                        pass
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            if backup_parent is not None and backup_parent.exists():
+                shutil.rmtree(backup_parent, ignore_errors=True)
+            raise
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -3353,8 +3454,14 @@ def _validate_projection_dict(
     expected_mode: str | None = None,
     expected_lo: float | None = None,
     expected_hi: float | None = None,
+    allow_pre_bin_recal_arm1: bool = False,
 ) -> None:
-    _check_exact_keys(d, _ALLOWED_PROJECTION_KEYS, ctx)
+    allowed_k = (
+        (_ALLOWED_PROJECTION_KEYS | frozenset({"pre_bin_recal_arm1"}))
+        if allow_pre_bin_recal_arm1
+        else _ALLOWED_PROJECTION_KEYS
+    )
+    _check_exact_keys(d, allowed_k, ctx, required=_ALLOWED_PROJECTION_KEYS)
     mode = _req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES)
     if expected_mode is not None and mode != expected_mode:
         raise ValueError(f"{ctx}.mode={mode!r} inconsistent with expected mode {expected_mode!r}")
@@ -3386,6 +3493,12 @@ def _validate_projection_dict(
     pbr = d["pre_bin_recal"]
     if pbr is not None and not isinstance(pbr, dict):
         raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
+    if "pre_bin_recal_arm1" in d:
+        pbr1 = d["pre_bin_recal_arm1"]
+        if pbr1 is not None and not isinstance(pbr1, dict):
+            raise ValueError(f"{ctx}.pre_bin_recal_arm1 must be an object or null")
+        if pbr1 is not None and pbr is None:
+            raise ValueError(f"{ctx}.pre_bin_recal_arm1 requires non-null pre_bin_recal")
 
     # Enforce coupled ProjectionParams dual/moment & unused-field invariants across all 4 modes
     if mode in ("constant_contrast_box", "midpoint_preserving"):
@@ -3433,10 +3546,27 @@ def _validate_projection_dict(
             raise ValueError(
                 f"{ctx} mode='logit_moment' forbids non-default lam_const/tau_c/upper_const/flat/shift_unbounded/lam_d"
             )
-        if c0_ov is not None and abs(c0_ov - min(max(psi0, 0.0), 1.0)) > 1e-9:
-            raise ValueError(f"{ctx}.c0_override ({c0_ov}) inconsistent with psi0 ({psi0})")
-        if c1_ov is not None and abs(c1_ov - min(max(psi1, 0.0), 1.0)) > 1e-9:
-            raise ValueError(f"{ctx}.c1_override ({c1_ov}) inconsistent with psi1 ({psi1})")
+        for arm_lbl, psi_a, lam_a, c_ov in (("0", psi0, lam0, c0_ov), ("1", psi1, lam1, c1_ov)):
+            t_a = min(max(psi_a, 0.0), 1.0)
+            if t_a <= 1e-15:
+                if c_ov != 0.0 or lam_a != 0.0:
+                    raise ValueError(
+                        f"{ctx} logit_moment boundary psi{arm_lbl}={psi_a} requires "
+                        f"c{arm_lbl}_override == 0.0 and lam{arm_lbl} == 0.0, got "
+                        f"c{arm_lbl}_override={c_ov!r}, lam{arm_lbl}={lam_a}"
+                    )
+            elif t_a >= 1.0 - 1e-15:
+                if c_ov != 1.0 or lam_a != 0.0:
+                    raise ValueError(
+                        f"{ctx} logit_moment boundary psi{arm_lbl}={psi_a} requires "
+                        f"c{arm_lbl}_override == 1.0 and lam{arm_lbl} == 0.0, got "
+                        f"c{arm_lbl}_override={c_ov!r}, lam{arm_lbl}={lam_a}"
+                    )
+            elif c_ov is not None:
+                raise ValueError(
+                    f"{ctx}.c{arm_lbl}_override ({c_ov}) is forbidden for interior psi{arm_lbl} ({psi_a}); "
+                    "only boundary overrides {0.0, 1.0} with lam == 0.0 are valid"
+                )
     elif mode == "joint_box":
         if c0_ov is not None or c1_ov is not None or lam_const != 0.0 or tau_c != 0.0 or abs(upper_const - 1.0) > 1e-12 or flat or shift_unbounded != 0.0 or lam_d != 0.0:
             raise ValueError(
@@ -3508,6 +3638,7 @@ _ESTIMATOR_CFG_BOOL_KEYS = frozenset(
         "use_r11_hier_numkm",
         "use_r11_followup_wall_sharp",
         "use_r11_positivity_wall_sharp",
+        "use_r11_arm_calibration",
     }
 )
 _ESTIMATOR_CFG_INT_KEYS = frozenset(
@@ -3625,6 +3756,7 @@ _OPTIONAL_V35_CFG_KEYS: frozenset[str] = frozenset(
         "use_r11_hier_numkm",
         "use_r11_followup_wall_sharp",
         "use_r11_positivity_wall_sharp",
+        "use_r11_arm_calibration",
     }
 )
 _REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
@@ -4042,6 +4174,7 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             exp_p4_mode, exp_p4_lo, exp_p4_hi = "constant_contrast_box", 0.0, 1.0
         else:
             exp_p4_mode, exp_p4_lo, exp_p4_hi = "joint_box", 0.0, 1.0
+        use_r11_arm_cal = bool(est_cfg.get("use_r11_arm_calibration", False)) if exp_v35 else False
         _validate_projection_dict(
             s4_d,
             "manifest.state.stage4_projection",
@@ -4049,9 +4182,21 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             expected_mode=exp_p4_mode,
             expected_lo=exp_p4_lo,
             expected_hi=exp_p4_hi,
+            allow_pre_bin_recal_arm1=bool(
+                outcome_type == "binary"
+                and use_r10_bin_cal
+                and use_r11_arm_cal
+                and selected_alpha > 0.0
+            ),
         )
-        if s4_d["pre_bin_recal"] is not None and not (outcome_type == "binary" and use_r10_bin_cal):
-            raise ValueError("stage4_projection.pre_bin_recal is only valid for binary models with use_r10_bin_logodds_cal=True")
+        if s4_d["pre_bin_recal"] is not None and not (
+            (outcome_type == "binary" and use_r10_bin_cal)
+            or (outcome_type == "rmst" and use_r11_arm_cal)
+        ):
+            raise ValueError(
+                "stage4_projection.pre_bin_recal is only valid for binary models with "
+                "use_r10_bin_logodds_cal=True or RMST models with use_r11_arm_calibration=True"
+            )
     elif s4_d is not None:
         raise ValueError("Abstained saved model must have stage4_projection=None")
 
@@ -4767,6 +4912,185 @@ def _load_fitted_state_with_digest(
     return state, archive_digest
 
 
+def _parse_and_validate_release_manifest(
+    manifest: Mapping[str, Any] | str | Path,
+) -> dict[str, Any]:
+    """Strictly parse and schema-validate an external release manifest (dict or RFC-8259 JSON path)."""
+    ctx = "release_manifest"
+    if isinstance(manifest, (str, Path)):
+        mp = Path(manifest)
+        if not mp.exists() or not mp.is_file():
+            raise FileNotFoundError(f"Release manifest file does not exist: {mp}")
+        parsed = _strict_json_loads(mp.read_bytes(), str(mp))
+    elif isinstance(manifest, Mapping):
+        raw = json.dumps(dict(manifest), sort_keys=True, allow_nan=False).encode("utf-8")
+        parsed = _strict_json_loads(raw, ctx)
+    else:
+        raise TypeError(f"expected_release_manifest must be a mapping or file path, got {type(manifest).__name__}")
+
+    if not isinstance(parsed, dict):
+        raise ValueError("release_manifest root must be a JSON object")
+    _check_exact_keys(parsed, _ALLOWED_RELEASE_MANIFEST_KEYS, ctx)
+    rmv = _req_str(parsed, "release_manifest_version", ctx, non_empty=True)
+    if rmv != RELEASE_MANIFEST_VERSION:
+        raise ValueError(
+            f"Unsupported release_manifest_version={rmv!r} (expected {RELEASE_MANIFEST_VERSION!r})"
+        )
+    fv = _req_str(parsed, "format_version", ctx, non_empty=True)
+    if fv != FORMAT_VERSION:
+        raise ValueError(f"Unsupported release_manifest format_version={fv!r} (expected {FORMAT_VERSION!r})")
+    _req_sha256(parsed, "archive_digest", ctx)
+    est_cls = _req_str(parsed, "estimator_class", ctx, non_empty=True)
+    if est_cls not in _ALLOWED_ESTIMATOR_CLASSES:
+        raise ValueError(f"Disallowed estimator_class in release_manifest: {est_cls!r}")
+    _req_str(parsed, "method_name", ctx, non_empty=True)
+    _req_sha256(parsed, "estimator_config_sha256", ctx)
+    ot = _req_str(parsed, "outcome_type", ctx, allowed=_ALLOWED_OUTCOME_TYPES)
+    rh = _opt_float(parsed, "rmst_horizon", ctx, strictly_pos=True)
+    if ot == "rmst" and rh is None:
+        raise ValueError("release_manifest.rmst_horizon is required for outcome_type='rmst'")
+    if ot != "rmst" and rh is not None:
+        raise ValueError(f"release_manifest.rmst_horizon must be null for outcome_type={ot!r}")
+    _req_str(parsed, "modality", ctx, non_empty=True)
+    _req_bool(parsed, "abstained", ctx)
+    _req_bool(parsed, "cate_abstained", ctx)
+    _validate_encoder_prov_dict(
+        _req_dict(parsed, "note_encoder_prov", ctx), f"{ctx}.note_encoder_prov", expected_role="note"
+    )
+    _validate_encoder_prov_dict(
+        _req_dict(parsed, "numeric_encoder_prov", ctx), f"{ctx}.numeric_encoder_prov", expected_role="numeric"
+    )
+    meta = _req_dict(parsed, "metadata", ctx)
+    if not all(isinstance(k, str) for k in meta.keys()):
+        raise ValueError("release_manifest.metadata keys must be strings")
+    return parsed
+
+
+def _verify_state_against_release_manifest(
+    state: FittedCohortState,
+    archive_digest: str,
+    rel_m: Mapping[str, Any],
+) -> None:
+    """Fail-closed cross-check of a loaded FittedCohortState against a validated release manifest."""
+    if archive_digest != rel_m["archive_digest"]:
+        raise ValueError(
+            f"Release manifest archive_digest mismatch: expected {rel_m['archive_digest']!r}, got {archive_digest!r}"
+        )
+    if state.estimator_class != rel_m["estimator_class"]:
+        raise ValueError(
+            f"Release manifest estimator_class mismatch: expected {rel_m['estimator_class']!r}, got {state.estimator_class!r}"
+        )
+    if state.method_name != rel_m["method_name"]:
+        raise ValueError(
+            f"Release manifest method_name mismatch: expected {rel_m['method_name']!r}, got {state.method_name!r}"
+        )
+    got_cfg_sha = _canonical_json_sha256(state.estimator_config)
+    if got_cfg_sha != rel_m["estimator_config_sha256"]:
+        raise ValueError(
+            f"Release manifest estimator_config_sha256 mismatch: expected {rel_m['estimator_config_sha256']!r}, got {got_cfg_sha!r}"
+        )
+    if state.outcome_type != rel_m["outcome_type"]:
+        raise ValueError(
+            f"Release manifest outcome_type mismatch: expected {rel_m['outcome_type']!r}, got {state.outcome_type!r}"
+        )
+    exp_rh = rel_m["rmst_horizon"]
+    if (exp_rh is None) != (state.rmst_horizon is None):
+        raise ValueError(
+            f"Release manifest rmst_horizon mismatch: expected {exp_rh!r}, got {state.rmst_horizon!r}"
+        )
+    if exp_rh is not None and state.rmst_horizon is not None:
+        if abs(float(state.rmst_horizon) - float(exp_rh)) > 1e-12 * max(1.0, abs(float(exp_rh))):
+            raise ValueError(
+                f"Release manifest rmst_horizon mismatch: expected {exp_rh}, got {state.rmst_horizon}"
+            )
+    if state.modality != rel_m["modality"]:
+        raise ValueError(
+            f"Release manifest modality mismatch: expected {rel_m['modality']!r}, got {state.modality!r}"
+        )
+    if bool(state.abstained) != bool(rel_m["abstained"]):
+        raise ValueError(
+            f"Release manifest abstained mismatch: expected {rel_m['abstained']!r}, got {state.abstained!r}"
+        )
+    if bool(state.cate_abstained) != bool(rel_m["cate_abstained"]):
+        raise ValueError(
+            f"Release manifest cate_abstained mismatch: expected {rel_m['cate_abstained']!r}, got {state.cate_abstained!r}"
+        )
+    if _enc_prov(state.note_encoder_prov) != rel_m["note_encoder_prov"]:
+        raise ValueError("Release manifest note_encoder_prov mismatch")
+    if _enc_prov(state.numeric_encoder_prov) != rel_m["numeric_encoder_prov"]:
+        raise ValueError("Release manifest numeric_encoder_prov mismatch")
+
+
+def build_release_manifest(
+    path: str | Path,
+    *,
+    output_path: str | Path | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an externally retainable release manifest binding a verified archive digest & provenance.
+
+    Contains zero raw training rows. Retain/transmit this manifest over an authenticated channel
+    and pass it to ``verify_release_manifest()`` / ``load_trusted_fitted_state()`` /
+    ``UnifiedCausalPipelineV35.load_trusted()`` to defeat coordinated inferential substitution.
+    """
+    state, archive_digest = _load_fitted_state_with_digest(path)
+    if metadata is None:
+        clean_meta: dict[str, Any] = {}
+    else:
+        if not isinstance(metadata, Mapping) or not all(isinstance(k, str) for k in metadata.keys()):
+            raise ValueError("release manifest metadata must be a mapping with string keys")
+        raw_meta = json.dumps(_json_safe(dict(metadata)), sort_keys=True, allow_nan=False).encode("utf-8")
+        clean_meta = _strict_json_loads(raw_meta, "release_manifest.metadata")
+
+    rel_manifest: dict[str, Any] = {
+        "release_manifest_version": RELEASE_MANIFEST_VERSION,
+        "format_version": FORMAT_VERSION,
+        "archive_digest": archive_digest,
+        "estimator_class": str(state.estimator_class),
+        "method_name": str(state.method_name),
+        "estimator_config_sha256": _canonical_json_sha256(state.estimator_config),
+        "outcome_type": str(state.outcome_type),
+        "rmst_horizon": _opt_float_enc(state.rmst_horizon),
+        "modality": str(state.modality),
+        "abstained": bool(state.abstained),
+        "cate_abstained": bool(state.cate_abstained),
+        "note_encoder_prov": _enc_prov(state.note_encoder_prov),
+        "numeric_encoder_prov": _enc_prov(state.numeric_encoder_prov),
+        "metadata": clean_meta,
+    }
+    _parse_and_validate_release_manifest(rel_manifest)
+
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_bytes = json.dumps(rel_manifest, sort_keys=True, allow_nan=False, indent=2).encode("utf-8")
+        fd, tmp_nm = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(out_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_nm, out_p)
+        except Exception:
+            try:
+                os.unlink(tmp_nm)
+            except OSError:
+                pass
+            raise
+    return rel_manifest
+
+
+def verify_release_manifest(
+    path: str | Path,
+    manifest: Mapping[str, Any] | str | Path,
+) -> str:
+    """Verify a saved archive against an external release manifest; return its canonical SHA-256 digest."""
+    rel_m = _parse_and_validate_release_manifest(manifest)
+    state, archive_digest = _load_fitted_state_with_digest(path, expected_digest=rel_m["archive_digest"])
+    _verify_state_against_release_manifest(state, archive_digest, rel_m)
+    return archive_digest
+
+
 def compute_saved_state_digest(path: str | Path) -> str:
     """Compute an independently retainable SHA-256 digest over canonical state + arrays + LGB payloads.
 
@@ -4774,7 +5098,8 @@ def compute_saved_state_digest(path: str | Path) -> str:
     after enforcing full fail-closed structural validation (archive/NPZ/LGB/member-consumption,
     class-versioned config schema, recursive stack/predictor decoding) and inferential consistency
     validation. Retain this digest externally and pass it as ``expected_digest=...`` to
-    ``load_fitted_state()`` / ``.load()`` for externally anchored model authenticity.
+    ``load_trusted_fitted_state()`` / ``.load_trusted()`` (or ``load_fitted_state()`` / ``.load()``)
+    for externally anchored model authenticity.
     """
     _, archive_digest = _load_fitted_state_with_digest(path)
     return archive_digest
@@ -4784,22 +5109,67 @@ def load_fitted_state(
     path: str | Path,
     *,
     expected_digest: str | None = None,
+    require_expected_digest: bool = False,
+    expected_release_manifest: Mapping[str, Any] | str | Path | None = None,
 ) -> FittedCohortState:
     """Load and verify FittedCohortState from atomic .zip archive or directory.
 
-    Enforces structural validation, inferential consistency checks derivable from persisted
-    summaries, and—when ``expected_digest`` is provided (recommended for trusted interchange)—
-    externally anchored SHA-256 authenticity against ``compute_saved_state_digest()``.
+    Enforces (1) structural validation, (2) inferential consistency checks derivable from
+    persisted summaries, and (3)—when ``expected_digest`` or ``expected_release_manifest`` is
+    provided (or enforced via ``require_expected_digest=True`` / ``load_trusted_fitted_state()``)—
+    externally anchored SHA-256 model authenticity against ``compute_saved_state_digest()`` /
+    ``build_release_manifest()``.
     """
-    state, _ = _load_fitted_state_with_digest(path, expected_digest=expected_digest)
+    rel_m: dict[str, Any] | None = None
+    eff_digest = expected_digest
+    if expected_release_manifest is not None:
+        rel_m = _parse_and_validate_release_manifest(expected_release_manifest)
+        man_digest = str(rel_m["archive_digest"])
+        if eff_digest is not None:
+            if not isinstance(eff_digest, str) or _SHA256_RE.fullmatch(eff_digest) is None:
+                raise ValueError(
+                    f"expected_digest must be a 64-char lowercase hex SHA-256 digest, got {eff_digest!r}"
+                )
+            if eff_digest != man_digest:
+                raise ValueError(
+                    f"expected_digest ({eff_digest!r}) disagrees with "
+                    f"expected_release_manifest.archive_digest ({man_digest!r})"
+                )
+        eff_digest = man_digest
+    if require_expected_digest and eff_digest is None:
+        raise ValueError(
+            "Trusted model loading requires an external expected_digest or expected_release_manifest"
+        )
+    state, archive_digest = _load_fitted_state_with_digest(path, expected_digest=eff_digest)
+    if rel_m is not None:
+        _verify_state_against_release_manifest(state, archive_digest, rel_m)
     return state
+
+
+def load_trusted_fitted_state(
+    path: str | Path,
+    *,
+    expected_digest: str | None = None,
+    expected_release_manifest: Mapping[str, Any] | str | Path | None = None,
+) -> FittedCohortState:
+    """Fail-closed trusted-interchange loader requiring an external digest or release manifest."""
+    return load_fitted_state(
+        path,
+        expected_digest=expected_digest,
+        require_expected_digest=True,
+        expected_release_manifest=expected_release_manifest,
+    )
 
 
 __all__ = [
     "FORMAT_VERSION",
+    "RELEASE_MANIFEST_VERSION",
+    "build_release_manifest",
     "compute_saved_state_digest",
     "compute_single_file_tokenizer_sha256",
     "load_fitted_state",
+    "load_trusted_fitted_state",
     "save_fitted_state",
     "verify_and_resolve_encoder_dir",
+    "verify_release_manifest",
 ]

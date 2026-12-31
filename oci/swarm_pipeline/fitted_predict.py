@@ -20,6 +20,7 @@ from .arm_calibration import (
     _LOGIT_CLIP,
     _apply_beta_cal_binary,
     _apply_logit_cal,
+    _apply_monotone_spline_binary,
     _smooth_interior_prob,
     _solve_1d_logit_moment_shift,
 )
@@ -2665,10 +2666,29 @@ class CalibratorSpec:
                 1.0 - self.logit_eps,
             )
         elif k == "logit_platt":
-            zc = logit(np.clip(arr, self.logit_eps, 1.0 - self.logit_eps))
+            if self.logit_eps > 2e-4:
+                zc = logit(np.clip(_smooth_interior_prob(arr, eps=self.logit_eps), self.logit_eps, 1.0 - self.logit_eps))
+            else:
+                zc = logit(np.clip(arr, self.logit_eps, 1.0 - self.logit_eps))
             out = expit(np.clip(self.a + self.b * (zc - self.z_center), -self.logit_cap, self.logit_cap))
         elif k == "beta_cal":
-            out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2)
+            if self.logit_eps > 2e-4:
+                out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2, eps=self.logit_eps)
+            else:
+                out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2)
+        elif k == "monotone_spline":
+            assert self.x_thresholds is not None and self.y_thresholds is not None
+            out = _apply_monotone_spline_binary(
+                arr,
+                self.a,
+                self.b,
+                self.z_center,
+                self.scale,
+                self.x_thresholds,
+                self.y_thresholds,
+                eps=self.logit_eps,
+                logit_cap=self.logit_cap,
+            )
         elif k == "logodds_stack":
             ec = np.clip(arr, _BIN_EPS, 1.0 - _BIN_EPS)
             el = logit(ec)
@@ -2683,6 +2703,19 @@ class CalibratorSpec:
                     acc += wc * logit(p_c)
                 elif sk == "beta_cal":
                     p_c = _apply_beta_cal_binary(ec, ps[0], ps[1], ps[2])
+                    acc += wc * logit(p_c)
+                elif sk == "monotone_spline":
+                    p_c = _apply_monotone_spline_binary(
+                        ec,
+                        ps[0],
+                        ps[1],
+                        ps[2],
+                        ps[3],
+                        np.asarray(ps[4:8], dtype=np.float64),
+                        np.asarray(ps[8:12], dtype=np.float64),
+                        eps=_BIN_EPS,
+                        logit_cap=_LOGIT_CLIP,
+                    )
                     acc += wc * logit(p_c)
             out = np.clip(expit(np.clip(acc, -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
         else:
@@ -2717,6 +2750,8 @@ class ProjectionParams:
     logit_eps: float = 1e-4
     # Optional fold-local binary recal before projection (V3 legacy skip_binary_recal=False)
     pre_bin_recal: CalibratorSpec | None = None
+    # Optional Round 11 arm-1 Stage-4 binary recal when arm-differential dispersion fires on S3
+    pre_bin_recal_arm1: CalibratorSpec | None = None
     # Optional residual-midpoint shift center (fold-local Stage-6)
     residual_mid_center: float | None = None
 
@@ -4238,7 +4273,12 @@ def predict_from_fitted_state(
                     u1_sel = b_sel_cal
                 else:
                     u0_sel = state.stage4_projection.pre_bin_recal.apply(u0_sel)
-                    u1_sel = state.stage4_projection.pre_bin_recal.apply(u1_sel)
+                    cal1_s4 = (
+                        state.stage4_projection.pre_bin_recal_arm1
+                        if state.stage4_projection.pre_bin_recal_arm1 is not None
+                        else state.stage4_projection.pre_bin_recal
+                    )
+                    u1_sel = cal1_s4.apply(u1_sel)
             mu0_p, mu1_p, tau_p = state.stage4_projection.apply(u0_sel, u1_sel)
             fold_disp = float(
                 max(
