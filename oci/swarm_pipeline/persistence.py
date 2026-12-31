@@ -3046,8 +3046,18 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
         oof_tree_rules=[
             OOFPosTreeRuleSpec(
                 forests=[_dec_predictor(f, arrs, lgbs, ctx="positivity_spec.oof_tree_rules.forest") for f in _req_list(r, "forests", "positivity_spec.oof_tree_rules")],
-                sel_cols=[_get_arr(arrs, _as_str(sc, "positivity_spec.oof_tree_rules.sel_cols", non_empty=True)) for sc in _req_list(r, "sel_cols", "positivity_spec.oof_tree_rules")],
-                otsu_thrs=[_get_arr(arrs, _as_str(ot, "positivity_spec.oof_tree_rules.otsu_thrs", non_empty=True)) for ot in _req_list(r, "otsu_thrs", "positivity_spec.oof_tree_rules")],
+                sel_cols=[
+                    None
+                    if sc is None
+                    else _get_arr(arrs, _as_str(sc, f"positivity_spec.oof_tree_rules.sel_cols[{si}]", non_empty=True))
+                    for si, sc in enumerate(_req_list(r, "sel_cols", "positivity_spec.oof_tree_rules"))
+                ],
+                otsu_thrs=[
+                    None
+                    if ot is None
+                    else _get_arr(arrs, _as_str(ot, f"positivity_spec.oof_tree_rules.otsu_thrs[{oi}]", non_empty=True))
+                    for oi, ot in enumerate(_req_list(r, "otsu_thrs", "positivity_spec.oof_tree_rules"))
+                ],
                 target_lids=[
                     [_as_int(x, f"positivity_spec.oof_tree_rules.target_lids[{ti}][{xi}]", min_val=0) for xi, x in enumerate(tl)]
                     for ti, tl in enumerate(_req_list(r, "target_lids", "positivity_spec.oof_tree_rules"))

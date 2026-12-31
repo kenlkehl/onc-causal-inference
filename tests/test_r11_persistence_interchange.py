@@ -1073,6 +1073,81 @@ def test_astra11_m2_p1_04_strict_num_km_and_adjacent_decoder_coercions(tmp_path:
         )
 
 
+def test_hg11_m2_c2_p0_01_nullable_oof_tree_rule_sel_cols_and_otsu_thrs(tmp_path: Path) -> None:
+    """HG11-M2-C2-P0-01: OOFPosTreeRuleSpec.sel_cols/otsu_thrs allow valid null entries while rejecting invalid types."""
+    rng = np.random.default_rng(77)
+    n, nq, d = 180, 12, 4
+    X = rng.normal(0.0, 1.0, size=(n, d))
+    X[:, 0] = (rng.uniform(size=n) < 0.35).astype(np.float64)
+    Xq = rng.normal(0.0, 1.0, size=(nq, d))
+    Xq[:, 0] = np.array([1.0, 0.0] * (nq // 2), dtype=np.float64)
+    A = np.where(X[:, 0] == 1.0, 1, rng.binomial(1, 0.5, size=n)).astype(np.int8)
+    Y = rng.binomial(1, 0.4 + 0.2 * A, size=n).astype(np.float64)
+    st_pos = FactualStudy(
+        study_id="hg11_pos_null_tree_rules",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=nq,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+    )
+    for preset_nm, ctor in (
+        (
+            "r10",
+            lambda: UnifiedCausalPipelineV35.round10_unified(
+                n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+            ),
+        ),
+        (
+            "r11",
+            lambda: UnifiedCausalPipelineV35.round11_unified(
+                n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+            ),
+        ),
+    ):
+        est = ctor().fit(st_pos, seed=5)
+        p_orig = est.predict(st_pos.X_manual_q)
+        assert p_orig.extra["abstained"] is True
+        assert p_orig.extra["abstention_reason"] == "treatment_positivity_violation"
+        zp = tmp_path / f"hg11_{preset_nm}.zip"
+        est.save(zp)
+        dig = compute_saved_state_digest(zp)
+        m_ld = UnifiedCausalPipelineV35.load_trusted(zp, expected_digest=dig)
+        p_ld = m_ld.predict(st_pos.X_manual_q)
+        assert p_orig.extra["abstained"] is p_ld.extra["abstained"]
+        assert np.array_equal(p_orig.propensity_q, p_ld.propensity_q)
+
+        if preset_nm == "r11":
+            m_d, npz_b, lgb_b = _read_zip_parts(zp)
+            rules = m_d["state"]["positivity_spec"]["oof_tree_rules"]
+            assert len(rules) >= 1
+            assert any(sc is None for r in rules for sc in r["sel_cols"])
+            assert any(ot is None for r in rules for ot in r["otsu_thrs"])
+            # Valid null entries accepted in directory format too
+            dp = tmp_path / "hg11_r11_dir"
+            est.save(dp, as_directory=True)
+            assert compute_saved_state_digest(dp) == dig
+            # Invalid non-null types in sel_cols and otsu_thrs MUST fail closed!
+            for field_k in ("sel_cols", "otsu_thrs"):
+                r_idx, null_idx = next(
+                    (ri, ci) for ri, r in enumerate(rules) for ci, v in enumerate(r[field_k]) if v is None
+                )
+                for idx_b, bad_v in enumerate((123, True, "")):
+                    mb = json.loads(json.dumps(m_d))
+                    mb["state"]["positivity_spec"]["oof_tree_rules"][r_idx][field_k][null_idx] = bad_v
+                    for as_dir, nm in (
+                        (False, f"hg11_bad_{field_k}_{idx_b}.zip"),
+                        (True, f"hg11_bad_{field_k}_{idx_b}_dir"),
+                    ):
+                        _assert_rejected_everywhere(
+                            _repack(tmp_path, mb, npz_b, lgb_b, name=nm, as_dir=as_dir),
+                            UnifiedCausalPipelineV35,
+                            field_k,
+                        )
+
+
 # ---------------------------------------------------------------------------
 # 5. Persistence Module Static Hygiene (Zero Pickle / Zero np.empty)
 # ---------------------------------------------------------------------------
