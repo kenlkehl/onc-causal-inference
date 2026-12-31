@@ -1304,6 +1304,238 @@ def _compute_noncircular_case_ua_leaf_caps(
     return _assign(n_u_tr, True), _assign(n_u_va, False), t_fb, t_pool, min_elig_t_raw
 
 
+def _fit_fista_block_enet_logistic(
+    X: np.ndarray,
+    s_y: np.ndarray,
+    lam1_col: np.ndarray,
+    lam2: float,
+    *,
+    max_iter: int = 200,
+) -> tuple[float, np.ndarray]:
+    """Exact sign-flip & col-perm symmetric FISTA solver for block-weighted Elastic-Net logistic.
+
+    Minimizes (1/n) sum log(1 + exp(-s_i (b0 + X_i beta))) + sum_j lam1_j |beta_j| + 0.5 lam2 ||beta||_2^2.
+    Under s_y -> -s_y returns (-b0, -beta) up to machine precision (~1e-16), and is strictly invariant
+    to arbitrary column permutations.
+    """
+    n, d = X.shape
+    p_bar = float(np.clip(0.5 * (float(np.mean(s_y)) + 1.0), 1e-4, 1.0 - 1e-4))
+    b0 = math.log(p_bar / (1.0 - p_bar))
+    beta = np.zeros(d, dtype=np.float64)
+    if d == 0 or n < 4:
+        return b0, beta
+    gram = (X.T @ X) / float(n) if d <= n else (X @ X.T) / float(n)
+    s_max = float(np.max(np.linalg.eigvalsh(gram))) if gram.size > 0 else 1.0
+    L = 0.25 * (max(s_max, 0.0) + 1.0) + float(lam2)
+    step = 1.0 / max(L, 1e-8)
+    y_b0 = b0
+    y_beta = beta.copy()
+    t_f = 1.0
+    inv_n = 1.0 / float(n)
+    thr = step * lam1_col
+    for _ in range(max_iter):
+        eta = X @ y_beta + y_b0
+        g_eta = (-s_y * expit(np.clip(-s_y * eta, -30.0, 30.0))) * inv_n
+        g_b0 = float(np.sum(g_eta))
+        g_beta = X.T @ g_eta + float(lam2) * y_beta
+        b0_new = y_b0 - step * g_b0
+        u = y_beta - step * g_beta
+        beta_new = np.sign(u) * np.maximum(np.abs(u) - thr, 0.0)
+        diff = abs(b0_new - b0) + float(np.max(np.abs(beta_new - beta)))
+        t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
+        mom = (t_f - 1.0) / t_next
+        y_b0 = b0_new + mom * (b0_new - b0)
+        y_beta = beta_new + mom * (beta_new - beta)
+        b0, beta, t_f = b0_new, beta_new, t_next
+        if diff < 1e-7:
+            break
+    return float(b0), beta
+
+
+def _prep_r11_rmst_sparse_confounder_blocks(
+    fold_x_blocks: Mapping[
+        int,
+        tuple[np.ndarray, np.ndarray, Mapping[str, slice] | Sequence[tuple[str, int, int]] | None],
+    ],
+    folds_use: np.ndarray,
+    a_int: np.ndarray,
+    fp0: Mapping[int, tuple[np.ndarray, np.ndarray]],
+    fp1: Mapping[int, tuple[np.ndarray, np.ndarray]],
+) -> dict[int, tuple[np.ndarray, np.ndarray, dict[str, slice]]]:
+    """Strictly D_{-k}-local, swap-antisymmetric, col-perm-invariant RMST confounder & wall extractor (R11-06).
+
+    For high-dimensional multimodal studies (d > 24), replaces unsupervised SVD over noisy sparse
+    blocks with a minimax block-dimension-scaled L1/Elastic-Net inner-3-fold OOF propensity logit
+    (lambda_b proportional to sqrt(log(2 * d_b))) plus the swap-antisymmetric cross-arm wall
+    indicator (u0 - u1). For low-dimensional studies (d <= 24), preserves all covariates and
+    appends the cross-arm wall indicator when active.
+    """
+    out: dict[int, tuple[np.ndarray, np.ndarray, dict[str, slice]]] = {}
+    for ki, (X_tr_raw, X_va_raw, bs_raw) in fold_x_blocks.items():
+        tr_idx = np.flatnonzero(folds_use != ki)
+        va_idx = np.flatnonzero(folds_use == ki)
+        n_tr = int(tr_idx.size)
+        n_va = int(va_idx.size)
+        X_tr = np.asarray(X_tr_raw, dtype=np.float64)
+        X_va = np.asarray(X_va_raw, dtype=np.float64)
+        if X_tr.ndim != 2 or X_tr.shape[0] != n_tr or n_tr < 16:
+            out[ki] = (
+                np.zeros((n_tr, 0), dtype=np.float64),
+                np.zeros((n_va, 0), dtype=np.float64),
+                {},
+            )
+            continue
+
+        # Swap-antisymmetric wall indicator strictly from D_{-k} fold partitions: u0 - u1 -> -(u0 - u1) under A <-> 1-A
+        w_tr = np.zeros(n_tr, dtype=np.float64)
+        w_va = np.zeros(n_va, dtype=np.float64)
+        if ki in fp0 and ki in fp1:
+            u0t, u0v = fp0[ki]
+            u1t, u1v = fp1[ki]
+            if len(u0t) == n_tr and len(u1t) == n_tr and len(u0v) == n_va and len(u1v) == n_va:
+                w_tr = np.asarray(u0t, dtype=bool).astype(np.float64) - np.asarray(u1t, dtype=bool).astype(np.float64)
+                w_va = np.asarray(u0v, dtype=bool).astype(np.float64) - np.asarray(u1v, dtype=bool).astype(np.float64)
+        w_active = float(np.std(w_tr)) > 1e-6 and min(int(np.sum(w_tr != 0.0)), int(np.sum(w_tr == 0.0))) >= 12
+
+        if X_tr.shape[1] <= 24:
+            # Low-dimensional regime: retain full covariate matrix + optional wall indicator
+            if w_active:
+                Mt = np.column_stack([X_tr, w_tr]) if X_tr.shape[1] > 0 else w_tr[:, None]
+                Mv = np.column_stack([X_va, w_va]) if X_va.shape[1] > 0 else w_va[:, None]
+            else:
+                Mt, Mv = X_tr, X_va
+            out[ki] = (Mt, Mv, {"r11_lowd": slice(0, Mt.shape[1])} if Mt.shape[1] > 0 else {})
+            continue
+
+        # Normalize block slices into sorted (name, start, end)
+        blk_list: list[tuple[str, int, int]] = []
+        if isinstance(bs_raw, Mapping):
+            for nm_b, sl_b in sorted(bs_raw.items(), key=lambda kv: str(kv[0])):
+                st_b = 0 if sl_b.start is None else int(sl_b.start)
+                en_b = int(X_tr.shape[1]) if sl_b.stop is None else int(sl_b.stop)
+                if en_b > st_b:
+                    blk_list.append((str(nm_b), st_b, en_b))
+        elif bs_raw is not None:
+            for nm_b, st_b, en_b in sorted(bs_raw, key=lambda t: str(t[0])):
+                if int(en_b) > int(st_b):
+                    blk_list.append((str(nm_b), int(st_b), int(en_b)))
+        if not blk_list:
+            blk_list = [("all", 0, int(X_tr.shape[1]))]
+
+        a_tr = a_int[tr_idx]
+        if min(int(np.sum(a_tr == 0)), int(np.sum(a_tr == 1))) < 6:
+            Mt = w_tr[:, None] if w_active else np.zeros((n_tr, 0), dtype=np.float64)
+            Mv = w_va[:, None] if w_active else np.zeros((n_va, 0), dtype=np.float64)
+            out[ki] = (Mt, Mv, {"r11_wall": slice(0, Mt.shape[1])} if Mt.shape[1] > 0 else {})
+            continue
+
+        Zts_l: list[np.ndarray] = []
+        Zvs_l: list[np.ndarray] = []
+        ws_l: list[np.ndarray] = []
+        for _, st_b, en_b in blk_list:
+            Xb_t = X_tr[:, st_b:en_b]
+            Xb_v = X_va[:, st_b:en_b]
+            fin_t = np.isfinite(Xb_t)
+            cnt_f = np.sum(fin_t, axis=0)
+            ok_c = cnt_f >= 2
+            if not np.any(ok_c):
+                continue
+            Xb_t_ok = Xb_t[:, ok_c]
+            Xb_v_ok = Xb_v[:, ok_c]
+            fin_ok = fin_t[:, ok_c]
+            mu_b = np.sum(np.where(fin_ok, Xb_t_ok, 0.0), axis=0) / np.maximum(cnt_f[ok_c], 1)
+            zt_c = np.where(fin_ok, Xb_t_ok - mu_b[None, :], 0.0)
+            sd_b = np.sqrt(np.mean(zt_c * zt_c, axis=0))
+            g_b = np.isfinite(sd_b) & (sd_b > 1e-8)
+            if not np.any(g_b):
+                continue
+            zt_u = np.clip(zt_c[:, g_b] / sd_b[g_b][None, :], -5.0, 5.0)
+            zv_u = np.clip(
+                np.where(np.isfinite(Xb_v_ok[:, g_b]), Xb_v_ok[:, g_b] - mu_b[g_b][None, :], 0.0) / sd_b[g_b][None, :],
+                -5.0,
+                5.0,
+            )
+            m2 = np.mean(zt_u, axis=0)
+            s2 = np.std(zt_u, axis=0)
+            g2 = s2 > 1e-8
+            if not np.any(g2):
+                continue
+            zt_f = (zt_u[:, g2] - m2[g2][None, :]) / s2[g2][None, :]
+            zv_f = (zv_u[:, g2] - m2[g2][None, :]) / s2[g2][None, :]
+            db = int(zt_f.shape[1])
+            wb = math.sqrt(math.log(2.0 * float(db)))
+            Zts_l.append(zt_f)
+            Zvs_l.append(zv_f)
+            ws_l.append(np.full(db, wb, dtype=np.float64))
+
+        if not Zts_l:
+            Mt = w_tr[:, None] if w_active else np.zeros((n_tr, 0), dtype=np.float64)
+            Mv = w_va[:, None] if w_active else np.zeros((n_va, 0), dtype=np.float64)
+            out[ki] = (Mt, Mv, {"r11_wall": slice(0, Mt.shape[1])} if Mt.shape[1] > 0 else {})
+            continue
+
+        Zt = np.hstack(Zts_l)
+        Zv = np.hstack(Zvs_l)
+        w_all = np.concatenate(ws_l)
+        w_all = w_all / max(float(np.mean(w_all)), 1e-12)
+
+        s_a = 2.0 * (a_tr == 1).astype(np.float64) - 1.0
+        ac = s_a - float(np.mean(s_a))
+        an = float(np.linalg.norm(ac))
+        ca = np.abs(Zt.T @ ac) / max(an * math.sqrt(float(n_tr)), 1e-12)
+        score_s = ca / w_all
+        if Zt.shape[1] > 128:
+            sc_r = np.round(score_s, 10)
+            thr_c = float(np.sort(sc_r)[::-1][127])
+            sel = np.flatnonzero(sc_r >= thr_c)
+            if sel.size > 160:
+                sel = np.flatnonzero(sc_r > thr_c)
+                if sel.size == 0:
+                    sel = np.arange(min(128, Zt.shape[1]), dtype=np.int64)
+        else:
+            sel = np.arange(Zt.shape[1], dtype=np.int64)
+        Zts, Zvs, ws = Zt[:, sel], Zv[:, sel], w_all[sel]
+
+        in3 = _swap_symmetric_folds_local(a_tr, 3, seed=53)
+        base_l = 1.0 / math.sqrt(float(max(n_tr, 16)))
+        lam_grid = (1.5 * base_l, 0.85 * base_l, 0.45 * base_l, 0.24 * base_l, 0.13 * base_l)
+        best_lam = lam_grid[0]
+        best_ll = float("inf")
+        best_oof = np.zeros(n_tr, dtype=np.float64)
+        for lam0 in lam_grid:
+            oof_p = np.zeros(n_tr, dtype=np.float64)
+            for m in range(3):
+                tm = in3 != m
+                vm = in3 == m
+                if not np.any(tm) or not np.any(vm):
+                    continue
+                b0_m, bt_m = _fit_fista_block_enet_logistic(Zts[tm], s_a[tm], lam0 * ws, 0.02 * lam0)
+                oof_p[vm] = np.clip(Zts[vm] @ bt_m + b0_m, -12.0, 12.0)
+            ll = float(np.mean(np.logaddexp(0.0, -s_a * oof_p)))
+            if ll < best_ll - 1e-10:
+                best_ll = ll
+                best_lam = lam0
+                best_oof = oof_p
+        b0_f, bt_f = _fit_fista_block_enet_logistic(Zts, s_a, best_lam * ws, 0.02 * best_lam)
+        va_logit = np.clip(Zvs @ bt_f + b0_f, -12.0, 12.0) if n_va > 0 else np.zeros(0, dtype=np.float64)
+
+        cols_t: list[np.ndarray] = []
+        cols_v: list[np.ndarray] = []
+        if float(np.std(best_oof)) > 1e-6:
+            cols_t.append(best_oof)
+            cols_v.append(va_logit)
+        if w_active:
+            cols_t.append(w_tr)
+            cols_v.append(w_va)
+        if cols_t:
+            Mt = np.column_stack(cols_t)
+            Mv = np.column_stack(cols_v) if n_va > 0 else np.zeros((0, len(cols_t)), dtype=np.float64)
+            out[ki] = (Mt, Mv, {"r11_fista": slice(0, Mt.shape[1])})
+        else:
+            out[ki] = (np.zeros((n_tr, 0), dtype=np.float64), np.zeros((n_va, 0), dtype=np.float64), {})
+    return out
+
+
 def _fold_local_arm_scores(
     arm_val: int,
     folds: np.ndarray,
@@ -1468,7 +1700,6 @@ def _fold_local_arm_scores(
                         e_s_va = np.clip(_fit_ridge_logistic(Zt_s, y_p_tr, Zv_s, l2=3.0, cv_l2=cv_l2), eta_b, 1.0 - eta_b)
                         Zt_arm = Zt_s[is_arm_s]
                         a_s_va = a_int[s_va_idx]
-                        ind_va = (a_s_va == arm_val).astype(np.float64)
                         if outcome_type == "binary":
                             mu_va = _fit_ridge_logistic(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=3.0, cv_l2=cv_l2)
                             y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
@@ -1489,6 +1720,7 @@ def _fold_local_arm_scores(
                         else:
                             mu_va = _fit_ridge_regression(Zt_arm, y_lo_norm[s_tr_idx[is_arm_s]], Zv_s, l2=5.0)
                             y_eff_va = np.where(a_s_va == arm_val, y_lo_norm[s_va_idx], 0.0)
+                        ind_va = (a_s_va == arm_val).astype(np.float64)
                         w_s_va = ind_va / np.maximum(e_s_va, eta_b)
                         xi_s_va = mu_va + w_s_va * (y_eff_va - mu_va)
                         xi_s[s_va_idx] = xi_s_va
@@ -1744,6 +1976,7 @@ def compute_stratified_identification_bounds(
     ] | None = None,
     require_explicit_fold_partitions: bool = False,
     use_cv_l2: bool = False,
+    use_r11_cross_arm_wall_strat: bool = False,
 ) -> dict[str, Any]:
     """Compute fold-local covariate-stratified identification bounds + valid population CIs.
 
@@ -1981,17 +2214,25 @@ def compute_stratified_identification_bounds(
         used_ua = {0: False, 1: False}
         n_eff_strat = float(max(n, 1))
     else:
+        fxb_eff = fold_x_blocks
+        if (
+            use_r11_cross_arm_wall_strat
+            and outcome_type == "rmst"
+            and (not positivity_failed)
+            and fold_x_blocks is not None
+        ):
+            fxb_eff = _prep_r11_rmst_sparse_confounder_blocks(fold_x_blocks, folds_use, a_int, fp0, fp1)
         a0_lo, a0_hi, a0_ub_lo, a0_ub_hi, sm0, us0, ua0, ne0, cm0, fd0, fm0, tw0, tm0, hc0 = _fold_local_arm_scores(
             0, folds_use, fp0, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm0, h_scale=h_scale,
-            block_slices=block_slices, fold_x_blocks=fold_x_blocks, cv_l2=bool(use_cv_l2),
+            block_slices=block_slices, fold_x_blocks=fxb_eff, cv_l2=bool(use_cv_l2),
         )
         a1_lo, a1_hi, a1_ub_lo, a1_ub_hi, sm1, us1, ua1, ne1, cm1, fd1, fm1, tw1, tm1, hc1 = _fold_local_arm_scores(
             1, folds_use, fp1, a_int, y_lo_norm, y_hi_norm, t_norm_ctx, ev_ctx, X_ctx,
             outcome_type=outcome_type, is_global_fail=False, positivity_failed=positivity_failed,
             withdrawal_leaves=withdrawal_leaf_partitions_arm1, h_scale=h_scale,
-            block_slices=block_slices, fold_x_blocks=fold_x_blocks, cv_l2=bool(use_cv_l2),
+            block_slices=block_slices, fold_x_blocks=fxb_eff, cv_l2=bool(use_cv_l2),
         )
         arm_lo = {0: a0_lo * h_scale, 1: a1_lo * h_scale}
         arm_hi = {0: a0_hi * h_scale, 1: a1_hi * h_scale}

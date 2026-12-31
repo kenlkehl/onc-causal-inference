@@ -57,7 +57,10 @@ _MOCK_OCI_TREE = mod.FROZEN_R10_OCI_TREE_SHA1
 _MOCK_FROZEN_COMMIT = mod.FROZEN_R10_BASELINE_COMMIT
 _MOCK_MANIFEST = "a" * 64
 _MOCK_GENERATOR = "b" * 64
-_MOCK_R11_CFG = hashlib.sha256(b"mock_r11_candidate_config_v1").hexdigest()
+_MOCK_R11_CFG = (
+    dev_adj._live_candidate_config_sha256({})
+    or hashlib.sha256(b"mock_r11_candidate_config_v1").hexdigest()
+)
 _MOCK_ENC_W = mod.EXPECTED_ENCODER_WEIGHTS_SHA256
 _MOCK_ENC_TOK_BUNDLE = mod.EXPECTED_ENCODER_TOKENIZER_BUNDLE_SHA256
 _MOCK_ENC_TOK_JSON = mod.EXPECTED_ENCODER_TOKENIZER_JSON_SHA256

@@ -664,6 +664,320 @@ def _groups_from_csr(ctx_mat, eval_mat, *, min_group):
     return list(groups.values())
 
 
+def _build_xmodal_groups_from_axes(
+    axes_pairs: list[tuple[str, np.ndarray, np.ndarray]],
+    n_tr: int,
+    n_va: int,
+    *,
+    min_group: int,
+    max_groups: int = 96,
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray, int] | None]]:
+    """Build strictly D_{-k}-local deduplicated binary/quartile groups from an axis pool (R11 Track B).
+
+    Returns ``(groups, sources)`` where each group is ``(cg_tr, cg_va, ambig_va)`` compatible with
+    ``_scan(...)`` and ``sources[i]`` stores ``(xt, xv, sign)`` for continuous quantile groups so a
+    hit can run 1 alternating exact empty-prefix boundary refinement along the group axis.
+    100% swap-symmetric, col-permutation invariant, and strictly D_{-k}-only.
+    """
+    raw_cands: list[tuple[int, bytes, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray, int] | None]] = []
+    half = 0.5 * float(n_tr)
+    for _, xt_raw, xv_raw in axes_pairs:
+        xt = np.asarray(xt_raw, dtype=np.float64)
+        xv = np.asarray(xv_raw, dtype=np.float64)
+        fin_t = np.isfinite(xt)
+        fin_v = np.isfinite(xv)
+        n_fin = int(np.sum(fin_t))
+        # 1. Explicit finite/missingness predicates (catches partial-observation walls!)
+        if min_group <= n_fin <= n_tr - min_group:
+            for cg, eg in ((fin_t, fin_v), (~fin_t, ~fin_v)):
+                tag = np.packbits(cg).tobytes()
+                raw_cands.append((abs(int(np.sum(cg)) - int(round(half))), tag, cg.copy(), eg.copy(), None))
+        if n_fin < min_group:
+            continue
+        xf = xt[fin_t]
+        xmin, xmax = float(np.min(xf)), float(np.max(xf))
+        if xmax <= xmin:
+            continue
+        # 2. Exact zero / positive split if applicable
+        if xmin <= 0.0 < xmax:
+            pos_t = fin_t & (xt > 0.0)
+            pos_v = fin_v & (xv > 0.0)
+            n_pos = int(np.sum(pos_t))
+            if min_group <= n_pos <= n_tr - min_group:
+                for cg, eg, sgn in ((pos_t, pos_v, -1), (~pos_t & fin_t, ~pos_v & fin_v, 1)):
+                    cnt = int(np.sum(cg))
+                    if min_group <= cnt <= n_tr - min_group:
+                        tag = np.packbits(cg).tobytes()
+                        raw_cands.append((abs(cnt - int(round(half))), tag, cg.copy(), eg.copy(), (xt, xv, sgn)))
+        # 3. Empirical quartiles {0.25, 0.50, 0.75} strictly on fin_t
+        for qp in (0.25, 0.50, 0.75):
+            qv = float(np.quantile(xf, qp))
+            hi_t = fin_t & (xt >= qv)
+            hi_v = fin_v & (xv >= qv)
+            lo_t = fin_t & (xt <= qv)
+            lo_v = fin_v & (xv <= qv)
+            for cg, eg, sgn in ((hi_t, hi_v, -1), (lo_t, lo_v, 1)):
+                cnt = int(np.sum(cg))
+                if min_group <= cnt <= n_tr - min_group:
+                    tag = np.packbits(cg).tobytes()
+                    raw_cands.append((abs(cnt - int(round(half))), tag, cg.copy(), eg.copy(), (xt, xv, sgn)))
+
+    # Canonical col-perm-invariant deduplication (sorted by balance distance, then exact bit-pattern!)
+    raw_cands.sort(key=lambda r: (r[0], r[1]))
+    seen: dict[bytes, int] = {}
+    groups: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    sources: list[tuple[np.ndarray, np.ndarray, int] | None] = []
+    z_amb = np.zeros(n_va, dtype=bool)
+    for _, tag, cg, eg, src in raw_cands:
+        if tag in seen:
+            pos = seen[tag]
+            groups[pos][2][:] |= groups[pos][1] != eg
+            groups[pos][1][:] &= eg
+        elif len(groups) < max_groups:
+            seen[tag] = len(groups)
+            groups.append((cg, eg.copy(), z_amb.copy()))
+            sources.append(src)
+    return groups, sources
+
+
+def _otsu_threshold_1d_sym(col_v: np.ndarray) -> float:
+    """Deterministic unsupervised 1D Otsu 2-means threshold strictly on training rows."""
+    s_c = np.sort(col_v)
+    n_s = int(s_c.size)
+    if n_s < 4 or float(s_c[-1]) <= float(s_c[0]):
+        return float(np.median(s_c)) if n_s > 0 else 0.0
+    cs_c = np.cumsum(s_c, dtype=np.float64)
+    tot_c = float(cs_c[-1])
+    k_c = np.arange(1, n_s, dtype=np.float64)
+    valid_c = s_c[:-1] < s_c[1:]
+    if not np.any(valid_c):
+        return float(np.median(s_c))
+    m1_c = cs_c[:-1] / k_c
+    m2_c = (tot_c - cs_c[:-1]) / (float(n_s) - k_c)
+    vb_c = np.where(valid_c, k_c * (float(n_s) - k_c) * ((m1_c - m2_c) ** 2), -1.0)
+    best_i = int(np.argmax(vb_c))
+    return 0.5 * (float(s_c[best_i]) + float(s_c[best_i + 1]))
+
+
+def _fit_exact_sym_gini_tree(
+    X: np.ndarray,
+    a: np.ndarray,
+    *,
+    max_depth: int,
+    min_leaf: int,
+    col_sigs: list[str],
+) -> tuple[Any, ...]:
+    """Exact treatment-swap (A <-> 1-A) & column-permutation invariant Gini CART tree.
+
+    Gini impurity ``2 * p * (1 - p)`` is bit-identical under ``a <-> 1 - a``; ties are broken
+    exclusively by canonical column sorted-value SHA-256 signature and threshold value (zero
+    column-index or label-orientation dependence).
+    """
+    n_tot = int(X.shape[0])
+    d_tot = int(X.shape[1])
+
+    def _build(rows: np.ndarray, depth: int) -> tuple[Any, ...]:
+        nr = int(rows.size)
+        n1 = int(np.sum(a[rows] == 1))
+        n0 = nr - n1
+        # Pure leaf or depth/size limit
+        if depth >= max_depth or nr < 2 * min_leaf or n0 == 0 or n1 == 0:
+            miss = 0 if (n0 == 0 and nr >= min_leaf) else (1 if (n1 == 0 and nr >= min_leaf) else -1)
+            return ("leaf", miss, nr)
+        # Parent weighted Gini = nr * (2 * p * (1 - p)) = 2 * n0 * n1 / nr
+        parent_imp = 2.0 * float(n0) * float(n1) / float(nr)
+        best_gain = 1e-12
+        best_key: tuple[float, str, float] | None = None
+        best_split: tuple[int, float, np.ndarray, np.ndarray] | None = None
+        a_r = a[rows]
+        for j in range(d_tot):
+            xj = X[rows, j]
+            ord_j = np.argsort(xj, kind="mergesort")
+            xs = xj[ord_j]
+            if float(xs[-1]) <= float(xs[0]):
+                continue
+            ys = (a_r[ord_j] == 1).astype(np.int64)
+            cs1 = np.cumsum(ys)[:-1]
+            nl = np.arange(1, nr, dtype=np.int64)
+            nr_r = nr - nl
+            valid = (xs[:-1] < xs[1:]) & (nl >= min_leaf) & (nr_r >= min_leaf)
+            if not np.any(valid):
+                continue
+            v_idx = np.flatnonzero(valid)
+            n1_l = cs1[v_idx].astype(np.float64)
+            nl_f = nl[v_idx].astype(np.float64)
+            n0_l = nl_f - n1_l
+            n1_r = float(n1) - n1_l
+            nr_f = nr_r[v_idx].astype(np.float64)
+            n0_r = nr_f - n1_r
+            # Exact symmetric weighted child Gini: 2 * n0_l * n1_l / nl + 2 * n0_r * n1_r / nr_r
+            child_imp = 2.0 * (n0_l * n1_l / nl_f + n0_r * n1_r / nr_f)
+            gains = parent_imp - child_imp
+            loc_b = int(np.argmax(np.round(gains, 12)))
+            g_b = float(gains[loc_b])
+            if g_b <= best_gain - 1e-12:
+                continue
+            pos_b = int(v_idx[loc_b])
+            thr_b = 0.5 * (float(xs[pos_b]) + float(xs[pos_b + 1]))
+            cand_key = (round(g_b, 12), col_sigs[j], -round(thr_b, 10))
+            if best_key is None or cand_key > best_key:
+                best_gain = g_b
+                best_key = cand_key
+                l_mask = xj <= thr_b
+                best_split = (j, thr_b, rows[l_mask], rows[~l_mask])
+        if best_split is None:
+            return ("leaf", -1, nr)
+        j_s, thr_s, l_rows, r_rows = best_split
+        return ("node", j_s, thr_s, _build(l_rows, depth + 1), _build(r_rows, depth + 1))
+
+    return _build(np.arange(n_tot, dtype=np.int64), 0)
+
+
+def _predict_exact_sym_gini_tree_missing(tree: tuple[Any, ...], X: np.ndarray) -> np.ndarray:
+    """Return per-row missing-arm code in {-1, 0, 1} from an exact symmetric CART tree."""
+    out = np.full(X.shape[0], -1, dtype=np.int8)
+
+    def _rec(node: tuple[Any, ...], rows: np.ndarray) -> None:
+        if rows.size == 0:
+            return
+        if node[0] == "leaf":
+            out[rows] = int(node[1])
+            return
+        _, j, thr, left, right = node
+        lm = X[rows, j] <= float(thr)
+        _rec(left, rows[lm])
+        _rec(right, rows[~lm])
+
+    _rec(tree, np.arange(X.shape[0], dtype=np.int64))
+    return out
+
+
+def _step6_fold_local_sym_pos_tree(
+    X_tr_f: np.ndarray,
+    X_va_f: np.ndarray,
+    a_tr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Strictly D_{-k}-local inner-5-fold corroborated exact symmetric positivity tree (R11 Track B).
+
+    Mirrors ``unified_v3.py`` OOF positivity tree (depths {2,3,4} x {otsu, raw}) strictly inside
+    ``tr_idx = (folds != k)`` with exact A <-> 1-A swap equivariance and col-perm invariance!
+    """
+    from scipy import stats as sp_stats
+    from .stratified_bounds import _swap_symmetric_folds_local
+
+    n_tr = int(X_tr_f.shape[0])
+    n_va = int(X_va_f.shape[0])
+    u0_tr = np.zeros(n_tr, dtype=bool)
+    u0_va = np.zeros(n_va, dtype=bool)
+    u1_tr = np.zeros(n_tr, dtype=bool)
+    u1_va = np.zeros(n_va, dtype=bool)
+    n1_u = int(np.sum(a_tr == 1))
+    n0_u = n_tr - n1_u
+    if n_tr < 48 or min(n0_u, n1_u) < 10 or X_tr_f.shape[1] == 0:
+        return u0_tr, u0_va, u1_tr, u1_va
+
+    Xt = np.where(np.isfinite(X_tr_f), np.asarray(X_tr_f, dtype=np.float64), 0.0)
+    Xv = np.where(np.isfinite(X_va_f), np.asarray(X_va_f, dtype=np.float64), 0.0)
+    keep = np.ptp(Xt, axis=0) > 0.0
+    if not np.any(keep):
+        return u0_tr, u0_va, u1_tr, u1_va
+    Xt = Xt[:, keep]
+    Xv = Xv[:, keep]
+    d_all = int(Xt.shape[1])
+
+    p1_cap = min(max(float(n1_u) / float(n_tr), 0.05), 0.90)
+    p0_cap = min(max(float(n0_u) / float(n_tr), 0.05), 0.90)
+    in_folds = _swap_symmetric_folds_local(a_tr, 5, seed=733)
+    depths = (2, 3, 4)
+    views = (("otsu", True), ("raw", False))
+    n_tests = 2 * len(depths) * len(views)
+    min_cell = max(16, math.ceil(0.035 * n_tr))
+
+    # Precompute canonical col-value SHA-256 signatures on Xt for exact col-perm-invariant tie-breaking
+    all_sigs = [_sorted_finite_sha256(Xt[:, j], np.ones(n_tr, dtype=bool)) for j in range(d_all)]
+
+    for d_pos in depths:
+        for _, use_otsu in views:
+            in_z0 = np.zeros(n_tr, dtype=bool)
+            in_z1 = np.zeros(n_tr, dtype=bool)
+            va_v0 = np.zeros(n_va, dtype=np.int32)
+            va_v1 = np.zeros(n_va, dtype=np.int32)
+            tr_v0 = np.zeros(n_tr, dtype=np.int32)
+            tr_v1 = np.zeros(n_tr, dtype=np.int32)
+            n_fit = 0
+            for kp in range(5):
+                itr = np.flatnonzero(in_folds != kp)
+                iva = np.flatnonzero(in_folds == kp)
+                if itr.size < 24 or np.unique(a_tr[itr]).size < 2:
+                    continue
+                msl = max(10 if use_otsu else 14, int(round((0.03 if use_otsu else 0.04) * itr.size)))
+                if 2 * msl > itr.size:
+                    continue
+                Xit = Xt[itr]
+                Xiv = Xt[iva]
+                Xva_k = Xv
+                Xtr_k = Xt
+                sigs_k = all_sigs
+                if Xit.shape[1] > 24:
+                    # Exact swap-symmetric & col-perm-invariant top-24 screening
+                    af = (a_tr[itr] == 1).astype(np.float64)
+                    xc = Xit - np.mean(Xit, axis=0, keepdims=True)
+                    yc = af - float(np.mean(af))
+                    dn = np.sqrt(np.sum(xc * xc, axis=0) * float(np.sum(yc * yc)))
+                    sc = np.where(dn > 1e-12, np.abs(xc.T @ yc) / np.maximum(dn, 1e-12), 0.0)
+                    sc_r = np.round(sc, 10)
+                    ord_c = sorted(range(d_all), key=lambda jj: (-float(sc_r[jj]), all_sigs[jj]))[:24]
+                    Xit = Xit[:, ord_c]
+                    Xiv = Xiv[:, ord_c]
+                    Xva_k = Xva_k[:, ord_c]
+                    Xtr_k = Xtr_k[:, ord_c]
+                    sigs_k = [all_sigs[jj] for jj in ord_c]
+                if use_otsu:
+                    thrs = np.array([_otsu_threshold_1d_sym(Xit[:, jj]) for jj in range(Xit.shape[1])], dtype=np.float64)
+                    Xit = (Xit > thrs[None, :]).astype(np.float64)
+                    Xiv = (Xiv > thrs[None, :]).astype(np.float64)
+                    Xva_k = (Xva_k > thrs[None, :]).astype(np.float64)
+                    Xtr_k = (Xtr_k > thrs[None, :]).astype(np.float64)
+                tree = _fit_exact_sym_gini_tree(
+                    Xit, a_tr[itr], max_depth=int(d_pos), min_leaf=msl, col_sigs=sigs_k
+                )
+                n_fit += 1
+                p_iv = _predict_exact_sym_gini_tree_missing(tree, Xiv)
+                p_va = _predict_exact_sym_gini_tree_missing(tree, Xva_k)
+                p_tr = _predict_exact_sym_gini_tree_missing(tree, Xtr_k)
+                in_z0[iva[p_iv == 0]] = True
+                in_z1[iva[p_iv == 1]] = True
+                va_v0 += (p_va == 0).astype(np.int32)
+                va_v1 += (p_va == 1).astype(np.int32)
+                tr_v0 += (p_tr == 0).astype(np.int32)
+                tr_v1 += (p_tr == 1).astype(np.int32)
+            req = n_fit // 2 + 1 if n_fit > 0 else 999
+            for miss_arm, oof_m, tr_v, va_v in ((0, in_z0, tr_v0, va_v0), (1, in_z1, tr_v1, va_v1)):
+                nm = int(np.sum(oof_m))
+                if nm < min_cell or nm >= n_tr:
+                    continue
+                n0m = int(np.sum(a_tr[oof_m] == 0))
+                n1m = nm - n0m
+                if (miss_arm == 0 and n0m != 0) or (miss_arm == 1 and n1m != 0):
+                    continue
+                n1r = n1_u - n1m
+                n0r = n0_u - n0m
+                if miss_arm == 0:
+                    pf = float(sp_stats.fisher_exact([[n1m, 0], [n1r, n0r]], alternative="greater").pvalue)
+                    pc = float(n_tests) * (p1_cap ** nm)
+                else:
+                    pf = float(sp_stats.fisher_exact([[0, n0m], [n1r, n0r]], alternative="less").pvalue)
+                    pc = float(n_tests) * (p0_cap ** nm)
+                if float(n_tests) * pf < 1e-4 and pc < 1e-3:
+                    if miss_arm == 0:
+                        u0_tr |= (tr_v >= req) | oof_m
+                        u0_va |= (va_v >= req)
+                    else:
+                        u1_tr |= (tr_v >= req) | oof_m
+                        u1_va |= (va_v >= req)
+    return u0_tr, u0_va, u1_tr, u1_va
+
+
 def fit_fold_local_positivity_partition(
     study,
     cache,
@@ -677,6 +991,7 @@ def fit_fold_local_positivity_partition(
     level=0.025,
     joint_level=0.025,
     include_joint=True,
+    use_r11_positivity_wall_sharp: bool = False,
 ):
     """Fit ONE fold-local positivity partition U_a^{(k)} strictly on D_{-k} (M1d P0-C04 / Audit #2a P0-02).
 
@@ -836,6 +1151,54 @@ def fit_fold_local_positivity_partition(
                     if j_res["hard"]:
                         fold_preds.extend(j_res.get("predicates", []))
 
+        # 2b. R11 Track B: Fold-local cross-modal (encounter/modality-presence) x (manual/ts/numeric)
+        # exact Bonferroni empty-prefix scan (strictly D_{-k}-only, swap-symmetric, time-scale invariant)
+        if use_r11_positivity_wall_sharp and include_joint:
+            m_gx = max(12, math.ceil(0.025 * n_tr))
+            mod_pair_tr: list[tuple[str, np.ndarray, np.ndarray]] = []
+            if study.histories_ctx is not None:
+                tr_hc = [study.histories_ctx[int(i)] for i in tr_idx]
+                va_hc = [study.histories_ctx[int(i)] for i in va_idx]
+                for m_nm, m_fn in (
+                    ("mod_notes", lambda h: 1.0 if h.notes else 0.0),
+                    ("mod_labs", lambda h: 1.0 if h.labs else 0.0),
+                    ("mod_vitals", lambda h: 1.0 if h.vitals else 0.0),
+                    ("mod_pros", lambda h: 1.0 if h.pros else 0.0),
+                    ("mod_enc", lambda h: 1.0 if h.encounters else 0.0),
+                ):
+                    mt_v = np.array([m_fn(h) for h in tr_hc], dtype=np.float64)
+                    mv_v = np.array([m_fn(h) for h in va_hc], dtype=np.float64)
+                    if float(np.min(mt_v)) < float(np.max(mt_v)):
+                        mod_pair_tr.append((m_nm, mt_v, mv_v))
+            enc_mod_pool = list(enc_pair) + mod_pair_tr
+            if enc_mod_pool and oth_pair:
+                g_em, _ = _build_xmodal_groups_from_axes(enc_mod_pool, n_tr, n_va, min_group=m_gx, max_groups=96)
+                g_oth, _ = _build_xmodal_groups_from_axes(oth_pair, n_tr, n_va, min_group=m_gx, max_groups=96)
+
+                def _to_meas(pairs_list):
+                    ms = []
+                    for src_m, xt_m, xv_m in pairs_list:
+                        fin_m = xt_m[np.isfinite(xt_m)]
+                        if len(fin_m) > 1 and float(np.min(fin_m)) < float(np.max(fin_m)):
+                            ms.append((_rank_key(xt_m), src_m, xt_m, xv_m))
+                    ms.sort(key=lambda r: r[0])
+                    end_m = min(64, len(ms))
+                    while 0 < end_m < len(ms) and ms[end_m - 1][0] == ms[end_m][0]:
+                        end_m -= 1
+                    return ms[:end_m]
+
+                m_oth = _to_meas(oth_pair)
+                m_em = _to_meas(enc_mod_pool)
+                xm_pairs = [(lbl, g_l, m_l) for lbl, g_l, m_l in (("xmodal_em", g_em, m_oth), ("xmodal_oth", g_oth, m_em)) if g_l and m_l]
+                if xm_pairs:
+                    xm_lvl = float(joint_level) / float(len(xm_pairs))
+                    for xm_lbl, g_l, m_l in xm_pairs:
+                        xm_res, _ = _scan(
+                            g_l, m_l, a_tr, n_va, floor=floor, level=xm_lvl, e_oof=e_tr, family_tag=xm_lbl
+                        )
+                        if xm_res["hard"]:
+                            fold_preds.extend(xm_res.get("predicates", []))
+
         if fold_preds:
             u0_tr, u1_tr, u0_va, u1_va, _ = _fuse_arm_predicates(
                 fold_preds, n_tr, n_va, k_inc=k_inc_k
@@ -859,6 +1222,7 @@ def fit_fold_local_positivity_partitions_full(
     level: float = 0.025,
     joint_level: float = 0.025,
     include_joint: bool = True,
+    use_r11_positivity_wall_sharp: bool = False,
 ):
     """Single strictly D_{-k}-local positivity partition builder for Regime B (Audit #2a P0-02).
 
@@ -890,6 +1254,7 @@ def fit_fold_local_positivity_partitions_full(
         level=level,
         joint_level=joint_level,
         include_joint=include_joint,
+        use_r11_positivity_wall_sharp=use_r11_positivity_wall_sharp,
     )
 
     ps_arr = None if prespecified_strata is None else np.asarray([str(v) for v in prespecified_strata], dtype=object)
@@ -1243,7 +1608,11 @@ def fit_fold_local_positivity_partitions_full(
                 e_va_full = np.clip(_fit_ridge_logistic(Zt_p, (a_tr == 1).astype(np.float64), Zv_p, l2=3.0), 1e-4, 1.0 - 1e-4) if n_va > 0 else np.zeros(0, dtype=np.float64)
 
                 # Quantile tail zero-arm screen strictly on inner-OOF e_tr_in -> threshold applied via tr-fitted model
-                e_q_grid = (0.04, 0.06, 0.08, 0.12, 0.16, 0.20)
+                e_q_grid = (
+                    (0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.16, 0.12, 0.08, 0.06, 0.04)
+                    if use_r11_positivity_wall_sharp
+                    else (0.04, 0.06, 0.08, 0.12, 0.16, 0.20)
+                )
                 m_eq = 2 * len(e_q_grid)
                 for q_p in e_q_grid:
                     thr_hi = float(np.quantile(e_tr_in, 1.0 - q_p))
@@ -1293,6 +1662,14 @@ def fit_fold_local_positivity_partitions_full(
                     u1_va |= e_va_full <= ov_margin
                     u0_tr |= e_tr_full >= 1.0 - ov_margin
                     u0_va |= e_va_full >= 1.0 - ov_margin
+
+            # 6. R11 Track B: Strictly D_{-k}-local exact swap-symmetric positivity CART tree
+            if use_r11_positivity_wall_sharp:
+                t0_tr, t0_va, t1_tr, t1_va = _step6_fold_local_sym_pos_tree(X_tr_f, X_va_f, a_tr)
+                u0_tr |= t0_tr
+                u0_va |= t0_va
+                u1_tr |= t1_tr
+                u1_va |= t1_va
 
         fp0[ki] = (u0_tr, u0_va)
         fp1[ki] = (u1_tr, u1_va)
