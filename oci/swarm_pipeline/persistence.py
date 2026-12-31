@@ -3501,6 +3501,8 @@ _ESTIMATOR_CFG_BOOL_KEYS = frozenset(
         "use_r10_cate_family_eb",
         "use_r10_bin_logodds_cal",
         "use_r10_prop_null_cand",
+        "use_r11_followup_wall_sharp",
+        "use_r11_positivity_wall_sharp",
     }
 )
 _ESTIMATOR_CFG_INT_KEYS = frozenset(
@@ -3611,6 +3613,12 @@ _V35_CFG_KEYS: frozenset[str] = _V33_CFG_KEYS | frozenset(
         "use_r10_prop_null_cand",
     }
 )
+_OPTIONAL_V35_CFG_KEYS: frozenset[str] = frozenset(
+    {
+        "use_r11_followup_wall_sharp",
+        "use_r11_positivity_wall_sharp",
+    }
+)
 _REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {
     "NestedSmallBaseline": _BASE_CFG_KEYS,
     "UnifiedCausalPipelineV3": _V3_CFG_KEYS,
@@ -3626,10 +3634,11 @@ def _validate_estimator_config(est_cls: str, est_cfg: Mapping[str, Any]) -> None
     """Enforce exact class-versioned estimator_config schema, types, value domains, & flag rules."""
     ctx = "manifest.state.estimator_config"
     req_keys = _REQUIRED_CFG_KEYS_BY_CLASS[est_cls]
+    opt_keys = _OPTIONAL_V35_CFG_KEYS if est_cls == "UnifiedCausalPipelineV35" else frozenset()
     if not all(isinstance(k, str) for k in est_cfg.keys()):
         raise ValueError(f"{ctx} keys must be strings")
     cfg_keys = set(est_cfg.keys())
-    disallowed = sorted(cfg_keys - req_keys)
+    disallowed = sorted(cfg_keys - (req_keys | opt_keys))
     if disallowed:
         raise ValueError(f"Disallowed estimator_config keys for {est_cls}: {disallowed}")
     missing = sorted(req_keys - cfg_keys)
