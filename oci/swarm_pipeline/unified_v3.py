@@ -74,6 +74,7 @@ from oci.swarm_pipeline.round3_components import (
     run_oof_rmst_censor_support_proposals,
 )
 from oci.swarm_pipeline.arm_calibration import (
+    _smooth_interior_prob,
     calibrate_arm_predictions,
     calibrate_continuous_midpoint_once,
     calibrate_deployed_arm_pair,
@@ -19171,16 +19172,34 @@ def _fit_outer_fold_universe(
                     if is_bin and use_r10_bin_logodds_cal and len(idx_j) > 0:
                         pj_a = np.searchsorted(oth_a, idx_j)
                         pj_b = np.searchsorted(oth_b, idx_j)
-                        p0_ja = np.clip(_combine_arm_stack(np.column_stack([m0_a[nm][pj_a] for nm in m_names_j]), w0_j, use_logit=u0_j), 1e-4, 1.0 - 1e-4)
-                        p0_jb = np.clip(_combine_arm_stack(np.column_stack([m0_b[nm][pj_b] for nm in m_names_j]), w0_j, use_logit=u0_j), 1e-4, 1.0 - 1e-4)
-                        p1_ja = np.clip(_combine_arm_stack(np.column_stack([m1_a[nm][pj_a] for nm in m_names_j]), w1_j, use_logit=u1_j), 1e-4, 1.0 - 1e-4)
-                        p1_jb = np.clip(_combine_arm_stack(np.column_stack([m1_b[nm][pj_b] for nm in m_names_j]), w1_j, use_logit=u1_j), 1e-4, 1.0 - 1e-4)
+                        raw_p0_ja = _combine_arm_stack(np.column_stack([m0_a[nm][pj_a] for nm in m_names_j]), w0_j, use_logit=u0_j)
+                        raw_p0_jb = _combine_arm_stack(np.column_stack([m0_b[nm][pj_b] for nm in m_names_j]), w0_j, use_logit=u0_j)
+                        raw_p1_ja = _combine_arm_stack(np.column_stack([m1_a[nm][pj_a] for nm in m_names_j]), w1_j, use_logit=u1_j)
+                        raw_p1_jb = _combine_arm_stack(np.column_stack([m1_b[nm][pj_b] for nm in m_names_j]), w1_j, use_logit=u1_j)
+                        if use_r11_arm_calibration:
+                            _m0_iv = A_tr < 0.5
+                            _m1_iv = ~_m0_iv
+                            _eps_iv = r11_binary_logit_eps(
+                                float(np.mean(Y_tr_s[_m0_iv])) if np.any(_m0_iv) else 0.5,
+                                float(np.mean(Y_tr_s[_m1_iv])) if np.any(_m1_iv) else 0.5,
+                            )
+                            p0_ja = np.clip(_smooth_interior_prob(raw_p0_ja, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                            p0_jb = np.clip(_smooth_interior_prob(raw_p0_jb, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                            p1_ja = np.clip(_smooth_interior_prob(raw_p1_ja, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                            p1_jb = np.clip(_smooth_interior_prob(raw_p1_jb, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                            bm_ja = np.clip(_smooth_interior_prob(0.5 * (raw_p0_ja + raw_p1_ja), eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                            bm_jb = np.clip(_smooth_interior_prob(0.5 * (raw_p0_jb + raw_p1_jb), eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
+                        else:
+                            p0_ja = np.clip(raw_p0_ja, 1e-4, 1.0 - 1e-4)
+                            p0_jb = np.clip(raw_p0_jb, 1e-4, 1.0 - 1e-4)
+                            p1_ja = np.clip(raw_p1_ja, 1e-4, 1.0 - 1e-4)
+                            p1_jb = np.clip(raw_p1_jb, 1e-4, 1.0 - 1e-4)
+                            bm_ja = np.clip(0.5 * (p0_ja + p1_ja), 1e-4, 1.0 - 1e-4)
+                            bm_jb = np.clip(0.5 * (p0_jb + p1_jb), 1e-4, 1.0 - 1e-4)
                         v_arm_j = 0.5 * (
                             float(np.mean((logit(p0_ja) - logit(p0_jb)) ** 2))
                             + float(np.mean((logit(p1_ja) - logit(p1_jb)) ** 2))
                         )
-                        bm_ja = np.clip(0.5 * (p0_ja + p1_ja), 1e-4, 1.0 - 1e-4)
-                        bm_jb = np.clip(0.5 * (p0_jb + p1_jb), 1e-4, 1.0 - 1e-4)
                         v_mid_j = float(np.mean((logit(bm_ja) - logit(bm_jb)) ** 2))
                         w_frac_j = float(len(idx_j)) / float(max(n_tr, 1))
                         if math.isfinite(v_arm_j):

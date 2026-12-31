@@ -233,7 +233,7 @@ def test_r11_05_monotone_spline_unit_symmetry_monotonicity_and_s_curve_ece() -> 
     assert abs(d_ad["b1_arm_deploy"] - d_ad_fl["b1_arm_deploy"]) <= 1e-9
 
     # Prevalence-safe r11_binary_logit_eps: exact swap & label-flip invariance + rare-event safety!
-    assert r11_binary_logit_eps(0.35, 0.62) == 0.02
+    assert r11_binary_logit_eps(0.35, 0.62) == 0.008
     assert r11_binary_logit_eps(0.35, 0.62) == r11_binary_logit_eps(0.62, 0.35)
     assert r11_binary_logit_eps(0.35, 0.62) == r11_binary_logit_eps(0.65, 0.38)
     assert abs(r11_binary_logit_eps(0.015, 0.40) - 0.003) <= 1e-12
@@ -245,7 +245,7 @@ def test_r11_05_monotone_spline_unit_symmetry_monotonicity_and_s_curve_ece() -> 
     m0_ov, m1_ov, _ = project_logit_moment_arms(u0_ov, u1_ov, u0_ov, u1_ov, 0.28, 0.72, eps=eps_ov)
     assert abs(float(np.mean(m0_ov)) - 0.28) <= 1e-11
     assert abs(float(np.mean(m1_ov)) - 0.72) <= 1e-11
-    assert float(np.min(m0_ov)) > 0.01 and float(np.max(m1_ov)) < 0.99
+    assert float(np.min(m0_ov)) > 0.004 and float(np.max(m1_ov)) < 0.996
     assert np.all(np.diff(m0_ov) > 0.0) and np.all(np.diff(m1_ov) > 0.0)
 
     # Binary Stage-4 EIV kappa_bag: on noisy high-fold-variance S2 binary (beta_raw ~ 0.65 < 0.85),
@@ -457,9 +457,9 @@ def test_r11_05_rmst_stage4_shared_calibrator_unit_dispersion_and_invariances() 
         n_outer_folds=5, inner_logit_noise_frac=0.05,
     )
     assert d_hi_nf["beta_raw"] < 0.90
-    assert d_hi_nf["kappa_raw"] > 1.50
-    assert d_hi_nf["beta_deploy"] >= 1.0, f"High fold-noise EIV must not shrink < 1.0: {d_hi_nf}"
-    assert d_lo_nf["beta_deploy"] <= d_hi_nf["beta_deploy"] - 0.10
+    assert 1.05 < d_hi_nf["kappa_raw"] <= 1.15
+    assert d_hi_nf["beta_deploy"] <= 1.0, f"Never over-stretch above 1.0 when beta_raw < 0.95: {d_hi_nf}"
+    assert d_hi_nf["beta_deploy"] > d_lo_nf["beta_deploy"] + 0.03
     # Swap symmetry with inner_logit_noise_frac
     _, d_hi_sw = fit_rmst_outer_oof_shared_calibrator(
         u1_eiv, u0_eiv, 1.0 - A, y_eiv, None, None, folds, ev_ctx=ev, alpha_star=0.0,
