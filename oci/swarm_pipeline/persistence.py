@@ -874,8 +874,14 @@ def _dec_sent_axis(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray]) -> Sent
         offset_vec=_get_arr(arrs, _req_str(d, "offset_vec", ctx, non_empty=True)),  # type: ignore[arg-type]
         sum_inv_sq=_get_arr(arrs, _req_str(d, "sum_inv_sq", ctx, non_empty=True)),  # type: ignore[arg-type]
         s_fac=_req_float(d, "s_fac", ctx),
-        tied_blocks=[(int(lo), int(hi)) for lo, hi in _req_list(d, "tied_blocks", ctx)],
-        feat_names=[str(s) for s in _req_list(d, "feat_names", ctx)],
+        tied_blocks=[
+            (
+                _as_int(_req_list_len(tb, 2, f"{ctx}.tied_blocks[{i}]")[0], f"{ctx}.tied_blocks[{i}][0]", min_val=0),
+                _as_int(tb[1], f"{ctx}.tied_blocks[{i}][1]", min_val=0),
+            )
+            for i, tb in enumerate(_req_list(d, "tied_blocks", ctx))
+        ],
+        feat_names=[_as_str(s, f"{ctx}.feat_names[{i}]") for i, s in enumerate(_req_list(d, "feat_names", ctx))],
         nystrom_mode=_req_bool(d, "nystrom_mode", ctx),
         ny_landmarks=_get_arr(arrs, _opt_str(d, "ny_landmarks", ctx, non_empty=True)),
         ny_W_L=_get_arr(arrs, _opt_str(d, "ny_W_L", ctx, non_empty=True)),
@@ -984,95 +990,114 @@ def _enc_xmodal(xm: CrossModalBilinearSpec | None, aw: _ArrayStoreWriter) -> dic
 def _dec_xmodal(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> CrossModalBilinearSpec | None:
     if d is None:
         return None
+    ctx = "xmodal_spec"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
     lin_specs = {
-        str(k): (
-            _get_arr(arrs, v["mu_raw"]),  # type: ignore[arg-type]
-            float(v["rms_row"]),
-            _get_arr(arrs, v["mu_z"]),  # type: ignore[arg-type]
-            _get_arr(arrs, v["W_proj"]),  # type: ignore[arg-type]
-            int(v["out_dim"]),
-            int(v["top_r2"]),
+        _as_str(k, f"{ctx}.lin_specs.key"): (
+            _get_arr(arrs, _req_str(v, "mu_raw", f"{ctx}.lin_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _req_float(v, "rms_row", f"{ctx}.lin_specs[{k!r}]"),
+            _get_arr(arrs, _req_str(v, "mu_z", f"{ctx}.lin_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _get_arr(arrs, _req_str(v, "W_proj", f"{ctx}.lin_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _req_int(v, "out_dim", f"{ctx}.lin_specs[{k!r}]", min_val=0),
+            _req_int(v, "top_r2", f"{ctx}.lin_specs[{k!r}]", min_val=0),
         )
-        for k, v in d["lin_specs"].items()
+        for k, v in _req_dict(d, "lin_specs", ctx).items()
     }
     quad_specs = {
-        str(k): (
-            int(v["r2"]),
-            _get_arr(arrs, v["W_orth"]),  # type: ignore[arg-type]
-            _get_arr(arrs, v["mu_q"]),  # type: ignore[arg-type]
-            float(v["rms_q"]),
-            _get_arr(arrs, v["mu_qc"]),  # type: ignore[arg-type]
-            _get_arr(arrs, v["W_proj"]),  # type: ignore[arg-type]
-            int(v["out_dim"]),
+        _as_str(k, f"{ctx}.quad_specs.key"): (
+            _req_int(v, "r2", f"{ctx}.quad_specs[{k!r}]", min_val=0),
+            _get_arr(arrs, _req_str(v, "W_orth", f"{ctx}.quad_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _get_arr(arrs, _req_str(v, "mu_q", f"{ctx}.quad_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _req_float(v, "rms_q", f"{ctx}.quad_specs[{k!r}]"),
+            _get_arr(arrs, _req_str(v, "mu_qc", f"{ctx}.quad_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _get_arr(arrs, _req_str(v, "W_proj", f"{ctx}.quad_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _req_int(v, "out_dim", f"{ctx}.quad_specs[{k!r}]", min_val=0),
         )
-        for k, v in d["quad_specs"].items()
+        for k, v in _req_dict(d, "quad_specs", ctx).items()
     }
     sp_specs = {
-        str(k): (
-            _get_arr(arrs, v["keep_mask"]),  # type: ignore[arg-type]
-            _get_arr(arrs, v["mu0"]),  # type: ignore[arg-type]
-            _get_arr(arrs, v["sd_k"]),  # type: ignore[arg-type]
-            [int(x) for x in v["ord_sp"]],
+        _as_str(k, f"{ctx}.sp_specs.key"): (
+            _get_arr(arrs, _req_str(v, "keep_mask", f"{ctx}.sp_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _get_arr(arrs, _req_str(v, "mu0", f"{ctx}.sp_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            _get_arr(arrs, _req_str(v, "sd_k", f"{ctx}.sp_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+            [_as_int(x, f"{ctx}.sp_specs[{k!r}].ord_sp[{xi}]", min_val=0) for xi, x in enumerate(_req_list(v, "ord_sp", f"{ctx}.sp_specs[{k!r}]"))],
         )
-        for k, v in d["sp_specs"].items()
+        for k, v in _req_dict(d, "sp_specs", ctx).items()
     }
     hit_specs: list[tuple[Any, ...]] = []
-    for h in d["hit_specs"]:
-        vtag = str(h["vtag"])
+    for hi_i, h in enumerate(_req_list(d, "hit_specs", ctx)):
+        h_ctx = f"{ctx}.hit_specs[{hi_i}]"
+        if not isinstance(h, dict):
+            raise ValueError(f"{h_ctx} must be a JSON object")
+        vtag = _req_str(h, "vtag", h_ctx, non_empty=True)
         if vtag in ("lin", "lin_nl", "nl_lin", "nl_nl"):
             hit_specs.append(
                 (
                     vtag,
-                    str(h["nm_a"]),
-                    str(h["nm_b"]),
-                    _get_arr(arrs, h["M0"]),
-                    _get_arr(arrs, h["w0"]),
-                    float(h["sd0"]),
-                    _get_arr(arrs, h["M1"]),
-                    _get_arr(arrs, h["w1"]),
-                    float(h["sd1"]),
-                    float(h["sgn"]),
+                    _req_str(h, "nm_a", h_ctx),
+                    _req_str(h, "nm_b", h_ctx),
+                    _get_arr(arrs, _opt_str(h, "M0", h_ctx, non_empty=True)),
+                    _get_arr(arrs, _opt_str(h, "w0", h_ctx, non_empty=True)),
+                    _req_float(h, "sd0", h_ctx),
+                    _get_arr(arrs, _opt_str(h, "M1", h_ctx, non_empty=True)),
+                    _get_arr(arrs, _opt_str(h, "w1", h_ctx, non_empty=True)),
+                    _req_float(h, "sd1", h_ctx),
+                    _req_float(h, "sgn", h_ctx),
                 )
             )
         else:
+            sp0_l: list[tuple[int, int]] = []
+            for pi, pr in enumerate(_req_list(h, "sp0", h_ctx)):
+                if not isinstance(pr, list) or len(pr) != 2:
+                    raise ValueError(f"{h_ctx}.sp0[{pi}] must be a 2-element list")
+                sp0_l.append((_as_int(pr[0], f"{h_ctx}.sp0[{pi}][0]", min_val=0), _as_int(pr[1], f"{h_ctx}.sp0[{pi}][1]", min_val=0)))
+            sp1_l: list[tuple[int, int]] = []
+            for pi, pr in enumerate(_req_list(h, "sp1", h_ctx)):
+                if not isinstance(pr, list) or len(pr) != 2:
+                    raise ValueError(f"{h_ctx}.sp1[{pi}] must be a 2-element list")
+                sp1_l.append((_as_int(pr[0], f"{h_ctx}.sp1[{pi}][0]", min_val=0), _as_int(pr[1], f"{h_ctx}.sp1[{pi}][1]", min_val=0)))
             hit_specs.append(
                 (
                     vtag,
-                    str(h["nm_a"]),
-                    str(h["nm_b"]),
-                    [(int(ii), int(jj)) for ii, jj in h["sp0"]],
-                    _get_arr(arrs, h["wsp0"]),
-                    [int(x) for x in h["aa0"]],
-                    [int(x) for x in h["ab0"]],
-                    _get_arr(arrs, h["wh0"]),
-                    float(h["sd0"]),
-                    [(int(ii), int(jj)) for ii, jj in h["sp1"]],
-                    _get_arr(arrs, h["wsp1"]),
-                    [int(x) for x in h["aa1"]],
-                    [int(x) for x in h["ab1"]],
-                    _get_arr(arrs, h["wh1"]),
-                    float(h["sd1"]),
-                    float(h["sgn"]),
+                    _req_str(h, "nm_a", h_ctx),
+                    _req_str(h, "nm_b", h_ctx),
+                    sp0_l,
+                    _get_arr(arrs, _opt_str(h, "wsp0", h_ctx, non_empty=True)),
+                    [_as_int(x, f"{h_ctx}.aa0[{xi}]", min_val=0) for xi, x in enumerate(_req_list(h, "aa0", h_ctx))],
+                    [_as_int(x, f"{h_ctx}.ab0[{xi}]", min_val=0) for xi, x in enumerate(_req_list(h, "ab0", h_ctx))],
+                    _get_arr(arrs, _opt_str(h, "wh0", h_ctx, non_empty=True)),
+                    _req_float(h, "sd0", h_ctx),
+                    sp1_l,
+                    _get_arr(arrs, _opt_str(h, "wsp1", h_ctx, non_empty=True)),
+                    [_as_int(x, f"{h_ctx}.aa1[{xi}]", min_val=0) for xi, x in enumerate(_req_list(h, "aa1", h_ctx))],
+                    [_as_int(x, f"{h_ctx}.ab1[{xi}]", min_val=0) for xi, x in enumerate(_req_list(h, "ab1", h_ctx))],
+                    _get_arr(arrs, _opt_str(h, "wh1", h_ctx, non_empty=True)),
+                    _req_float(h, "sd1", h_ctx),
+                    _req_float(h, "sgn", h_ctx),
                 )
             )
     parent_specs = [
         (
-            str(p["nm_p"]),
-            _get_arr(arrs, p["u_avg"]),  # type: ignore[arg-type]
-            float(p["mu_p"]),
-            float(p["sd_p"]),
-            float(p["sgn_p"]),
+            _req_str(p, "nm_p", f"{ctx}.parent_specs[{pi}]"),
+            _get_arr(arrs, _req_str(p, "u_avg", f"{ctx}.parent_specs[{pi}]", non_empty=True)),  # type: ignore[arg-type]
+            _req_float(p, "mu_p", f"{ctx}.parent_specs[{pi}]"),
+            _req_float(p, "sd_p", f"{ctx}.parent_specs[{pi}]"),
+            _req_float(p, "sgn_p", f"{ctx}.parent_specs[{pi}]"),
         )
-        for p in d["parent_specs"]
+        for pi, p in enumerate(_req_list(d, "parent_specs", ctx))
     ]
     sp_d = d.get("sent_pool_spec")
     sent_pool_spec = (
-        FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in sp_d["axes"]])
+        FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in _req_list(sp_d, "axes", f"{ctx}.sent_pool_spec")])
         if sp_d is not None
         else None
     )
     return CrossModalBilinearSpec(
-        pool_block_map={str(k): [str(b) for b in v] for k, v in d["pool_block_map"].items()},
+        pool_block_map={
+            _as_str(k, f"{ctx}.pool_block_map.key"): [_as_str(b, f"{ctx}.pool_block_map[{k!r}][{bi}]") for bi, b in enumerate(v)]
+            for k, v in _req_dict(d, "pool_block_map", ctx).items()
+        },
         lin_specs=lin_specs,
         quad_specs=quad_specs,
         sp_specs=sp_specs,
@@ -1145,60 +1170,76 @@ def _enc_mkl(mkl: MKLTransformSpec | None, aw: _ArrayStoreWriter) -> dict[str, A
 def _dec_mkl(d: Mapping[str, Any] | None, arrs: Mapping[str, np.ndarray]) -> MKLTransformSpec | None:
     if d is None:
         return None
+    ctx = "mkl_spec"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
 
-    def _dec_st(sd: Mapping[str, Any]) -> MKLStructKernelSpec:
+    def _dec_st(sd: Mapping[str, Any], s_ctx: str) -> MKLStructKernelSpec:
+        if not isinstance(sd, dict):
+            raise ValueError(f"{s_ctx} must be a JSON object")
         return MKLStructKernelSpec(
-            block_name=str(sd["block_name"]),
-            keep_mask=_get_arr(arrs, sd["keep_mask"]),  # type: ignore[arg-type]
-            mu=_get_arr(arrs, sd["mu"]),  # type: ignore[arg-type]
-            sd=_get_arr(arrs, sd["sd"]),  # type: ignore[arg-type]
-            Xt=_get_arr(arrs, sd["Xt"]),  # type: ignore[arg-type]
-            a2_t=_get_arr(arrs, sd["a2_t"]),  # type: ignore[arg-type]
-            med_d2=float(sd["med_d2"]),
-            med_d=float(sd["med_d"]),
-            lex_mu_raw=_get_arr(arrs, sd.get("lex_mu_raw")),
-            lex_rms_row=float(sd.get("lex_rms_row", 1.0)),
-            lex_mu_z=_get_arr(arrs, sd.get("lex_mu_z")),
-            lex_W_proj=_get_arr(arrs, sd.get("lex_W_proj")),
+            block_name=_req_str(sd, "block_name", s_ctx),
+            keep_mask=_get_arr(arrs, _req_str(sd, "keep_mask", s_ctx, non_empty=True)),  # type: ignore[arg-type]
+            mu=_get_arr(arrs, _req_str(sd, "mu", s_ctx, non_empty=True)),  # type: ignore[arg-type]
+            sd=_get_arr(arrs, _req_str(sd, "sd", s_ctx, non_empty=True)),  # type: ignore[arg-type]
+            Xt=_get_arr(arrs, _req_str(sd, "Xt", s_ctx, non_empty=True)),  # type: ignore[arg-type]
+            a2_t=_get_arr(arrs, _req_str(sd, "a2_t", s_ctx, non_empty=True)),  # type: ignore[arg-type]
+            med_d2=_req_float(sd, "med_d2", s_ctx),
+            med_d=_req_float(sd, "med_d", s_ctx),
+            lex_mu_raw=_get_arr(arrs, _opt_str(sd, "lex_mu_raw", s_ctx, non_empty=True) if "lex_mu_raw" in sd else None),
+            lex_rms_row=_as_float(sd.get("lex_rms_row", 1.0), f"{s_ctx}.lex_rms_row"),
+            lex_mu_z=_get_arr(arrs, _opt_str(sd, "lex_mu_z", s_ctx, non_empty=True) if "lex_mu_z" in sd else None),
+            lex_W_proj=_get_arr(arrs, _opt_str(sd, "lex_W_proj", s_ctx, non_empty=True) if "lex_W_proj" in sd else None),
+        )
+
+    gram_projs: list[MKLGramProjSpec] = []
+    for gi, gp in enumerate(_req_list(d, "gram_projs", ctx)):
+        g_ctx = f"{ctx}.gram_projs[{gi}]"
+        if not isinstance(gp, dict):
+            raise ValueError(f"{g_ctx} must be a JSON object")
+        tb_l: list[tuple[int, int]] = []
+        for ti, tb in enumerate(_req_list(gp, "tied_blocks", g_ctx)):
+            if not isinstance(tb, list) or len(tb) != 2:
+                raise ValueError(f"{g_ctx}.tied_blocks[{ti}] must be a 2-element list")
+            tb_l.append((_as_int(tb[0], f"{g_ctx}.tied_blocks[{ti}][0]", min_val=0), _as_int(tb[1], f"{g_ctx}.tied_blocks[{ti}][1]", min_val=0)))
+        gram_projs.append(
+            MKLGramProjSpec(
+                name=_req_str(gp, "name", g_ctx),
+                src_kind=_req_str(gp, "src_kind", g_ctx),
+                src_a=_req_str(gp, "src_a", g_ctx),
+                src_b=_req_str(gp, "src_b", g_ctx),
+                use_centered_left=_req_bool(gp, "use_centered_left", g_ctx),
+                use_has_mask=_req_bool(gp, "use_has_mask", g_ctx),
+                tr_col_mean=_get_arr(arrs, _req_str(gp, "tr_col_mean", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                tr_grand_mean=_req_float(gp, "tr_grand_mean", g_ctx),
+                h_tr=_get_arr(arrs, _opt_str(gp, "h_tr", g_ctx, non_empty=True) if "h_tr" in gp else None),
+                lm_idx=_get_arr(arrs, _opt_str(gp, "lm_idx", g_ctx, non_empty=True) if "lm_idx" in gp else None),
+                inv_sq=_get_arr(arrs, _req_str(gp, "inv_sq", g_ctx, non_empty=True)),  # type: ignore[arg-type]
+                s_fac=_req_float(gp, "s_fac", g_ctx),
+                tied_blocks=tb_l,
+            )
         )
 
     return MKLTransformSpec(
-        struct_specs={str(k): _dec_st(v) for k, v in d["struct_specs"].items()},
-        text_struct_specs={str(k): _dec_st(v) for k, v in d["text_struct_specs"].items()},
+        struct_specs={_as_str(k, f"{ctx}.struct_specs.key"): _dec_st(v, f"{ctx}.struct_specs[{k!r}]") for k, v in _req_dict(d, "struct_specs", ctx).items()},
+        text_struct_specs={_as_str(k, f"{ctx}.text_struct_specs.key"): _dec_st(v, f"{ctx}.text_struct_specs[{k!r}]") for k, v in _req_dict(d, "text_struct_specs", ctx).items()},
         sent_specs={
-            str(k): MKLSentenceKernelSpec(
-                kind=str(v["kind"]),
-                gammas=tuple(float(g) for g in v["gammas"]),
-                med_u=float(v["med_u"]),
-                tr_unique_embeds=_get_arr(arrs, v["tr_unique_embeds"]),  # type: ignore[arg-type]
-                tr_row_sent_weights=_get_arr(arrs, v["tr_row_sent_weights"]),  # type: ignore[arg-type]
-                h_tr=_get_arr(arrs, v["h_tr"]),  # type: ignore[arg-type]
-                nystrom_mode=bool(v.get("nystrom_mode", False)),
-                ny_landmarks=_get_arr(arrs, v.get("ny_landmarks")),
-                ny_W_L=_get_arr(arrs, v.get("ny_W_L")),
-                ny_Z_pat_tr=_get_arr(arrs, v.get("ny_Z_pat_tr")),
+            _as_str(k, f"{ctx}.sent_specs.key"): MKLSentenceKernelSpec(
+                kind=_req_str(v, "kind", f"{ctx}.sent_specs[{k!r}]"),
+                gammas=tuple(_as_float(g, f"{ctx}.sent_specs[{k!r}].gammas[{gi}]") for gi, g in enumerate(_req_list(v, "gammas", f"{ctx}.sent_specs[{k!r}]"))),
+                med_u=_req_float(v, "med_u", f"{ctx}.sent_specs[{k!r}]"),
+                tr_unique_embeds=_get_arr(arrs, _req_str(v, "tr_unique_embeds", f"{ctx}.sent_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+                tr_row_sent_weights=_get_arr(arrs, _req_str(v, "tr_row_sent_weights", f"{ctx}.sent_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+                h_tr=_get_arr(arrs, _req_str(v, "h_tr", f"{ctx}.sent_specs[{k!r}]", non_empty=True)),  # type: ignore[arg-type]
+                nystrom_mode=_as_bool(v.get("nystrom_mode", False), f"{ctx}.sent_specs[{k!r}].nystrom_mode"),
+                ny_landmarks=_get_arr(arrs, _opt_str(v, "ny_landmarks", f"{ctx}.sent_specs[{k!r}]", non_empty=True) if "ny_landmarks" in v else None),
+                ny_W_L=_get_arr(arrs, _opt_str(v, "ny_W_L", f"{ctx}.sent_specs[{k!r}]", non_empty=True) if "ny_W_L" in v else None),
+                ny_Z_pat_tr=_get_arr(arrs, _opt_str(v, "ny_Z_pat_tr", f"{ctx}.sent_specs[{k!r}]", non_empty=True) if "ny_Z_pat_tr" in v else None),
             )
-            for k, v in d["sent_specs"].items()
+            for k, v in _req_dict(d, "sent_specs", ctx).items()
         },
-        gram_projs=[
-            MKLGramProjSpec(
-                name=str(gp["name"]),
-                src_kind=str(gp["src_kind"]),
-                src_a=str(gp["src_a"]),
-                src_b=str(gp["src_b"]),
-                use_centered_left=bool(gp["use_centered_left"]),
-                use_has_mask=bool(gp["use_has_mask"]),
-                tr_col_mean=_get_arr(arrs, gp["tr_col_mean"]),  # type: ignore[arg-type]
-                tr_grand_mean=float(gp["tr_grand_mean"]),
-                h_tr=_get_arr(arrs, gp.get("h_tr")),
-                lm_idx=_get_arr(arrs, gp.get("lm_idx")),
-                inv_sq=_get_arr(arrs, gp["inv_sq"]),  # type: ignore[arg-type]
-                s_fac=float(gp["s_fac"]),
-                tied_blocks=[(int(lo), int(hi)) for lo, hi in gp["tied_blocks"]],
-            )
-            for gp in d["gram_projs"]
-        ],
-        block_order=tuple(str(b) for b in d["block_order"]),
+        gram_projs=gram_projs,
+        block_order=tuple(_as_str(b, f"{ctx}.block_order[{bi}]") for bi, b in enumerate(_req_list(d, "block_order", ctx))),
     )
 
 
@@ -1827,15 +1868,41 @@ def _dec_predictor(
         obj = PairSplinePredictorV2(
             scan_idx=_get_arr(arrs, _req_str(d, "scan_idx", ctx, non_empty=True)),  # type: ignore[arg-type]
             lin_idx=_get_arr(arrs, _req_str(d, "lin_idx", ctx, non_empty=True)),  # type: ignore[arg-type]
-            sp_specs=[(int(c), int(ks), float(mu), float(sd), float(q)) for c, ks, mu, sd, q in _req_list(d, "sp_specs", ctx)],
-            pair_specs=[(int(i), int(j), float(mu), float(sd)) for i, j, mu, sd in _req_list(d, "pair_specs", ctx)],
+            sp_specs=[
+                (
+                    _as_int(_req_list_len(it, 5, f"{ctx}.sp_specs[{si}]")[0], f"{ctx}.sp_specs[{si}][0]", min_val=0),
+                    _as_int(it[1], f"{ctx}.sp_specs[{si}][1]", min_val=0),
+                    _as_float(it[2], f"{ctx}.sp_specs[{si}][2]"),
+                    _as_float(it[3], f"{ctx}.sp_specs[{si}][3]"),
+                    _as_float(it[4], f"{ctx}.sp_specs[{si}][4]"),
+                )
+                for si, it in enumerate(_req_list(d, "sp_specs", ctx))
+            ],
+            pair_specs=[
+                (
+                    _as_int(_req_list_len(it, 4, f"{ctx}.pair_specs[{si}]")[0], f"{ctx}.pair_specs[{si}][0]", min_val=0),
+                    _as_int(it[1], f"{ctx}.pair_specs[{si}][1]", min_val=0),
+                    _as_float(it[2], f"{ctx}.pair_specs[{si}][2]"),
+                    _as_float(it[3], f"{ctx}.pair_specs[{si}][3]"),
+                )
+                for si, it in enumerate(_req_list(d, "pair_specs", ctx))
+            ],
             tri_mode=_req_str(d, "tri_mode", ctx, non_empty=True),
             tri_s3_idx=_get_arr(arrs, _opt_str(d, "tri_s3_idx", ctx, non_empty=True)),
             tri_m3=_get_arr(arrs, _opt_str(d, "tri_m3", ctx, non_empty=True)),
             tri_sd3=_get_arr(arrs, _opt_str(d, "tri_sd3", ctx, non_empty=True)),
             tri_dedup=_get_arr(arrs, _opt_str(d, "tri_dedup", ctx, non_empty=True)),
             tri_flips=_get_arr(arrs, _opt_str(d, "tri_flips", ctx, non_empty=True)),
-            tri_specs=[(int(i), int(j), int(kk), float(mu), float(sd)) for i, j, kk, mu, sd in _req_list(d, "tri_specs", ctx)],
+            tri_specs=[
+                (
+                    _as_int(_req_list_len(it, 5, f"{ctx}.tri_specs[{si}]")[0], f"{ctx}.tri_specs[{si}][0]", min_val=0),
+                    _as_int(it[1], f"{ctx}.tri_specs[{si}][1]", min_val=0),
+                    _as_int(it[2], f"{ctx}.tri_specs[{si}][2]", min_val=0),
+                    _as_float(it[3], f"{ctx}.tri_specs[{si}][3]"),
+                    _as_float(it[4], f"{ctx}.tri_specs[{si}][4]"),
+                )
+                for si, it in enumerate(_req_list(d, "tri_specs", ctx))
+            ],
             spline1d_specs=[
                 Spline1DRBFSpec(
                     col_in_scan=_req_int(sp1, "col_in_scan", f"{ctx}.spline1d_specs", min_val=0),
@@ -1946,11 +2013,26 @@ def _dec_predictor(
                     _req_int(es, "j_loc", f"{ctx}.ecdf_specs", min_val=0),
                     _get_arr(arrs, _req_str(es, "u_vals", f"{ctx}.ecdf_specs", non_empty=True)),  # type: ignore[misc]
                     _get_arr(arrs, _req_str(es, "cdf_v", f"{ctx}.ecdf_specs", non_empty=True)),  # type: ignore[misc]
-                    [(int(ih), float(mb), float(sb)) for ih, mb, sb in _req_list(es, "norm_specs", f"{ctx}.ecdf_specs")],
+                    [
+                        (
+                            _as_int(_req_list_len(ns_i, 3, f"{ctx}.ecdf_specs.norm_specs[{ni}]")[0], f"{ctx}.ecdf_specs.norm_specs[{ni}][0]", min_val=0),
+                            _as_float(ns_i[1], f"{ctx}.ecdf_specs.norm_specs[{ni}][1]"),
+                            _as_float(ns_i[2], f"{ctx}.ecdf_specs.norm_specs[{ni}][2]"),
+                        )
+                        for ni, ns_i in enumerate(_req_list(es, "norm_specs", f"{ctx}.ecdf_specs"))
+                    ],
                 )
                 for es in _req_list(d, "ecdf_specs", ctx)
             ],
-            pair_specs=[(int(i), int(j), float(mp), float(sp)) for i, j, mp, sp in _req_list(d, "pair_specs", ctx)],
+            pair_specs=[
+                (
+                    _as_int(_req_list_len(ps_i, 4, f"{ctx}.pair_specs[{pi}]")[0], f"{ctx}.pair_specs[{pi}][0]", min_val=0),
+                    _as_int(ps_i[1], f"{ctx}.pair_specs[{pi}][1]", min_val=0),
+                    _as_float(ps_i[2], f"{ctx}.pair_specs[{pi}][2]"),
+                    _as_float(ps_i[3], f"{ctx}.pair_specs[{pi}][3]"),
+                )
+                for pi, ps_i in enumerate(_req_list(d, "pair_specs", ctx))
+            ],
             th0=_req_float(d, "th0", ctx),
             n_steps=_req_int(d, "n_steps", ctx, min_val=0),
             eta=_req_float(d, "eta", ctx),
@@ -1982,7 +2064,13 @@ def _dec_predictor(
             int_cols=_get_arr(arrs, _req_str(d, "int_cols", ctx, non_empty=True)),  # type: ignore[arg-type]
             mu_i=_get_arr(arrs, _req_str(d, "mu_i", ctx, non_empty=True)),  # type: ignore[arg-type]
             sd_i=_get_arr(arrs, _req_str(d, "sd_i", ctx, non_empty=True)),  # type: ignore[arg-type]
-            signed_axes=[(str(bnm), int(j_ax)) for bnm, j_ax in _req_list(d, "signed_axes", ctx)],
+            signed_axes=[
+                (
+                    _as_str(_req_list_len(sa, 2, f"{ctx}.signed_axes[{si}]")[0], f"{ctx}.signed_axes[{si}][0]"),
+                    _as_int(sa[1], f"{ctx}.signed_axes[{si}][1]", min_val=0),
+                )
+                for si, sa in enumerate(_req_list(d, "signed_axes", ctx))
+            ],
             head=_dec_predictor(d["head"], arrs, lgbs, ctx=f"{ctx}.head"),
         )
     elif k == "rmst_binned":
@@ -2445,62 +2533,106 @@ def _dec_num_km(
         r11_dual = _req_bool(d, "r11_hier_dual_stats", ctx)
         if not r11_dual:
             raise ValueError(f"{ctx}.r11_hier_dual_stats must be True when present (omitted when False)")
+    def _dec_bounds3(raw_items: list[Any], b_ctx: str) -> list[tuple[float, float, bool]]:
+        out_b: list[tuple[float, float, bool]] = []
+        for bi, item in enumerate(raw_items):
+            if not isinstance(item, list) or len(item) != 3:
+                raise ValueError(f"{b_ctx}[{bi}] must be a 3-element list [lo, hi, use_log]")
+            lo_v = _as_float(item[0], f"{b_ctx}[{bi}][0]")
+            hi_v = _as_float(item[1], f"{b_ctx}[{bi}][1]")
+            if lo_v > hi_v:
+                raise ValueError(f"{b_ctx}[{bi}] has lo ({lo_v}) > hi ({hi_v})")
+            ul_v = _as_bool(item[2], f"{b_ctx}[{bi}][2]")
+            out_b.append((lo_v, hi_v, ul_v))
+        return out_b
+
+    def _dec_pos_log_bounds(raw_items: list[Any], b_ctx: str) -> list[tuple[float, float] | None]:
+        out_p: list[tuple[float, float] | None] = []
+        for bi, pb in enumerate(raw_items):
+            if pb is None:
+                out_p.append(None)
+                continue
+            if not isinstance(pb, list) or len(pb) != 2:
+                raise ValueError(f"{b_ctx}[{bi}] must be null or a 2-element list [lo, hi]")
+            lo_v = _as_float(pb[0], f"{b_ctx}[{bi}][0]")
+            hi_v = _as_float(pb[1], f"{b_ctx}[{bi}][1]")
+            if lo_v > hi_v:
+                raise ValueError(f"{b_ctx}[{bi}] has lo ({lo_v}) > hi ({hi_v})")
+            out_p.append((lo_v, hi_v))
+        return out_p
+
+    def _dec_ecdf_specs(raw_items: list[Any], e_ctx: str) -> list[tuple[int, np.ndarray, np.ndarray]]:
+        out_e: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for ei, item in enumerate(raw_items):
+            if not isinstance(item, list) or len(item) != 3:
+                raise ValueError(f"{e_ctx}[{ei}] must be a 3-element list [col, u_key, c_key]")
+            j_v = _as_int(item[0], f"{e_ctx}[{ei}][0]", min_val=0)
+            uk_v = _as_str(item[1], f"{e_ctx}[{ei}][1]", non_empty=True)
+            ck_v = _as_str(item[2], f"{e_ctx}[{ei}][2]", non_empty=True)
+            out_e.append((j_v, _get_arr(arrs, uk_v), _get_arr(arrs, ck_v)))  # type: ignore[arg-type]
+        return out_e
+
+    def _dec_rbf_specs(
+        raw_items: list[Any], r_ctx: str
+    ) -> list[tuple[int, np.ndarray, np.ndarray, list[float], list[float]]]:
+        out_r: list[tuple[int, np.ndarray, np.ndarray, list[float], list[float]]] = []
+        for ri, item in enumerate(raw_items):
+            if not isinstance(item, list) or len(item) != 5:
+                raise ValueError(f"{r_ctx}[{ri}] must be a 5-element list [col, u_key, c_key, knots, bws]")
+            j_v = _as_int(item[0], f"{r_ctx}[{ri}][0]", min_val=0)
+            uk_v = _as_str(item[1], f"{r_ctx}[{ri}][1]", non_empty=True)
+            ck_v = _as_str(item[2], f"{r_ctx}[{ri}][2]", non_empty=True)
+            if not isinstance(item[3], list) or not isinstance(item[4], list):
+                raise ValueError(f"{r_ctx}[{ri}] knots and bandwidths must be lists")
+            ks_v = [_as_float(x, f"{r_ctx}[{ri}].knots[{ki}]") for ki, x in enumerate(item[3])]
+            bws_v = [_as_float(x, f"{r_ctx}[{ri}].bws[{bi}]", min_val=0.0) for bi, x in enumerate(item[4])]
+            out_r.append((j_v, _get_arr(arrs, uk_v), _get_arr(arrs, ck_v), ks_v, bws_v))  # type: ignore[arg-type]
+        return out_r
+
     return FittedNumKMSpec(
         active=_req_bool(d, "active", ctx),
-        center_mu=_get_arr(arrs, d.get("center_mu")),
-        embs=_get_arr(arrs, d["embs"]),  # type: ignore[arg-type]
-        unit_families=[str(s) for s in d["unit_families"]],
-        slog_meds=_get_arr(arrs, d["slog_meds"]),  # type: ignore[arg-type]
-        slog_iqrs=_get_arr(arrs, d["slog_iqrs"]),  # type: ignore[arg-type]
-        is_tight=[bool(x) for x in d["is_tight"]],
-        priors=_get_arr(arrs, d.get("priors")),
-        eff_sim_threshold=float(d["eff_sim_threshold"]),
+        center_mu=_get_arr(arrs, _opt_str(d, "center_mu", ctx, non_empty=True)),
+        embs=_get_arr(arrs, _req_str(d, "embs", ctx, non_empty=True)),  # type: ignore[arg-type]
+        unit_families=[_as_str(s, f"{ctx}.unit_families[{i}]") for i, s in enumerate(_req_list(d, "unit_families", ctx))],
+        slog_meds=_get_arr(arrs, _req_str(d, "slog_meds", ctx, non_empty=True)),  # type: ignore[arg-type]
+        slog_iqrs=_get_arr(arrs, _req_str(d, "slog_iqrs", ctx, non_empty=True)),  # type: ignore[arg-type]
+        is_tight=[_as_bool(x, f"{ctx}.is_tight[{i}]") for i, x in enumerate(_req_list(d, "is_tight", ctx))],
+        priors=_get_arr(arrs, _opt_str(d, "priors", ctx, non_empty=True)),
+        eff_sim_threshold=_req_float(d, "eff_sim_threshold", ctx, min_val=-1.0, max_val=1.0),
         use_vmf_bipartite=_req_bool(d, "use_vmf_bipartite", ctx),
         use_copy_forward_dedup=_req_bool(d, "use_copy_forward_dedup", ctx),
         use_wide_unit_scale=_req_bool(d, "use_wide_unit_scale", ctx),
         use_r10_tight_scale=_req_bool(d, "use_r10_tight_scale", ctx),
-        cand_clusters=[int(c) for c in d["cand_clusters"]],
-        kept_multi=[bool(m) for m in d["kept_multi"]],
-        kept_bounds=[(float(lo), float(hi), bool(ul)) for lo, hi, ul in d["kept_bounds"]],
-        kept_pos_log_bounds=[
-            None if pb is None else (float(pb[0]), float(pb[1]))
-            for pb in d["kept_pos_log_bounds"]
-        ],
-        val_scaler=_dec_fold_scaler(d["val_scaler"], arrs),  # type: ignore[arg-type]
-        cad_scaler=_dec_fold_scaler(d["cad_scaler"], arrs),  # type: ignore[arg-type]
+        cand_clusters=[_as_int(c, f"{ctx}.cand_clusters[{i}]", min_val=0) for i, c in enumerate(_req_list(d, "cand_clusters", ctx))],
+        kept_multi=[_as_bool(m, f"{ctx}.kept_multi[{i}]") for i, m in enumerate(_req_list(d, "kept_multi", ctx))],
+        kept_bounds=_dec_bounds3(_req_list(d, "kept_bounds", ctx), f"{ctx}.kept_bounds"),
+        kept_pos_log_bounds=_dec_pos_log_bounds(_req_list(d, "kept_pos_log_bounds", ctx), f"{ctx}.kept_pos_log_bounds"),
+        val_scaler=_dec_fold_scaler(d["val_scaler"], arrs, ctx=f"{ctx}.val_scaler"),  # type: ignore[arg-type]
+        cad_scaler=_dec_fold_scaler(d["cad_scaler"], arrs, ctx=f"{ctx}.cad_scaler"),  # type: ignore[arg-type]
         r10_scale_aware=_req_bool(d, "r10_scale_aware", ctx),
         r11_hier_dual_stats=r11_dual,
-        is_pos_scale=[bool(x) for x in d["is_pos_scale"]],
-        is_const_sink=[bool(x) for x in d["is_const_sink"]],
-        proto_embs=_get_arr(arrs, d.get("proto_embs")),
-        proto_cluster_ids=_get_arr(arrs, d.get("proto_cluster_ids")),
-        coarse_ecdf_specs=[
-            (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck))  # type: ignore[misc]
-            for j, uk, ck in d["coarse_ecdf_specs"]
-        ],
-        coarse_ec_scaler=_dec_fold_scaler(d["coarse_ec_scaler"], arrs),
-        coarse_rbf_specs=[
-            (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck), [float(x) for x in ks], [float(x) for x in bws])  # type: ignore[misc]
-            for j, uk, ck, ks, bws in d["coarse_rbf_specs"]
-        ],
-        coarse_rbf_scaler=_dec_fold_scaler(d["coarse_rbf_scaler"], arrs),
-        fine_embs=_get_arr(arrs, d.get("fine_embs")),
-        fine_unit_families=[str(s) for s in d["fine_unit_families"]],
-        fine_slog_meds=_get_arr(arrs, d.get("fine_slog_meds")),
-        fine_slog_iqrs=_get_arr(arrs, d.get("fine_slog_iqrs")),
-        fine_is_tight=[bool(x) for x in d["fine_is_tight"]],
-        fine_priors=_get_arr(arrs, d.get("fine_priors")),
-        fine_cand=[int(c) for c in d["fine_cand"]],
-        fine_bounds=[(float(lo), float(hi), bool(ul)) for lo, hi, ul in d["fine_bounds"]],
-        fine_val_scaler=_dec_fold_scaler(d["fine_val_scaler"], arrs),
-        fine_ecdf_specs=[
-            (int(j), _get_arr(arrs, uk), _get_arr(arrs, ck))  # type: ignore[misc]
-            for j, uk, ck in d["fine_ecdf_specs"]
-        ],
-        fine_ec_scaler=_dec_fold_scaler(d["fine_ec_scaler"], arrs),
-        keep_cols=[int(j) for j in d["keep_cols"]],
-        val_names=[str(s) for s in d["val_names"]],
-        cad_names=[str(s) for s in d["cad_names"]],
+        is_pos_scale=[_as_bool(x, f"{ctx}.is_pos_scale[{i}]") for i, x in enumerate(_req_list(d, "is_pos_scale", ctx))],
+        is_const_sink=[_as_bool(x, f"{ctx}.is_const_sink[{i}]") for i, x in enumerate(_req_list(d, "is_const_sink", ctx))],
+        proto_embs=_get_arr(arrs, _opt_str(d, "proto_embs", ctx, non_empty=True)),
+        proto_cluster_ids=_get_arr(arrs, _opt_str(d, "proto_cluster_ids", ctx, non_empty=True)),
+        coarse_ecdf_specs=_dec_ecdf_specs(_req_list(d, "coarse_ecdf_specs", ctx), f"{ctx}.coarse_ecdf_specs"),
+        coarse_ec_scaler=_dec_fold_scaler(d["coarse_ec_scaler"], arrs, ctx=f"{ctx}.coarse_ec_scaler"),
+        coarse_rbf_specs=_dec_rbf_specs(_req_list(d, "coarse_rbf_specs", ctx), f"{ctx}.coarse_rbf_specs"),
+        coarse_rbf_scaler=_dec_fold_scaler(d["coarse_rbf_scaler"], arrs, ctx=f"{ctx}.coarse_rbf_scaler"),
+        fine_embs=_get_arr(arrs, _opt_str(d, "fine_embs", ctx, non_empty=True)),
+        fine_unit_families=[_as_str(s, f"{ctx}.fine_unit_families[{i}]") for i, s in enumerate(_req_list(d, "fine_unit_families", ctx))],
+        fine_slog_meds=_get_arr(arrs, _opt_str(d, "fine_slog_meds", ctx, non_empty=True)),
+        fine_slog_iqrs=_get_arr(arrs, _opt_str(d, "fine_slog_iqrs", ctx, non_empty=True)),
+        fine_is_tight=[_as_bool(x, f"{ctx}.fine_is_tight[{i}]") for i, x in enumerate(_req_list(d, "fine_is_tight", ctx))],
+        fine_priors=_get_arr(arrs, _opt_str(d, "fine_priors", ctx, non_empty=True)),
+        fine_cand=[_as_int(c, f"{ctx}.fine_cand[{i}]", min_val=0) for i, c in enumerate(_req_list(d, "fine_cand", ctx))],
+        fine_bounds=_dec_bounds3(_req_list(d, "fine_bounds", ctx), f"{ctx}.fine_bounds"),
+        fine_val_scaler=_dec_fold_scaler(d["fine_val_scaler"], arrs, ctx=f"{ctx}.fine_val_scaler"),
+        fine_ecdf_specs=_dec_ecdf_specs(_req_list(d, "fine_ecdf_specs", ctx), f"{ctx}.fine_ecdf_specs"),
+        fine_ec_scaler=_dec_fold_scaler(d["fine_ec_scaler"], arrs, ctx=f"{ctx}.fine_ec_scaler"),
+        keep_cols=[_as_int(j, f"{ctx}.keep_cols[{i}]", min_val=0) for i, j in enumerate(_req_list(d, "keep_cols", ctx))],
+        val_names=[_as_str(s, f"{ctx}.val_names[{i}]") for i, s in enumerate(_req_list(d, "val_names", ctx))],
+        cad_names=[_as_str(s, f"{ctx}.cad_names[{i}]") for i, s in enumerate(_req_list(d, "cad_names", ctx))],
         include_cadence=_req_bool(d, "include_cadence", ctx),
     )
 
@@ -2528,17 +2660,27 @@ def _dec_enc_map(d: Mapping[str, Any] | None) -> EncounterFeatureMap | None:
     ctx = "encounter_map"
     if not isinstance(d, dict):
         raise ValueError(f"{ctx} must be a JSON object")
+    terms_l: list[tuple[int, str]] = []
+    for ti, item in enumerate(_req_list(d, "terms", ctx)):
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError(f"{ctx}.terms[{ti}] must be a 2-element list")
+        terms_l.append((_as_int(item[0], f"{ctx}.terms[{ti}][0]", min_val=0), _as_str(item[1], f"{ctx}.terms[{ti}][1]")))
+    pairs_l: list[tuple[str, str]] = []
+    for pi, item in enumerate(_req_list(d, "pairs", ctx)):
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError(f"{ctx}.pairs[{pi}] must be a 2-element list")
+        pairs_l.append((_as_str(item[0], f"{ctx}.pairs[{pi}][0]"), _as_str(item[1], f"{ctx}.pairs[{pi}][1]")))
     return EncounterFeatureMap(
-        names=tuple(str(s) for s in _req_list(d, "names", ctx)),
-        groups=tuple(str(s) for s in _req_list(d, "groups", ctx)),
+        names=tuple(_as_str(s, f"{ctx}.names[{i}]") for i, s in enumerate(_req_list(d, "names", ctx))),
+        groups=tuple(_as_str(s, f"{ctx}.groups[{i}]") for i, s in enumerate(_req_list(d, "groups", ctx))),
         _mode=_req_str(d, "mode", ctx, allowed=ENCOUNTER_MODES),
-        _terms=tuple((int(src), str(val)) for src, val in _req_list(d, "terms", ctx)),
-        _keep=tuple(int(j) for j in _req_list(d, "keep", ctx)),
-        _means=tuple(float(v) for v in _req_list(d, "means", ctx)),
-        _scales=tuple(float(v) for v in _req_list(d, "scales", ctx)),
+        _terms=tuple(terms_l),
+        _keep=tuple(_as_int(j, f"{ctx}.keep[{i}]", min_val=0) for i, j in enumerate(_req_list(d, "keep", ctx))),
+        _means=tuple(_as_float(v, f"{ctx}.means[{i}]") for i, v in enumerate(_req_list(d, "means", ctx))),
+        _scales=tuple(_as_float(v, f"{ctx}.scales[{i}]", min_val=0.0) for i, v in enumerate(_req_list(d, "scales", ctx))),
         _rich=_req_bool(d, "rich", ctx),
-        _pairs=tuple((str(a), str(b)) for a, b in _req_list(d, "pairs", ctx)),
-        _rate_priors=tuple(float(v) for v in _req_list(d, "rate_priors", ctx)),
+        _pairs=tuple(pairs_l),
+        _rate_priors=tuple(_as_float(v, f"{ctx}.rate_priors[{i}]") for i, v in enumerate(_req_list(d, "rate_priors", ctx))),
     )
 
 
@@ -2560,20 +2702,39 @@ def _enc_mod_map(mm: ModalityPresenceMap | None) -> dict[str, Any] | None:
 def _dec_mod_map(d: Mapping[str, Any] | None) -> ModalityPresenceMap | None:
     if d is None:
         return None
+    ctx = "modality_presence_map"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
     ts_u = d.get("ts_universe", [[], [], []])
+    if not isinstance(ts_u, list) or len(ts_u) != 3 or not all(isinstance(u, list) for u in ts_u):
+        raise ValueError(f"{ctx}.ts_universe must be a 3-element list of string lists")
+    sel_ts_raw = d.get("selected_ts_channels", [])
+    if not isinstance(sel_ts_raw, list):
+        raise ValueError(f"{ctx}.selected_ts_channels must be a list")
+    sel_ts: list[tuple[int, str]] = []
+    for si, item in enumerate(sel_ts_raw):
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError(f"{ctx}.selected_ts_channels[{si}] must be a 2-element list")
+        sel_ts.append((_as_int(item[0], f"{ctx}.selected_ts_channels[{si}][0]", min_val=0), _as_str(item[1], f"{ctx}.selected_ts_channels[{si}][1]")))
+    sel_tnum_raw = d.get("selected_tnum_keys", [])
+    if not isinstance(sel_tnum_raw, list):
+        raise ValueError(f"{ctx}.selected_tnum_keys must be a list")
+    means_v = [_as_float(v, f"{ctx}.means[{i}]") for i, v in enumerate(_req_list(d, "means", ctx))]
+    scales_v = [_as_float(v, f"{ctx}.scales[{i}]", min_val=0.0) for i, v in enumerate(_req_list(d, "scales", ctx))]
+    clip_v = _as_float(d.get("clip", 6.0), f"{ctx}.clip", strictly_pos=True)
     return ModalityPresenceMap(
-        names=tuple(str(s) for s in d["names"]),
+        names=tuple(_as_str(s, f"{ctx}.names[{i}]") for i, s in enumerate(_req_list(d, "names", ctx))),
         _ts_universe=(
-            tuple(str(s) for s in ts_u[0]),
-            tuple(str(s) for s in ts_u[1]),
-            tuple(str(s) for s in ts_u[2]),
+            tuple(_as_str(s, f"{ctx}.ts_universe[0][{i}]") for i, s in enumerate(ts_u[0])),
+            tuple(_as_str(s, f"{ctx}.ts_universe[1][{i}]") for i, s in enumerate(ts_u[1])),
+            tuple(_as_str(s, f"{ctx}.ts_universe[2][{i}]") for i, s in enumerate(ts_u[2])),
         ),
-        _selected_ts_channels=tuple((int(s_idx), str(ch)) for s_idx, ch in d.get("selected_ts_channels", [])),
-        _selected_tnum_keys=tuple(str(k) for k in d.get("selected_tnum_keys", [])),
-        _keep=tuple(int(j) for j in d["keep"]),
-        _means=np.asarray(d["means"], dtype=np.float64),
-        _scales=np.asarray(d["scales"], dtype=np.float64),
-        _clip=float(d.get("clip", 6.0)),
+        _selected_ts_channels=tuple(sel_ts),
+        _selected_tnum_keys=tuple(_as_str(k, f"{ctx}.selected_tnum_keys[{i}]") for i, k in enumerate(sel_tnum_raw)),
+        _keep=tuple(_as_int(j, f"{ctx}.keep[{i}]", min_val=0) for i, j in enumerate(_req_list(d, "keep", ctx))),
+        _means=np.asarray(means_v, dtype=np.float64),
+        _scales=np.asarray(scales_v, dtype=np.float64),
+        _clip=clip_v,
     )
 
 
@@ -2676,22 +2837,28 @@ def _dec_fold(
     ctx: str = "fold",
     allow_r11_hier_dual_stats: bool = False,
 ) -> FittedFoldState:
-    eta_clip_k = float(d["eta_clip_k"])
-    is_binary = bool(d["is_binary"])
+    eta_clip_k = _req_float(d, "eta_clip_k", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True)
+    is_binary = _req_bool(d, "is_binary", ctx)
     arm0_pool_d = _req_dict(d, "arm0_pool_models", ctx)
     arm1_pool_d = _req_dict(d, "arm1_pool_models", ctx)
     arm0_pool = {
-        str(nm): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm0_pool_models[{nm!r}]")
+        _as_str(nm, f"{ctx}.arm0_pool_models.key"): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm0_pool_models[{nm!r}]")
         for nm, md in arm0_pool_d.items()
     }
     arm1_pool = {
-        str(nm): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm1_pool_models[{nm!r}]")
+        _as_str(nm, f"{ctx}.arm1_pool_models.key"): _dec_predictor(md, arrs, lgbs, ctx=f"{ctx}.arm1_pool_models[{nm!r}]")
         for nm, md in arm1_pool_d.items()
     }
+    s6_projs: dict[float, Stage6ProjectionSpec] = {}
+    for pi, item in enumerate(_req_list(d, "stage6_projections", ctx)):
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError(f"{ctx}.stage6_projections[{pi}] must be a 2-element list [alpha, spec]")
+        a_v = _as_float(item[0], f"{ctx}.stage6_projections[{pi}][0]", min_val=0.0)
+        s6_projs[a_v] = _dec_projection(item[1], arrs, ctx=f"{ctx}.stage6_projections[{a_v}]")  # type: ignore[assignment]
     return FittedFoldState(
-        fold_k=int(d["fold_k"]),
-        featurizer_state=_dec_feat_state(d["featurizer_state"], arrs),
-        exclude_cadence=bool(d["exclude_cadence"]),
+        fold_k=_req_int(d, "fold_k", ctx, min_val=0),
+        featurizer_state=_dec_feat_state(_req_dict(d, "featurizer_state", ctx), arrs),
+        exclude_cadence=_req_bool(d, "exclude_cadence", ctx),
         num_km_spec=_dec_num_km(
             d["num_km_spec"],
             arrs,
@@ -2701,9 +2868,9 @@ def _dec_fold(
         encounter_map=_dec_enc_map(d["encounter_map"]),
         modality_presence_map=_dec_mod_map(d["modality_presence_map"]),
         wide_keep_mask=_get_arr(arrs, _opt_str(d, "wide_keep_mask", ctx, non_empty=True)),
-        wide_feature_names=[str(s) for s in d["wide_feature_names"]],
-        y_loc_k=float(d["y_loc_k"]),
-        y_scale_k=float(d["y_scale_k"]),
+        wide_feature_names=[_as_str(s, f"{ctx}.wide_feature_names[{i}]") for i, s in enumerate(_req_list(d, "wide_feature_names", ctx))],
+        y_loc_k=_req_float(d, "y_loc_k", ctx),
+        y_scale_k=_req_float(d, "y_scale_k", ctx, strictly_pos=True),
         eta_clip_k=eta_clip_k,
         prop_stack=_dec_stack(
             d["prop_stack"],
@@ -2738,7 +2905,7 @@ def _dec_fold(
         arm0_pool_models=arm0_pool,
         arm1_pool_models=arm1_pool,
         pooled_s_sent_set_spec=(
-            FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in d["pooled_s_sent_set_spec"]["axes"]])
+            FittedSentenceSetSpec(axes=[_dec_sent_axis(ax, arrs) for ax in _req_list(d["pooled_s_sent_set_spec"], "axes", f"{ctx}.pooled_s_sent_set_spec")])
             if d["pooled_s_sent_set_spec"] is not None
             else None
         ),
@@ -2755,11 +2922,11 @@ def _dec_fold(
             allow_flip_prob=False,
             allow_logit_pool=False,
         ),
-        gamma_eb_in=float(d["gamma_eb_in"]),
-        has_het_dir=bool(d["has_het_dir"]),
-        ate_in=float(d["ate_in"]),
-        use_fixed_midpoint_v33=bool(d["use_fixed_midpoint_v33"]),
-        use_binary_arm_mid_direct=bool(d["use_binary_arm_mid_direct"]),
+        gamma_eb_in=_req_float(d, "gamma_eb_in", ctx, min_val=0.0),
+        has_het_dir=_req_bool(d, "has_het_dir", ctx),
+        ate_in=_req_float(d, "ate_in", ctx),
+        use_fixed_midpoint_v33=_req_bool(d, "use_fixed_midpoint_v33", ctx),
+        use_binary_arm_mid_direct=_req_bool(d, "use_binary_arm_mid_direct", ctx),
         mid_const_stack=_dec_stack(
             d["mid_const_stack"],
             arrs,
@@ -2781,12 +2948,9 @@ def _dec_fold(
             allow_logit_pool=False,
         ),
         mid_het_recal=_dec_calibrator(d["mid_het_recal"], arrs, ctx=f"{ctx}.mid_het_recal"),
-        stage6_projections={
-            float(a): _dec_projection(pr_d, arrs, ctx=f"{ctx}.stage6_projections[{a}]")  # type: ignore[misc]
-            for a, pr_d in d["stage6_projections"]
-        },
-        use_residual_midpoint=bool(d["use_residual_midpoint"]),
-        is_rmst=bool(d["is_rmst"]),
+        stage6_projections=s6_projs,
+        use_residual_midpoint=_req_bool(d, "use_residual_midpoint", ctx),
+        is_rmst=_req_bool(d, "is_rmst", ctx),
         is_binary=is_binary,
         wide_cate_keep_mask=_get_arr(arrs, _opt_str(d, "wide_cate_keep_mask", ctx, non_empty=True)),
     )
@@ -2839,21 +3003,35 @@ def _enc_positivity(ps: QueryPositivitySpec, aw: _ArrayStoreWriter, lw: _LGBStor
 
 
 def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: Mapping[str, str]) -> QueryPositivitySpec:
+    ctx = "positivity_spec"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
+    disc_specs: list[tuple[list[int], list[float], list[tuple[float, float]]]] = []
+    for di, item in enumerate(_req_list(d, "detected_discrete_cell_specs", ctx) if "detected_discrete_cell_specs" in d else []):
+        if not isinstance(item, list) or len(item) != 3 or not all(isinstance(part, list) for part in item):
+            raise ValueError(f"{ctx}.detected_discrete_cell_specs[{di}] must be a 3-element list")
+        cols_v = [_as_int(c, f"{ctx}.detected_discrete_cell_specs[{di}].cols[{ci}]", min_val=0) for ci, c in enumerate(item[0])]
+        vals_v = [_as_float(v, f"{ctx}.detected_discrete_cell_specs[{di}].vals[{vi}]") for vi, v in enumerate(item[1])]
+        scs_v: list[tuple[float, float]] = []
+        for si, sc in enumerate(item[2]):
+            if not isinstance(sc, list) or len(sc) != 2:
+                raise ValueError(f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}] must be a 2-element list")
+            scs_v.append((_as_float(sc[0], f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}][0]"), _as_float(sc[1], f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}][1]")))
+        disc_specs.append((cols_v, vals_v, scs_v))
     return QueryPositivitySpec(
-        active=bool(d["active"]),
-        eta_clip_eff=float(d["eta_clip_eff"]),
-        pos_q_thr_hi=None if d.get("pos_q_thr_hi") is None else float(d["pos_q_thr_hi"]),
-        pos_q_thr_lo=None if d.get("pos_q_thr_lo") is None else float(d["pos_q_thr_lo"]),
-        v35_enhanced=bool(d["v35_enhanced"]),
-        use_feas_gates=bool(d["use_feas_gates"]),
-        force_regime_a=bool(d["force_regime_a"]),
+        active=_req_bool(d, "active", ctx),
+        eta_clip_eff=_req_float(d, "eta_clip_eff", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
+        pos_q_thr_hi=_opt_float(d, "pos_q_thr_hi", ctx) if "pos_q_thr_hi" in d else None,
+        pos_q_thr_lo=_opt_float(d, "pos_q_thr_lo", ctx) if "pos_q_thr_lo" in d else None,
+        v35_enhanced=_req_bool(d, "v35_enhanced", ctx),
+        use_feas_gates=_req_bool(d, "use_feas_gates", ctx),
+        force_regime_a=_req_bool(d, "force_regime_a", ctx),
         prespecified_both_arms=(
-            None if d.get("prespecified_both_arms") is None else [str(s) for s in d["prespecified_both_arms"]]
+            None
+            if d.get("prespecified_both_arms") is None
+            else [_as_str(s, f"{ctx}.prespecified_both_arms[{i}]") for i, s in enumerate(_req_list(d, "prespecified_both_arms", ctx))]
         ),
-        detected_discrete_cell_specs=[
-            ([int(c) for c in cols], [float(v) for v in vals], [(float(lo), float(sp)) for lo, sp in scs])
-            for cols, vals, scs in d.get("detected_discrete_cell_specs", [])
-        ],
+        detected_discrete_cell_specs=disc_specs,
         direct_col_maps={
             int(k): DirectSupportColMapSpec(
                 col_idx=_req_int(cm, "col_idx", f"positivity_spec.direct_col_maps[{k!r}]", min_val=0),
@@ -2867,15 +3045,18 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
         },
         oof_tree_rules=[
             OOFPosTreeRuleSpec(
-                forests=[_dec_predictor(f, arrs, lgbs, ctx="positivity_spec.oof_tree_rules.forest") for f in r["forests"]],
-                sel_cols=[_get_arr(arrs, sc) for sc in r["sel_cols"]],
-                otsu_thrs=[_get_arr(arrs, ot) for ot in r["otsu_thrs"]],
-                target_lids=[[int(x) for x in tl] for tl in r["target_lids"]],
+                forests=[_dec_predictor(f, arrs, lgbs, ctx="positivity_spec.oof_tree_rules.forest") for f in _req_list(r, "forests", "positivity_spec.oof_tree_rules")],
+                sel_cols=[_get_arr(arrs, _as_str(sc, "positivity_spec.oof_tree_rules.sel_cols", non_empty=True)) for sc in _req_list(r, "sel_cols", "positivity_spec.oof_tree_rules")],
+                otsu_thrs=[_get_arr(arrs, _as_str(ot, "positivity_spec.oof_tree_rules.otsu_thrs", non_empty=True)) for ot in _req_list(r, "otsu_thrs", "positivity_spec.oof_tree_rules")],
+                target_lids=[
+                    [_as_int(x, f"positivity_spec.oof_tree_rules.target_lids[{ti}][{xi}]", min_val=0) for xi, x in enumerate(tl)]
+                    for ti, tl in enumerate(_req_list(r, "target_lids", "positivity_spec.oof_tree_rules"))
+                ],
                 keep_pos_mask=_get_arr(arrs, _req_str(r, "keep_pos_mask", "positivity_spec.oof_tree_rules", non_empty=True)),  # type: ignore[arg-type]
             )
             for r in d.get("oof_tree_rules", [])
         ],
-        detected_lexical_tokens=[str(s) for s in d.get("detected_lexical_tokens", [])],
+        detected_lexical_tokens=[_as_str(s, f"{ctx}.detected_lexical_tokens[{i}]") for i, s in enumerate(d.get("detected_lexical_tokens", []))],
         empty_pair_rules=[
             EmptyPairRuleSpec(
                 col_j=_req_int(r, "col_j", "positivity_spec.empty_pair_rules", min_val=0),
@@ -2907,17 +3088,20 @@ def _enc_prov(p: NeuralEncoderProvenance) -> dict[str, Any]:
 
 
 def _dec_prov(d: Mapping[str, Any]) -> NeuralEncoderProvenance:
+    ctx = "encoder_prov"
+    if not isinstance(d, dict):
+        raise ValueError(f"{ctx} must be a JSON object")
     return NeuralEncoderProvenance(
-        active=bool(d["active"]),
-        role=str(d["role"]),
-        model_path=d.get("model_path"),
-        weights_sha256=d.get("weights_sha256"),
-        tokenizer_bundle_sha256=d.get("tokenizer_bundle_sha256"),
-        tokenizer_json_sha256=d.get("tokenizer_json_sha256"),
-        pooling=d.get("pooling"),
-        max_length=None if d.get("max_length") is None else int(d["max_length"]),
-        chunk_overlap=None if d.get("chunk_overlap") is None else int(d["chunk_overlap"]),
-        external_custom=bool(d.get("external_custom", False)),
+        active=_req_bool(d, "active", ctx),
+        role=_req_str(d, "role", ctx, non_empty=True),
+        model_path=_opt_str(d, "model_path", ctx) if "model_path" in d else None,
+        weights_sha256=_opt_str(d, "weights_sha256", ctx) if "weights_sha256" in d else None,
+        tokenizer_bundle_sha256=_opt_str(d, "tokenizer_bundle_sha256", ctx) if "tokenizer_bundle_sha256" in d else None,
+        tokenizer_json_sha256=_opt_str(d, "tokenizer_json_sha256", ctx) if "tokenizer_json_sha256" in d else None,
+        pooling=_opt_str(d, "pooling", ctx) if "pooling" in d else None,
+        max_length=_opt_int(d, "max_length", ctx, min_val=1) if "max_length" in d else None,
+        chunk_overlap=_opt_int(d, "chunk_overlap", ctx, min_val=0) if "chunk_overlap" in d else None,
+        external_custom=_as_bool(d.get("external_custom", False), f"{ctx}.external_custom"),
     )
 
 
@@ -3118,6 +3302,10 @@ def save_fitted_state(
 
     raw_str = str(path)
     target = Path(path)
+    # ASTRA11-M2-P1-03: Reject symlink targets BEFORE resolution (including dangling symlinks
+    # where target.exists() is False, which would otherwise be followed and written through!).
+    if target.is_symlink():
+        raise ValueError(f"Save target cannot be a symlink (including dangling symlinks): {target}")
     use_dir = (
         bool(as_directory)
         if as_directory is not None
@@ -3125,14 +3313,18 @@ def save_fitted_state(
     )
 
     if use_dir:
-        target_abs = target.resolve()
-        if target.exists() and (target.is_symlink() or not target.is_dir()):
+        target_parent_abs = target.parent.resolve()
+        target_abs = (target_parent_abs / target.name) if target.name else target.resolve()
+        if target_abs.is_symlink():
+            raise ValueError(f"Directory save target cannot be a symlink: {target}")
+        if target_abs.exists() and not target_abs.is_dir():
             raise ValueError(f"Directory save target exists and is not a directory: {target}")
         target_abs.parent.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(
             tempfile.mkdtemp(prefix=f".{target_abs.name}.stage.", dir=str(target_abs.parent))
         )
         backup_parent: Path | None = None
+        backup_dir: Path | None = None
         swapped_out = False
         try:
             for fname, payload in (
@@ -3167,18 +3359,31 @@ def save_fitted_state(
                 swapped_out = False
                 shutil.rmtree(backup_parent, ignore_errors=True)
                 backup_parent = None
-        except Exception:
-            if swapped_out and backup_parent is not None:
-                backup_dir = backup_parent / "prev"
+                backup_dir = None
+        except Exception as exc:
+            # ASTRA11-M2-P1-02: Never destroy the previous valid archive if restoration fails!
+            # Retain backup_dir on disk and report its exact recoverable path in the raised error.
+            preserve_backup = False
+            rollback_err: OSError | None = None
+            if swapped_out and backup_dir is not None:
                 if backup_dir.exists() and not target_abs.exists():
                     try:
                         os.rename(backup_dir, target_abs)
-                    except OSError:
-                        pass
+                        swapped_out = False
+                    except OSError as rb_exc:
+                        rollback_err = rb_exc
+                        preserve_backup = True
+                elif backup_dir.exists():
+                    preserve_backup = True
             if stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
-            if backup_parent is not None and backup_parent.exists():
+            if (not preserve_backup) and backup_parent is not None and backup_parent.exists():
                 shutil.rmtree(backup_parent, ignore_errors=True)
+            if rollback_err is not None:
+                raise OSError(
+                    f"Directory publication failed ({exc}) and rollback to {target_abs} failed ({rollback_err}); "
+                    f"previous valid archive preserved at {backup_dir}"
+                ) from exc
             raise
         return target
 
@@ -3306,6 +3511,68 @@ def _check_exact_keys(
     missing = sorted(req - keys)
     if missing:
         raise ValueError(f"Missing required key(s) in {ctx}: {missing}")
+
+
+def _as_bool(val: Any, ctx: str) -> bool:
+    if type(val) is not bool:
+        raise ValueError(f"{ctx} must be a boolean, got {type(val).__name__} ({val!r})")
+    return val
+
+
+def _as_int(
+    val: Any,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"{ctx} must be an integer, got {type(val).__name__} ({val!r})")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{ctx} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{ctx} must be <= {max_val}, got {val}")
+    return val
+
+
+def _as_float(
+    val: Any,
+    ctx: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    strictly_pos: bool = False,
+    strictly_lt_max: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{ctx} must be a finite number, got {type(val).__name__} ({val!r})")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"{ctx} must be finite, got {val!r}")
+    if strictly_pos and fv <= 0.0:
+        raise ValueError(f"{ctx} must be > 0, got {fv}")
+    if min_val is not None and fv < min_val:
+        raise ValueError(f"{ctx} must be >= {min_val}, got {fv}")
+    if max_val is not None:
+        if strictly_lt_max and fv >= max_val:
+            raise ValueError(f"{ctx} must be < {max_val}, got {fv}")
+        if (not strictly_lt_max) and fv > max_val:
+            raise ValueError(f"{ctx} must be <= {max_val}, got {fv}")
+    return fv
+
+
+def _as_str(val: Any, ctx: str, *, non_empty: bool = False) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"{ctx} must be a string, got {type(val).__name__} ({val!r})")
+    if non_empty and not val.strip():
+        raise ValueError(f"{ctx} must be a non-empty string")
+    return val
+
+
+def _req_list_len(val: Any, expected_len: int, ctx: str) -> list[Any]:
+    if not isinstance(val, list) or len(val) != expected_len:
+        raise ValueError(f"{ctx} must be a {expected_len}-element list, got {val!r}")
+    return val
 
 
 def _req_bool(obj: Mapping[str, Any], key: str, ctx: str) -> bool:
@@ -4698,14 +4965,54 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
                 )
 
         if exp_feas and isinstance(extra.get("feasibility"), dict):
-            ate_warns = extra["feasibility"].get("ate_warnings", [])
-            if isinstance(ate_warns, list):
-                has_sp_w = "sparse_outcome_warning" in ate_warns
-                if has_sp_w != sparse_warn:
+            feas_d = extra["feasibility"]
+            ate_warns = feas_d.get("ate_warnings", [])
+            if not isinstance(ate_warns, list) or not all(isinstance(w, str) for w in ate_warns):
+                raise ValueError("manifest.state.base_extra_template.feasibility.ate_warnings must be a list of strings")
+            has_sp_w = "sparse_outcome_warning" in ate_warns
+            if has_sp_w != sparse_warn:
+                raise ValueError(
+                    f"feasibility.ate_warnings sparse_outcome_warning={has_sp_w!r} contradicts "
+                    f"base_extra_template.sparse_outcome_warning={sparse_warn!r}"
+                )
+            has_sp_ev = "sparse_rmst_events_warning" in ate_warns
+            has_low_rk = "low_horizon_risk_set_warning" in ate_warns
+            if has_sp_ev and outcome_type != "rmst":
+                raise ValueError(
+                    f"feasibility.ate_warnings sparse_rmst_events_warning=True invalid for outcome_type={outcome_type!r}"
+                )
+            if has_low_rk and outcome_type != "rmst":
+                raise ValueError(
+                    f"feasibility.ate_warnings low_horizon_risk_set_warning=True invalid for outcome_type={outcome_type!r}"
+                )
+            if has_sp_ev and exp_v34 and not sparse_warn:
+                raise ValueError(
+                    "feasibility.ate_warnings sparse_rmst_events_warning=True contradicts "
+                    "base_extra_template.sparse_outcome_warning=False under RMST boundary floor"
+                )
+            if "warnings" in extra:
+                top_warns = extra["warnings"]
+                if not isinstance(top_warns, list) or not all(isinstance(w, str) for w in top_warns):
+                    raise ValueError("manifest.state.base_extra_template.warnings must be a list of strings")
+                top_w_set = set(top_warns)
+                ate_w_set = set(ate_warns)
+                missing_top = sorted(ate_w_set - top_w_set)
+                if missing_top:
                     raise ValueError(
-                        f"feasibility.ate_warnings sparse_outcome_warning={has_sp_w!r} contradicts "
-                        f"base_extra_template.sparse_outcome_warning={sparse_warn!r}"
+                        f"feasibility.ate_warnings entries {missing_top} missing from base_extra_template.warnings"
                     )
+                for ate_key in (
+                    "sparse_outcome_warning",
+                    "sparse_rmst_events_warning",
+                    "low_horizon_risk_set_warning",
+                    "small_sample_size_warning",
+                    "low_ess_warning",
+                ):
+                    if (ate_key in top_w_set) != (ate_key in ate_w_set):
+                        raise ValueError(
+                            f"base_extra_template.warnings {ate_key}={ate_key in top_w_set!r} contradicts "
+                            f"feasibility.ate_warnings {ate_key}={ate_key in ate_w_set!r}"
+                        )
 
         se_comp_max = max(se_eif_raw, se_fold_raw, se_floor_raw, min_v_ate_se)
         if not use_jeffreys_floor:

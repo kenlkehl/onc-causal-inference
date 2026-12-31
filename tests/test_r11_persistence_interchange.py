@@ -775,6 +775,304 @@ def test_aud11_m2_p1_01_num_km_spec_strict_schema_and_cross_config_guards(tmp_pa
     )
 
 
+def test_astra11_m2_p1_01_rmst_low_horizon_risk_set_roundtrip_and_contradiction_guards(
+    tmp_path: Path,
+) -> None:
+    """ASTRA11-M2-P1-01: RMST archives with low horizon risk set (<10) but >=5 events round-trip cleanly across all presets."""
+    import runpy
+
+    mk = runpy.run_path(str(Path(__file__).resolve().parent / "test_r11_track_c_calibration.py"))[
+        "_make_three_endpoint_studies"
+    ]
+    st_rmst = mk(seed=941, n=108, nq=9, d=5)[2]
+
+    presets = {
+        "round11": lambda: UnifiedCausalPipelineV35.round11_unified(
+            n_folds=3, n_fold_jobs=1, cf_trees=20, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+        ),
+        "round10": lambda: UnifiedCausalPipelineV35.round10_unified(
+            n_folds=3, n_fold_jobs=1, cf_trees=20, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+        ),
+        "default": lambda: UnifiedCausalPipelineV35(
+            n_folds=3, n_fold_jobs=1, cf_trees=20, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+        ),
+        "round9": lambda: UnifiedCausalPipelineV35.round9_unified(
+            n_folds=3, n_fold_jobs=1, cf_trees=20, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+        ),
+        "v35_base": lambda: UnifiedCausalPipelineV35.v35_base(
+            n_folds=3, n_fold_jobs=1, cf_trees=20, use_neural_text=False, use_neural_numeric=False, neural_device="cpu"
+        ),
+    }
+    zp_r11_ref: Path | None = None
+    for pname, ctor in presets.items():
+        model = ctor().fit(st_rmst, seed=11)
+        p_orig = model.predict(st_rmst.X_manual_q)
+        if pname != "v35_base":
+            ate_w = p_orig.extra["feasibility"]["ate_warnings"]
+            assert "low_horizon_risk_set_warning" in ate_w
+            assert "sparse_outcome_warning" not in ate_w
+            assert p_orig.extra["sparse_outcome_warning"] is False
+        for as_dir, ext in ((False, ".zip"), (True, "_dir")):
+            ap = tmp_path / f"p1_01_{pname}{ext}"
+            model.save(ap, as_directory=as_dir)
+            if pname == "round11" and not as_dir:
+                zp_r11_ref = ap
+            dig = compute_saved_state_digest(ap)
+            man = build_release_manifest(ap)
+            verify_release_manifest(ap, man)
+            m_ld = UnifiedCausalPipelineV35.load_trusted(ap, expected_digest=dig)
+            p_ld = m_ld.predict(st_rmst.X_manual_q)
+            assert np.array_equal(p_orig.mu0, p_ld.mu0)
+            assert np.array_equal(p_orig.mu1, p_ld.mu1)
+
+    # Genuine archive contradictions MUST still be rejected fail-closed in both .zip and directory formats!
+    assert zp_r11_ref is not None
+    m_base, npz_b, lgb_b = _read_zip_parts(zp_r11_ref)
+
+    # 1. Injecting sparse_outcome_warning into feasibility.ate_warnings while base_extra_template is False -> REJECTED
+    m_c1 = json.loads(json.dumps(m_base))
+    m_c1["state"]["base_extra_template"]["feasibility"]["ate_warnings"].append("sparse_outcome_warning")
+    for as_dir, nm in ((False, "p1_01_c1.zip"), (True, "p1_01_c1_dir")):
+        _assert_rejected_everywhere(
+            _repack(tmp_path, m_c1, npz_b, lgb_b, name=nm, as_dir=as_dir),
+            UnifiedCausalPipelineV35,
+            "contradicts",
+        )
+
+    # 2. Removing low_horizon_risk_set_warning from feasibility.ate_warnings while warnings retains it -> REJECTED
+    m_c2 = json.loads(json.dumps(m_base))
+    m_c2["state"]["base_extra_template"]["feasibility"]["ate_warnings"] = []
+    for as_dir, nm in ((False, "p1_01_c2.zip"), (True, "p1_01_c2_dir")):
+        _assert_rejected_everywhere(
+            _repack(tmp_path, m_c2, npz_b, lgb_b, name=nm, as_dir=as_dir),
+            UnifiedCausalPipelineV35,
+            "low_horizon_risk_set_warning",
+        )
+
+    # 3. Sparse-event RMST (<5 pre-horizon events, >=5 resolved): both warnings present & round-trip passes,
+    #    and stripping sparse_rmst_events_warning or injecting RMST warning into binary archive is REJECTED!
+    rng_sp = np.random.default_rng(771)
+    n_sp, nq_sp, d_sp = 100, 8, 4
+    X_sp = rng_sp.normal(size=(n_sp + nq_sp, d_sp))
+    A_sp = (np.arange(n_sp + nq_sp) % 2).astype(np.int8)
+    T_sp = np.full(n_sp, 10.0, dtype=np.float64)
+    Ev_sp = np.zeros(n_sp, dtype=np.int8)
+    T_sp[[0, 2, 4, 1, 3, 5]] = [2.0, 4.0, 6.0, 3.0, 5.0, 7.0]
+    Ev_sp[[0, 2, 4, 1, 3, 5]] = 1
+    st_sp = FactualStudy(
+        study_id="p1_01_sparse_rmst",
+        outcome_type="rmst",
+        modality="tabular_only",
+        A_ctx=A_sp[:n_sp],
+        Y_ctx=T_sp,
+        event_time_ctx=T_sp,
+        event_indicator_ctx=Ev_sp,
+        rmst_horizon=10.0,
+        n_q=nq_sp,
+        X_manual_ctx=X_sp[:n_sp],
+        X_manual_q=X_sp[n_sp:],
+    )
+    m_sp = presets["round11"]().fit(st_sp, seed=11)
+    zp_sp = tmp_path / "p1_01_sparse.zip"
+    m_sp.save(zp_sp)
+    dig_sp = compute_saved_state_digest(zp_sp)
+    p_sp = UnifiedCausalPipelineV35.load_trusted(zp_sp, expected_digest=dig_sp).predict(st_sp.X_manual_q)
+    assert p_sp.extra["sparse_outcome_warning"] is True
+    assert "sparse_outcome_warning" in p_sp.extra["feasibility"]["ate_warnings"]
+    assert "sparse_rmst_events_warning" in p_sp.extra["feasibility"]["ate_warnings"]
+
+    m_sp_d, npz_sp, lgb_sp = _read_zip_parts(zp_sp)
+    m_sp_bad = json.loads(json.dumps(m_sp_d))
+    m_sp_bad["state"]["base_extra_template"]["feasibility"]["ate_warnings"] = ["sparse_outcome_warning"]
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_sp_bad, npz_sp, lgb_sp, name="p1_01_sp_bad.zip"),
+        UnifiedCausalPipelineV35,
+        "sparse_rmst_events_warning",
+    )
+
+    # 4. Injecting sparse_rmst_events_warning while base_extra_template.sparse_outcome_warning=False -> REJECTED
+    m_c4 = json.loads(json.dumps(m_base))
+    m_c4["state"]["base_extra_template"]["feasibility"]["ate_warnings"].append("sparse_rmst_events_warning")
+    m_c4["state"]["base_extra_template"]["warnings"].append("sparse_rmst_events_warning")
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_c4, npz_b, lgb_b, name="p1_01_c4.zip"),
+        UnifiedCausalPipelineV35,
+        "sparse_rmst_events_warning=True contradicts",
+    )
+
+
+def test_astra11_m2_p1_02_and_p1_03_directory_rollback_backup_and_dangling_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASTRA11-M2-P1-02 & P1-03: Dual rename failure retains recoverable backup; dangling target symlinks rejected."""
+    st_bin, _ = _make_open_hte_studies(seed=523, n=120, nq=8, d=4)
+    est1 = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=2, cf_trees=15, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_bin, seed=1)
+    est2 = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=2, cf_trees=15, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_bin, seed=2)
+
+    # P1-03: Dangling symlink target MUST be rejected before resolution in both dir and zip modes!
+    absent_dest = tmp_path / "absent_symlink_dest"
+    dangling_link = tmp_path / "dangling_target"
+    dangling_link.symlink_to(absent_dest, target_is_directory=True)
+    for as_dir in (True, False):
+        with pytest.raises(ValueError, match="symlink"):
+            est1.save(dangling_link, as_directory=as_dir)
+    assert dangling_link.is_symlink()
+    assert not absent_dest.exists()
+
+    # Non-dangling symlink to existing directory MUST also be rejected!
+    real_dir = tmp_path / "existing_real_dir"
+    real_dir.mkdir()
+    live_link = tmp_path / "live_dir_link"
+    live_link.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        est1.save(live_link, as_directory=True)
+    assert not (real_dir / "manifest.json").exists()
+
+    # P1-02: Dual os.rename failure (calls 2 & 3 both fail) preserves backup intact and reports its path!
+    dp = tmp_path / "atomic_dir"
+    est2.save(dp, as_directory=True)
+    dig2 = compute_saved_state_digest(dp)
+    pred2 = est2.predict(st_bin.X_manual_q)
+
+    real_rename = os.rename
+    calls = {"n": 0}
+
+    def _fail_rename_2_and_3(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        calls["n"] += 1
+        if calls["n"] in (2, 3):
+            raise OSError(f"simulated dual rename failure #{calls['n']}")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", _fail_rename_2_and_3)
+    with pytest.raises(OSError, match="previous valid archive preserved at") as exc_info:
+        est1.save(dp, as_directory=True)
+    monkeypatch.undo()
+
+    msg = str(exc_info.value)
+    backup_dir = Path(msg.split("previous valid archive preserved at ")[1].strip())
+    assert backup_dir.is_dir()
+    assert compute_saved_state_digest(backup_dir) == dig2
+    pred_rec = UnifiedCausalPipelineV35.load_trusted(backup_dir, expected_digest=dig2).predict(st_bin.X_manual_q)
+    assert np.array_equal(pred2.mu0, pred_rec.mu0)
+    assert np.array_equal(pred2.mu1, pred_rec.mu1)
+
+
+def test_astra11_m2_p1_04_strict_num_km_and_adjacent_decoder_coercions(tmp_path: Path) -> None:
+    """ASTRA11-M2-P1-04: Reject quoted nonfinite floats, bools, and out-of-domain values in NumKM & fold decoders."""
+    from oci.swarm_pipeline.fitted_predict import FittedNumKMSpec, FoldScalerSpec
+    from oci.swarm_pipeline.schema import PatientHistory, PatientNote
+
+    # Direct FittedNumKMSpec defense-in-depth guard
+    dummy_sc = FoldScalerSpec(
+        n_in=0,
+        clip_value=6.0,
+        medians=np.zeros(0),
+        loc1=np.zeros(0),
+        scale1=np.ones(0),
+        loc2=np.zeros(0),
+        scale2=np.ones(0),
+        keep_mask=np.zeros(0, dtype=bool),
+    )
+    for bad_thr in (float("nan"), float("inf"), -1.5, 1.5, True, "NaN"):  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="eff_sim_threshold"):
+            FittedNumKMSpec(
+                active=False,
+                center_mu=None,
+                embs=np.zeros((0, 1)),
+                unit_families=[],
+                slog_meds=np.zeros(0),
+                slog_iqrs=np.ones(0),
+                is_tight=[],
+                priors=None,
+                eff_sim_threshold=bad_thr,  # type: ignore[arg-type]
+                use_vmf_bipartite=False,
+                use_copy_forward_dedup=False,
+                use_wide_unit_scale=False,
+                use_r10_tight_scale=False,
+                cand_clusters=[],
+                kept_multi=[],
+                kept_bounds=[],
+                kept_pos_log_bounds=[],
+                val_scaler=dummy_sc,
+                cad_scaler=dummy_sc,
+            )
+
+    rng = np.random.default_rng(613)
+    n, nq, d = 96, 8, 4
+    X = rng.normal(0.0, 1.0, size=(n + nq, d))
+    A = rng.binomial(1, 0.5, size=n + nq).astype(np.int8)
+    crp = np.exp(rng.normal(2.0, 0.5, size=n + nq))
+    Y = rng.binomial(1, expit(0.6 * X[:, 0] + 0.3 * np.log(crp) + 0.4 * A)).astype(np.float64)
+    hists = [
+        PatientHistory(notes=(PatientNote(-5.0, "progress", f"Lab summary: CRP {float(crp[i]):.1f} mg/L today."),))
+        for i in range(n + nq)
+    ]
+    st_mm = FactualStudy(
+        study_id="r11_p1_04_numkm",
+        outcome_type="binary",
+        modality="multimodal",
+        A_ctx=A[:n],
+        Y_ctx=Y[:n],
+        n_q=nq,
+        X_manual_ctx=X[:n],
+        X_manual_q=X[n:],
+        histories_ctx=hists[:n],
+        histories_q=hists[n:],
+    )
+    est = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=2, cf_trees=15, use_neural_text=False, use_neural_numeric=True, n_fold_jobs=1
+    ).fit(st_mm, seed=3)
+    zp = tmp_path / "p1_04_valid.zip"
+    est.save(zp)
+    m_base, npz_b, lgb_b = _read_zip_parts(zp)
+
+    # Quoted nonfinite, bool, and out-of-domain eff_sim_threshold -> REJECTED across zip & dir!
+    for idx_v, bad_val in enumerate(("NaN", "1e999", "-Infinity", True, 1.5, -1.5)):
+        mb = json.loads(json.dumps(m_base))
+        mb["state"]["folds"][0]["num_km_spec"]["eff_sim_threshold"] = bad_val
+        for as_dir, nm in ((False, f"p1_04_thr_{idx_v}.zip"), (True, f"p1_04_thr_{idx_v}_dir")):
+            _assert_rejected_everywhere(
+                _repack(tmp_path, mb, npz_b, lgb_b, name=nm, as_dir=as_dir),
+                UnifiedCausalPipelineV35,
+                "eff_sim_threshold",
+            )
+
+    # Adjacent elementwise coercions in num_km_spec & fold decoder -> REJECTED!
+    nk0 = m_base["state"]["folds"][0]["num_km_spec"]
+    if nk0["is_tight"]:
+        mb_b = json.loads(json.dumps(m_base))
+        mb_b["state"]["folds"][0]["num_km_spec"]["is_tight"][0] = "yes"
+        _assert_rejected_everywhere(
+            _repack(tmp_path, mb_b, npz_b, lgb_b, name="p1_04_tight_str.zip"),
+            UnifiedCausalPipelineV35,
+            "must be a boolean",
+        )
+    if nk0["kept_bounds"]:
+        mb_kb = json.loads(json.dumps(m_base))
+        mb_kb["state"]["folds"][0]["num_km_spec"]["kept_bounds"][0][0] = "NaN"
+        _assert_rejected_everywhere(
+            _repack(tmp_path, mb_kb, npz_b, lgb_b, name="p1_04_kb_nan.zip"),
+            UnifiedCausalPipelineV35,
+            "must be a finite number",
+        )
+    for field_nm, bad_fv, pat in (
+        ("eta_clip_k", "1e999", "eta_clip_k"),
+        ("y_loc_k", "NaN", "y_loc_k"),
+        ("is_binary", "true", "must be a boolean"),
+    ):
+        mb_f = json.loads(json.dumps(m_base))
+        mb_f["state"]["folds"][0][field_nm] = bad_fv
+        _assert_rejected_everywhere(
+            _repack(tmp_path, mb_f, npz_b, lgb_b, name=f"p1_04_fold_{field_nm}.zip"),
+            UnifiedCausalPipelineV35,
+            pat,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 5. Persistence Module Static Hygiene (Zero Pickle / Zero np.empty)
 # ---------------------------------------------------------------------------

@@ -633,8 +633,11 @@ def evaluate_prefit_feasibility(
         )
         if min(n_res0, n_res1) < 5:
             reasons.append("insufficient_sample_size")
-        elif min(n_ev0, n_ev1) < 5 or min(n_risk0, n_risk1) < 10:
-            warnings_ate.append("sparse_outcome_warning")
+        else:
+            if min(n_ev0, n_ev1) < 5:
+                warnings_ate.append("sparse_rmst_events_warning")
+            if min(n_risk0, n_risk1) < 10:
+                warnings_ate.append("low_horizon_risk_set_warning")
 
     reasons_u = tuple(sorted(set(reasons)))
     warnings_u = tuple(sorted(set(warnings_ate)))

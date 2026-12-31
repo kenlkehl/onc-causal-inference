@@ -1895,6 +1895,19 @@ class FittedNumKMSpec:
     cad_names: list[str] = field(default_factory=list)
     include_cadence: bool = True
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.eff_sim_threshold, (bool, np.bool_))
+            or not isinstance(self.eff_sim_threshold, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(self.eff_sim_threshold))
+            or not (-1.0 <= float(self.eff_sim_threshold) <= 1.0)
+        ):
+            raise ValueError(
+                f"FittedNumKMSpec.eff_sim_threshold must be a finite number in [-1, 1], "
+                f"got {self.eff_sim_threshold!r}"
+            )
+        self.eff_sim_threshold = float(self.eff_sim_threshold)
+
     def transform(self, q_mentions: Any, n_rows: int) -> tuple[np.ndarray, list[str], np.ndarray, list[str]]:
         if not self.active or n_rows == 0 or self.embs.shape[0] == 0:
             return (

@@ -643,6 +643,189 @@ def test_r11_e2e_all_three_endpoints_archival_parity_invariances_and_save_load(t
     assert float(np.max(np.abs(p_rs.cate - h_mult * p_r0.cate))) <= 1e-8 * h_mult
 
 
+def test_astra11_m2_p0_04_binary_inner_fold_eps_isolation() -> None:
+    """ASTRA11-M2-P0-04: Inner-fold binary logit margin uses strictly (A_tr[idx_mj], Y_tr_s[idx_mj])."""
+    import sys
+    from oci.swarm_pipeline import unified_v3 as u3
+
+    rng = np.random.default_rng(812)
+    X_tr = rng.normal(size=(180, 5))
+    X_va = rng.normal(size=(16, 5))
+    X_q = rng.normal(size=(4, 5))
+    fnames = [f"m{j}" for j in range(5)]
+    bf_tr = u3._BlockBundle({"manual": X_tr}, {"manual": fnames}, ("manual",))
+    bf_va = u3._BlockBundle({"manual": X_va}, {"manual": fnames}, ("manual",))
+    bf_q = u3._BlockBundle({"manual": X_q}, {"manual": fnames}, ("manual",))
+    A0 = (np.arange(180) % 2).astype(np.int8)
+    Y0 = np.zeros(180, dtype=np.float64)
+    Y0[62] = 1.0
+    Y0[121] = 1.0
+    in_folds = np.repeat(np.arange(3, dtype=np.int64), 60)
+
+    def _run_capture(A_in: np.ndarray, Y_in: np.ndarray) -> dict[str, object]:
+        cap: dict[str, object] = {}
+        fn = u3._fit_outer_fold_universe
+
+        def _tracer(frame, event, arg):
+            if event == "line" and frame.f_code is fn.__code__:
+                loc = frame.f_locals
+                if (
+                    "_eps_iv" in loc
+                    and "v_arm_j" in loc
+                    and "v_mid_j" in loc
+                    and loc.get("j_f") == 0
+                    and "done" not in cap
+                ):
+                    cap["done"] = True
+                    cap["eps"] = float(loc["_eps_iv"])
+                    cap["v_arm"] = float(loc["v_arm_j"])
+                    cap["v_mid"] = float(loc["v_mid_j"])
+                    cap["p0a"] = loc["raw_p0_ja"].copy()
+                    cap["p0b"] = loc["raw_p0_jb"].copy()
+                    cap["p1a"] = loc["raw_p1_ja"].copy()
+                    cap["p1b"] = loc["raw_p1_jb"].copy()
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            fn(
+                fold_k=0,
+                bf_tr=bf_tr,
+                bf_va=bf_va,
+                bf_q=bf_q,
+                A_tr_int=A_in,
+                Y_tr_raw=Y_in,
+                t_tr_norm=None,
+                ev_tr=None,
+                outcome_type="binary",
+                mode="full",
+                alpha_grid=(0.0, 0.5, 1.0),
+                rmst_n_bins=8,
+                cf_trees=16,
+                seed=19,
+                v33_deep=True,
+                v34_hardened=True,
+                v35_enhanced=True,
+                in_folds_override=in_folds,
+                use_r10_bin_logodds_cal=True,
+                use_r11_arm_calibration=True,
+                use_r11_ate_breadth_guard=True,
+                use_r11_xmodal_k5_riesz=True,
+            )
+        finally:
+            sys.settrace(None)
+        assert cap.get("done") is True
+        return cap
+
+    base = _run_capture(A0, Y0)
+    Y_pert = Y0.copy()
+    Y_pert[:12] = 1.0
+    y_res = _run_capture(A0, Y_pert)
+    A_pert = A0.copy()
+    A_pert[:14] = 1
+    a_res = _run_capture(A_pert, Y0)
+
+    for pert_res in (y_res, a_res):
+        assert base["eps"] == pert_res["eps"]
+        assert base["v_arm"] == pert_res["v_arm"]
+        assert base["v_mid"] == pert_res["v_mid"]
+        for k in ("p0a", "p0b", "p1a", "p1b"):
+            assert np.array_equal(base[k], pert_res[k])  # type: ignore[arg-type]
+
+
+def test_astra11_m2_p0_05_stage4_calibration_cv_fold_isolation() -> None:
+    """ASTRA11-M2-P0-05: Shared Stage-4 binary & RMST CV fits have exact 0.0 validation-fold leakage."""
+    import sys
+
+    def _capture_cv(fn, keys: tuple[str, ...], *args, **kwargs) -> dict[str, np.ndarray]:
+        cap: dict[str, np.ndarray] = {}
+
+        def _tracer(frame, event, arg):
+            if event == "line" and frame.f_code is fn.__code__:
+                loc = frame.f_locals
+                if all(k in loc for k in keys) and np.all(np.isfinite(loc["oof_cal"])):
+                    for k in keys:
+                        cap[k] = loc[k].copy()
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            fn(*args, **kwargs)
+        finally:
+            sys.settrace(None)
+        assert set(cap.keys()) == set(keys)
+        return cap
+
+    rng = np.random.default_rng(445)
+    n = 150
+    ii = np.arange(n)
+    fold = ii % 5
+    A = (ii % 2).astype(np.float64)
+    x = rng.normal(size=n)
+    p0 = expit(x)
+    p1 = expit(x + 0.2)
+    w0 = np.exp(0.3 * x)
+    w1 = np.exp(-0.2 * x)
+    w0_pert = w0.copy()
+    w0_pert[fold == 0] *= 5.0
+
+    # Binary Stage-4: perturb fold-0 outcomes (0 vs 1) AND fold-0 weights across R11 & default args, alpha=1 & 0
+    Y_bin = rng.binomial(1, expit(0.8 * x - 1.0)).astype(np.float64)
+    Y_bin_0 = Y_bin.copy()
+    Y_bin_0[fold == 0] = 0.0
+    Y_bin_1 = Y_bin.copy()
+    Y_bin_1[fold == 0] = 1.0
+    bin_keys = ("oof_id", "oof_cal", "oof_beta", "oof_diff", "oof_spline")
+    for r11_flag in (False, True):
+        for alpha_v in (1.0, 0.0):
+            c0 = _capture_cv(
+                fit_binary_outer_oof_shared_calibrator,
+                bin_keys,
+                p0, p1, A, Y_bin_0, w0, w1, fold,
+                alpha_star=alpha_v,
+                use_r11_arm_calibration=r11_flag,
+            )
+            c1 = _capture_cv(
+                fit_binary_outer_oof_shared_calibrator,
+                bin_keys,
+                p0, p1, A, Y_bin_1, w0_pert, w1, fold,
+                alpha_star=alpha_v,
+                use_r11_arm_calibration=r11_flag,
+            )
+            for k in bin_keys:
+                assert float(np.max(np.abs(c0[k][fold == 0] - c1[k][fold == 0]))) == 0.0
+
+    # RMST Stage-4: perturb fold-0 event indicators (0 vs 1), outcomes, AND weights across alpha=1 & 0
+    Y_rmst = expit(0.8 * x - 0.4)
+    Y_rmst_p = Y_rmst.copy()
+    Y_rmst_p[fold == 0] = 0.99
+    ev_base = (ii % 4 == 0).astype(np.int8)
+    ev_0 = ev_base.copy()
+    ev_0[fold == 0] = 0
+    ev_1 = ev_base.copy()
+    ev_1[fold == 0] = 1
+    rmst_keys = ("oof_id", "oof_cal", "oof_th_id", "oof_th_cal")
+    for alpha_v in (1.0, 0.0):
+        r0 = _capture_cv(
+            fit_rmst_outer_oof_shared_calibrator,
+            rmst_keys,
+            p0, p1, A, Y_rmst, w0, w1, fold,
+            ev_ctx=ev_0,
+            alpha_star=alpha_v,
+            inner_logit_noise_frac=0.75,
+        )
+        r1 = _capture_cv(
+            fit_rmst_outer_oof_shared_calibrator,
+            rmst_keys,
+            p0, p1, A, Y_rmst_p, w0_pert, w1, fold,
+            ev_ctx=ev_1,
+            alpha_star=alpha_v,
+            inner_logit_noise_frac=0.75,
+        )
+        for k in rmst_keys:
+            assert float(np.max(np.abs(r0[k][fold == 0] - r1[k][fold == 0]))) == 0.0
+
+
 def test_r11_track_c_static_hygiene_and_ast_audit() -> None:
     root = Path(__file__).resolve().parents[1] / "oci" / "swarm_pipeline"
     for fname in ("arm_calibration.py", "fitted_predict.py", "persistence.py", "unified_v3.py"):

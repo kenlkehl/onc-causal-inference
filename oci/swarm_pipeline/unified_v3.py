@@ -19444,11 +19444,13 @@ def _fit_outer_fold_universe(
                         raw_p1_ja = _combine_arm_stack(np.column_stack([m1_a[nm][pj_a] for nm in m_names_j]), w1_j, use_logit=u1_j)
                         raw_p1_jb = _combine_arm_stack(np.column_stack([m1_b[nm][pj_b] for nm in m_names_j]), w1_j, use_logit=u1_j)
                         if use_r11_arm_calibration:
-                            _m0_iv = A_tr < 0.5
+                            _a_iv = A_tr[idx_mj]
+                            _y_iv = Y_tr_s[idx_mj]
+                            _m0_iv = _a_iv < 0.5
                             _m1_iv = ~_m0_iv
                             _eps_iv = r11_binary_logit_eps(
-                                float(np.mean(Y_tr_s[_m0_iv])) if np.any(_m0_iv) else 0.5,
-                                float(np.mean(Y_tr_s[_m1_iv])) if np.any(_m1_iv) else 0.5,
+                                float(np.mean(_y_iv[_m0_iv])) if np.any(_m0_iv) else 0.5,
+                                float(np.mean(_y_iv[_m1_iv])) if np.any(_m1_iv) else 0.5,
                             )
                             p0_ja = np.clip(_smooth_interior_prob(raw_p0_ja, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
                             p0_jb = np.clip(_smooth_interior_prob(raw_p0_jb, eps=_eps_iv), _eps_iv, 1.0 - _eps_iv)
@@ -26487,6 +26489,7 @@ class _OutsideInCausalPipelineBase:
                     use_r11_arm_calibration=use_r11_arm_cal,
                     overlap_logit_var=ov_var_s4_mean,
                     logit_eps=s4_bin_logit_eps,
+                    fold_local_cv_penalties=use_r11_arm_cal,
                 )
                 beta_pre = float(s4_bin_preview[1].get("beta_deploy", 1.0)) if s4_bin_preview[1] else 1.0
                 if math.isfinite(beta_pre) and beta_pre > 1.0:
@@ -26578,6 +26581,7 @@ class _OutsideInCausalPipelineBase:
                     use_r11_arm_calibration=use_r11_arm_cal,
                     overlap_logit_var=ov_var_s4_mean,
                     logit_eps=s4_bin_logit_eps,
+                    fold_local_cv_penalties=use_r11_arm_cal,
                 )
             if s4_spec_d is not None:
                 if s4_spec_d.get("kind") == "arm_pair_logit_platt" and alpha_star > 0.0:
