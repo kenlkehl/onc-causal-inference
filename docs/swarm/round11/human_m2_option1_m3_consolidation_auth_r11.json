@@ -1,0 +1,37 @@
+{
+  "schema_version": "oci_human_exception_auth_v1",
+  "authorization_id": "R11-M2-OPT1-M3-CONSOLIDATION-AUTH-20261231T211506Z",
+  "round": 11,
+  "milestone": "M2_MIDDEV_AUDIT_2_CYCLE_2_TO_M3_CONSOLIDATION",
+  "decision_option": "Option 1 (Option 1b: Remediate all 3 open Cycle-2 findings + unanimous internal 0/0/0 co-sign, then consolidate external verification directly into M3a Freeze + M3b Pre-Freeze External Astra Audit #3)",
+  "authorized_by": "human_user",
+  "authorized_utc": "2026-12-31T21:15:06Z",
+  "expires_utc": "2027-01-01T23:59:59Z",
+  "reviewed_commit": "4e51b7cfabafe4da830a4dc9e46d7ba94d310575",
+  "reviewed_oci_tree_sha1": "86000f34eb506a0ad2ec05d253320a31546228af",
+  "candidate_config_sha256": "77c7727c594ff10bca69c5da32bf5fc85639289dd240ce8bc639aad80e76fb10",
+  "external_cycles_used_m2": 2,
+  "evidence_sha256s": {
+    "astra_audit_02_middev_c1": "2b1496b6b42e927c9f3889dfd581726e7061b82bbd14b016c6152f1ad17bd570",
+    "astra_audit_02_middev_c2": "284bcbb86a61d77c2d6e143448e46c2f877bc6545dc5d5a29361163645a1d0bc",
+    "internal_audit_02_middev": "2079daba9658bf42674fff34fe905afd52979ea86183a027c132a7fcad5e8260",
+    "honesty_r11": "13476e26af0dc04011dede03e3b68ca25ffb57f049562133bebc2db1484a2edc"
+  },
+  "open_findings_required_closed_before_m3a": [
+    "ASTRA11-M2-C2-P0-01",
+    "ASTRA11-M2-C2-P0-02",
+    "ASTRA11-M2-C2-P1-01"
+  ],
+  "mandatory_preconditions": [
+    "All 3 open findings (ASTRA11-M2-C2-P0-01, ASTRA11-M2-C2-P0-02, ASTRA11-M2-C2-P1-01) remediated with exact regression tests reproducing Astra's counterexamples to 0.0 / 100% rejection",
+    "Unanimous internal 0/0/0 verification and co-sign by both honesty-r11 and auditor-r11 on spotless refreshed r11-freeze preserving 12/12 0.0 ULP archival parity and 4/4 frozen v2 goldens",
+    "Independent External Astra Pre-Freeze Audit #3 (fresh M3 budget) verifies 0/0/0 closure of all 3 findings, all 6/6 deferred [HOLD: R11_HARNESS_C3_PRE_M3] harness items, and full M3 freeze before any blind unseal"
+  ],
+  "non_waivable_holds_preserved": [
+    "[HOLD: R11_HARNESS_C3_PRE_M3]",
+    "[VETO/HOLD: R11_SEALED_UNSEAL]"
+  ],
+  "waives_scientific_p0": false,
+  "waives_sealed_unseal_gate": false,
+  "waives_promotion_gate": false
+}
