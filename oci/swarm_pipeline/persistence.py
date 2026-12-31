@@ -3825,7 +3825,7 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             est_cfg["use_copy_forward_dedup"]
             or est_cfg["use_paraphrase_numkm"]
             or est_cfg["use_r10_scale_aware_numkm"]
-            or est_cfg["use_r11_hier_numkm"]
+            or bool(est_cfg.get("use_r11_hier_numkm", False))
         )
         if exp_v35
         else False

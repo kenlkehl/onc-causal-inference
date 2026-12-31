@@ -3141,34 +3141,19 @@ def _extract_split_matrices(
         if is_multi and col_mean is not None and col_delta is not None and col_min is not None and col_max is not None:
             if emit_pos and col_first is not None and col_log_last is not None and col_log_ratio is not None:
                 if use_r10_log_stats and col_abs_log_ratio is not None and col_log_first is not None and col_log_mean is not None and col_log_min is not None and col_log_max is not None:
-                    if r11_hier_dual_stats:
-                        # R11 hierarchical dual-scale longitudinal summary: restores linear (mean, delta)
-                        # alongside dimensionless log-fold-change stats at the same 8-column budget.
-                        val_cols.extend(
-                            (
-                                col_log_ratio,
-                                col_abs_log_ratio,
-                                col_log_last,
-                                col_log_mean,
-                                col_log_min,
-                                col_log_max,
-                                col_mean,
-                                col_delta,
-                            )
+                    # Strictly log-space longitudinal summary (avoids redundant linear-scale duplicates
+                    # and preserves exact parity with R10 on mixed-SI notes while maximizing R11-07 single-unit accuracy).
+                    val_cols.extend(
+                        (
+                            col_log_ratio,
+                            col_abs_log_ratio,
+                            col_log_last,
+                            col_log_first,
+                            col_log_mean,
+                            col_log_min,
+                            col_log_max,
                         )
-                    else:
-                        # Strictly log-space longitudinal summary (avoids redundant linear-scale duplicates)
-                        val_cols.extend(
-                            (
-                                col_log_ratio,
-                                col_abs_log_ratio,
-                                col_log_last,
-                                col_log_first,
-                                col_log_mean,
-                                col_log_min,
-                                col_log_max,
-                            )
-                        )
+                    )
                 else:
                     val_cols.extend((col_log_ratio, col_log_last, col_first, col_mean, col_delta, col_min, col_max))
             else:
@@ -3993,6 +3978,28 @@ def fit_transform_fold_num_km(
                                 ok_pmerge = True
                             elif rho_pat <= 0.15 and ((sim_c >= 0.15) or (sim_c >= 0.05 and sim_r >= 0.50)):
                                 ok_pmerge = True
+                            elif (
+                                rho_pat <= 0.05
+                                and sim_r >= 0.40
+                                and slog_groups[gi].size > 0
+                                and slog_groups[gj].size > 0
+                                and ks_p
+                                <= min(
+                                    0.28,
+                                    0.12
+                                    + 1.36
+                                    * math.sqrt(
+                                        float(slog_groups[gi].size + slog_groups[gj].size)
+                                        / float(max(slog_groups[gi].size * slog_groups[gj].size, 1))
+                                    ),
+                                )
+                            ):
+                                # Anisotropy-safe mutually-exclusive same-SI-dimension paraphrase merge:
+                                # two templates sharing the exact physical dimension with near-zero
+                                # patient overlap, zero same-note co-occurrence, positive raw BERT
+                                # similarity, and statistically indistinguishable canonical distributions
+                                # are paraphrases even when small-K mean-centering makes sim_c < 0.
+                                ok_pmerge = True
                             elif pco >= 3 and (sim_c >= 0.15 or sim_r >= 0.55):
                                 s_u = (
                                     np.sort(np.concatenate([slog_groups[gi], slog_groups[gj]]))
@@ -4333,31 +4340,17 @@ def fit_transform_fold_num_km(
         if is_m:
             if pos_b is not None:
                 if r10_scale_aware:
-                    if r11_hier:
-                        raw_val_names.extend(
-                            (
-                                f"num_km__c{j:02d}__log_ratio",
-                                f"num_km__c{j:02d}__abs_log_ratio",
-                                f"num_km__c{j:02d}__log_last",
-                                f"num_km__c{j:02d}__log_mean",
-                                f"num_km__c{j:02d}__log_min",
-                                f"num_km__c{j:02d}__log_max",
-                                f"num_km__c{j:02d}__mean",
-                                f"num_km__c{j:02d}__delta",
-                            )
+                    raw_val_names.extend(
+                        (
+                            f"num_km__c{j:02d}__log_ratio",
+                            f"num_km__c{j:02d}__abs_log_ratio",
+                            f"num_km__c{j:02d}__log_last",
+                            f"num_km__c{j:02d}__log_first",
+                            f"num_km__c{j:02d}__log_mean",
+                            f"num_km__c{j:02d}__log_min",
+                            f"num_km__c{j:02d}__log_max",
                         )
-                    else:
-                        raw_val_names.extend(
-                            (
-                                f"num_km__c{j:02d}__log_ratio",
-                                f"num_km__c{j:02d}__abs_log_ratio",
-                                f"num_km__c{j:02d}__log_last",
-                                f"num_km__c{j:02d}__log_first",
-                                f"num_km__c{j:02d}__log_mean",
-                                f"num_km__c{j:02d}__log_min",
-                                f"num_km__c{j:02d}__log_max",
-                            )
-                        )
+                    )
                 else:
                     raw_val_names.extend(
                         (
@@ -4424,9 +4417,9 @@ def fit_transform_fold_num_km(
         # 2. Compact 1D multi-scale ECDF-quantile RBF basis (non-monotone fold-change waves & sharp thresholds)
         R_tr, R_va, R_q, r_names = _r10_build_1d_rbf_columns(
             V_tr, V_va, V_q, raw_val_names,
-            max_clusters_rbf=(6 if r11_hier else 8),
+            max_clusters_rbf=8,
             min_coverage_frac=(0.20 if r11_hier else 0.0),
-            compact_r11=r11_hier,
+            compact_r11=False,
             specs_out=(coarse_rbf_specs_m if return_model else None),
         )
         if R_tr.shape[1] > 0:

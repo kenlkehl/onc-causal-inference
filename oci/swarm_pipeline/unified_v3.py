@@ -8345,6 +8345,34 @@ def _extract_r10_xmodal_pools_single(bf: _BlockBundle) -> list[tuple[str, np.nda
     return out
 
 
+def _maybe_additive_loo_residual(
+    pools_tr: Sequence[tuple[str, np.ndarray]],
+    y_raw: np.ndarray,
+    *,
+    is_binary: bool,
+    min_r2: float = 0.12,
+) -> tuple[np.ndarray, bool]:
+    """Return LOO additive residual ONLY when additive main effects explain >= min_r2 variance.
+
+    Prevents zero-additive-signal orthogonal F4 draws from losing SNR to high-dimensional
+    ridge estimation noise, while still unveiling interactions masked by strong additive
+    main effects (exact A <-> 1-A and affine-Y invariant, strictly tr-only).
+    """
+    yc = np.asarray(y_raw, dtype=np.float64).reshape(-1)
+    yc = yc - float(np.mean(yc))
+    v_raw = float(np.var(yc))
+    if (not math.isfinite(v_raw)) or v_raw <= 1e-12:
+        return yc, False
+    r_loo = fit_strict_additive_loo_residual(pools_tr, y_raw, is_binary=is_binary)
+    if r_loo is None or r_loo.shape != yc.shape or not np.all(np.isfinite(r_loo)):
+        return yc, False
+    v_res = float(np.var(r_loo - float(np.mean(r_loo))))
+    r2_add = 1.0 - v_res / v_raw
+    if math.isfinite(r2_add) and r2_add >= float(min_r2):
+        return r_loo, True
+    return yc, False
+
+
 def _build_r10_xmodal_pools_multi(
     bf_tr: _BlockBundle,
     bf_evs: Sequence[_BlockBundle | None],
@@ -8589,9 +8617,10 @@ class _ExactTimeRMSTArmModel:
             )
             if len(pools_rmst) >= 2:
                 tvecs_r = [M_1, M_2] if ((not is_censor) and float(np.std(M_2)) > 1e-12) else [M_1]
-                if self.use_r11_xmodal_k5_riesz and (not is_censor):
-                    r_m1 = fit_strict_additive_loo_residual(pools_rmst, M_1, is_binary=False)
-                    if r_m1 is not None:
+                use_r11_rmst_k5 = bool(self.use_r11_xmodal_k5_riesz and (not is_censor) and bf.n_rows >= 60)
+                if use_r11_rmst_k5:
+                    r_m1, used_r11_m1 = _maybe_additive_loo_residual(pools_rmst, M_1, is_binary=False)
+                    if used_r11_m1:
                         tvecs_r = [*tvecs_r, r_m1]
                     k_cf_r: int | None = None
                 else:
@@ -8604,7 +8633,7 @@ class _ExactTimeRMSTArmModel:
                     include_rbf=(not is_censor),
                     return_parents=False,
                     k_cf_override=k_cf_r,
-                    use_r11_k5=bool(self.use_r11_xmodal_k5_riesz and (not is_censor)),
+                    use_r11_k5=use_r11_rmst_k5,
                 )
                 if z_xb_r.shape[1] > 0:
                     ad._r10_xmodal_model = d_xb_r.get("model")
@@ -9822,6 +9851,8 @@ class _ExactTimeRMSTArmModel:
             oof_l_pcox = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
             oof_l_plgb = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
             track_oof_sum = enable_lowdof
+            track_oof_grid = bool(track_oof_sum and self.use_r11_xmodal_k5_riesz)
+            u_dr_grid = np.linspace(0.0, 1.0, 33, dtype=np.float64) if track_oof_grid else None
             oof_s_km = np.full(bf_a.n_rows, np.nan, dtype=np.float64) if track_oof_sum else None
             oof_s_ph = {lam: np.full(bf_a.n_rows, np.nan, dtype=np.float64) for lam in lam_grid} if track_oof_sum else None
             oof_s_nph = {lam: np.full(bf_a.n_rows, np.nan, dtype=np.float64) for lam in lam_grid} if track_oof_sum else None
@@ -9831,7 +9862,17 @@ class _ExactTimeRMSTArmModel:
             oof_s_lgb = np.full(bf_a.n_rows, np.nan, dtype=np.float64) if track_oof_sum else None
             oof_s_pcox = np.full(bf_a.n_rows, np.nan, dtype=np.float64) if track_oof_sum else None
             oof_s_plgb = np.full(bf_a.n_rows, np.nan, dtype=np.float64) if track_oof_sum else None
+            oof_g_km = np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) if track_oof_grid else None
+            oof_g_ph = {lam: np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) for lam in lam_grid} if track_oof_grid else None
+            oof_g_nph = {lam: np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) for lam in lam_grid} if track_oof_grid else None
+            oof_g_inter = {lam: np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) for lam in lam_inter_grid} if track_oof_grid else None
+            oof_g_ld_ph = {lam: np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) for lam in lam_ld_grid} if track_oof_grid else None
+            oof_g_ld_nph = {lam: np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) for lam in lam_ld_grid} if track_oof_grid else None
+            oof_g_lgb = np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) if track_oof_grid else None
+            oof_g_pcox = np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) if track_oof_grid else None
+            oof_g_plgb = np.full((bf_a.n_rows, 33), np.nan, dtype=np.float64) if track_oof_grid else None
             oof_summary_out: np.ndarray | None = None
+            oof_s_grid_out: np.ndarray | None = None
             lgb_ok_all = True
             inter_ok_all = True
             ld_ok_all = enable_lowdof
@@ -9872,6 +9913,22 @@ class _ExactTimeRMSTArmModel:
                     assert dt_beval is not None
                     return np.clip((0.5 * (S_e[:, :-1] + S_e[:, 1:])) @ dt_beval, 1e-6, 1.0 - 1e-6)
 
+                if track_oof_grid:
+                    assert u_dr_grid is not None
+                    idx_u_hi = np.clip(np.searchsorted(b_eval, u_dr_grid, side="right"), 1, len(b_eval) - 1)
+                    idx_u_lo = idx_u_hi - 1
+                    den_u = np.maximum(b_eval[idx_u_hi] - b_eval[idx_u_lo], 1e-12)
+                    alpha_u = np.clip((u_dr_grid - b_eval[idx_u_lo]) / den_u, 0.0, 1.0)
+
+                    def _interp_s_grid(S_e: np.ndarray) -> np.ndarray:
+                        S_u = (1.0 - alpha_u[None, :]) * S_e[:, idx_u_lo] + alpha_u[None, :] * S_e[:, idx_u_hi]
+                        S_u = np.clip(S_u, 1e-6, 1.0)
+                        S_u[:, 0] = 1.0
+                        return np.minimum.accumulate(S_u, axis=1)
+                else:
+                    def _interp_s_grid(S_e: np.ndarray) -> np.ndarray:
+                        return S_e
+
                 bf_itr, bf_iva = bf_a.slice_rows(itr), bf_a.slice_rows(iva)
                 sent_itr = sent_a.slice_rows(itr) if (sent_a is not None and sent_a.active) else None
                 sent_iva = sent_a.slice_rows(iva) if (sent_a is not None and sent_a.active) else None
@@ -9896,6 +9953,8 @@ class _ExactTimeRMSTArmModel:
                 )
                 if oof_s_km is not None:
                     oof_s_km[iva] = S_km_t if is_censor else _sum_s_edges(S_km_edges)
+                if oof_g_km is not None:
+                    oof_g_km[iva] = _interp_s_grid(S_km_edges)
 
                 phi_tr = _smooth_time_basis_v33(grid_tr)
                 for lam in lam_grid:
@@ -9907,6 +9966,8 @@ class _ExactTimeRMSTArmModel:
                     )
                     if oof_s_ph is not None:
                         oof_s_ph[lam][iva] = _sum_s_edges(S_ph_e)
+                    if oof_g_ph is not None:
+                        oof_g_ph[lam][iva] = _interp_s_grid(S_ph_e)
 
                     l0_n, c_n = fit_compact(Z_itr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, phi_tr, lam)
                     S_nph_e = np.ones((n_va_i, len(b_eval)), dtype=np.float64)
@@ -9916,6 +9977,8 @@ class _ExactTimeRMSTArmModel:
                     )
                     if oof_s_nph is not None:
                         oof_s_nph[lam][iva] = _sum_s_edges(S_nph_e)
+                    if oof_g_nph is not None:
+                        oof_g_nph[lam][iva] = _interp_s_grid(S_nph_e)
 
                 if enable_cox_inter:
                     M1_itr, _ = self._nelson_aalen_martingale_residuals(t_a[itr], ev_a[itr], is_censor=is_censor)
@@ -9937,6 +10000,8 @@ class _ExactTimeRMSTArmModel:
                         )
                         if oof_s_inter is not None:
                             oof_s_inter[lam][iva] = _sum_s_edges(S_in_e)
+                        if oof_g_inter is not None:
+                            oof_g_inter[lam][iva] = _interp_s_grid(S_in_e)
                 else:
                     inter_ok_all = False
 
@@ -9957,6 +10022,8 @@ class _ExactTimeRMSTArmModel:
                     )
                     if oof_s_lgb is not None:
                         oof_s_lgb[iva] = _sum_s_edges(S_lgb_e)
+                    if oof_g_lgb is not None:
+                        oof_g_lgb[iva] = _interp_s_grid(S_lgb_e)
                 else:
                     lgb_ok_all = False
 
@@ -9974,6 +10041,8 @@ class _ExactTimeRMSTArmModel:
                             )
                             if oof_s_ld_ph is not None:
                                 oof_s_ld_ph[lam][iva] = _sum_s_edges(S_lp_e)
+                            if oof_g_ld_ph is not None:
+                                oof_g_ld_ph[lam][iva] = _interp_s_grid(S_lp_e)
                             l0_ln, c_ln = fit_compact(Z_ld_tr, r_tr, hr_tr, hp_tr, nr_tr, ds_tr, phi_tr, lam)
                             S_ln_e = np.ones((n_va_i, len(b_eval)), dtype=np.float64)
                             S_ln_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(Z_ld_va, grid_tr, l0_ln, c_ln, True, b_pos)
@@ -9982,6 +10051,8 @@ class _ExactTimeRMSTArmModel:
                             )
                             if oof_s_ld_nph is not None:
                                 oof_s_ld_nph[lam][iva] = _sum_s_edges(S_ln_e)
+                            if oof_g_ld_nph is not None:
+                                oof_g_ld_nph[lam][iva] = _interp_s_grid(S_ln_e)
                     else:
                         ld_ok_all = False
 
@@ -10001,6 +10072,8 @@ class _ExactTimeRMSTArmModel:
                             )
                             if oof_s_pcox is not None:
                                 oof_s_pcox[iva] = _sum_s_edges(S_pc_e)
+                            if oof_g_pcox is not None:
+                                oof_g_pcox[iva] = _interp_s_grid(S_pc_e)
                         else:
                             pcox_ok_all = False
                         if S_pl_pos is not None:
@@ -10011,6 +10084,8 @@ class _ExactTimeRMSTArmModel:
                             )
                             if oof_s_plgb is not None:
                                 oof_s_plgb[iva] = _sum_s_edges(S_pl_e)
+                            if oof_g_plgb is not None:
+                                oof_g_plgb[iva] = _interp_s_grid(S_pl_e)
                         else:
                             plgb_ok_all = False
                     else:
@@ -10111,6 +10186,27 @@ class _ExactTimeRMSTArmModel:
                             acc_w += float(w_sl)
                     if acc_w > 1e-8:
                         oof_summary_out = np.where(mask_v, acc_s / acc_w, np.nan)
+                if track_oof_grid and oof_g_km is not None:
+                    slot_g_map: dict[int, np.ndarray | None] = {
+                        0: oof_g_km,
+                        1: oof_g_ph[best_ph_lam] if oof_g_ph is not None else None,
+                        2: oof_g_nph[best_nph_lam] if oof_g_nph is not None else None,
+                        3: oof_g_lgb,
+                        4: oof_g_inter[best_inter_lam] if (inter_ok_all and oof_g_inter is not None) else None,
+                        5: oof_g_pcox,
+                        6: oof_g_plgb,
+                        7: oof_g_ld_ph[best_ld_ph_lam] if (ld_ok_all and oof_g_ld_ph is not None) else None,
+                        8: oof_g_ld_nph[best_ld_nph_lam] if (ld_ok_all and oof_g_ld_nph is not None) else None,
+                    }
+                    acc_g = np.zeros((bf_a.n_rows, 33), dtype=np.float64)
+                    acc_gw = 0.0
+                    for sl_i, w_sl in enumerate(w_stack):
+                        arr_g = slot_g_map.get(sl_i)
+                        if float(w_sl) > 1e-8 and arr_g is not None and np.all(np.isfinite(arr_g[mask_v])):
+                            acc_g = acc_g + float(w_sl) * np.where(np.isfinite(arr_g), arr_g, 0.0)
+                            acc_gw += float(w_sl)
+                    if acc_gw > 1e-8:
+                        oof_s_grid_out = np.where(mask_v[:, None], acc_g / acc_gw, np.nan)
         elif len(uniq) >= 2:
             oof_km = np.full((bf_a.n_rows, K), np.nan, dtype=np.float64)
             oof_ph = {lam: np.full((bf_a.n_rows, K), np.nan, dtype=np.float64) for lam in lam_grid}
@@ -10268,6 +10364,7 @@ class _ExactTimeRMSTArmModel:
                 "c_nph_lowdof": c_ldn_f,
                 "ws": w_stack,
                 "_oof_summary": oof_summary_out if (len(uniq) >= 2 and self.v34_exact_rmst) else None,
+                "_oof_s_grid": oof_s_grid_out if (len(uniq) >= 2 and self.v34_exact_rmst and track_oof_grid) else None,
             }
         assert at_all is not None and d_all is not None
         l0_ph_f, c_ph_f = self._fit_breslow_beta(Z_full, at_all, d_all, None, best_ph_lam)
@@ -10409,9 +10506,11 @@ class _ExactTimeRMSTArmModel:
         ev_a: np.ndarray,
         loc_folds: np.ndarray,
     ) -> None:
-        """Tian-Zhao-Wei (2014) direct IPCW-RMST multi-scale 1D RKHS stacked strictly OOF against survival RMST."""
+        """Tian-Zhao-Wei (2014) IPCW-RMST / Robins-Rotnitzky DR-RMST multi-scale 1D RKHS stacked strictly OOF."""
         mu_surv_oof = self.ev_bundle.pop("_oof_summary", None)
         g_ce_oof = self.ce_bundle.pop("_oof_summary", None)
+        s_ev_grid_oof = self.ev_bundle.pop("_oof_s_grid", None)
+        g_ce_grid_oof = self.ce_bundle.pop("_oof_s_grid", None)
         self.ipcw_gam = None
         self.ipcw_gam_w = 0.0
         if (
@@ -10425,6 +10524,236 @@ class _ExactTimeRMSTArmModel:
             return
         Xc = bf_a.compact_matrix()
         if Xc.shape[1] == 0:
+            return
+        if self.use_r11_xmodal_k5_riesz and s_ev_grid_oof is not None and s_ev_grid_oof.shape == (bf_a.n_rows, 33):
+            # Round 11 Track A/C: Doubly-robust Robins-Rotnitzky DR-RMST pseudo-outcome on 100% of arm rows
+            # with unweighted K-fold multi-scale 1D RKHS stacking (w in [0, 1], zero < 2.5 block kill-switch,
+            # exact horizon-scale equivariance, exact 0.0 outer-fold leakage).
+            u_dr = np.linspace(0.0, 1.0, 33, dtype=np.float64)
+            du = 1.0 / 32.0
+            u_ce = u_dr[1:-1]
+            m_s_ok = np.all(np.isfinite(s_ev_grid_oof), axis=1) & np.isfinite(mu_surv_oof)
+            if int(np.sum(m_s_ok)) < 36:
+                return
+            S_u = np.minimum.accumulate(
+                np.clip(np.where(np.isfinite(s_ev_grid_oof), s_ev_grid_oof, 1.0), 1e-6, 1.0), axis=1
+            )
+            S_u[:, 0] = 1.0
+            seg_s = 0.5 * (S_u[:, :-1] + S_u[:, 1:]) * du
+            tail_int = np.zeros_like(S_u)
+            tail_int[:, :-1] = np.cumsum(seg_s[:, ::-1], axis=1)[:, ::-1]
+            m_grid = np.clip(u_dr[None, :] + tail_int / np.maximum(S_u, 1e-6), u_dr[None, :], 1.0)
+            t_til = np.minimum(np.clip(t_a, 0.0, 1.0), 1.0)
+            j_lo = np.clip(np.floor(t_til * 32.0).astype(np.int64), 0, 31)
+            j_hi = j_lo + 1
+            rows_all = np.arange(bf_a.n_rows, dtype=np.int64)
+            frac_t = np.clip((t_til - u_dr[j_lo]) / du, 0.0, 1.0)
+            S_t_row = (1.0 - frac_t) * S_u[rows_all, j_lo] + frac_t * S_u[rows_all, j_hi]
+            int_t_to_1 = 0.5 * (S_t_row + S_u[rows_all, j_hi]) * (u_dr[j_hi] - t_til) + tail_int[rows_all, j_hi]
+            m_row = np.clip(t_til + int_t_to_1 / np.maximum(S_t_row, 1e-6), t_til, 1.0)
+
+            if g_ce_grid_oof is not None and g_ce_grid_oof.shape == (bf_a.n_rows, 33) and np.all(np.isfinite(g_ce_grid_oof[m_s_ok])):
+                G_u = np.where(np.isfinite(g_ce_grid_oof), g_ce_grid_oof, 1.0)
+            elif len(self.ce_grid) == 0 or self.ce_bundle.get("mode") == "empty":
+                G_u = np.ones((bf_a.n_rows, 33), dtype=np.float64)
+            else:
+                G_u = np.ones((bf_a.n_rows, 33), dtype=np.float64)
+                cv_km = loc_folds % 2
+                for ik_km in np.unique(cv_km):
+                    itr_k = np.where(cv_km != ik_km)[0]
+                    iva_k = np.where(cv_km == ik_km)[0]
+                    if itr_k.size < 4 or iva_k.size == 0:
+                        continue
+                    g_tr_k = self._extract_exact_grid(t_a[itr_k], ev_a[itr_k], is_censor=True)
+                    if len(g_tr_k) == 0:
+                        continue
+                    _, _, _, nr_k, ds_k = self._event_counts_and_risk_compact(
+                        t_a[itr_k], ev_a[itr_k], g_tr_k, is_censor=True, include_zero=True
+                    )
+                    km_k = np.clip(ds_k / nr_k, 0.0, 1.0 - 1e-6)
+                    S_km_k = np.concatenate([[1.0], np.cumprod(1.0 - km_k)])
+                    G_u[iva_k] = S_km_k[np.searchsorted(g_tr_k, u_dr, side="right")][None, :]
+
+            g_floor = max(float(self.eta_g), 0.10)
+            G_raw = np.ones((bf_a.n_rows, len(u_ce) + 1), dtype=np.float64)
+            G_raw[:, 1:] = np.minimum.accumulate(np.clip(G_u[:, 1:-1], 1e-6, 1.0), axis=1)
+            G_eff = np.maximum(G_raw, g_floor)
+            h_ce_use = np.clip(1.0 - G_eff[:, 1:] / np.maximum(G_eff[:, :-1], 1e-12), 0.0, 1.0 - 1e-12)
+            increments = (m_grid[:, 1:-1] * h_ce_use) / G_eff[:, 1:]
+            cum_int = np.zeros((bf_a.n_rows, len(u_ce) + 1), dtype=np.float64)
+            cum_int[:, 1:] = np.cumsum(increments, axis=1)
+
+            delta_H = ((ev_a == 1) | (t_a >= 1.0 - 1e-12)).astype(np.float64)
+            k_ev = np.searchsorted(u_ce, t_til, side="left")
+            k_ce = np.searchsorted(u_ce, t_til, side="right")
+            term1 = np.where(delta_H > 0.5, t_til / G_eff[rows_all, k_ev], 0.0)
+            term2 = np.where(delta_H < 0.5, m_row / G_eff[rows_all, k_ce], 0.0)
+            k_risk = np.where(delta_H > 0.5, k_ev, k_ce)
+            y_dr_oof = term1 + term2 - cum_int[rows_all, k_risk]
+
+            m_eval = m_s_ok & np.isfinite(y_dr_oof)
+            n_ok = int(np.sum(m_eval))
+            if n_ok < 36 or float(np.std(y_dr_oof[m_eval])) <= 1e-12:
+                return
+            # Exact row-order, column-permutation, and horizon-scale invariant stratified K=5 split
+            # strictly inside D_{-k} arm a (ensures 80% inner-train size even when caller passes K=2/3).
+            k_dr = 5 if n_ok >= 100 else 2
+            cv_arr = np.zeros(bf_a.n_rows, dtype=np.int64)
+            Xc_fin = np.where(np.isfinite(Xc), Xc, 0.0)
+            row_s1 = np.sum(np.round(Xc_fin, 5), axis=1)
+            row_s2 = np.sum(np.round(Xc_fin * Xc_fin, 5), axis=1)
+            ord_dr = sorted(
+                range(bf_a.n_rows),
+                key=lambda i: (int(ev_a[i]), round(float(t_til[i]), 9), round(float(row_s2[i]), 5), round(float(row_s1[i]), 5)),
+            )
+            for r_pos, r_idx in enumerate(ord_dr):
+                cv_arr[r_idx] = r_pos % k_dr
+            uniq = np.unique(cv_arr)
+            if len(uniq) < 2:
+                return
+
+            blk_cands_dr: list[tuple[str, int, int, str]] = [("__all_bal__", 0, int(Xc.shape[1]), "nl")]
+            for b_nm, s0, s1 in bf_a.compact_block_slices():
+                min_w_b = 1 if b_nm == "r10_prop_xmodal" else 2
+                w_b = int(s1) - int(s0)
+                if w_b >= min_w_b:
+                    blk_cands_dr.append((str(b_nm), int(s0), int(s1), "nl"))
+                    if self.use_r9_nonlinear_screen and w_b >= 32:
+                        blk_cands_dr.append((f"{b_nm}__marg", int(s0), int(s1), "marg"))
+            if len(blk_cands_dr) == 2 and blk_cands_dr[1][0] != "r10_prop_xmodal":
+                blk_cands_dr = [blk_cands_dr[0]]
+
+            oof_gam_dr: dict[str, np.ndarray] = {c[0]: np.full(bf_a.n_rows, np.nan, dtype=np.float64) for c in blk_cands_dr}
+            cand_ok_dr: dict[str, bool] = {c[0]: True for c in blk_cands_dr}
+            for ik in uniq:
+                itr_k = np.where((cv_arr != ik) & m_eval)[0]
+                iva_all = np.where(cv_arr == ik)[0]
+                if itr_k.size < 20 or iva_all.size < 2:
+                    for k_c in cand_ok_dr:
+                        cand_ok_dr[k_c] = False
+                    break
+                Xc_tr_k = Xc[itr_k]
+                Xc_va = Xc[iva_all]
+                y_tr_k = y_dr_oof[itr_k]
+                sc_marg_ik = _marginal_relevance_scores(Xc_tr_k, y_tr_k)
+                if self.use_r9_nonlinear_screen:
+                    sc_nl_ik = np.maximum(
+                        sc_marg_ik,
+                        np.maximum(
+                            _harmonic_1d_marginal_scores(Xc_tr_k, y_tr_k),
+                            _quantile_bin_1d_marginal_scores(Xc_tr_k, y_tr_k),
+                        ),
+                    )
+                else:
+                    sc_nl_ik = sc_marg_ik
+                bf_tr_k = bf_a.slice_rows(itr_k)
+                for c_nm, s0_c, s1_c, sc_kind in blk_cands_dr:
+                    if not cand_ok_dr[c_nm]:
+                        continue
+                    sc_ik = sc_marg_ik if sc_kind == "marg" else sc_nl_ik
+                    if c_nm == "__all_bal__":
+                        if Xc_tr_k.shape[1] > 24:
+                            sel_ik = _modality_balanced_screen_cols(bf_tr_k, Xc_tr_k, sc_ik, mult=1.5, min_k=4, max_k=24)
+                            sc_use = np.full(Xc_tr_k.shape[1], -1.0, dtype=np.float64)
+                            sc_use[sel_ik] = np.maximum(sc_ik[sel_ik], 0.0) + 1e3
+                            mc_ik = len(sel_ik)
+                        else:
+                            sc_use = sc_ik
+                            mc_ik = int(Xc_tr_k.shape[1])
+                    else:
+                        sc_use = np.full(Xc_tr_k.shape[1], -1.0, dtype=np.float64)
+                        sc_use[s0_c:s1_c] = np.maximum(sc_ik[s0_c:s1_c], 0.0) + 1e3
+                        mc_ik = min(16, s1_c - s0_c)
+                    _, p_va, _ = _fit_additive_multiscale_1d_rkhs_model(
+                        Xc_tr_k,
+                        Xc_va,
+                        None,
+                        y_tr_k,
+                        None,
+                        sample_weight=None,
+                        is_binary=False,
+                        rel_scores=sc_use,
+                        allow_null=False,
+                        max_cols=max(1, mc_ik),
+                    )
+                    if np.all(np.isfinite(p_va)):
+                        oof_gam_dr[c_nm][iva_all] = np.clip(p_va, 1e-6, 1.0 - 1e-6)
+                    else:
+                        cand_ok_dr[c_nm] = False
+
+            y_ev = y_dr_oof[m_eval]
+            ms_ev = np.clip(mu_surv_oof[m_eval], 1e-6, 1.0 - 1e-6)
+            mse_surv = float(np.mean((y_ev - ms_ev) ** 2))
+            if not math.isfinite(mse_surv) or mse_surv <= 1e-12:
+                return
+
+            best_mse_bl = 0.995 * mse_surv
+            best_cand_dr: tuple[str, int, int, str] | None = None
+            best_w_dr = 0.0
+            for c_nm, s0_c, s1_c, sc_kind in blk_cands_dr:
+                if not cand_ok_dr[c_nm]:
+                    continue
+                pg_all = oof_gam_dr[c_nm]
+                if not np.all(np.isfinite(pg_all[m_eval])):
+                    continue
+                pg_ev = pg_all[m_eval]
+                diff = pg_ev - ms_ev
+                denom = float(np.dot(diff, diff))
+                if denom <= 1e-12:
+                    continue
+                w_opt = float(np.clip(np.dot(y_ev - ms_ev, diff) / denom, 0.0, 1.0))
+                if w_opt < 0.05:
+                    continue
+                blend_ev = ms_ev + w_opt * diff
+                mse_bl = float(np.mean((y_ev - blend_ev) ** 2))
+                if math.isfinite(mse_bl) and round(mse_bl, 9) < round(best_mse_bl, 9):
+                    best_mse_bl = mse_bl
+                    best_cand_dr = (c_nm, s0_c, s1_c, sc_kind)
+                    best_w_dr = w_opt
+
+            if best_cand_dr is None or best_w_dr < 0.05:
+                return
+            c_nm, s0_c, s1_c, sc_kind = best_cand_dr
+            idx_ok = np.where(m_eval)[0]
+            Xc_ok = Xc[idx_ok]
+            y_ok = y_dr_oof[idx_ok]
+            sc_f = _marginal_relevance_scores(Xc_ok, y_ok)
+            if self.use_r9_nonlinear_screen and sc_kind != "marg":
+                sc_f = np.maximum(
+                    sc_f,
+                    np.maximum(_harmonic_1d_marginal_scores(Xc_ok, y_ok), _quantile_bin_1d_marginal_scores(Xc_ok, y_ok)),
+                )
+            if c_nm == "__all_bal__":
+                if Xc_ok.shape[1] > 24:
+                    sel_f = _modality_balanced_screen_cols(bf_a.slice_rows(idx_ok), Xc_ok, sc_f, mult=1.5, min_k=4, max_k=24)
+                    sc_use_f = np.full(Xc_ok.shape[1], -1.0, dtype=np.float64)
+                    sc_use_f[sel_f] = np.maximum(sc_f[sel_f], 0.0) + 1e3
+                    mc_f = len(sel_f)
+                else:
+                    sc_use_f = sc_f
+                    mc_f = int(Xc_ok.shape[1])
+            else:
+                sc_use_f = np.full(Xc_ok.shape[1], -1.0, dtype=np.float64)
+                sc_use_f[s0_c:s1_c] = np.maximum(sc_f[s0_c:s1_c], 0.0) + 1e3
+                mc_f = min(16, s1_c - s0_c)
+            gf_out_dr: dict[str, Any] = {}
+            _fit_additive_multiscale_1d_rkhs_model(
+                Xc_ok,
+                Xc_ok[:0],
+                None,
+                y_ok,
+                None,
+                sample_weight=None,
+                is_binary=False,
+                rel_scores=sc_use_f,
+                allow_null=False,
+                max_cols=max(1, mc_f),
+                model_out=gf_out_dr,
+            )
+            g_fin_dr = gf_out_dr.get("model")
+            if g_fin_dr is not None and getattr(g_fin_dr, "kind", None) == "additive_1d_rkhs":
+                self.ipcw_gam = g_fin_dr
+                self.ipcw_gam_w = float(best_w_dr)
             return
         obs = (ev_a == 1) | (t_a >= 1.0 - 1e-12)
         n_obs = int(np.sum(obs))
@@ -13433,20 +13762,16 @@ def _fit_propensity_models_set(
         )
         d_xb_e: dict[str, Any] = {}
         if p_tr_xb:
-            joint_pair_e: tuple[np.ndarray, np.ndarray] | None = None
-            if use_r11_xmodal_k5_riesz:
-                r_prop_add = fit_strict_additive_loo_residual(p_tr_xb, A_tr, is_binary=True)
-                t_prop_xb: list[np.ndarray] = [r_prop_add if r_prop_add is not None else (A_tr - float(np.mean(A_tr)))]
-                r_y_prop = fit_strict_additive_loo_residual(p_tr_xb, y_surr_tr, is_binary=False)
-                if r_y_prop is not None:
-                    joint_pair_e = (t_prop_xb[0], r_y_prop)
+            # Strictly (X, A)-only propensity bilinear discovery (ZERO Y_tr leakage into propensity / Riesz).
+            if use_r11_xmodal_k5_riesz and bf_tr.n_rows >= 60:
+                t_p_use, _ = _maybe_additive_loo_residual(p_tr_xb, A_tr, is_binary=True)
+                t_prop_xb: list[np.ndarray] = [t_p_use]
             else:
                 t_prop_xb = [A_tr - float(np.mean(A_tr))]
             Z_xb_tr, Z_xb_evs, P_xb_tr, P_xb_evs, d_xb_e = fit_crossfit_xmodal_bilinear_features(
                 p_tr_xb, p_evs_xb, t_prop_xb,
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
-                use_r11_k5=use_r11_xmodal_k5_riesz,
-                joint_gate_pair=joint_pair_e,
+                use_r11_k5=bool(use_r11_xmodal_k5_riesz and bf_tr.n_rows >= 60),
             )
         else:
             Z_xb_tr = np.zeros((bf_tr.n_rows, 0), dtype=np.float64)
@@ -13486,7 +13811,7 @@ def _fit_propensity_models_set(
             md_exb = _cap()
             out["e_xmodal_bilin"] = _fit_joint_block_logistic(
                 bf_xb_tr, bf_xb_va, bf_xb_q, A_tr,
-                (inner_cv_folds if (is_refit or use_r11_xmodal_k5_riesz) else None),
+                inner_cv_folds if is_refit else None,
                 swap_symmetrize=True, model_out=md_exb,
             )[:2]
             if md_exb is not None and "model" in md_exb:
@@ -13941,15 +14266,16 @@ def _fit_arm_outcome_models_set(
             sent_pool_spec_out=(xa_ss_out if recorder is not None else None),
         )
         if p_tr_xa:
-            if use_r11_xmodal_k5_riesz:
-                r_ya_add = fit_strict_additive_loo_residual(p_tr_xa, y_a, is_binary=is_binary)
-                t_ya_xb: list[np.ndarray] = [r_ya_add if r_ya_add is not None else (y_a - float(np.mean(y_a)))]
+            use_r11_xa_k5 = bool(use_r11_xmodal_k5_riesz and bf_a.n_rows >= 60)
+            if use_r11_xa_k5:
+                t_ya_use, _ = _maybe_additive_loo_residual(p_tr_xa, y_a, is_binary=is_binary)
+                t_ya_xb: list[np.ndarray] = [t_ya_use]
             else:
                 t_ya_xb = [y_a - float(np.mean(y_a))]
             Z_xa_tr, Z_xa_evs, P_xa_tr, P_xa_evs, d_xa = fit_crossfit_xmodal_bilinear_features(
                 p_tr_xa, p_evs_xa, t_ya_xb,
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
-                use_r11_k5=use_r11_xmodal_k5_riesz,
+                use_r11_k5=use_r11_xa_k5,
             )
             if Z_xa_tr.shape[1] > 0:
                 has_xb = True
@@ -14001,7 +14327,7 @@ def _fit_arm_outcome_models_set(
                 md_mxb = _cap()
                 out["m_xmodal_bilin"] = _fit_joint_block_logistic(
                     bf_xb_arm_t, bf_xb_arm_v, bf_xb_arm_q, y_a,
-                    (inner_cv_folds if (is_refit or use_r11_xmodal_k5_riesz) else None),
+                    inner_cv_folds if is_refit else None,
                     swap_symmetrize=True, model_out=md_mxb,
                 )[:2]
                 if md_mxb is not None and "model" in md_mxb:
@@ -14461,27 +14787,24 @@ def _fit_pooled_s_outcome_candidates(
             sent_pool_spec_out=(xp_ss_out if recorder is not None else None),
         )
         if p_tr_xp:
+            use_r11_xp_k5 = bool(use_r11_xmodal_k5_riesz and bf_sub.n_rows >= 60)
             joint_pair_xp: tuple[np.ndarray, np.ndarray] | None = None
-            if use_r11_xmodal_k5_riesz:
-                # Exact A <-> 1-A & c < 0 affine-invariant arm-centered additive LOO residual +
-                # joint (A, Y_perp) confounder conjunction discovery (4x effective binary SNR vs half-arm!).
-                y0_m_p = float(np.mean(y_sub[m0_s]))
-                y1_m_p = float(np.mean(y_sub[m1_s]))
-                yc_arm = np.where(m1_s, y_sub - y1_m_p, y_sub - y0_m_p)
-                r_xp_add = fit_strict_additive_loo_residual(p_tr_xp, yc_arm, is_binary=False)
-                y_xp_base = r_xp_add if r_xp_add is not None else yc_arm
+            if use_r11_xp_k5:
+                # Exact A <-> 1-A & c < 0 affine-invariant conditional LOO additive residualization
+                # (preserves full confounder variance without arm-mean subtraction when additive R^2 < 0.12)
+                # + lazy joint (A, Y_perp) confounder conjunction fallback.
+                y_xp_base, _ = _maybe_additive_loo_residual(p_tr_xp, y_sub, is_binary=is_binary)
                 t_xp_vecs: list[np.ndarray] = [y_xp_base, s_sub * y_xp_base]
                 a_sub_f = m1_s.astype(np.float64)
-                r_a_xp = fit_strict_additive_loo_residual(p_tr_xp, a_sub_f, is_binary=True)
-                if r_a_xp is not None:
-                    joint_pair_xp = (r_a_xp, y_xp_base)
+                r_a_xp, _ = _maybe_additive_loo_residual(p_tr_xp, a_sub_f, is_binary=True)
+                joint_pair_xp = (r_a_xp, y_xp_base)
             else:
                 yc_p = y_sub - float(np.mean(y_sub))
                 t_xp_vecs = [yc_p, s_sub * yc_p]
             Z_xp_tr, Z_xp_evs, P_xp_tr, P_xp_evs, d_xp = fit_crossfit_xmodal_bilinear_features(
                 p_tr_xp, p_evs_xp, t_xp_vecs,
                 max_out_features=12, alpha_fwer=0.10, return_parents=True,
-                use_r11_k5=use_r11_xmodal_k5_riesz,
+                use_r11_k5=use_r11_xp_k5,
                 joint_gate_pair=joint_pair_xp,
             )
             if Z_xp_tr.shape[1] > 0:
@@ -14528,7 +14851,7 @@ def _fit_pooled_s_outcome_candidates(
                     grid_xp = (base_xp * 8.0, base_xp * 2.0, base_xp * 0.5, base_xp * 0.15)
                     b0_xp, w_xp = _fit_l2_logistic_cv(
                         X_tr_xp, y_sub,
-                        (inner_cv_folds if (is_refit or use_r11_xmodal_k5_riesz) else None),
+                        inner_cv_folds if is_refit else None,
                         lam_grid=grid_xp,
                     )
                     xb_pool_0 = (

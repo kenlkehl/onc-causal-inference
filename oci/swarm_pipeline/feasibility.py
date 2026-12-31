@@ -1434,11 +1434,15 @@ def fit_fold_local_oal_propensity_blend(
     )
 
     # Short-circuit with exact 0.0 ULP no-op whenever existing weights already have healthy ESS.
-    _, ess_r0_in, _ = _within_arm_ess_and_leverage(al0_in_c[m0_tr])
-    _, ess_r1_in, _ = _within_arm_ess_and_leverage(al1_in_c[m1_tr])
-    ess_short_thr = 0.45 if use_r11_ate_breadth_guard else 0.65
-    ess_base_min = min(ess_r0_in, ess_r1_in)
-    if ess_base_min >= ess_short_thr:
+    ess_0_abs, ess_r0_in, _ = _within_arm_ess_and_leverage(al0_in_c[m0_tr])
+    ess_1_abs, ess_r1_in, _ = _within_arm_ess_and_leverage(al1_in_c[m1_tr])
+    if min(ess_r0_in, ess_r1_in) >= 0.65:
+        return e_va_arr, a0_va_out, a1_va_out, diag
+    if (
+        use_r11_ate_breadth_guard
+        and min(ess_0_abs, ess_1_abs) >= 80.0
+        and min(ess_r0_in, ess_r1_in) >= 0.25
+    ):
         return e_va_arr, a0_va_out, a1_va_out, diag
 
     sd_y_tr = float(np.std(y_arr - float(np.mean(y_arr)), ddof=0))
@@ -1655,10 +1659,6 @@ def fit_fold_local_oal_propensity_blend(
     max_z_drop_pool = 0.0
     max_z_drop_arm = 0.0
     tau_grid = (0.25, 0.50, 0.75, 1.0)
-    z_dp_thr = 1.50 if use_r11_ate_breadth_guard else 1.80
-    z_da_thr = 1.75 if use_r11_ate_breadth_guard else 2.00
-    z_ate_thr = 1.00 if use_r11_ate_breadth_guard else 1.50
-    z_arm_thr = 1.35 if use_r11_ate_breadth_guard else 1.80
     for lam in lam_grid:
         e_o_in = e_oal_in_by_lam[lam]
         # Belt-and-suspenders arm-symmetric HC1 dropped-logit residual-confounding guard:
@@ -1668,21 +1668,16 @@ def fit_fold_local_oal_propensity_blend(
         )
         max_z_drop_pool = max(max_z_drop_pool, z_dp)
         max_z_drop_arm = max(max_z_drop_arm, z_da)
-        if z_dp > z_dp_thr or z_da > z_da_thr:
+        if z_dp > 1.80 or z_da > 2.00:
             continue
         al0_o = np.clip(1.0 / (1.0 - e_o_in), 1.0, a_max_row)
         al1_o = np.clip(1.0 / e_o_in, 1.0, a_max_row)
         for tau in tau_grid:
             al0_t = (1.0 - tau) * al0_in_c + tau * al0_o
             al1_t = (1.0 - tau) * al1_in_c + tau * al1_o
-            if use_r11_ate_breadth_guard:
-                _, er0_t, _ = _within_arm_ess_and_leverage(al0_t[m0_tr])
-                _, er1_t, _ = _within_arm_ess_and_leverage(al1_t[m1_tr])
-                if min(er0_t, er1_t) < 1.15 * ess_base_min:
-                    continue
             j_t, v_t, z_ate_t, z_arm_t, b2_ate_t = _eval_j(al0_t, al1_t)
             # Nonparametric Hausman bias-shift guard: reject any candidate inducing significant shift
-            if z_ate_t > z_ate_thr or z_arm_t > z_arm_thr:
+            if z_ate_t > 1.50 or z_arm_t > 1.80:
                 continue
             if j_t < best_j - 1e-12:
                 best_j = j_t
