@@ -3506,6 +3506,8 @@ _ESTIMATOR_CFG_BOOL_KEYS = frozenset(
         "use_r11_xmodal_k5_riesz",
         "use_r11_ate_breadth_guard",
         "use_r11_hier_numkm",
+        "use_r11_followup_wall_sharp",
+        "use_r11_positivity_wall_sharp",
     }
 )
 _ESTIMATOR_CFG_INT_KEYS = frozenset(
@@ -3621,6 +3623,8 @@ _OPTIONAL_V35_CFG_KEYS: frozenset[str] = frozenset(
         "use_r11_xmodal_k5_riesz",
         "use_r11_ate_breadth_guard",
         "use_r11_hier_numkm",
+        "use_r11_followup_wall_sharp",
+        "use_r11_positivity_wall_sharp",
     }
 )
 _REQUIRED_CFG_KEYS_BY_CLASS: dict[str, frozenset[str]] = {

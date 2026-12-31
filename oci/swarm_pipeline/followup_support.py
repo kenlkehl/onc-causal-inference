@@ -36,6 +36,10 @@ _R10_MULTIPLICITY = 4 * len(_R10_LANDMARKS)
 _R10_VISIT_WINDOW = 4 / 32
 _R10_MIN_COUNT = 10
 _R10_MIN_IMPACT = 0.008
+# Round 11 Track B (R11-06): 4 structural anchors + 4 censoring-quantile landmarks (exact cardinality 8)
+_R11_ANCHOR_LANDMARKS = (0.25, 0.50, 0.75, 0.9375)
+_R11_QUANTILE_PROBS = (0.35, 0.55, 0.75, 0.90)
+_R11_PAD_LANDMARKS = (0.125, 0.375, 0.625, 0.875, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125)
 _MAX_LEVELS = 8
 _ALPHA = 0.05
 # Retain the existing V3.5 absolute support, near-exhaustion and impact scales.
@@ -856,6 +860,156 @@ def _bayes_wall_boundary_cut(
     return float(min(float(core_cut), float(p_in[idx[ok][-1]])))
 
 
+def _r11_adaptive_landmarks(t_arm_cens: np.ndarray) -> tuple[float, ...]:
+    """Build exact-cardinality-8 censoring-quantile adaptive landmarks in (0, 1) (R11-06).
+
+    Combines 4 fixed structural anchors {0.25, 0.50, 0.75, 0.9375} with 4 empirical
+    censoring-time quantiles {0.35, 0.55, 0.75, 0.90} clipped to [0.125, 0.96875] and
+    snapped to the 1/64 grid. Depends strictly on marginal arm censoring times (zero
+    covariate contact), preserving exact multiplicity 4 * 8 = 32, exact treatment-swap
+    equivariance, and exact RMST horizon-scale invariance.
+    """
+    vals: list[float] = list(_R11_ANCHOR_LANDMARKS)
+    tc = np.asarray(t_arm_cens, dtype=np.float64)
+    tc = tc[np.isfinite(tc) & (tc > 0.0) & (tc < 1.0)]
+    if tc.size >= 8:
+        for q in _R11_QUANTILE_PROBS:
+            vq = float(np.clip(float(np.quantile(tc, q)), 0.125, 0.96875))
+            snapped = round(vq * 64.0) / 64.0
+            if not any(abs(snapped - ex) <= 1e-9 for ex in vals):
+                vals.append(snapped)
+    for pad in _R11_PAD_LANDMARKS:
+        if len(vals) >= 8:
+            break
+        if not any(abs(pad - ex) <= 1e-9 for ex in vals):
+            vals.append(pad)
+    return tuple(sorted(vals[:8]))
+
+
+def _cusum_wall_boundary_cut(
+    p_in: np.ndarray,
+    w_tr: np.ndarray,
+    o_tr: np.ndarray,
+    core_cut: float,
+) -> float:
+    """Exact Bernoulli CUSUM profile-likelihood boundary cut below a detected core cut (R11-06).
+
+    Replaces the fixed 14-row moving-average boxcar with the exact two-state Neyman-Pearson
+    log-likelihood-ratio peak along descending inner-OOF scores (monotone rank-invariant,
+    zero window-lag bias across all wall sizes). Never raises the cut above ``core_cut``.
+    """
+    elig = w_tr | o_tr
+    if not np.any(elig):
+        return float(core_cut)
+    below = elig & (p_in < min(0.5, float(core_cut)))
+    q_comp = float(w_tr[below].mean()) if int(below.sum()) >= 10 else float(w_tr[elig].mean())
+    q_comp = float(np.clip(q_comp, 0.0, 0.90))
+    tau_min = max(0.50, q_comp + 0.45 * (1.0 - q_comp))
+    if float(core_cut) <= tau_min:
+        return float(core_cut)
+    idx = np.flatnonzero(elig & (p_in >= tau_min))
+    if len(idx) == 0:
+        return float(core_cut)
+    idx = idx[np.argsort(-p_in[idx], kind="mergesort")]
+    in_core = p_in[idx] >= float(core_cut)
+    if not np.any(in_core):
+        return float(core_cut)
+    j_core = int(np.flatnonzero(in_core)[-1])
+
+    theta_in = min(0.995, max(0.94, 1.0 - 0.08 * (1.0 - q_comp)))
+    theta_out = min(theta_in - 0.05, max(q_comp, 0.02))
+    llr_w = math.log(theta_in / theta_out)
+    llr_o = math.log((1.0 - theta_in) / (1.0 - theta_out))
+
+    w_seq = w_tr[idx]
+    o_seq = o_tr[idx].astype(np.float64)
+    lam = np.cumsum(np.where(w_seq, llr_w, llr_o))
+    n_seq = np.arange(1, len(idx) + 1, dtype=np.float64)
+    cum_obs = np.cumsum(o_seq) / n_seq
+    max_cum = min(0.08, 0.16 * (1.0 - q_comp))
+    end = np.r_[np.diff(p_in[idx]) != 0, True]
+    ok = end & (np.arange(len(idx)) >= j_core) & (cum_obs <= max_cum)
+    if not np.any(ok):
+        return float(core_cut)
+    ok_idx = np.flatnonzero(ok)
+    best_pos = int(ok_idx[int(np.argmax(np.round(lam[ok_idx], 10)))])
+    return float(min(float(core_cut), float(p_in[idx[best_pos]])))
+
+
+def _corroborate_wall_withhold(
+    *,
+    t_int: np.ndarray,
+    ev_int: np.ndarray,
+    n_elig_int: int,
+    n_rem_int: int,
+    n_res_int: int,
+    t_det: np.ndarray,
+    ev_det: np.ndarray,
+    n_elig_det: int,
+    n_res_det: int,
+    t_comp: np.ndarray,
+    ev_comp: np.ndarray,
+    n_elig_comp: int,
+    k_obs_comp: int,
+    fraction: float,
+    p_strong_adj: float,
+    r10_active: bool,
+    r11_active: bool,
+) -> tuple[bool, float]:
+    """Two-clause interior corroboration for structural RMST follow-up wall withholding.
+
+    Clause 1 (legacy pure core, unchanged for R9/R10): zero resolved post-landmark
+    outcomes in interior + empirical horizon exhaustion.
+    Clause 2 (R11-06 statistical contamination-tolerant exhaustion): allows <= max(1, 5%)
+    boundary outliers in interior ONLY when strong held-out enrichment (p_adj < 0.01),
+    zero patients reaching H in interior, G_KM(H^-|int) < 0.06, n_cens_int >= 8,
+    healthy complement G_KM(H^-|comp) >= 0.25, q_null >= 0.08, and exact competing-risks
+    binomial depletion p <= 0.005 ALL hold simultaneously.
+    """
+    g_end_int = km_censor_survival_at(t_int, ev_int, 1.0) if len(t_int) > 0 else 1.0
+    clause1 = bool(
+        (n_rem_int <= 1 and n_res_int == 0 and g_end_int == 0.0)
+        or (
+            r10_active
+            and n_rem_int == 0
+            and n_res_int == 0
+            and _is_horizon_exhausted_sub(t_int, ev_int, min_cens=5)
+        )
+    )
+    if clause1 or (not r11_active):
+        return clause1, float(g_end_int)
+    if len(t_int) < 8 or float(p_strong_adj) >= 0.01:
+        return False, float(g_end_int)
+    n_h_int = int(np.sum(t_int >= 1.0 - 1e-12))
+    n_cens_int = int(np.sum((ev_int == 0) & (t_int < 1.0 - 1e-12)))
+    if n_h_int > 0 or g_end_int >= 0.06 or n_cens_int < 8:
+        return False, float(g_end_int)
+    max_res_int = max(1, int(0.05 * max(int(n_elig_int), 0)))
+    if int(n_res_int) > max_res_int:
+        return False, float(g_end_int)
+    g_h_comp = km_censor_survival_at(t_comp, ev_comp, 1.0) if len(t_comp) > 0 else 0.0
+    if g_h_comp < 0.25 or int(n_elig_comp) <= 0:
+        return False, float(g_end_int)
+    g_comp_v = km_censor_survival_at(t_comp, ev_comp, fraction) if len(t_comp) > 0 else 0.0
+    q_comp = float(k_obs_comp) / float(n_elig_comp)
+    s_hat = max(0.05, _km_event_survival_at(t_det, ev_det, fraction)) if len(t_det) > 0 else 0.05
+    g0 = min(0.25, 0.50 * float(g_comp_v))
+    q_null = min((s_hat * g0) / max(s_hat * g0 + (1.0 - g0), 1e-12), 0.50 * q_comp)
+    if q_null < 0.08:
+        return False, float(g_end_int)
+    p_b_det = (
+        float(binom.cdf(int(n_res_det), int(n_elig_det), float(q_null)))
+        if int(n_elig_det) > 0
+        else 1.0
+    )
+    p_b_int = (
+        float(binom.cdf(int(n_res_int), int(n_elig_int), float(q_null)))
+        if int(n_elig_int) > 0
+        else 1.0
+    )
+    return bool(p_b_det <= 0.005 or p_b_int <= 0.005), float(g_end_int)
+
+
 def _oof_group_for_hit(
     data: list[_Fold],
     folds: np.ndarray,
@@ -1336,6 +1490,7 @@ def _fit_eval_fold_linear_candidate(
     frac_cap: float = 0.04,
     min_count: int = _MIN_COUNT,
     prevalence_calibrated: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
 ) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
     """Strictly training-fitted screened ridge + inner-5-fold cut_k for fold f."""
     n_tr = len(f.train)
@@ -1401,9 +1556,13 @@ def _fit_eval_fold_linear_candidate(
     else:
         core_cut_k = float(cut_k)
     bound_cut_k = (
-        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
-        if prevalence_calibrated
-        else float(cut_k)
+        _cusum_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k))
+        if use_r11_followup_wall_sharp
+        else (
+            _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+            if prevalence_calibrated
+            else float(cut_k)
+        )
     )
     if d_tot > 128:
         sel, _ = _screen_block_cols(f.x_train, elig_tr, w_tr, 128)
@@ -1415,7 +1574,7 @@ def _fit_eval_fold_linear_candidate(
     lam = max(1.0, float(len(sel)) / 20.0)
     b_full = _ridge_penalized(x_tr_s[elig_tr], w_tr[elig_tr], lam)
     p_tr_k = expit(np.einsum("ij,j->i", x_tr_s, b_full[1:], optimize=False) + b_full[0]).round(10)
-    if prevalence_calibrated:
+    if prevalence_calibrated and (not use_r11_followup_wall_sharp):
         tr_core_m = (p_tr_k >= float(cut_k)) & elig_tr
         if int(np.sum(tr_core_m)) >= 6:
             core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
@@ -1742,6 +1901,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
     min_count: int = _MIN_COUNT,
     prevalence_calibrated: bool = False,
     use_r10_followup_wall: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
 ) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None, float | None]:
     """Strictly training-fitted symmetric block-index stacked depth-2/3 GBDT + leak-free cut_k."""
     n_tr = len(f.train)
@@ -1825,9 +1985,13 @@ def _fit_eval_fold_block_index_gbdt_candidate(
     else:
         core_cut_k = float(cut_k)
     bound_cut_k = (
-        _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
-        if use_r10_followup_wall
-        else float(cut_k)
+        _cusum_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k))
+        if use_r11_followup_wall_sharp
+        else (
+            _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_k), beta=0.50)
+            if use_r10_followup_wall
+            else float(cut_k)
+        )
     )
 
     Z_fit, [Z_tr_all, Z_va, Z_q], F_q_lo, F_q_hi = _build_block_index_matrices(
@@ -1852,7 +2016,7 @@ def _fit_eval_fold_block_index_gbdt_candidate(
         r10_leaf_floor=use_r10_followup_wall,
     )
     p_tr_k = _predict_bagged_gbdt(models_full, Z_tr_all)
-    if use_r10_followup_wall:
+    if use_r10_followup_wall and (not use_r11_followup_wall_sharp):
         tr_core_m = (p_tr_k >= float(cut_k)) & elig_tr
         if int(np.sum(tr_core_m)) >= 6:
             core_cut_k = max(core_cut_k, float(np.quantile(p_tr_k[tr_core_m], 0.25)))
@@ -1880,6 +2044,7 @@ def _evaluate_fold_local_family(
     start: float,
     family_size: int,
     use_r10_followup_wall: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, tuple[np.ndarray, np.ndarray]], np.ndarray] | None:
     """Fit one fold-local candidate family strictly inside each f.train and score held-out folds."""
     eligible = withdrawn | observed
@@ -1918,6 +2083,7 @@ def _evaluate_fold_local_family(
                 frac_cap=0.05,
                 min_count=min_cnt_tr,
                 prevalence_calibrated=use_r10_followup_wall,
+                use_r11_followup_wall_sharp=use_r11_followup_wall_sharp,
             )
         else:
             cut_k, p_tr_k, p_va_k, p_q_lo_k, p_q_hi_k, core_cut_k, det_cut_k = _fit_eval_fold_block_index_gbdt_candidate(
@@ -1929,6 +2095,7 @@ def _evaluate_fold_local_family(
                 min_count=min_cnt_tr,
                 prevalence_calibrated=use_r10_followup_wall,
                 use_r10_followup_wall=use_r10_followup_wall,
+                use_r11_followup_wall_sharp=use_r11_followup_wall_sharp,
             )
         if cut_k is None:
             n_missed += 1
@@ -2059,6 +2226,7 @@ def _evaluate_fold_local_family(
         "target_impact_fraction": mass * width,
         "_sufficient": bool(sufficient),
         "_core_group": (core_group.copy() if use_r10_followup_wall else None),
+        "_detect_group": (detect_group.copy() if use_r11_followup_wall_sharp else None),
     }
     q_possible = q_hi_votes >= required
     q_definite = q_lo_votes >= required
@@ -2107,6 +2275,7 @@ def _fit_fold_local_arm_partition(
     *,
     interaction_screen: bool = True,
     use_r10_followup_wall: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Select winning (family, landmark, cutoff) & partition STRICTLY inside D_{-k} (Audit #2a P0-01).
 
@@ -2132,7 +2301,12 @@ def _fit_fold_local_arm_partition(
     min_cnt_tr = max(6, int(round(base_min_cnt * 0.65))) if use_r10_followup_wall else max(8, int(round(base_min_cnt * 0.8)))
     min_imp_tr = _R10_MIN_IMPACT if use_r10_followup_wall else _MIN_IMPACT
     visit_win_tr = _R10_VISIT_WINDOW if use_r10_followup_wall else _VISIT_WINDOW
-    landmarks_tr = _R10_LANDMARKS if (use_r10_followup_wall and interaction_screen) else _LANDMARKS
+    r11_active = bool(use_r11_followup_wall_sharp and use_r10_followup_wall and interaction_screen)
+    landmarks_tr = (
+        _r11_adaptive_landmarks(t_c[cens_tr & ma_tr])
+        if r11_active
+        else (_R10_LANDMARKS if (use_r10_followup_wall and interaction_screen) else _LANDMARKS)
+    )
     if int(np.sum(cens_tr & ma_tr)) < min_cnt_tr or not np.any(ma_tr):
         return z_tr, z_va, meta_none
 
@@ -2147,8 +2321,9 @@ def _fit_fold_local_arm_partition(
     gbdt_leaves = 6 if use_r10_followup_wall else 4
     d_tot = f.x_train.shape[1]
 
-    best_corrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
-    best_uncorrob: tuple[float, float, int, str, float, float, np.ndarray, np.ndarray] | None = None
+    best_corrob: tuple[Any, ...] | None = None
+    best_uncorrob: tuple[Any, ...] | None = None
+    corrob_pool_cands: list[tuple[Any, ...]] = []
 
     for fraction in landmarks_tr:
         v = fraction + 1e-12
@@ -2249,9 +2424,13 @@ def _fit_fold_local_arm_partition(
             if fam_name == "linear":
                 lin_had_cand = True
             cut_in = (
-                _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_core_in), beta=0.50)
-                if use_r10_followup_wall
-                else float(cut_core_in)
+                _cusum_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_core_in))
+                if r11_active
+                else (
+                    _bayes_wall_boundary_cut(p_in, w_tr, o_tr, float(cut_core_in), beta=0.50)
+                    if use_r10_followup_wall
+                    else float(cut_core_in)
+                )
             )
             grp_in = p_in >= float(cut_in)
             cell_in = grp_in & ma_tr
@@ -2343,21 +2522,61 @@ def _fit_fold_local_arm_partition(
 
             rem_in = interior_in & o_tr
             res_in = rem_in & ((ev_c == 1) | (t_c >= 1.0 - 1e-12))
-            g_end_in = km_censor_survival_at(t_c[interior_in], ev_c[interior_in], 1.0)
-            withhold_in = bool(
-                (rem_in.sum() <= 1 and not res_in.any() and g_end_in == 0.0)
-                or (
-                    use_r10_followup_wall
-                    and rem_in.sum() == 0
-                    and not res_in.any()
-                    and _is_horizon_exhausted_sub(t_c[interior_in], ev_c[interior_in], min_cens=5)
+            if r11_active:
+                det_in_r11 = cell_in & (p_in >= float(cut_core_in))
+                det_r11_use = det_in_r11 if np.any(det_in_r11) else cell_in
+                res_det_in = det_r11_use & o_tr & ((ev_c == 1) | (t_c >= 1.0 - 1e-12))
+                comp_in_r11 = ma_tr & ~grp_in
+                p_str_in = min(p_adj_s1_in if sig1_ok_in else 1.0, p_adj_s2_in)
+                withhold_in, _ = _corroborate_wall_withhold(
+                    t_int=t_c[interior_in],
+                    ev_int=ev_c[interior_in],
+                    n_elig_int=int((elig_tr & interior_in).sum()),
+                    n_rem_int=int(rem_in.sum()),
+                    n_res_int=int(res_in.sum()),
+                    t_det=t_c[det_r11_use],
+                    ev_det=ev_c[det_r11_use],
+                    n_elig_det=int((elig_tr & det_r11_use).sum()),
+                    n_res_det=int(res_det_in.sum()),
+                    t_comp=t_c[comp_in_r11],
+                    ev_comp=ev_c[comp_in_r11],
+                    n_elig_comp=int((elig_tr & comp_in_r11).sum()),
+                    k_obs_comp=int((o_tr & comp_in_r11).sum()),
+                    fraction=fraction,
+                    p_strong_adj=p_str_in,
+                    r10_active=True,
+                    r11_active=True,
                 )
-            )
+            else:
+                g_end_in = km_censor_survival_at(t_c[interior_in], ev_c[interior_in], 1.0)
+                withhold_in = bool(
+                    (rem_in.sum() <= 1 and not res_in.any() and g_end_in == 0.0)
+                    or (
+                        use_r10_followup_wall
+                        and rem_in.sum() == 0
+                        and not res_in.any()
+                        and _is_horizon_exhausted_sub(t_c[interior_in], ev_c[interior_in], min_cens=5)
+                    )
+                )
             imp_in = float(mass_in * width_in)
             rank_p_in = 0.0 if (use_r10_followup_wall and p_adj_in < 1e-4) else float(p_adj_in)
             tie_in = -round(imp_in, 6) if use_r10_followup_wall else float(fam_idx)
-            cand_key = (rank_p_in, float(fraction), tie_in, fam_idx, fam_name, float(cut_in), g_in, w_tr.copy(), elig_tr.copy())
+            cand_key = (
+                rank_p_in,
+                float(fraction),
+                tie_in,
+                fam_idx,
+                fam_name,
+                float(cut_in),
+                g_in,
+                w_tr.copy(),
+                elig_tr.copy(),
+                p_in.copy(),
+                o_tr.copy(),
+            )
             if withhold_in:
+                if r11_active:
+                    corrob_pool_cands.append(cand_key)
                 if best_corrob is None or cand_key[:4] < best_corrob[:4]:
                     best_corrob = cand_key
             else:
@@ -2368,35 +2587,112 @@ def _fit_fold_local_arm_partition(
     if chosen is None:
         return z_tr, z_va, meta_none
 
-    _, win_frac, _, _, win_fam, win_cut, _, win_w_tr, win_elig_tr = chosen
-    if win_fam == "linear":
-        if d_tot > 128:
-            sel, _ = _screen_block_cols(f.x_train, win_elig_tr, win_w_tr, 128)
-        else:
-            sel = np.arange(d_tot, dtype=np.int64)
-        lam = max(1.0, float(len(sel)) / 20.0)
-        try:
-            b_full = _ridge_penalized(f.x_train[win_elig_tr][:, sel], win_w_tr[win_elig_tr], lam)
-        except _Nonconvergence:
-            return z_tr, z_va, meta_none
-        p_tr_w = expit(np.einsum("ij,j->i", f.x_train[:, sel], b_full[1:], optimize=False) + b_full[0]).round(10)
-        p_va_w = expit(np.einsum("ij,j->i", f.x_valid[:, sel], b_full[1:], optimize=False) + b_full[0]).round(10)
-    else:
-        Z_fit, [Z_tr_all, Z_va], _, _ = _build_block_index_matrices(
-            f, win_elig_tr, win_w_tr, [f.x_train, f.x_valid], eval_query_brackets=False
+    def _refit_cand_scores(c_tup: tuple[Any, ...]) -> tuple[np.ndarray, np.ndarray] | None:
+        _, _, _, _, c_fam, _, _, c_w_tr, c_elig_tr, _, _ = c_tup
+        if c_fam == "linear":
+            if d_tot > 128:
+                sel_c, _ = _screen_block_cols(f.x_train, c_elig_tr, c_w_tr, 128)
+            else:
+                sel_c = np.arange(d_tot, dtype=np.int64)
+            lam_c = max(1.0, float(len(sel_c)) / 20.0)
+            try:
+                b_c = _ridge_penalized(f.x_train[c_elig_tr][:, sel_c], c_w_tr[c_elig_tr], lam_c)
+            except _Nonconvergence:
+                return None
+            p_tr_c = expit(np.einsum("ij,j->i", f.x_train[:, sel_c], b_c[1:], optimize=False) + b_c[0]).round(10)
+            p_va_c = expit(np.einsum("ij,j->i", f.x_valid[:, sel_c], b_c[1:], optimize=False) + b_c[0]).round(10)
+            return p_tr_c, p_va_c
+        Z_fit_c, [Z_tr_c, Z_va_c], _, _ = _build_block_index_matrices(
+            f, c_elig_tr, c_w_tr, [f.x_train, f.x_valid], eval_query_brackets=False
         )
-        if Z_fit.shape[1] == 0:
-            return z_tr, z_va, meta_none
-        models_full = _fit_bagged_depth2_gbdt(
-            Z_fit,
-            win_w_tr[win_elig_tr].astype(np.int32),
+        if Z_fit_c.shape[1] == 0:
+            return None
+        m_c = _fit_bagged_depth2_gbdt(
+            Z_fit_c,
+            c_w_tr[c_elig_tr].astype(np.int32),
             n_estimators=(45 if use_r10_followup_wall else 55),
             max_depth=gbdt_depth,
             num_leaves=gbdt_leaves,
             r10_leaf_floor=use_r10_followup_wall,
         )
-        p_tr_w = _predict_bagged_gbdt(models_full, Z_tr_all)
-        p_va_w = _predict_bagged_gbdt(models_full, Z_va)
+        return _predict_bagged_gbdt(m_c, Z_tr_c), _predict_bagged_gbdt(m_c, Z_va_c)
+
+    _, win_frac, _, _, win_fam, win_cut, _, win_w_tr, win_elig_tr, win_p_in, win_o_tr = chosen
+    refit_win = _refit_cand_scores(chosen)
+    if refit_win is None:
+        return z_tr, z_va, meta_none
+    p_tr_w, p_va_w = refit_win
+
+    if r11_active:
+        # R11-06 (B)+(E): Cutpoint is calibrated strictly on inner-OOF scores via CUSUM,
+        # while both u_tr_out and u_va_out use the matched full-D_{-k} (or stability-pooled)
+        # classifier so training-fold wall purity preserves exact t_pool_tr (zero non-wall
+        # full-horizon contamination into U_a^{(k)}!).
+        p_tr_final = p_tr_w
+        p_va_final = p_va_w
+        cut_final = float(win_cut)
+        if best_corrob is not None and len(corrob_pool_cands) >= 2:
+            g0_in = win_p_in >= float(win_cut)
+            cands_sorted = sorted(corrob_pool_cands, key=lambda c: c[:4])
+            partner: tuple[Any, ...] | None = None
+            for cand_p in cands_sorted:
+                if cand_p[4] == win_fam and abs(float(cand_p[1]) - float(win_frac)) <= 1e-9:
+                    continue
+                gp_in = cand_p[9] >= float(cand_p[5])
+                inter_p = int(np.sum(g0_in & gp_in))
+                union_p = int(np.sum(g0_in | gp_in))
+                if union_p > 0 and (float(inter_p) / float(union_p)) >= 0.40:
+                    # Prefer complementary model family (linear + GBDT) first
+                    if partner is None or (cand_p[4] != win_fam and partner[4] == win_fam):
+                        partner = cand_p
+                        if cand_p[4] != win_fam:
+                            break
+            if partner is not None:
+                refit_p = _refit_cand_scores(partner)
+                if refit_p is not None:
+                    p_tr_p, p_va_p = refit_p
+                    p_in_p = partner[9]
+                    e0_m = win_elig_tr
+                    y0_m = win_w_tr[e0_m].astype(np.float64)
+                    p0_c = np.clip(win_p_in[e0_m], 1e-4, 1.0 - 1e-4)
+                    p1_c = np.clip(p_in_p[e0_m], 1e-4, 1.0 - 1e-4)
+                    nll0 = -float(np.mean(y0_m * np.log(p0_c) + (1.0 - y0_m) * np.log(1.0 - p0_c)))
+                    nll1 = -float(np.mean(y0_m * np.log(p1_c) + (1.0 - y0_m) * np.log(1.0 - p1_c)))
+                    # Softmax inverse-NLL weight clipped to [0.25, 0.75] for stability pooling
+                    w0_raw = float(expit(np.clip(8.0 * (nll1 - nll0), -8.0, 8.0)))
+                    w0_pool = float(np.clip(w0_raw, 0.25, 0.75))
+                    w1_pool = 1.0 - w0_pool
+                    lo_in_0 = np.log(np.clip(win_p_in, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - win_p_in, 1e-5, 1.0 - 1e-5))
+                    lo_in_1 = np.log(np.clip(p_in_p, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - p_in_p, 1e-5, 1.0 - 1e-5))
+                    lo_tr_0 = np.log(np.clip(p_tr_w, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - p_tr_w, 1e-5, 1.0 - 1e-5))
+                    lo_tr_1 = np.log(np.clip(p_tr_p, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - p_tr_p, 1e-5, 1.0 - 1e-5))
+                    lo_va_0 = np.log(np.clip(p_va_w, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - p_va_w, 1e-5, 1.0 - 1e-5))
+                    lo_va_1 = np.log(np.clip(p_va_p, 1e-5, 1.0 - 1e-5) / np.clip(1.0 - p_va_p, 1e-5, 1.0 - 1e-5))
+                    p_in_pl = expit(w0_pool * lo_in_0 + w1_pool * lo_in_1).round(10)
+                    p_tr_pl = expit(w0_pool * lo_tr_0 + w1_pool * lo_tr_1).round(10)
+                    p_va_pl = expit(w0_pool * lo_va_0 + w1_pool * lo_va_1).round(10)
+                    cc_pl = _core(
+                        p_in_pl,
+                        win_w_tr,
+                        win_o_tr,
+                        frac_cap=0.06,
+                        min_count=min_cnt_tr,
+                        prevalence_calibrated=True,
+                    )
+                    if cc_pl is not None:
+                        cut_pl = _cusum_wall_boundary_cut(p_in_pl, win_w_tr, win_o_tr, float(cc_pl))
+                        if int(np.sum(win_w_tr & (p_in_pl >= float(cut_pl)))) >= min_cnt_tr:
+                            p_tr_final = p_tr_pl
+                            p_va_final = p_va_pl
+                            cut_final = float(cut_pl)
+        u_tr_out = (p_tr_final >= cut_final).astype(bool)
+        u_va_out = (p_va_final >= cut_final).astype(bool)
+        return u_tr_out, u_va_out, {
+            "selected_family": win_fam,
+            "selected_landmark": (None if win_frac is None else float(win_frac)),
+            "cut": float(cut_final),
+            "withhold": bool(best_corrob is not None),
+        }
 
     u_tr_out = (p_tr_w >= float(win_cut)).astype(bool)
     u_va_out = (p_va_w >= float(win_cut)).astype(bool)
@@ -2422,6 +2718,7 @@ def fit_fold_local_followup_partitions(
     g_min_threshold: float = 0.03,
     min_at_risk_h: int = 5,
     use_r10_followup_wall: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
     num_cache: Any | None = None,
     num_km_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[
@@ -2511,6 +2808,7 @@ def fit_fold_local_followup_partitions(
                 arm,
                 interaction_screen=interaction_screen,
                 use_r10_followup_wall=use_r10_followup_wall,
+                use_r11_followup_wall_sharp=use_r11_followup_wall_sharp,
             )
             if bool(np.any(fu_tr)):
                 leaves_k.append((fu_tr, fu_va))
@@ -2544,6 +2842,7 @@ def _export_arm_query_model(
     withdrawn: np.ndarray,
     observed: np.ndarray,
     use_r10_followup_wall: bool,
+    use_r11_followup_wall_sharp: bool = False,
     cut_legacy: float | None = None,
 ) -> dict[str, Any]:
     """Export strictly O(d) zero-n_ctx fold-local wall classifiers for one withheld arm."""
@@ -2595,6 +2894,7 @@ def _export_arm_query_model(
                 frac_cap=0.05,
                 min_count=min_cnt_tr,
                 prevalence_calibrated=use_r10_followup_wall,
+                use_r11_followup_wall_sharp=use_r11_followup_wall_sharp,
             )
             if cut_k is None:
                 continue
@@ -2650,6 +2950,7 @@ def _export_arm_query_model(
             min_count=min_cnt_tr,
             prevalence_calibrated=use_r10_followup_wall,
             use_r10_followup_wall=use_r10_followup_wall,
+            use_r11_followup_wall_sharp=use_r11_followup_wall_sharp,
         )
         if cut_k is None:
             continue
@@ -3054,6 +3355,7 @@ def screen_followup_support(
     interaction_screen: bool = False,
     compute_fold_partitions: bool = True,
     use_r10_followup_wall: bool = False,
+    use_r11_followup_wall_sharp: bool = False,
     num_cache: Any | None = None,
     num_km_kwargs: Mapping[str, Any] | None = None,
     capture_query_spec: bool = False,
@@ -3067,7 +3369,12 @@ def screen_followup_support(
         raise ValueError(f"interaction_screen must be a bool, got {interaction_screen!r}")
     if not isinstance(use_r10_followup_wall, bool):
         raise ValueError(f"use_r10_followup_wall must be a bool, got {use_r10_followup_wall!r}")
+    if not isinstance(use_r11_followup_wall_sharp, bool):
+        raise ValueError(
+            f"use_r11_followup_wall_sharp must be a bool, got {use_r11_followup_wall_sharp!r}"
+        )
     r10_active = bool(use_r10_followup_wall and interaction_screen)
+    r11_active = bool(use_r11_followup_wall_sharp and r10_active)
     landmarks_use = _R10_LANDMARKS if r10_active else _LANDMARKS
     visit_win_use = _R10_VISIT_WINDOW if r10_active else _VISIT_WINDOW
     min_cnt_use = _R10_MIN_COUNT if r10_active else _MIN_COUNT
@@ -3246,7 +3553,10 @@ def screen_followup_support(
                         None,
                     )
         else:
-            for fraction in landmarks_use:
+            arm_landmarks = (
+                _r11_adaptive_landmarks(t[censored & ma]) if r11_active else landmarks_use
+            )
+            for fraction in arm_landmarks:
                 v = fraction + 1e-12
                 withdrawn = ma & (t <= v) & censored
                 observed = ma & (t > v)
@@ -3288,6 +3598,7 @@ def screen_followup_support(
                             start=start,
                             family_size=family_size,
                             use_r10_followup_wall=r10_active,
+                            use_r11_followup_wall_sharp=r11_active,
                         )
                     except _Nonconvergence:
                         diag["n_solver_failures"] += 1
@@ -3300,6 +3611,7 @@ def screen_followup_support(
                     summary, group, margin, q_possible, q_definite, f_parts, g_oof = cand
                     sufficient = bool(summary.pop("_sufficient"))
                     c_core_grp = summary.pop("_core_group", None)
+                    c_det_grp = summary.pop("_detect_group", None)
                     p_adj = float(summary["adjusted_timing_p"])
                     g = float(summary["censor_survival_at_landmark"])
                     impact_tot = float(summary["target_impact_fraction"])
@@ -3326,6 +3638,7 @@ def screen_followup_support(
                         f_parts,
                         g_oof,
                         c_core_grp,
+                        c_det_grp,
                     )
                     if r10_active:
                         # Prefer corroborated landmarks over uncorroborated earlier landmarks
@@ -3341,15 +3654,44 @@ def screen_followup_support(
                             c_int = c_cell & (margin >= c_int_cut)
                         c_rem = c_int & observed
                         c_res = c_rem & ((event == 1) | (t == 1.0))
-                        c_gend = km_censor_survival_at(t[c_int], event[c_int], 1.0)
-                        c_wh = bool(
-                            (c_rem.sum() <= 1 and not c_res.any() and c_gend == 0.0)
-                            or (
-                                c_rem.sum() == 0
-                                and not c_res.any()
-                                and _is_horizon_exhausted_sub(t[c_int], event[c_int], min_cens=5)
+                        if r11_active:
+                            c_elig = withdrawn | observed
+                            c_det_m = (c_det_grp & ma) if (c_det_grp is not None and np.any(c_det_grp & ma)) else c_cell
+                            c_res_det = c_det_m & observed & ((event == 1) | (t == 1.0))
+                            c_comp_m = ma & ~group
+                            c_p_str = min(
+                                float(summary.get("rev_logrank_p_adj", 1.0)),
+                                float(summary.get("sig1_adjusted_p", 1.0)),
                             )
-                        )
+                            c_wh, _ = _corroborate_wall_withhold(
+                                t_int=t[c_int],
+                                ev_int=event[c_int],
+                                n_elig_int=int((c_elig & c_int).sum()),
+                                n_rem_int=int(c_rem.sum()),
+                                n_res_int=int(c_res.sum()),
+                                t_det=t[c_det_m],
+                                ev_det=event[c_det_m],
+                                n_elig_det=int((c_elig & c_det_m).sum()),
+                                n_res_det=int(c_res_det.sum()),
+                                t_comp=t[c_comp_m],
+                                ev_comp=event[c_comp_m],
+                                n_elig_comp=int((c_elig & c_comp_m).sum()),
+                                k_obs_comp=int((observed & c_comp_m).sum()),
+                                fraction=fraction,
+                                p_strong_adj=c_p_str,
+                                r10_active=True,
+                                r11_active=True,
+                            )
+                        else:
+                            c_gend = km_censor_survival_at(t[c_int], event[c_int], 1.0)
+                            c_wh = bool(
+                                (c_rem.sum() <= 1 and not c_res.any() and c_gend == 0.0)
+                                or (
+                                    c_rem.sum() == 0
+                                    and not c_res.any()
+                                    and _is_horizon_exhausted_sub(t[c_int], event[c_int], min_cens=5)
+                                )
+                            )
                         c_rank = (
                             0.0 if p_adj < 1e-4 else p_adj,
                             -round(impact_tot, 6),
@@ -3371,7 +3713,21 @@ def screen_followup_support(
 
         if strongest is None:
             continue
-        if len(strongest) == 10:
+        if len(strongest) == 11:
+            (
+                summary,
+                group,
+                score_for_interior,
+                withdrawn,
+                observed,
+                possible,
+                definite_hit,
+                direct_f_parts,
+                direct_g_oof,
+                core_grp_win,
+                det_grp_win,
+            ) = strongest
+        elif len(strongest) == 10:
             (
                 summary,
                 group,
@@ -3384,6 +3740,7 @@ def screen_followup_support(
                 direct_g_oof,
                 core_grp_win,
             ) = strongest
+            det_grp_win = None
         else:
             (
                 summary,
@@ -3397,11 +3754,12 @@ def screen_followup_support(
                 direct_g_oof,
             ) = strongest
             core_grp_win = None
+            det_grp_win = None
         cell = group & ma
         # Corroborate the loss in the higher-risk half, away from the score
         # boundary. One person cannot supply an empirical tail variance. A
-        # single observed post-landmark restricted outcome vetoes withholding.
-        # This is an empirical precaution, not a second calibrated test.
+        # single observed post-landmark restricted outcome vetoes withholding
+        # in R9/R10; R11-06 adds a statistical competing-risks exhaustion clause.
         if r10_active and core_grp_win is not None and np.any(core_grp_win & ma):
             interior = cell & core_grp_win
             if int(interior.sum()) >= 20:
@@ -3419,16 +3777,45 @@ def screen_followup_support(
             interior = cell & (score_for_interior >= interior_cut)
         remaining = interior & observed
         resolved = remaining & ((event == 1) | (t == 1.0))
-        g_end = km_censor_survival_at(t[interior], event[interior], 1.0)
-        withhold = bool(
-            (remaining.sum() <= 1 and not resolved.any() and g_end == 0.0)
-            or (
-                r10_active
-                and remaining.sum() == 0
-                and not resolved.any()
-                and _is_horizon_exhausted_sub(t[interior], event[interior], min_cens=5)
+        if r11_active:
+            elig_win = withdrawn | observed
+            det_m_win = (det_grp_win & ma) if (det_grp_win is not None and np.any(det_grp_win & ma)) else cell
+            res_det_win = det_m_win & observed & ((event == 1) | (t == 1.0))
+            comp_m_win = ma & ~group
+            p_str_win = min(
+                float(summary.get("rev_logrank_p_adj", 1.0)),
+                float(summary.get("sig1_adjusted_p", 1.0)),
             )
-        )
+            withhold, g_end = _corroborate_wall_withhold(
+                t_int=t[interior],
+                ev_int=event[interior],
+                n_elig_int=int((elig_win & interior).sum()),
+                n_rem_int=int(remaining.sum()),
+                n_res_int=int(resolved.sum()),
+                t_det=t[det_m_win],
+                ev_det=event[det_m_win],
+                n_elig_det=int((elig_win & det_m_win).sum()),
+                n_res_det=int(res_det_win.sum()),
+                t_comp=t[comp_m_win],
+                ev_comp=event[comp_m_win],
+                n_elig_comp=int((elig_win & comp_m_win).sum()),
+                k_obs_comp=int((observed & comp_m_win).sum()),
+                fraction=float(summary["landmark_fraction"]),
+                p_strong_adj=p_str_win,
+                r10_active=True,
+                r11_active=True,
+            )
+        else:
+            g_end = km_censor_survival_at(t[interior], event[interior], 1.0)
+            withhold = bool(
+                (remaining.sum() <= 1 and not resolved.any() and g_end == 0.0)
+                or (
+                    r10_active
+                    and remaining.sum() == 0
+                    and not resolved.any()
+                    and _is_horizon_exhausted_sub(t[interior], event[interior], min_cens=5)
+                )
+            )
         corroboration = {
             **summary,
             "interior_score_cut": interior_cut,
@@ -3491,6 +3878,7 @@ def screen_followup_support(
                     withdrawn=withdrawn,
                     observed=observed,
                     use_r10_followup_wall=r10_active,
+                    use_r11_followup_wall_sharp=r11_active,
                     cut_legacy=(None if interaction_screen else float(summary["score_cut"])),
                 )
             )
@@ -3512,6 +3900,7 @@ def screen_followup_support(
                     arm,
                     interaction_screen=True,
                     use_r10_followup_wall=r10_active,
+                    use_r11_followup_wall_sharp=r11_active,
                 )
                 f_parts_loc[k_id] = (ut_k, uv_k)
                 g_oof_loc[f_k.valid] = uv_k

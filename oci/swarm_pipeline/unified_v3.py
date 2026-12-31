@@ -21991,6 +21991,8 @@ class _OutsideInCausalPipelineBase:
                 "use_r11_xmodal_k5_riesz",
                 "use_r11_ate_breadth_guard",
                 "use_r11_hier_numkm",
+                "use_r11_followup_wall_sharp",
+                "use_r11_positivity_wall_sharp",
             ):
                 if bool(getattr(self, r11_k, False)):
                     cfg[r11_k] = True
@@ -22580,6 +22582,8 @@ class _OutsideInCausalPipelineBase:
                 "use_r11_xmodal_k5_riesz",
                 "use_r11_ate_breadth_guard",
                 "use_r11_hier_numkm",
+                "use_r11_followup_wall_sharp",
+                "use_r11_positivity_wall_sharp",
             }
         )
         allowlisted_cfg_keys: dict[str, frozenset[str]] = {
@@ -23119,6 +23123,7 @@ class _OutsideInCausalPipelineBase:
                                 use_copy_forward_dedup=bool(getattr(self, "use_copy_forward_dedup", False)),
                             )
             use_r10_fu = bool(getattr(self, "use_r10_followup_wall", False))
+            use_r11_fu = bool(getattr(self, "use_r11_followup_wall_sharp", False))
             fu_num_km_kw: dict[str, Any] | None = (
                 {
                     "max_clusters": int(getattr(self, "num_km_max_clusters", 32)),
@@ -23149,6 +23154,7 @@ class _OutsideInCausalPipelineBase:
                     ),
                     compute_fold_partitions=not bool(use_strat_bnds),
                     use_r10_followup_wall=use_r10_fu,
+                    use_r11_followup_wall_sharp=use_r11_fu,
                     num_cache=(num_cache if use_r10_fu else None),
                     num_km_kwargs=fu_num_km_kw,
                     capture_query_spec=bool(_capture_fitted_state),
@@ -23213,6 +23219,7 @@ class _OutsideInCausalPipelineBase:
                         g_min_threshold=0.03,
                         min_at_risk_h=5,
                         use_r10_followup_wall=use_r10_fu,
+                        use_r11_followup_wall_sharp=use_r11_fu,
                         num_cache=(num_cache if use_r10_fu else None),
                         num_km_kwargs=fu_num_km_kw,
                     )
@@ -23257,11 +23264,31 @@ class _OutsideInCausalPipelineBase:
                                     if em_k.names:
                                         bf_tr_k = _with_encounters(bf_tr_k, _EncView.transform(em_k, tr_h_e))
                                         bf_va_k = _with_encounters(bf_va_k, _EncView.transform(em_k, va_h_e))
-                            fold_x_blocks_rmst[ki] = (
-                                bf_tr_k.compact_matrix(),
-                                bf_va_k.compact_matrix(),
-                                bf_tr_k.compact_block_slices(),
-                            )
+                            if use_r11_fu:
+                                if mod_cache is not None and not excl_cad:
+                                    tr_mod_r = tuple(mod_cache.ctx[int(i)] for i in tr_k)
+                                    va_mod_r = tuple(mod_cache.ctx[int(i)] for i in va_k)
+                                    mm_kr = fit_modality_presence_map(tr_mod_r)
+                                    bf_tr_k = _with_modality_presence(bf_tr_k, ModalityPresenceView.transform(mm_kr, tr_mod_r))
+                                    bf_va_k = _with_modality_presence(bf_va_k, ModalityPresenceView.transform(mm_kr, va_mod_r))
+                                bs_kr: list[tuple[str, int, int]] = []
+                                off_kr = 0
+                                for blk_kr in bf_tr_k.block_order:
+                                    w_kr = int(bf_tr_k.blocks[blk_kr].shape[1])
+                                    if w_kr > 0:
+                                        bs_kr.append((str(blk_kr), off_kr, off_kr + w_kr))
+                                        off_kr += w_kr
+                                fold_x_blocks_rmst[ki] = (
+                                    bf_tr_k.concat(),
+                                    bf_va_k.concat(),
+                                    bs_kr,
+                                )
+                            else:
+                                fold_x_blocks_rmst[ki] = (
+                                    bf_tr_k.compact_matrix(),
+                                    bf_va_k.compact_matrix(),
+                                    bf_tr_k.compact_block_slices(),
+                                )
 
                     use_r10_strat_cv_l2_rmst = bool(
                         getattr(self, "use_r10_followup_wall", False)
@@ -23289,6 +23316,7 @@ class _OutsideInCausalPipelineBase:
                         fold_x_blocks=fold_x_blocks_rmst,
                         require_explicit_fold_partitions=True,
                         **({"use_cv_l2": True} if use_r10_strat_cv_l2_rmst else {}),
+                        **({"use_r11_cross_arm_wall_strat": True} if use_r11_fu else {}),
                     )
                 if use_feas_gates:
                     from .feasibility import (
@@ -25530,6 +25558,11 @@ class _OutsideInCausalPipelineBase:
                             prespecified_strata=ps_ctx_valid,
                             fold_x_blocks=fold_x_blocks_pos,
                             ov_margin=ov_margin,
+                            **(
+                                {"use_r11_positivity_wall_sharp": True}
+                                if bool(getattr(self, "use_r11_positivity_wall_sharp", False))
+                                else {}
+                            ),
                         )
                     bnd_reasons = all_ate_reasons if force_regime_a else ["treatment_positivity_violation"]
                     use_r10_strat_cv_l2_pos = bool(
@@ -27092,6 +27125,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         use_r11_xmodal_k5_riesz: bool = False,
         use_r11_ate_breadth_guard: bool = False,
         use_r11_hier_numkm: bool = False,
+        use_r11_followup_wall_sharp: bool = False,
+        use_r11_positivity_wall_sharp: bool = False,
     ) -> None:
         self._implicit_encounter_mode = encounter_mode is None
         if encounter_mode is None:
@@ -27125,6 +27160,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
         self.use_r11_xmodal_k5_riesz = bool(use_r11_xmodal_k5_riesz)
         self.use_r11_ate_breadth_guard = bool(use_r11_ate_breadth_guard)
         self.use_r11_hier_numkm = bool(use_r11_hier_numkm)
+        self.use_r11_followup_wall_sharp = bool(use_r11_followup_wall_sharp)
+        self.use_r11_positivity_wall_sharp = bool(use_r11_positivity_wall_sharp)
         if str(mil_integration_mode) not in _VALID_MIL_INTEGRATION_MODES:
             raise ValueError(
                 f"Invalid mil_integration_mode {mil_integration_mode!r}; expected one of {sorted(_VALID_MIL_INTEGRATION_MODES)}"
@@ -27271,6 +27308,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_xmodal_k5_riesz": False,
             "use_r11_ate_breadth_guard": False,
             "use_r11_hier_numkm": False,
+            "use_r11_followup_wall_sharp": False,
+            "use_r11_positivity_wall_sharp": False,
         }
         defaults.update(overrides)
         return cls(**defaults)
@@ -27307,6 +27346,8 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_xmodal_k5_riesz": False,
             "use_r11_ate_breadth_guard": False,
             "use_r11_hier_numkm": False,
+            "use_r11_followup_wall_sharp": False,
+            "use_r11_positivity_wall_sharp": False,
         }
         defaults.update(overrides)
         if defaults.get("exclude_cadence") and "encounter_mode" not in overrides:
@@ -27330,17 +27371,21 @@ class UnifiedCausalPipelineV35(UnifiedCausalPipelineV34):
             "use_r11_xmodal_k5_riesz": False,
             "use_r11_ate_breadth_guard": False,
             "use_r11_hier_numkm": False,
+            "use_r11_followup_wall_sharp": False,
+            "use_r11_positivity_wall_sharp": False,
         }
         defaults.update(overrides)
         return cls.round9_unified(**defaults)
 
     @classmethod
     def round11_unified(cls, **overrides: Any) -> UnifiedCausalPipelineV35:
-        """Round 11 opt-in unified preset composing Track A/C enhancements on top of round10_unified()."""
+        """Round 11 opt-in unified candidate preset composing Tracks A + B + C atop round10_unified()."""
         defaults: dict[str, Any] = {
             "use_r11_xmodal_k5_riesz": True,
             "use_r11_ate_breadth_guard": True,
             "use_r11_hier_numkm": True,
+            "use_r11_followup_wall_sharp": True,
+            "use_r11_positivity_wall_sharp": True,
         }
         defaults.update(overrides)
         return cls.round10_unified(**defaults)
