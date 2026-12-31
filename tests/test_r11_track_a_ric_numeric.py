@@ -452,7 +452,7 @@ def _run_numkm_case(case: str, seed: int = 0) -> tuple[float, float, float, int,
         return out
 
     rmses, ks, ps = {}, {}, {}
-    spec_diff = 0.0
+    spec_diff: float | None = None
     for mode, r10_e, r10_k, r11_k in [
         ("R9", False, False, False),
         ("R10", True, True, False),
@@ -468,27 +468,68 @@ def _run_numkm_case(case: str, seed: int = 0) -> tuple[float, float, float, int,
             cm, cm, idx_tr, idx_va, max_clusters=24, sim_threshold=0.70,
             enable_anisotropy_centering=True, use_paraphrase_numkm=True,
             use_copy_forward_dedup=True, use_r10_scale_aware_numkm=r10_k,
-            use_r11_hier_numkm=r11_k,
+            use_r11_hier_numkm=r11_k, return_model=(mode == "R11"),
         )
-        if mode == "R11" and res.fitted_model is not None:
+        if mode == "R11":
+            # ASTRA11-M2-P1-05: explicitly require fitted_model for active cases and verify exact 0.0
+            # replay, singleton query independence, and held-out zero/negative numeric perturbation invariance.
+            assert res.n_clusters_kept >= 1 and res.Z_va.size > 0
+            assert res.fitted_model is not None, f"Expected fitted_model for active R11 case={case}"
             z_sp, _, _, _ = res.fitted_model.transform(cm, cm.n_patients)
-            spec_diff = float(np.max(np.abs(z_sp[idx_va] - res.Z_va))) if res.Z_va.size else 0.0
-            # Exact 0.0 query-batch independence & 0.0 va/q leakage into Z_tr
+            spec_diff = float(np.max(np.abs(z_sp[idx_va] - res.Z_va)))
+            assert spec_diff == 0.0
             cm_1q = cm.subset_patients(np.array([int(idx_va[0])], dtype=np.int64))
             res_1q = fit_transform_fold_num_km(
                 cm, cm_1q, idx_tr, idx_va, max_clusters=24, sim_threshold=0.70,
                 enable_anisotropy_centering=True, use_paraphrase_numkm=True,
                 use_copy_forward_dedup=True, use_r10_scale_aware_numkm=r10_k,
-                use_r11_hier_numkm=r11_k,
+                use_r11_hier_numkm=r11_k, return_model=True,
             )
+            assert res_1q.fitted_model is not None
             assert float(np.max(np.abs(res_1q.Z_tr - res.Z_tr))) == 0.0
             assert float(np.max(np.abs(res_1q.Z_q - res.Z_q[idx_va[:1]]))) == 0.0
+            z_sp_1q, _, _, _ = res_1q.fitted_model.transform(cm_1q, cm_1q.n_patients)
+            assert float(np.max(np.abs(z_sp_1q - res_1q.Z_q))) == 0.0
+            # Held-out zero & negative numeric value perturbation must have exact 0.0 effect on Z_tr
+            # and produce zero nonfinite transformed outputs.
+            import re as _re
+
+            va_set = set(int(i) for i in idx_va)
+            hists_pert = []
+            for pi, ph in enumerate(hists):
+                if pi not in va_set:
+                    hists_pert.append(ph)
+                else:
+                    repl = "0.0" if (pi % 2 == 0) else "-5.0"
+                    new_notes = tuple(
+                        PatientNote(
+                            nt.day,
+                            nt.note_type,
+                            _re.sub(r"-?\d+(?:\.\d+)?", repl, nt.text),
+                        )
+                        for nt in ph.notes
+                    )
+                    hists_pert.append(PatientHistory(notes=new_notes, labs=ph.labs))
+            cm_pert = enc.encode_histories_split(tuple(hists_pert))
+            res_pert = fit_transform_fold_num_km(
+                cm_pert, cm_pert, idx_tr, idx_va, max_clusters=24, sim_threshold=0.70,
+                enable_anisotropy_centering=True, use_paraphrase_numkm=True,
+                use_copy_forward_dedup=True, use_r10_scale_aware_numkm=r10_k,
+                use_r11_hier_numkm=r11_k, return_model=True,
+            )
+            assert res_pert.fitted_model is not None
+            assert float(np.max(np.abs(res_pert.Z_tr - res.Z_tr))) == 0.0
+            assert np.all(np.isfinite(res_pert.Z_va)) and np.all(np.isfinite(res_pert.Z_q))
+            z_sp_pert, _, _, _ = res_pert.fitted_model.transform(cm_pert, cm_pert.n_patients)
+            assert np.all(np.isfinite(z_sp_pert))
+            assert float(np.max(np.abs(z_sp_pert[idx_va] - res_pert.Z_va))) == 0.0
         if res.Z_tr.shape[1] == 0:
             rmse = float(np.sqrt(np.mean((y[idx_va] - np.mean(y[idx_tr])) ** 2)))
         else:
             pred = RidgeCV(alphas=np.logspace(-2, 4, 25)).fit(res.Z_tr, y[idx_tr]).predict(res.Z_va)
             rmse = float(np.sqrt(np.mean((y[idx_va] - pred) ** 2)))
         rmses[mode], ks[mode], ps[mode] = rmse, res.n_clusters_kept, res.Z_tr.shape[1]
+    assert spec_diff is not None
     return rmses["R9"], rmses["R10"], rmses["R11"], ks["R10"], ks["R11"], ps["R10"], ps["R11"], spec_diff
 
 
@@ -757,3 +798,177 @@ def test_r11_dr_rmst_ipcw_gam_wave_and_invariances() -> None:
         p1_disk = UnifiedCausalPipelineV35.load(sd).predict(q_c)
         assert float(np.max(np.abs(p1_disk.mu0 - p1.mu0))) == 0.0
         assert float(np.max(np.abs(p1_disk.mu1 - p1.mu1))) == 0.0
+
+
+def test_r11_astra_m2_p0_01_bilinear_pass2_strict_fold_isolation() -> None:
+    """ASTRA11-M2-P0-01: Pass-1 & Pass-2 held-out bilinear features must have exact 0.0 target feedback."""
+    rng = np.random.default_rng(719)
+    n_tr, n_q = 480, 9
+    A = rng.normal(size=(n_tr + n_q, 4))
+    B = rng.normal(size=(n_tr + n_q, 4))
+    t = 3.0 * A[:n_tr, 0] * B[:n_tr, 0] + 1.4 * A[:n_tr, 1] * B[:n_tr, 1] + 0.1 * rng.normal(size=n_tr)
+
+    pools_tr = [("a", A[:n_tr]), ("b", B[:n_tr])]
+    pools_ev = [[("a", A[n_tr:]), ("b", B[n_tr:])]]
+    perm = np.random.default_rng(np.random.SeedSequence([20261001, n_tr])).permutation(n_tr)
+    fold0 = np.sort(perm[0::5])
+
+    z_orig, z_ev_orig, _, _, d_orig = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [t], use_r11_k5=True, max_out_features=4, include_rbf=True, include_sparse=False,
+    )
+    assert d_orig["n_passed"] >= 2 and z_orig.shape[1] >= 2
+
+    # 1) Exact Astra target-swap perturbation on first two held-out rows of fold 0.
+    t_swap = t.copy()
+    t_swap[fold0[0]], t_swap[fold0[1]] = t_swap[fold0[1]], t_swap[fold0[0]]
+    z_swap, _, _, _, d_swap = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [t_swap], use_r11_k5=True, max_out_features=4, include_rbf=True, include_sparse=False,
+    )
+    assert d_swap["n_passed"] == d_orig["n_passed"]
+    for col_j in range(z_orig.shape[1]):
+        assert float(np.max(np.abs(z_swap[fold0, col_j] - z_orig[fold0, col_j]))) == 0.0
+
+    # 2) Non-mean-preserving perturbation on fold 0: every Pass-1 & Pass-2 held-out feature must be 0.0 unchanged
+    #    (modulo global canonical sign +/-1).
+    t_shift = t.copy()
+    t_shift[fold0[:5]] += 4.5
+    z_shift, _, _, _, d_shift = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [t_shift], use_r11_k5=True, max_out_features=4, include_rbf=True, include_sparse=False,
+    )
+    assert d_shift["n_passed"] == d_orig["n_passed"]
+    for col_j in range(z_orig.shape[1]):
+        d_same = float(np.max(np.abs(z_shift[fold0, col_j] - z_orig[fold0, col_j])))
+        d_flip = float(np.max(np.abs(z_shift[fold0, col_j] + z_orig[fold0, col_j])))
+        assert min(d_same, d_flip) == 0.0
+
+    # 3) Exact O(d_a) x O(d_b) rotational invariance preserved under nested Pass-2 deflation.
+    Qa, _ = np.linalg.qr(rng.normal(size=(4, 4)))
+    Qb, _ = np.linalg.qr(rng.normal(size=(4, 4)))
+    z_rot, z_ev_rot, _, _, d_rot = fit_crossfit_xmodal_bilinear_features(
+        [("a", A[:n_tr] @ Qa), ("b", B[:n_tr] @ Qb)],
+        [[("a", A[n_tr:] @ Qa), ("b", B[n_tr:] @ Qb)]],
+        [t],
+        use_r11_k5=True, max_out_features=4, include_rbf=True, include_sparse=False,
+    )
+    assert d_rot["n_passed"] == d_orig["n_passed"]
+    assert float(np.max(np.abs(np.abs(z_rot) - np.abs(z_orig)))) < 1e-10
+    assert float(np.max(np.abs(np.abs(z_ev_rot[0]) - np.abs(z_ev_orig[0])))) < 1e-10
+
+    # 4) Fold-local conjunctive joint_gate_pair isolation under fold-0 perturbation.
+    z_c1, _, _, _, d_c1 = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [], use_r11_k5=True, max_out_features=4,
+        include_rbf=False, include_sparse=False,
+        joint_gate_pair=(
+            (A[:n_tr, 0] * B[:n_tr, 0] + 0.5 * rng.normal(size=n_tr) > 0.0).astype(np.float64),
+            t,
+        ),
+    )
+    assert d_c1["n_passed"] >= 1
+    ga_base = (A[:n_tr, 0] * B[:n_tr, 0] + 0.5 * np.random.default_rng(720).normal(size=n_tr) > 0.0).astype(np.float64)
+    z_ca, _, _, _, d_ca = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [], use_r11_k5=True, max_out_features=4,
+        include_rbf=False, include_sparse=False, joint_gate_pair=(ga_base, t),
+    )
+    ga_pert = ga_base.copy()
+    ga_pert[fold0[:6]] = 1.0 - ga_pert[fold0[:6]]
+    t_cpert = t.copy()
+    t_cpert[fold0[:6]] += 3.0
+    z_cb, _, _, _, d_cb = fit_crossfit_xmodal_bilinear_features(
+        pools_tr, pools_ev, [], use_r11_k5=True, max_out_features=4,
+        include_rbf=False, include_sparse=False, joint_gate_pair=(ga_pert, t_cpert),
+    )
+    assert d_ca["n_passed"] >= 1 and d_cb["n_passed"] == d_ca["n_passed"]
+    for col_j in range(z_ca.shape[1]):
+        d_same = float(np.max(np.abs(z_cb[fold0, col_j] - z_ca[fold0, col_j])))
+        d_flip = float(np.max(np.abs(z_cb[fold0, col_j] + z_ca[fold0, col_j])))
+        assert min(d_same, d_flip) == 0.0
+
+
+def test_r11_astra_m2_p0_02_dr_rmst_gam_strict_nested_isolation() -> None:
+    """ASTRA11-M2-P0-02: DR-RMST GAM training pseudo-outcomes & held-out predictions must have 0.0 fold-0 leakage."""
+    import sys
+    from oci.swarm_pipeline.unified_v3 import _BlockBundle, _ExactTimeRMSTArmModel
+
+    rng = np.random.default_rng(11700)
+    n_tot, n_tr, d = 620, 420, 10
+    X = rng.normal(size=(n_tot, d))
+    f_wave = 1.15 * np.sin(2.4 * X[:, 0]) + 0.95 * np.cos(2.0 * X[:, 1])
+    lam_ev = 1.1 * np.exp(f_wave)
+    t_ev = rng.exponential(1.0 / lam_ev)
+    lam_ce = 0.85 * np.exp(0.35 * X[:, 2])
+    t_ce = rng.exponential(1.0 / lam_ce)
+    t_obs = np.minimum(np.minimum(t_ev, t_ce), 1.0)
+    ev_obs = ((t_ev <= t_ce) & (t_ev < 1.0)).astype(np.int8)
+
+    t_tr = t_obs[:n_tr].copy()
+    ev_tr = ev_obs[:n_tr].copy()
+    bf_tr = _BlockBundle(
+        blocks={"manual": X[:n_tr]},
+        feature_names={"manual": [f"x{j}" for j in range(d)]},
+        block_order=("manual",),
+    )
+    loc_folds = np.arange(n_tr, dtype=np.int64) % 4
+
+    def _fit_and_capture(t_vec: np.ndarray, ev_vec: np.ndarray) -> tuple[_ExactTimeRMSTArmModel, dict[str, object]]:
+        captured: dict[str, object] = {}
+
+        def _tracer(frame, event, arg):
+            if event == "return" and frame.f_code.co_name == "_fit_ipcw_gam":
+                loc = frame.f_locals
+                if "cv_arr" in loc and "oof_gam_dr" in loc and "y_dr_tr_by_fold" in loc:
+                    captured["cv_arr"] = loc["cv_arr"].copy()
+                    captured["m_eval"] = loc["m_eval"].copy() if "m_eval" in loc else None
+                    captured["ms_dr_oof"] = loc["ms_dr_oof"].copy()
+                    captured["y_dr_tr_0"] = loc["y_dr_tr_by_fold"][0].copy()
+                    captured["oof_gam_dr"] = {k: v.copy() for k, v in loc["oof_gam_dr"].items()}
+            return _tracer
+
+        m = _ExactTimeRMSTArmModel(
+            eta_g=0.05,
+            max_times=128,
+            seed=11,
+            v34_exact_rmst=True,
+            v35_enhanced=True,
+            use_r9_nonlinear_screen=True,
+            use_r10_xmodal_bilin=True,
+            use_r11_xmodal_k5_riesz=True,
+        )
+        prev = sys.gettrace()
+        sys.settrace(_tracer)
+        try:
+            m.fit(bf_tr, t_vec, ev_vec, loc_folds)
+        finally:
+            sys.settrace(prev)
+        return m, captured
+
+    m_orig, cap_orig = _fit_and_capture(t_tr, ev_tr)
+    assert m_orig.ipcw_gam is not None and m_orig.ipcw_gam_w > 0.05
+    cv_arr = cap_orig["cv_arr"]
+    assert isinstance(cv_arr, np.ndarray)
+
+    # Exact Astra perturbation: within each event-status group, move eligible fold-0 times
+    # 85% toward their next ordered time, preserving event status and ordering.
+    t_pert = t_tr.copy()
+    n_changed = 0
+    for ev_val in (0, 1):
+        g_idx = np.where((ev_tr == ev_val) & (t_tr < 1.0 - 1e-12))[0]
+        g_ord = g_idx[np.argsort(t_tr[g_idx], kind="mergesort")]
+        for pos in range(len(g_ord) - 1):
+            ri = int(g_ord[pos])
+            rj = int(g_ord[pos + 1])
+            if int(cv_arr[ri]) == 0 and (t_tr[rj] - t_tr[ri]) > 1e-9:
+                t_pert[ri] = t_tr[ri] + 0.85 * (t_tr[rj] - t_tr[ri])
+                n_changed += 1
+    assert n_changed >= 30
+
+    m_pert, cap_pert = _fit_and_capture(t_pert, ev_tr)
+    assert m_pert.ipcw_gam is not None and m_pert.ipcw_gam_w > 0.05
+    assert int(np.sum(cap_pert["cv_arr"] != cv_arr)) == 0
+    assert cap_orig["m_eval"] is not None and cap_pert["m_eval"] is not None
+    assert int(np.sum(cap_pert["m_eval"] != cap_orig["m_eval"])) == 0
+    assert float(np.max(np.abs(cap_pert["y_dr_tr_0"] - cap_orig["y_dr_tr_0"]))) == 0.0
+    f0_mask = cv_arr == 0
+    assert float(np.max(np.abs(cap_pert["ms_dr_oof"][f0_mask] - cap_orig["ms_dr_oof"][f0_mask]))) == 0.0
+    for c_nm in cap_orig["oof_gam_dr"]:
+        diff_g = float(np.max(np.abs(cap_pert["oof_gam_dr"][c_nm][f0_mask] - cap_orig["oof_gam_dr"][c_nm][f0_mask])))
+        assert diff_g == 0.0, f"Leakage in held-out GAM candidate {c_nm}: {diff_g}"

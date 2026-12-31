@@ -10522,86 +10522,24 @@ class _ExactTimeRMSTArmModel:
             or self.fast_subfold
             or bf_a.n_rows < 48
             or len(self.ev_grid) == 0
-            or mu_surv_oof is None
+            or ((not self.use_r11_xmodal_k5_riesz) and mu_surv_oof is None)
         ):
             return
         Xc = bf_a.compact_matrix()
         if Xc.shape[1] == 0:
             return
-        if self.use_r11_xmodal_k5_riesz and s_ev_grid_oof is not None and s_ev_grid_oof.shape == (bf_a.n_rows, 33):
-            # Round 11 Track A/C: Doubly-robust Robins-Rotnitzky DR-RMST pseudo-outcome on 100% of arm rows
-            # with unweighted K-fold multi-scale 1D RKHS stacking (w in [0, 1], zero < 2.5 block kill-switch,
-            # exact horizon-scale equivariance, exact 0.0 outer-fold leakage).
-            u_dr = np.linspace(0.0, 1.0, 33, dtype=np.float64)
-            du = 1.0 / 32.0
-            u_ce = u_dr[1:-1]
-            m_s_ok = np.all(np.isfinite(s_ev_grid_oof), axis=1) & np.isfinite(mu_surv_oof)
-            if int(np.sum(m_s_ok)) < 36:
-                return
-            S_u = np.minimum.accumulate(
-                np.clip(np.where(np.isfinite(s_ev_grid_oof), s_ev_grid_oof, 1.0), 1e-6, 1.0), axis=1
-            )
-            S_u[:, 0] = 1.0
-            seg_s = 0.5 * (S_u[:, :-1] + S_u[:, 1:]) * du
-            tail_int = np.zeros_like(S_u)
-            tail_int[:, :-1] = np.cumsum(seg_s[:, ::-1], axis=1)[:, ::-1]
-            m_grid = np.clip(u_dr[None, :] + tail_int / np.maximum(S_u, 1e-6), u_dr[None, :], 1.0)
-            t_til = np.minimum(np.clip(t_a, 0.0, 1.0), 1.0)
-            j_lo = np.clip(np.floor(t_til * 32.0).astype(np.int64), 0, 31)
-            j_hi = j_lo + 1
-            rows_all = np.arange(bf_a.n_rows, dtype=np.int64)
-            frac_t = np.clip((t_til - u_dr[j_lo]) / du, 0.0, 1.0)
-            S_t_row = (1.0 - frac_t) * S_u[rows_all, j_lo] + frac_t * S_u[rows_all, j_hi]
-            int_t_to_1 = 0.5 * (S_t_row + S_u[rows_all, j_hi]) * (u_dr[j_hi] - t_til) + tail_int[rows_all, j_hi]
-            m_row = np.clip(t_til + int_t_to_1 / np.maximum(S_t_row, 1e-6), t_til, 1.0)
-
-            if g_ce_grid_oof is not None and g_ce_grid_oof.shape == (bf_a.n_rows, 33) and np.all(np.isfinite(g_ce_grid_oof[m_s_ok])):
-                G_u = np.where(np.isfinite(g_ce_grid_oof), g_ce_grid_oof, 1.0)
-            elif len(self.ce_grid) == 0 or self.ce_bundle.get("mode") == "empty":
-                G_u = np.ones((bf_a.n_rows, 33), dtype=np.float64)
-            else:
-                G_u = np.ones((bf_a.n_rows, 33), dtype=np.float64)
-                cv_km = loc_folds % 2
-                for ik_km in np.unique(cv_km):
-                    itr_k = np.where(cv_km != ik_km)[0]
-                    iva_k = np.where(cv_km == ik_km)[0]
-                    if itr_k.size < 4 or iva_k.size == 0:
-                        continue
-                    g_tr_k = self._extract_exact_grid(t_a[itr_k], ev_a[itr_k], is_censor=True)
-                    if len(g_tr_k) == 0:
-                        continue
-                    _, _, _, nr_k, ds_k = self._event_counts_and_risk_compact(
-                        t_a[itr_k], ev_a[itr_k], g_tr_k, is_censor=True, include_zero=True
-                    )
-                    km_k = np.clip(ds_k / nr_k, 0.0, 1.0 - 1e-6)
-                    S_km_k = np.concatenate([[1.0], np.cumprod(1.0 - km_k)])
-                    G_u[iva_k] = S_km_k[np.searchsorted(g_tr_k, u_dr, side="right")][None, :]
-
+        if self.use_r11_xmodal_k5_riesz:
+            # Round 11 Track A/C (ASTRA11-M2-P0-02): Strictly nested Robins-Rotnitzky DR-RMST
+            # multi-scale 1D RKHS stacking on 100% of arm rows. For every GAM validation fold F_k,
+            # BOTH the survival/censoring nuisances generating GAM training pseudo-outcomes y_dr_tr_k
+            # AND the evaluation nuisances (ms_eval[F_k], y_dr_eval[F_k]) are fitted EXCLUSIVELY inside
+            # the GAM training partition D_{-k}, guaranteeing exact 0.0 held-out outcome feedback into
+            # every GAM training target, feature screen, held-out GAM prediction, and paired z_dr_mse.
             g_floor = max(float(self.eta_g), 0.10)
-            G_raw = np.ones((bf_a.n_rows, len(u_ce) + 1), dtype=np.float64)
-            G_raw[:, 1:] = np.minimum.accumulate(np.clip(G_u[:, 1:-1], 1e-6, 1.0), axis=1)
-            G_eff = np.maximum(G_raw, g_floor)
-            h_ce_use = np.clip(1.0 - G_eff[:, 1:] / np.maximum(G_eff[:, :-1], 1e-12), 0.0, 1.0 - 1e-12)
-            increments = (m_grid[:, 1:-1] * h_ce_use) / G_eff[:, 1:]
-            cum_int = np.zeros((bf_a.n_rows, len(u_ce) + 1), dtype=np.float64)
-            cum_int[:, 1:] = np.cumsum(increments, axis=1)
-
-            delta_H = ((ev_a == 1) | (t_a >= 1.0 - 1e-12)).astype(np.float64)
-            k_ev = np.searchsorted(u_ce, t_til, side="left")
-            k_ce = np.searchsorted(u_ce, t_til, side="right")
-            term1 = np.where(delta_H > 0.5, t_til / G_eff[rows_all, k_ev], 0.0)
-            term2 = np.where(delta_H < 0.5, m_row / G_eff[rows_all, k_ce], 0.0)
-            k_risk = np.where(delta_H > 0.5, k_ev, k_ce)
-            y_dr_oof = term1 + term2 - cum_int[rows_all, k_risk]
-
-            m_eval = m_s_ok & np.isfinite(y_dr_oof)
-            n_ok = int(np.sum(m_eval))
-            if n_ok < 36 or float(np.std(y_dr_oof[m_eval])) <= 1e-12:
-                return
-            # Exact row-order, column-permutation, and horizon-scale invariant stratified K=5 split
-            # strictly inside D_{-k} arm a (ensures 80% inner-train size even when caller passes K=2/3).
-            k_dr = 5 if n_ok >= 100 else 2
-            cv_arr = np.zeros(bf_a.n_rows, dtype=np.int64)
+            t_til = np.minimum(np.clip(t_a, 0.0, 1.0), 1.0)
+            # Exact row-order, column-permutation, and horizon-scale invariant stratified split
+            # strictly inside D_{-k} arm a; k_dr depends only on bf_a.n_rows (zero label leakage).
+            k_dr = 4 if bf_a.n_rows >= 120 else (3 if bf_a.n_rows >= 72 else 2)
             Xc_fin = np.where(np.isfinite(Xc), Xc, 0.0)
             row_s1 = np.sum(np.round(Xc_fin, 5), axis=1)
             row_s2 = np.sum(np.round(Xc_fin * Xc_fin, 5), axis=1)
@@ -10609,11 +10547,287 @@ class _ExactTimeRMSTArmModel:
                 range(bf_a.n_rows),
                 key=lambda i: (int(ev_a[i]), round(float(t_til[i]), 9), round(float(row_s2[i]), 5), round(float(row_s1[i]), 5)),
             )
+            cv_arr = np.zeros(bf_a.n_rows, dtype=np.int64)
             for r_pos, r_idx in enumerate(ord_dr):
                 cv_arr[r_idx] = r_pos % k_dr
-            uniq = np.unique(cv_arr)
-            if len(uniq) < 2:
+            fold_rows = [
+                np.asarray([r_idx for r_idx in ord_dr if cv_arr[r_idx] == g], dtype=np.int64)
+                for g in range(k_dr)
+            ]
+            if any(fr.size < 4 for fr in fold_rows):
                 return
+
+            def _fit_fast_dr_nuis(idx_sub: np.ndarray) -> dict[str, Any]:
+                """Ultra-fast strictly subset-local survival & censoring nuisances (ZERO LightGBM, ZERO out-of-subset contact)."""
+                bf_s = bf_a.slice_rows(idx_sub)
+                Xc_s = Xc[idx_sub]
+                t_s = t_a[idx_sub]
+                ev_s = ev_a[idx_sub]
+                n_s = int(idx_sub.size)
+                loc_s = np.arange(n_s, dtype=np.int64) % 2
+                fit_c = partial(self._fit_breslow_beta_compact, preserve_clipping=self.v35_enhanced)
+
+                def _fit_g1_m1(bf_m: _BlockBundle, X_m: np.ndarray, m_y: np.ndarray) -> Any:
+                    if X_m.shape[1] == 0 or float(np.std(m_y)) <= 1e-12:
+                        return None
+                    sc_1 = _marginal_relevance_scores(X_m, m_y)
+                    if self.use_r9_nonlinear_screen:
+                        sc_1 = np.maximum(
+                            sc_1,
+                            np.maximum(_harmonic_1d_marginal_scores(X_m, m_y), _quantile_bin_1d_marginal_scores(X_m, m_y)),
+                        )
+                    if X_m.shape[1] > 16:
+                        sel_1 = _modality_balanced_screen_cols(bf_m, X_m, sc_1, mult=1.5, min_k=4, max_k=16)
+                        sc_u1 = np.full(X_m.shape[1], -1.0, dtype=np.float64)
+                        sc_u1[sel_1] = np.maximum(sc_1[sel_1], 0.0) + 1e3
+                        mc_1 = len(sel_1)
+                    else:
+                        sc_u1 = sc_1
+                        mc_1 = int(X_m.shape[1])
+                    g_out: dict[str, Any] = {}
+                    _fit_additive_multiscale_1d_rkhs_model(
+                        X_m,
+                        X_m[:0],
+                        None,
+                        m_y,
+                        None,
+                        sample_weight=None,
+                        is_binary=False,
+                        rel_scores=sc_u1,
+                        allow_null=False,
+                        max_cols=max(1, mc_1),
+                        model_out=g_out,
+                    )
+                    gm = g_out.get("model")
+                    return gm if (gm is not None and getattr(gm, "kind", None) == "additive_1d_rkhs") else None
+
+                def _fit_one_hazard(is_censor: bool, allow_nl: bool) -> dict[str, Any]:
+                    g_all = self._extract_exact_grid(t_s, ev_s, is_censor=is_censor)
+                    if len(g_all) == 0:
+                        return {"mode": "empty", "grid": g_all}
+                    r_a, hr_a, hp_a, nr_a, ds_a = self._event_counts_and_risk_compact(
+                        t_s, ev_s, g_all, is_censor=is_censor, include_zero=True
+                    )
+                    km_a = np.clip(ds_a / nr_a, 0.0, 1.0 - 1e-6)
+                    if int(np.sum(ds_a)) < 6 or n_s < 16:
+                        return {"mode": "km", "grid": g_all, "km": km_a}
+
+                    # 2-fold strictly subset-local interval-density NLL CV over {km, ph_lin, (ph_nl)}.
+                    tie_s = "left" if is_censor else "right"
+                    nll_km: list[float] = []
+                    nll_lin: list[float] = []
+                    nll_nl: list[float] = []
+                    lin_ok = True
+                    nl_ok = bool(allow_nl and n_s >= 24)
+                    for h_v in (0, 1):
+                        ht = np.where(loc_s != h_v)[0]
+                        hv = np.where(loc_s == h_v)[0]
+                        if ht.size < 8 or hv.size < 2:
+                            lin_ok = False
+                            nl_ok = False
+                            break
+                        g_h = self._extract_exact_grid(t_s[ht], ev_s[ht], is_censor=is_censor)
+                        if len(g_h) == 0:
+                            continue
+                        b_ev = self._build_interval_eval_edges(t_s[ht], ev_s[ht], is_censor=is_censor)
+                        b_pos = b_ev[1:]
+                        r_h, hr_h, hp_h, nr_h, ds_h = self._event_counts_and_risk_compact(
+                            t_s[ht], ev_s[ht], g_h, is_censor=is_censor, include_zero=True
+                        )
+                        km_h = np.clip(ds_h / nr_h, 0.0, 1.0 - 1e-6)
+                        S_km1 = np.concatenate([[1.0], np.cumprod(1.0 - km_h)])
+                        S_km_e = np.ones((hv.size, len(b_ev)), dtype=np.float64)
+                        S_km_e[:, 1:] = S_km1[np.searchsorted(g_h, b_pos, side="right")][None, :]
+                        S_km_t = S_km1[np.searchsorted(g_h, np.clip(t_s[hv], 0.0, 1.0), side=tie_s)]
+                        l_km = self._eval_interval_density_likelihood(S_km_e, S_km_t, t_s[hv], ev_s[hv], b_ev, is_censor=is_censor)
+                        nll_km.extend(float(v) for v in l_km if math.isfinite(float(v)))
+
+                        bf_ht, bf_hv = bf_s.slice_rows(ht), bf_s.slice_rows(hv)
+                        m1_ht, _ = self._nelson_aalen_martingale_residuals(t_s[ht], ev_s[ht], is_censor=is_censor)
+                        if float(np.std(m1_ht)) <= 1e-12:
+                            lin_ok = False
+                            nl_ok = False
+                            continue
+                        jb_h = _fit_joint_block_ridge(bf_ht, m1_ht, allow_null_primary=True, compute_loo_pred=True)
+                        z_lt = jb_h.train_loo_pred if (jb_h.train_loo_pred is not None and len(jb_h.train_loo_pred) == ht.size) else jb_h.predict(bf_ht)
+                        z_lv = jb_h.predict(bf_hv)
+                        l0_l, c_l = fit_c(z_lt[:, None], r_h, hr_h, hp_h, nr_h, ds_h, None, 4.0)
+                        S_l_e = np.ones((hv.size, len(b_ev)), dtype=np.float64)
+                        S_l_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(z_lv[:, None], g_h, l0_l, c_l, False, b_pos)
+                        S_l_t = self._eval_breslow_at_row_times(z_lv[:, None], g_h, l0_l, c_l, False, t_s[hv], side=tie_s)
+                        l_lin = self._eval_interval_density_likelihood(S_l_e, S_l_t, t_s[hv], ev_s[hv], b_ev, is_censor=is_censor)
+                        nll_lin.extend(float(v) for v in l_lin if math.isfinite(float(v)))
+
+                        if nl_ok:
+                            gm_h = _fit_g1_m1(bf_ht, Xc_s[ht], m1_ht)
+                            if gm_h is None:
+                                nl_ok = False
+                            else:
+                                # Strictly OOF-like 1D RKHS score inside ht for fitting the 2-col Breslow model
+                                z_nt = gm_h.predict_matrix(Xc_s[ht])
+                                z_nv = gm_h.predict_matrix(Xc_s[hv])
+                                l0_n, c_n = fit_c(np.column_stack([z_lt, z_nt]), r_h, hr_h, hp_h, nr_h, ds_h, None, 4.0)
+                                S_n_e = np.ones((hv.size, len(b_ev)), dtype=np.float64)
+                                S_n_e[:, 1:] = self._eval_breslow_at_checkpoints_chunked(
+                                    np.column_stack([z_lv, z_nv]), g_h, l0_n, c_n, False, b_pos
+                                )
+                                S_n_t = self._eval_breslow_at_row_times(
+                                    np.column_stack([z_lv, z_nv]), g_h, l0_n, c_n, False, t_s[hv], side=tie_s
+                                )
+                                l_nl = self._eval_interval_density_likelihood(S_n_e, S_n_t, t_s[hv], ev_s[hv], b_ev, is_censor=is_censor)
+                                nll_nl.extend(float(v) for v in l_nl if math.isfinite(float(v)))
+
+                    def _mean_nll(vals: list[float]) -> float:
+                        return -float(np.mean(vals)) if vals else float("inf")
+
+                    best_lin_mode = "km"
+                    if lin_ok and len(nll_lin) == len(nll_km) and len(nll_km) >= 8 and _mean_nll(nll_lin) < _mean_nll(nll_km) - 1e-4:
+                        best_lin_mode = "ph_lin"
+                    best_mode = best_lin_mode
+                    best_sc = _mean_nll(nll_lin) if best_lin_mode == "ph_lin" else _mean_nll(nll_km)
+                    if nl_ok and len(nll_nl) == len(nll_km) and len(nll_km) >= 8 and _mean_nll(nll_nl) < best_sc - 1e-4:
+                        best_mode = "ph_nl"
+
+                    m1_a, _ = self._nelson_aalen_martingale_residuals(t_s, ev_s, is_censor=is_censor)
+                    jb_a = _fit_joint_block_ridge(bf_s, m1_a, allow_null_primary=True, compute_loo_pred=True) if (best_mode != "km" or best_lin_mode != "km") else None
+                    z_la = (
+                        (jb_a.train_loo_pred if (jb_a.train_loo_pred is not None and len(jb_a.train_loo_pred) == n_s) else jb_a.predict(bf_s))
+                        if jb_a is not None
+                        else None
+                    )
+                    l0_lin_f, c_lin_f = (
+                        fit_c(z_la[:, None], r_a, hr_a, hp_a, nr_a, ds_a, None, 4.0)
+                        if (best_lin_mode == "ph_lin" and z_la is not None)
+                        else (None, None)
+                    )
+                    gm_a = None
+                    l0_nl_f, c_nl_f = None, None
+                    if best_mode == "ph_nl" and z_la is not None:
+                        gm_a = _fit_g1_m1(bf_s, Xc_s, m1_a)
+                        if gm_a is not None:
+                            z_na = gm_a.predict_matrix(Xc_s)
+                            l0_nl_f, c_nl_f = fit_c(np.column_stack([z_la, z_na]), r_a, hr_a, hp_a, nr_a, ds_a, None, 4.0)
+                        else:
+                            best_mode = best_lin_mode
+                    return {
+                        "mode": best_mode,
+                        "lin_mode": best_lin_mode,
+                        "grid": g_all,
+                        "km": km_a,
+                        "jb": jb_a,
+                        "gm": gm_a,
+                        "l0_lin": l0_lin_f,
+                        "c_lin": c_lin_f,
+                        "l0_nl": l0_nl_f,
+                        "c_nl": c_nl_f,
+                    }
+
+                return {
+                    "ev": _fit_one_hazard(is_censor=False, allow_nl=True),
+                    "ce": _fit_one_hazard(is_censor=True, allow_nl=False),
+                }
+
+            def _eval_fast_dr_nuis(
+                nuis: dict[str, Any],
+                idx_ev: np.ndarray,
+                *,
+                use_lin_baseline: bool = False,
+            ) -> tuple[np.ndarray, np.ndarray]:
+                """Evaluate strictly out-of-fold RMST baseline & exact Robins-Rotnitzky DR-RMST pseudo-outcome."""
+                bf_e = bf_a.slice_rows(idx_ev)
+                Xc_e = Xc[idx_ev]
+                t_e = t_til[idx_ev]
+                ev_e = ev_a[idx_ev]
+                n_e = int(idx_ev.size)
+                ev_d = nuis["ev"]
+                ce_d = nuis["ce"]
+
+                def _pred_h_dict(d_h: dict[str, Any], mode_use: str) -> np.ndarray:
+                    g_h = d_h["grid"]
+                    if len(g_h) == 0 or mode_use == "empty":
+                        return np.zeros((n_e, 0), dtype=np.float64)
+                    if mode_use == "km":
+                        return np.broadcast_to(d_h["km"][None, :], (n_e, len(g_h))).copy()
+                    z_l = d_h["jb"].predict(bf_e)
+                    if mode_use == "ph_nl" and d_h["gm"] is not None and d_h["l0_nl"] is not None:
+                        z_n = d_h["gm"].predict_matrix(Xc_e)
+                        return self._pred_breslow_h(np.column_stack([z_l, z_n]), g_h, d_h["l0_nl"], d_h["c_nl"], False)
+                    return self._pred_breslow_h(z_l[:, None], g_h, d_h["l0_lin"], d_h["c_lin"], False)
+
+                def _step_rmst_and_m(g_h: np.ndarray, h_m: np.ndarray, eval_u: np.ndarray, *, rowwise: bool) -> tuple[np.ndarray, np.ndarray]:
+                    K_h = len(g_h)
+                    if K_h == 0:
+                        rm_0 = np.ones(n_e, dtype=np.float64)
+                        m_0 = np.ones(n_e, dtype=np.float64) if rowwise else np.ones((n_e, len(eval_u)), dtype=np.float64)
+                        return rm_0, m_0
+                    S_all = np.ones((n_e, K_h + 1), dtype=np.float64)
+                    S_all[:, 1:] = np.cumprod(1.0 - np.clip(h_m, 0.0, 1.0 - 1e-6), axis=1)
+                    pts = np.concatenate([[0.0], g_h, [1.0]])
+                    dt = np.diff(pts)
+                    seg = S_all * dt[None, :]
+                    tail = np.zeros((n_e, K_h + 2), dtype=np.float64)
+                    tail[:, : K_h + 1] = np.cumsum(seg[:, ::-1], axis=1)[:, ::-1]
+                    rmst_o = np.clip(tail[:, 0], 1e-6, 1.0 - 1e-6)
+                    if eval_u.size == 0:
+                        return rmst_o, (np.zeros(n_e, dtype=np.float64) if rowwise else np.zeros((n_e, 0), dtype=np.float64))
+                    u_c = np.clip(eval_u, 0.0, 1.0)
+                    idx_u = np.searchsorted(g_h, u_c, side="right")
+                    nxt = pts[idx_u + 1]
+                    if rowwise:
+                        rr = np.arange(n_e, dtype=np.int64)
+                        sv = S_all[rr, idx_u]
+                        iu = sv * (nxt - u_c) + tail[rr, idx_u + 1]
+                        return rmst_o, np.clip(u_c + iu / np.maximum(sv, 1e-8), u_c, 1.0)
+                    sv = S_all[:, idx_u]
+                    iu = sv * (nxt - u_c)[None, :] + tail[:, idx_u + 1]
+                    return rmst_o, np.clip(u_c[None, :] + iu / np.maximum(sv, 1e-8), u_c[None, :], 1.0)
+
+                g_ev = ev_d["grid"]
+                h_ev = _pred_h_dict(ev_d, ev_d["mode"])
+                g_ce = ce_d["grid"]
+                rmst_best, m_at_ce = _step_rmst_and_m(g_ev, h_ev, g_ce, rowwise=False)
+                _, m_row = _step_rmst_and_m(g_ev, h_ev, t_e, rowwise=True)
+                if use_lin_baseline and ev_d.get("lin_mode", ev_d["mode"]) != ev_d["mode"]:
+                    h_lin = _pred_h_dict(ev_d, ev_d["lin_mode"])
+                    ms_out, _ = _step_rmst_and_m(g_ev, h_lin, np.zeros(0, dtype=np.float64), rowwise=False)
+                else:
+                    ms_out = rmst_best
+
+                delta_H = ((ev_e == 1) | (t_e >= 1.0 - 1e-12)).astype(np.float64)
+                L_ce = len(g_ce)
+                if L_ce == 0 or ce_d["mode"] == "empty":
+                    y_rr = np.where(delta_H > 0.5, t_e, m_row)
+                    return ms_out, y_rr
+                h_ce = _pred_h_dict(ce_d, ce_d["mode"])
+                G_raw = np.ones((n_e, L_ce + 1), dtype=np.float64)
+                G_raw[:, 1:] = np.minimum.accumulate(np.cumprod(1.0 - np.clip(h_ce, 0.0, 1.0 - 1e-6), axis=1), axis=1)
+                G_eff = np.maximum(G_raw, g_floor)
+                h_ce_use = np.clip(1.0 - G_eff[:, 1:] / np.maximum(G_eff[:, :-1], 1e-12), 0.0, 1.0 - 1e-12)
+                increments = (m_at_ce * h_ce_use) / G_eff[:, 1:]
+                cum_int = np.zeros((n_e, L_ce + 1), dtype=np.float64)
+                cum_int[:, 1:] = np.cumsum(increments, axis=1)
+                k_ev = np.searchsorted(g_ce, t_e, side="left")
+                k_ce = np.searchsorted(g_ce, t_e, side="right")
+                rr = np.arange(n_e, dtype=np.int64)
+                term1 = np.where(delta_H > 0.5, t_e / G_eff[rr, k_ev], 0.0)
+                term2 = np.where(delta_H < 0.5, m_row / G_eff[rr, k_ce], 0.0)
+                k_risk = np.where(delta_H > 0.5, k_ev, k_ce)
+                y_rr = term1 + term2 - cum_int[rr, k_risk]
+                return ms_out, y_rr
+
+            sub_pair_models: dict[tuple[int, int], dict[str, Any]] = {}
+            sub_single_models: dict[int, dict[str, Any]] = {}
+            if k_dr == 4:
+                for a_i in range(4):
+                    for b_i in range(a_i + 1, 4):
+                        idx_ab = np.asarray(
+                            [r_idx for r_idx in ord_dr if cv_arr[r_idx] in (a_i, b_i)],
+                            dtype=np.int64,
+                        )
+                        sub_pair_models[(a_i, b_i)] = _fit_fast_dr_nuis(idx_ab)
+            elif k_dr == 3:
+                for g_i in range(3):
+                    sub_single_models[g_i] = _fit_fast_dr_nuis(fold_rows[g_i])
 
             blk_cands_dr: list[tuple[str, int, int, str]] = [("__all_bal__", 0, int(Xc.shape[1]), "nl")]
             for b_nm, s0, s1 in bf_a.compact_block_slices():
@@ -10628,16 +10842,65 @@ class _ExactTimeRMSTArmModel:
 
             oof_gam_dr: dict[str, np.ndarray] = {c[0]: np.full(bf_a.n_rows, np.nan, dtype=np.float64) for c in blk_cands_dr}
             cand_ok_dr: dict[str, bool] = {c[0]: True for c in blk_cands_dr}
-            for ik in uniq:
-                itr_k = np.where((cv_arr != ik) & m_eval)[0]
-                iva_all = np.where(cv_arr == ik)[0]
-                if itr_k.size < 20 or iva_all.size < 2:
+            y_dr_oof = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
+            ms_dr_oof = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
+            y_dr_tr_by_fold: dict[int, np.ndarray] = {}
+
+            for ik in range(k_dr):
+                iva_all = fold_rows[ik]
+                itr_all = np.asarray([r_idx for r_idx in ord_dr if cv_arr[r_idx] != ik], dtype=np.int64)
+                if itr_all.size < 20 or iva_all.size < 2:
                     for k_c in cand_ok_dr:
                         cand_ok_dr[k_c] = False
                     break
+
+                # 1. Regenerate GAM training DR-RMST pseudo-outcomes STRICTLY inside itr_all (zero contact with iva_all).
+                y_tr_full = np.full(bf_a.n_rows, np.nan, dtype=np.float64)
+                if k_dr == 4:
+                    rem_k = [g_i for g_i in range(4) if g_i != ik]
+                    for g_eval in rem_k:
+                        p_a, p_b = (h_i for h_i in rem_k if h_i != g_eval)
+                        key_p = (p_a, p_b) if p_a < p_b else (p_b, p_a)
+                        idx_g = fold_rows[g_eval]
+                        _, y_g_k = _eval_fast_dr_nuis(sub_pair_models[key_p], idx_g)
+                        y_tr_full[idx_g] = y_g_k
+                elif k_dr == 3:
+                    rem_a, rem_b = (g_i for g_i in range(3) if g_i != ik)
+                    idx_a, idx_b = fold_rows[rem_a], fold_rows[rem_b]
+                    _, y_a_k = _eval_fast_dr_nuis(sub_single_models[rem_b], idx_a)
+                    _, y_b_k = _eval_fast_dr_nuis(sub_single_models[rem_a], idx_b)
+                    y_tr_full[idx_a] = y_a_k
+                    y_tr_full[idx_b] = y_b_k
+                else:
+                    h0_idx = itr_all[0::2]
+                    h1_idx = itr_all[1::2]
+                    if h0_idx.size >= 4 and h1_idx.size >= 4:
+                        m_h0 = _fit_fast_dr_nuis(h0_idx)
+                        m_h1 = _fit_fast_dr_nuis(h1_idx)
+                        _, y_h0 = _eval_fast_dr_nuis(m_h1, h0_idx)
+                        _, y_h1 = _eval_fast_dr_nuis(m_h0, h1_idx)
+                        y_tr_full[h0_idx] = y_h0
+                        y_tr_full[h1_idx] = y_h1
+
+                y_tr_raw_k = y_tr_full[itr_all]
+                y_dr_tr_by_fold[ik] = y_tr_raw_k
+                ok_tr_k = np.isfinite(y_tr_raw_k)
+                itr_k = itr_all[ok_tr_k]
+                y_tr_k = y_tr_raw_k[ok_tr_k]
+
+                # 2. Fit strictly out-of-fold evaluation survival & censoring nuisances on itr_all -> evaluate on iva_all.
+                m_eval_k = _fit_fast_dr_nuis(itr_all)
+                ms_va_k, y_va_k = _eval_fast_dr_nuis(m_eval_k, iva_all, use_lin_baseline=True)
+                ms_dr_oof[iva_all] = np.clip(ms_va_k, 1e-6, 1.0 - 1e-6)
+                y_dr_oof[iva_all] = y_va_k
+
+                if itr_k.size < 20 or float(np.std(y_tr_k)) <= 1e-12:
+                    for k_c in cand_ok_dr:
+                        cand_ok_dr[k_c] = False
+                    break
+
                 Xc_tr_k = Xc[itr_k]
                 Xc_va = Xc[iva_all]
-                y_tr_k = y_dr_oof[itr_k]
                 sc_marg_ik = _marginal_relevance_scores(Xc_tr_k, y_tr_k)
                 if self.use_r9_nonlinear_screen:
                     sc_nl_ik = np.maximum(
@@ -10684,8 +10947,12 @@ class _ExactTimeRMSTArmModel:
                     else:
                         cand_ok_dr[c_nm] = False
 
+            m_eval = np.isfinite(y_dr_oof) & np.isfinite(ms_dr_oof)
+            n_ok = int(np.sum(m_eval))
+            if n_ok < 36 or float(np.std(y_dr_oof[m_eval])) <= 1e-12:
+                return
             y_ev = y_dr_oof[m_eval]
-            ms_ev = np.clip(mu_surv_oof[m_eval], 1e-6, 1.0 - 1e-6)
+            ms_ev = np.clip(ms_dr_oof[m_eval], 1e-6, 1.0 - 1e-6)
             mse_surv = float(np.mean((y_ev - ms_ev) ** 2))
             if not math.isfinite(mse_surv) or mse_surv <= 1e-12:
                 return
@@ -10722,7 +10989,7 @@ class _ExactTimeRMSTArmModel:
             if best_cand_dr is None or best_w_dr < 0.05:
                 return
             c_nm, s0_c, s1_c, sc_kind = best_cand_dr
-            idx_ok = np.where(m_eval)[0]
+            idx_ok = np.asarray([r_idx for r_idx in ord_dr if m_eval[r_idx]], dtype=np.int64)
             Xc_ok = Xc[idx_ok]
             y_ok = y_dr_oof[idx_ok]
             sc_f = _marginal_relevance_scores(Xc_ok, y_ok)
