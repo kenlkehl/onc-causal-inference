@@ -1384,10 +1384,13 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
     orig_out = tmp_path / "vm_run" / "sealed_out"
     orig_claims = tmp_path / "vm_run" / ".r11_sealed_one_shot_claims"
     live_r11_head = dev_adj._git_head_sha()
+    live_r11_oci = dev_adj._git_oci_tree_sha1(live_r11_head)
     live_r11_locked = mod._git_locked_artifact_sha256s_for_commit(live_r11_head, repo_root=REPO_ROOT)
     assert set(live_r11_locked.keys()) == set(mod._LOCKED_ARTIFACT_RELPATHS.keys())
+    monkeypatch.setattr(dev_adj, "FROZEN_CANDIDATE_FREEZE_COMMIT", live_r11_head)
     prov = _mock_clean_provenance()
     prov["git_head"] = live_r11_head
+    prov["oci_tree_sha1"] = live_r11_oci
     prov["frozen_estimator_commit"] = live_r11_head
     prov["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_r11_head, "clean", "none")
     prov["adv_r11_sealed_generator_sha256"] = live_r11_locked["dgp_generator"]
@@ -1557,7 +1560,7 @@ def test_r11_01_full_native_and_relocated_authoritative_sealed_verified_true(
         expected_v35_commit_sha=live_r11_head,
         expected_r10_commit_sha=live_r11_head,
         expected_frozen_candidate_commit_sha=live_r11_head,
-        expected_baseline_oci_tree_sha1=_MOCK_OCI_TREE,
+        expected_baseline_oci_tree_sha1=live_r11_oci,
         companion_attestations=ca_loaded_nat,
     )
     mod._write_r11_scorecard_files(orig_out, sc)
@@ -2515,6 +2518,7 @@ def test_astra11_c3_p0_07_approval_reports_chronology_and_5artifact_offline_bind
 
     # Helper to build a live-HEAD archive with all 5 real git-authenticated locked artifact SHAs
     live_head = dev_adj._git_head_sha()
+    live_oci = dev_adj._git_oci_tree_sha1(live_head)
     live_locked = mod._git_locked_artifact_sha256s_for_commit(live_head, repo_root=REPO_ROOT)
 
     def _build_live_head_archive(subname: str) -> tuple[Path, Path, dict[str, Any]]:
@@ -2522,6 +2526,7 @@ def test_astra11_c3_p0_07_approval_reports_chronology_and_5artifact_offline_bind
         clm_c = tmp_path / subname / ".r11_sealed_one_shot_claims"
         prov_l = _mock_clean_provenance()
         prov_l["git_head"] = live_head
+        prov_l["oci_tree_sha1"] = live_oci
         prov_l["frozen_estimator_commit"] = live_head
         prov_l["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_head, "clean", "none")
         prov_l["adv_r11_sealed_generator_sha256"] = live_locked["dgp_generator"]
@@ -2703,9 +2708,12 @@ def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_pertu
     monkeypatch.setattr(mod, "EXPECTED_TOTAL_JOBS", 3)
 
     live_head = dev_adj._git_head_sha()
+    live_oci = dev_adj._git_oci_tree_sha1(live_head)
     live_locked = mod._git_locked_artifact_sha256s_for_commit(live_head, repo_root=REPO_ROOT)
+    monkeypatch.setattr(dev_adj, "FROZEN_CANDIDATE_FREEZE_COMMIT", live_head)
     prov = _mock_clean_provenance()
     prov["git_head"] = live_head
+    prov["oci_tree_sha1"] = live_oci
     prov["frozen_estimator_commit"] = live_head
     prov["worktree_content_sha256"] = mod.compute_worktree_content_sha256(live_head, "clean", "none")
     prov["adv_r11_sealed_generator_sha256"] = live_locked["dgp_generator"]
@@ -2813,7 +2821,7 @@ def test_astra11_c3_p1_07_byte_exact_scorecard_reconstruction_rejects_5e10_pertu
         r10_base_dir_str=str(jobs_root / "round10_unified"), execution_n_errors=0,
         n_committed_override=1, expected_candidate_commit_sha=live_head, expected_v35_commit_sha=live_head,
         expected_r10_commit_sha=live_head, expected_frozen_candidate_commit_sha=live_head,
-        expected_baseline_oci_tree_sha1=_MOCK_OCI_TREE, companion_attestations=ca_loaded,
+        expected_baseline_oci_tree_sha1=live_oci, companion_attestations=ca_loaded,
     )
     mod._write_r11_scorecard_files(orig_out, sc)
     sc_p = orig_out / "scorecard_r11_strict.json"

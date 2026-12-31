@@ -1798,6 +1798,33 @@ def _tan_cal_loss_value(alpha: np.ndarray, ind: np.ndarray, eta_clip: float = 0.
     return float(np.mean(t_f * am1 - (1.0 - t_f) * np.log(am1)))
 
 
+def _tan_cal_loss_rows(alpha: np.ndarray, ind: np.ndarray, eta_clip: float = 0.01) -> np.ndarray:
+    a_lo = 1.0 + max(eta_clip, 1e-4)
+    a_hi = min(1.0 / max(eta_clip, 1e-4), 50.0)
+    al = np.clip(alpha, a_lo, a_hi)
+    am1 = np.maximum(al - 1.0, 1e-6)
+    t_f = np.asarray(ind, dtype=np.float64)
+    return np.ascontiguousarray(t_f * am1 - (1.0 - t_f) * np.log(am1), dtype=np.float64)
+
+
+def _paired_tan_gain_z(
+    cand_alpha: np.ndarray, anc_alpha: np.ndarray, ind: np.ndarray, eta_clip: float = 0.01
+) -> tuple[float, float]:
+    """Paired per-row Tan loss improvement (anc - cand): returns (mean_gain, z_stat)."""
+    l_anc = _tan_cal_loss_rows(anc_alpha, ind, eta_clip)
+    l_cand = _tan_cal_loss_rows(cand_alpha, ind, eta_clip)
+    diff = l_anc - l_cand
+    if diff.size < 4 or not np.all(np.isfinite(diff)):
+        return 0.0, 0.0
+    m_d = float(np.mean(diff))
+    sd_d = float(np.std(diff, ddof=1))
+    if not math.isfinite(m_d) or not math.isfinite(sd_d):
+        return 0.0, 0.0
+    if sd_d <= 1e-12:
+        return m_d, (1e6 if m_d > 1e-12 else 0.0)
+    return m_d, math.sqrt(float(diff.size)) * m_d / sd_d
+
+
 def solve_tan_cal_simplex(
     A_mat: np.ndarray,
     ind_tr: np.ndarray,
@@ -2717,6 +2744,8 @@ def fit_crossfit_xmodal_bilinear_features(
     include_sparse: bool = True,
     return_parents: bool = False,
     k_cf_override: int | None = None,
+    use_r11_k5: bool = False,
+    joint_gate_pair: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, list[np.ndarray], dict[str, Any]]:
     """Round 10 T1a-1: Strictly 2-fold internal cross-fitted O(d_a) x O(d_b)-invariant bilinear discovery.
 
@@ -2749,6 +2778,7 @@ def fit_crossfit_xmodal_bilinear_features(
     }
     if n_tr < 24 or len(pools_tr) < 2:
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
+    use_r11_k5 = bool(use_r11_k5 and n_tr >= 60)
 
     clean_targets: list[np.ndarray] = []
     for tv in target_vecs:
@@ -2765,9 +2795,33 @@ def fit_crossfit_xmodal_bilinear_features(
         if any(abs(float(np.dot(au, prev))) >= 1.0 - 1e-6 for prev in clean_targets):
             continue
         clean_targets.append(au)
-    if not clean_targets:
+    conj_targets: list[tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]] = []
+    if use_r11_k5 and joint_gate_pair is not None:
+        ga_raw = np.asarray(joint_gate_pair[0], dtype=np.float64).reshape(-1)
+        gy_raw = np.asarray(joint_gate_pair[1], dtype=np.float64).reshape(-1)
+        if ga_raw.size == n_tr and gy_raw.size == n_tr and np.all(np.isfinite(ga_raw)) and np.all(np.isfinite(gy_raw)):
+            ga_c = ga_raw - float(np.mean(ga_raw))
+            gy_c = gy_raw - float(np.mean(gy_raw))
+            ga_n = float(np.linalg.norm(ga_c))
+            gy_n = float(np.linalg.norm(gy_c))
+            if math.isfinite(ga_n) and ga_n > 1e-12 and math.isfinite(gy_n) and gy_n > 1e-12:
+                a_u = ga_c / ga_n
+                y_u0 = gy_c / gy_n
+                # Partial out a_u from y_u0 strictly on tr so pure treatment effects / instruments
+                # cannot induce spurious correlation; exact A <-> 1-A and c < 0 affine equivariance!
+                y_p = y_u0 - float(np.dot(a_u, y_u0)) * a_u
+                yp_n = float(np.linalg.norm(y_p))
+                if math.isfinite(yp_n) and yp_n > 1e-6:
+                    yp_u = y_p / yp_n
+                    rt2_inv = 1.0 / math.sqrt(2.0)
+                    for s_pm in (1.0, -1.0):
+                        t_pm = rt2_inv * (a_u + s_pm * yp_u)
+                        tn_pm = float(np.linalg.norm(t_pm))
+                        if math.isfinite(tn_pm) and tn_pm > 1e-12:
+                            t_pm_u = t_pm / tn_pm
+                            conj_targets.append((t_pm_u, (a_u, s_pm * yp_u)))
+    if (not clean_targets) and (not conj_targets):
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
-    n_tdirs = len(clean_targets)
 
     tr_by_nm: dict[str, list[np.ndarray]] = {}
     evs_by_nm: list[dict[str, list[np.ndarray]]] = [{} for _ in range(n_evs)]
@@ -2786,7 +2840,14 @@ def fit_crossfit_xmodal_bilinear_features(
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
 
     perm = np.random.default_rng(np.random.SeedSequence([20261001, int(n_tr)])).permutation(n_tr)
-    k_cf = int(k_cf_override) if k_cf_override in (2, 4) else (4 if n_tr >= 320 else 2)
+    if use_r11_k5:
+        k_cf = (
+            int(k_cf_override)
+            if k_cf_override in (2, 4, 5)
+            else (5 if n_tr >= 100 else (4 if n_tr >= 60 else 2))
+        )
+    else:
+        k_cf = int(k_cf_override) if k_cf_override in (2, 4) else (4 if n_tr >= 320 else 2)
     fold_idxs = [np.sort(perm[f::k_cf]) for f in range(k_cf)]
     fit_idxs = [
         np.sort(np.concatenate([fold_idxs[g] for g in range(k_cf) if g != f]))
@@ -2797,9 +2858,14 @@ def fit_crossfit_xmodal_bilinear_features(
         return empty_z_tr, empty_z_evs, empty_z_tr, [a.copy() for a in empty_z_evs], empty_diag
 
     # Size spectral ranks cleanly against both training rows (n_tr * (k_cf-1)/k_cf)
-    # and validation residualization rows (1 + 2*d < n_val_min).
-    d_cap_lin = min(int(max_lin_rank), max(4, min(n_tr // 12, max(4, (n_val_min - 6) // 3))))
-    d_cap_quad = min(int(max_rbf_rank), max(6, min(n_tr // 14, max(4, (n_val_min - 6) // 3))))
+    # and validation residualization rows (1 + 2*d < n_val_min for R10; unblocked via O(d)-invariant
+    # ridge validation residualization under R11 K=5).
+    if use_r11_k5:
+        d_cap_lin = min(int(max_lin_rank), max(6, n_tr // 8))
+        d_cap_quad = min(int(max_rbf_rank), max(6, n_tr // 10))
+    else:
+        d_cap_lin = min(int(max_lin_rank), max(4, min(n_tr // 12, max(4, (n_val_min - 6) // 3))))
+        d_cap_quad = min(int(max_rbf_rank), max(6, min(n_tr // 14, max(4, (n_val_min - 6) // 3))))
 
     lin_pools: list[tuple[str, np.ndarray]] = []
     quad_pools: dict[str, np.ndarray] = {}
@@ -2905,6 +2971,33 @@ def fit_crossfit_xmodal_bilinear_features(
             return None
         return q_v_perp, sd_v, np.ascontiguousarray(w_h, dtype=np.float64)
 
+    def _deflate_target_on_split(
+        t_u: np.ndarray,
+        idx_fit: np.ndarray,
+        idx_val: np.ndarray,
+        deflate_Z: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        tf = t_u[idx_fit] - float(np.mean(t_u[idx_fit]))
+        tv = t_u[idx_val] - float(np.mean(t_u[idx_val]))
+        if deflate_Z is None or deflate_Z.shape[1] == 0:
+            return tf, tv
+        Zf = deflate_Z[idx_fit]
+        Zv = deflate_Z[idx_val]
+        mu_df = np.mean(Zf, axis=0, keepdims=True)
+        Zfc = Zf - mu_df
+        Zvc = Zv - mu_df
+        k_d = int(Zfc.shape[1])
+        G_d = Zfc.T @ Zfc + (1e-4 * float(idx_fit.size)) * np.eye(k_d, dtype=np.float64)
+        try:
+            b_d = np.linalg.solve(G_d, Zfc.T @ tf)
+        except np.linalg.LinAlgError:
+            return tf, tv
+        if not np.all(np.isfinite(b_d)):
+            return tf, tv
+        tf_r = tf - Zfc @ b_d
+        tv_r = tv - Zvc @ b_d
+        return tf_r - float(np.mean(tf_r)), tv_r - float(np.mean(tv_r))
+
     def _score_dense_pair(
         vtag: str,
         nm_a: str,
@@ -2912,8 +3005,13 @@ def fit_crossfit_xmodal_bilinear_features(
         Za_t: np.ndarray,
         Zb_t: np.ndarray,
         t_u: np.ndarray,
+        *,
+        deflate_Z: np.ndarray | None = None,
+        conj_pair: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[float, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None] | None:
         z_folds = [0.0] * k_cf
+        z_g1_folds = [0.0] * k_cf
+        z_g2_folds = [0.0] * k_cf
         q_val_h: list[np.ndarray] = []
         M_h_list: list[np.ndarray] = []
         w_h_list: list[np.ndarray] = []
@@ -2924,7 +3022,7 @@ def fit_crossfit_xmodal_bilinear_features(
         for h_idx in range(k_cf):
             idx_val = fold_idxs[h_idx]
             idx_fit = fit_idxs[h_idx]
-            tf = t_u[idx_fit] - float(np.mean(t_u[idx_fit]))
+            tf, tv = _deflate_target_on_split(t_u, idx_fit, idx_val, deflate_Z)
             sd_tf = float(np.std(tf))
             if not math.isfinite(sd_tf) or sd_tf <= 1e-10:
                 return None
@@ -2954,6 +3052,7 @@ def fit_crossfit_xmodal_bilinear_features(
 
             M_raw = np.zeros_like(C_ab, dtype=np.float64)
             n_modes = 0
+            hi_act = 0
             for lo_b, hi_b in sv_blks:
                 dim_b = hi_b - lo_b
                 sv_rep = float(np.mean(s_c[lo_b:hi_b]))
@@ -2964,12 +3063,14 @@ def fit_crossfit_xmodal_bilinear_features(
                 w_blk = sv_rep - tau
                 M_raw += w_blk * (U_c[:, lo_b:hi_b] @ Vt_c[lo_b:hi_b, :])
                 n_modes += dim_b
+                hi_act = hi_b
                 if n_modes >= 3:
                     break
             m_norm = float(np.linalg.norm(M_raw, ord="fro"))
             if not math.isfinite(m_norm) or m_norm <= 1e-12:
                 lo0, hi0 = sv_blks[0]
                 M_raw = U_c[:, lo0:hi0] @ Vt_c[lo0:hi0, :]
+                hi_act = hi0
                 m_norm = float(np.linalg.norm(M_raw, ord="fro"))
                 if not math.isfinite(m_norm) or m_norm <= 1e-12:
                     return None
@@ -2992,21 +3093,53 @@ def fit_crossfit_xmodal_bilinear_features(
             sd_v = float(np.std(qv_out))
             if not math.isfinite(sd_v) or sd_v <= 1e-8:
                 return None
-            res_v = _residualize_on_val_tr(qv_out, H_v, cache_key=(vtag, nm_a, nm_b, h_idx))
+            if use_r11_k5 and H_v.shape[1] >= max(8, int(0.45 * H_v.shape[0])):
+                # Exact O(d_a) x O(d_b)-invariant low-DOF validation orthogonalization:
+                # project qv_out orthogonally out of the complete active singular-block parent span
+                # [1, Za_v @ U_act, Zb_v @ V_act] plus the 1D idx_fit-estimated target main-effect
+                # direction H_v @ beta_t_h (reusing cached SVD of H_f). Preserves >= 80% validation
+                # DOF under K=5 while preventing linear main-effect leakage into zh.
+                hi_use = min(max(hi_act, 1), min(6, int(U_c.shape[1]), int(Vt_c.shape[0])))
+                ld_cols: list[np.ndarray] = [
+                    np.ones((int(idx_val.size), 1), dtype=np.float64),
+                    Za_v @ U_c[:, :hi_use],
+                    Zb_v @ Vt_c[:hi_use, :].T,
+                ]
+                svd_ft = _svd_of_h(H_f, cache_key=(f"fit_{vtag}", nm_a, nm_b, h_idx))
+                if svd_ft is not None:
+                    U_ft, s_ft, Vt_ft = svd_ft
+                    lam_ft = 0.10 * float(idx_fit.size)
+                    bt_h = Vt_ft.T @ ((s_ft / (s_ft * s_ft + lam_ft)) * (U_ft.T @ tf))
+                    t_main_v = H_v @ bt_h
+                    if float(np.std(t_main_v)) > 1e-10 and np.all(np.isfinite(t_main_v)):
+                        ld_cols.append(t_main_v[:, None])
+                H_ld = np.hstack(ld_cols)
+                res_v = _residualize_on_val_tr(qv_out, H_ld, cache_key=None)
+            else:
+                res_v = _residualize_on_val_tr(qv_out, H_v, cache_key=(vtag, nm_a, nm_b, h_idx))
             if res_v is None:
                 return None
             qv_p = res_v[0]
-            tv = t_u[idx_val] - float(np.mean(t_u[idx_val]))
             tvn = float(np.linalg.norm(tv))
             qvn = float(np.linalg.norm(qv_p))
             if tvn <= 1e-12 or qvn <= 1e-12:
                 return None
             zh = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
-            if not math.isfinite(zh) or zh <= -1.0:
+            zh_veto = -1.2 if use_r11_k5 else -1.0
+            if not math.isfinite(zh) or zh <= zh_veto:
                 return None
             z_folds[h_idx] = zh
-            if k_cf == 4 and h_idx == 1 and (z_folds[0] + z_folds[1]) <= -0.5:
+            if (not use_r11_k5) and k_cf >= 4 and h_idx == 1 and (z_folds[0] + z_folds[1]) <= -0.5:
                 return None
+            if conj_pair is not None:
+                _, g1_v = _deflate_target_on_split(conj_pair[0], idx_fit, idx_val, deflate_Z)
+                _, g2_v = _deflate_target_on_split(conj_pair[1], idx_fit, idx_val, deflate_Z)
+                n1_v = float(np.linalg.norm(g1_v))
+                n2_v = float(np.linalg.norm(g2_v))
+                if n1_v <= 1e-12 or n2_v <= 1e-12:
+                    return None
+                z_g1_folds[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, g1_v)) / (qvn * n1_v)
+                z_g2_folds[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, g2_v)) / (qvn * n2_v)
             q_val_h.append(qv_out / sd_v)
             M_h_list.append(M_h)
             w_h_list.append(w_h)
@@ -3015,13 +3148,31 @@ def fit_crossfit_xmodal_bilinear_features(
         z_cf = float(sum(z_folds)) / math.sqrt(float(k_cf))
         if not math.isfinite(z_cf) or z_cf <= 0.0:
             return None
+        if conj_pair is not None:
+            z_g1 = float(sum(z_g1_folds)) / math.sqrt(float(k_cf))
+            z_g2 = float(sum(z_g2_folds)) / math.sqrt(float(k_cf))
+            if (not math.isfinite(z_g1)) or (not math.isfinite(z_g2)) or z_g1 < 1.85 or z_g2 < 1.85:
+                return None
+            if k_cf >= 4:
+                z_cf = z_cf / 1.15
         q_cf_tr = np.zeros(n_tr, dtype=np.float64)
         for h_idx in range(k_cf):
             q_cf_tr[fold_idxs[h_idx]] = q_val_h[h_idx]
         sgn = _r10_canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn * q_cf_tr, -6.0, 6.0)
-        if k_cf == 2:
-            h_spec: tuple[Any, ...] = (
+        if use_r11_k5:
+            # Algebraically exact K-fold average matching R10 4-fold scale:
+            # 0.5*(q_avg + q_avg) == (1/K)*sum_f(q_f / s_f), so std(Q_va) == std(Q_tr) == 1.0
+            # with zero CrossModalBilinearSpec schema change.
+            M_avg = np.ascontiguousarray(
+                sum(M_h_list[f] / s_h_list[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+            )
+            w_avg = np.ascontiguousarray(
+                sum(w_h_list[f] / s_h_list[f] for f in range(k_cf)) / float(k_cf), dtype=np.float64
+            )
+            h_spec: tuple[Any, ...] = (vtag, nm_a, nm_b, M_avg, w_avg, 1.0, M_avg, w_avg, 1.0, sgn)
+        elif k_cf == 2:
+            h_spec = (
                 vtag, nm_a, nm_b,
                 M_h_list[0], w_h_list[0], s_h_list[0],
                 M_h_list[1], w_h_list[1], s_h_list[1],
@@ -3092,6 +3243,35 @@ def fit_crossfit_xmodal_bilinear_features(
                 wh_u[ab_pos[idx]] += sc * float(wh_l[1 + len(aa_l) + pos])
         return sp_u, wsp_u, aa_u, ab_u, np.ascontiguousarray(wh_u, dtype=np.float64), 1.0
 
+    def _merge_k_sp_folds(
+        items: Sequence[tuple[list[tuple[int, int]], np.ndarray, list[int], list[int], np.ndarray, float]],
+    ) -> tuple[list[tuple[int, int]], np.ndarray, list[int], list[int], np.ndarray, float]:
+        k_n = float(max(len(items), 1))
+        sp_acc: dict[tuple[int, int], float] = {}
+        aa_set: set[int] = set()
+        ab_set: set[int] = set()
+        for sp_l, wsp_l, aa_l, ab_l, _, sd_l in items:
+            sc = 1.0 / (k_n * float(sd_l))
+            for pair, wt in zip(sp_l, wsp_l, strict=True):
+                sp_acc[pair] = sp_acc.get(pair, 0.0) + sc * float(wt)
+            aa_set.update(aa_l)
+            ab_set.update(ab_l)
+        sp_u = sorted(sp_acc.keys())
+        wsp_u = np.ascontiguousarray([sp_acc[p] for p in sp_u], dtype=np.float64)
+        aa_u = sorted(aa_set)
+        ab_u = sorted(ab_set)
+        aa_pos = {idx: 1 + pos for pos, idx in enumerate(aa_u)}
+        ab_pos = {idx: 1 + len(aa_u) + pos for pos, idx in enumerate(ab_u)}
+        wh_u = np.zeros(1 + len(aa_u) + len(ab_u), dtype=np.float64)
+        for _, _, aa_l, ab_l, wh_l, sd_l in items:
+            sc = 1.0 / (k_n * float(sd_l))
+            wh_u[0] += sc * float(wh_l[0])
+            for pos, idx in enumerate(aa_l):
+                wh_u[aa_pos[idx]] += sc * float(wh_l[1 + pos])
+            for pos, idx in enumerate(ab_l):
+                wh_u[ab_pos[idx]] += sc * float(wh_l[1 + len(aa_l) + pos])
+        return sp_u, wsp_u, aa_u, ab_u, np.ascontiguousarray(wh_u, dtype=np.float64), 1.0
+
     def _score_sparse_pair(
         nm_a: str,
         nm_b: str,
@@ -3100,6 +3280,8 @@ def fit_crossfit_xmodal_bilinear_features(
         t_u: np.ndarray,
         *,
         vtag: str = "sp",
+        deflate_Z: np.ndarray | None = None,
+        conj_pair: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[float, np.ndarray, tuple[Any, ...]] | None:
         da, db = int(Za_t.shape[1]), int(Zb_t.shape[1])
         if da == 0 or db == 0:
@@ -3108,13 +3290,15 @@ def fit_crossfit_xmodal_bilinear_features(
             Za_t = np.tanh(Za_t)
             Zb_t = np.tanh(Zb_t)
         z_folds = [0.0] * k_cf
+        z_g1_folds = [0.0] * k_cf
+        z_g2_folds = [0.0] * k_cf
         q_val_h: list[np.ndarray] = []
         sp_meta: list[tuple[list[tuple[int, int]], np.ndarray, list[int], list[int], np.ndarray, float]] = []
         thr_sp = math.sqrt(max(6.63, 2.0 * math.log(float(max(da * db, 2)))))
         for h_idx in range(k_cf):
             idx_val = fold_idxs[h_idx]
             idx_fit = fit_idxs[h_idx]
-            tf = t_u[idx_fit] - float(np.mean(t_u[idx_fit]))
+            tf, tv = _deflate_target_on_split(t_u, idx_fit, idx_val, deflate_Z)
             sd_tf = float(np.std(tf))
             if not math.isfinite(sd_tf) or sd_tf <= 1e-10:
                 return None
@@ -3184,29 +3368,48 @@ def fit_crossfit_xmodal_bilinear_features(
             if res_v is None:
                 return None
             qv_p = res_v[0]
-            tv = t_u[idx_val] - float(np.mean(t_u[idx_val]))
             tvn = float(np.linalg.norm(tv))
             qvn = float(np.linalg.norm(qv_p))
             if tvn <= 1e-12 or qvn <= 1e-12:
                 return None
             zh = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, tv)) / (qvn * tvn)
-            if not math.isfinite(zh) or zh <= -1.0:
+            zh_veto_sp = -1.2 if use_r11_k5 else -1.0
+            if not math.isfinite(zh) or zh <= zh_veto_sp:
                 return None
             z_folds[h_idx] = zh
-            if k_cf == 4 and h_idx == 1 and (z_folds[0] + z_folds[1]) <= -0.5:
+            if (not use_r11_k5) and k_cf >= 4 and h_idx == 1 and (z_folds[0] + z_folds[1]) <= -0.5:
                 return None
+            if conj_pair is not None:
+                _, g1_v = _deflate_target_on_split(conj_pair[0], idx_fit, idx_val, deflate_Z)
+                _, g2_v = _deflate_target_on_split(conj_pair[1], idx_fit, idx_val, deflate_Z)
+                n1_v = float(np.linalg.norm(g1_v))
+                n2_v = float(np.linalg.norm(g2_v))
+                if n1_v <= 1e-12 or n2_v <= 1e-12:
+                    return None
+                z_g1_folds[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, g1_v)) / (qvn * n1_v)
+                z_g2_folds[h_idx] = math.sqrt(float(idx_val.size)) * float(np.dot(qv_p, g2_v)) / (qvn * n2_v)
             q_val_h.append(qv_out / sd_v)
             sp_meta.append((chosen_sp, weights_sp, act_a, act_b, w_h, sd_v))
 
         z_cf = float(sum(z_folds)) / math.sqrt(float(k_cf))
         if not math.isfinite(z_cf) or z_cf <= 0.0:
             return None
+        if conj_pair is not None:
+            z_g1 = float(sum(z_g1_folds)) / math.sqrt(float(k_cf))
+            z_g2 = float(sum(z_g2_folds)) / math.sqrt(float(k_cf))
+            if (not math.isfinite(z_g1)) or (not math.isfinite(z_g2)) or z_g1 < 1.85 or z_g2 < 1.85:
+                return None
+            if k_cf >= 4:
+                z_cf = z_cf / 1.15
         q_cf_tr = np.zeros(n_tr, dtype=np.float64)
         for h_idx in range(k_cf):
             q_cf_tr[fold_idxs[h_idx]] = q_val_h[h_idx]
         sgn = _r10_canonical_sign(q_cf_tr)
         q_cf_tr = np.clip(sgn * q_cf_tr, -6.0, 6.0)
-        if k_cf == 2:
+        if use_r11_k5:
+            m_all = _merge_k_sp_folds(sp_meta)
+            h_spec = (vtag, nm_a, nm_b, *m_all, *m_all, sgn)
+        elif k_cf == 2:
             h_spec = (
                 vtag, nm_a, nm_b,
                 *sp_meta[0],
@@ -3244,74 +3447,110 @@ def fit_crossfit_xmodal_bilinear_features(
         if (sp_pools[i][3] or sp_pools[j][3]) or (sp_pools[i][4] and sp_pools[j][4])
     ) if include_sparse else 0
     n_pair_views = max(n_lin_pairs + n_nl_pairs + n_sp_pairs, 1)
-    p_cut = min(0.01, float(alpha_fwer) / float(n_pair_views))
 
-    hits: list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]] = []
-    max_z_seen = 0.0
+    def _scan_all_views(
+        alpha_budget: float,
+        deflate_Z: np.ndarray | None = None,
+        *,
+        use_conj: bool = False,
+    ) -> tuple[list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]], float]:
+        scan_pairs: list[tuple[np.ndarray, tuple[np.ndarray, np.ndarray] | None]] = (
+            [(tu, cp) for tu, cp in conj_targets]
+            if use_conj
+            else [(tu, None) for tu in clean_targets]
+        )
+        n_tdirs_s = len(scan_pairs)
+        if n_tdirs_s == 0:
+            return [], 0.0
+        p_cut_pass = min(0.01, float(alpha_budget) / float(n_pair_views))
+        pass_hits: list[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]] = []
+        pass_max_z = 0.0
+        for i_a in range(n_lin_p):
+            nm_a, Za_t = lin_pools[i_a]
+            qa_t = quad_pools.get(nm_a)
+            for i_b in range(i_a + 1, n_lin_p):
+                nm_b, Zb_t = lin_pools[i_b]
+                qb_t = quad_pools.get(nm_b)
 
-    for i_a in range(n_lin_p):
-        nm_a, Za_t = lin_pools[i_a]
-        qa_t = quad_pools.get(nm_a)
-        for i_b in range(i_a + 1, n_lin_p):
-            nm_b, Zb_t = lin_pools[i_b]
-            qb_t = quad_pools.get(nm_b)
+                # 1) lin_a x lin_b
+                best_pair = None
+                for t_u, c_pair in scan_pairs:
+                    res_p = _score_dense_pair(
+                        "lin", nm_a, nm_b, Za_t, Zb_t, t_u, deflate_Z=deflate_Z, conj_pair=c_pair
+                    )
+                    if res_p is not None and (best_pair is None or res_p[0] > best_pair[0]):
+                        best_pair = res_p
+                if best_pair is not None:
+                    z_cf, qt, hsp, par = best_pair
+                    pass_max_z = max(pass_max_z, z_cf)
+                    p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                    if p_adj <= p_cut_pass:
+                        pass_hits.append((z_cf, "lin", nm_a, nm_b, qt, hsp, par))
 
-            # 1) lin_a x lin_b
-            best_pair = None
-            for t_u in clean_targets:
-                res_p = _score_dense_pair("lin", nm_a, nm_b, Za_t, Zb_t, t_u)
-                if res_p is not None and (best_pair is None or res_p[0] > best_pair[0]):
-                    best_pair = res_p
-            if best_pair is not None:
-                z_cf, qt, hsp, par = best_pair
-                max_z_seen = max(max_z_seen, z_cf)
-                p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                if p_adj <= p_cut:
-                    hits.append((z_cf, "lin", nm_a, nm_b, qt, hsp, par))
+                # 2) O(d)-equivariant nonlinear Sym^2 cross-modal views: lin x nl, nl x lin, nl x nl
+                if include_rbf:
+                    nl_views: list[tuple[str, np.ndarray, np.ndarray]] = []
+                    if qb_t is not None:
+                        nl_views.append(("lin_nl", Za_t, qb_t))
+                    if qa_t is not None:
+                        nl_views.append(("nl_lin", qa_t, Zb_t))
+                    if qa_t is not None and qb_t is not None:
+                        nl_views.append(("nl_nl", qa_t, qb_t))
+                    for vtag_nl, U_t, V_t in nl_views:
+                        best_nl = None
+                        for t_u, c_pair in scan_pairs:
+                            res_nl = _score_dense_pair(
+                                vtag_nl, nm_a, nm_b, U_t, V_t, t_u, deflate_Z=deflate_Z, conj_pair=c_pair
+                            )
+                            if res_nl is not None and (best_nl is None or res_nl[0] > best_nl[0]):
+                                best_nl = res_nl
+                        if best_nl is not None:
+                            z_cf, qt, hsp, _ = best_nl
+                            pass_max_z = max(pass_max_z, z_cf)
+                            p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                            if p_adj <= p_cut_pass:
+                                pass_hits.append((z_cf, vtag_nl, nm_a, nm_b, qt, hsp, None))
 
-            # 2) O(d)-equivariant nonlinear Sym^2 cross-modal views: lin x nl, nl x lin, nl x nl
-            if include_rbf:
-                nl_views: list[tuple[str, np.ndarray, np.ndarray]] = []
-                if qb_t is not None:
-                    nl_views.append(("lin_nl", Za_t, qb_t))
-                if qa_t is not None:
-                    nl_views.append(("nl_lin", qa_t, Zb_t))
-                if qa_t is not None and qb_t is not None:
-                    nl_views.append(("nl_nl", qa_t, qb_t))
-                for vtag_nl, U_t, V_t in nl_views:
-                    best_nl = None
-                    for t_u in clean_targets:
-                        res_nl = _score_dense_pair(vtag_nl, nm_a, nm_b, U_t, V_t, t_u)
-                        if res_nl is not None and (best_nl is None or res_nl[0] > best_nl[0]):
-                            best_nl = res_nl
-                    if best_nl is not None:
-                        z_cf, qt, hsp, _ = best_nl
-                        max_z_seen = max(max_z_seen, z_cf)
-                        p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                        if p_adj <= p_cut:
-                            hits.append((z_cf, vtag_nl, nm_a, nm_b, qt, hsp, None))
+        if include_sparse and n_sp_p >= 2:
+            for i_a in range(n_sp_p):
+                nm_a, Za_t, _da_raw, is_sa, is_ca = sp_pools[i_a]
+                for i_b in range(i_a + 1, n_sp_p):
+                    nm_b, Zb_t, _db_raw, is_sb, is_cb = sp_pools[i_b]
+                    if not ((is_sa or is_sb) or (is_ca and is_cb)):
+                        continue
+                    for vtag_sp in ("sp", "sp_tanh"):
+                        best_sp = None
+                        for t_u, c_pair in scan_pairs:
+                            res_sp = _score_sparse_pair(
+                                nm_a, nm_b, Za_t, Zb_t, t_u, vtag=vtag_sp, deflate_Z=deflate_Z, conj_pair=c_pair
+                            )
+                            if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
+                                best_sp = res_sp
+                        if best_sp is not None:
+                            z_cf, qt, hsp = best_sp
+                            pass_max_z = max(pass_max_z, z_cf)
+                            p_adj = min(1.0, float(n_tdirs_s) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
+                            if p_adj <= p_cut_pass:
+                                pass_hits.append((z_cf, vtag_sp, nm_a, nm_b, qt, hsp, None))
+        return pass_hits, pass_max_z
 
-    if include_sparse and n_sp_p >= 2:
-        for i_a in range(n_sp_p):
-            nm_a, Za_t, _da_raw, is_sa, is_ca = sp_pools[i_a]
-            for i_b in range(i_a + 1, n_sp_p):
-                nm_b, Zb_t, _db_raw, is_sb, is_cb = sp_pools[i_b]
-                if not ((is_sa or is_sb) or (is_ca and is_cb)):
-                    continue
-                for vtag_sp in ("sp", "sp_tanh"):
-                    best_sp = None
-                    for t_u in clean_targets:
-                        res_sp = _score_sparse_pair(
-                            nm_a, nm_b, Za_t, Zb_t, t_u, vtag=vtag_sp
-                        )
-                        if res_sp is not None and (best_sp is None or res_sp[0] > best_sp[0]):
-                            best_sp = res_sp
-                    if best_sp is not None:
-                        z_cf, qt, hsp = best_sp
-                        max_z_seen = max(max_z_seen, z_cf)
-                        p_adj = min(1.0, float(n_tdirs) * float(sp_stats.chi2.sf(z_cf * z_cf, df=1)))
-                        if p_adj <= p_cut:
-                            hits.append((z_cf, vtag_sp, nm_a, nm_b, qt, hsp, None))
+    if use_r11_k5 and conj_targets:
+        alpha_prim = 0.80 * float(alpha_fwer)
+        alpha_conj = 0.10 * float(alpha_fwer)
+    elif use_r11_k5:
+        alpha_prim = 0.90 * float(alpha_fwer)
+        alpha_conj = 0.0
+    else:
+        alpha_prim = float(alpha_fwer)
+        alpha_conj = 0.0
+    hits, max_z_seen = _scan_all_views(alpha_prim, deflate_Z=None, use_conj=False)
+    used_conj_pass1 = False
+    if (not hits) and use_r11_k5 and conj_targets and alpha_conj > 0.0:
+        hits_c, max_z_c = _scan_all_views(alpha_conj, deflate_Z=None, use_conj=True)
+        max_z_seen = float(max(max_z_seen, max_z_c))
+        if hits_c:
+            hits = hits_c
+            used_conj_pass1 = True
 
     diag_out: dict[str, Any] = {
         "n_pools": len(lin_pools),
@@ -3353,21 +3592,37 @@ def fit_crossfit_xmodal_bilinear_features(
         dest_u.append(vu)
         return True
 
-    for _, vtag, _, _, qt, hsp, par in hits:
-        if _dedup_append_tr(qt, kept_tr, kept_u, int(max_out_features)):
-            kept_specs.append(hsp)
-            diag_out["n_passed"] += 1
-            if vtag == "lin":
-                diag_out["n_lin_pass"] += 1
-            elif vtag in ("lin_nl", "nl_lin", "nl_nl"):
-                diag_out["n_rbf_pass"] += 1
-            else:
-                diag_out["n_sp_pass"] += 1
-            if return_parents and par is not None and len(par_tr) < 8:
-                if _dedup_append_tr(par[0], par_tr, par_u, 8):
-                    par_specs.append(par[1])
-                if _dedup_append_tr(par[2], par_tr, par_u, 8):
-                    par_specs.append(par[3])
+    def _ingest_hits(
+        hit_list: Sequence[tuple[float, str, str, str, np.ndarray, tuple[Any, ...], tuple[Any, ...] | None]]
+    ) -> None:
+        for _, vtag, _, _, qt, hsp, par in hit_list:
+            if _dedup_append_tr(qt, kept_tr, kept_u, int(max_out_features)):
+                kept_specs.append(hsp)
+                diag_out["n_passed"] += 1
+                if vtag == "lin":
+                    diag_out["n_lin_pass"] += 1
+                elif vtag in ("lin_nl", "nl_lin", "nl_nl"):
+                    diag_out["n_rbf_pass"] += 1
+                else:
+                    diag_out["n_sp_pass"] += 1
+                if return_parents and par is not None and len(par_tr) < 8:
+                    if _dedup_append_tr(par[0], par_tr, par_u, 8):
+                        par_specs.append(par[1])
+                    if _dedup_append_tr(par[2], par_tr, par_u, 8):
+                        par_specs.append(par[3])
+
+    _ingest_hits(hits)
+
+    # Round 11 Track A: Strictly internal-fold-isolated Pass-2 orthogonal deflation (alpha_2 = 0.10 * alpha_fwer,
+    # total FWER <= alpha_fwer; gated on 1..3 Pass-1 hits so masked 2nd factors are recovered without
+    # adding noisy secondary columns when Pass 1 already captured >= 4 strong cross-modal hits).
+    if use_r11_k5 and kept_tr and len(kept_tr) <= 3 and len(kept_tr) < int(max_out_features):
+        Z_def = np.ascontiguousarray(np.column_stack(kept_tr), dtype=np.float64)
+        hits2, max_z2 = _scan_all_views(0.10 * float(alpha_fwer), deflate_Z=Z_def, use_conj=used_conj_pass1)
+        diag_out["max_z_cf"] = float(max(diag_out["max_z_cf"], max_z2))
+        if hits2:
+            hits2.sort(key=lambda item: (-round(float(item[0]), 7), item[1], item[2], item[3]))
+            _ingest_hits(hits2)
 
     Z_tr_out = np.ascontiguousarray(np.column_stack(kept_tr), dtype=np.float64) if kept_tr else empty_z_tr
     P_tr_out = np.ascontiguousarray(np.column_stack(par_tr), dtype=np.float64) if par_tr else empty_z_tr
@@ -3412,6 +3667,7 @@ def _build_multipool_cross_modal_riesz_blocks(
     max_cross_3way: int = 8,
     diag_out: dict[str, int] | None = None,
     use_r10_xmodal_bilin: bool = False,
+    use_r11_xmodal_k5_riesz: bool = False,
     extra_pools_tr: Sequence[tuple[str, np.ndarray]] | None = None,
     extra_pools_ev: Sequence[tuple[str, np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray, int]:
@@ -5094,6 +5350,7 @@ def _build_multipool_cross_modal_riesz_blocks(
             include_rbf=True,
             include_sparse=True,
             return_parents=False,
+            use_r11_k5=use_r11_xmodal_k5_riesz,
         )
         if Z_bt.shape[1] > 0:
             Zbil_t, Zbil_e = Z_bt, Z_be_list[0]
@@ -5277,6 +5534,73 @@ def _strict_xa_loo_propensity(
     return np.clip(best_pred, eta_clip, 1.0 - eta_clip)
 
 
+def fit_strict_additive_loo_residual(
+    pools_tr: Sequence[tuple[str, np.ndarray]],
+    y_tr: np.ndarray,
+    *,
+    is_binary: bool = False,
+    eta_clip: float = 0.05,
+) -> np.ndarray | None:
+    """Strictly tr-only O(d_p)-rotation- & col-perm-invariant additive-Gram LOO residual.
+
+    Removes linear additive main effects across all modality pools without touching cross-modal
+    interactions, validation/query rows, or self-row labels (exact full hat-matrix LOO).
+    Exact A <-> 1-A antisymmetry (is_binary=True) and exact c < 0 affine equivariance (is_binary=False).
+    """
+    y_arr = np.asarray(y_tr, dtype=np.float64).reshape(-1)
+    n_s = int(y_arr.size)
+    if n_s < 16 or not np.all(np.isfinite(y_arr)) or float(np.std(y_arr)) <= 1e-12:
+        return None
+    by_nm: dict[str, list[np.ndarray]] = {}
+    for p_nm, mat in pools_tr:
+        if mat is not None and mat.ndim == 2 and mat.shape[0] == n_s and mat.shape[1] > 0:
+            by_nm.setdefault(str(p_nm), []).append(np.asarray(mat, dtype=np.float64))
+    pool_grams: list[np.ndarray] = []
+    for p_nm in sorted(by_nm):
+        B = np.hstack(by_nm[p_nm]) if len(by_nm[p_nm]) > 1 else by_nm[p_nm][0]
+        B = np.where(np.isfinite(B), B, 0.0)
+        Bc = B - np.mean(B, axis=0, keepdims=True)
+        tr_g = float(np.sum(Bc * Bc)) / float(n_s)
+        if not math.isfinite(tr_g) or tr_g <= 1e-12:
+            continue
+        pool_grams.append((Bc @ Bc.T) / tr_g)
+    if not pool_grams:
+        return None
+    G_add = np.zeros((n_s, n_s), dtype=np.float64)
+    for Kp in pool_grams:
+        G_add += Kp
+    G_add = 0.5 * (G_add + G_add.T) / float(len(pool_grams))
+    try:
+        evals, evecs = np.linalg.eigh(G_add)
+    except np.linalg.LinAlgError:
+        return None
+    evals = np.maximum(evals, 0.0)
+    if float(np.max(evals)) <= 1e-12:
+        return None
+    y_mean = float(np.mean(y_arr))
+    yc = y_arr - y_mean
+    vtc = evecs.T @ yc
+    v2 = evecs * evecs
+    inv_n = 1.0 / float(n_s)
+    best_mse = float("inf")
+    best_loo_pred = np.full(n_s, y_mean, dtype=np.float64)
+    for lam_g in (0.1, 1.0, 10.0, 100.0):
+        shrink = evals / (evals + lam_g * float(n_s))
+        h_diag = np.clip(inv_n + (v2 @ shrink), 0.0, 0.90)
+        y_hat_in = evecs @ (shrink * vtc)
+        loo_res = (yc - y_hat_in) / np.maximum(1.0 - h_diag, 0.10)
+        mse = float(np.mean(loo_res * loo_res))
+        if math.isfinite(mse) and mse < best_mse:
+            best_mse = mse
+            best_loo_pred = y_arr - loo_res
+    if is_binary:
+        best_loo_pred = np.clip(best_loo_pred, eta_clip, 1.0 - eta_clip)
+    resid = np.ascontiguousarray(y_arr - best_loo_pred, dtype=np.float64)
+    if not np.all(np.isfinite(resid)) or float(np.std(resid)) <= 1e-10:
+        return None
+    return resid
+
+
 def fit_calibrated_riesz_sl_arm(
     X_tr_xa: np.ndarray,
     X_va_xa: np.ndarray,
@@ -5304,6 +5628,8 @@ def fit_calibrated_riesz_sl_arm(
     e_phys_mj_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
     sub_calibration_phys: Mapping[int, CalibrationFolds] | None = None,
     use_r10_xmodal_bilin: bool = False,
+    use_r11_xmodal_k5_riesz: bool = False,
+    use_r11_ate_breadth_guard: bool = False,
     local_phys_orientation: bool = False,
     extra_pools_tr: Sequence[tuple[str, np.ndarray]] | None = None,
     extra_pools_va: Sequence[tuple[str, np.ndarray]] | None = None,
@@ -5342,6 +5668,8 @@ def fit_calibrated_riesz_sl_arm(
     )
     n_cands = len(cands)
     n_tr = int(len(ind_tr))
+    use_r11_k5_eff = bool(use_r11_xmodal_k5_riesz and n_tr >= 60)
+    use_r11_bg_eff = bool(use_r11_ate_breadth_guard and n_tr >= 60)
     e_tr = np.asarray(e_arm_tr_in, dtype=np.float64)
 
     def _within_arm_kish_ess(al_arr: np.ndarray, ind_arr: np.ndarray | None) -> float:
@@ -5369,7 +5697,7 @@ def fit_calibrated_riesz_sl_arm(
                 raise ValueError("Incorrect calibration subfold count")
     lam_lin_grid = (0.01, 0.05, 0.25, 1.0) if use_r10_xmodal_bilin else (0.05, 0.25, 1.0)
     lam_rkhs_grid = (0.10, 0.50, 2.0)
-    cross_cfgs: tuple[tuple[str, float], ...] = (
+    cross_cfgs_base: tuple[tuple[str, float], ...] = (
         ("direct_full", 0.05),
         ("direct_full", 0.25),
         ("direct_full", 0.50),
@@ -5394,7 +5722,36 @@ def fit_calibrated_riesz_sl_arm(
         ("rkhs_broad", 0.50),
         ("rkhs_broad", 2.00),
     )
+    cross_cfgs: tuple[tuple[str, float], ...] = (
+        cross_cfgs_base + (("bilin_nl", 0.005), ("bilin_nl", 0.02), ("bilin_nl", 0.10))
+        if use_r11_k5_eff
+        else cross_cfgs_base
+    )
     mb_lams: tuple[float, ...] = (0.002, 0.01, 0.05, 0.20) if use_r10_xmodal_bilin else ()
+
+    def _expand_bilin_nl(q_tr: np.ndarray, q_ev: np.ndarray, max_q: int = 6) -> tuple[np.ndarray, np.ndarray]:
+        """Exact swap- & O(d)-invariant nonlinear Tan link expansion [Q, tanh(Q), (Q^2-1)/sqrt(2)]."""
+        k_q = min(int(max_q), int(q_tr.shape[1]))
+        if k_q <= 0:
+            return (
+                np.zeros((int(q_tr.shape[0]), 0), dtype=np.float64),
+                np.zeros((int(q_ev.shape[0]), 0), dtype=np.float64),
+            )
+        qt = q_tr[:, :k_q]
+        qe = q_ev[:, :k_q]
+        nl_t_raw = np.hstack([np.tanh(qt), np.clip((qt * qt - 1.0) / math.sqrt(2.0), -6.0, 6.0)])
+        nl_e_raw = np.hstack([np.tanh(qe), np.clip((qe * qe - 1.0) / math.sqrt(2.0), -6.0, 6.0)])
+        mu_nl = np.mean(nl_t_raw, axis=0, keepdims=True)
+        sd_nl = np.std(nl_t_raw - mu_nl, axis=0, keepdims=True)
+        keep_nl = np.isfinite(sd_nl[0]) & (sd_nl[0] > 1e-6)
+        if not np.any(keep_nl):
+            return np.ascontiguousarray(q_tr, dtype=np.float64), np.ascontiguousarray(q_ev, dtype=np.float64)
+        nl_t = np.clip((nl_t_raw[:, keep_nl] - mu_nl[:, keep_nl]) / sd_nl[:, keep_nl], -6.0, 6.0)
+        nl_e = np.clip((nl_e_raw[:, keep_nl] - mu_nl[:, keep_nl]) / sd_nl[:, keep_nl], -6.0, 6.0)
+        return (
+            np.ascontiguousarray(np.hstack([q_tr, nl_t]), dtype=np.float64),
+            np.ascontiguousarray(np.hstack([q_ev, nl_e]), dtype=np.float64),
+        )
 
     def _extract_mod_bilin_bal(
         x_tr_b: np.ndarray,
@@ -5407,6 +5764,12 @@ def fit_calibrated_riesz_sl_arm(
         z_foc_ev_b: np.ndarray,
         diag_b: Mapping[str, int],
     ) -> tuple[np.ndarray, np.ndarray]:
+        n_bil_b = int(diag_b.get("n_bil", 0))
+        if use_r11_bg_eff and n_bil_b == 0:
+            return (
+                np.zeros((int(x_tr_b.shape[0]), 0), dtype=np.float64),
+                np.zeros((int(x_ev_b.shape[0]), 0), dtype=np.float64),
+            )
         parts_tr_mb: list[np.ndarray] = []
         parts_ev_mb: list[np.ndarray] = []
         if p_slices:
@@ -5440,13 +5803,16 @@ def fit_calibrated_riesz_sl_arm(
                     )[:12]
                     parts_tr_mb.append(np.ascontiguousarray(Zmt[:, ord_m], dtype=np.float64))
                     parts_ev_mb.append(np.ascontiguousarray(Zme[:, ord_m], dtype=np.float64))
-        n_bil_b = int(diag_b.get("n_bil", 0))
         n_focg_b = int(diag_b.get("n_focg", 0))
         if n_bil_b > 0 and z_foc_tr_b.shape[1] >= (n_bil_b + n_focg_b):
             c_end = int(z_foc_tr_b.shape[1]) - n_focg_b
             c_beg = c_end - n_bil_b
-            parts_tr_mb.append(np.ascontiguousarray(z_foc_tr_b[:, c_beg:c_end], dtype=np.float64))
-            parts_ev_mb.append(np.ascontiguousarray(z_foc_ev_b[:, c_beg:c_end], dtype=np.float64))
+            q_tr_b = np.ascontiguousarray(z_foc_tr_b[:, c_beg:c_end], dtype=np.float64)
+            q_ev_b = np.ascontiguousarray(z_foc_ev_b[:, c_beg:c_end], dtype=np.float64)
+            if use_r11_k5_eff:
+                q_tr_b, q_ev_b = _expand_bilin_nl(q_tr_b, q_ev_b)
+            parts_tr_mb.append(q_tr_b)
+            parts_ev_mb.append(q_ev_b)
         if not parts_tr_mb:
             return (
                 np.zeros((int(x_tr_b.shape[0]), 0), dtype=np.float64),
@@ -5649,6 +6015,7 @@ def fit_calibrated_riesz_sl_arm(
                         canonical_keys_fn=canonical_keys_fn,
                         diag_out=cross_diag_sub,
                         use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+                        use_r11_xmodal_k5_riesz=use_r11_k5_eff,
                         extra_pools_tr=sub_extra_fit,
                         extra_pools_ev=sub_extra_ev,
                     )
@@ -5782,6 +6149,30 @@ def fit_calibrated_riesz_sl_arm(
                                 eta_clip=eta_fit,
                                 alpha_max=max_fit,
                             )
+                        elif kind_c == "bilin_nl" and int(cross_diag_sub.get("n_bil", 0)) > 0:
+                            n_bb = int(cross_diag_sub.get("n_bil", 0))
+                            n_fg = int(cross_diag_sub.get("n_focg", 0))
+                            if Z_foc_t.shape[1] >= (n_bb + n_fg):
+                                c_e = int(Z_foc_t.shape[1]) - n_fg
+                                c_b = c_e - n_bb
+                                Zbn_t, Zbn_v = _expand_bilin_nl(Z_foc_t[:, c_b:c_e], Z_foc_v[:, c_b:c_e])
+                                if Zbn_t.shape[1] > 0:
+                                    cross_active_any[ci] = True
+                                    in_cross_s[ci][s_iva] = _fit_tan_anchored_bal(
+                                        Zbn_t,
+                                        Zbn_v,
+                                        eta0_s_itr,
+                                        eta0_s_iva,
+                                        t_s[s_itr],
+                                        lam=lam_c,
+                                        eta_clip=eta_fit,
+                                        alpha_max=max_fit,
+                                        tight_tol=True,
+                                    )
+                                else:
+                                    in_cross_s[ci][s_iva] = anc_fit_iva
+                            else:
+                                in_cross_s[ci][s_iva] = anc_fit_iva
                         else:
                             in_cross_s[ci][s_iva] = anc_fit_iva
                 else:
@@ -5798,15 +6189,23 @@ def fit_calibrated_riesz_sl_arm(
             anc_loss_s = _tan_cal_loss_value(anc_s, t_s, eta_loss)
             cross_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_cross_s]
             best_ci_s = min(range(len(cross_cfgs)), key=lambda ci: (round(float(cross_losses_s[ci]), 7), ci))
-            use_cross = bool(
-                cross_active_any[best_ci_s] and round(float(cross_losses_s[best_ci_s] - anc_loss_s), 7) < -1e-5
-            )
+            if use_r11_bg_eff:
+                g_c, z_c = _paired_tan_gain_z(in_cross_s[best_ci_s], anc_s, t_s, eta_loss)
+                use_cross = bool(cross_active_any[best_ci_s] and round(float(g_c), 7) > 1e-5 and z_c >= 1.0)
+            else:
+                use_cross = bool(
+                    cross_active_any[best_ci_s] and round(float(cross_losses_s[best_ci_s] - anc_loss_s), 7) < -1e-5
+                )
             if mb_lams:
                 mb_losses_s = [_tan_cal_loss_value(arr, t_s, eta_loss) for arr in in_mb_s]
                 best_mi_s = min(range(len(mb_lams)), key=lambda mi: (round(float(mb_losses_s[mi]), 7), mi))
-                use_mb = bool(
-                    mb_active_any[best_mi_s] and round(float(mb_losses_s[best_mi_s] - anc_loss_s), 7) < -1e-5
-                )
+                if use_r11_bg_eff:
+                    g_m, z_m = _paired_tan_gain_z(in_mb_s[best_mi_s], anc_s, t_s, eta_loss)
+                    use_mb = bool(mb_active_any[best_mi_s] and round(float(g_m), 7) > 1e-5 and z_m >= 1.0)
+                else:
+                    use_mb = bool(
+                        mb_active_any[best_mi_s] and round(float(mb_losses_s[best_mi_s] - anc_loss_s), 7) < -1e-5
+                    )
 
         cols_in: list[np.ndarray] = [anc_s, in_temp_s, in_lin_s[best_li_s], in_rkhs_s[best_ri_s]]
         idx_cross_col = -1
@@ -5833,12 +6232,19 @@ def fit_calibrated_riesz_sl_arm(
         m_pos_s = t_s > 0.5
         ess_anc_s = (float(np.sum(anc_s[m_pos_s])) ** 2) / max(float(np.sum(anc_s[m_pos_s] ** 2)), 1e-12)
         ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
-        if ess_sl_s < 0.50 * ess_anc_s:
+        w_xm_tot = (float(w_s[idx_cross_col]) if idx_cross_col >= 0 else 0.0) + (
+            float(w_s[idx_mb_col]) if idx_mb_col >= 0 else 0.0
+        )
+        if use_r11_k5_eff and w_xm_tot >= 0.15:
+            ess_r_hi, ess_r_lo, ess_abs_floor = 0.42, 0.28, 15.0
+        else:
+            ess_r_hi, ess_r_lo, ess_abs_floor = 0.50, 0.35, 0.0
+        if ess_sl_s < ess_r_hi * ess_anc_s or (ess_abs_floor > 0.0 and ess_sl_s < ess_abs_floor):
             w_s = 0.5 * w_s
             w_s[0] += 0.5
             al_s_raw = np.clip(in_mat_s @ w_s, train_lo, train_max)
             ess_sl_s = (float(np.sum(al_s_raw[m_pos_s])) ** 2) / max(float(np.sum(al_s_raw[m_pos_s] ** 2)), 1e-12)
-            if ess_sl_s < 0.35 * ess_anc_s:
+            if ess_sl_s < ess_r_lo * ess_anc_s or (ess_abs_floor > 0.0 and ess_sl_s < ess_abs_floor):
                 w_s = np.zeros(len(w_s), dtype=np.float64)
                 w_s[0] = 1.0
 
@@ -5913,6 +6319,7 @@ def fit_calibrated_riesz_sl_arm(
                     canonical_keys_fn=canonical_keys_fn,
                     diag_out=cross_diag_f,
                     use_r10_xmodal_bilin=use_r10_xmodal_bilin,
+                    use_r11_xmodal_k5_riesz=use_r11_k5_eff,
                     extra_pools_tr=s_extra_tr if use_r10_xmodal_bilin else None,
                     extra_pools_ev=s_extra_ev if use_r10_xmodal_bilin else None,
                 )
@@ -6013,6 +6420,25 @@ def fit_calibrated_riesz_sl_arm(
                     ev_cross_s = _fit_tan_anchored_bal(
                         Zt_u, Zv_u, eta0_s, eta0_ev, t_s, lam=lam_c, eta_clip=eta_clip, alpha_max=a_max
                     )
+                elif kind_c == "bilin_nl" and int(cross_diag_f.get("n_bil", 0)) > 0:
+                    n_bb_f = int(cross_diag_f.get("n_bil", 0))
+                    n_fg_f = int(cross_diag_f.get("n_focg", 0))
+                    if Z_foc_tf.shape[1] >= (n_bb_f + n_fg_f):
+                        c_ef = int(Z_foc_tf.shape[1]) - n_fg_f
+                        c_bf = c_ef - n_bb_f
+                        Zbn_tf, Zbn_vf = _expand_bilin_nl(Z_foc_tf[:, c_bf:c_ef], Z_foc_vf[:, c_bf:c_ef])
+                        if Zbn_tf.shape[1] > 0:
+                            ev_cross_s = _fit_tan_anchored_bal(
+                                Zbn_tf,
+                                Zbn_vf,
+                                eta0_s,
+                                eta0_ev,
+                                t_s,
+                                lam=lam_c,
+                                eta_clip=eta_clip,
+                                alpha_max=a_max,
+                                tight_tol=True,
+                            )
                 ev_cols.append(ev_cross_s)
             if use_mb:
                 Z_mb_tf, Z_mb_vf = _extract_mod_bilin_bal(
