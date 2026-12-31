@@ -603,6 +603,149 @@ def test_r11_round11_unified_end_to_end_persistence_and_query_independence(tmp_p
     assert bool(qsup0[0]) == bool(qsup_all[0])
 
 
+def test_r11_astra_p0_03_adaptive_screening_exact_fold_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ASTRA11-M2-P0-03 exact regression: adaptive landmarks, eligibility & scores strictly D_{-k}-local."""
+    import oci.swarm_pipeline.followup_support as fs_mod
+
+    st, _, _ = _make_offgrid_rmst_wall_study(
+        n_ctx=480, n_q=40, seed=202, wall_c_frac=0.43, n_contaminants=1, supported_control=False
+    )
+    a = np.asarray(st.A_ctx, dtype=np.int64)
+    H = float(st.rmst_horizon)
+    t_base = np.clip(np.asarray(st.event_time_ctx, dtype=np.float64) / H, 0.0, 1.0)
+    ev = np.asarray(st.event_indicator_ctx, dtype=np.int8)
+    folds = _swap_symmetric_folds_local(a, 5, seed=17)
+
+    orig_lin = fs_mod._fit_eval_fold_linear_candidate
+    orig_gbdt = fs_mod._fit_eval_fold_block_index_gbdt_candidate
+
+    def _run_and_capture(t_in: np.ndarray, target_fold: int) -> tuple[fs_mod.FollowupScreen, dict[tuple[str, int], dict[str, object]]]:
+        captured: dict[tuple[str, int], dict[str, object]] = {}
+        call_idx = {"linear": 0, "gbdt": 0}
+
+        def _wrap_lin(f, w_tr, o_tr, elig_tr, *args, **kwargs):
+            out = orig_lin(f, w_tr, o_tr, elig_tr, *args, **kwargs)
+            k_id = int(folds[f.valid[0]])
+            if k_id == target_fold:
+                idx_c = call_idx["linear"]
+                call_idx["linear"] += 1
+                captured[("linear", idx_c)] = {
+                    "w_tr": w_tr.copy(),
+                    "o_tr": o_tr.copy(),
+                    "elig_tr": elig_tr.copy(),
+                    "cut_k": out[0],
+                    "p_va_k": out[2].copy(),
+                    "p_q_lo_k": out[3].copy(),
+                    "p_q_hi_k": out[4].copy(),
+                    "core_cut_k": out[5],
+                    "det_cut_k": out[6],
+                }
+            return out
+
+        def _wrap_gbdt(f, w_tr, o_tr, elig_tr, *args, **kwargs):
+            out = orig_gbdt(f, w_tr, o_tr, elig_tr, *args, **kwargs)
+            k_id = int(folds[f.valid[0]])
+            if k_id == target_fold:
+                idx_c = call_idx["gbdt"]
+                call_idx["gbdt"] += 1
+                captured[("gbdt", idx_c)] = {
+                    "w_tr": w_tr.copy(),
+                    "o_tr": o_tr.copy(),
+                    "elig_tr": elig_tr.copy(),
+                    "cut_k": out[0],
+                    "p_va_k": out[2].copy(),
+                    "p_q_lo_k": out[3].copy(),
+                    "p_q_hi_k": out[4].copy(),
+                    "core_cut_k": out[5],
+                    "det_cut_k": out[6],
+                }
+            return out
+
+        monkeypatch.setattr(fs_mod, "_fit_eval_fold_linear_candidate", _wrap_lin)
+        monkeypatch.setattr(fs_mod, "_fit_eval_fold_block_index_gbdt_candidate", _wrap_gbdt)
+        st_run = dc_replace(st, Y_ctx=t_in * H, event_time_ctx=t_in * H)
+        res = screen_followup_support(
+            st_run,
+            a,
+            t_in,
+            ev,
+            folds=folds,
+            interaction_screen=True,
+            compute_fold_partitions=False,
+            use_r10_followup_wall=True,
+            use_r11_followup_wall_sharp=True,
+            capture_query_spec=False,
+        )
+        return res, captured
+
+    # Test Astra's exact fold-0 perturbation AND fold-3 perturbation (verifying fold-order symmetry!)
+    for target_fold in (0, 3):
+        t_pert = t_base.copy()
+        pert_mask = (folds == target_fold) & (a == 0) & (ev == 0) & (t_base < 1.0)
+        assert int(pert_mask.sum()) >= 10
+        t_pert[pert_mask] = np.clip(0.8 + 0.15 * t_base[pert_mask], 0.0, 0.999)
+        # Non-vacuous check: perturbation DOES shift full-arm adaptive landmarks, yet target_fold slots stay 0.0 identical!
+        assert _r11_adaptive_landmarks(t_base[(a == 0) & (ev == 0) & (t_base < 1.0)]) != _r11_adaptive_landmarks(
+            t_pert[(a == 0) & (ev == 0) & (t_pert < 1.0)]
+        )
+        tr_m = folds != target_fold
+        assert fs_mod._r11_adaptive_landmark_slots(
+            t_base[tr_m][(a[tr_m] == 0) & (ev[tr_m] == 0) & (t_base[tr_m] < 1.0)]
+        ) == fs_mod._r11_adaptive_landmark_slots(
+            t_pert[tr_m][(a[tr_m] == 0) & (ev[tr_m] == 0) & (t_pert[tr_m] < 1.0)]
+        )
+
+        fs1, cap1 = _run_and_capture(t_base, target_fold)
+        fs2, cap2 = _run_and_capture(t_pert, target_fold)
+
+        # Non-vacuous wall detection + explicit slot correspondence
+        assert len(fs1.hits) > 0 and len(fs2.hits) > 0
+        hit0 = fs1.hits[0][0]
+        assert "landmark_slot" in hit0 and "fold_landmark_fractions" in hit0
+        assert len(hit0["fold_landmark_fractions"]) == 5
+
+        for fam in ("linear", "gbdt"):
+            keys1 = sorted(k for k in cap1 if k[0] == fam)
+            keys2 = sorted(k for k in cap2 if k[0] == fam)
+            assert len(keys1) >= 8 and len(keys1) == len(keys2)
+            max_va_diff = 0.0
+            for i_c in range(len(keys1)):
+                c1 = cap1[(fam, i_c)]
+                c2 = cap2[(fam, i_c)]
+                assert np.array_equal(c1["w_tr"], c2["w_tr"]), f"fold {target_fold} {fam} call {i_c} w_tr changed"
+                assert np.array_equal(c1["o_tr"], c2["o_tr"]), f"fold {target_fold} {fam} call {i_c} o_tr changed"
+                assert np.array_equal(c1["elig_tr"], c2["elig_tr"]), f"fold {target_fold} {fam} call {i_c} elig_tr changed"
+                assert c1["cut_k"] == c2["cut_k"]
+                assert c1["core_cut_k"] == c2["core_cut_k"]
+                assert c1["det_cut_k"] == c2["det_cut_k"]
+                max_va_diff = max(max_va_diff, float(np.max(np.abs(c1["p_va_k"] - c2["p_va_k"]))))
+                assert np.array_equal(c1["p_va_k"], c2["p_va_k"])
+                assert np.array_equal(c1["p_q_lo_k"], c2["p_q_lo_k"])
+                assert np.array_equal(c1["p_q_hi_k"], c2["p_q_hi_k"])
+            assert max_va_diff == 0.0
+
+    # Also verify bit-exact query export parity on the unperturbed study
+    monkeypatch.setattr(fs_mod, "_fit_eval_fold_linear_candidate", orig_lin)
+    monkeypatch.setattr(fs_mod, "_fit_eval_fold_block_index_gbdt_candidate", orig_gbdt)
+    fs_q = screen_followup_support(
+        st,
+        a,
+        t_base,
+        ev,
+        folds=folds,
+        interaction_screen=True,
+        compute_fold_partitions=False,
+        use_r10_followup_wall=True,
+        use_r11_followup_wall_sharp=True,
+        capture_query_spec=True,
+    )
+    assert len(fs_q.hits) > 0 and fs_q.query_spec is not None
+    assert np.array_equal(
+        evaluate_followup_query_spec(fs_q.query_spec, st.X_manual_q, st.histories_q, st.n_q),
+        np.asarray(fs_q.warning, dtype=bool),
+    )
+
+
 def test_r11_legacy_presets_exact_config_digests_and_ast_hygiene() -> None:
     from scripts.swarm import run_r11_dev_sweep as dev
 
