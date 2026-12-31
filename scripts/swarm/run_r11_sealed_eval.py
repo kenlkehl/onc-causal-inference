@@ -316,6 +316,54 @@ def _strict_rfc8259_loads(raw_text: str, *, label: str = "JSON") -> Any:
     )
 
 
+def _extract_terminal_json_verdict_body(rtext: str) -> tuple[str | None, str | None]:
+    """Extract the exact unmodified JSON body of a terminal EOF ```json ... ``` block.
+
+    ASTRA11-M1-P0-07: Locates fences using ONLY explicit LF (`\\n`) or CRLF (`\\r\\n`) boundaries —
+    NEVER `splitlines()` or unicode `.strip()` — so illegal RFC-8259 control/line-separator chars
+    (U+000B, U+000C, U+0085, U+2028, U+2029) are preserved verbatim and rejected by strict JSON parsing!
+    """
+    r_stripped = rtext.rstrip(" \t\r\n")
+    if not r_stripped:
+        return (
+            None,
+            "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)",
+        )
+    last_nl = r_stripped.rfind("\n")
+    if last_nl < 0:
+        return (
+            None,
+            "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)",
+        )
+    closing_line = r_stripped[last_nl + 1 :]
+    if "\r" in closing_line or closing_line.strip(" \t") != "```":
+        return (
+            None,
+            "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)",
+        )
+    body_end = last_nl - 1 if (last_nl > 0 and r_stripped[last_nl - 1] == "\r") else last_nl
+    cursor = last_nl
+    open_body_start: int | None = None
+    while cursor > 0:
+        prev_nl = r_stripped.rfind("\n", 0, cursor)
+        line_raw = r_stripped[prev_nl + 1 : cursor]
+        if line_raw.endswith("\r"):
+            line_raw = line_raw[:-1]
+        if "\r" not in line_raw:
+            ls = line_raw.strip(" \t")
+            if ls == "```json":
+                open_body_start = cursor + 1
+                break
+            if ls.startswith("```"):
+                break
+        if prev_nl < 0:
+            break
+        cursor = prev_nl
+    if open_body_start is None or open_body_start > body_end:
+        return None, "missing terminal fenced ```json oci_audit_verdict_v1 block"
+    return r_stripped[open_body_start:body_end], None
+
+
 def _is_nonzero_hex40(val: Any) -> bool:
     return isinstance(val, str) and bool(_HEX40_RE.match(val)) and val != ("0" * 40)
 
@@ -536,31 +584,21 @@ def validate_and_load_authorization_record(
                 raise ValueError(
                     f"Authorization record verdicts.{role}.report_path={rpath_s!r} missing or SHA-256 mismatch"
                 )
-            rtext = rp_full.read_text(encoding="utf-8", errors="replace")
-            # ASTRA11-M1-P0-07 (Cycle 4): Unambiguous machine-readable terminal EOF RFC-8259 JSON
-            # verdict block (`oci_audit_verdict_v1`) with ZERO trailing non-whitespace text allowed!
-            r_stripped = rtext.rstrip(" \t\r\n")
-            raw_lines = r_stripped.splitlines()
-            if not raw_lines or raw_lines[-1].strip() != "```":
+            try:
+                rtext = rp_full.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as exc_u:
                 raise ValueError(
-                    f"Authorization record verdicts.{role} report {rpath_s!r} must terminate with a fenced "
-                    "```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
-                )
-            open_idx: int | None = None
-            for idx_l in range(len(raw_lines) - 2, -1, -1):
-                ls = raw_lines[idx_l].strip()
-                if ls == "```json":
-                    open_idx = idx_l
-                    break
-                if ls.startswith("```"):
-                    break
-            if open_idx is None:
+                    f"Authorization record verdicts.{role} report {rpath_s!r} invalid UTF-8 encoding: {exc_u}"
+                ) from exc_u
+            # ASTRA11-M1-P0-07: Unambiguous machine-readable terminal EOF RFC-8259 JSON verdict
+            # block (`oci_audit_verdict_v1`) with explicit LF/CRLF fence parsing & ZERO normalization!
+            raw_vjson, vblk_err = _extract_terminal_json_verdict_body(rtext)
+            if vblk_err is not None or raw_vjson is None:
                 raise ValueError(
-                    f"Authorization record verdicts.{role} report {rpath_s!r} missing terminal fenced "
-                    "```json oci_audit_verdict_v1 block"
+                    f"Authorization record verdicts.{role} report {rpath_s!r} {vblk_err}"
                 )
             vblk = _strict_rfc8259_loads(
-                "\n".join(raw_lines[open_idx + 1 : -1]),
+                raw_vjson,
                 label=f"verdicts.{role} terminal verdict block",
             )
             req_vkeys = {
@@ -1900,13 +1938,10 @@ def verify_clean_frozen_provenance(
 
 def _law_has_numeric_ablations(lw: Any) -> bool:
     flag = getattr(lw, "has_numeric_ablations", None)
-    if isinstance(flag, bool):
+    if type(flag) is bool:
         return flag
-    fid = str(getattr(lw, "family_id", "") or "")
-    return (
-        fid == "f3_numeric_notes"
-        or fid.startswith("f3_numeric_notes_")
-        or fid == "f3_numeric_single_unit"
+    raise ValueError(
+        f"Law {getattr(lw, 'law_id', '<unknown>')!r} missing strict boolean has_numeric_ablations attribute: {flag!r}"
     )
 
 

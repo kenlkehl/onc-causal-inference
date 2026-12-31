@@ -224,6 +224,38 @@ def _strict_loads(text):
         return out
     return json.loads(text, parse_constant=_no_const, parse_float=_no_inf, object_pairs_hook=_no_dups)
 
+def _extract_terminal_json_verdict_body(rtext):
+    r_stripped = rtext.rstrip(" \t\r\n")
+    if not r_stripped:
+        return None, "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
+    last_nl = r_stripped.rfind("\n")
+    if last_nl < 0:
+        return None, "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
+    closing_line = r_stripped[last_nl + 1 :]
+    if "\r" in closing_line or closing_line.strip(" \t") != "```":
+        return None, "must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)"
+    body_end = last_nl - 1 if (last_nl > 0 and r_stripped[last_nl - 1] == "\r") else last_nl
+    cursor = last_nl
+    open_body_start = None
+    while cursor > 0:
+        prev_nl = r_stripped.rfind("\n", 0, cursor)
+        line_raw = r_stripped[prev_nl + 1 : cursor]
+        if line_raw.endswith("\r"):
+            line_raw = line_raw[:-1]
+        if "\r" not in line_raw:
+            ls = line_raw.strip(" \t")
+            if ls == "```json":
+                open_body_start = cursor + 1
+                break
+            if ls.startswith("```"):
+                break
+        if prev_nl < 0:
+            break
+        cursor = prev_nl
+    if open_body_start is None or open_body_start > body_end:
+        return None, "missing terminal fenced ```json oci_audit_verdict_v1 block"
+    return r_stripped[open_body_start:body_end], None
+
 if auth_path.is_symlink() or not auth_path.is_file():
     sys.exit(f"ERROR: --auth-record file not found or invalid: {auth_path}")
 try:
@@ -357,26 +389,18 @@ for role, allowed in (("honesty", ("APPROVED",)), ("auditor", ("APPROVED",)), ("
         sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} escapes repo_dir {repo_dir}")
     if not rp_full.is_file() or hashlib.sha256(rp_full.read_bytes()).hexdigest() != rsha:
         sys.exit(f"ERROR: --auth-record {role} report_path={rp!r} missing or SHA-256 mismatch")
-    rtext = rp_full.read_text(encoding="utf-8", errors="replace")
     if rnd >= 11:
-        # ASTRA11-M1-P0-07 (Cycle 4): Machine-readable terminal EOF RFC-8259 JSON verdict block
-        # (`oci_audit_verdict_v1`) with ZERO trailing non-whitespace characters allowed after closing fence!
-        r_stripped = rtext.rstrip(" \t\r\n")
-        raw_lines = r_stripped.splitlines()
-        if not raw_lines or raw_lines[-1].strip() != "```":
-            sys.exit(f"ERROR: --auth-record {role} report {rp!r} must terminate with a fenced ```json oci_audit_verdict_v1 block (no trailing non-whitespace text allowed)")
-        open_idx = None
-        for idx_l in range(len(raw_lines) - 2, -1, -1):
-            ls = raw_lines[idx_l].strip()
-            if ls == "```json":
-                open_idx = idx_l
-                break
-            if ls.startswith("```"):
-                break
-        if open_idx is None:
-            sys.exit(f"ERROR: --auth-record {role} report {rp!r} missing terminal fenced ```json oci_audit_verdict_v1 block")
+        # ASTRA11-M1-P0-07: Machine-readable terminal EOF RFC-8259 JSON verdict block
+        # (`oci_audit_verdict_v1`) using explicit LF/CRLF fence parsing & ZERO control-char normalization!
         try:
-            vblk = _strict_loads("\n".join(raw_lines[open_idx + 1 : -1]))
+            rtext = rp_full.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc_u:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} invalid UTF-8 encoding: {exc_u}")
+        raw_vjson, vblk_err = _extract_terminal_json_verdict_body(rtext)
+        if vblk_err is not None or raw_vjson is None:
+            sys.exit(f"ERROR: --auth-record {role} report {rp!r} {vblk_err}")
+        try:
+            vblk = _strict_loads(raw_vjson)
         except Exception as exc_vb:
             sys.exit(f"ERROR: --auth-record {role} report {rp!r} invalid terminal JSON verdict block: {exc_vb}")
         req_vkeys = {

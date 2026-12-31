@@ -968,27 +968,28 @@ def _rec_dict(rec: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
 
 
+_ATTR_MISSING = object()
+
+
+def _law_has_numeric_ablations_raw(lw: Any) -> Any:
+    """Return the exact supplied `has_numeric_ablations` attribute without fallback reconstruction."""
+    return getattr(lw, "has_numeric_ablations", _ATTR_MISSING)
+
+
+def _law_numeric_unit_regime_raw(lw: Any) -> Any:
+    """Return the exact supplied `numeric_unit_regime` attribute without fallback reconstruction."""
+    return getattr(lw, "numeric_unit_regime", _ATTR_MISSING)
+
+
 def _law_has_numeric_ablations(lw: Any) -> bool:
-    flag = getattr(lw, "has_numeric_ablations", None)
-    if isinstance(flag, bool):
-        return flag
-    fid = str(getattr(lw, "family_id", "") or "")
-    return (
-        fid == "f3_numeric_notes"
-        or fid.startswith("f3_numeric_notes_")
-        or fid == "f3_numeric_single_unit"
-    )
+    flag = _law_has_numeric_ablations_raw(lw)
+    return flag if type(flag) is bool else False
 
 
 def _law_numeric_unit_regime(lw: Any) -> str | None:
-    reg = getattr(lw, "numeric_unit_regime", None)
-    if isinstance(reg, str) and reg in ("mixed_si", "single_unit"):
+    reg = _law_numeric_unit_regime_raw(lw)
+    if type(reg) is str and reg in ("mixed_si", "single_unit"):
         return reg
-    fid = str(getattr(lw, "family_id", "") or "")
-    if fid == "f3_numeric_single_unit":
-        return "single_unit"
-    if _law_has_numeric_ablations(lw):
-        return "mixed_si"
     return None
 
 
@@ -2439,8 +2440,20 @@ def _evaluate_single_prediction(
             "cate_is_null_or_underpowered": bool(law.cate_is_null_or_underpowered),
             "has_unseen_capture_shift": bool(law.has_unseen_capture_shift),
             "cate_structure": truth_meta.get("cate_structure"),
-            "numeric_control_family": truth_meta.get("numeric_control_family"),
-            "numeric_unit_regime": truth_meta.get("numeric_unit_regime", _law_numeric_unit_regime(law)),
+            "numeric_control_family": (
+                truth_meta["numeric_control_family"]
+                if "numeric_control_family" in truth_meta
+                else (law.family_id if _law_has_numeric_ablations_raw(law) is True else None)
+            ),
+            "numeric_unit_regime": (
+                truth_meta["numeric_unit_regime"]
+                if "numeric_unit_regime" in truth_meta
+                else (
+                    None
+                    if _law_numeric_unit_regime_raw(law) is _ATTR_MISSING
+                    else _law_numeric_unit_regime_raw(law)
+                )
+            ),
             "sharp_stratified_ate_bound": _json_safe(sharp_oracle),
             "unstratified_manski_ate_bound": _json_safe(manski_oracle),
         },
@@ -4619,7 +4632,7 @@ def score_records(
         for d in lw.draws
     ]
 
-    num_laws = [lw for lw in factual_laws if _law_has_numeric_ablations(lw)]
+    num_laws = [lw for lw in factual_laws if _law_has_numeric_ablations_raw(lw) is True]
     num_fact_keys = [f"{lw.law_id}__d{d}__factual" for lw in num_laws for d in lw.draws]
     num_db_keys = [f"{lw.law_id}__d{d}__numeric_digit_blind" for lw in num_laws for d in lw.draws]
     num_vr_keys = [f"{lw.law_id}__d{d}__numeric_value_rand" for lw in num_laws for d in lw.draws]
@@ -4704,30 +4717,40 @@ def score_records(
             exp_na,
             exp_nur,
         ) = spec
-        got_ot = str(getattr(lw, "outcome_type", "") or "")
-        if got_ot not in ("binary", "continuous", "rmst"):
+        got_ot = getattr(lw, "outcome_type", _ATTR_MISSING)
+        if type(got_ot) is not str or got_ot not in ("binary", "continuous", "rmst"):
             roster_missing_requirements.append(f"invalid_outcome_type_{fid_s}_{got_ot}")
         elif exp_ot is not None and got_ot != exp_ot:
             roster_missing_requirements.append(f"outcome_type_mismatch_{fid_s}_expected_{exp_ot}_got_{got_ot}")
-        if str(getattr(lw, "stress_family", "") or "") != exp_sf:
+        got_sf = getattr(lw, "stress_family", _ATTR_MISSING)
+        if type(got_sf) is not str or got_sf != exp_sf:
             roster_missing_requirements.append(f"stress_family_mismatch_{fid_s}")
-        if str(getattr(lw, "evaluation_group", "") or "") != exp_eg:
+        got_eg = getattr(lw, "evaluation_group", _ATTR_MISSING)
+        if type(got_eg) is not str or got_eg != exp_eg:
             roster_missing_requirements.append(f"evaluation_group_mismatch_{fid_s}")
-        if bool(getattr(lw, "structurally_identified", None)) is not exp_si:
+        got_si = getattr(lw, "structurally_identified", _ATTR_MISSING)
+        if type(got_si) is not bool or got_si is not exp_si:
             roster_missing_requirements.append(f"structurally_identified_mismatch_{fid_s}")
-        if bool(getattr(lw, "ate_feasible", None)) is not exp_af:
+        got_af = getattr(lw, "ate_feasible", _ATTR_MISSING)
+        if type(got_af) is not bool or got_af is not exp_af:
             roster_missing_requirements.append(f"ate_feasible_mismatch_{fid_s}")
-        if getattr(lw, "ate_infeasibility_kind", None) != exp_aik:
+        got_aik = getattr(lw, "ate_infeasibility_kind", _ATTR_MISSING)
+        if got_aik is _ATTR_MISSING or got_aik != exp_aik:
             roster_missing_requirements.append(f"ate_infeasibility_kind_mismatch_{fid_s}")
-        if bool(getattr(lw, "cate_feasible", None)) is not exp_cf:
+        got_cf = getattr(lw, "cate_feasible", _ATTR_MISSING)
+        if type(got_cf) is not bool or got_cf is not exp_cf:
             roster_missing_requirements.append(f"cate_feasible_mismatch_{fid_s}")
-        if bool(getattr(lw, "cate_is_null_or_underpowered", None)) is not exp_cnu:
+        got_cnu = getattr(lw, "cate_is_null_or_underpowered", _ATTR_MISSING)
+        if type(got_cnu) is not bool or got_cnu is not exp_cnu:
             roster_missing_requirements.append(f"cate_is_null_or_underpowered_mismatch_{fid_s}")
-        if bool(getattr(lw, "has_unseen_capture_shift", False)) is not exp_cs:
+        got_cs = getattr(lw, "has_unseen_capture_shift", _ATTR_MISSING)
+        if type(got_cs) is not bool or got_cs is not exp_cs:
             roster_missing_requirements.append(f"has_unseen_capture_shift_mismatch_{fid_s}")
-        if _law_has_numeric_ablations(lw) is not exp_na:
+        got_na = _law_has_numeric_ablations_raw(lw)
+        if type(got_na) is not bool or got_na is not exp_na:
             roster_missing_requirements.append(f"has_numeric_ablations_mismatch_{fid_s}")
-        if _law_numeric_unit_regime(lw) != exp_nur:
+        got_nur = _law_numeric_unit_regime_raw(lw)
+        if got_nur is _ATTR_MISSING or got_nur != exp_nur or (exp_nur is not None and type(got_nur) is not str):
             roster_missing_requirements.append(f"numeric_unit_regime_mismatch_{fid_s}")
 
     n_ident_laws_r = sum(1 for lw in factual_laws if lw.ate_feasible)
@@ -4737,8 +4760,8 @@ def score_records(
     n_wall_laws_r = sum(1 for lw in factual_laws if not lw.structurally_identified)
     n_f4_laws_r = len(f4_laws)
     n_f4_outs_r = {lw.outcome_type for lw in f4_laws}
-    n_num_mixed_r = sum(1 for lw in num_laws if _law_numeric_unit_regime(lw) == "mixed_si")
-    n_num_single_r = sum(1 for lw in num_laws if _law_numeric_unit_regime(lw) == "single_unit")
+    n_num_mixed_r = sum(1 for lw in num_laws if _law_numeric_unit_regime_raw(lw) == "mixed_si")
+    n_num_single_r = sum(1 for lw in num_laws if _law_numeric_unit_regime_raw(lw) == "single_unit")
     n_num_bin_r = sum(1 for lw in num_laws if lw.outcome_type == "binary")
     n_f7_ident_r = sum(1 for lw in factual_laws if lw.stress_family == "F7" and lw.ate_feasible)
     n_f2_mnar_r = sum(1 for lw in factual_laws if lw.family_id == "f2_whole_mod_mnar")
@@ -4823,31 +4846,32 @@ def score_records(
                         ref_lw.evaluation_group,
                         ref_lw.outcome_type,
                         ref_lw.modality,
-                        bool(ref_lw.structurally_identified),
-                        bool(ref_lw.ate_feasible),
+                        ref_lw.structurally_identified,
+                        ref_lw.ate_feasible,
                         ref_lw.ate_infeasibility_kind,
-                        bool(ref_lw.cate_feasible),
-                        bool(ref_lw.cate_is_null_or_underpowered),
-                        bool(getattr(ref_lw, "has_unseen_capture_shift", False)),
-                        _law_has_numeric_ablations(ref_lw),
-                        _law_numeric_unit_regime(ref_lw),
+                        ref_lw.cate_feasible,
+                        ref_lw.cate_is_null_or_underpowered,
+                        ref_lw.has_unseen_capture_shift,
+                        ref_lw.has_numeric_ablations,
+                        ref_lw.numeric_unit_regime,
                     )
                     got_sig = (
-                        getattr(lw, "family_id", None),
-                        getattr(lw, "stress_family", None),
-                        getattr(lw, "evaluation_group", None),
-                        getattr(lw, "outcome_type", None),
-                        getattr(lw, "modality", None),
-                        bool(getattr(lw, "structurally_identified", None)),
-                        bool(getattr(lw, "ate_feasible", None)),
-                        getattr(lw, "ate_infeasibility_kind", None),
-                        bool(getattr(lw, "cate_feasible", None)),
-                        bool(getattr(lw, "cate_is_null_or_underpowered", None)),
-                        bool(getattr(lw, "has_unseen_capture_shift", False)),
-                        _law_has_numeric_ablations(lw),
-                        _law_numeric_unit_regime(lw),
+                        getattr(lw, "family_id", _ATTR_MISSING),
+                        getattr(lw, "stress_family", _ATTR_MISSING),
+                        getattr(lw, "evaluation_group", _ATTR_MISSING),
+                        getattr(lw, "outcome_type", _ATTR_MISSING),
+                        getattr(lw, "modality", _ATTR_MISSING),
+                        getattr(lw, "structurally_identified", _ATTR_MISSING),
+                        getattr(lw, "ate_feasible", _ATTR_MISSING),
+                        getattr(lw, "ate_infeasibility_kind", _ATTR_MISSING),
+                        getattr(lw, "cate_feasible", _ATTR_MISSING),
+                        getattr(lw, "cate_is_null_or_underpowered", _ATTR_MISSING),
+                        getattr(lw, "has_unseen_capture_shift", _ATTR_MISSING),
+                        _law_has_numeric_ablations_raw(lw),
+                        _law_numeric_unit_regime_raw(lw),
                     )
-                    if got_sig != ref_sig:
+                    got_bool_types_ok = all(type(got_sig[bi]) is bool for bi in (5, 6, 8, 9, 10, 11))
+                    if (not got_bool_types_ok) or got_sig != ref_sig:
                         roster_missing_requirements.append(f"dev_law_property_mismatch_{lw.law_id}")
     canonical_roster_complete = len(roster_missing_requirements) == 0
 
@@ -5080,11 +5104,87 @@ def score_records(
                     raise ValueError(
                         f"control_kind mismatch in {label}[{k_map}]: got {r.get('control_kind')!r}, expected {exp_ctrl!r}"
                     )
-            if is_ok:
-                if r.get("outcome_type") != exp_lw.outcome_type:
+            if is_ok or "outcome_type" in r:
+                if type(r.get("outcome_type")) is not str or r.get("outcome_type") != exp_lw.outcome_type:
                     raise ValueError(
                         f"outcome_type mismatch in {label}[{k_map}]: got {r.get('outcome_type')!r}, expected {exp_lw.outcome_type!r}"
                     )
+            # ASTRA11-M1-P0-04: Authenticate ALL supplied canonical law-identity & regime metadata
+            # on every record against the canonical law object (NO silent fallback reconstruction;
+            # explicit None preserved ONLY where canonical schema permits it!).
+            for _id_field in ("family_id", "stress_family", "evaluation_group", "modality"):
+                if is_ok or _id_field in r:
+                    exp_val = getattr(exp_lw, _id_field, _ATTR_MISSING)
+                    got_val = r.get(_id_field, _ATTR_MISSING)
+                    if type(got_val) is not str or exp_val is _ATTR_MISSING or got_val != exp_val:
+                        raise ValueError(
+                            f"{_id_field} mismatch in {label}[{k_map}]: got {got_val!r}, expected {exp_val!r}"
+                        )
+            exp_nur_raw = _law_numeric_unit_regime_raw(exp_lw)
+            exp_na_raw = _law_has_numeric_ablations_raw(exp_lw)
+            exp_ncf_raw = exp_lw.family_id if exp_na_raw is True else None
+            if "numeric_unit_regime" in r:
+                got_top_nur = r["numeric_unit_regime"]
+                if exp_nur_raw is _ATTR_MISSING or got_top_nur != exp_nur_raw or (
+                    got_top_nur is not None and type(got_top_nur) is not str
+                ):
+                    raise ValueError(
+                        f"numeric_unit_regime mismatch in {label}[{k_map}]: got {got_top_nur!r}, expected {exp_nur_raw!r}"
+                    )
+            ora_rec = r.get("oracle")
+            if is_ok and not isinstance(ora_rec, Mapping):
+                raise ValueError(f"Missing or non-mapping oracle metadata in {label}[{k_map}]")
+            if isinstance(ora_rec, Mapping):
+                for _ora_str_field in ("family_id", "stress_family", "evaluation_group", "outcome_type", "modality"):
+                    if _ora_str_field in ora_rec:
+                        exp_ov = getattr(exp_lw, _ora_str_field, _ATTR_MISSING)
+                        got_ov = ora_rec[_ora_str_field]
+                        if type(got_ov) is not str or exp_ov is _ATTR_MISSING or got_ov != exp_ov:
+                            raise ValueError(
+                                f"oracle.{_ora_str_field} mismatch in {label}[{k_map}]: got {got_ov!r}, expected {exp_ov!r}"
+                            )
+                for _ora_bool_field in (
+                    "structurally_identified",
+                    "ate_feasible",
+                    "cate_feasible",
+                    "cate_is_null_or_underpowered",
+                    "has_unseen_capture_shift",
+                ):
+                    if _ora_bool_field in ora_rec or (is_ok and _ora_bool_field == "structurally_identified"):
+                        exp_bv = getattr(exp_lw, _ora_bool_field, _ATTR_MISSING)
+                        got_bv = ora_rec.get(_ora_bool_field, _ATTR_MISSING)
+                        if type(got_bv) is not bool or type(exp_bv) is not bool or got_bv is not exp_bv:
+                            raise ValueError(
+                                f"oracle.{_ora_bool_field} mismatch in {label}[{k_map}]: got {got_bv!r}, expected {exp_bv!r}"
+                            )
+                if "ate_infeasibility_kind" in ora_rec:
+                    exp_aik_r = getattr(exp_lw, "ate_infeasibility_kind", _ATTR_MISSING)
+                    got_aik_r = ora_rec["ate_infeasibility_kind"]
+                    if exp_aik_r is _ATTR_MISSING or got_aik_r != exp_aik_r or (
+                        got_aik_r is not None and type(got_aik_r) is not str
+                    ):
+                        raise ValueError(
+                            f"oracle.ate_infeasibility_kind mismatch in {label}[{k_map}]: got {got_aik_r!r}, expected {exp_aik_r!r}"
+                        )
+                if is_ok or "numeric_unit_regime" in ora_rec:
+                    if "numeric_unit_regime" not in ora_rec:
+                        raise ValueError(
+                            f"Missing required oracle.numeric_unit_regime metadata in {label}[{k_map}]"
+                        )
+                    got_ora_nur = ora_rec["numeric_unit_regime"]
+                    if exp_nur_raw is _ATTR_MISSING or got_ora_nur != exp_nur_raw or (
+                        got_ora_nur is not None and type(got_ora_nur) is not str
+                    ):
+                        raise ValueError(
+                            f"oracle.numeric_unit_regime mismatch in {label}[{k_map}]: got {got_ora_nur!r}, expected {exp_nur_raw!r}"
+                        )
+                if "numeric_control_family" in ora_rec:
+                    got_ncf = ora_rec["numeric_control_family"]
+                    if got_ncf != exp_ncf_raw or (got_ncf is not None and type(got_ncf) is not str):
+                        raise ValueError(
+                            f"oracle.numeric_control_family mismatch in {label}[{k_map}]: got {got_ncf!r}, expected {exp_ncf_raw!r}"
+                        )
+            if is_ok:
                 # P1-08: ALL canonical provenance & checkpoint identity fields are STRICTLY MANDATORY on ok records!
                 if "suite" not in r or not isinstance(r["suite"], str) or not r["suite"].strip():
                     raise ValueError(f"Missing required suite metadata in {label}[{k_map}]")
@@ -7314,8 +7414,8 @@ def score_records(
     g5_f3_arm = _paired_law_mean(
         cand_all, base_all, f3_keys, _gate5_arm_rmse, floor=1e-4
     )
-    num_mixed_laws = [lw for lw in num_laws if _law_numeric_unit_regime(lw) == "mixed_si"]
-    num_single_laws = [lw for lw in num_laws if _law_numeric_unit_regime(lw) == "single_unit"]
+    num_mixed_laws = [lw for lw in num_laws if _law_numeric_unit_regime_raw(lw) == "mixed_si"]
+    num_single_laws = [lw for lw in num_laws if _law_numeric_unit_regime_raw(lw) == "single_unit"]
     num_mixed_fact_keys = [
         f"{lw.law_id}__d{d}__factual" for lw in num_mixed_laws for d in lw.draws
     ]
@@ -7879,7 +7979,9 @@ def score_records(
                 "evaluation_group": lw.evaluation_group,
                 "outcome_type": lw.outcome_type,
                 "modality": lw.modality,
-                "numeric_unit_regime": _law_numeric_unit_regime(lw),
+                "numeric_unit_regime": (
+                    None if _law_numeric_unit_regime_raw(lw) is _ATTR_MISSING else _law_numeric_unit_regime_raw(lw)
+                ),
                 "ate_feasible": lw.ate_feasible,
                 "cate_feasible": lw.cate_feasible,
                 "n_attempted": len(c_recs),
@@ -8450,21 +8552,15 @@ def score_records(
                     break
 
     # ASTRA11-M1-P0-06: Separate explicit protocol_r11.md §5 strict calibration improvement
-    # predicates for blind_dominance_passed (do NOT reuse Gate 3's +0.005 tolerance, NO undocumented
-    # 1e-12 forgiveness, and NEVER accept positive exact ties or tiny positive regressions!).
+    # predicates for blind_dominance_passed (pure strict `<`: do NOT reuse Gate 3's +0.005
+    # tolerance, NO undocumented 1e-12 forgiveness, and NO exact-zero 0 == 0 tie exception!).
     ratchet_bin_ece_strict_improved_vs_r10 = bool(
         r10_baseline_valid
         and g3_checks["bin_ece"]
         and g3_bin_ece_vs_r10["common_n_draws"] > 0
         and g3_bin_ece_vs_r10["cand_common"] is not None
         and g3_bin_ece_vs_r10["base_common"] is not None
-        and (
-            float(g3_bin_ece_vs_r10["cand_common"]) < float(g3_bin_ece_vs_r10["base_common"])
-            or (
-                float(g3_bin_ece_vs_r10["base_common"]) == 0.0
-                and float(g3_bin_ece_vs_r10["cand_common"]) == 0.0
-            )
-        )
+        and float(g3_bin_ece_vs_r10["cand_common"]) < float(g3_bin_ece_vs_r10["base_common"])
     )
     ratchet_cont_bias_strict_improved_vs_r10 = bool(
         r10_baseline_valid
@@ -8472,13 +8568,7 @@ def score_records(
         and g3_cont_bias_vs_r10["common_n_draws"] > 0
         and g3_cont_bias_vs_r10["cand_common"] is not None
         and g3_cont_bias_vs_r10["base_common"] is not None
-        and (
-            float(g3_cont_bias_vs_r10["cand_common"]) < float(g3_cont_bias_vs_r10["base_common"])
-            or (
-                float(g3_cont_bias_vs_r10["base_common"]) == 0.0
-                and float(g3_cont_bias_vs_r10["cand_common"]) == 0.0
-            )
-        )
+        and float(g3_cont_bias_vs_r10["cand_common"]) < float(g3_cont_bias_vs_r10["base_common"])
     )
 
     ratchet_dominance_vs_r10 = {

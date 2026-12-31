@@ -25,6 +25,8 @@ Covers protocol_r11.md, Astra Priority 7, R11-02, and Round 11 M1 harness delive
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -792,6 +794,8 @@ def _make_released_rec(
             "cate_is_null_or_underpowered": lw.cate_is_null_or_underpowered,
             "has_unseen_capture_shift": lw.has_unseen_capture_shift,
             "cate_structure": lw.cate_structure,
+            "numeric_control_family": lw.family_id if lw.has_numeric_ablations else None,
+            "numeric_unit_regime": lw.numeric_unit_regime,
             "sharp_stratified_ate_bound": ora_canon["sharp_stratified_ate_bound"],
             "unstratified_manski_ate_bound": ora_canon["unstratified_manski_ate_bound"],
         },
@@ -976,6 +980,8 @@ def _make_trap_s1_rec(
             "cate_feasible": False,
             "cate_is_null_or_underpowered": True,
             "has_unseen_capture_shift": False,
+            "numeric_control_family": lw.family_id if lw.has_numeric_ablations else None,
+            "numeric_unit_regime": lw.numeric_unit_regime,
             "sharp_stratified_ate_bound": sharp_ora,
             "unstratified_manski_ate_bound": manski_ora,
         },
@@ -1444,6 +1450,9 @@ def test_astra_p7_strict_paired_common_support_aggregate_and_per_law() -> None:
             )
             base[k]["oracle"]["ate_feasible"] = True
             base[k]["oracle"]["ate_infeasibility_kind"] = None
+            base[k]["oracle"]["cate_feasible"] = target_lw.cate_feasible
+            base[k]["oracle"]["cate_is_null_or_underpowered"] = target_lw.cate_is_null_or_underpowered
+            base[k]["oracle"]["has_unseen_capture_shift"] = target_lw.has_unseen_capture_shift
             base[k]["oracle"]["eif_se_n"] = float(target_lw.expected_oracle(d)["eif_se_n"])
             base[k]["oracle"]["eif_se_available"] = True
             base[k]["oracle"]["ate_pop"] = float(target_lw.expected_oracle(d)["ate_pop"])
@@ -1457,6 +1466,9 @@ def test_astra_p7_strict_paired_common_support_aggregate_and_per_law() -> None:
             )
             r10_base[k]["oracle"]["ate_feasible"] = True
             r10_base[k]["oracle"]["ate_infeasibility_kind"] = None
+            r10_base[k]["oracle"]["cate_feasible"] = target_lw.cate_feasible
+            r10_base[k]["oracle"]["cate_is_null_or_underpowered"] = target_lw.cate_is_null_or_underpowered
+            r10_base[k]["oracle"]["has_unseen_capture_shift"] = target_lw.has_unseen_capture_shift
             r10_base[k]["oracle"]["eif_se_n"] = float(target_lw.expected_oracle(d)["eif_se_n"])
             r10_base[k]["oracle"]["eif_se_available"] = True
             r10_base[k]["oracle"]["ate_pop"] = float(target_lw.expected_oracle(d)["ate_pop"])
@@ -2341,6 +2353,8 @@ def _make_ident_s1_abstain_rec(
             "sharp_stratified_ate_bound": ora["sharp_stratified_ate_bound"],
             "unstratified_manski_ate_bound": ora["unstratified_manski_ate_bound"],
             "cate_structure": lw.cate_structure,
+            "numeric_control_family": lw.family_id if lw.has_numeric_ablations else None,
+            "numeric_unit_regime": lw.numeric_unit_regime,
         },
         "validation": {
             "validate_ok": True,
@@ -3721,6 +3735,181 @@ def test_astra11_c3_p0_04_mixed_type_draw_collision_and_coherent_law_omission(tm
     assert sc_dev_sub["ratchet_assessment"]["safety_floors_passed"] is False
     assert sc_dev_sub["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
+    # 5. ASTRA11-M1-P0-04 (Audit #2 exact 3-case regression across BOTH `dev` & `r11_strict` profiles
+    #    AND public `r11_dev_*` dev-identity control!):
+    #    (a) Malformed `"unrecognized"` numeric_unit_regime on a numeric law -> MUST FAIL!
+    #    (b) Missing (`None` OR omitted attribute) numeric_unit_regime on a numeric law -> MUST FAIL!
+    #        (While explicit `None` on non-numeric laws remains valid!)
+    #    (c) Conflicting factual record metadata (`stress_family`, `family_id`, `evaluation_group`,
+    #        `modality`, `oracle.numeric_unit_regime`, `oracle.numeric_control_family`) on a valid
+    #        canonical 34-law roster -> MUST RAISE ValueError!
+    from types import SimpleNamespace
+
+    for prof_p04, n_d_p04 in (("dev", 4), ("r11_strict", 8)):
+        laws_p, cand_p, base_p, r10_p, _ = _build_all_passing_r11_suite(n_draws=n_d_p04, include_r9=False)
+        num_idx = next(i for i, lw in enumerate(laws_p) if lw.family_id == "f3_numeric_notes_bin")
+        num_orig = laws_p[num_idx]
+        non_num_lw = next(lw for lw in laws_p if lw.family_id == "f1_skewed_bin")
+
+        # (a) & (b): Unrecognized ("unrecognized") and missing (None) numeric_unit_regime on numeric law
+        for bad_reg in ("unrecognized", None):
+            bad_reg_lw = _SynthR11Law(
+                num_orig.law_id,
+                num_orig.family_id,
+                num_orig.stress_family,
+                num_orig.evaluation_group,
+                num_orig.outcome_type,
+                draws=num_orig.draws,
+                modality=num_orig.modality,
+                has_numeric_ablations=True,
+                numeric_unit_regime=bad_reg,
+                cate_structure=num_orig.cate_structure,
+            )
+            bad_laws_p = laws_p[:num_idx] + (bad_reg_lw,) + laws_p[num_idx + 1 :]
+            # (i) Law-only mutation without updating records conflicts with record oracle.numeric_unit_regime -> ValueError!
+            with pytest.raises(ValueError, match="numeric_unit_regime"):
+                adj.score_records(
+                    cand_p, base_p, r10_base_all=r10_p, laws=bad_laws_p, threshold_profile=prof_p04,
+                    gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+                )
+            # (ii) Coherent mutation of BOTH law and records -> roster & ratchet MUST FAIL!
+            cand_m, base_m, r10_m = dict(cand_p), dict(base_p), dict(r10_p)
+            for d in bad_reg_lw.draws:
+                fk = f"{bad_reg_lw.law_id}__d{d}__factual"
+                cand_m[fk] = copy.deepcopy(cand_p[fk])
+                cand_m[fk]["oracle"]["numeric_unit_regime"] = bad_reg
+                base_m[fk] = copy.deepcopy(base_p[fk])
+                base_m[fk]["oracle"]["numeric_unit_regime"] = bad_reg
+                r10_m[fk] = copy.deepcopy(r10_p[fk])
+                r10_m[fk]["oracle"]["numeric_unit_regime"] = bad_reg
+                for ck in adj.NUMERIC_CONTROL_KINDS:
+                    ck_k = f"{bad_reg_lw.law_id}__d{d}__{ck}"
+                    cand_m[ck_k] = copy.deepcopy(cand_p[ck_k])
+                    cand_m[ck_k]["oracle"]["numeric_unit_regime"] = bad_reg
+            sc_bad_reg = adj.score_records(
+                cand_m, base_m, r10_base_all=r10_m, laws=bad_laws_p, threshold_profile=prof_p04,
+                gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+            )
+            assert sc_bad_reg["canonical_roster_complete"] is False
+            assert f"numeric_unit_regime_mismatch_{num_orig.family_id}" in sc_bad_reg["roster_missing_requirements"]
+            assert sc_bad_reg["all_gates_1_to_5_passed"] is False
+            assert sc_bad_reg["promotion_eligible"] is False
+            assert sc_bad_reg["ratchet_assessment"]["safety_floors_passed"] is False
+            assert sc_bad_reg["ratchet_assessment"]["blind_dominance_passed"] is False
+            assert sc_bad_reg["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
+        # (b-extra): Completely omitted numeric_unit_regime attribute on a numeric law -> ValueError!
+        ns_dict = {f.name: getattr(num_orig, f.name) for f in dataclasses.fields(num_orig) if f.name != "numeric_unit_regime"}
+        ns_dict["expected_study_digest"] = num_orig.expected_study_digest
+        ns_dict["expected_prefix_study_digest"] = num_orig.expected_prefix_study_digest
+        ns_dict["expected_oracle"] = num_orig.expected_oracle
+        omitted_attr_lw = SimpleNamespace(**ns_dict)
+        omitted_laws_p = laws_p[:num_idx] + (omitted_attr_lw,) + laws_p[num_idx + 1 :]
+        with pytest.raises(ValueError, match="numeric_unit_regime"):
+            adj.score_records(
+                cand_p, base_p, r10_base_all=r10_p, laws=omitted_laws_p, threshold_profile=prof_p04,
+                gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+            )
+
+        # (c): Conflicting factual record metadata on a valid canonical 34-law roster -> ValueError!
+        fk_num = f"{num_orig.law_id}__d0__factual"
+        fk_non = f"{non_num_lw.law_id}__d0__factual"
+        for mut_lbl, target_k, mut_fn in (
+            ("stress_family_conflict", fk_num, lambda r: r.__setitem__("stress_family", "F1")),
+            ("family_id_conflict", fk_num, lambda r: r.__setitem__("family_id", "f1_skewed_bin")),
+            ("eval_group_conflict", fk_num, lambda r: r.__setitem__("evaluation_group", "calibration_hte")),
+            ("modality_conflict", fk_num, lambda r: r.__setitem__("modality", "tabular_only")),
+            ("oracle_regime_unrecognized", fk_num, lambda r: r["oracle"].__setitem__("numeric_unit_regime", "unrecognized")),
+            ("oracle_regime_null_on_numeric", fk_num, lambda r: r["oracle"].__setitem__("numeric_unit_regime", None)),
+            ("oracle_regime_swapped", fk_num, lambda r: r["oracle"].__setitem__("numeric_unit_regime", "single_unit")),
+            ("oracle_regime_deleted", fk_num, lambda r: r["oracle"].pop("numeric_unit_regime", None)),
+            ("oracle_ncf_conflict", fk_num, lambda r: r["oracle"].__setitem__("numeric_control_family", "f3_numeric_single_unit")),
+            ("non_numeric_spurious_regime", fk_non, lambda r: r["oracle"].__setitem__("numeric_unit_regime", "mixed_si")),
+            ("non_numeric_unrecognized_regime", fk_non, lambda r: r["oracle"].__setitem__("numeric_unit_regime", "unrecognized")),
+            (
+                "stress_and_regime_combo",
+                fk_num,
+                lambda r: (r.__setitem__("stress_family", "F1"), r["oracle"].__setitem__("numeric_unit_regime", "unrecognized")),
+            ),
+        ):
+            cand_conf = dict(cand_p)
+            cand_conf[target_k] = copy.deepcopy(cand_p[target_k])
+            mut_fn(cand_conf[target_k])
+            with pytest.raises(ValueError, match=r"mismatch|Missing required"):
+                adj.score_records(
+                    cand_conf, base_p, r10_base_all=r10_p, laws=laws_p, threshold_profile=prof_p04,
+                    gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+                )
+
+    # (d): Public `r11_dev_*` dev-identity control with malformed `"unrecognized"` or `None` regime
+    #      MUST fail `dev_law_property_mismatch_*`, `numeric_unit_regime_mismatch_*`, `canonical_roster_complete`,
+    #      Gates 1-5, and numerical ratchet!
+    for bad_dev_reg in ("unrecognized", None):
+        dev_bad_laws = tuple(
+            _SynthR11Law(
+                live_dev_by_fid[lw.family_id].law_id,
+                lw.family_id,
+                lw.stress_family,
+                lw.evaluation_group,
+                live_dev_by_fid[lw.family_id].outcome_type,
+                draws=lw.draws,
+                modality=live_dev_by_fid[lw.family_id].modality,
+                structurally_identified=live_dev_by_fid[lw.family_id].structurally_identified,
+                ate_feasible=live_dev_by_fid[lw.family_id].ate_feasible,
+                ate_infeasibility_kind=live_dev_by_fid[lw.family_id].ate_infeasibility_kind,
+                cate_feasible=live_dev_by_fid[lw.family_id].cate_feasible,
+                cate_is_null_or_underpowered=live_dev_by_fid[lw.family_id].cate_is_null_or_underpowered,
+                has_unseen_capture_shift=bool(live_dev_by_fid[lw.family_id].has_unseen_capture_shift),
+                has_numeric_ablations=bool(live_dev_by_fid[lw.family_id].has_numeric_ablations),
+                numeric_unit_regime=(
+                    bad_dev_reg if lw.family_id == "f3_numeric_notes_bin" else live_dev_by_fid[lw.family_id].numeric_unit_regime
+                ),
+                manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+            )
+            for lw in laws
+        )
+        cand_db: dict[str, dict[str, Any]] = {}
+        base_db: dict[str, dict[str, Any]] = {}
+        r10_db: dict[str, dict[str, Any]] = {}
+        for lw in dev_bad_laws:
+            for d in lw.draws:
+                fk = f"{lw.law_id}__d{d}__factual"
+                if lw.ate_feasible:
+                    cand_db[fk] = _make_released_rec(
+                        lw, d, variant="round11_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                        ate_err_scaled=0.018, arm_noise_scaled=0.035, cate_noise_scaled=0.035,
+                    )
+                    base_db[fk] = _make_released_rec(
+                        lw, d, variant="v35_base", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                        ate_err_scaled=0.085, arm_noise_scaled=0.14, cate_noise_scaled=0.16,
+                    )
+                    r10_db[fk] = _make_released_rec(
+                        lw, d, variant="round10_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                        ate_err_scaled=0.036, arm_noise_scaled=0.075, cate_noise_scaled=0.095,
+                    )
+                    if lw.has_numeric_ablations:
+                        for ck in adj.NUMERIC_CONTROL_KINDS:
+                            cand_db[f"{lw.law_id}__d{d}__{ck}"] = _make_released_rec(
+                                lw, d, control_kind=ck, variant="round11_unified",
+                                manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+                                ate_err_scaled=0.09, arm_noise_scaled=0.16, cate_noise_scaled=0.18,
+                            )
+                else:
+                    cand_db[fk] = _make_trap_s1_rec(lw, d, variant="round11_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256)
+                    base_db[fk] = _make_trap_s1_rec(lw, d, variant="v35_base", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256)
+                    r10_db[fk] = _make_trap_s1_rec(lw, d, variant="round10_unified", manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256)
+        sc_db = adj.score_records(
+            cand_db, base_db, r10_base_all=r10_db, laws=dev_bad_laws, threshold_profile="dev",
+            gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=adj.EXPECTED_DEV_MANIFEST_SHA256,
+        )
+        assert sc_db["canonical_roster_complete"] is False
+        assert "numeric_unit_regime_mismatch_f3_numeric_notes_bin" in sc_db["roster_missing_requirements"]
+        assert any(m.startswith("dev_law_property_mismatch_") for m in sc_db["roster_missing_requirements"])
+        assert sc_db["all_gates_1_to_5_passed"] is False
+        assert sc_db["promotion_eligible"] is False
+        assert sc_db["ratchet_assessment"]["safety_floors_passed"] is False
+        assert sc_db["ratchet_assessment"]["numerical_ratchet_passed"] is False
+
 
 def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(tmp_path: Path) -> None:
     """ASTRA11-M1-P0-06 (Cycle 3): protocol_r11.md §5 requires strict improvement on binary ECE and
@@ -3810,60 +3999,70 @@ def test_astra11_c3_p0_06_strict_section5_calibration_improvement_in_dominance(t
     assert sc_c["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
     assert sc_c["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
-    # 3. Cycle-4 P0-06: Sub-1e-12 positive binary ECE exact tie (~2e-13 == ~2e-13) and regression
-    # (~6e-13 vs ~2e-13) AND sub-1e-12 continuous bias regression MUST ALL FAIL dominance & ratchet!
-    for cand_tiny_bias, r10_tiny_bias in ((2e-13, 2e-13), (6e-13, 2e-13)):
-        cand_tb = dict(cand)
-        r10_tb = dict(r10_base)
-        for lw in laws:
-            if lw.ate_feasible and lw.outcome_type == "binary":
-                for d in lw.draws:
-                    k = f"{lw.law_id}__d{d}__factual"
-                    cand_tb[k] = _make_released_rec(
-                        lw, d, variant="round11_unified",
-                        ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=cand_tiny_bias,
-                        cate_noise_scaled=0.0, q14_scale_err=0.0,
-                    )
-                    r10_tb[k] = _make_released_rec(
-                        lw, d, variant="round10_unified",
-                        ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=r10_tiny_bias,
-                        cate_noise_scaled=0.0, q14_scale_err=0.0,
-                    )
-        sc_tb = adj.score_records(
-            cand_tb, base, r10_base_all=r10_tb, laws=laws, threshold_profile="dev",
-            gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
-        )
-        ep = sc_tb["gates"]["gate3"]["binary"]["ece_vs_r10"]
-        assert 0.0 < ep["base_common"] < 1e-12 and ep["cand_common"] >= ep["base_common"]
-        assert sc_tb["ratchet_assessment"]["dominance_vs_r10"]["bin_ece_improved_vs_r10"] is False
-        assert sc_tb["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
-        assert sc_tb["ratchet_assessment"]["numerical_ratchet_passed"] is False
+    # 3. ASTRA11-M1-P0-06 (Audit #2 exact 3-row table across BOTH `dev` & `r11_strict` profiles!):
+    #    Pure strict `<` (NO exact-zero 0 == 0 exception, NO 1e-12 forgiveness):
+    #    (0.0, 0.0), (2e-13, 2e-13), AND (6e-13, 2e-13) MUST ALL FAIL both binary ECE and
+    #    continuous bias strict-improvement predicates, blind dominance, and numerical ratchet!
+    for prof_p06, n_d_p06 in (("dev", 4), ("r11_strict", 8)):
+        laws_p6, cand_p6, base_p6, r10_p6, _ = _build_all_passing_r11_suite(n_draws=n_d_p06, include_r9=False)
+        for cand_err_v, r10_err_v in ((0.0, 0.0), (2e-13, 2e-13), (6e-13, 2e-13)):
+            cand_tb = dict(cand_p6)
+            r10_tb = dict(r10_p6)
+            for lw in laws_p6:
+                if lw.ate_feasible and lw.outcome_type == "binary":
+                    for d in lw.draws:
+                        k = f"{lw.law_id}__d{d}__factual"
+                        cand_tb[k] = _make_released_rec(
+                            lw, d, variant="round11_unified",
+                            ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=cand_err_v,
+                            cate_noise_scaled=0.0, q14_scale_err=0.0,
+                        )
+                        r10_tb[k] = _make_released_rec(
+                            lw, d, variant="round10_unified",
+                            ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=r10_err_v,
+                            cate_noise_scaled=0.0, q14_scale_err=0.0,
+                        )
+            sc_tb = adj.score_records(
+                cand_tb, base_p6, r10_base_all=r10_tb, laws=laws_p6, threshold_profile=prof_p06,
+                gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+            )
+            ep = sc_tb["gates"]["gate3"]["binary"]["ece_vs_r10"]
+            if cand_err_v == 0.0:
+                assert ep["cand_common"] == 0.0 and ep["base_common"] == 0.0
+            else:
+                assert 0.0 < ep["base_common"] < 1e-12 and ep["cand_common"] >= ep["base_common"]
+            assert sc_tb["ratchet_assessment"]["dominance_vs_r10"]["bin_ece_improved_vs_r10"] is False
+            assert sc_tb["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+            assert sc_tb["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
-    cand_tc = dict(cand)
-    r10_tc = dict(r10_base)
-    for lw in laws:
-        if lw.ate_feasible and lw.outcome_type == "continuous":
-            for d in lw.draws:
-                k = f"{lw.law_id}__d{d}__factual"
-                cand_tc[k] = _make_released_rec(
-                    lw, d, variant="round11_unified",
-                    ate_err_scaled=0.0, arm_noise_scaled=0.035, arm_bias_scaled=6e-13,
-                    cate_noise_scaled=0.035, q14_scale_err=0.02,
-                )
-                r10_tc[k] = _make_released_rec(
-                    lw, d, variant="round10_unified",
-                    ate_err_scaled=0.0, arm_noise_scaled=0.075, arm_bias_scaled=2e-13,
-                    cate_noise_scaled=0.095, q14_scale_err=0.05,
-                )
-    sc_tc = adj.score_records(
-        cand_tc, base, r10_base_all=r10_tc, laws=laws, threshold_profile="dev",
-        gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
-    )
-    bp = sc_tc["gates"]["gate3"]["continuous"]["bias_scaled_vs_r10"]
-    assert 0.0 < bp["base_common"] < 1e-12 and bp["cand_common"] > bp["base_common"]
-    assert sc_tc["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
-    assert sc_tc["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
-    assert sc_tc["ratchet_assessment"]["numerical_ratchet_passed"] is False
+            cand_tc = dict(cand_p6)
+            r10_tc = dict(r10_p6)
+            for lw in laws_p6:
+                if lw.ate_feasible and lw.outcome_type == "continuous":
+                    for d in lw.draws:
+                        k = f"{lw.law_id}__d{d}__factual"
+                        cand_tc[k] = _make_released_rec(
+                            lw, d, variant="round11_unified",
+                            ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=cand_err_v,
+                            cate_noise_scaled=0.0, q14_scale_err=0.0,
+                        )
+                        r10_tc[k] = _make_released_rec(
+                            lw, d, variant="round10_unified",
+                            ate_err_scaled=0.0, cate_scale=1.0, arm_noise_scaled=0.0, arm_bias_scaled=r10_err_v,
+                            cate_noise_scaled=0.0, q14_scale_err=0.0,
+                        )
+            sc_tc = adj.score_records(
+                cand_tc, base_p6, r10_base_all=r10_tc, laws=laws_p6, threshold_profile=prof_p06,
+                gate6_report=g6, companion_attestations=ca_doc, manifest_sha256=_SYNTH_MANIFEST_SHA256,
+            )
+            bp = sc_tc["gates"]["gate3"]["continuous"]["bias_scaled_vs_r10"]
+            if cand_err_v == 0.0:
+                assert bp["cand_common"] == 0.0 and bp["base_common"] == 0.0
+            else:
+                assert 0.0 < bp["base_common"] < 1e-12 and bp["cand_common"] >= bp["base_common"]
+            assert sc_tc["ratchet_assessment"]["dominance_vs_r10"]["cont_bias_improved_vs_r10"] is False
+            assert sc_tc["ratchet_assessment"]["numerical_blind_dominance_passed"] is False
+            assert sc_tc["ratchet_assessment"]["numerical_ratchet_passed"] is False
 
 
 def test_pass5_p0_01_p1_01_p1_02_holding_honesty_multipass_auditor_clean9_and_mixed_tilde(
@@ -4047,10 +4246,18 @@ def test_pass5_p0_01_p1_01_p1_02_holding_honesty_multipass_auditor_clean9_and_mi
         cate_feasible=wt_orig.cate_feasible,
         cate_is_null_or_underpowered=wt_orig.cate_is_null_or_underpowered,
     )
+    # Coherently update records' evaluation_group to match the swapped law so canonical_roster_complete
+    # catches n_clean=8 != 9 even when records match the swapped roster metadata!
+    cand_sw, base_sw, r10_sw = dict(cand), dict(base), dict(r10_base)
+    for d in wt_orig.draws:
+        fk_sw = f"{wt_orig.law_id}__d{d}__factual"
+        for mp in (cand_sw, base_sw, r10_sw):
+            mp[fk_sw] = copy.deepcopy(mp[fk_sw])
+            mp[fk_sw]["evaluation_group"] = "calibration_hte"
     sc_cl8 = adj.score_records(
-        cand,
-        base,
-        r10_base_all=r10_base,
+        cand_sw,
+        base_sw,
+        r10_base_all=r10_sw,
         laws=tuple(swapped_laws),
         threshold_profile="dev",
         gate6_report=g6,

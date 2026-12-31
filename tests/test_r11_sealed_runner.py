@@ -3129,3 +3129,44 @@ def test_hg11_p6_p0_01_markdown_emphasis_verdict_and_block_parity(tmp_path: Path
             encoding="utf-8",
         )
         assert _eval_all_three(f"aud_extra_cycles_{bad_cu}") == (False, False, False)
+
+    # 5. ASTRA11-M1-P0-07 (Audit #2 residual): ALL 3 validators MUST reject illegal RFC-8259
+    #    control / Unicode line-separator characters (U+000B vertical tab, U+000C form feed,
+    #    U+0085 NEL, U+2028 LS, U+2029 PS) inside the terminal JSON verdict block OR on/after
+    #    fence lines (NO splitlines() normalization!), AND reject invalid UTF-8 bytes, while
+    #    accepting valid CRLF (\r\n) terminal JSON verdict blocks!
+    valid_hon_blk = _fmt_verdict_block(role="honesty", verdict="APPROVED", head=head_p6, oci_tree=oci_p6)
+    assert "{\n" in valid_hon_blk
+    for sep_lbl, sep_ch in (
+        ("vt_u000b", "\x0b"),
+        ("ff_u000c", "\x0c"),
+        ("nel_u0085", "\x85"),
+        ("ls_u2028", "\u2028"),
+        ("ps_u2029", "\u2029"),
+    ):
+        # (a) Astra's exact counterexample: replace first opening-brace newline with illegal separator
+        _reset_valid_reports()
+        bad_body = "# Honesty\n\n" + valid_hon_blk.replace("{\n", "{" + sep_ch, 1)
+        hon_p.write_bytes(bad_body.encode("utf-8"))
+        assert _eval_all_three(f"hon_illegal_sep_body_{sep_lbl}") == (False, False, False), (
+            f"Illegal JSON separator {sep_lbl!r} falsely accepted!"
+        )
+        # (b) Illegal separator trailing after closing fence
+        _reset_valid_reports()
+        hon_p.write_bytes(("# Honesty\n\n" + valid_hon_blk.rstrip("\n") + sep_ch + "\n").encode("utf-8"))
+        assert _eval_all_three(f"hon_illegal_sep_tail_{sep_lbl}") == (False, False, False)
+        # (c) Illegal separator between opening fence and JSON body
+        _reset_valid_reports()
+        hon_p.write_bytes(("# Honesty\n\n" + valid_hon_blk.replace("```json\n", "```json" + sep_ch, 1)).encode("utf-8"))
+        assert _eval_all_three(f"hon_illegal_sep_fence_{sep_lbl}") == (False, False, False)
+
+    # (d) Invalid UTF-8 bytes in report -> REJECT across all 3 validators (no errors='replace' masking!)
+    _reset_valid_reports()
+    hon_p.write_bytes(b"# Honesty \xff\xfe\n\n" + valid_hon_blk.encode("utf-8"))
+    assert _eval_all_three("hon_invalid_utf8") == (False, False, False)
+
+    # (e) Positive control: valid CRLF (\r\n) line endings -> ACCEPTED across all 3 validators!
+    _reset_valid_reports()
+    crlf_hon = ("# Honesty\n\n" + valid_hon_blk).replace("\n", "\r\n")
+    hon_p.write_bytes(crlf_hon.encode("utf-8"))
+    assert _eval_all_three("hon_valid_crlf") == (True, True, True)
