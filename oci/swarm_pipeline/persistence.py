@@ -773,7 +773,7 @@ def _dec_calibrator(
 def _enc_projection(pr: ProjectionParams | None, aw: _ArrayStoreWriter) -> dict[str, Any] | None:
     if pr is None:
         return None
-    return {
+    out = {
         "mode": str(pr.mode),
         "is_bounded": bool(pr.is_bounded),
         "lo": float(pr.lo),
@@ -794,6 +794,9 @@ def _enc_projection(pr: ProjectionParams | None, aw: _ArrayStoreWriter) -> dict[
         "pre_bin_recal": _enc_calibrator(pr.pre_bin_recal, aw),
         "residual_mid_center": _opt_float_enc(pr.residual_mid_center),
     }
+    if pr.pre_bin_recal_arm1 is not None:
+        out["pre_bin_recal_arm1"] = _enc_calibrator(pr.pre_bin_recal_arm1, aw)
+    return out
 
 
 def _dec_projection(
@@ -823,6 +826,7 @@ def _dec_projection(
         lam_d=_req_float(d, "lam_d", ctx),
         logit_eps=_req_float(d, "logit_eps", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
         pre_bin_recal=_dec_calibrator(d.get("pre_bin_recal"), arrs, ctx=f"{ctx}.pre_bin_recal"),
+        pre_bin_recal_arm1=_dec_calibrator(d.get("pre_bin_recal_arm1"), arrs, ctx=f"{ctx}.pre_bin_recal_arm1"),
         residual_mid_center=_opt_float(d, "residual_mid_center", ctx),
     )
 
@@ -3448,8 +3452,14 @@ def _validate_projection_dict(
     expected_mode: str | None = None,
     expected_lo: float | None = None,
     expected_hi: float | None = None,
+    allow_pre_bin_recal_arm1: bool = False,
 ) -> None:
-    _check_exact_keys(d, _ALLOWED_PROJECTION_KEYS, ctx)
+    allowed_k = (
+        (_ALLOWED_PROJECTION_KEYS | frozenset({"pre_bin_recal_arm1"}))
+        if allow_pre_bin_recal_arm1
+        else _ALLOWED_PROJECTION_KEYS
+    )
+    _check_exact_keys(d, allowed_k, ctx, required=_ALLOWED_PROJECTION_KEYS)
     mode = _req_str(d, "mode", ctx, allowed=_ALLOWED_PROJECTION_MODES)
     if expected_mode is not None and mode != expected_mode:
         raise ValueError(f"{ctx}.mode={mode!r} inconsistent with expected mode {expected_mode!r}")
@@ -3481,6 +3491,12 @@ def _validate_projection_dict(
     pbr = d["pre_bin_recal"]
     if pbr is not None and not isinstance(pbr, dict):
         raise ValueError(f"{ctx}.pre_bin_recal must be an object or null")
+    if "pre_bin_recal_arm1" in d:
+        pbr1 = d["pre_bin_recal_arm1"]
+        if pbr1 is not None and not isinstance(pbr1, dict):
+            raise ValueError(f"{ctx}.pre_bin_recal_arm1 must be an object or null")
+        if pbr1 is not None and pbr is None:
+            raise ValueError(f"{ctx}.pre_bin_recal_arm1 requires non-null pre_bin_recal")
 
     # Enforce coupled ProjectionParams dual/moment & unused-field invariants across all 4 modes
     if mode in ("constant_contrast_box", "midpoint_preserving"):
@@ -3724,7 +3740,6 @@ _V35_CFG_KEYS: frozenset[str] = _V33_CFG_KEYS | frozenset(
         "use_r10_cate_family_eb",
         "use_r10_bin_logodds_cal",
         "use_r10_prop_null_cand",
-        "use_r11_arm_calibration",
     }
 )
 _OPTIONAL_V35_CFG_KEYS: frozenset[str] = frozenset(
@@ -4146,6 +4161,7 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             exp_p4_mode, exp_p4_lo, exp_p4_hi = "constant_contrast_box", 0.0, 1.0
         else:
             exp_p4_mode, exp_p4_lo, exp_p4_hi = "joint_box", 0.0, 1.0
+        use_r11_arm_cal = bool(est_cfg.get("use_r11_arm_calibration", False)) if exp_v35 else False
         _validate_projection_dict(
             s4_d,
             "manifest.state.stage4_projection",
@@ -4153,8 +4169,13 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             expected_mode=exp_p4_mode,
             expected_lo=exp_p4_lo,
             expected_hi=exp_p4_hi,
+            allow_pre_bin_recal_arm1=bool(
+                outcome_type == "binary"
+                and use_r10_bin_cal
+                and use_r11_arm_cal
+                and selected_alpha > 0.0
+            ),
         )
-        use_r11_arm_cal = bool(est_cfg.get("use_r11_arm_calibration", False)) if exp_v35 else False
         if s4_d["pre_bin_recal"] is not None and not (
             (outcome_type == "binary" and use_r10_bin_cal)
             or (outcome_type == "rmst" and use_r11_arm_cal)

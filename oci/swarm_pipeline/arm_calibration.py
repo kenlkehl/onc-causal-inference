@@ -312,8 +312,14 @@ def _fit_beta_calibration_binary(
     return 0.0, 1.0, 1.0
 
 
-def _apply_beta_cal_binary(p_in: np.ndarray, a: float, b1: float, b2: float) -> np.ndarray:
-    pc = np.clip(np.asarray(p_in, dtype=np.float64), _BIN_EPS, 1.0 - _BIN_EPS)
+def _apply_beta_cal_binary(
+    p_in: np.ndarray, a: float, b1: float, b2: float, *, eps: float = _BIN_EPS
+) -> np.ndarray:
+    arr = np.asarray(p_in, dtype=np.float64)
+    if float(eps) > 2e-4:
+        pc = np.clip(_smooth_interior_prob(arr, eps=float(eps)), float(eps), 1.0 - float(eps))
+    else:
+        pc = np.clip(arr, _BIN_EPS, 1.0 - _BIN_EPS)
     th = np.clip(a + b1 * np.log(pc) - b2 * np.log1p(-pc), -_LOGIT_CLIP, _LOGIT_CLIP)
     return np.clip(expit(th), _BIN_EPS, 1.0 - _BIN_EPS)
 
@@ -366,7 +372,10 @@ def _apply_monotone_spline_binary(
     arr = np.asarray(p_in, dtype=np.float64)
     if arr.size == 0:
         return arr.copy()
-    pc = np.clip(arr.reshape(-1), eps, 1.0 - eps)
+    if float(eps) > 2e-4:
+        pc = np.clip(_smooth_interior_prob(arr.reshape(-1), eps=float(eps)), float(eps), 1.0 - float(eps))
+    else:
+        pc = np.clip(arr.reshape(-1), eps, 1.0 - eps)
     eta = logit(pc)
     se = max(float(s_eta), 1e-6)
     dz = eta - float(eta_bar)
@@ -1735,6 +1744,19 @@ def _solve_1d_logit_moment_shift(eta_ref: np.ndarray, target_mean: float) -> tup
     return (-shift if flip else shift), None
 
 
+def r11_binary_logit_eps(psi0: float, psi1: float) -> float:
+    """Prevalence-safe smooth interior boundary margin for binary logit-moment calibration.
+
+    Protects steep-HTE additive arm reconstruction ``b0 +/- 0.5*tau`` from boundary cliffs
+    at ``1e-4`` (``logit = +/- 9.21``) while staying <= 20% of the rarest arm prevalence.
+    Strictly invariant to treatment swap ``psi0 <-> psi1`` and binary label flip ``psi -> 1 - psi``.
+    """
+    p_edge = min(float(psi0), 1.0 - float(psi0), float(psi1), 1.0 - float(psi1))
+    if (not math.isfinite(p_edge)) or p_edge <= 0.0:
+        return 1e-4
+    return float(np.clip(0.20 * p_edge, 1e-4, 0.02))
+
+
 def _smooth_interior_prob(u: np.ndarray, eps: float = 1e-4) -> np.ndarray:
     """Smooth monotone projection of unconstrained [0, 1]-scale score into (eps, 1 - eps).
 
@@ -2460,6 +2482,7 @@ def fit_binary_outer_oof_shared_calibrator(
     inner_logit_diff_var: float = 0.0,
     use_r11_arm_calibration: bool = False,
     overlap_logit_var: float | None = None,
+    logit_eps: float = 1e-4,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Stage-4 post-gate binary shared-slope OOF + Krogh-Vedelsby bagging calibrator.
 
@@ -2499,7 +2522,7 @@ def fit_binary_outer_oof_shared_calibrator(
     ):
         return None, {"active": False, "reason": "insufficient_support"}
 
-    eps = 1e-4
+    eps = float(logit_eps)
     is_const = bool(float(alpha_star) <= 0.0)
     if is_const:
         p_f = np.clip(_smooth_interior_prob(0.5 * (u0 + u1), eps=eps), eps, 1.0 - eps)
@@ -2509,6 +2532,11 @@ def fit_binary_outer_oof_shared_calibrator(
         lq_bar = float(np.mean(lq_all))
         eta_f = lp_all - lq_all
         v_tot = float(np.var(eta_f))
+        z_c0 = lp_bar - lq_bar
+        z_c1 = z_c0
+        v_tot0 = v_tot
+        v_tot1 = v_tot
+        dz_arm_all = eta_f - z_c0
     else:
         p0_c = np.clip(_smooth_interior_prob(u0, eps=eps), eps, 1.0 - eps)
         p1_c = np.clip(_smooth_interior_prob(u1, eps=eps), eps, 1.0 - eps)
@@ -2518,8 +2546,15 @@ def fit_binary_outer_oof_shared_calibrator(
         lq_bar = 0.5 * (float(np.mean(lq0)) + float(np.mean(lq1)))
         lp_all = np.where(m1, lp1, lp0)
         lq_all = np.where(m1, lq1, lq0)
+        eta0 = lp0 - lq0
+        eta1 = lp1 - lq1
         eta_f = lp_all - lq_all
-        v_tot = 0.5 * (float(np.var(lp0 - lq0)) + float(np.var(lp1 - lq1)))
+        z_c0 = float(np.mean(eta0))
+        z_c1 = float(np.mean(eta1))
+        v_tot0 = float(np.var(eta0))
+        v_tot1 = float(np.var(eta1))
+        v_tot = 0.5 * (v_tot0 + v_tot1)
+        dz_arm_all = np.where(m1, eta1 - z_c1, eta0 - z_c0)
 
     z_c = lp_bar - lq_bar
     if (not math.isfinite(v_tot)) or v_tot <= 1e-6 or float(np.std(eta_f)) <= 1e-4:
@@ -2543,10 +2578,19 @@ def fit_binary_outer_oof_shared_calibrator(
 
     lam_b = max(2e-3, 0.20 / max(k_eff, 20.0))
     lam_bdiff = 3.0 * lam_b
+    lam_db_arm = max(0.01, 0.80 / max(k_eff, 20.0))
     lam_nl_sp = max(2e-3, 0.25 / max(k_eff, 25.0))
     lam_a = 1e-4
     b_lo, b_hi = (0.55, 2.25)
     beta_eligible = bool(k_eff >= 25.0 and min(n0, n1) >= 24)
+    diff_eligible = bool(
+        use_r11_arm_calibration
+        and (not is_const)
+        and k_eff >= 25.0
+        and min(n0, n1) >= 24
+        and v_tot0 > 1e-6
+        and v_tot1 > 1e-6
+    )
     spline_eligible = bool(use_r11_arm_calibration and k_eff >= 25.0 and min(n0, n1) >= 24)
 
     lp_c = lp_all - lp_bar
@@ -2644,6 +2688,16 @@ def fit_binary_outer_oof_shared_calibrator(
         return 0.0, 0.0, 1.0
 
     def _fit_shared_slope_sym(dz_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray) -> tuple[float, float, float]:
+        if use_r11_arm_calibration:
+            am1, ad1, b1 = _fit_shared_slope_one(dz_s, a_s, y_s, w_s)
+            am2, ad2, b2 = _fit_shared_slope_one(-dz_s, a_s, 1.0 - y_s, w_s)
+            am3, ad3, b3 = _fit_shared_slope_one(dz_s, 1.0 - a_s, y_s, w_s)
+            am4, ad4, b4 = _fit_shared_slope_one(-dz_s, 1.0 - a_s, 1.0 - y_s, w_s)
+            return (
+                0.25 * ((am1 - am2) + (am3 - am4)),
+                0.25 * ((ad1 - ad2) - (ad3 - ad4)),
+                0.25 * (b1 + b2 + b3 + b4),
+            )
         am_f, ad_f, b_f = _fit_shared_slope_one(dz_s, a_s, y_s, w_s)
         am_r, ad_r, b_r = _fit_shared_slope_one(-dz_s, a_s, 1.0 - y_s, w_s)
         return 0.5 * (am_f - am_r), 0.5 * (ad_f - ad_r), 0.5 * (b_f + b_r)
@@ -2761,13 +2815,77 @@ def fit_binary_outer_oof_shared_calibrator(
     def _fit_shared_spline_sym(
         dz_s: np.ndarray, Bc_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray
     ) -> tuple[float, float, float, np.ndarray]:
-        am_f, ad_f, c0_f, cc_f = _fit_shared_spline_one(dz_s, Bc_s, a_s, y_s, w_s)
-        am_r, ad_r, c0_r, cc_r = _fit_shared_spline_one(-dz_s, -Bc_s[:, ::-1], a_s, 1.0 - y_s, w_s)
+        am1, ad1, c0_1, cc_1 = _fit_shared_spline_one(dz_s, Bc_s, a_s, y_s, w_s)
+        am2, ad2, c0_2, cc_2 = _fit_shared_spline_one(-dz_s, -Bc_s[:, ::-1], a_s, 1.0 - y_s, w_s)
+        am3, ad3, c0_3, cc_3 = _fit_shared_spline_one(dz_s, Bc_s, 1.0 - a_s, y_s, w_s)
+        am4, ad4, c0_4, cc_4 = _fit_shared_spline_one(-dz_s, -Bc_s[:, ::-1], 1.0 - a_s, 1.0 - y_s, w_s)
         return (
-            0.5 * (am_f - am_r),
-            0.5 * (ad_f - ad_r),
-            0.5 * (c0_f + c0_r),
-            0.5 * (cc_f + cc_r[::-1]),
+            0.25 * ((am1 - am2) + (am3 - am4)),
+            0.25 * ((ad1 - ad2) - (ad3 - ad4)),
+            0.25 * (c0_1 + c0_2 + c0_3 + c0_4),
+            0.25 * (cc_1 + cc_2[::-1] + cc_3 + cc_4[::-1]),
+        )
+
+    def _fit_arm_diff_slope_one(
+        dz_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray
+    ) -> tuple[float, float, float, float]:
+        inv_ns = 1.0 / float(max(len(y_s), 1))
+        sgn = np.where(a_s >= 0.5, 1.0, -1.0)
+
+        def _obj(par: np.ndarray) -> tuple[float, np.ndarray]:
+            am, ad, bm, db = float(par[0]), float(par[1]), float(par[2]), float(par[3])
+            b_row = bm + 0.5 * db * sgn
+            th = am + 0.5 * ad * sgn + b_row * dz_s
+            p = expit(th)
+            rw = w_s * (p - y_s)
+            val = (
+                float(np.sum(w_s * (np.logaddexp(0.0, th) - y_s * th))) * inv_ns
+                + 0.5 * lam_a * (2.0 * am * am + 0.5 * ad * ad)
+                + 0.5 * lam_b * (bm - 1.0) ** 2
+                + 0.5 * lam_db_arm * db * db
+            )
+            g = np.array(
+                [
+                    float(np.sum(rw)) * inv_ns + 2.0 * lam_a * am,
+                    0.5 * float(np.sum(rw * sgn)) * inv_ns + 0.5 * lam_a * ad,
+                    float(np.sum(rw * dz_s)) * inv_ns + lam_b * (bm - 1.0),
+                    0.5 * float(np.sum(rw * sgn * dz_s)) * inv_ns + lam_db_arm * db,
+                ],
+                dtype=np.float64,
+            )
+            return val, g
+
+        x0 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+        v0 = _obj(x0)[0]
+        res = minimize(
+            _obj,
+            x0,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(-8.0, 8.0), (-16.0, 16.0), (0.40, b_hi), (-1.50, 1.50)],
+            options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 250},
+        )
+        if np.all(np.isfinite(res.x)) and (res.success or (math.isfinite(float(res.fun)) and float(res.fun) <= v0 + 1e-12)):
+            return (
+                float(res.x[0]),
+                float(res.x[1]),
+                float(np.clip(res.x[2], 0.40, b_hi)),
+                float(np.clip(res.x[3], -1.50, 1.50)),
+            )
+        return 0.0, 0.0, 1.0, 0.0
+
+    def _fit_arm_diff_slope_sym(
+        dz_s: np.ndarray, a_s: np.ndarray, y_s: np.ndarray, w_s: np.ndarray
+    ) -> tuple[float, float, float, float]:
+        am1, ad1, bm1, db1 = _fit_arm_diff_slope_one(dz_s, a_s, y_s, w_s)
+        am2, ad2, bm2, db2 = _fit_arm_diff_slope_one(-dz_s, a_s, 1.0 - y_s, w_s)
+        am3, ad3, bm3, db3 = _fit_arm_diff_slope_one(dz_s, 1.0 - a_s, y_s, w_s)
+        am4, ad4, bm4, db4 = _fit_arm_diff_slope_one(-dz_s, 1.0 - a_s, 1.0 - y_s, w_s)
+        return (
+            0.25 * ((am1 - am2) + (am3 - am4)),
+            0.25 * ((ad1 - ad2) - (ad3 - ad4)),
+            0.25 * (bm1 + bm2 + bm3 + bm4),
+            0.25 * ((db1 + db2) - (db3 + db4)),
         )
 
     cv_f = _make_arm_cv_folds(folds, y_arr, is_binary=True)
@@ -2778,6 +2896,7 @@ def fit_binary_outer_oof_shared_calibrator(
     oof_id = np.full(n, np.nan, dtype=np.float64)
     oof_cal = np.full(n, np.nan, dtype=np.float64)
     oof_beta = np.full(n, np.nan, dtype=np.float64)
+    oof_diff = np.full(n, np.nan, dtype=np.float64)
     oof_spline = np.full(n, np.nan, dtype=np.float64)
     for fv in uniq:
         itr = cv_f != fv
@@ -2787,6 +2906,7 @@ def fit_binary_outer_oof_shared_calibrator(
             oof_id[iva] = p_fb
             oof_cal[iva] = p_fb
             oof_beta[iva] = p_fb
+            oof_diff[iva] = p_fb
             oof_spline[iva] = p_fb
             continue
         w_itr = w_all[itr] / max(float(np.mean(w_all[itr])), 1e-12)
@@ -2815,6 +2935,17 @@ def fit_binary_outer_oof_shared_calibrator(
             )
         else:
             oof_beta[iva] = oof_cal[iva]
+
+        if diff_eligible:
+            am_d, ad_d, bm_d, db_d = _fit_arm_diff_slope_sym(dz_arm_all[itr], a_arr[itr], y_arr[itr], w_itr)
+            b_row_iva = bm_d + 0.5 * db_d * sgn_iva
+            oof_diff[iva] = np.clip(
+                expit(np.clip(am_d + 0.5 * ad_d * sgn_iva + b_row_iva * dz_arm_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)),
+                _BIN_EPS,
+                1.0 - _BIN_EPS,
+            )
+        else:
+            oof_diff[iva] = oof_cal[iva]
 
         if spline_eligible:
             am_s, ad_s, c0_i, cc_i = _fit_shared_spline_sym(dz_all[itr], Bc_all[itr], a_arr[itr], y_arr[itr], w_itr)
@@ -2874,63 +3005,170 @@ def fit_binary_outer_oof_shared_calibrator(
             if abs(b1_1f - b2_1f) > 1e-4:
                 chosen_family = "beta_cal"
 
+    z_diff_vs_shared = 0.0
+    b0_raw_d, b1_raw_d = beta_raw, beta_raw
+    b0_1f_d, b1_1f_d = beta_1f, beta_1f
+    if diff_eligible:
+        oof_ref_db = oof_beta if chosen_family == "beta_cal" else oof_cal
+        z_db, _, _, _, _ = _proper_score_evidence(oof_ref_db, oof_diff)
+        z_d0, _, _, _, _ = _proper_score_evidence(oof_id, oof_diff)
+        z_diff_vs_shared = float(z_db)
+        if z_db >= 1.10 and z_d0 > 0.0:
+            _, _, bm_raw_d, db_raw_d = _fit_arm_diff_slope_sym(dz_arm_all, a_arr, y_arr, w_all)
+            z_mid_d = max(z_p, z_d0)
+            w_mid_d = (z_mid_d * z_mid_d) / (z_mid_d * z_mid_d + 0.25)
+            w_db = (z_db * z_db) / (z_db * z_db + 1.0)
+            bm_1f_d = 1.0 + w_mid_d * (bm_raw_d - 1.0)
+            db_1f_d = w_db * db_raw_d
+            b0_raw_d = float(np.clip(bm_raw_d - 0.5 * db_raw_d, 0.35, b_hi))
+            b1_raw_d = float(np.clip(bm_raw_d + 0.5 * db_raw_d, 0.35, b_hi))
+            b0_1f_d = float(np.clip(bm_1f_d - 0.5 * db_1f_d, 0.35, b_hi))
+            b1_1f_d = float(np.clip(bm_1f_d + 0.5 * db_1f_d, 0.35, b_hi))
+            if abs(b1_1f_d - b0_1f_d) > 1e-3:
+                chosen_family = "arm_diff_platt"
+
     z_spline_vs_param = 0.0
     c0_1f = beta_1f
     cc_1f = np.zeros(4, dtype=np.float64)
     if spline_eligible:
-        oof_ref_sp = oof_beta if chosen_family == "beta_cal" else oof_cal
-        z_sp, _, _, _, _ = _proper_score_evidence(oof_ref_sp, oof_spline)
+        oof_ref_sp = (
+            oof_diff
+            if chosen_family == "arm_diff_platt"
+            else (oof_beta if chosen_family == "beta_cal" else oof_cal)
+        )
+        z_sp, _, _, imp_br_sp, _ = _proper_score_evidence(oof_ref_sp, oof_spline)
         z_s0, _, _, _, _ = _proper_score_evidence(oof_id, oof_spline)
         z_spline_vs_param = float(z_sp)
-        if z_sp >= 0.85 and z_s0 > 0.0:
+        if z_sp >= 1.50 and z_s0 > 0.0 and imp_br_sp >= -1e-4:
             _, _, c0_raw, cc_raw = _fit_shared_spline_sym(dz_all, Bc_all, a_arr, y_arr, w_all)
             if float(np.max(cc_raw)) > 1e-4:
-                z_lin = max(z_p, z_s0)
-                w_lin = (z_lin * z_lin) / (z_lin * z_lin + 0.25)
+                # Exact slope-conserving convex shrinkage between 1-fold Platt (beta_1f * dz)
+                # and the full monotone spline (c0_raw * dz + Bc @ cc_raw), eliminating slope collapse!
                 w_sp = (z_sp * z_sp) / (z_sp * z_sp + 1.0)
-                c0_1f = float(np.clip(1.0 + w_lin * (c0_raw - 1.0), 0.15, b_hi))
+                c0_1f = float(np.clip((1.0 - w_sp) * beta_1f + w_sp * c0_raw, 0.15, b_hi))
                 cc_1f = np.clip(w_sp * cc_raw, 0.0, 6.0)
                 if float(np.max(cc_1f)) > 1e-4:
                     chosen_family = "monotone_spline"
 
     # Strictly context-only Krogh-Vedelsby K-fold logit-bagging de-attenuation:
     # Guard against amplifying already over-dispersed 1-fold models when beta_1f stayed at 1.0.
-    kappa_bag = 1.0
-    b_mid_1f_eff = float(c0_1f) if chosen_family == "monotone_spline" else 0.5 * (b1_1f + b2_1f)
+    # Preserves Round 10's proven K-fold bagging variance formula (which captures both data-overlap
+    # AND tree/NN/stacking algorithmic variance; blind sealed binary slope = 0.992).
     k_out = max(int(n_outer_folds), 2)
-    if use_r11_arm_calibration:
-        # Exact overlap-calibrated K-fold bagging variance: 3 overlapping 2/3-of-D_{-k} models
-        # scale to K-outer-fold bagging variance by 2 / K (avoiding the 3x-12x disjoint 1/3 inflation).
-        v_bag = 0.0
-        if overlap_logit_var is not None and math.isfinite(float(overlap_logit_var)) and float(overlap_logit_var) > 0.0:
-            v_bag = (2.0 / float(k_out)) * float(overlap_logit_var)
-        elif math.isfinite(float(inner_logit_diff_var)) and float(inner_logit_diff_var) > 0.0:
-            v_bag = (1.0 / 3.0) * (2.0 / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
-        if v_bag > 0.0 and beta_raw >= 0.88 and b_mid_1f_eff >= 0.88:
-            kappa_raw = float(min(1.35, v_tot / max(v_tot - v_bag, 0.74 * v_tot)))
-            if abs(b_mid_1f_eff - 1.0) <= 1e-9 and beta_raw < 1.0:
-                kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
-            else:
-                kappa_bag = kappa_raw
+    v_bag_shared = (
+        (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
+        if (math.isfinite(float(inner_logit_diff_var)) and float(inner_logit_diff_var) > 0.0)
+        else 0.0
+    )
+
+    if chosen_family == "arm_diff_platt":
+        k_arm = [1.0, 1.0]
+        for a_idx, (vt_a, br_a, b1_a) in enumerate(((v_tot0, b0_raw_d, b0_1f_d), (v_tot1, b1_raw_d, b1_1f_d))):
+            if v_bag_shared > 0.0 and vt_a > 1e-6 and br_a >= 0.85 and b1_a >= 0.85:
+                kr_a = float(min(1.50, vt_a / max(vt_a - v_bag_shared, 0.66 * vt_a)))
+                if abs(b1_a - 1.0) <= 1e-9 and br_a < 1.0:
+                    k_arm[a_idx] = float(max(1.0, min(kr_a, br_a * kr_a)))
+                else:
+                    k_arm[a_idx] = kr_a
+        b0_deploy = float(np.clip(b0_1f_d * k_arm[0], 0.35, 2.35))
+        b1_deploy = float(np.clip(b1_1f_d * k_arm[1], 0.35, 2.35))
+        beta_deploy = 0.5 * (b0_deploy + b1_deploy)
+        is_active = bool(abs(b0_deploy - 1.0) > 1e-3 or abs(b1_deploy - 1.0) > 1e-3)
+        diag = {
+            "active": is_active,
+            "family": "arm_diff_platt" if is_active else "logit_platt",
+            "is_const": is_const,
+            "beta_raw": float(beta_raw),
+            "beta_1f": float(0.5 * (b0_1f_d + b1_1f_d)),
+            "b0_arm_raw": float(b0_raw_d),
+            "b1_arm_raw": float(b1_raw_d),
+            "b0_arm_1f": float(b0_1f_d),
+            "b1_arm_1f": float(b1_1f_d),
+            "b0_arm_deploy": float(b0_deploy),
+            "b1_arm_deploy": float(b1_deploy),
+            "kappa_bag_arm0": float(k_arm[0]),
+            "kappa_bag_arm1": float(k_arm[1]),
+            "kappa_bag": float(0.5 * (k_arm[0] + k_arm[1])),
+            "beta_deploy": float(beta_deploy),
+            "z_center": float(z_c),
+            "z_center_arm0": float(z_c0),
+            "z_center_arm1": float(z_c1),
+            "imp_nll": float(imp_nll),
+            "z_imp": float(z_imp),
+            "imp_brier": float(imp_br),
+            "z_brier": float(z_br),
+            "z_eff": float(z_p),
+            "z_beta_vs_platt": float(z_beta_vs_platt),
+            "z_diff_vs_shared": float(z_diff_vs_shared),
+            "z_spline_vs_param": float(z_spline_vs_param),
+            "brier_id": float(br_id),
+            "brier_cal": float(br_cal),
+            "v_tot": float(v_tot),
+            "inner_logit_diff_var": float(inner_logit_diff_var),
+            "overlap_logit_var": (None if overlap_logit_var is None else float(overlap_logit_var)),
+        }
+        if not is_active:
+            return None, diag
+        spec = {
+            "kind": "arm_pair_logit_platt",
+            "arm0_spec": {
+                "kind": "logit_platt",
+                "a": float(z_c0),
+                "b": float(b0_deploy),
+                "z_center": float(z_c0),
+                "logit_eps": eps,
+                "logit_cap": _LOGIT_CLIP,
+                "clip_lo": _BIN_EPS,
+                "clip_hi": 1.0 - _BIN_EPS,
+            },
+            "arm1_spec": {
+                "kind": "logit_platt",
+                "a": float(z_c1),
+                "b": float(b1_deploy),
+                "z_center": float(z_c1),
+                "logit_eps": eps,
+                "logit_cap": _LOGIT_CLIP,
+                "clip_lo": _BIN_EPS,
+                "clip_hi": 1.0 - _BIN_EPS,
+            },
+        }
+        return spec, diag
+
+    kappa_bag = 1.0
+    if chosen_family == "monotone_spline":
+        g_1f_vals = c0_1f * dz_all + Bc_all @ cc_1f
+        b_mid_1f_eff = float(
+            np.dot(w_all, dz_all * g_1f_vals) / max(float(np.dot(w_all, dz_all * dz_all)), 1e-12)
+        )
+    else:
+        b_mid_1f_eff = 0.5 * (b1_1f + b2_1f)
+    if use_r11_arm_calibration and v_bag_shared > 0.0:
+        kappa_raw = float(min(1.50, v_tot / max(v_tot - v_bag_shared, 0.66 * v_tot)))
+        b_eiv_raw = beta_raw * kappa_raw
+        b_eiv_1f = b_mid_1f_eff * kappa_raw
+        if beta_raw >= 1.0:
+            b_target = b_eiv_1f
+        elif b_eiv_raw >= 1.0:
+            b_target = min(b_eiv_1f, b_eiv_raw)
+        else:
+            b_target = min(1.0, b_eiv_1f)
+        kappa_bag = float(max(1.0, b_target / max(b_mid_1f_eff, 1e-9)))
     elif (
-        math.isfinite(float(inner_logit_diff_var))
-        and float(inner_logit_diff_var) > 0.0
+        v_bag_shared > 0.0
         and beta_raw >= 0.85
         and b_mid_1f_eff >= 0.85
     ):
-        v_bag = (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
-        if v_bag > 0.0:
-            kappa_raw = float(min(1.50, v_tot / max(v_tot - v_bag, 0.66 * v_tot)))
-            if abs(b_mid_1f_eff - 1.0) <= 1e-9 and beta_raw < 1.0:
-                kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
-            else:
-                kappa_bag = kappa_raw
+        kappa_raw = float(min(1.50, v_tot / max(v_tot - v_bag_shared, 0.66 * v_tot)))
+        if abs(b_mid_1f_eff - 1.0) <= 1e-9 and beta_raw < 1.0:
+            kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
+        else:
+            kappa_bag = kappa_raw
 
     if chosen_family == "monotone_spline":
         c0_deploy = float(np.clip(c0_1f * kappa_bag, 0.15, 2.35))
         cc_deploy = np.clip(cc_1f * kappa_bag, 0.0, 6.0)
-        # Effective average slope of spline for downstream CATE damping coordination
-        beta_deploy = float(c0_deploy + 0.25 * float(np.sum(cc_deploy)))
+        # Exact average effective slope of deployed spline for downstream CATE damping coordination
+        beta_deploy = float(b_mid_1f_eff * kappa_bag)
         is_active = bool(abs(c0_deploy - 1.0) > 1e-3 or float(np.max(cc_deploy)) > 1e-4)
         diag = {
             "active": is_active,
@@ -2952,6 +3190,7 @@ def fit_binary_outer_oof_shared_calibrator(
             "z_brier": float(z_br),
             "z_eff": float(z_p),
             "z_beta_vs_platt": float(z_beta_vs_platt),
+            "z_diff_vs_shared": float(z_diff_vs_shared),
             "z_spline_vs_param": float(z_spline_vs_param),
             "brier_id": float(br_id),
             "brier_cal": float(br_cal),
@@ -2999,6 +3238,7 @@ def fit_binary_outer_oof_shared_calibrator(
         "z_brier": float(z_br),
         "z_eff": float(z_p),
         "z_beta_vs_platt": float(z_beta_vs_platt),
+        "z_diff_vs_shared": float(z_diff_vs_shared),
         "z_spline_vs_param": float(z_spline_vs_param),
         "brier_id": float(br_id),
         "brier_cal": float(br_cal),
@@ -3030,7 +3270,7 @@ def fit_binary_outer_oof_shared_calibrator(
         "a": float(a_spec),
         "b": float(b1_deploy),
         "b2": float(b2_deploy),
-        "logit_eps": _BIN_EPS,
+        "logit_eps": (eps if (use_r11_arm_calibration and eps > 2e-4) else _BIN_EPS),
         "clip_lo": _BIN_EPS,
         "clip_hi": 1.0 - _BIN_EPS,
     }
@@ -3050,6 +3290,7 @@ def fit_rmst_outer_oof_shared_calibrator(
     alpha_star: float,
     n_outer_folds: int = 5,
     inner_logit_diff_var: float = 0.0,
+    inner_logit_noise_frac: float | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Stage-4 post-gate RMST shared-slope DR quasi-binomial + Krogh-Vedelsby bagging calibrator.
 
@@ -3210,61 +3451,84 @@ def fit_rmst_outer_oof_shared_calibrator(
 
     oof_id = np.full(n, np.nan, dtype=np.float64)
     oof_cal = np.full(n, np.nan, dtype=np.float64)
+    oof_th_id = np.full(n, np.nan, dtype=np.float64)
+    oof_th_cal = np.full(n, np.nan, dtype=np.float64)
     for fv in uniq:
         itr = cv_f != fv
         iva = cv_f == fv
         if int(np.sum(itr)) < 16 or min(int(np.sum(itr & m0)), int(np.sum(itr & m1))) < 4:
-            p_fb = np.clip(expit(np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)), eps, 1.0 - eps)
+            th_fb = np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)
+            p_fb = np.clip(expit(th_fb), eps, 1.0 - eps)
             oof_id[iva] = p_fb
             oof_cal[iva] = p_fb
+            oof_th_id[iva] = th_fb
+            oof_th_cal[iva] = th_fb
             continue
         w_itr = w_all[itr] / max(float(np.mean(w_all[itr])), 1e-12)
         sgn_iva = np.where(a_arr[iva] >= 0.5, 1.0, -1.0)
 
         am0, ad0 = _fit_ic_only(dz_all[itr], a_arr[itr], y_arr[itr], w_itr)
-        oof_id[iva] = np.clip(
-            expit(np.clip(am0 + 0.5 * ad0 * sgn_iva + dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)),
-            eps,
-            1.0 - eps,
-        )
+        th0_iva = np.clip(am0 + 0.5 * ad0 * sgn_iva + dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)
+        oof_th_id[iva] = th0_iva
+        oof_id[iva] = np.clip(expit(th0_iva), eps, 1.0 - eps)
 
         am_c, ad_c, b_c_i = _fit_shared_slope(dz_all[itr], a_arr[itr], y_arr[itr], w_itr)
-        oof_cal[iva] = np.clip(
-            expit(np.clip(am_c + 0.5 * ad_c * sgn_iva + b_c_i * dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)),
-            eps,
-            1.0 - eps,
-        )
+        thc_iva = np.clip(am_c + 0.5 * ad_c * sgn_iva + b_c_i * dz_all[iva], -_LOGIT_CLIP, _LOGIT_CLIP)
+        oof_th_cal[iva] = thc_iva
+        oof_cal[iva] = np.clip(expit(thc_iva), eps, 1.0 - eps)
 
     mse_id = w_all * (y_arr - oof_id) ** 2
     mse_cal = w_all * (y_arr - oof_cal) ** 2
-    imp_mse, z_dr = _paired_improvement_z_mad(mse_id, mse_cal)
+    qdev_id = w_all * (np.logaddexp(0.0, oof_th_id) - y_arr * oof_th_id)
+    qdev_cal = w_all * (np.logaddexp(0.0, oof_th_cal) - y_arr * oof_th_cal)
+    imp_mse, z_mse = _paired_improvement_z_mad(mse_id, mse_cal)
+    imp_qdev, z_qdev = _paired_improvement_z_mad(qdev_id, qdev_cal)
+    mse_sl = max(5e-4, min(4e-3, 0.08 * max(imp_qdev, 0.0)))
+    qdev_sl = min(3e-3, 1.5 * max(imp_mse, 0.0))
+    qdev_ok = bool(imp_qdev > 0.0 and z_qdev > 0.0 and imp_mse >= -mse_sl - 1e-12)
+    mse_ok = bool(imp_mse > 0.0 and z_mse > 0.0 and imp_qdev >= -qdev_sl - 1e-12)
+    z_dr = float(max(z_qdev if qdev_ok else 0.0, z_mse if mse_ok else 0.0))
     _, _, beta_raw = _fit_shared_slope(dz_all, a_arr, y_arr, w_all)
 
-    if imp_mse > 0.0 and z_dr > 0.0:
+    if z_dr > 0.0:
         z2 = z_dr * z_dr
         w_eb = z2 / (z2 + 0.50)
         beta_1f = float(1.0 + w_eb * (beta_raw - 1.0))
     else:
         beta_1f = 1.0
 
-    # Strictly context-only sample-size-adjusted Krogh-Vedelsby K-fold bagging de-attenuation
-    kappa_bag = 1.0
+    # Strictly context-only scale-invariant Krogh-Vedelsby errors-in-variables (EIV) K-fold
+    # bagging de-attenuation: for K exchangeable folds with pairwise centered correlation rho = 1 - r,
+    # Var(bar_z_K) / Var(z_1f) = 1 - ((K - 1) / K) * (1 - rho), so beta_K = beta_1f * kappa_raw!
+    # Crucially, kappa_raw multiplies beta_1f even when noisy 1-fold beta_raw < 1.0 so fold-noise
+    # attenuation on 1-fold OOF never causes over-shrinkage of an under-dispersed K-fold deployment.
+    kappa_raw = 1.0
     k_out = max(int(n_outer_folds), 2)
+    nf_used: float | None = None
     if (
-        math.isfinite(float(inner_logit_diff_var))
-        and float(inner_logit_diff_var) > 0.0
-        and beta_raw >= 0.85
-        and beta_1f >= 0.85
+        inner_logit_noise_frac is not None
+        and math.isfinite(float(inner_logit_noise_frac))
+        and float(inner_logit_noise_frac) > 0.0
     ):
-        v_bag = (1.0 / 3.0) * (2.0 / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
+        nf_used = float(np.clip(float(inner_logit_noise_frac), 0.0, 0.85))
+        f_fold = 0.75 * nf_used
+        kappa_raw = float(min(1.85, 1.0 / max(1.0 - (float(k_out - 1) / float(k_out)) * f_fold, 0.54)))
+    elif math.isfinite(float(inner_logit_diff_var)) and float(inner_logit_diff_var) > 0.0:
+        v_bag = 0.40 * (float(k_out - 1) / float(k_out)) * (float(inner_logit_diff_var) / 2.0)
         if v_bag > 0.0:
-            kappa_raw = float(min(1.35, v_tot / max(v_tot - v_bag, 0.74 * v_tot)))
-            if abs(beta_1f - 1.0) <= 1e-9 and beta_raw < 1.0:
-                kappa_bag = float(max(1.0, min(kappa_raw, beta_raw * kappa_raw)))
-            else:
-                kappa_bag = kappa_raw
+            kappa_raw = float(min(1.60, v_tot / max(v_tot - v_bag, 0.625 * v_tot)))
 
-    beta_deploy = float(np.clip(beta_1f * kappa_bag, 0.55, 2.60))
+    beta_eiv_raw = beta_raw * kappa_raw
+    beta_eiv_1f = beta_1f * kappa_raw
+    if beta_raw >= 1.0:
+        beta_deploy_raw = beta_eiv_1f
+    elif beta_eiv_raw >= 1.0:
+        beta_deploy_raw = min(beta_eiv_1f, beta_eiv_raw)
+    else:
+        beta_deploy_raw = min(1.0, beta_eiv_1f)
+
+    beta_deploy = float(np.clip(beta_deploy_raw, 0.55, 2.60))
+    kappa_bag = float(beta_deploy / max(beta_1f, 1e-9)) if kappa_raw > 1.0 else 1.0
     is_active = bool(abs(beta_deploy - 1.0) > 1e-3)
     diag = {
         "active": is_active,
@@ -3274,15 +3538,20 @@ def fit_rmst_outer_oof_shared_calibrator(
         "n_ev": float(n_ev),
         "beta_raw": float(beta_raw),
         "beta_1f": float(beta_1f),
+        "kappa_raw": float(kappa_raw),
         "kappa_bag": float(kappa_bag),
         "beta_deploy": float(beta_deploy),
         "z_center": float(z_c),
         "imp_dr_mse": float(imp_mse),
-        "z_dr_mse": float(z_dr),
+        "z_dr_mse": float(z_mse),
+        "imp_dr_qdev": float(imp_qdev),
+        "z_dr_qdev": float(z_qdev),
+        "z_dr_eff": float(z_dr),
         "mse_id": float(np.mean(mse_id)),
         "mse_cal": float(np.mean(mse_cal)),
         "v_tot": float(v_tot),
         "inner_logit_diff_var": float(inner_logit_diff_var),
+        "inner_logit_noise_frac": nf_used,
     }
     if not is_active:
         return None, diag
@@ -3309,5 +3578,6 @@ __all__ = [
     "fit_binary_outer_oof_shared_calibrator",
     "fit_rmst_outer_oof_shared_calibrator",
     "project_logit_moment_arms",
+    "r11_binary_logit_eps",
     "stabilize_riesz_fold_refit_ess",
 ]

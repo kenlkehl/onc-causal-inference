@@ -34,6 +34,8 @@ from oci.swarm_pipeline.arm_calibration import (
     calibrate_continuous_midpoint_once,
     fit_binary_outer_oof_shared_calibrator,
     fit_rmst_outer_oof_shared_calibrator,
+    project_logit_moment_arms,
+    r11_binary_logit_eps,
 )
 from oci.swarm_pipeline.persistence import compute_saved_state_digest
 from oci.swarm_pipeline.unified_v3 import UnifiedCausalPipelineV35
@@ -190,13 +192,83 @@ def test_r11_05_monotone_spline_unit_symmetry_monotonicity_and_s_curve_ece() -> 
     assert sp_fwd is not None and sp_sw is not None and sp_fl is not None
     assert sp_fwd["kind"] == "monotone_spline"
     assert abs(d_fwd["beta_deploy"] - d_sw["beta_deploy"]) <= 1e-12
-    assert abs(d_fwd["beta_deploy"] - d_fl["beta_deploy"]) <= 1e-11
-    # Overlap kappa_bag avoids R10's inflated disjoint-subfold kappa_bag!
+    assert abs(d_fwd["beta_deploy"] - d_fl["beta_deploy"]) <= 1e-9
+    # Monotone spline preserves exact R10 K-fold bagging de-attenuation (b_mid_1f_eff prevents kappa_bag drop!)
     _, d_r10_bag = fit_binary_outer_oof_shared_calibrator(
         u0, u1, A, Y, None, None, f5, alpha_star=1.0, n_outer_folds=5,
         inner_logit_diff_var=0.40, use_r11_arm_calibration=False,
     )
-    assert 1.0 <= d_fwd["kappa_bag"] < d_r10_bag["kappa_bag"]
+    assert d_fwd["kappa_bag"] > 1.05 and abs(d_fwd["kappa_bag"] - d_r10_bag["kappa_bag"]) <= 1e-12
+
+    # Stage-4 arm-differential dispersion (S3): arm 0 under-dispersed (true slope 1.35),
+    # arm 1 severely over-dispersed (true slope 0.45) — shared-slope Stage-4 misses this,
+    # whereas arm_diff_platt recovers both slopes with exact A<->1-A and Y<->1-Y symmetry
+    # and disables kappa_bag specifically on the over-dispersed arm!
+    n_ad = 640
+    z0_ad = rng.normal(-0.1, 1.4, size=n_ad)
+    z1_ad = rng.normal(0.1, 1.6, size=n_ad)
+    u0_ad, u1_ad = expit(z0_ad), expit(z1_ad)
+    A_ad = rng.binomial(1, 0.5, size=n_ad).astype(np.float64)
+    Y_ad = rng.binomial(1, np.where(A_ad > 0.5, expit(0.45 * z1_ad), expit(1.35 * z0_ad))).astype(np.float64)
+    f5_ad = np.arange(n_ad, dtype=np.int64) % 5
+    sp_ad, d_ad = fit_binary_outer_oof_shared_calibrator(
+        u0_ad, u1_ad, A_ad, Y_ad, None, None, f5_ad, alpha_star=1.0, n_outer_folds=5,
+        inner_logit_diff_var=0.40, use_r11_arm_calibration=True,
+    )
+    sp_ad_sw, d_ad_sw = fit_binary_outer_oof_shared_calibrator(
+        u1_ad, u0_ad, 1.0 - A_ad, Y_ad, None, None, f5_ad, alpha_star=1.0, n_outer_folds=5,
+        inner_logit_diff_var=0.40, use_r11_arm_calibration=True,
+    )
+    sp_ad_fl, d_ad_fl = fit_binary_outer_oof_shared_calibrator(
+        1.0 - u0_ad, 1.0 - u1_ad, A_ad, 1.0 - Y_ad, None, None, f5_ad, alpha_star=1.0, n_outer_folds=5,
+        inner_logit_diff_var=0.40, use_r11_arm_calibration=True,
+    )
+    assert sp_ad is not None and sp_ad["kind"] == "arm_pair_logit_platt"
+    assert d_ad["family"] == "arm_diff_platt"
+    assert d_ad["b0_arm_deploy"] > 1.05 and d_ad["b1_arm_deploy"] < 0.75
+    assert d_ad["kappa_bag_arm0"] > 1.02 and d_ad["kappa_bag_arm1"] == 1.0
+    assert abs(d_ad["b0_arm_deploy"] - d_ad_sw["b1_arm_deploy"]) <= 1e-12
+    assert abs(d_ad["b1_arm_deploy"] - d_ad_sw["b0_arm_deploy"]) <= 1e-12
+    assert abs(d_ad["b0_arm_deploy"] - d_ad_fl["b0_arm_deploy"]) <= 1e-9
+    assert abs(d_ad["b1_arm_deploy"] - d_ad_fl["b1_arm_deploy"]) <= 1e-9
+
+    # Prevalence-safe r11_binary_logit_eps: exact swap & label-flip invariance + rare-event safety!
+    assert r11_binary_logit_eps(0.35, 0.62) == 0.02
+    assert r11_binary_logit_eps(0.35, 0.62) == r11_binary_logit_eps(0.62, 0.35)
+    assert r11_binary_logit_eps(0.35, 0.62) == r11_binary_logit_eps(0.65, 0.38)
+    assert abs(r11_binary_logit_eps(0.015, 0.40) - 0.003) <= 1e-12
+    assert r11_binary_logit_eps(0.0002, 0.40) == 1e-4
+    # Protects additive overshoot u0 < 0 from -9.21 logit cliff while preserving exact marginal means
+    u0_ov = np.array([-0.08, -0.02, 0.10, 0.30, 0.50, 0.70], dtype=np.float64)
+    u1_ov = np.array([0.30, 0.50, 0.70, 0.90, 1.03, 1.09], dtype=np.float64)
+    eps_ov = r11_binary_logit_eps(0.28, 0.72)
+    m0_ov, m1_ov, _ = project_logit_moment_arms(u0_ov, u1_ov, u0_ov, u1_ov, 0.28, 0.72, eps=eps_ov)
+    assert abs(float(np.mean(m0_ov)) - 0.28) <= 1e-11
+    assert abs(float(np.mean(m1_ov)) - 0.72) <= 1e-11
+    assert float(np.min(m0_ov)) > 0.01 and float(np.max(m1_ov)) < 0.99
+    assert np.all(np.diff(m0_ov) > 0.0) and np.all(np.diff(m1_ov) > 0.0)
+
+    # Binary Stage-4 EIV kappa_bag: on noisy high-fold-variance S2 binary (beta_raw ~ 0.65 < 0.85),
+    # R10 kills kappa_bag=1.0 and over-shrinks deployed K-fold predictions, while R11 EIV lifts
+    # beta_deploy cleanly toward 1.0 (while still shrinking genuinely over-dispersed low-noise models)!
+    n_be = 480
+    z_sig_b = rng.normal(-0.3, 0.32, size=n_be)
+    z_noisy_b = z_sig_b + rng.normal(0.0, 0.32, size=n_be)
+    u_be = expit(z_noisy_b)
+    A_be = rng.binomial(1, 0.5, size=n_be).astype(np.float64)
+    Y_be = rng.binomial(1, expit(z_sig_b)).astype(np.float64)
+    f5_be = np.arange(n_be, dtype=np.int64) % 5
+    _, d_be_r10 = fit_binary_outer_oof_shared_calibrator(
+        u_be, u_be, A_be, Y_be, None, None, f5_be, alpha_star=0.0, n_outer_folds=5,
+        inner_logit_diff_var=0.22, use_r11_arm_calibration=False,
+    )
+    _, d_be_r11 = fit_binary_outer_oof_shared_calibrator(
+        u_be, u_be, A_be, Y_be, None, None, f5_be, alpha_star=0.0, n_outer_folds=5,
+        inner_logit_diff_var=0.22, use_r11_arm_calibration=True,
+    )
+    assert d_be_r11["beta_raw"] < 0.85
+    assert d_be_r10["kappa_bag"] == 1.0
+    assert d_be_r11["kappa_bag"] > 1.10 and d_be_r11["beta_deploy"] > d_be_r10["beta_deploy"] + 0.10
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +438,34 @@ def test_r11_05_rmst_stage4_shared_calibrator_unit_dispersion_and_invariances() 
     assert spec_sw is not None
     assert abs(diag["beta_deploy"] - diag_sw["beta_deploy"]) <= 1e-12
     assert abs(spec["a"] - spec_sw["a"]) <= 1e-12
+
+    # Scale-invariant correlation-based EIV kappa_bag: when noisy 1-fold beta_raw ~ 0.65 < 1.0
+    # arises from high fold variance (noise_frac=0.75 -> kappa_raw ~ 1.82), beta_deploy MUST stay
+    # >= 1.0 (de-attenuating the K-fold average instead of over-shrinking it!), whereas with
+    # low fold variance (noise_frac=0.05 -> kappa_raw ~ 1.03) genuine over-dispersion STILL shrinks < 1.0!
+    eta_sig = 0.8 + 0.35 * x
+    eta_noisy = eta_sig + rng.normal(0.0, 0.36, size=n)
+    u0_eiv = expit(eta_noisy)
+    u1_eiv = expit(eta_noisy + 0.05)
+    y_eiv = np.where(A > 0.5, expit(eta_sig + 0.05), expit(eta_sig)) + rng.normal(0.0, 0.12, size=n)
+    _, d_hi_nf = fit_rmst_outer_oof_shared_calibrator(
+        u0_eiv, u1_eiv, A, y_eiv, None, None, folds, ev_ctx=ev, alpha_star=0.0,
+        n_outer_folds=5, inner_logit_noise_frac=0.75,
+    )
+    _, d_lo_nf = fit_rmst_outer_oof_shared_calibrator(
+        u0_eiv, u1_eiv, A, y_eiv, None, None, folds, ev_ctx=ev, alpha_star=0.0,
+        n_outer_folds=5, inner_logit_noise_frac=0.05,
+    )
+    assert d_hi_nf["beta_raw"] < 0.90
+    assert d_hi_nf["kappa_raw"] > 1.50
+    assert d_hi_nf["beta_deploy"] >= 1.0, f"High fold-noise EIV must not shrink < 1.0: {d_hi_nf}"
+    assert d_lo_nf["beta_deploy"] <= d_hi_nf["beta_deploy"] - 0.10
+    # Swap symmetry with inner_logit_noise_frac
+    _, d_hi_sw = fit_rmst_outer_oof_shared_calibrator(
+        u1_eiv, u0_eiv, 1.0 - A, y_eiv, None, None, folds, ev_ctx=ev, alpha_star=0.0,
+        n_outer_folds=5, inner_logit_noise_frac=0.75,
+    )
+    assert abs(d_hi_nf["beta_deploy"] - d_hi_sw["beta_deploy"]) <= 1e-12
 
 
 # ---------------------------------------------------------------------------

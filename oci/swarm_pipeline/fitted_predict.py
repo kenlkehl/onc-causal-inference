@@ -2663,10 +2663,16 @@ class CalibratorSpec:
                 1.0 - self.logit_eps,
             )
         elif k == "logit_platt":
-            zc = logit(np.clip(arr, self.logit_eps, 1.0 - self.logit_eps))
+            if self.logit_eps > 2e-4:
+                zc = logit(np.clip(_smooth_interior_prob(arr, eps=self.logit_eps), self.logit_eps, 1.0 - self.logit_eps))
+            else:
+                zc = logit(np.clip(arr, self.logit_eps, 1.0 - self.logit_eps))
             out = expit(np.clip(self.a + self.b * (zc - self.z_center), -self.logit_cap, self.logit_cap))
         elif k == "beta_cal":
-            out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2)
+            if self.logit_eps > 2e-4:
+                out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2, eps=self.logit_eps)
+            else:
+                out = _apply_beta_cal_binary(arr, self.a, self.b, self.b2)
         elif k == "monotone_spline":
             assert self.x_thresholds is not None and self.y_thresholds is not None
             out = _apply_monotone_spline_binary(
@@ -2741,6 +2747,8 @@ class ProjectionParams:
     logit_eps: float = 1e-4
     # Optional fold-local binary recal before projection (V3 legacy skip_binary_recal=False)
     pre_bin_recal: CalibratorSpec | None = None
+    # Optional Round 11 arm-1 Stage-4 binary recal when arm-differential dispersion fires on S3
+    pre_bin_recal_arm1: CalibratorSpec | None = None
     # Optional residual-midpoint shift center (fold-local Stage-6)
     residual_mid_center: float | None = None
 
@@ -4233,14 +4241,8 @@ def predict_from_fitted_state(
             final_shift = 0.0
         else:
             use_lo_pool = bool(
-                (
-                    state.outcome_type == "binary"
-                    and bool(state.estimator_config.get("use_r10_bin_logodds_cal", False))
-                )
-                or (
-                    state.outcome_type == "rmst"
-                    and bool(state.estimator_config.get("use_r11_arm_calibration", False))
-                )
+                state.outcome_type == "binary"
+                and bool(state.estimator_config.get("use_r10_bin_logodds_cal", False))
             )
             if use_lo_pool:
                 u0_sel = expit(np.mean(logit(np.clip(u0_sel_kf, 1e-4, 1.0 - 1e-4)), axis=0))
@@ -4265,7 +4267,12 @@ def predict_from_fitted_state(
                     u1_sel = b_sel_cal
                 else:
                     u0_sel = state.stage4_projection.pre_bin_recal.apply(u0_sel)
-                    u1_sel = state.stage4_projection.pre_bin_recal.apply(u1_sel)
+                    cal1_s4 = (
+                        state.stage4_projection.pre_bin_recal_arm1
+                        if state.stage4_projection.pre_bin_recal_arm1 is not None
+                        else state.stage4_projection.pre_bin_recal
+                    )
+                    u1_sel = cal1_s4.apply(u1_sel)
             mu0_p, mu1_p, tau_p = state.stage4_projection.apply(u0_sel, u1_sel)
             fold_disp = float(
                 max(

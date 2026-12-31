@@ -528,7 +528,135 @@ def test_trusted_loading_release_manifest_and_transactional_dir_save(
 
 
 # ---------------------------------------------------------------------------
-# 4. Persistence Module Static Hygiene (Zero Pickle / Zero np.empty)
+# 4. Round 11 pre_bin_recal_arm1 Round-Trip & Strict Validation / Tamper Guards
+# ---------------------------------------------------------------------------
+
+
+def test_r11_pre_bin_recal_arm1_roundtrip_and_strict_tamper_guards(tmp_path: Path) -> None:
+    """Verify optional stage4_projection.pre_bin_recal_arm1 round-trips bit-exact and fails closed elsewhere."""
+    from oci.swarm_pipeline.fitted_predict import CalibratorSpec
+
+    st_bin, st_cont = _make_open_hte_studies(seed=509, n=180, nq=10, d=6)
+
+    # 1. Round 10 archive omits pre_bin_recal_arm1 and rejects injected pre_bin_recal_arm1!
+    est_r10 = UnifiedCausalPipelineV35.round10_unified(
+        n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_bin, seed=7)
+    zp_r10 = tmp_path / "r10_bin.zip"
+    est_r10.save(zp_r10)
+    m_r10, npz_r10, lgb_r10 = _read_zip_parts(zp_r10)
+    assert "pre_bin_recal_arm1" not in m_r10["state"]["stage4_projection"]
+    cal_dummy = {
+        "kind": "logit_platt",
+        "a": 0.0,
+        "b": 0.85,
+        "b2": 1.0,
+        "z_center": 0.0,
+        "loc": 0.0,
+        "scale": 1.0,
+        "clip_lo": 1e-6,
+        "clip_hi": 1.0 - 1e-6,
+        "logit_eps": 1e-4,
+        "logit_cap": 25.0,
+        "x_thresholds": None,
+        "y_thresholds": None,
+        "logodds_terms": [],
+    }
+    m_r10_inj = json.loads(json.dumps(m_r10))
+    if m_r10_inj["state"]["stage4_projection"]["pre_bin_recal"] is None:
+        m_r10_inj["state"]["stage4_projection"]["pre_bin_recal"] = dict(cal_dummy)
+    m_r10_inj["state"]["stage4_projection"]["pre_bin_recal_arm1"] = dict(cal_dummy)
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_r10_inj, npz_r10, lgb_r10, name="r10_inj_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "Unexpected key",
+    )
+
+    # 2. Round 11 S3 binary archive supports pre_bin_recal_arm1 bit-exact across .zip & dir!
+    est_r11 = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_bin, seed=7)
+    fs = est_r11._fitted_state
+    assert fs is not None and fs.stage4_projection is not None
+    assert fs.selected_alpha > 0.0
+    if fs.stage4_projection.pre_bin_recal is None:
+        fs.stage4_projection.pre_bin_recal = CalibratorSpec(
+            kind="logit_platt", a=0.0, b=1.12, z_center=0.0, logit_eps=1e-4, logit_cap=25.0, clip_lo=1e-6, clip_hi=1.0 - 1e-6
+        )
+    if fs.stage4_projection.pre_bin_recal_arm1 is None:
+        fs.stage4_projection.pre_bin_recal_arm1 = CalibratorSpec(
+            kind="logit_platt", a=0.0, b=0.78, z_center=0.0, logit_eps=1e-4, logit_cap=25.0, clip_lo=1e-6, clip_hi=1.0 - 1e-6
+        )
+    pred_orig = est_r11.predict(st_bin.X_manual_q)
+    zp_r11 = tmp_path / "r11_arm1.zip"
+    dp_r11 = tmp_path / "r11_arm1_dir"
+    est_r11.save(zp_r11)
+    est_r11.save(dp_r11, as_directory=True)
+    dig_r11 = compute_saved_state_digest(zp_r11)
+    assert compute_saved_state_digest(dp_r11) == dig_r11
+    rel_r11 = build_release_manifest(zp_r11)
+    for src_p in (zp_r11, dp_r11):
+        ld = UnifiedCausalPipelineV35.load_trusted(src_p, expected_digest=dig_r11, expected_release_manifest=rel_r11)
+        pr = ld.predict(st_bin.X_manual_q)
+        assert np.array_equal(pr.mu0, pred_orig.mu0)
+        assert np.array_equal(pr.mu1, pred_orig.mu1)
+        assert np.array_equal(pr.cate, pred_orig.cate)
+
+    # 3. pre_bin_recal_arm1 with pre_bin_recal=None -> REJECTED everywhere!
+    m_r11, npz_r11, lgb_r11 = _read_zip_parts(zp_r11)
+    assert m_r11["state"]["stage4_projection"]["pre_bin_recal_arm1"] is not None
+    m_no_arm0 = json.loads(json.dumps(m_r11))
+    m_no_arm0["state"]["stage4_projection"]["pre_bin_recal"] = None
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_no_arm0, npz_r11, lgb_r11, name="r11_no_arm0.zip"),
+        UnifiedCausalPipelineV35,
+        "requires non-null pre_bin_recal",
+    )
+
+    # 4. Coordinated slope tamper on pre_bin_recal_arm1 -> CAUGHT by external digest & release manifest!
+    m_tamper = json.loads(json.dumps(m_r11))
+    m_tamper["state"]["stage4_projection"]["pre_bin_recal_arm1"]["b"] = (
+        float(m_tamper["state"]["stage4_projection"]["pre_bin_recal_arm1"]["b"]) + 0.25
+    )
+    zp_tamper = _repack(tmp_path, m_tamper, npz_r11, lgb_r11, name="r11_tamper_arm1.zip")
+    with pytest.raises(ValueError, match="archive digest mismatch"):
+        UnifiedCausalPipelineV35.load_trusted(zp_tamper, expected_digest=dig_r11)
+    with pytest.raises(ValueError, match="archive digest mismatch"):
+        UnifiedCausalPipelineV35.load_trusted(zp_tamper, expected_release_manifest=rel_r11)
+
+    # 5. Round 11 S2 binary (selected_alpha == 0.0) & continuous archives REJECT pre_bin_recal_arm1!
+    est_s2 = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1, oof_select_z_margin=10.0
+    ).fit(st_bin, seed=7)
+    zp_s2 = tmp_path / "r11_s2.zip"
+    est_s2.save(zp_s2)
+    m_s2, npz_s2, lgb_s2 = _read_zip_parts(zp_s2)
+    assert float(m_s2["state"]["selected_alpha"]) == 0.0
+    m_s2["state"]["stage4_projection"]["pre_bin_recal"] = dict(cal_dummy)
+    m_s2["state"]["stage4_projection"]["pre_bin_recal_arm1"] = dict(cal_dummy)
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_s2, npz_s2, lgb_s2, name="r11_s2_inj_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "Unexpected key",
+    )
+
+    est_cont = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_cont, seed=7)
+    zp_cont = tmp_path / "r11_cont.zip"
+    est_cont.save(zp_cont)
+    m_c, npz_c, lgb_c = _read_zip_parts(zp_cont)
+    m_c["state"]["stage4_projection"]["pre_bin_recal"] = dict(cal_dummy)
+    m_c["state"]["stage4_projection"]["pre_bin_recal_arm1"] = dict(cal_dummy)
+    _assert_rejected_everywhere(
+        _repack(tmp_path, m_c, npz_c, lgb_c, name="r11_cont_inj_arm1.zip"),
+        UnifiedCausalPipelineV35,
+        "Unexpected key",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Persistence Module Static Hygiene (Zero Pickle / Zero np.empty)
 # ---------------------------------------------------------------------------
 
 
