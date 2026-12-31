@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -1146,6 +1147,182 @@ def test_hg11_m2_c2_p0_01_nullable_oof_tree_rule_sel_cols_and_otsu_thrs(tmp_path
                             UnifiedCausalPipelineV35,
                             field_k,
                         )
+
+
+def test_astra11_m2_c2_p1_01_oof_pos_tree_rule_structural_validation(tmp_path: Path) -> None:
+    """ASTRA11-M2-C2-P1-01: Reject all malformed OOFPosTreeRuleSpec archives pre-load/pre-manifest."""
+    rng = np.random.default_rng(77)
+    n, nq, d = 180, 12, 4
+    X = rng.normal(0.0, 1.0, size=(n, d))
+    X[:, 0] = (rng.uniform(size=n) < 0.35).astype(np.float64)
+    Xq = rng.normal(0.0, 1.0, size=(nq, d))
+    Xq[:, 0] = np.array([1.0, 0.0] * (nq // 2), dtype=np.float64)
+    A = np.where(X[:, 0] == 1.0, 1, rng.binomial(1, 0.5, size=n)).astype(np.int8)
+    Y = rng.binomial(1, 0.4 + 0.2 * A, size=n).astype(np.float64)
+    st_pos = FactualStudy(
+        study_id="astra11_c2_p1_01_pos_rules",
+        outcome_type="binary",
+        modality="tabular_only",
+        A_ctx=A,
+        Y_ctx=Y,
+        n_q=nq,
+        X_manual_ctx=X,
+        X_manual_q=Xq,
+    )
+    est = UnifiedCausalPipelineV35.round11_unified(
+        n_folds=3, cf_trees=20, use_neural_text=False, use_neural_numeric=False, n_fold_jobs=1
+    ).fit(st_pos, seed=5)
+    p_orig = est.predict(st_pos.X_manual_q)
+    zp = tmp_path / "p1_01_valid.zip"
+    dp = tmp_path / "p1_01_valid_dir"
+    est.save(zp)
+    est.save(dp, as_directory=True)
+    orig_dig = compute_saved_state_digest(zp)
+    orig_rel_m = build_release_manifest(zp)
+    assert verify_release_manifest(zp, orig_rel_m) == orig_dig
+    assert verify_release_manifest(dp, orig_rel_m) == orig_dig
+    p_dir = UnifiedCausalPipelineV35.load_trusted(dp, expected_digest=orig_dig).predict(st_pos.X_manual_q)
+    assert np.array_equal(p_orig.propensity_q, p_dir.propensity_q)
+
+    m_base, npz_b, lgb_b = _read_zip_parts(zp)
+    rules = m_base["state"]["positivity_spec"]["oof_tree_rules"]
+    assert len(rules) >= 1
+    r_sc, i_sc = next((ri, ci) for ri, r in enumerate(rules) for ci, v in enumerate(r["sel_cols"]) if v is None)
+    r_ot, i_ot = next((ri, ci) for ri, r in enumerate(rules) for ci, v in enumerate(r["otsu_thrs"]) if v is None)
+
+    def _load_npz_dict(raw_b: bytes) -> dict[str, np.ndarray]:
+        with np.load(io.BytesIO(raw_b), allow_pickle=False) as z:
+            return {k: z[k].copy() for k in z.files}
+
+    def _dump_npz_dict(arr_map: dict[str, np.ndarray]) -> bytes:
+        buf = io.BytesIO()
+        np.savez(buf, **arr_map)
+        return buf.getvalue()
+
+    arr_map_base = _load_npz_dict(npz_b)
+    # Pick existing incompatible array references directly from the valid archive (Astra's exact mutation 5 & 6)
+    incompat_float_key = next(
+        k for k, a in arr_map_base.items()
+        if a.ndim == 1 and np.issubdtype(a.dtype, np.floating) and a.size >= 1
+    )
+    incompat_thr_key = next(
+        k for k, a in arr_map_base.items()
+        if (a.dtype == np.bool_) or (a.ndim != 1) or (a.size != d)
+    )
+
+    def _assert_all_apis_reject(bad_p: Path, pat: str) -> None:
+        _assert_rejected_everywhere(bad_p, UnifiedCausalPipelineV35, pat)
+        with pytest.raises(ValueError, match=pat):
+            build_release_manifest(bad_p)
+        with pytest.raises(ValueError):
+            UnifiedCausalPipelineV35.load_trusted(bad_p, expected_digest=orig_dig)
+        with pytest.raises(ValueError):
+            verify_release_manifest(bad_p, orig_rel_m)
+
+    # All 12 exact malformed ZIP + dir archives from Astra Audit #2 Cycle 2 §2:
+    # 1-4: Unequal parallel list lengths (remove/append null sel_cols and otsu_thrs)
+    mut_specs: list[tuple[str, str, dict, bytes]] = []
+
+    mb1 = json.loads(json.dumps(m_base))
+    mb1["state"]["positivity_spec"]["oof_tree_rules"][r_sc]["sel_cols"].pop(i_sc)
+    mut_specs.append(("rm_null_sel", "equal lengths", mb1, npz_b))
+
+    mb2 = json.loads(json.dumps(m_base))
+    mb2["state"]["positivity_spec"]["oof_tree_rules"][r_sc]["sel_cols"].append(None)
+    mut_specs.append(("add_null_sel", "equal lengths", mb2, npz_b))
+
+    mb3 = json.loads(json.dumps(m_base))
+    mb3["state"]["positivity_spec"]["oof_tree_rules"][r_ot]["otsu_thrs"].pop(i_ot)
+    mut_specs.append(("rm_null_otsu", "equal lengths", mb3, npz_b))
+
+    mb4 = json.loads(json.dumps(m_base))
+    mb4["state"]["positivity_spec"]["oof_tree_rules"][r_ot]["otsu_thrs"].append(None)
+    mut_specs.append(("add_null_otsu", "equal lengths", mb4, npz_b))
+
+    # 5-6: Incompatible existing array references substituted for null sel_cols / otsu_thrs
+    mb5 = json.loads(json.dumps(m_base))
+    mb5["state"]["positivity_spec"]["oof_tree_rules"][r_sc]["sel_cols"][i_sc] = incompat_float_key
+    mut_specs.append(("bad_ref_sel", "sel_cols", mb5, npz_b))
+
+    mb6 = json.loads(json.dumps(m_base))
+    mb6["state"]["positivity_spec"]["oof_tree_rules"][r_ot]["otsu_thrs"][i_ot] = incompat_thr_key
+    mut_specs.append(("bad_ref_otsu", "otsu_thrs", mb6, npz_b))
+
+    # Additional structural attacks covering every required bullet:
+    # 7: Non-boolean / wrong-length keep_pos_mask (padded with False so n_kept==d still matches otsu_thrs!)
+    mb7 = json.loads(json.dumps(m_base))
+    am7 = dict(arr_map_base)
+    kpm_key = mb7["state"]["positivity_spec"]["oof_tree_rules"][0]["keep_pos_mask"]
+    am7[kpm_key] = np.array([True] * d + [False, False], dtype=np.bool_)
+    mut_specs.append(("bad_kpm_len", "keep_pos_mask", mb7, _dump_npz_dict(am7)))
+
+    mb7b = json.loads(json.dumps(m_base))
+    am7b = dict(arr_map_base)
+    am7b[kpm_key] = np.ones(d, dtype=np.int64)
+    mut_specs.append(("bad_kpm_dtype", "keep_pos_mask", mb7b, _dump_npz_dict(am7b)))
+
+    # 8: Out-of-bounds integer sel_cols & wrong-length bool sel_cols
+    next_k = f"a{len(arr_map_base):06d}"
+    mb8 = json.loads(json.dumps(m_base))
+    am8 = dict(arr_map_base)
+    am8[next_k] = np.array([0, d + 5], dtype=np.int64)
+    mb8["state"]["positivity_spec"]["oof_tree_rules"][r_sc]["sel_cols"][i_sc] = next_k
+    mut_specs.append(("oob_int_sel", "out of bounds", mb8, _dump_npz_dict(am8)))
+
+    mb8b = json.loads(json.dumps(m_base))
+    am8b = dict(arr_map_base)
+    am8b[next_k] = np.array([True, False], dtype=np.bool_)
+    mb8b["state"]["positivity_spec"]["oof_tree_rules"][r_sc]["sel_cols"][i_sc] = next_k
+    mut_specs.append(("wrong_len_bool_sel", "boolean mask length", mb8b, _dump_npz_dict(am8b)))
+
+    # 9: Non-finite otsu_thrs of matching width
+    mb9 = json.loads(json.dumps(m_base))
+    am9 = dict(arr_map_base)
+    am9[next_k] = np.array([0.0, float("nan"), 0.0, 0.0], dtype=np.float64)
+    mb9["state"]["positivity_spec"]["oof_tree_rules"][r_ot]["otsu_thrs"][i_ot] = next_k
+    mut_specs.append(("nan_otsu", "finite", mb9, _dump_npz_dict(am9)))
+
+    # 10: Tree split feature index out of bounds
+    mb10 = json.loads(json.dumps(m_base))
+    am10 = dict(arr_map_base)
+    f0 = mb10["state"]["positivity_spec"]["oof_tree_rules"][0]["forests"][0]
+    ft_arr = am10[f0["feature"]].copy()
+    cl_arr = am10[f0["children_left"]].copy()
+    int_nodes = np.flatnonzero(cl_arr >= 0)
+    assert int_nodes.size >= 1
+    ft_arr[int_nodes[0]] = d + 10
+    am10[f0["feature"]] = ft_arr
+    mut_specs.append(("oob_tree_feat", "split feature", mb10, _dump_npz_dict(am10)))
+
+    # 11: target_lids referencing an internal (non-leaf) node and out-of-bounds node
+    mb11 = json.loads(json.dumps(m_base))
+    mb11["state"]["positivity_spec"]["oof_tree_rules"][0]["target_lids"][0] = [int(int_nodes[0])]
+    mut_specs.append(("nonleaf_tid", "leaf node", mb11, npz_b))
+
+    mb11b = json.loads(json.dumps(m_base))
+    mb11b["state"]["positivity_spec"]["oof_tree_rules"][0]["target_lids"][0] = [int(cl_arr.size + 3)]
+    mut_specs.append(("oob_tid", "out of bounds", mb11b, npz_b))
+
+    # 12: Tree cycle in children_left & non-tree_forest predictor in forests
+    mb12 = json.loads(json.dumps(m_base))
+    am12 = dict(arr_map_base)
+    cl_cyc = am12[f0["children_left"]].copy()
+    cr_cyc = am12[f0["children_right"]].copy()
+    child_u = int(cl_cyc[0])
+    cl_cyc[child_u] = 0
+    cr_cyc[child_u] = 0
+    am12[f0["children_left"]] = cl_cyc
+    am12[f0["children_right"]] = cr_cyc
+    mut_specs.append(("tree_cycle", "cycle|split feature|leaf node", mb12, _dump_npz_dict(am12)))
+
+    mb13 = json.loads(json.dumps(m_base))
+    mb13["state"]["positivity_spec"]["oof_tree_rules"][0]["forests"][0] = {"kind": "const", "value": 0.5}
+    mut_specs.append(("non_tree_forest", "tree_forest", mb13, npz_b))
+
+    for nm_m, pat_m, mb_m, nb_m in mut_specs:
+        for as_dir, sfx in ((False, ".zip"), (True, "_dir")):
+            bad_p = _repack(tmp_path, mb_m, nb_m, lgb_b, name=f"p1_01_{nm_m}{sfx}", as_dir=as_dir)
+            _assert_all_apis_reject(bad_p, pat_m)
 
 
 # ---------------------------------------------------------------------------

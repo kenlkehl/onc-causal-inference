@@ -3002,7 +3002,14 @@ def _enc_positivity(ps: QueryPositivitySpec, aw: _ArrayStoreWriter, lw: _LGBStor
     }
 
 
-def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: Mapping[str, str]) -> QueryPositivitySpec:
+def _dec_positivity(
+    d: Mapping[str, Any],
+    arrs: Mapping[str, np.ndarray],
+    lgbs: Mapping[str, str],
+    *,
+    expected_d_manual: int | None = None,
+    has_histories: bool = False,
+) -> QueryPositivitySpec:
     ctx = "positivity_spec"
     if not isinstance(d, dict):
         raise ValueError(f"{ctx} must be a JSON object")
@@ -3018,12 +3025,79 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
                 raise ValueError(f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}] must be a 2-element list")
             scs_v.append((_as_float(sc[0], f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}][0]"), _as_float(sc[1], f"{ctx}.detected_discrete_cell_specs[{di}].scs[{si}][1]")))
         disc_specs.append((cols_v, vals_v, scs_v))
+    enc_sup_map = _dec_enc_map(d.get("encounter_support_map"))
+    ps_active = _req_bool(d, "active", ctx)
+    ps_v35 = _req_bool(d, "v35_enhanced", ctx)
+    oof_rules_raw = _req_list(d, "oof_tree_rules", ctx) if "oof_tree_rules" in d else []
+    oof_tree_rules: list[OOFPosTreeRuleSpec] = []
+    for ri, r in enumerate(oof_rules_raw):
+        r_ctx = f"{ctx}.oof_tree_rules[{ri}]"
+        if not isinstance(r, dict):
+            raise ValueError(f"{r_ctx} must be a JSON object")
+        f_raw = _req_list(r, "forests", r_ctx)
+        sc_raw = _req_list(r, "sel_cols", r_ctx)
+        ot_raw = _req_list(r, "otsu_thrs", r_ctx)
+        tl_raw = _req_list(r, "target_lids", r_ctx)
+        if not (len(sc_raw) == len(f_raw) and len(ot_raw) == len(f_raw) and len(tl_raw) == len(f_raw)):
+            raise ValueError(
+                f"{r_ctx} parallel lists must have equal lengths, got "
+                f"forests={len(f_raw)}, sel_cols={len(sc_raw)}, "
+                f"otsu_thrs={len(ot_raw)}, target_lids={len(tl_raw)}"
+            )
+        forests_dec = []
+        for fi, f in enumerate(f_raw):
+            f_obj = _dec_predictor(f, arrs, lgbs, ctx=f"{r_ctx}.forests[{fi}]")
+            if not isinstance(f_obj, PureTreeForestPredictor):
+                raise ValueError(f"{r_ctx}.forests[{fi}] must be a tree_forest predictor, got {type(f_obj).__name__}")
+            forests_dec.append(f_obj)
+        sel_cols_dec = [
+            None
+            if sc is None
+            else _get_arr(arrs, _as_str(sc, f"{r_ctx}.sel_cols[{si}]", non_empty=True))
+            for si, sc in enumerate(sc_raw)
+        ]
+        otsu_thrs_dec = [
+            None
+            if ot is None
+            else _get_arr(arrs, _as_str(ot, f"{r_ctx}.otsu_thrs[{oi}]", non_empty=True))
+            for oi, ot in enumerate(ot_raw)
+        ]
+        target_lids_dec: list[list[int]] = []
+        for ti, tl in enumerate(tl_raw):
+            if not isinstance(tl, list):
+                raise ValueError(f"{r_ctx}.target_lids[{ti}] must be a list")
+            target_lids_dec.append(
+                [_as_int(x, f"{r_ctx}.target_lids[{ti}][{xi}]", min_val=0) for xi, x in enumerate(tl)]
+            )
+        keep_mask = _get_arr(arrs, _req_str(r, "keep_pos_mask", r_ctx, non_empty=True))  # type: ignore[arg-type]
+        rule_spec = OOFPosTreeRuleSpec(
+            forests=forests_dec,
+            sel_cols=sel_cols_dec,
+            otsu_thrs=otsu_thrs_dec,
+            target_lids=target_lids_dec,
+            keep_pos_mask=keep_mask,
+        )
+        if expected_d_manual is not None and ps_active:
+            d_enc_sup = len(enc_sup_map.names) if (enc_sup_map is not None and enc_sup_map.names) else 0
+            exp_width = int(expected_d_manual) + d_enc_sup
+            if ps_v35 or (not has_histories):
+                if int(rule_spec.keep_pos_mask.size) != exp_width:
+                    raise ValueError(
+                        f"{r_ctx}.keep_pos_mask length ({rule_spec.keep_pos_mask.size}) "
+                        f"does not match support feature width ({exp_width})"
+                    )
+            elif int(rule_spec.keep_pos_mask.size) < int(expected_d_manual):
+                raise ValueError(
+                    f"{r_ctx}.keep_pos_mask length ({rule_spec.keep_pos_mask.size}) "
+                    f"is smaller than d_manual ({expected_d_manual})"
+                )
+        oof_tree_rules.append(rule_spec)
     return QueryPositivitySpec(
-        active=_req_bool(d, "active", ctx),
+        active=ps_active,
         eta_clip_eff=_req_float(d, "eta_clip_eff", ctx, strictly_pos=True, max_val=0.5, strictly_lt_max=True),
         pos_q_thr_hi=_opt_float(d, "pos_q_thr_hi", ctx) if "pos_q_thr_hi" in d else None,
         pos_q_thr_lo=_opt_float(d, "pos_q_thr_lo", ctx) if "pos_q_thr_lo" in d else None,
-        v35_enhanced=_req_bool(d, "v35_enhanced", ctx),
+        v35_enhanced=ps_v35,
         use_feas_gates=_req_bool(d, "use_feas_gates", ctx),
         force_regime_a=_req_bool(d, "force_regime_a", ctx),
         prespecified_both_arms=(
@@ -3043,29 +3117,7 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
             )
             for k, cm in d.get("direct_col_maps", {}).items()
         },
-        oof_tree_rules=[
-            OOFPosTreeRuleSpec(
-                forests=[_dec_predictor(f, arrs, lgbs, ctx="positivity_spec.oof_tree_rules.forest") for f in _req_list(r, "forests", "positivity_spec.oof_tree_rules")],
-                sel_cols=[
-                    None
-                    if sc is None
-                    else _get_arr(arrs, _as_str(sc, f"positivity_spec.oof_tree_rules.sel_cols[{si}]", non_empty=True))
-                    for si, sc in enumerate(_req_list(r, "sel_cols", "positivity_spec.oof_tree_rules"))
-                ],
-                otsu_thrs=[
-                    None
-                    if ot is None
-                    else _get_arr(arrs, _as_str(ot, f"positivity_spec.oof_tree_rules.otsu_thrs[{oi}]", non_empty=True))
-                    for oi, ot in enumerate(_req_list(r, "otsu_thrs", "positivity_spec.oof_tree_rules"))
-                ],
-                target_lids=[
-                    [_as_int(x, f"positivity_spec.oof_tree_rules.target_lids[{ti}][{xi}]", min_val=0) for xi, x in enumerate(tl)]
-                    for ti, tl in enumerate(_req_list(r, "target_lids", "positivity_spec.oof_tree_rules"))
-                ],
-                keep_pos_mask=_get_arr(arrs, _req_str(r, "keep_pos_mask", "positivity_spec.oof_tree_rules", non_empty=True)),  # type: ignore[arg-type]
-            )
-            for r in d.get("oof_tree_rules", [])
-        ],
+        oof_tree_rules=oof_tree_rules,
         detected_lexical_tokens=[_as_str(s, f"{ctx}.detected_lexical_tokens[{i}]") for i, s in enumerate(d.get("detected_lexical_tokens", []))],
         empty_pair_rules=[
             EmptyPairRuleSpec(
@@ -3076,7 +3128,7 @@ def _dec_positivity(d: Mapping[str, Any], arrs: Mapping[str, np.ndarray], lgbs: 
             )
             for r in d.get("empty_pair_rules", [])
         ],
-        encounter_support_map=_dec_enc_map(d.get("encounter_support_map")),
+        encounter_support_map=enc_sup_map,
         joint_univariate_rules=list(d.get("joint_univariate_rules", [])),
         joint_lexical_rules=list(d.get("joint_lexical_rules", [])),
     )
@@ -4466,7 +4518,21 @@ def _validate_saved_state_schema(body: Mapping[str, Any]) -> None:
             raise ValueError("positivity_spec.prespecified_both_arms must contain only strings")
     _req_list(ps_d, "detected_discrete_cell_specs", "manifest.state.positivity_spec")
     _req_dict(ps_d, "direct_col_maps", "manifest.state.positivity_spec")
-    _req_list(ps_d, "oof_tree_rules", "manifest.state.positivity_spec")
+    oof_rules_m = _req_list(ps_d, "oof_tree_rules", "manifest.state.positivity_spec")
+    for ri, r_m in enumerate(oof_rules_m):
+        r_m_ctx = f"manifest.state.positivity_spec.oof_tree_rules[{ri}]"
+        if not isinstance(r_m, dict):
+            raise ValueError(f"{r_m_ctx} must be a JSON object")
+        rf_l = _req_list(r_m, "forests", r_m_ctx)
+        rs_l = _req_list(r_m, "sel_cols", r_m_ctx)
+        ro_l = _req_list(r_m, "otsu_thrs", r_m_ctx)
+        rt_l = _req_list(r_m, "target_lids", r_m_ctx)
+        if not (len(rs_l) == len(rf_l) and len(ro_l) == len(rf_l) and len(rt_l) == len(rf_l)):
+            raise ValueError(
+                f"{r_m_ctx} parallel lists must have equal lengths, got "
+                f"forests={len(rf_l)}, sel_cols={len(rs_l)}, otsu_thrs={len(ro_l)}, target_lids={len(rt_l)}"
+            )
+        _req_str(r_m, "keep_pos_mask", r_m_ctx, non_empty=True)
     tok_l = _req_list(ps_d, "detected_lexical_tokens", "manifest.state.positivity_spec")
     if not all(isinstance(x, str) for x in tok_l):
         raise ValueError("positivity_spec.detected_lexical_tokens must contain only strings")
@@ -5274,7 +5340,13 @@ def _load_fitted_state_with_digest(
             )
             for i, fd in enumerate(body["folds"])
         ],
-        positivity_spec=_dec_positivity(body["positivity_spec"], arrs, lgbs),
+        positivity_spec=_dec_positivity(
+            body["positivity_spec"],
+            arrs,
+            lgbs,
+            expected_d_manual=(int(body["d_manual"]) if body["has_manual"] else 0),
+            has_histories=bool(body["has_histories"]),
+        ),
         capture_shift_spec=CaptureShiftSpec(
             active=cs_d["active"],
             n_ctx=cs_d["n_ctx"],

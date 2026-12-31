@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 import zipfile
 import json
 
@@ -824,6 +825,127 @@ def test_astra11_m2_p0_05_stage4_calibration_cv_fold_isolation() -> None:
         )
         for k in rmst_keys:
             assert float(np.max(np.abs(r0[k][fold == 0] - r1[k][fold == 0]))) == 0.0
+
+
+def test_astra11_m2_c2_p0_02_stage4_binary_margin_fold_isolation() -> None:
+    """ASTRA11-M2-C2-P0-02: Stage-4 binary calibration computes fold-local margin inside CV (exact 0.0 shift)."""
+    import sys
+    from oci.swarm_pipeline.unified_v3 import _honest_tmle_ate_and_ci
+
+    def _capture_fold0_and_oof(
+        p0_in: np.ndarray,
+        p1_in: np.ndarray,
+        A_in: np.ndarray,
+        Y_in: np.ndarray,
+        fold_in: np.ndarray,
+        *,
+        eps_in: float,
+        alpha_star: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cap: dict[str, Any] = {}
+        oof_keys = ("oof_id", "oof_cal", "oof_beta", "oof_diff", "oof_spline")
+
+        def _tracer(frame, event, arg):
+            if event == "line" and frame.f_code is fit_binary_outer_oof_shared_calibrator.__code__:
+                loc = frame.f_locals
+                if (
+                    "fv" in loc
+                    and int(loc["fv"]) == 0
+                    and "eps_tr" in loc
+                    and "dz_tr" in loc
+                    and "lp_c_tr" in loc
+                    and "lq_c_tr" in loc
+                    and "f0_eps_tr" not in cap
+                ):
+                    cap["f0_eps_tr"] = float(loc["eps_tr"])
+                    cap["f0_dz_tr"] = loc["dz_tr"].copy()
+                    cap["f0_lp_c_tr"] = loc["lp_c_tr"].copy()
+                    cap["f0_lq_c_tr"] = loc["lq_c_tr"].copy()
+                if all(k in loc for k in oof_keys) and np.all(np.isfinite(loc["oof_cal"])):
+                    for k in oof_keys:
+                        cap[k] = loc[k].copy()
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            _, diag = fit_binary_outer_oof_shared_calibrator(
+                p0_in,
+                p1_in,
+                A_in,
+                Y_in,
+                None,
+                None,
+                fold_in,
+                alpha_star=alpha_star,
+                n_outer_folds=5,
+                use_r11_arm_calibration=True,
+                logit_eps=eps_in,
+                fold_local_cv_penalties=True,
+            )
+        finally:
+            sys.settrace(None)
+        assert "f0_eps_tr" in cap and all(k in cap for k in oof_keys)
+        return cap, diag
+
+    # Exact Astra Cycle-2 reproduction (default_rng(445), rare binary control arm with 6 and 8 non-fold-0 events)
+    for n_pos_ctrl in (6, 8):
+        rng = np.random.default_rng(445)
+        ii = np.arange(500)
+        fold = ii % 5
+        A = (ii % 2).astype(np.float64)
+        x = rng.normal(size=500)
+        Y = rng.binomial(1, expit(0.8 * x - 1.0)).astype(np.float64)
+        Y[A == 0] = 0.0
+        Y[np.flatnonzero((A == 0) & (fold != 0))[:n_pos_ctrl]] = 1.0
+        p0 = expit(x - 4.5)
+        p1 = expit(x - 1.0)
+        e_const = np.full(500, 0.5, dtype=np.float64)
+        perturb = (fold == 0) & (A == 0) & (ii < 50)
+        assert int(np.sum(perturb)) == 5
+
+        Y_orig = Y.copy()
+        Y_orig[perturb] = 0.0
+        Y_pert = Y.copy()
+        Y_pert[perturb] = 1.0
+
+        tmle_orig = _honest_tmle_ate_and_ci(
+            A, Y_orig, e_const, p0, p1, fold,
+            outcome_type="binary", eta_clip=0.05,
+            post_clip_residual=True, use_newcombe_wilson_floor=True, v35_enhanced=True,
+        )
+        tmle_pert = _honest_tmle_ate_and_ci(
+            A, Y_pert, e_const, p0, p1, fold,
+            outcome_type="binary", eta_clip=0.05,
+            post_clip_residual=True, use_newcombe_wilson_floor=True, v35_enhanced=True,
+        )
+        eps_orig = r11_binary_logit_eps(tmle_orig["psi0"], tmle_orig["psi1"])
+        eps_pert = r11_binary_logit_eps(tmle_pert["psi0"], tmle_pert["psi1"])
+        # Confirm we exercise an unsaturated rare-outcome margin that shifts across the perturbation
+        assert eps_orig < 0.0079
+        assert abs(eps_pert - eps_orig) > 1e-3
+
+        for alpha_v in (1.0, 0.0):
+            c_orig, d_orig = _capture_fold0_and_oof(p0, p1, A, Y_orig, fold, eps_in=eps_orig, alpha_star=alpha_v)
+            c_pert, _ = _capture_fold0_and_oof(p0, p1, A, Y_pert, fold, eps_in=eps_pert, alpha_star=alpha_v)
+            assert c_orig["f0_eps_tr"] == c_pert["f0_eps_tr"]
+            assert float(np.max(np.abs(c_orig["f0_dz_tr"] - c_pert["f0_dz_tr"]))) == 0.0
+            assert float(np.max(np.abs(c_orig["f0_lp_c_tr"] - c_pert["f0_lp_c_tr"]))) == 0.0
+            assert float(np.max(np.abs(c_orig["f0_lq_c_tr"] - c_pert["f0_lq_c_tr"]))) == 0.0
+            for k in ("oof_id", "oof_cal", "oof_beta", "oof_diff", "oof_spline"):
+                assert float(np.max(np.abs(c_orig[k][fold == 0] - c_pert[k][fold == 0]))) == 0.0
+
+            # Exact A <-> 1-A and Y <-> 1-Y equivariance preserved under fold-local eps_tr!
+            if n_pos_ctrl == 6 and alpha_v == 1.0:
+                _, d_sw = fit_binary_outer_oof_shared_calibrator(
+                    p1, p0, 1.0 - A, Y_orig, None, None, fold,
+                    alpha_star=1.0, n_outer_folds=5, use_r11_arm_calibration=True, logit_eps=eps_orig,
+                )
+                _, d_fl = fit_binary_outer_oof_shared_calibrator(
+                    1.0 - p0, 1.0 - p1, A, 1.0 - Y_orig, None, None, fold,
+                    alpha_star=1.0, n_outer_folds=5, use_r11_arm_calibration=True, logit_eps=eps_orig,
+                )
+                assert abs(float(d_orig["beta_deploy"]) - float(d_sw["beta_deploy"])) <= 1e-12
+                assert abs(float(d_orig["beta_deploy"]) - float(d_fl["beta_deploy"])) <= 1e-8
 
 
 def test_r11_track_c_static_hygiene_and_ast_audit() -> None:

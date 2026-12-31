@@ -2945,7 +2945,30 @@ def fit_binary_outer_oof_shared_calibrator(
         n0_tr_f = int(np.sum(itr & m0))
         n1_tr_f = int(np.sum(itr & m1))
         if n_tr_f < 16 or min(n0_tr_f, n1_tr_f) < 4:
-            p_fb = np.clip(expit(np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
+            if fold_local_cv_penalties and use_r11_arm_calibration:
+                if min(n0_tr_f, n1_tr_f) > 0:
+                    y_itr_fb = y_arr[itr]
+                    m0_fb, m1_fb = m0[itr], m1[itr]
+                    y0_fb, y1_fb = y_itr_fb[m0_fb], y_itr_fb[m1_fb]
+                    p_edge_fb = min(
+                        float(np.mean(y0_fb)),
+                        float(np.mean(1.0 - y0_fb)),
+                        float(np.mean(y1_fb)),
+                        float(np.mean(1.0 - y1_fb)),
+                    )
+                    eps_fb = r11_binary_logit_eps(p_edge_fb, 0.5)
+                else:
+                    eps_fb = 1e-4
+                if is_const:
+                    p_va_fb = np.clip(_smooth_interior_prob(0.5 * (u0[iva] + u1[iva]), eps=eps_fb), eps_fb, 1.0 - eps_fb)
+                else:
+                    p0_va_fb = np.clip(_smooth_interior_prob(u0[iva], eps=eps_fb), eps_fb, 1.0 - eps_fb)
+                    p1_va_fb = np.clip(_smooth_interior_prob(u1[iva], eps=eps_fb), eps_fb, 1.0 - eps_fb)
+                    p_va_fb = np.where(m1[iva], p1_va_fb, p0_va_fb)
+                eta_va_fb = np.log(p_va_fb) - np.log1p(-p_va_fb)
+                p_fb = np.clip(expit(np.clip(eta_va_fb, -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
+            else:
+                p_fb = np.clip(expit(np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
             oof_id[iva] = p_fb
             oof_cal[iva] = p_fb
             oof_beta[iva] = p_fb
@@ -2954,11 +2977,13 @@ def fit_binary_outer_oof_shared_calibrator(
             continue
         sgn_iva = np.where(a_arr[iva] >= 0.5, 1.0, -1.0)
         if fold_local_cv_penalties:
-            # ASTRA11-M2-P0-05: Compute ALL fold-local weight normalizations, centering/scaling,
+            # ASTRA11-M2-P0-05 & ASTRA11-M2-C2-P0-02: Compute ALL fold-local weight normalizations,
+            # outcome-dependent binary margin `eps_tr`, smooth interior transforms, centering/scaling,
             # effective sample sizes, regularizers, and candidate eligibility strictly on `itr`
-            # (ZERO validation-fold label, arm, weight, or logit-distribution leakage!).
+            # (ZERO validation-fold label, arm, weight, margin, or logit-distribution leakage!).
             m0_tr_f = m0[itr]
             m1_tr_f = m1[itr]
+            m1_va_f = m1[iva]
             w_itr = np.ones(n_tr_f, dtype=np.float64)
             w_itr[m0_tr_f], _ = _normalize_arm_weights(w0_raw[itr][m0_tr_f], n0_tr_f, cap_quantile=0.95)
             w_itr[m1_tr_f], _ = _normalize_arm_weights(w1_raw[itr][m1_tr_f], n1_tr_f, cap_quantile=0.95)
@@ -2971,35 +2996,84 @@ def fit_binary_outer_oof_shared_calibrator(
                 float((np.sum(wp_tr) ** 2) / max(float(np.sum(wp_tr * wp_tr)), 1e-12)) if wp_tr.size > 0 else 0.0,
                 float((np.sum(wn_tr) ** 2) / max(float(np.sum(wn_tr * wn_tr)), 1e-12)) if wn_tr.size > 0 else 0.0,
             )
+            if use_r11_arm_calibration:
+                w0_tr_f = w_itr[m0_tr_f]
+                w1_tr_f = w_itr[m1_tr_f]
+                y0_tr_f = y_itr[m0_tr_f]
+                y1_tr_f = y_itr[m1_tr_f]
+                s0_w = max(float(np.sum(w0_tr_f)), 1e-12)
+                s1_w = max(float(np.sum(w1_tr_f)), 1e-12)
+                # Exact A <-> 1-A and Y <-> 1-Y symmetric edge prevalence strictly on `itr`!
+                p_edge_tr = min(
+                    float(np.sum(w0_tr_f * y0_tr_f)) / s0_w,
+                    float(np.sum(w0_tr_f * (1.0 - y0_tr_f))) / s0_w,
+                    float(np.sum(w1_tr_f * y1_tr_f)) / s1_w,
+                    float(np.sum(w1_tr_f * (1.0 - y1_tr_f))) / s1_w,
+                )
+                eps_tr = r11_binary_logit_eps(p_edge_tr, 0.5)
+                if is_const:
+                    p_tr_f = np.clip(_smooth_interior_prob(0.5 * (u0[itr] + u1[itr]), eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    p_va_f = np.clip(_smooth_interior_prob(0.5 * (u0[iva] + u1[iva]), eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    lp_tr_f, lq_tr_f = np.log(p_tr_f), np.log1p(-p_tr_f)
+                    lp_va_f, lq_va_f = np.log(p_va_f), np.log1p(-p_va_f)
+                    eta_tr_f = lp_tr_f - lq_tr_f
+                    eta_va_f = lp_va_f - lq_va_f
+                else:
+                    p0_tr_f = np.clip(_smooth_interior_prob(u0[itr], eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    p1_tr_f = np.clip(_smooth_interior_prob(u1[itr], eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    p0_va_f = np.clip(_smooth_interior_prob(u0[iva], eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    p1_va_f = np.clip(_smooth_interior_prob(u1[iva], eps=eps_tr), eps_tr, 1.0 - eps_tr)
+                    lp0_tr_f, lq0_tr_f = np.log(p0_tr_f), np.log1p(-p0_tr_f)
+                    lp1_tr_f, lq1_tr_f = np.log(p1_tr_f), np.log1p(-p1_tr_f)
+                    lp0_va_f, lq0_va_f = np.log(p0_va_f), np.log1p(-p0_va_f)
+                    lp1_va_f, lq1_va_f = np.log(p1_va_f), np.log1p(-p1_va_f)
+                    lp_tr_f = np.where(m1_tr_f, lp1_tr_f, lp0_tr_f)
+                    lq_tr_f = np.where(m1_tr_f, lq1_tr_f, lq0_tr_f)
+                    lp_va_f = np.where(m1_va_f, lp1_va_f, lp0_va_f)
+                    lq_va_f = np.where(m1_va_f, lq1_va_f, lq0_va_f)
+                    eta0_tr_f, eta1_tr_f = lp0_tr_f - lq0_tr_f, lp1_tr_f - lq1_tr_f
+                    eta0_va_f, eta1_va_f = lp0_va_f - lq0_va_f, lp1_va_f - lq1_va_f
+                    eta_tr_f = lp_tr_f - lq_tr_f
+                    eta_va_f = lp_va_f - lq_va_f
+            else:
+                lp_tr_f, lq_tr_f = lp_all[itr], lq_all[itr]
+                lp_va_f, lq_va_f = lp_all[iva], lq_all[iva]
+                eta_tr_f, eta_va_f = eta_f[itr], eta_f[iva]
+                if not is_const:
+                    lp0_tr_f, lq0_tr_f = lp0[itr], lq0[itr]
+                    lp1_tr_f, lq1_tr_f = lp1[itr], lq1[itr]
+                    eta0_tr_f, eta1_tr_f = eta0[itr], eta1[itr]
+                    eta0_va_f, eta1_va_f = eta0[iva], eta1[iva]
+
             if is_const:
-                lp_bar_tr = float(np.mean(lp_all[itr]))
-                lq_bar_tr = float(np.mean(lq_all[itr]))
+                lp_bar_tr = float(np.mean(lp_tr_f))
+                lq_bar_tr = float(np.mean(lq_tr_f))
                 z_c_tr = lp_bar_tr - lq_bar_tr
-                v_tot_tr = float(np.var(eta_f[itr]))
+                v_tot_tr = float(np.var(eta_tr_f))
                 v_tot0_tr = v_tot_tr
                 v_tot1_tr = v_tot_tr
-                dz_arm_tr = eta_f[itr] - z_c_tr
-                dz_arm_va = eta_f[iva] - z_c_tr
+                dz_arm_tr = eta_tr_f - z_c_tr
+                dz_arm_va = eta_va_f - z_c_tr
             else:
-                lp_bar_tr = 0.5 * (float(np.mean(lp0[itr])) + float(np.mean(lp1[itr])))
-                lq_bar_tr = 0.5 * (float(np.mean(lq0[itr])) + float(np.mean(lq1[itr])))
+                lp_bar_tr = 0.5 * (float(np.mean(lp0_tr_f)) + float(np.mean(lp1_tr_f)))
+                lq_bar_tr = 0.5 * (float(np.mean(lq0_tr_f)) + float(np.mean(lq1_tr_f)))
                 z_c_tr = lp_bar_tr - lq_bar_tr
-                z_c0_tr = float(np.mean(eta0[itr]))
-                z_c1_tr = float(np.mean(eta1[itr]))
-                v_tot0_tr = float(np.var(eta0[itr]))
-                v_tot1_tr = float(np.var(eta1[itr]))
+                z_c0_tr = float(np.mean(eta0_tr_f))
+                z_c1_tr = float(np.mean(eta1_tr_f))
+                v_tot0_tr = float(np.var(eta0_tr_f))
+                v_tot1_tr = float(np.var(eta1_tr_f))
                 v_tot_tr = 0.5 * (v_tot0_tr + v_tot1_tr)
-                dz_arm_tr = np.where(m1[itr], eta1[itr] - z_c1_tr, eta0[itr] - z_c0_tr)
-                dz_arm_va = np.where(m1[iva], eta1[iva] - z_c1_tr, eta0[iva] - z_c0_tr)
+                dz_arm_tr = np.where(m1_tr_f, eta1_tr_f - z_c1_tr, eta0_tr_f - z_c0_tr)
+                dz_arm_va = np.where(m1_va_f, eta1_va_f - z_c1_tr, eta0_va_f - z_c0_tr)
 
             if (
                 (not math.isfinite(v_tot_tr))
                 or v_tot_tr <= 1e-6
-                or float(np.std(eta_f[itr])) <= 1e-4
+                or float(np.std(eta_tr_f)) <= 1e-4
                 or float(np.std(y_itr)) <= 1e-12
                 or k_eff_tr < 4.0
             ):
-                p_fb = np.clip(expit(np.clip(eta_f[iva], -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
+                p_fb = np.clip(expit(np.clip(eta_va_f, -_LOGIT_CLIP, _LOGIT_CLIP)), _BIN_EPS, 1.0 - _BIN_EPS)
                 oof_id[iva] = p_fb
                 oof_cal[iva] = p_fb
                 oof_beta[iva] = p_fb
@@ -3007,10 +3081,10 @@ def fit_binary_outer_oof_shared_calibrator(
                 oof_spline[iva] = p_fb
                 continue
 
-            lp_c_tr = lp_all[itr] - lp_bar_tr
-            lq_c_tr = lq_all[itr] - lq_bar_tr
-            lp_c_va = lp_all[iva] - lp_bar_tr
-            lq_c_va = lq_all[iva] - lq_bar_tr
+            lp_c_tr = lp_tr_f - lp_bar_tr
+            lq_c_tr = lq_tr_f - lq_bar_tr
+            lp_c_va = lp_va_f - lp_bar_tr
+            lq_c_va = lq_va_f - lq_bar_tr
             dz_tr = lp_c_tr - lq_c_tr
             dz_va = lp_c_va - lq_c_va
 
@@ -3035,13 +3109,13 @@ def fit_binary_outer_oof_shared_calibrator(
                     B_va_f = _monotone_ispline_basis_from_u(dz_va / s_eta_sp_tr)
                     i_bars_sp_tr = np.mean(B_tr_f, axis=0)
                 else:
-                    B0_tr_f = _monotone_ispline_basis_from_u(((lp0[itr] - lq0[itr]) - z_c_tr) / s_eta_sp_tr)
-                    B1_tr_f = _monotone_ispline_basis_from_u(((lp1[itr] - lq1[itr]) - z_c_tr) / s_eta_sp_tr)
+                    B0_tr_f = _monotone_ispline_basis_from_u((eta0_tr_f - z_c_tr) / s_eta_sp_tr)
+                    B1_tr_f = _monotone_ispline_basis_from_u((eta1_tr_f - z_c_tr) / s_eta_sp_tr)
                     i_bars_sp_tr = 0.5 * (np.mean(B0_tr_f, axis=0) + np.mean(B1_tr_f, axis=0))
-                    B_tr_f = np.where(m1[itr, None], B1_tr_f, B0_tr_f)
-                    B0_va_f = _monotone_ispline_basis_from_u(((lp0[iva] - lq0[iva]) - z_c_tr) / s_eta_sp_tr)
-                    B1_va_f = _monotone_ispline_basis_from_u(((lp1[iva] - lq1[iva]) - z_c_tr) / s_eta_sp_tr)
-                    B_va_f = np.where(m1[iva, None], B1_va_f, B0_va_f)
+                    B_tr_f = np.where(m1_tr_f[:, None], B1_tr_f, B0_tr_f)
+                    B0_va_f = _monotone_ispline_basis_from_u((eta0_va_f - z_c_tr) / s_eta_sp_tr)
+                    B1_va_f = _monotone_ispline_basis_from_u((eta1_va_f - z_c_tr) / s_eta_sp_tr)
+                    B_va_f = np.where(m1_va_f[:, None], B1_va_f, B0_va_f)
                 Bc_tr = s_eta_sp_tr * (B_tr_f - i_bars_sp_tr[None, :])
                 Bc_va = s_eta_sp_tr * (B_va_f - i_bars_sp_tr[None, :])
             else:

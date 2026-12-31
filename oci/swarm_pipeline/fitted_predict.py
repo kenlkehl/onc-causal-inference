@@ -3078,6 +3078,188 @@ class OOFPosTreeRuleSpec:
     target_lids: list[list[int]]
     keep_pos_mask: np.ndarray
 
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.forests, list)
+            or not isinstance(self.sel_cols, list)
+            or not isinstance(self.otsu_thrs, list)
+            or not isinstance(self.target_lids, list)
+        ):
+            raise ValueError("OOFPosTreeRuleSpec parallel fields (forests, sel_cols, otsu_thrs, target_lids) must be lists")
+        n_f = len(self.forests)
+        if not (len(self.sel_cols) == n_f and len(self.otsu_thrs) == n_f and len(self.target_lids) == n_f):
+            raise ValueError(
+                "OOFPosTreeRuleSpec parallel lists must have equal lengths, got "
+                f"forests={n_f}, sel_cols={len(self.sel_cols)}, "
+                f"otsu_thrs={len(self.otsu_thrs)}, target_lids={len(self.target_lids)}"
+            )
+        if not isinstance(self.keep_pos_mask, np.ndarray) or self.keep_pos_mask.ndim != 1 or self.keep_pos_mask.dtype != np.bool_:
+            raise ValueError(
+                "OOFPosTreeRuleSpec.keep_pos_mask must be a 1D boolean ndarray, got "
+                f"type={type(self.keep_pos_mask).__name__}, "
+                f"ndim={getattr(self.keep_pos_mask, 'ndim', None)}, "
+                f"dtype={getattr(self.keep_pos_mask, 'dtype', None)}"
+            )
+        n_kept = int(np.sum(self.keep_pos_mask))
+        if n_f > 0 and n_kept <= 0:
+            raise ValueError("OOFPosTreeRuleSpec.keep_pos_mask must select at least one feature when forests is non-empty")
+
+        for i in range(n_f):
+            f_tree = self.forests[i]
+            sel_p = self.sel_cols[i]
+            otsu_t = self.otsu_thrs[i]
+            lids = self.target_lids[i]
+
+            if not isinstance(f_tree, PureTreeForestPredictor):
+                raise ValueError(
+                    f"OOFPosTreeRuleSpec.forests[{i}] must be a PureTreeForestPredictor, got {type(f_tree).__name__}"
+                )
+            if f_tree.col_idx is not None or f_tree.adapter is not None:
+                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}] must not attach col_idx or adapter")
+
+            if sel_p is None:
+                sel_width = n_kept
+            else:
+                if not isinstance(sel_p, np.ndarray) or sel_p.ndim != 1:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.sel_cols[{i}] must be a 1D ndarray or None, got "
+                        f"type={type(sel_p).__name__}, ndim={getattr(sel_p, 'ndim', None)}"
+                    )
+                if sel_p.dtype == np.bool_:
+                    if int(sel_p.size) != n_kept:
+                        raise ValueError(
+                            f"OOFPosTreeRuleSpec.sel_cols[{i}] boolean mask length ({sel_p.size}) "
+                            f"does not match keep_pos_mask selected width ({n_kept})"
+                        )
+                    sel_width = int(np.sum(sel_p))
+                elif np.issubdtype(sel_p.dtype, np.integer):
+                    if int(sel_p.size) == 0:
+                        raise ValueError(f"OOFPosTreeRuleSpec.sel_cols[{i}] integer selector must be non-empty")
+                    min_idx = int(np.min(sel_p))
+                    max_idx = int(np.max(sel_p))
+                    if min_idx < 0 or max_idx >= n_kept:
+                        raise ValueError(
+                            f"OOFPosTreeRuleSpec.sel_cols[{i}] indices [{min_idx}, {max_idx}] out of bounds for width {n_kept}"
+                        )
+                    sel_width = int(sel_p.size)
+                else:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.sel_cols[{i}] must have integer or boolean dtype, got {sel_p.dtype}"
+                    )
+                if sel_width <= 0:
+                    raise ValueError(f"OOFPosTreeRuleSpec.sel_cols[{i}] must select at least one feature")
+
+            if otsu_t is not None:
+                if not isinstance(otsu_t, np.ndarray) or otsu_t.ndim != 1:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.otsu_thrs[{i}] must be a 1D ndarray or None, got "
+                        f"type={type(otsu_t).__name__}, ndim={getattr(otsu_t, 'ndim', None)}"
+                    )
+                if otsu_t.dtype == np.bool_ or not (
+                    np.issubdtype(otsu_t.dtype, np.floating) or np.issubdtype(otsu_t.dtype, np.integer)
+                ):
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.otsu_thrs[{i}] must have real numeric dtype, got {otsu_t.dtype}"
+                    )
+                if not np.all(np.isfinite(otsu_t)):
+                    raise ValueError(f"OOFPosTreeRuleSpec.otsu_thrs[{i}] must contain only finite values")
+                if int(otsu_t.size) != sel_width:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.otsu_thrs[{i}] length ({otsu_t.size}) does not match "
+                        f"selected feature width ({sel_width})"
+                    )
+
+            cl = f_tree.children_left
+            cr = f_tree.children_right
+            ft = f_tree.feature
+            th = f_tree.threshold
+            vl = f_tree.value
+            offs = f_tree.tree_offsets
+            for nm_a, arr_a, req_int in (
+                ("children_left", cl, True),
+                ("children_right", cr, True),
+                ("feature", ft, True),
+                ("threshold", th, False),
+                ("value", vl, False),
+                ("tree_offsets", offs, True),
+            ):
+                if not isinstance(arr_a, np.ndarray) or arr_a.ndim != 1:
+                    raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].{nm_a} must be a 1D ndarray")
+                if req_int:
+                    if arr_a.dtype == np.bool_ or not np.issubdtype(arr_a.dtype, np.integer):
+                        raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].{nm_a} must have integer dtype, got {arr_a.dtype}")
+                else:
+                    if arr_a.dtype == np.bool_ or not (
+                        np.issubdtype(arr_a.dtype, np.floating) or np.issubdtype(arr_a.dtype, np.integer)
+                    ):
+                        raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].{nm_a} must have numeric dtype, got {arr_a.dtype}")
+                    if not np.all(np.isfinite(arr_a)):
+                        raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].{nm_a} must contain only finite values")
+            n_nodes = int(cl.size)
+            if not (int(cr.size) == n_nodes and int(ft.size) == n_nodes and int(th.size) == n_nodes and int(vl.size) == n_nodes):
+                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}] node array lengths are inconsistent")
+            if int(offs.size) < 2:
+                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].tree_offsets must have length >= 2")
+            if int(offs[0]) != 0 or int(offs[-1]) != n_nodes or bool(np.any(np.diff(offs) < 0)):
+                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}].tree_offsets are malformed")
+            base = int(offs[0])
+            end = int(offs[1])
+            n_t = end - base
+            if n_t < 1:
+                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}] tree 0 must have >= 1 node")
+            cl_t = cl[base:end]
+            cr_t = cr[base:end]
+            ft_t = ft[base:end]
+            for u in range(n_t):
+                lu = int(cl_t[u])
+                ru = int(cr_t[u])
+                if lu < 0 and ru < 0:
+                    continue
+                if lu < 0 or ru < 0 or lu >= n_t or ru >= n_t or lu == u or ru == u:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.forests[{i}] node {u} has invalid children ({lu}, {ru}) for n_nodes={n_t}"
+                    )
+                fu = int(ft_t[u])
+                if fu < 0 or fu >= sel_width:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.forests[{i}] node {u} split feature {fu} out of bounds for width {sel_width}"
+                    )
+            # Iterative 3-color DFS from root 0 ensures tree 0 is acyclic so traversal terminates.
+            vis = np.zeros(n_t, dtype=np.int8)
+            stack: list[tuple[int, int]] = [(0, 0)]
+            while stack:
+                nd, st_c = stack.pop()
+                if st_c == 0:
+                    if vis[nd] == 2:
+                        continue
+                    vis[nd] = 1
+                    stack.append((nd, 1))
+                    lu = int(cl_t[nd])
+                    ru = int(cr_t[nd])
+                    if lu >= 0:
+                        for ch in (lu, ru):
+                            if vis[ch] == 1:
+                                raise ValueError(f"OOFPosTreeRuleSpec.forests[{i}] tree 0 contains a cycle at node {ch}")
+                            if vis[ch] == 0:
+                                stack.append((ch, 0))
+                else:
+                    vis[nd] = 2
+
+            if not isinstance(lids, list):
+                raise ValueError(f"OOFPosTreeRuleSpec.target_lids[{i}] must be a list")
+            for xi, lid in enumerate(lids):
+                if isinstance(lid, bool) or not isinstance(lid, (int, np.integer)):
+                    raise ValueError(f"OOFPosTreeRuleSpec.target_lids[{i}][{xi}] must be an integer")
+                lid_i = int(lid)
+                if lid_i < 0 or lid_i >= n_t:
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.target_lids[{i}][{xi}]={lid_i} out of bounds for tree 0 n_nodes={n_t}"
+                    )
+                if not (int(cl_t[lid_i]) < 0 and int(cr_t[lid_i]) < 0):
+                    raise ValueError(
+                        f"OOFPosTreeRuleSpec.target_lids[{i}][{xi}]={lid_i} does not reference a leaf node of tree 0"
+                    )
+
 
 @dataclass
 class DirectSupportColMapSpec:
